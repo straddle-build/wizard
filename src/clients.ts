@@ -9,8 +9,8 @@ export type ClientName = 'claude' | 'codex' | 'cursor';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
 export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
 
-export const API_MCP_URL = 'https://mcp.scalar.com/mcp/d5d1b1c2-ae5b-432d-b795-4fcb31cfdedd';
-export const DOCS_MCP_URL = 'https://straddle-build-straddle-openapi.apidocumentation.com/mcp';
+export const API_MCP_URL = 'https://mcp.straddle.com/mcp';
+export const DOCS_MCP_URL = 'https://mcp.straddle.com/docs';
 export const CONNECT_MCP_GUIDE = 'https://straddle-build-straddle-openapi.apidocumentation.com/connect-mcp';
 const PLUGIN_ID = 'straddle@straddle';
 const NATIVE_TIMEOUT_MS = 60_000;
