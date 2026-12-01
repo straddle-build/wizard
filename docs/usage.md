@@ -2,7 +2,7 @@
 
 Configure an agent, manage the Straddle plugin, and continue an integration from its saved plans and reports. For installation and a first run, start with the [README](../README.md).
 
-Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.1.2`; [source-only behavior](#source-only-behavior) covers changes after that release.
+Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.1.3`.
 
 ## Configure sandbox requests
 
@@ -87,7 +87,7 @@ Cursor Auto uses `cursor-agent` with the workspace and plugin directory. Resume 
 
 ## Select a plugin release
 
-Wizard `0.1.2` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
+Wizard `0.1.3` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
 Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
@@ -214,9 +214,9 @@ node dist/cli.js --bundle /path/to/straddle-skills
 
 For offline integration fixtures, the configuration reader accepts a loopback synthetic target. The selected skill checks the additional fixture conditions before sending requests.
 
-## Source-only behavior
+## Added in 0.1.3
 
-The default branch contains the following behavior after npm release `0.1.2`. Building this branch includes it; the published `0.1.2` package uses the earlier behavior.
+The following behavior ships in npm release `0.1.3` (after `0.1.2`).
 
 ### Update the skills with one command
 
