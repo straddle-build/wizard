@@ -9,7 +9,12 @@ export interface Look { width: number; color: boolean }
 const SGR = { bold: '1', dim: '2', accent: '36', heading: '1;36', green: '32', yellow: '33', red: '31' } as const;
 export type Style = keyof typeof SGR;
 
-export const paint = (look: Look, style: Style, s: string): string => look.color && s ? `\x1b[${SGR[style]}m${s}\x1b[0m` : s;
+export const paint = (look: Look, style: Style, s: string): string => {
+  if (!look.color || !s) return s;
+  const open = `\x1b[${SGR[style]}m`;
+  const inner = s.replace(/\x1b\[0m(?=.)/g, `\x1b[0m${open}`);
+  return `${open}${inner}${inner.endsWith('\x1b[0m') ? '' : '\x1b[0m'}`;
+};
 
 // Text from a repo file, safe to draw: line endings normalized, tabs as spaces, and escape sequences and every other
 // control character dropped, so a report can't retitle the terminal, write the clipboard or move the cursor.
@@ -139,20 +144,41 @@ export function wrap(text: string, w: number, look: Look): string[] {
 // wrapped, and a bare string as a full-width paragraph, '' a blank line. The label column takes at most 28 cells and
 // 40% of the body, so the value column always has room.
 export function card(look: Look, title: string, rows: readonly (string | readonly [string, string])[]): string {
-  const outer = Math.max(12, look.width);
-  const body = outer - 4;
+  const outer = Math.max(1, look.width);
   const plain = { ...look, color: false };
+  if (outer < 5) {
+    const lines: string[] = [];
+    if (title) for (const l of wrap(title, outer, plain)) lines.push(paint(look, 'bold', l));
+    for (const r of rows) {
+      if (typeof r === 'string') lines.push(...wrap(r, outer, look));
+      else {
+        if (r[0]) for (const l of wrap(r[0], outer, plain)) lines.push(paint(look, 'bold', l));
+        lines.push(...wrap(r[1], outer, look));
+      }
+    }
+    return lines.join('\n');
+  }
+  const body = outer - 4;
   const labelW = Math.min(28, Math.floor(body * 0.4), maxOf(rows.map((r) => typeof r === 'string' ? 0 : cells(r[0])), 0));
   const valueW = body - labelW - 2;
-  const t = cut(title, outer - 6)[0];
-  const lines = [t ? `┌─ ${paint(look, 'bold', t)} ${'─'.repeat(outer - 5 - cells(t))}┐` : `┌${'─'.repeat(outer - 2)}┐`];
+  const t = outer >= 6 ? cut(title, outer - 6)[0] : '';
+  const hasTitle = Boolean(t) && cells(t) <= outer - 5;
+  const lines = [hasTitle ? `┌─ ${paint(look, 'bold', t)} ${'─'.repeat(outer - 5 - cells(t))}┐` : `┌${'─'.repeat(outer - 2)}┐`];
   for (const r of rows) {
     if (typeof r === 'string') {
       for (const l of wrap(r, body, look)) lines.push(`│ ${pad(l, body)} │`);
       continue;
     }
-    const labels = wrap(r[0], labelW, plain);
-    const values = wrap(r[1], valueW, look);
+    const labels = labelW >= 1 ? wrap(r[0], labelW, plain) : [];
+    const values = valueW >= 1 ? wrap(r[1], valueW, look) : [];
+    const fitsColumns = valueW >= 1 && (!r[0] || labelW >= 1)
+      && labels.every((l) => cells(l) <= labelW)
+      && values.every((l) => cells(l) <= valueW);
+    if (!fitsColumns) {
+      if (r[0]) for (const l of wrap(r[0], body, plain)) lines.push(`│ ${paint(look, 'bold', pad(l, body))} │`);
+      for (const l of wrap(r[1], body, look)) lines.push(`│ ${pad(l, body)} │`);
+      continue;
+    }
     for (let k = 0; k < Math.max(labels.length, values.length); k++) {
       lines.push(`│ ${paint(look, 'bold', pad(labels[k] ?? '', labelW))}  ${pad(values[k] ?? '', valueW)} │`);
     }
@@ -258,9 +284,15 @@ export function markdown(look: Look, text: string): string {
     } else if ((m = /^(\s*)([-*+]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(line))) {
       // A checkbox item shows its box in place of the bullet.
       const marker = m[3] ? (m[3].trim() === '[ ]' ? '☐ ' : '☑ ') : /\d/.test(m[2]!) ? `${m[2]} ` : '• ';
-      const indent = Math.min(m[1]!.length, 8);
-      const hang = indent + marker.length;
-      wrap(m[4]!, look.width - hang, look).forEach((l, k) => out.push(k ? ' '.repeat(hang) + l : ' '.repeat(indent) + paint(look, 'accent', marker.trimEnd()) + ' ' + l));
+      const width = Math.max(1, look.width);
+      if (marker.length + 1 > width) {
+        for (const l of wrap(marker.trimEnd(), width, { ...look, color: false })) out.push(paint(look, 'accent', l));
+        for (const l of wrap(m[4]!, width, look)) out.push(l);
+      } else {
+        const indent = Math.min(m[1]!.length, 8, Math.max(0, width - marker.length - 2));
+        const hang = indent + marker.length;
+        wrap(m[4]!, width - hang, look).forEach((l, k) => out.push(k ? ' '.repeat(hang) + l : ' '.repeat(indent) + paint(look, 'accent', marker.trimEnd()) + ' ' + l));
+      }
     } else if (!line.trim()) {
       blank();
     } else {

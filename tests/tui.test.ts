@@ -252,3 +252,95 @@ test('a one-column table of 20,000 rows of 100-character IDs renders within the 
   assert.equal(lines.length, 3 + 20_000 * 2 + 19_999 + 1);
   for (const line of lines) assert.ok(cells(line) <= 60, line);
 });
+
+test('table headers keep bold styling after inline code resets without changing column width', () => {
+  const rendered = table({ width: 60, color: true }, ['Run `straddle` CLI', 'Flag `id`'], [['ok', '1']]);
+  const lines = rendered.split('\n');
+  assert.equal(lines[1], '│ \x1b[1mRun \x1b[36mstraddle\x1b[0m\x1b[1m CLI\x1b[0m │ \x1b[1mFlag \x1b[36mid\x1b[0m │');
+  for (const line of lines) assert.equal(cells(line), cells(lines[0]!));
+});
+
+test('narrow terminal widths stay within look.width across cards, tables, and indented markdown lists', () => {
+  const doc = [
+    '# Heading',
+    '        - deeply indented bullet item with words',
+    '        1000. deeply indented numbered item',
+    '| Key | Value |',
+    '| --- | --- |',
+    '| `straddle` | long-value-without-spaces |',
+    '```',
+    'straddle charges create --amount 1000',
+    '```',
+  ].join('\n');
+  for (const width of [4, 5, 6, 8, 10]) {
+    for (const color of [false, true]) {
+      const look = { width, color };
+      for (const out of [
+        card(look, 'Straddle Wizard', [['Directory', '/Users/dev/project'], 'Plain paragraph line']),
+        table(look, ['Step', 'Status'], [['Setup', '`ready`']]),
+        markdown(look, doc),
+      ]) {
+        for (const line of out.split('\n')) assert.ok(cells(line) <= width, `width=${width} color=${color}: ${cells(line)} cells: ${line}`);
+      }
+      // A 2-cell CJK glyph cannot split inside a 1-cell column (width 5 has body 1), so width >= 6 fits strictly and narrower stays within +1.
+      const wideCard = card(look, '中', [['状態', '完了']]);
+      const limit = width >= 6 ? width : width + 1;
+      for (const line of wideCard.split('\n')) assert.ok(cells(line) <= limit, `wide width=${width} color=${color}: ${cells(line)} cells: ${line}`);
+    }
+  }
+});
+
+function promptHarness(inputIsTTY: boolean, outputIsTTY = false) {
+  const input = Object.assign(new PassThrough(), { isTTY: inputIsTTY });
+  let out = '';
+  const output = Object.assign(new PassThrough(), {
+    isTTY: outputIsTTY,
+    columns: 80,
+    write: (chunk: string) => { out += chunk; return true; },
+  });
+  return { input, io: new Prompter(input, output), output: () => out };
+}
+
+test('Prompter.ask reads isTTY from its injected input stream and writes a newline on TTY Ctrl-D EOF', async () => {
+  const ttyAnswer = promptHarness(true);
+  ttyAnswer.input.write('  sandbox  \n');
+  assert.equal(await ttyAnswer.io.ask('Env: '), 'sandbox');
+  assert.equal(ttyAnswer.output(), 'Env: ');
+
+  const ttyEof = promptHarness(true);
+  ttyEof.input.end();
+  assert.equal(await ttyEof.io.ask('Env: '), null);
+  assert.equal(ttyEof.output(), 'Env: \n');
+
+  const pipedAnswer = promptHarness(false);
+  pipedAnswer.input.write('sandbox\n');
+  assert.equal(await pipedAnswer.io.ask('Env: '), 'sandbox');
+  assert.equal(pipedAnswer.output(), 'Env: \n');
+
+  const pipedEof = promptHarness(false);
+  pipedEof.input.end();
+  assert.equal(await pipedEof.io.ask('Env: '), null);
+  assert.equal(pipedEof.output(), 'Env: ');
+});
+
+test('Prompter.choose supports defaults, retries on invalid input, preserves falsy values, and returns null on EOF', async () => {
+  const options = [
+    { label: 'Proceed', value: true, hint: 'continue now' },
+    { label: 'Cancel', value: false },
+  ] as const;
+
+  const def = promptHarness(false);
+  def.input.write('\n');
+  assert.equal(await def.io.choose('Confirm?', options, 1), false);
+  assert.equal(def.output(), 'Confirm?\n  1) Proceed  continue now\n  2) Cancel\nChoose [2]: \n');
+
+  const retry = promptHarness(false);
+  retry.input.write('\n0\nabc\n1.5\n3\n1\n');
+  assert.equal(await retry.io.choose('Confirm?', options), true);
+  assert.equal(retry.output().match(/Enter a number from 1 to 2\./g)?.length, 5);
+
+  const eof = promptHarness(true);
+  eof.input.end();
+  assert.equal(await eof.io.choose('Confirm?', options, 0), null);
+  assert.ok(eof.output().endsWith('Choose [1]: \n'));
+});
