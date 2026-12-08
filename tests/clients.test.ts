@@ -212,7 +212,7 @@ test('findRollout normalizes backslash separators and reads only the first line 
   const meta = JSON.stringify({
     type: 'session_meta',
     timestamp: new Date(since + 1000).toISOString(),
-    payload: { id: 'sess-large', cwd: repo, timestamp: new Date(since + 1000).toISOString(), pad: 'x'.repeat(5000) },
+    payload: { id: 'sess-large', cwd: repo, timestamp: new Date(since + 1000).toISOString(), base_instructions: { text: 'x'.repeat(270_000) } },
   });
   const largeFile = join(sessions, 'rollout-large-sess-large.jsonl');
   const fd = openSync(largeFile, 'w');

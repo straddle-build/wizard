@@ -1,10 +1,12 @@
 // Plugin releases from a local fixture server that answers like the GitHub releases API. No real tag or release is used.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { downloadRelease, listReleases, loadCachedRelease, pickRelease, unpackRelease } from '../src/bundle.ts';
 import { pluginZip, releaseServer, runWizard, sha256, storedZip, tempDir, type FixtureRelease } from './helpers.ts';
 
@@ -90,18 +92,28 @@ test('downloadRelease stages in unique PID-scoped directories, writes release.js
   try {
     const picked = pickRelease(await listReleases(env));
     assert.ok(typeof picked !== 'string', typeof picked === 'string' ? picked : '');
-    const [a, b] = await Promise.all([downloadRelease(picked, env), downloadRelease(picked, env)]);
-    assert.ok(a.ok && b.ok);
+    const worker = `
+      import { downloadRelease, loadCachedRelease } from ${JSON.stringify(new URL('../src/bundle.ts', import.meta.url).href)};
+      const result = await downloadRelease(${JSON.stringify(picked)}, process.env);
+      if (!result.ok || result.keptEdits) throw Error(JSON.stringify(result));
+      for (let i = 0; i < 4; i++) {
+        const snapshot = loadCachedRelease(process.env);
+        if (!snapshot.ok) throw Error(snapshot.reason);
+      }
+    `;
+    await Promise.all(Array.from({ length: 4 }, () => promisify(execFile)(
+      process.execPath, ['--input-type=module', '-e', worker], { env: { ...process.env, ...env } },
+    )));
     const loaded = loadCachedRelease(env);
     assert.ok(loaded.ok, loaded.ok ? '' : loaded.reason);
     assert.equal(loaded.bundle.pluginVersion, '0.1.2');
-    assert.deepEqual(cached(cache).sort(), ['plugin', 'release.json']);
+    assert.deepEqual(cached(cache).sort(), ['plugin', 'release.json', 'release.json.sqlite']);
 
     // Block setAside by placing a file where `edited/` would be created, and verify staging + temp record are cleaned up.
     appendFileSync(join(cache, 'straddle-wizard', 'plugin', 'skills', 'straddle-plan', 'SKILL.md'), '\nlocal edit\n');
     writeFileSync(join(cache, 'straddle-wizard', 'edited'), 'not a directory');
     await assert.rejects(() => downloadRelease(picked, env));
-    assert.deepEqual(cached(cache).sort(), ['edited', 'plugin', 'release.json']);
+    assert.deepEqual(cached(cache).sort(), ['edited', 'plugin', 'release.json', 'release.json.sqlite']);
   } finally {
     await server.close();
   }

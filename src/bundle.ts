@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
 import { WIZARD_VERSION } from './version.ts';
 
@@ -169,9 +170,24 @@ export function releaseDir(env: NodeJS.ProcessEnv): string {
 const recordPath = (env: NodeJS.ProcessEnv) => join(dirname(releaseDir(env)), 'release.json');
 const readRecord = (env: NodeJS.ProcessEnv) => parseJson(existsSync(recordPath(env)) ? readFileSync(recordPath(env), 'utf8') : '');
 
+// Cache inspection never creates files. An empty or legacy cache has no lock yet;
+// if the first publisher arrived during that read, take a fresh snapshot under it.
+function readCache<T>(env: NodeJS.ProcessEnv, inspect: () => T): T {
+  const path = recordPath(env);
+  if (!existsSync(`${path}.sqlite`)) {
+    try {
+      const result = inspect();
+      if (!existsSync(`${path}.sqlite`)) return result;
+    } catch (error) {
+      if (!existsSync(`${path}.sqlite`)) throw error;
+    }
+  }
+  return withFileLock(path, inspect, 'read');
+}
+
 // The plugin version of the release the Wizard last downloaded, whether or not its copy is still intact.
 export function cachedVersion(env: NodeJS.ProcessEnv): string | null {
-  return existsSync(releaseDir(env)) ? text(field(readRecord(env), 'version')) ?? null : null;
+  return readCache(env, () => existsSync(releaseDir(env)) ? text(field(readRecord(env), 'version')) ?? null : null);
 }
 
 // Where the Wizard keeps an edited copy of a release when it installs a clean one in its place.
@@ -184,6 +200,10 @@ export function editedDir(env: NodeJS.ProcessEnv): string {
 export interface EditedCopy { path: string; version: string | null; changed: string[] | null }
 
 export function editedCopy(env: NodeJS.ProcessEnv): EditedCopy | null {
+  return readCache(env, () => inspectEdits(env));
+}
+
+function inspectEdits(env: NodeJS.ProcessEnv): EditedCopy | null {
   const dir = releaseDir(env);
   const record = readRecord(env);
   const version = text(field(record, 'version')) ?? null;
@@ -232,6 +252,10 @@ function setAside(edited: EditedCopy, env: NodeJS.ProcessEnv): KeptEdits {
 // The release this Wizard downloaded and verified earlier, re-hashed against the content digest it recorded then.
 // Never fetches.
 export function loadCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
+  return readCache(env, () => inspectCachedRelease(env));
+}
+
+function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   const dir = releaseDir(env);
   const record = readRecord(env);
   const version = text(field(record, 'version'));
@@ -240,7 +264,7 @@ export function loadCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   }
   const check = readPlugin(dir, 'release');
   if (!check.ok) return check;
-  if (check.bundle.pluginVersion !== version || check.bundle.contentSha256 !== text(field(record, 'contentSha256')) || editedCopy(env)) {
+  if (check.bundle.pluginVersion !== version || check.bundle.contentSha256 !== text(field(record, 'contentSha256')) || inspectEdits(env)) {
     return { ok: false, reason: `${dir} no longer matches plugin release v${version} as the Wizard verified it. \`wizard\` or \`wizard install\` downloads it again.` };
   }
   return check;
@@ -420,12 +444,16 @@ export async function downloadRelease(release: Release, env: NodeJS.ProcessEnv):
     const files = fileDigests(staging, cachedPaths(staging));
     const entries = cacheEntries(staging);
     writeFileSync(recordTmp, `${JSON.stringify({ version: release.version, release: release.page, archiveSha256, contentSha256: check.bundle.contentSha256, files, entries }, null, 2)}\n`);
-    const edited = editedCopy(env);
-    const keptEdits = edited ? setAside(edited, env) : null;
-    rmSync(dir, { recursive: true, force: true });
-    renameSync(staging, dir);
-    renameSync(recordTmp, recordPath(env));
-    return { ...loadCachedRelease(env), keptEdits };
+    // Only publication touches the shared paths. Never inspect or move another
+    // writer's newly installed directory before it has published its record.
+    return withFileLock(recordPath(env), () => {
+      const edited = inspectEdits(env);
+      const keptEdits = edited ? setAside(edited, env) : null;
+      rmSync(dir, { recursive: true, force: true });
+      renameSync(staging, dir);
+      renameSync(recordTmp, recordPath(env));
+      return { ...inspectCachedRelease(env), keptEdits };
+    }, 'publish');
   } finally {
     rmSync(staging, { recursive: true, force: true });
     rmSync(recordTmp, { force: true });

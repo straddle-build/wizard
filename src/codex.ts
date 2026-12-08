@@ -9,7 +9,9 @@ import { appendEvents, newRollout, rolloutEvents, type Rollout } from './events.
 import { field, parseJson, text } from './json.ts';
 
 const FIRST_LINE_CHUNK = 4096;
-const MAX_FIRST_LINE_BYTES = 256 * 1024;
+// session_meta can embed the entire base instructions and tool catalog. Keep
+// malformed newline-free files bounded without truncating ordinary large catalogs.
+const MAX_FIRST_LINE_BYTES = 16 * 1024 * 1024;
 
 function rolloutFiles(dir: string): string[] {
   try {
