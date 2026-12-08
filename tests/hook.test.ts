@@ -57,6 +57,15 @@ test('denies code edits in the repository until the durable plan exists, and rec
   ]);
 });
 
+test('a directory does not satisfy the plan gate, and an unavailable event store cannot suppress its decision', () => {
+  const repo = nextRepo();
+  mkdirSync(join(repo, 'straddle-integration-plan.md'));
+  const denied = runHook(repo, join(repo, 'missing', 'events.jsonl'), 'straddle-integration-plan.md', {
+    hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: 'src/main.ts' },
+  });
+  assert.deepEqual(denied, { status: 0, decision: 'deny' });
+});
+
 test('fails closed on an edit payload it cannot read', () => {
   const repo = nextRepo();
   const events = join(tempDir('events'), 'e.jsonl');
@@ -155,12 +164,14 @@ test('rejects symlinks escaping the repository, including non-existent targets a
   assert.equal(pre('escape-dir/sub/new-file.ts').decision, 'deny');
   assert.equal(pre('straddle-setup.md').decision, 'deny');
   assert.equal(pre('straddle-audit-report.md').decision, 'deny');
+  assert.equal(pre('..notes').decision, 'deny');
 
   // Even after the durable plan exists, escaping symlinks remain denied.
   writeFiles(repo, { 'straddle-integration-plan.md': '# Plan\n' });
   assert.equal(pre(join(repo, 'escape.txt')).decision, 'deny');
   assert.equal(pre('escape-dir/another.ts').decision, 'deny');
   assert.equal(pre('straddle-setup.md').decision, 'deny');
+  assert.equal(pre('escape-dir/../new-file.ts').decision, 'deny');
   // A direct file outside the repo (not via a repo symlink) is still deferred to the client.
   assert.equal(pre(join(outside, 'secret.txt')).decision, undefined);
 });

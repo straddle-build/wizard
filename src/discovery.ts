@@ -210,15 +210,24 @@ const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|spe
 // Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
 // and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
 // Each comment span becomes a space, so the text around it can't join into a call.
-const HASH_BLOCKS = /"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S]))|^=begin[\s\S]*?(?:^=end|$(?![\s\S]))/gm;
-const HASH_LINES = /#.*$/gm;
+const HASH_BLOCKS = /"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S]))|^=begin[\s\S]*?(?:^=end|$(?![\s\S]))/my;
 
-function stripSlashComments(code: string, isGo: boolean): string {
+function stripComments(code: string, rel: string): string {
+  const hash = /\.(?:py|rb)$/.test(rel);
+  const isGo = rel.endsWith('.go');
   let out = '';
   let copied = 0;
   let i = 0;
   while (i < code.length) {
     const c = code[i]!;
+    if (hash && (c === '"' || c === "'" || c === '=')) {
+      HASH_BLOCKS.lastIndex = i;
+      if (HASH_BLOCKS.test(code)) {
+        out += code.slice(copied, i) + ' ';
+        copied = i = HASH_BLOCKS.lastIndex;
+        continue;
+      }
+    }
     if (c === '"' || c === "'") {
       i++;
       while (i < code.length && code[i] !== c && code[i] !== '\n') {
@@ -237,14 +246,14 @@ function stripSlashComments(code: string, isGo: boolean): string {
       if (i < code.length && code[i] === '`') i++;
       continue;
     }
-    if (c === '/' && code[i + 1] === '*') {
+    if (!hash && c === '/' && code[i + 1] === '*') {
       out += code.slice(copied, i) + ' ';
       const end = code.indexOf('*/', i + 2);
       i = end < 0 ? code.length : end + 2;
       copied = i;
       continue;
     }
-    if (c === '/' && code[i + 1] === '/') {
+    if (hash ? c === '#' : c === '/' && code[i + 1] === '/') {
       out += code.slice(copied, i) + ' ';
       const end = code.indexOf('\n', i + 2);
       i = end < 0 ? code.length : end;
@@ -272,9 +281,7 @@ function plaidUsage(root: string, scan: Walk): PlaidUsage {
     try {
       if (file.size > MAX_HASH_BYTES) { usage.complete = false; continue; }
       const code = readFileSync(file.fd, 'utf8');
-      const live = /\.(?:py|rb)$/.test(rel)
-        ? code.replace(HASH_BLOCKS, ' ').replace(HASH_LINES, ' ')
-        : stripSlashComments(code, rel.endsWith('.go'));
+      const live = stripComments(code, rel);
       const idvLink = PLAID_LINK_TOKEN.test(live) && PLAID_IDV_PRODUCT.test(live);
       const processor = PLAID_PROCESSOR.test(live);
       usage.migrate ||= idvLink || PLAID_MIGRATE.test(code);
@@ -375,8 +382,8 @@ function parsePythonDeps(file: string, content: string): Map<string, string> {
       const rest = [rhs, ...lines.slice(i + 1)].join('\n');
       const close = findClosingBracket(rest, 0);
       const arrayBody = rest.slice(1, close);
-      for (const item of arrayBody.matchAll(/"([^"]+)"|'([^']+)'/g)) {
-        parsePep508(item[1] ?? item[2]!, deps);
+      for (const item of arrayBody.matchAll(/\{(?:[^}"']|"[^"]*"|'[^']*')*\}|"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
+        if (item[1] !== undefined || item[2] !== undefined) parsePep508(item[1] ?? item[2]!, deps);
       }
       i += rest.slice(0, close).split('\n').length - 1;
       continue;

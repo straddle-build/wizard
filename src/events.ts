@@ -1,4 +1,6 @@
-import { appendFileSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import type * as SQLite from 'node:sqlite';
 import { field, parseJson, text } from './json.ts';
 
 // Recorded from native client events: the Claude Code hook, or the Codex session log the Wizard follows.
@@ -77,52 +79,17 @@ function isObservedEvent(value: unknown): value is ObservedEvent {
   return markerKind !== undefined && Object.hasOwn(MARKER_KINDS, markerKind) && strings(marker, ['skill'], ['step', 'status', 'reason', 'report']);
 }
 
-const LOCK_TIMEOUT_MS = 5_000;
-const LOCK_STALE_MS = 30_000;
-const LOCK_PID_GRACE_MS = 100;
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
-function isLockStale(lockPath: string): boolean {
-  let info;
-  try { info = lstatSync(lockPath); } catch { return false; }
-  const age = Date.now() - info.mtimeMs;
-  if (age > LOCK_STALE_MS) return true;
-  if (age < LOCK_PID_GRACE_MS || !info.isFile()) return false;
-  try {
-    const pid = Number(readFileSync(lockPath, 'utf8').trim());
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return !!(error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH');
-  }
-}
-
+// Reserve a SQLite writer lock while checking and appending JSONL. The OS releases it
+// when a hook exits, even after a crash. Never unlink the shared lock inode.
+const require = createRequire(import.meta.url);
 function withFileLock<T>(path: string, fn: () => T): T {
-  const lockPath = `${path}.lock`;
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  let acquired = false;
-  while (true) {
-    try {
-      const fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
-      acquired = true;
-      break;
-    } catch (error) {
-      const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
-      if (code !== 'EEXIST') throw error;
-      if (isLockStale(lockPath)) {
-        try { unlinkSync(lockPath); } catch { /* another waiter already cleared it */ }
-        continue;
-      }
-      if (Date.now() >= deadline) break;
-      Atomics.wait(SLEEP_BUF, 0, 0, 10 + Math.floor(Math.random() * 10));
-    }
-  }
+  const { DatabaseSync } = require('node:sqlite') as typeof SQLite;
+  const db = new DatabaseSync(`${path}.sqlite`);
   try {
+    db.exec('PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE');
     return fn();
   } finally {
-    if (acquired) rmSync(lockPath, { force: true });
+    db.close();
   }
 }
 

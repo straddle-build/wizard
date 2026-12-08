@@ -419,7 +419,7 @@ test('redacts quoted Bearer/Basic credentials, paykeys, SSN/EIN/tax_id, and Wind
     bearerSq: 'sqBearerToken9902',
     bearerTick: 'tickBearerToken9903',
     bearerEsc: 'escBearerToken9904',
-    basicDq: 'dXNlcjpwYXNzOTkwNQ==',
+    basicDq: '+3Bzd29yZA==',
     basicSq: 'c2luZ2xlOmJhc2ljOTkwNg==',
     paykeyCli: 'pk7.cli.paykey.token.9907',
     paykeyBare: 'pk12.bare.paykey.9908',
@@ -427,8 +427,8 @@ test('redacts quoted Bearer/Basic credentials, paykeys, SSN/EIN/tax_id, and Wind
     ssnLast4: '8492',
     ein: '12-3456789',
     taxId: '98-7654321',
-    winUser: 'C:\\Users\\dana.smith',
-    winUserFwd: 'D:/Users/alex.jones',
+    winUser: 'C:\\Users\\Mary Example',
+    winUserFwd: 'D:/Users/李小明',
   };
   const repo = recorded([
     assistant('2026-10-03T10:00:03.000Z', {
@@ -465,7 +465,7 @@ test('redacts quoted Bearer/Basic credentials, paykeys, SSN/EIN/tax_id, and Wind
   for (const [name, secret] of Object.entries(secrets)) {
     assert.ok(!html.includes(secret), `leaked ${name} (${secret}) in session-log.html`);
   }
-  assert.ok(!html.includes('dana.smith') && !html.includes('alex.jones'), 'Windows username leaked');
+  assert.ok(['dana.smith', 'Example', '李小明'].every((name) => !html.includes(name)), 'Windows username leaked');
   const text = shown(html);
   assert.ok(text.includes('envToken'), 'closing quote in `"Authorization: Bearer " + envToken` must not swallow code');
   assert.ok(text.includes('visibleValue') && text.includes('keptValue'), 'words containing `ein` must not trigger EIN redaction');

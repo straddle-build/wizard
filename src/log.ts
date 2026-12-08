@@ -162,7 +162,7 @@ function redactAuthSchemes(text: string): string {
     if (q === '"' || q === "'" || (k === 0 && q === '`')) {
       const part = delimited(text, p, false);
       const next = part ? text[p + part.open] : undefined;
-      if (part && next !== undefined && next !== q && !/[\s,;\])}+?:]/.test(next)) {
+      if (part && next !== undefined && next !== q && !/\s/.test(next)) {
         const inner = text.slice(p + part.open, part.end - part.close);
         if (inner && inner !== '[redacted]') {
           out += text.slice(copied, p) + `${text.slice(p, p + part.open)}[redacted]${text.slice(part.end - part.close, part.end)}`;
@@ -192,8 +192,8 @@ const AFTER_NAMED: [RegExp, string][] = [
   [/(?<![\w.:/-])\d{8,17}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '[redacted]'],
   [/(?<![\w+=])(?=[\w+=]*\d)(?=[\w+=]*[A-Za-z])[A-Za-z0-9+_=]{32,}/g, '[redacted]'],
+  [/\b[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)[^\\/<>:"|?*\x00-\x1f]+/gi, '~'],
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
-  [/\b[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[\w.-]+(?=[\\/]|$|\b)/gi, '~'],
 ];
 
 function redact(raw: string): string {

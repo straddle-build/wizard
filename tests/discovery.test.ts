@@ -410,7 +410,7 @@ test('Plaid Link detection preserves https:// URLs and "/*" route literals and i
   const pyRepo = tempDir('plaid-py-commented-idv');
   writeFiles(pyRepo, {
     ...PLAID_MANIFESTS.python,
-    'app/link.py': "# We do not use 'identity_verification'\nclient.link_token_create(request)\n",
+    'app/link.py': "# We do not use 'identity_verification'\nfragment = '#'; client.link_token_create(request)\n",
   });
   const pyFacts = discover(pyRepo, []);
   assert.deepEqual(
@@ -426,6 +426,9 @@ test('parses single-line PEP 621 dependencies arrays and Poetry versions in pypr
       '[project]',
       'name = "demo"',
       'dependencies = ["fastapi[standard]>=0.115.0", "straddle>=1.0.4", "stripe>=11.0.0"]',
+      '[dependency-groups]',
+      'test = [{include-group = "plaid-python"}]',
+      'plaid-python = ["pytest"]',
     ].join('\n'),
   });
   const pepFacts = discover(pep621Repo, []);

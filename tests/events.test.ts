@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -164,7 +164,7 @@ test('a new Codex session is found by when its session started, not by which rol
   assert.equal(state.session, 'new-session-0001');
 });
 
-test('concurrent multi-process appendEvents never duplicates keyed events or interleaves JSONL lines, and cleans up its lock', async () => {
+test('concurrent multi-process appendEvents never duplicates keyed events or interleaves JSONL lines', async () => {
   const dir = tempDir('events-concurrent');
   const file = join(dir, 'events.jsonl');
   const eventsModule = pathToFileURL(join(ROOT, 'src', 'events.ts')).href;
@@ -190,7 +190,6 @@ test('concurrent multi-process appendEvents never duplicates keyed events or int
     }),
   );
   assert.deepEqual(exits, Array(workers).fill(0));
-  assert.equal(existsSync(`${file}.lock`), false, 'lockfile must be removed after appends');
 
   const rawLines = readFileSync(file, 'utf8').trim().split('\n');
   const parsed = rawLines.map((line) => JSON.parse(line) as ObservedEvent);
@@ -224,13 +223,14 @@ test('readObservedEvents deduplicates keyed events while preserving unkeyed sess
     '2026-10-03T10:00:04.000Z',
   ]);
 
-  // Plant a stale lockfile and verify appendEvents clears it and succeeds.
-  const lock = `${file}.lock`;
-  writeFileSync(lock, '999999\n');
-  const old = (Date.now() - 60_000) / 1000;
-  utimesSync(lock, old, old);
+  // A writer that crashes while holding the reservation cannot block the next hook.
+  const crashed = spawnSync(process.execPath, ['-e', `
+    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    process.exit(42);
+  `, `${file}.sqlite`]);
+  assert.equal(crashed.status, 42);
   appendEvents(file, [{ at: '2026-10-03T10:00:06.000Z', kind: 'turn-end' }]);
-  assert.equal(existsSync(lock), false);
   assert.equal(readObservedEvents(file).events.at(-1)?.kind, 'turn-end');
 });
 

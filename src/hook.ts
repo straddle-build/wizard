@@ -6,7 +6,7 @@
 // an attempted call the client or developer denies is never recorded as progress or a change.
 // Stop (each turn end), SessionEnd and every PostToolUse sweep the transcript for markers, recording each one once.
 // PreToolUse enforces "no code edit before the durable plan exists" for Claude Code's file-edit tools.
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { STEP_FILES, appendEvents, transcriptMarkers, type ObservedEvent } from './events.ts';
@@ -38,53 +38,45 @@ type TargetPath =
 
 function relativeInside(root: string, candidate: string): string | null {
   const rel = relative(root, candidate);
-  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel.split(sep).join('/') : null;
+  return rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel.split(sep).join('/') : null;
 }
 
-function resolveWithSymlinks(target: string, depth = 0): string | null {
-  if (depth > 40) return null;
-  try { return realpathSync(target); } catch { /* walk up to nearest existing ancestor or dangling symlink */ }
+function resolveWithSymlinks(target: string): string | null {
+  // Preserve the order in which the OS follows links and processes "..".
+  // For a new file, resolve its nearest existing ancestor instead.
   const tail: string[] = [];
-  let cur = target;
-  while (true) {
-    let info;
-    try {
-      info = lstatSync(cur);
-    } catch {
-      const parent = dirname(cur);
-      if (parent === cur) return null;
+  for (let cur = target; ; cur = dirname(cur)) {
+    try { return join(realpathSync.native(cur), ...tail.reverse()); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || lstatSync(cur, { throwIfNoEntry: false })) return null;
+      if (dirname(cur) === cur || basename(cur) === '..') return null;
       tail.push(basename(cur));
-      cur = parent;
-      continue;
-    }
-    if (info.isSymbolicLink()) {
-      let linkTarget: string;
-      try { linkTarget = readlinkSync(cur); } catch { return null; }
-      const next = join(resolve(dirname(cur), linkTarget), ...tail.reverse());
-      return resolveWithSymlinks(next, depth + 1);
-    }
-    try {
-      return join(realpathSync(cur), ...tail.reverse());
-    } catch {
-      return null;
     }
   }
 }
 
 function classifyTarget(inputPath: string): TargetPath {
   const repoLex = resolve(repo);
-  const repoReal = existsSync(repoLex) ? realpathSync(repoLex) : repoLex;
+  const repoReal = realpathSync(repoLex);
   const abs = resolve(repoLex, inputPath);
   const lexicalRel = relativeInside(repoLex, abs) ?? relativeInside(repoReal, abs);
-  const resolved = resolveWithSymlinks(abs);
+  const raw = isAbsolute(inputPath) ? inputPath : `${repoLex}${sep}${inputPath}`;
+  const resolved = resolveWithSymlinks(raw);
+  if (lexicalRel === null && raw.split(sep).includes('..') && resolved !== resolveWithSymlinks(abs)) {
+    return { kind: 'symlink-escape', rel: relative(repoLex, abs) };
+  }
   const realRel = resolved ? relativeInside(repoReal, resolved) : null;
   if (realRel !== null) return { kind: 'inside', rel: realRel };
   if (lexicalRel !== null) return { kind: 'symlink-escape', rel: lexicalRel };
   return { kind: 'outside' };
 }
 
-function deny(reason: string): void {
+function deny(reason: string, path?: string): void {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }) + '\n');
+  if (path) {
+    try { record({ at, kind: 'edit-denied', path }); }
+    catch { process.stderr.write('The edit was denied, but its event could not be recorded.\n'); }
+  }
 }
 
 if (hookEvent === 'SessionStart') {
@@ -112,13 +104,11 @@ if (hookEvent === 'SessionStart') {
   } else {
     const target = classifyTarget(path);
     if (target.kind === 'symlink-escape') {
-      record({ at, kind: 'edit-denied', path: target.rel });
-      deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`);
-    } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => existsSync(join(repo, file)))) {
+      deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`, target.rel);
+    } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
       // Allowed by the gate. Outside the repository, or once the plan exists, the client's own permission settings or managed policy decide.
     } else {
-      record({ at, kind: 'edit-denied', path: target.rel });
-      deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`);
+      deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`, target.rel);
     }
   }
 }
