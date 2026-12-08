@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import { chmodSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { inspectClient } from '../src/clients.ts';
-import { tempDir } from './helpers.ts';
+import { inspectClient, mcpAddPlan } from '../src/clients.ts';
+import { loadLocalBundle } from '../src/bundle.ts';
+import { SKILLS_SOURCE, tempDir } from './helpers.ts';
 
 const WARNING = 'WARNING: Refusing to create helper binaries under temporary dir "/tmp/x" (codex_home: /tmp/x/codex-home)';
 
@@ -49,4 +50,58 @@ test('Claude Code: a stderr warning does not hide login, the installed plugin or
 test('Cursor: a stderr warning does not become part of the reported version', () => {
   const state = inspectClient('cursor', fakeClient('cursor-agent', { '--version': 'nightly' }));
   assert.equal(state.version, 'nightly');
+});
+
+test('Claude Code and Codex report disabled straddle@straddle plugins as disabled instead of verified', () => {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+
+  const claudeEnv = fakeClient('claude', {
+    '--version': '2.1.0 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: check.bundle.pluginVersion, enabled: false, installPath: check.bundle.path }]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: check.bundle.path }]),
+  });
+  const claude = inspectClient('claude', claudeEnv, check.bundle);
+  assert.deepEqual(claude.plugin, { state: 'disabled', version: check.bundle.pluginVersion, verified: false });
+  assert.match(claude.apiMcp, /disabled/i);
+  assert.equal(mcpAddPlan(claude).kind, 'commands');
+
+  const codexEnv = fakeClient('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in using ChatGPT',
+    'plugin list --json': JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: check.bundle.pluginVersion, enabled: false }] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: check.bundle.path }] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  const codex = inspectClient('codex', codexEnv, check.bundle);
+  assert.deepEqual(codex.plugin, { state: 'disabled', version: check.bundle.pluginVersion, verified: false });
+  const codexMcp = mcpAddPlan(codex);
+  assert.equal(codexMcp.kind, 'commands');
+  if (codexMcp.kind === 'commands') assert.equal(codexMcp.commands.length, 2);
+});
+
+test('Codex login distinguishes logged out (non-zero exit) from unknown login state (timeout or signal)', () => {
+  const loggedOut = fakeClient('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'plugin list --json': JSON.stringify({ installed: [] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  assert.equal(inspectClient('codex', loggedOut).loggedIn, false);
+
+  const dir = tempDir('fake-codex-killed');
+  writeFileSync(join(dir, 'codex'), `#!/bin/sh
+case "$*" in
+  --version) echo 'codex-cli 0.156.1' ;;
+  "login status") kill -TERM $$ ;;
+  "plugin list --json") printf '%s\\n' '{"installed":[]}' ;;
+  "plugin marketplace list --json") printf '%s\\n' '{"marketplaces":[]}' ;;
+  "mcp list --json") printf '%s\\n' '[]' ;;
+  *) exit 1 ;;
+esac
+`);
+  chmodSync(join(dir, 'codex'), 0o755);
+  const unknown = { HOME: dir, CODEX_HOME: join(dir, 'codex-home'), PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') };
+  assert.equal(inspectClient('codex', unknown).loggedIn, null);
 });

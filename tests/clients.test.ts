@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { CLIENT_NAMES, codexMcpOff, inspectClient, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
+import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
 import { SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
 
 const PROGRAM_LINE = 'Straddle Wizard program: straddle-plan → straddle-integrate. Start at straddle-plan.';
@@ -54,7 +54,7 @@ test('Manual never starts a client process', () => {
   assert.deepEqual(fake.calls(), []);
   // The fakes do record a real call, so the empty log above means no client ran.
   inspectClient('cursor', fake.env);
-  assert.deepEqual(fake.calls(), ['cursor-agent --version', 'cursor-agent status']);
+  assert.deepEqual(fake.calls(), ['cursor-agent --version', 'cursor-agent status --format json']);
 });
 
 test('Cursor: login from `cursor-agent status`, a local plugin copy checked against the bundle, and straddle-api claimed only from a file that declares it, matched by name suffix', () => {
@@ -80,6 +80,50 @@ test('Cursor: login from `cursor-agent status`, a local plugin copy checked agai
   assert.deepEqual(bare.plugin, { state: 'unverified', version: null, verified: false });
   // An empty Cursor home: cursor-agent being installed is no evidence of a Straddle server.
   assert.match(bare.apiMcp, /^not detected: no straddle-api/);
+});
+
+test('Cursor manual install instructs importing the GitHub skills repo as a team marketplace, never the local bundle path', () => {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+  const state = inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, check.bundle);
+  const plan = installPlan(state, check.bundle);
+  assert.equal(plan.kind, 'manual');
+  if (plan.kind !== 'manual') return;
+  assert.ok(plan.steps.some((step) => step.includes('https://github.com/straddle-build/skills')), plan.steps.join('\n'));
+  assert.equal(plan.steps.some((step) => step.includes(check.bundle.path)), false, plan.steps.join('\n'));
+});
+
+test('Cursor login detection parses structured JSON status, falls back to plain status on unsupported flags, and reports null on unknown or failed status', () => {
+  const scriptEnv = (body: string) => {
+    const dir = tempDir('cursor-status');
+    const log = join(dir, 'calls.log');
+    writeFileSync(join(dir, 'cursor-agent'), `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`);
+    chmodSync(join(dir, 'cursor-agent'), 0o755);
+    return {
+      env: { HOME: dir, PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') },
+      calls: () => readFileSync(log, 'utf8').trim().split('\n'),
+    };
+  };
+
+  const authed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated","isAuthenticated":true}';; esac`);
+  assert.equal(inspectClient('cursor', authed.env).loggedIn, true);
+  assert.deepEqual(authed.calls(), ['--version', 'status --format json']);
+
+  const unauthed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"unauthenticated","isAuthenticated":false}';; esac`);
+  assert.equal(inspectClient('cursor', unauthed.env).loggedIn, false);
+
+  const statusOnly = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated"}';; esac`);
+  assert.equal(inspectClient('cursor', statusOnly.env).loggedIn, true);
+
+  const legacy = scriptEnv(`case "$*" in --version) echo 2025.01.01;; "status --format json") echo "error: unknown option '--format'" >&2; exit 2;; status) echo "✓ Logged in as dev@example.com";; esac`);
+  assert.equal(inspectClient('cursor', legacy.env).loggedIn, true);
+  assert.deepEqual(legacy.calls(), ['--version', 'status --format json', 'status']);
+
+  const unknown = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"unexpected":true}';; esac`);
+  assert.equal(inspectClient('cursor', unknown.env).loggedIn, null);
+
+  const interrupted = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; *) kill -TERM $$;; esac`);
+  assert.equal(inspectClient('cursor', interrupted.env).loggedIn, null);
 });
 
 // Codex's own config reader decides which MCP servers a session starts, so this runs the installed Codex against a
