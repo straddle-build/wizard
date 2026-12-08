@@ -1,6 +1,5 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import type * as SQLite from 'node:sqlite';
+import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
 
 // Recorded from native client events: the Claude Code hook, or the Codex session log the Wizard follows.
@@ -77,20 +76,6 @@ function isObservedEvent(value: unknown): value is ObservedEvent {
   const marker = field(value, 'marker');
   const markerKind = text(field(marker, 'kind'));
   return markerKind !== undefined && Object.hasOwn(MARKER_KINDS, markerKind) && strings(marker, ['skill'], ['step', 'status', 'reason', 'report']);
-}
-
-// Reserve a SQLite writer lock while checking and appending JSONL. The OS releases it
-// when a hook exits, even after a crash. Never unlink the shared lock inode.
-const require = createRequire(import.meta.url);
-function withFileLock<T>(path: string, fn: () => T): T {
-  const { DatabaseSync } = require('node:sqlite') as typeof SQLite;
-  const db = new DatabaseSync(`${path}.sqlite`);
-  try {
-    db.exec('PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE');
-    return fn();
-  } finally {
-    db.close();
-  }
 }
 
 function parseEvents(content: string): { events: ObservedEvent[]; skipped: number } {

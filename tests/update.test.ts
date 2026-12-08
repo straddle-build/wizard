@@ -279,3 +279,20 @@ test('update strips terminal controls from its plugin plan without changing it',
   assert.doesNotMatch(r.stdout, /\x1b/);
   assert.equal(recorded(cache).version, '0.1.2');
 });
+
+test('update validates edited.version before moving edited copies aside so traversal strings never escape editedDir', async () => {
+  const cache = tempDir('cache-traversal');
+  await wizard(['skill', 'list', '--yes'], OLD, cache);
+  const record = recorded(cache);
+  writeFileSync(join(wizardCache(cache), 'release.json'), JSON.stringify({ ...record, version: '../../escaped' }));
+  appendFileSync(plan(cache), '\nLocal edit\n');
+
+  const r = await wizard(['update', '--yes'], NEW, cache);
+
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const kept = keptCopies(cache);
+  assert.equal(kept.length, 1);
+  assert.match(kept[0]!, /^plugin-unknown-\d{4}-\d\d-\d\dT/);
+  assert.equal(existsSync(join(cache, 'escaped')), false);
+  assert.equal(recorded(cache).version, '0.1.2');
+});

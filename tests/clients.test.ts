@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { Server } from 'node:http';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { CLIENT_NAMES, codexMcpOff, inspectClient, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
-import { SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
+import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
+import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
+import { readObservedEvents } from '../src/events.ts';
+import { ROOT, SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
 
 const PROGRAM_LINE = 'Straddle Wizard program: straddle-plan → straddle-integrate. Start at straddle-plan.';
 const CONTEXT = `${PROGRAM_LINE}\nRepository context confirmed in the Straddle Wizard: language TypeScript (detected); framework Next.js (detected).`;
@@ -54,7 +57,7 @@ test('Manual never starts a client process', () => {
   assert.deepEqual(fake.calls(), []);
   // The fakes do record a real call, so the empty log above means no client ran.
   inspectClient('cursor', fake.env);
-  assert.deepEqual(fake.calls(), ['cursor-agent --version', 'cursor-agent status']);
+  assert.deepEqual(fake.calls(), ['cursor-agent --version', 'cursor-agent status --format json']);
 });
 
 test('Cursor: login from `cursor-agent status`, a local plugin copy checked against the bundle, and straddle-api claimed only from a file that declares it, matched by name suffix', () => {
@@ -80,6 +83,50 @@ test('Cursor: login from `cursor-agent status`, a local plugin copy checked agai
   assert.deepEqual(bare.plugin, { state: 'unverified', version: null, verified: false });
   // An empty Cursor home: cursor-agent being installed is no evidence of a Straddle server.
   assert.match(bare.apiMcp, /^not detected: no straddle-api/);
+});
+
+test('Cursor manual install instructs importing the GitHub skills repo as a team marketplace, never the local bundle path', () => {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+  const state = inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, check.bundle);
+  const plan = installPlan(state, check.bundle);
+  assert.equal(plan.kind, 'manual');
+  if (plan.kind !== 'manual') return;
+  assert.ok(plan.steps.some((step) => step.includes('https://github.com/straddle-build/skills')), plan.steps.join('\n'));
+  assert.equal(plan.steps.some((step) => step.includes(check.bundle.path)), false, plan.steps.join('\n'));
+});
+
+test('Cursor login detection parses structured JSON status, falls back to plain status on unsupported flags, and reports null on unknown or failed status', () => {
+  const scriptEnv = (body: string) => {
+    const dir = tempDir('cursor-status');
+    const log = join(dir, 'calls.log');
+    writeFileSync(join(dir, 'cursor-agent'), `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`);
+    chmodSync(join(dir, 'cursor-agent'), 0o755);
+    return {
+      env: { HOME: dir, PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') },
+      calls: () => readFileSync(log, 'utf8').trim().split('\n'),
+    };
+  };
+
+  const authed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated","isAuthenticated":true}';; esac`);
+  assert.equal(inspectClient('cursor', authed.env).loggedIn, true);
+  assert.deepEqual(authed.calls(), ['--version', 'status --format json']);
+
+  const unauthed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"unauthenticated","isAuthenticated":false}';; esac`);
+  assert.equal(inspectClient('cursor', unauthed.env).loggedIn, false);
+
+  const statusOnly = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated"}';; esac`);
+  assert.equal(inspectClient('cursor', statusOnly.env).loggedIn, true);
+
+  const legacy = scriptEnv(`case "$*" in --version) echo 2025.01.01;; "status --format json") echo "error: unknown option '--format'" >&2; exit 2;; status) echo "✓ Logged in as dev@example.com";; esac`);
+  assert.equal(inspectClient('cursor', legacy.env).loggedIn, true);
+  assert.deepEqual(legacy.calls(), ['--version', 'status --format json', 'status']);
+
+  const unknown = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"unexpected":true}';; esac`);
+  assert.equal(inspectClient('cursor', unknown.env).loggedIn, null);
+
+  const interrupted = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; *) kill -TERM $$;; esac`);
+  assert.equal(inspectClient('cursor', interrupted.env).loggedIn, null);
 });
 
 // Codex's own config reader decides which MCP servers a session starts, so this runs the installed Codex against a
@@ -118,4 +165,101 @@ test('the Codex review also turns off the MCP servers the installed Straddle plu
   const off = codexMcpOff(repo, env);
   assert.ok(off.ok, off.ok ? '' : off.reason);
   assert.deepEqual(codexServers(repo, env, off.config), [['straddle-api', false], ['straddle-docs', false]]);
+});
+
+test('checklistPage returns 500 text/plain when render throws and recovers on subsequent requests', async () => {
+  let fail = true;
+  const page = await checklistPage(() => {
+    if (fail) throw new Error('transient read error');
+    return 'Step 1 <ok>';
+  });
+  assert.ok(page);
+  try {
+    const failed = await fetch(page.url);
+    assert.equal(failed.status, 500);
+    assert.match(failed.headers.get('content-type') ?? '', /^text\/plain/);
+
+    fail = false;
+    const ok = await fetch(page.url);
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-type') ?? '', /^text\/html/);
+    assert.match(await ok.text(), /Step 1 &lt;ok&gt;/);
+  } finally {
+    page.close();
+  }
+});
+
+test('checklistPage resolves null on bind failure instead of crashing the process', async () => {
+  const originalListen = Server.prototype.listen;
+  Server.prototype.listen = function (this: Server) {
+    queueMicrotask(() => this.emit('error', Object.assign(new Error('listen EPERM 127.0.0.1'), { code: 'EPERM' })));
+    return this;
+  };
+  try {
+    const page = await checklistPage(() => 'ok');
+    assert.equal(page, null);
+  } finally {
+    Server.prototype.listen = originalListen;
+  }
+});
+
+test('findRollout normalizes backslash separators and reads only the first line of large rollouts', () => {
+  const codexHome = tempDir('codex-rollouts');
+  const repo = tempDir('codex-repo');
+  const sessions = join(codexHome, 'sessions');
+  mkdirSync(sessions, { recursive: true });
+  const since = Date.now() - 10_000;
+  const meta = JSON.stringify({
+    type: 'session_meta',
+    timestamp: new Date(since + 1000).toISOString(),
+    payload: { id: 'sess-large', cwd: repo, timestamp: new Date(since + 1000).toISOString(), base_instructions: { text: 'x'.repeat(270_000) } },
+  });
+  const largeFile = join(sessions, 'rollout-large-sess-large.jsonl');
+  const fd = openSync(largeFile, 'w');
+  try {
+    writeSync(fd, `${meta}\r\n`);
+    // Exceeds V8's max string length so reading the full file as UTF-8 would throw.
+    ftruncateSync(fd, 600 * 1024 * 1024);
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(findRollout({ CODEX_HOME: codexHome }, repo, since, null), largeFile);
+
+  const winHome = tempDir('codex-win-rollouts');
+  const winSessions = join(winHome, 'sessions');
+  mkdirSync(winSessions, { recursive: true });
+  const winFile = join(winSessions, '2026\\12\\08\\rollout-2026-12-08-win123.jsonl');
+  writeFileSync(winFile, `${JSON.stringify({ type: 'session_meta', payload: { id: 'win123', cwd: repo, timestamp: new Date(since + 2000).toISOString() } })}\n`);
+  assert.equal(findRollout({ CODEX_HOME: winHome }, repo, since, 'win123'), winFile);
+  assert.equal(findRollout({ CODEX_HOME: winHome }, repo, since, null), winFile);
+});
+
+test('followCodex flushes trailing partial line on stop and unrefs its polling timer', () => {
+  const codexHome = tempDir('codex-follow');
+  const repo = tempDir('codex-follow-repo');
+  const sessions = join(codexHome, 'sessions');
+  mkdirSync(sessions, { recursive: true });
+  const eventsFile = join(tempDir('codex-events'), 'events.jsonl');
+  const since = Date.now() - 10_000;
+  const rolloutFile = join(sessions, 'rollout-2026-12-08-partial1.jsonl');
+  const meta = JSON.stringify({ type: 'session_meta', timestamp: new Date(since + 1000).toISOString(), payload: { id: 'partial1', cwd: repo, timestamp: new Date(since + 1000).toISOString() } });
+  const trailing = JSON.stringify({
+    type: 'response_item',
+    timestamp: new Date(since + 2000).toISOString(),
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready"}' }] },
+  });
+  writeFileSync(rolloutFile, `${meta}\n${trailing}`);
+
+  const state = followCodex({ CODEX_HOME: codexHome }, repo, eventsFile, since, null).stop();
+  assert.equal(state.session, 'partial1');
+  assert.equal(state.text.length, 1);
+  const events = readObservedEvents(eventsFile).events;
+  assert.ok(events.some((e) => e.kind === 'marker' && e.marker.kind === 'handoff' && e.marker.skill === 'straddle-setup'), JSON.stringify(events));
+
+  const child = spawnSync(
+    process.execPath,
+    ['-e', `import { followCodex } from ${JSON.stringify(join(ROOT, 'src', 'codex.ts'))}; followCodex({ CODEX_HOME: ${JSON.stringify(codexHome)} }, ${JSON.stringify(repo)}, ${JSON.stringify(eventsFile)}, ${since}, null);`],
+    { encoding: 'utf8', timeout: 5_000 },
+  );
+  assert.equal(child.status, 0, child.stderr || String(child.error));
 });

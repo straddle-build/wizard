@@ -13,6 +13,7 @@ export const API_MCP_URL = 'https://mcp.straddle.com/mcp';
 export const DOCS_MCP_URL = 'https://mcp.straddle.com/docs';
 export const CONNECT_MCP_GUIDE = 'https://straddle-build-straddle-openapi.apidocumentation.com/connect-mcp';
 const PLUGIN_ID = 'straddle@straddle';
+const SKILLS_REPOSITORY_URL = 'https://github.com/straddle-build/skills';
 const NATIVE_TIMEOUT_MS = 60_000;
 
 // How the Wizard learns what happens inside a session: Claude Code hooks, the Codex session log, or nothing for Cursor.
@@ -61,7 +62,7 @@ export function runCommands(commands: readonly Command[], env: NodeJS.ProcessEnv
 }
 
 // `verified`: every copy the client reports loading the plugin from has exactly the content of the Wizard's bundle.
-export interface PluginState { state: 'installed' | 'missing' | 'unverified'; version: string | null; verified: boolean }
+export interface PluginState { state: 'installed' | 'disabled' | 'missing' | 'unverified'; version: string | null; verified: boolean }
 
 export interface ClientState {
   name: ClientName;
@@ -83,8 +84,10 @@ function claudeMarketplacePath(env: NodeJS.ProcessEnv): string | null {
 function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<string | null>, bundle: Bundle | null): PluginState {
   if (!listed) return { state: 'unverified', version: null, verified: false };
   if (!entry) return { state: 'missing', version: null, verified: false };
+  const version = text(field(entry, 'version')) ?? null;
+  if (field(entry, 'enabled') === false) return { state: 'disabled', version, verified: false };
   const paths = loadedFrom.filter((p) => p !== null);
-  return { state: 'installed', version: text(field(entry, 'version')) ?? null, verified: bundle !== null && paths.length > 0 && paths.every((p) => matchesBundle(p, bundle)) };
+  return { state: 'installed', version, verified: bundle !== null && paths.length > 0 && paths.every((p) => matchesBundle(p, bundle)) };
 }
 
 function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
@@ -93,17 +96,20 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
   const listed = parseJson(native('claude', ['plugin', 'list', '--json'], env).stdout);
   const entry = Array.isArray(listed) ? listed.find((p) => field(p, 'id') === PLUGIN_ID) : undefined;
   const marketplacePath = claudeMarketplacePath(env);
+  // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
+  const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, text(field(entry, 'installPath')) ?? null], bundle);
   return {
     name: 'claude',
     label: CLIENT_LABEL.claude,
     version,
     loggedIn: typeof loggedIn === 'boolean' ? loggedIn : null,
-    // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
-    plugin: pluginState(Array.isArray(listed), entry, [marketplacePath, text(field(entry, 'installPath')) ?? null], bundle),
+    plugin,
     marketplacePath,
-    apiMcp: entry
+    apiMcp: plugin.state === 'installed'
       ? 'declared by the Straddle plugin; Claude Code sends STRADDLE_API_KEY from the environment it starts in'
-      : 'not declared (install the plugin, or `wizard mcp add --client claude`)',
+      : plugin.state === 'disabled'
+        ? 'Straddle plugin is installed but disabled (enable it, or run `wizard install --client claude` or `wizard mcp add --client claude`)'
+        : 'not declared (install the plugin, or `wizard mcp add --client claude`)',
   };
 }
 
@@ -124,7 +130,7 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     name: 'codex',
     label: CLIENT_LABEL.codex,
     version,
-    loggedIn: login.status === 0,
+    loggedIn: login.status === null ? null : login.status === 0,
     plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
     marketplacePath: text(field(market, 'root')) ?? null,
     apiMcp: bearer
@@ -141,8 +147,37 @@ export const isStraddleServer = (name: string, server: 'straddle-api' | 'straddl
 // cursor-agent has no plugin list, and `cursor-agent mcp list` doesn't show plugin servers, so the Wizard reads the
 // files Cursor loads: local plugin copies in ~/.cursor/plugins/local and servers in ~/.cursor/mcp.json.
 // It reads user-level files only; a project's .cursor/mcp.json isn't read.
+function parseCursorJson(parsed: unknown): boolean | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const isAuth = field(parsed, 'isAuthenticated');
+  if (typeof isAuth === 'boolean') return isAuth;
+  const status = text(field(parsed, 'status'));
+  if (status === 'authenticated') return true;
+  if (status === 'unauthenticated') return false;
+  return null;
+}
+
+function parseCursorLogin(stdout: string): boolean | null {
+  const parsed = parseJson(stdout);
+  if (parsed && typeof parsed === 'object') return parseCursorJson(parsed);
+  if (/Logged in as /.test(stdout)) return true;
+  if (/\bnot logged in\b|\bunauthenticated\b/i.test(stdout)) return false;
+  return null;
+}
+
+function cursorLoggedIn(env: NodeJS.ProcessEnv): boolean | null {
+  const structured = native('cursor-agent', ['status', '--format', 'json'], env);
+  if (structured.status === null) return null;
+  if (structured.status === 0) return parseCursorLogin(structured.stdout);
+  const fromJson = parseCursorJson(parseJson(structured.stdout));
+  if (fromJson !== null) return fromJson;
+  const plain = native('cursor-agent', ['status'], env);
+  if (plain.status === null) return null;
+  return parseCursorLogin(plain.stdout);
+}
+
 function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: Bundle | null): ClientState {
-  const status = version === null ? null : native('cursor-agent', ['status'], env);
+  const loggedIn = version === null ? null : cursorLoggedIn(env);
   const home = join(env.HOME || homedir(), '.cursor');
   const read = (path: string) => (existsSync(path) ? parseJson(readFileSync(path, 'utf8')) : null);
   const manifest = (dir: string) => read(join(dir, '.cursor-plugin', 'plugin.json'));
@@ -159,8 +194,7 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
     name: 'cursor',
     label: CLIENT_LABEL.cursor,
     version,
-    loggedIn: status === null ? null : /Logged in as /.test(status.stdout),
-    // A copy in plugins/local is the only install the Wizard can see; team-marketplace installs stay unverified.
+    loggedIn,
     plugin: copies.length
       ? { state: 'installed', version: text(field(manifest(copies[0]!), 'version')) ?? null, verified: bundle !== null && copies.every((d) => matchesBundle(d, bundle)) }
       : { state: 'unverified', version: null, verified: false },
@@ -186,14 +220,14 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
 
 export type ConfigPlan = { kind: 'commands'; commands: Command[]; note: string } | { kind: 'manual'; steps: string[] } | { kind: 'nothing'; note: string };
 
-const cursorPluginSteps = (bundle: Bundle | null) => [
+const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
-  `Import ${bundle ? bundle.path : 'the straddle-build/skills repository'} as a team marketplace and install the "straddle" plugin.`,
+  `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the "straddle" plugin.`,
   'Enter your Straddle API key when Cursor asks for STRADDLE_API_KEY. Never paste it into the Wizard.',
 ];
 
 export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
-  if (state.name === 'cursor') return { kind: 'manual', steps: cursorPluginSteps(bundle) };
+  if (state.name === 'cursor') return { kind: 'manual', steps: [...CURSOR_PLUGIN_STEPS] };
   // A "straddle" marketplace registered from another place is the developer's; the Wizard never replaces it.
   const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
   if (state.marketplacePath && real(state.marketplacePath) !== real(bundle.path)) {
