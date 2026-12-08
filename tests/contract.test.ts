@@ -6,9 +6,12 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { API_MCP_URL, DOCS_MCP_URL } from '../src/clients.ts';
+import { PLAN_LABELS, RECORDED_IDS } from '../src/journey.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
-import { cells, markdown } from '../src/tui.ts';
+import { parseReport } from '../src/review.ts';
+import { cells, markdown, tableCells } from '../src/tui.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
 const skillFile = (path: string) => readFileSync(join(SKILLS_SOURCE, 'skills', path), 'utf8');
@@ -116,6 +119,106 @@ test('every report and plan template in the skills renders within the terminal w
       for (const color of [false, true]) {
         for (const line of markdown({ width, color }, text).split('\n')) assert.ok(cells(line) <= width, `${file} at ${width}: ${line}`);
       }
+    }
+  }
+});
+
+test('Wizard MCP URLs match mcp.json and .codex-plugin/plugin.json in the skills release', () => {
+  for (const rel of ['mcp.json', join('.codex-plugin', 'plugin.json')]) {
+    const manifest = JSON.parse(readFileSync(join(SKILLS_SOURCE, rel), 'utf8')) as {
+      mcpServers?: Record<string, { url?: string }>;
+    };
+    assert.equal(manifest.mcpServers?.['straddle-api']?.url, API_MCP_URL, `${rel}: straddle-api URL`);
+    assert.equal(manifest.mcpServers?.['straddle-docs']?.url, DOCS_MCP_URL, `${rel}: straddle-docs URL`);
+  }
+});
+
+test('parseReport accepts every status alternative of the straddle-payment-review report template and rejects mismatched handoffs', () => {
+  const doc = skillFile('straddle-payment-review/steps/03-report.md');
+  const begin = doc.split('\n').find((l) => l.startsWith('STRADDLE_REPORT_BEGIN '));
+  const end = doc.split('\n').find((l) => l.startsWith('STRADDLE_REPORT_END '));
+  const handoff = doc.split('\n').find((l) => l.startsWith('STRADDLE_HANDOFF '));
+  const template = /^```markdown\n(# Straddle payment review\n[\s\S]*?)^```/m.exec(doc)?.[1];
+  assert.ok(begin && end && handoff && template, 'payment review step 3 has BEGIN, END, HANDOFF, and report template');
+
+  const hash = 'a'.repeat(64);
+  const codeHash = 'b'.repeat(64);
+  const statusLine = /^Status: (.*)$/m.exec(template)?.[1];
+  assert.ok(statusLine, 'payment review template has Status line');
+  const alternatives = statusLine.split(' | ');
+  assert.deepEqual(alternatives.map((s) => s.split(' (')[0]), ['clean', 'findings', 'incomplete']);
+
+  for (const alt of alternatives) {
+    const word = alt.split(' (')[0]!;
+    const statusValue = alt.replace('<reason>', 'scope unavailable');
+    const body = template
+      .replace(/^Status: .*$/m, `Status: ${statusValue}`)
+      .replace(/^Plan hash: .*$/m, `Plan hash: ${hash}`)
+      .replace(/^Code hash: .*$/m, `Code hash: ${word === 'incomplete' ? 'none' : codeHash}`)
+      .trimEnd();
+    const handoffLine = handoff
+      .replace('<clean|findings|incomplete>', word)
+      .replace('<one-paragraph summary>', 'summary');
+    const parsed = parseReport([begin, body, end, '', handoffLine].join('\n'));
+    assert.equal(parsed.ok, true, `${word}: ${parsed.ok ? '' : parsed.reason}`);
+    assert.equal(parsed.status, word);
+    assert.equal(parsed.planHash, hash);
+    assert.equal(parsed.codeHash, word === 'incomplete' ? null : codeHash);
+
+    const wrongWord = word === 'clean' ? 'findings' : 'clean';
+    const mismatched = parseReport([begin, body, end, '', handoffLine.replace(`"status":"${word}"`, `"status":"${wrongWord}"`)].join('\n'));
+    assert.equal(mismatched.ok, false, `mismatched handoff for ${word} must be rejected`);
+  }
+});
+
+test('PLAN_LABELS match the Decisions table labels in straddle-plan/references/plan-template.md', () => {
+  const lines = skillFile('straddle-plan/references/plan-template.md').split('\n');
+  const start = lines.findIndex((l) => l.trim() === '## Decisions');
+  assert.ok(start >= 0, 'plan-template.md has a ## Decisions section');
+  const end = lines.findIndex((l, i) => i > start && /^#{1,2} /.test(l));
+  const tableLines = lines.slice(start + 1, end < 0 ? undefined : end).filter((l) => l.trim().startsWith('|'));
+  assert.ok(tableLines.length >= 3, 'Decisions section contains a markdown table');
+
+  const headers = tableCells(tableLines[0]!)!;
+  const decisionIndex = headers.indexOf('Decision');
+  const answerIndex = headers.indexOf('Answer');
+  assert.ok(decisionIndex >= 0 && answerIndex >= 0, 'Decisions table has Decision and Answer columns');
+
+  const decisions = new Set(
+    tableLines.slice(1).map(tableCells).filter((row): row is string[] => row !== null)
+      .map((row) => (row[decisionIndex] ?? '').toLowerCase()),
+  );
+  for (const label of Object.values(PLAN_LABELS)) {
+    assert.ok(decisions.has(label.toLowerCase()), `plan-template.md Decisions table is missing "${label}"`);
+  }
+});
+
+test('RECORDED_IDS match the files, headings, and table columns in the Integrate and Test report templates', () => {
+  const sources: Record<string, { step: string; h1: string }> = {
+    'straddle-integration-report.md': { step: 'straddle-integrate/steps/07-handoff.md', h1: '# Straddle integration report' },
+    'straddle-test-evidence.md': { step: 'straddle-test/steps/06-evidence.md', h1: '# Straddle test evidence' },
+  };
+  for (const [file, heading, nameCol, originCol] of RECORDED_IDS) {
+    const source = sources[file];
+    assert.ok(source, `no template source mapped for ${file}`);
+    const doc = skillFile(source.step);
+    assert.ok(doc.includes(file), `${source.step} names ${file}`);
+    const template = [...doc.matchAll(/^```markdown\n([\s\S]*?)^```/gm)]
+      .map((m) => m[1]!)
+      .find((block) => block.startsWith(source.h1));
+    assert.ok(template, `${source.step} has a ${source.h1} template`);
+
+    const lines = template.split('\n');
+    const start = lines.findIndex((l) => /^#{2,6} /.test(l.trim()) && l.trim().replace(/^#+ +/, '').toLowerCase().startsWith(heading.toLowerCase()));
+    assert.ok(start >= 0, `${source.step} template has heading "${heading}"`);
+    const level = /^#+/.exec(lines[start]!.trim())![0].length;
+    const closeRe = new RegExp(`^#{1,${level}} `);
+    const end = lines.findIndex((l, i) => i > start && closeRe.test(l));
+    const headerLine = lines.slice(start + 1, end < 0 ? undefined : end).find((l) => l.trim().startsWith('|'));
+    assert.ok(headerLine, `${source.step} "${heading}" has a table header row`);
+    const cols = tableCells(headerLine)!;
+    for (const expected of [nameCol, 'ID', originCol]) {
+      assert.ok(cols.includes(expected), `${source.step} "${heading}" table is missing column "${expected}" (found: ${cols.join(', ')})`);
     }
   }
 });
