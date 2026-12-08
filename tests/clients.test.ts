@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
 import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
-import { SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
+import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
+import { readObservedEvents } from '../src/events.ts';
+import { ROOT, SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
 
 const PROGRAM_LINE = 'Straddle Wizard program: straddle-plan → straddle-integrate. Start at straddle-plan.';
 const CONTEXT = `${PROGRAM_LINE}\nRepository context confirmed in the Straddle Wizard: language TypeScript (detected); framework Next.js (detected).`;
@@ -162,4 +165,101 @@ test('the Codex review also turns off the MCP servers the installed Straddle plu
   const off = codexMcpOff(repo, env);
   assert.ok(off.ok, off.ok ? '' : off.reason);
   assert.deepEqual(codexServers(repo, env, off.config), [['straddle-api', false], ['straddle-docs', false]]);
+});
+
+test('checklistPage returns 500 text/plain when render throws and recovers on subsequent requests', async () => {
+  let fail = true;
+  const page = await checklistPage(() => {
+    if (fail) throw new Error('transient read error');
+    return 'Step 1 <ok>';
+  });
+  assert.ok(page);
+  try {
+    const failed = await fetch(page.url);
+    assert.equal(failed.status, 500);
+    assert.match(failed.headers.get('content-type') ?? '', /^text\/plain/);
+
+    fail = false;
+    const ok = await fetch(page.url);
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-type') ?? '', /^text\/html/);
+    assert.match(await ok.text(), /Step 1 &lt;ok&gt;/);
+  } finally {
+    page.close();
+  }
+});
+
+test('checklistPage resolves null on bind failure instead of crashing the process', async () => {
+  const originalListen = Server.prototype.listen;
+  Server.prototype.listen = function (this: Server) {
+    queueMicrotask(() => this.emit('error', Object.assign(new Error('listen EPERM 127.0.0.1'), { code: 'EPERM' })));
+    return this;
+  };
+  try {
+    const page = await checklistPage(() => 'ok');
+    assert.equal(page, null);
+  } finally {
+    Server.prototype.listen = originalListen;
+  }
+});
+
+test('findRollout normalizes backslash separators and reads only the first line of large rollouts', () => {
+  const codexHome = tempDir('codex-rollouts');
+  const repo = tempDir('codex-repo');
+  const sessions = join(codexHome, 'sessions');
+  mkdirSync(sessions, { recursive: true });
+  const since = Date.now() - 10_000;
+  const meta = JSON.stringify({
+    type: 'session_meta',
+    timestamp: new Date(since + 1000).toISOString(),
+    payload: { id: 'sess-large', cwd: repo, timestamp: new Date(since + 1000).toISOString(), pad: 'x'.repeat(5000) },
+  });
+  const largeFile = join(sessions, 'rollout-large-sess-large.jsonl');
+  const fd = openSync(largeFile, 'w');
+  try {
+    writeSync(fd, `${meta}\r\n`);
+    // Exceeds V8's max string length so reading the full file as UTF-8 would throw.
+    ftruncateSync(fd, 600 * 1024 * 1024);
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(findRollout({ CODEX_HOME: codexHome }, repo, since, null), largeFile);
+
+  const winHome = tempDir('codex-win-rollouts');
+  const winSessions = join(winHome, 'sessions');
+  mkdirSync(winSessions, { recursive: true });
+  const winFile = join(winSessions, '2026\\12\\08\\rollout-2026-12-08-win123.jsonl');
+  writeFileSync(winFile, `${JSON.stringify({ type: 'session_meta', payload: { id: 'win123', cwd: repo, timestamp: new Date(since + 2000).toISOString() } })}\n`);
+  assert.equal(findRollout({ CODEX_HOME: winHome }, repo, since, 'win123'), winFile);
+  assert.equal(findRollout({ CODEX_HOME: winHome }, repo, since, null), winFile);
+});
+
+test('followCodex flushes trailing partial line on stop and unrefs its polling timer', () => {
+  const codexHome = tempDir('codex-follow');
+  const repo = tempDir('codex-follow-repo');
+  const sessions = join(codexHome, 'sessions');
+  mkdirSync(sessions, { recursive: true });
+  const eventsFile = join(tempDir('codex-events'), 'events.jsonl');
+  const since = Date.now() - 10_000;
+  const rolloutFile = join(sessions, 'rollout-2026-12-08-partial1.jsonl');
+  const meta = JSON.stringify({ type: 'session_meta', timestamp: new Date(since + 1000).toISOString(), payload: { id: 'partial1', cwd: repo, timestamp: new Date(since + 1000).toISOString() } });
+  const trailing = JSON.stringify({
+    type: 'response_item',
+    timestamp: new Date(since + 2000).toISOString(),
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready"}' }] },
+  });
+  writeFileSync(rolloutFile, `${meta}\n${trailing}`);
+
+  const state = followCodex({ CODEX_HOME: codexHome }, repo, eventsFile, since, null).stop();
+  assert.equal(state.session, 'partial1');
+  assert.equal(state.text.length, 1);
+  const events = readObservedEvents(eventsFile).events;
+  assert.ok(events.some((e) => e.kind === 'marker' && e.marker.kind === 'handoff' && e.marker.skill === 'straddle-setup'), JSON.stringify(events));
+
+  const child = spawnSync(
+    process.execPath,
+    ['-e', `import { followCodex } from ${JSON.stringify(join(ROOT, 'src', 'codex.ts'))}; followCodex({ CODEX_HOME: ${JSON.stringify(codexHome)} }, ${JSON.stringify(repo)}, ${JSON.stringify(eventsFile)}, ${since}, null);`],
+    { encoding: 'utf8', timeout: 5_000 },
+  );
+  assert.equal(child.status, 0, child.stderr || String(child.error));
 });
