@@ -51,8 +51,10 @@ interface SessionLog { steps: Step[]; unavailable: Unavailable[] }
 // followed only by an info string with no backtick (CommonMark's rule), so ```` ```shell ```` opens a fence while
 // ```` ```value``` ```` closed on its own line is a value, on the label's line or the next, LF or CRLF.
 const FENCE_OPENER = /`{3,}[^`\r\n]*\r?(?:\n|$)/y;
-const SECRET_KEYWORD = /api[_ -]?key|secret|token|password|paykey|signature|authorization/i;
-const LABEL = /(account|routing)(?: (?:number|num|no))?[\w-]*|(?:api[_ -]?key|secret|token|password|paykey|signature|authorization)[\w-]*/gi;
+const PII_KEYWORD = /(?<![A-Za-z])(?:ssn|ein)(?![A-Za-z])|tax[_ -]?id/i;
+const SECRET_KEYWORD = /api[_ -]?key|secret|token|password|paykey|signature|authorization|(?<![A-Za-z])(?:ssn|ein)(?![A-Za-z])|tax[_ -]?id/i;
+const LABEL = /(account|routing)(?: (?:number|num|no))?[\w-]*|(?:api[_ -]?key|secret|token|password|paykey|signature|authorization)[\w-]*|(?<![A-Za-z])(?:ssn|ein)(?:(?![A-Za-z])[\w-]*)?|tax[_ -]?id[\w-]*/gi;
+const AUTH_SCHEME = /\b(Bearer|Basic)[ \t]+/gi;
 const STRAY = ',;}\\"\'`';
 const isWordChar = (c: string | undefined) => c !== undefined && !/\s/.test(c) && !STRAY.includes(c);
 
@@ -137,7 +139,7 @@ function redactNamed(text: string): string {
     // Under an account or routing label a value of 4 or more digits is an account or routing number, so the 4-digit
     // minimum of that rule still applies when the label also holds a secret keyword (`account_secret=4729`), with
     // punctuation after the digits too (`4729.`). A word character after them (`4729a`) isn't a number, as in that rule.
-    const numeric = m[1] !== undefined && /^\d{4,}(?!\w)/.test(content);
+    const numeric = (m[1] !== undefined || PII_KEYWORD.test(m[0])) && /^\d{4,}(?!\w)/.test(content);
     if ((end - start - open - (first?.close ?? 0) < 6 && !numeric) || content === '[redacted]') continue;
     const keepQuotes = quotedLabel && close > 0 && /["']$/.test(text.slice(start, start + open));
     out += text.slice(copied, start) + (keepQuotes ? `${text.slice(start, start + open)}[redacted]${text.slice(end - close, end)}` : '[redacted]');
@@ -147,20 +149,56 @@ function redactNamed(text: string): string {
   return out + text.slice(copied);
 }
 
+function redactAuthSchemes(text: string): string {
+  let out = '';
+  let copied = 0;
+  AUTH_SCHEME.lastIndex = 0;
+  for (let m; (m = AUTH_SCHEME.exec(text)); ) {
+    const p = m.index + m[0].length;
+    if (text.startsWith('[redacted]', p)) continue;
+    let k = 0;
+    while (text[p + k] === '\\') k++;
+    const q = text[p + k];
+    if (q === '"' || q === "'" || (k === 0 && q === '`')) {
+      const part = delimited(text, p, false);
+      const next = part ? text[p + part.open] : undefined;
+      if (part && next !== undefined && next !== q && !/[\s,;\])}+?:]/.test(next)) {
+        const inner = text.slice(p + part.open, part.end - part.close);
+        if (inner && inner !== '[redacted]') {
+          out += text.slice(copied, p) + `${text.slice(p, p + part.open)}[redacted]${text.slice(part.end - part.close, part.end)}`;
+          copied = part.end;
+          AUTH_SCHEME.lastIndex = part.end;
+        }
+      }
+      continue;
+    }
+    let end = p;
+    while (end < text.length && !/[\s"'`\\]/.test(text[end]!)) end++;
+    if (end > p) {
+      out += text.slice(copied, p) + '[redacted]';
+      copied = end;
+      AUTH_SCHEME.lastIndex = end;
+    }
+  }
+  return out + text.slice(copied);
+}
+
 const SECRETS: [RegExp, string][] = [
   [/\b(?:sk|pk|rk|whsec)_[A-Za-z0-9_-]{6,}/g, '[redacted]'],
-  [/\b(Bearer|Basic)\s+(?!\[redacted\])[^\s"'`\\]+/gi, '$1 [redacted]'],
+  [/\bpk\d+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, '[redacted]'],
 ];
 const AFTER_NAMED: [RegExp, string][] = [
+  [/(?<![\w.:/-])\d{3}-\d{2}-\d{4}(?![\w/-])/g, '[redacted]'],
   [/(?<![\w.:/-])\d{8,17}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '[redacted]'],
   [/(?<![\w+=])(?=[\w+=]*\d)(?=[\w+=]*[A-Za-z])[A-Za-z0-9+_=]{32,}/g, '[redacted]'],
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
+  [/\b[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[\w.-]+(?=[\\/]|$|\b)/gi, '~'],
 ];
 
 function redact(raw: string): string {
   const apply = (s: string, rules: [RegExp, string][]) => rules.reduce((t, [pattern, to]) => t.replace(pattern, to), s);
-  return apply(redactNamed(apply(raw, SECRETS)), AFTER_NAMED);
+  return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
 }
 
 // Long outputs and inputs stop at 2000 characters, always after redaction, so a clip never splits a secret past its rule.
@@ -187,7 +225,14 @@ function toolInput(input: unknown): string {
 }
 
 // Shiki ids for the files the Wizard writes and edits; anything else renders as plain text.
-const LANG: Record<string, string> = { ts: 'ts', tsx: 'tsx', js: 'js', jsx: 'jsx', mjs: 'js', json: 'json', md: 'md', css: 'css', html: 'html', yaml: 'yaml', yml: 'yaml', sh: 'bash', py: 'python', rb: 'ruby', go: 'go' };
+const LANG: Record<string, string> = {
+  ts: 'ts', tsx: 'tsx', mts: 'ts', cts: 'ts',
+  js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js',
+  json: 'json', md: 'md', css: 'css', html: 'html',
+  yaml: 'yaml', yml: 'yaml', toml: 'toml',
+  sh: 'bash', py: 'python', rb: 'ruby', go: 'go',
+  cs: 'csharp', rs: 'rust', java: 'java', sql: 'sql',
+};
 
 // Northwind's block(): Bash shows `$ command` over its output in a terminal frame; Edit's old and new lines become a
 // diff in the file's language; Write shows the file; any other call shows its result, as JSON when it reads as JSON.
@@ -196,10 +241,14 @@ function toolBlock(name: string, input: unknown, result: string): CodeBlock | nu
   const s = (k: string) => text(field(input, k)) ?? '';
   const words = field(input, 'command');
   const command = Array.isArray(words) ? words.join(' ') : s('command');
+  const cmdWords = field(input, 'cmd');
+  const cmd = Array.isArray(cmdWords) ? cmdWords.join(' ') : s('cmd');
+  const shellCommand = name === 'exec_command' ? (cmd || command) : command;
   const target = s('file_path');
-  const lang = LANG[target.split('.').pop() ?? ''] ?? 'txt';
+  const ext = target.includes('.') ? target.split('.').pop()!.toLowerCase() : '';
+  const lang = (Object.hasOwn(LANG, ext) ? LANG[ext] : undefined) ?? 'txt';
   const block: CodeBlock | null =
-    name === 'Bash' || (name === 'shell' && command) ? { code: `$ ${command}\n${result}`, language: 'shellsession', props: { frame: 'terminal' } }
+    name === 'Bash' || ((name === 'shell' || name === 'exec_command') && shellCommand) ? { code: `$ ${shellCommand}\n${result}`, language: 'shellsession', props: { frame: 'terminal' } }
     : name === 'Edit' ? { code: `${s('old_string').replace(/^/gm, '- ')}\n${s('new_string').replace(/^/gm, '+ ')}`, language: 'diff', meta: `lang="${lang}"`, props: { frame: 'code', title: target } }
     : name === 'Write' ? { code: s('content'), language: lang, props: { frame: 'code', title: target } }
     : result ? { code: result, language: /^\s*[[{]/.test(result) ? 'json' : 'txt', props: { frame: 'none' } }
@@ -319,7 +368,7 @@ function replyParts(raw: string): ReplyPart[] {
     prose = [];
   };
   for (let i = 0; i < lines.length; i++) {
-    const fence = /^\s*```\s*([\w+#.-]*)/.exec(lines[i]!);
+    const fence = /^\s*(`{3,})\s*([\w+#.-]*)[^`]*$/.exec(lines[i]!);
     if (/^\s*\|/.test(lines[i]!)) {
       flush();
       const table: string[] = [];
@@ -328,9 +377,10 @@ function replyParts(raw: string): ReplyPart[] {
       i--;
     } else if (fence) {
       flush();
+      const closeFence = new RegExp(`^\\s*\`{${fence[1]!.length},}\\s*$`);
       const code: string[] = [];
-      for (i++; i < lines.length && !lines[i]!.trimStart().startsWith('```'); i++) code.push(lines[i]!);
-      parts.push({ block: { code: code.join('\n'), language: fence[1] || 'txt', props: { frame: 'none' } } });
+      for (i++; i < lines.length && !closeFence.test(lines[i]!); i++) code.push(lines[i]!);
+      parts.push({ block: { code: code.join('\n'), language: fence[2] || 'txt', props: { frame: 'none' } } });
     } else {
       prose.push(lines[i]!);
     }
@@ -367,21 +417,33 @@ const row = (at: string, who: string, body: string, kind = '') => `<div class="r
 // Highlights every tool block with Expressive Code and Shiki's Ayu Mirage. Imported here, not at the top: every Wizard
 // command loads this module, and only `wizard log` should pay for the highlighter. Everything comes from installed
 // packages; the page carries its HTML, CSS and copy-button script inline.
+const plainBlock = (b: CodeBlock): string => `<pre class="code-fallback"><code>${escape(b.code)}</code></pre>`;
+
 async function highlight(blocks: readonly CodeBlock[]): Promise<{ html: string[]; styles: string; script: string }> {
-  const { ExpressiveCode, loadShikiTheme } = await import('expressive-code');
-  const { toHtml } = await import('expressive-code/hast');
-  const ec = new ExpressiveCode({
-    themes: [await loadShikiTheme('ayu-mirage')],
-    frames: { extractFileNameFromCode: false },
-    defaultProps: { wrap: true },
-    styleOverrides: { codeFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', uiFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', codeFontSize: '0.8rem', uiFontSize: '0.8rem' },
-    // A fence can name any language; one Shiki doesn't know renders as plain text, and that fallback is no news for
-    // `wizard log`'s output. Real failures still reject the render.
-    logger: { warn: () => {}, error: () => {} },
-  });
-  const done = await Promise.all(blocks.map((b) => ec.render(b)));
-  const styles = new Set([await ec.getBaseStyles(), await ec.getThemeStyles(), ...done.flatMap((d) => [...d.styles])]);
-  return { html: done.map((d) => toHtml(d.renderedGroupAst)), styles: [...styles].join(''), script: (await ec.getJsModules()).join('\n') };
+  if (!blocks.length) return { html: [], styles: '', script: '' };
+  try {
+    const { ExpressiveCode, loadShikiTheme } = await import('expressive-code');
+    const { toHtml } = await import('expressive-code/hast');
+    const ec = new ExpressiveCode({
+      themes: [await loadShikiTheme('ayu-mirage')],
+      frames: { extractFileNameFromCode: false },
+      defaultProps: { wrap: true },
+      styleOverrides: { codeFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', uiFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', codeFontSize: '0.8rem', uiFontSize: '0.8rem' },
+      logger: { warn: () => {}, error: () => {} },
+    });
+    const done = await Promise.all(blocks.map(async (b) => {
+      try {
+        const rendered = await ec.render(b);
+        return { html: toHtml(rendered.renderedGroupAst), styles: [...rendered.styles] };
+      } catch {
+        return { html: plainBlock(b), styles: [] };
+      }
+    }));
+    const styles = new Set([await ec.getBaseStyles(), await ec.getThemeStyles(), ...done.flatMap((d) => d.styles)]);
+    return { html: done.map((d) => d.html), styles: [...styles].join(''), script: (await ec.getJsModules()).join('\n') };
+  } catch {
+    return { html: blocks.map(plainBlock), styles: '', script: '' };
+  }
 }
 
 async function renderLog(log: SessionLog, repo: string): Promise<string> {
@@ -431,7 +493,8 @@ p{max-width:75ch;margin:0 0 .75rem;overflow-wrap:anywhere}
 .wizard .body{color:var(--muted)}
 .body{margin:0;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 .fields{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
-.body .expressive-code{margin-top:.5rem;white-space:normal}
+.body .expressive-code,.body .code-fallback{margin-top:.5rem;white-space:normal}
+.code-fallback{background:var(--panel);border:1px solid var(--line);padding:.75rem 1rem;overflow-x:auto;white-space:pre}
 summary{cursor:pointer;white-space:pre-wrap;overflow-wrap:anywhere}
 summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .md{white-space:pre;overflow-x:auto;overflow-wrap:normal;padding-bottom:.25rem}
@@ -482,7 +545,8 @@ export async function offerLog(io: Prompter, repo: string, open: (path: string) 
   if (!readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events.length) return;
   const answer = await io.ask('Open the session log? [Y/n] ');
   if (answer === null || !['', 'y', 'yes'].includes(answer.toLowerCase())) return;
-  const path = (await writeLog(repo))!;
+  const path = await writeLog(repo);
+  if (!path) return;
   open(path);
   io.say(`Opened ${path}`);
 }
