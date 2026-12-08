@@ -412,3 +412,139 @@ test('end-of-session question: Enter or y opens the log, n and end of input do n
   assert.deepEqual(await answer(repo, null), { opened: [], output: 'Open the session log? [Y/n] ' });
   assert.deepEqual(await answer(tempDir('log-none'), 'y'), { opened: [], output: '' });
 });
+
+test('redacts quoted Bearer/Basic credentials, paykeys, SSN/EIN/tax_id, and Windows home paths without corrupting normal prose or code', async () => {
+  const secrets = {
+    bearerDq: 'dqBearerToken9901',
+    bearerSq: 'sqBearerToken9902',
+    bearerTick: 'tickBearerToken9903',
+    bearerEsc: 'escBearerToken9904',
+    basicDq: '+3Bzd29yZA==',
+    basicSq: 'c2luZ2xlOmJhc2ljOTkwNg==',
+    paykeyCli: 'pk7.cli.paykey.token.9907',
+    paykeyBare: 'pk12.bare.paykey.9908',
+    ssn: '123-45-6789',
+    ssnLast4: '8492',
+    ein: '12-3456789',
+    taxId: '98-7654321',
+    winUser: 'C:\\Users\\Mary Example',
+    winUserFwd: 'D:/Users/李小明',
+  };
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', {
+      type: 'tool_use',
+      id: 'q1',
+      name: 'Bash',
+      input: {
+        command: [
+          `curl -H 'Authorization: Bearer "${secrets.bearerDq}"'`,
+          `-H "Authorization: Bearer '${secrets.bearerSq}'"`,
+          `-H "Authorization: Bearer \`${secrets.bearerTick}\`"`,
+          `-H "Authorization: Bearer \\"${secrets.bearerEsc}\\""`,
+          `-H 'Authorization: Basic "${secrets.basicDq}"'`,
+          `-H "Authorization: Basic '${secrets.basicSq}'"`,
+          `&& straddle charges create --paykey ${secrets.paykeyCli}`,
+        ].join(' '),
+      },
+    }),
+    result('q1', `{"ssn":"${secrets.ssn}","ein":"${secrets.ein}","tax_id":"${secrets.taxId}","ssn_last4":"${secrets.ssnLast4}","path":"C:\\\\Users\\\\dana.smith\\\\app\\\\index.ts"}`),
+    assistant('2026-10-03T10:00:03.200Z', {
+      type: 'tool_use',
+      name: 'Write',
+      input: {
+        file_path: `${secrets.winUser}\\repo\\auth.ts`,
+        content: `const header = "Authorization: Bearer " + envToken;\nconst kept = { being: "visibleValue", reinstall: "keptValue" };\n`,
+      },
+    }),
+    assistant('2026-10-03T10:00:04.500Z', {
+      type: 'text',
+      text: `Created paykey ${secrets.paykeyBare}.\nPath: ${secrets.winUserFwd}/shop and ${secrets.winUser}\\shop.\nSSN: ${secrets.ssn}, EIN: ${secrets.ein}, tax_id: ${secrets.taxId}.`,
+    }),
+  ].join('\n'));
+  const html = await page(repo);
+  for (const [name, secret] of Object.entries(secrets)) {
+    assert.ok(!html.includes(secret), `leaked ${name} (${secret}) in session-log.html`);
+  }
+  assert.ok(['dana.smith', 'Example', '李小明'].every((name) => !html.includes(name)), 'Windows username leaked');
+  const text = shown(html);
+  assert.ok(text.includes('envToken'), 'closing quote in `"Authorization: Bearer " + envToken` must not swallow code');
+  assert.ok(text.includes('visibleValue') && text.includes('keptValue'), 'words containing `ein` must not trigger EIN redaction');
+  assert.ok(text.includes('~/shop') && text.includes('~\\shop'), 'Windows home paths collapsed to ~');
+  assert.ok(text.includes('--paykey [redacted]'), 'CLI --paykey value redacted');
+  assert.ok(text.includes('Created paykey [redacted].'), 'bare paykey redacted while keeping trailing period');
+});
+
+test('Codex exec_command renders as a terminal block, single-line fences keep later prose, and language detection is case-insensitive across added extensions', async () => {
+  const repo = realpathSync(tempDir('log-codex-exec'));
+  const codexHome = tempDir('log-codex-exec-home');
+  const id = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5c';
+  const events = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: id },
+    { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+  ];
+  const rollout = [
+    { timestamp: '2026-10-03T10:00:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm run typecheck' }), call_id: 'e1' } },
+    { timestamp: '2026-10-03T10:00:03.200Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'e1', output: '0 errors' } },
+    { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '```inline```\nProse after single-line fence stays visible.\n```ts\nconst ok = true;\n```' }] } },
+  ];
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  writeFiles(codexHome, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: rollout.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  const r = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: codexHome } });
+  assert.equal(r.code, 0, r.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.ok(sections(html)[1]![1]!.includes('exec_command: $ npm run typecheck'), `exec_command missing terminal summary: ${JSON.stringify(sections(html))}`);
+  assert.ok(shown(html).includes('$ npm run typecheck0 errors'), 'exec_command output paired');
+  assert.ok(shown(html).includes('Prose after single-line fence stays visible.'), 'single-line fence swallowed later prose');
+  assert.ok(html.includes('<pre data-language="ts"'), 'real fenced block after single-line fence still highlighted');
+
+  const extRepo = recorded([
+    ['Program.CS', 'csharp', 'class C {}'],
+    ['lib.RS', 'rust', 'fn main() {}'],
+    ['App.JAVA', 'java', 'class App {}'],
+    ['Cargo.TOML', 'toml', '[package]\nname = "demo"'],
+    ['schema.SQL', 'sql', 'SELECT 1;'],
+    ['mod.MTS', 'ts', 'export const a: number = 1;'],
+    ['mod.CTS', 'ts', 'export const b: number = 2;'],
+    ['mod.CJS', 'js', 'module.exports = 3;'],
+  ].map(([file, , content], i) =>
+    assistant(`2026-10-03T10:00:03.${i}00Z`, { type: 'tool_use', name: 'Write', input: { file_path: file, content } }),
+  ).join('\n'));
+  const extHtml = await page(extRepo);
+  for (const lang of ['csharp', 'rust', 'java', 'toml', 'sql', 'ts', 'js']) {
+    assert.ok(extHtml.includes(`data-language="${lang}"`), `expected highlighted language ${lang}`);
+  }
+});
+
+test('offerLog exits cleanly when events vanish before writeLog, and highlight falls back to plain pre/code when expressive-code throws', async () => {
+  const repo = recorded('');
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let output = '';
+  stdout.on('data', (d) => { output += d; });
+  const opened: string[] = [];
+  const pending = offerLog(new Prompter(stdin, stdout), repo, (p) => opened.push(p));
+  // Remove events.jsonl while waiting on the user prompt so writeLog returns null.
+  rmSync(join(repo, '.straddle-wizard', 'events.jsonl'));
+  stdin.write('y\n');
+  await pending;
+  assert.deepEqual(opened, []);
+  assert.ok(!output.includes('Opened '), output);
+
+  const fallbackSecret = ['sk', 'test', 'fallbackSecret9909'].join('_');
+  const fallbackRepo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'f1', name: 'Bash', input: { command: `echo "<ok>" && STRADDLE_API_KEY=${fallbackSecret}` } }),
+    result('f1', 'done'),
+  ].join('\n'));
+  const hookDir = tempDir('log-ec-fail');
+  const registerHook = join(hookDir, 'fail-ec.mjs');
+  writeFileSync(
+    registerHook,
+    `import { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, ctx, next) { if (specifier === 'expressive-code') throw new Error('highlighter unavailable'); return next(specifier, ctx); } });\n`,
+  );
+  const r = await runWizard(['log'], { cwd: fallbackRepo, env: { NODE_OPTIONS: `--import=${registerHook}` } });
+  assert.equal(r.code, 0, r.stderr);
+  const html = readFileSync(join(fallbackRepo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.ok(html.includes('<pre class="code-fallback"><code>'), 'expected plain <pre><code> fallback');
+  assert.ok(!html.includes(fallbackSecret), 'secret must stay redacted in fallback');
+  assert.ok(html.includes('&#60;ok&#62;'), 'HTML characters must be escaped in fallback');
+});

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { followCodex } from '../src/codex.ts';
-import { appendEvents, newRollout, parseMarkers, readObservedEvents, rolloutEvents, stepEntries, transcriptMarkers, verifyChecklist, type ObservedEvent } from '../src/events.ts';
-import { tempDir } from './helpers.ts';
+import { STEP_FILES, appendEvents, newRollout, parseMarkers, readObservedEvents, rolloutEvents, stepEntries, transcriptMarkers, verifyChecklist, type ObservedEvent } from '../src/events.ts';
+import { ROOT, tempDir } from './helpers.ts';
 
 test('parses model-reported markers, including ones inside code fences, and ignores malformed ones', () => {
   const text = [
@@ -160,5 +162,90 @@ test('a new Codex session is found by when its session started, not by which rol
 
   const state = followCodex({ CODEX_HOME: dir }, repo, events, since, null).stop();
   assert.equal(state.session, 'new-session-0001');
+});
+
+test('concurrent multi-process appendEvents never duplicates keyed events or interleaves JSONL lines', async () => {
+  const dir = tempDir('events-concurrent');
+  const file = join(dir, 'events.jsonl');
+  const eventsModule = pathToFileURL(join(ROOT, 'src', 'events.ts')).href;
+  const workers = 12;
+  const workerScript = `
+    import { appendEvents } from ${JSON.stringify(eventsModule)};
+    const [file, id] = process.argv.slice(1);
+    const batch = [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'marker', key: 'shared:0', marker: { kind: 'progress', skill: 'straddle-plan', step: '01-decisions' } },
+      { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-plan', step: '01-decisions', key: 'shared-step:1' },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'edit', path: 'src/worker-' + id + '.ts' },
+      { at: '2026-10-03T10:00:03.000Z', kind: 'marker', key: 'worker:' + id, marker: { kind: 'handoff', skill: 'straddle-plan', status: 'draft' } },
+    ];
+    appendEvents(file, batch);
+  `;
+  const exits = await Promise.all(
+    Array.from({ length: workers }, (_, i) => {
+      const { promise, resolve, reject } = Promise.withResolvers<number | null>();
+      const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, file, String(i)], { stdio: 'inherit' });
+      child.on('error', reject);
+      child.on('exit', resolve);
+      return promise;
+    }),
+  );
+  assert.deepEqual(exits, Array(workers).fill(0));
+
+  const rawLines = readFileSync(file, 'utf8').trim().split('\n');
+  const parsed = rawLines.map((line) => JSON.parse(line) as ObservedEvent);
+  assert.equal(parsed.filter((e) => e.kind === 'marker' && e.key === 'shared:0').length, 1);
+  assert.equal(parsed.filter((e) => e.kind === 'step-entered' && e.key === 'shared-step:1').length, 1);
+  assert.equal(parsed.filter((e) => e.kind === 'edit').length, workers);
+  assert.equal(parsed.filter((e) => e.kind === 'marker' && e.key.startsWith('worker:')).length, workers);
+  const read = readObservedEvents(file);
+  assert.equal(read.skipped, 0);
+  assert.equal(read.events.length, 2 + workers * 2);
+});
+
+test('readObservedEvents deduplicates keyed events while preserving unkeyed session-start events, and appendEvents recovers stale locks', () => {
+  const dir = tempDir('events-dedupe');
+  const file = join(dir, 'events.jsonl');
+  const lines: ObservedEvent[] = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: 'sess-1' },
+    { at: '2026-10-03T10:00:01.000Z', kind: 'marker', key: 'm:1', marker: { kind: 'progress', skill: 'straddle-plan', step: '01-decisions' } },
+    { at: '2026-10-03T10:00:02.000Z', kind: 'marker', key: 'm:1', marker: { kind: 'progress', skill: 'straddle-plan', step: '01-decisions' } },
+    { at: '2026-10-03T10:00:03.000Z', kind: 'session-start', session: 'sess-2' },
+    { at: '2026-10-03T10:00:04.000Z', kind: 'step-entered', skill: 'straddle-plan', step: '02-sources', key: 's:1' },
+    { at: '2026-10-03T10:00:05.000Z', kind: 'step-entered', skill: 'straddle-plan', step: '02-sources', key: 's:1' },
+  ];
+  writeFileSync(file, lines.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  const read = readObservedEvents(file);
+  assert.equal(read.skipped, 0);
+  assert.deepEqual(read.events.map((e) => e.kind === 'session-start' ? `start:${e.session}` : e.at), [
+    'start:sess-1',
+    '2026-10-03T10:00:01.000Z',
+    'start:sess-2',
+    '2026-10-03T10:00:04.000Z',
+  ]);
+
+  // A writer that crashes while holding the reservation cannot block the next hook.
+  const crashed = spawnSync(process.execPath, ['-e', `
+    const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    process.exit(42);
+  `, `${file}.sqlite`]);
+  assert.equal(crashed.status, 42);
+  appendEvents(file, [{ at: '2026-10-03T10:00:06.000Z', kind: 'turn-end' }]);
+  assert.equal(readObservedEvents(file).events.at(-1)?.kind, 'turn-end');
+});
+
+test('STEP_FILES and Codex rollouts match both forward-slash and backslash skill step paths', () => {
+  const matches = [...'type C:\\bundle\\skills\\straddle-setup\\steps\\01-begin.md && cat /b/skills/straddle-plan/steps/02-sources.md'.matchAll(STEP_FILES)];
+  assert.deepEqual(matches.map((m) => [m[1], m[2]]), [
+    ['straddle-setup', '01-begin'],
+    ['straddle-plan', '02-sources'],
+  ]);
+
+  const state = newRollout();
+  const at = '2026-10-03T10:00:00.000Z';
+  rolloutEvents(state, JSON.stringify({ timestamp: at, type: 'session_meta', payload: { id: 'win-1', cwd: 'C:\\repo' } }));
+  rolloutEvents(state, JSON.stringify({ timestamp: at, type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'w1', arguments: JSON.stringify({ cmd: 'type C:\\bundle\\skills\\straddle-integrate\\steps\\06-review.md' }) } }));
+  const out = rolloutEvents(state, JSON.stringify({ timestamp: at, type: 'response_item', payload: { type: 'function_call_output', call_id: 'w1', output: 'ok' } }));
+  assert.deepEqual(stepEntries(out, 'straddle-integrate'), ['06-review']);
 });
 
