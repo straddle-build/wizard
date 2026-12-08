@@ -349,3 +349,105 @@ test('an unreadable directory is skipped and named, and the snapshot says which 
   assert.deepEqual(snap.limits, ['not readable, so not compared: locked']);
   chmodSync(join(repo, 'locked'), 0o755);
 });
+
+test('visits regular files in a directory before recursing so large early subdirectories never starve root manifests', () => {
+  const repo = tempDir('discovery-root-first');
+  mkdirSync(join(repo, 'aaa-assets'), { recursive: true });
+  const files: Record<string, string> = {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0', '@straddlecom/straddle': '^1.0.4' } }),
+  };
+  for (let i = 0; i < 5005; i++) {
+    files[`aaa-assets/f-${String(i).padStart(4, '0')}.txt`] = 'x';
+  }
+  writeFiles(repo, files);
+
+  const facts = discover(repo, []);
+  assert.equal(facts.truncated, true);
+  assert.equal(facts.language.value, 'JavaScript');
+  assert.equal(facts.framework.value, 'Express');
+  assert.deepEqual(facts.straddleSdk, { package: '@straddlecom/straddle', version: '^1.0.4', manifest: 'package.json' });
+});
+
+test('normalizes --exclude globs with backslashes, leading ./, and trailing /', () => {
+  const repo = nextRepo();
+  writeFiles(repo, {
+    'src/private/ledger.ts': 'export const x = 1;\n',
+    'vault/keys.txt': 'k\n',
+    'nested/win/data.ts': 'export const y = 2;\n',
+    'src/public.ts': 'export const ok = true;\n',
+  });
+
+  const exclude = ['src/private/', './vault/**', 'nested\\win\\'];
+  const facts = discover(repo, exclude);
+  const excluded = Object.fromEntries(facts.excluded.map((e) => [e.path, e.reason]));
+  assert.equal(excluded['src/private'], 'configured sensitive path');
+  assert.equal(excluded['vault/keys.txt'], 'configured sensitive path');
+  assert.equal(excluded['nested/win'], 'configured sensitive path');
+  const snap = snapshot(repo, exclude);
+  assert.ok('src/public.ts' in snap.hashes);
+  assert.ok(!('src/private/ledger.ts' in snap.hashes));
+  assert.ok(!('vault/keys.txt' in snap.hashes));
+  assert.ok(!('nested/win/data.ts' in snap.hashes));
+});
+
+test('Plaid Link detection preserves https:// URLs and "/*" route literals and ignores commented identity_verification', () => {
+  const urlRepo = tempDir('plaid-url-link');
+  writeFiles(urlRepo, {
+    ...PLAID_MANIFESTS.node,
+    'src/link.ts': [
+      "app.use('/api/*', auth);",
+      "// Note: we do not request 'identity_verification' or Products.IdentityVerification here.",
+      "const res = await fetch('https://sandbox.plaid.com/link/token/create', { method: 'POST' });",
+      "const docs = 'http://localhost:3000/docs'; const ex = await fetch('https://sandbox.plaid.com/item/public_token/exchange');",
+    ].join('\n'),
+  });
+  const urlFacts = discover(urlRepo, []);
+  assert.deepEqual(
+    { steps: programSkills('integration', urlFacts.providers), bankLink: urlFacts.bankLink },
+    { steps: WITHOUT_MIGRATE, bankLink: LINK },
+  );
+
+  const pyRepo = tempDir('plaid-py-commented-idv');
+  writeFiles(pyRepo, {
+    ...PLAID_MANIFESTS.python,
+    'app/link.py': "# We do not use 'identity_verification'\nclient.link_token_create(request)\n",
+  });
+  const pyFacts = discover(pyRepo, []);
+  assert.deepEqual(
+    { steps: programSkills('integration', pyFacts.providers), bankLink: pyFacts.bankLink },
+    { steps: WITHOUT_MIGRATE, bankLink: LINK },
+  );
+});
+
+test('parses single-line PEP 621 dependencies arrays and Poetry versions in pyproject.toml', () => {
+  const pep621Repo = tempDir('py-pep621');
+  writeFiles(pep621Repo, {
+    'pyproject.toml': [
+      '[project]',
+      'name = "demo"',
+      'dependencies = ["fastapi[standard]>=0.115.0", "straddle>=1.0.4", "stripe>=11.0.0"]',
+    ].join('\n'),
+  });
+  const pepFacts = discover(pep621Repo, []);
+  assert.equal(pepFacts.language.value, 'Python');
+  assert.equal(pepFacts.framework.value, 'FastAPI');
+  assert.deepEqual(pepFacts.straddleSdk, { package: 'straddle', version: '>=1.0.4', manifest: 'pyproject.toml' });
+  assert.deepEqual(pepFacts.providers, ['stripe']);
+
+  const poetryRepo = tempDir('py-poetry');
+  writeFiles(poetryRepo, {
+    'pyproject.toml': [
+      '[tool.poetry.dependencies]',
+      'python = "^3.12"',
+      'django = "^5.1.0"',
+      'straddle = "^1.0.4"',
+      'plaid-python = { version = "^25.0.0", optional = true }',
+      '# stripe = "^10.0.0"',
+    ].join('\n'),
+  });
+  const poetryFacts = discover(poetryRepo, []);
+  assert.equal(poetryFacts.language.value, 'Python');
+  assert.equal(poetryFacts.framework.value, 'Django');
+  assert.deepEqual(poetryFacts.straddleSdk, { package: 'straddle', version: '^1.0.4', manifest: 'pyproject.toml' });
+  assert.deepEqual(poetryFacts.providers, ['plaid']);
+});

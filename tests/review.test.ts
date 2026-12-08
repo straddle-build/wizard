@@ -313,3 +313,19 @@ test('payment review scopes modified and deleted files larger than 1 MiB without
   assert.equal(readFileSync(join(dir, 'start', 'package-lock.json'), 'utf8'), largeStart);
   assert.equal(readFileSync(join(dir, 'start', 'legacy-lock.json'), 'utf8'), largeDeleted);
 });
+
+test('payment review applies normalized --exclude globs with trailing /, leading ./, and backslashes', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-normalized-excludes');
+  for (const rel of ['src/private/secret.ts', 'vault/token.txt', 'win/dir/keepout.ts']) {
+    mkdirSync(join(repo, rel, '..'), { recursive: true });
+    writeFileSync(join(repo, rel), 'excluded-bytes\n');
+  }
+  const exclude = ['src/private/', './vault/**', 'win\\dir\\'];
+  const run = '6f1c2a3b-0000-4000-8000-000000000013';
+  const first = ensureBaseline(repo, run, check.bundle, env, exclude, true);
+  assert.ok(first.ok, JSON.stringify(first));
+  const stored = execFileSync('git', ['ls-tree', '-r', '--name-only', first.baseline.snapshot], { cwd: repo, encoding: 'utf8' }).trim().split('\n');
+  assert.deepEqual(stored, ['src/app.ts']);
+});
