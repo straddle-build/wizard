@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
+import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
 import { PROVIDER_NAMES, type BankLink } from './discovery.ts';
 import { field } from './json.ts';
@@ -191,7 +192,14 @@ export function loadReceipt(repo: string): LoadedReceipt {
     receipt.state = 'aborted';
     receipt.stateReason = 'the Wizard stopped while your agent was running; the work already done stays';
     const last = receipt.sessions.at(-1);
-    if (last && last.endedAt === null) last.endedAt = receipt.updatedAt;
+    if (last && last.endedAt === null) {
+      if (last.sessionId === null && last.role !== 'review' && last.client !== 'cursor') {
+        const started = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events.findLast((e) =>
+          e.kind === 'session-start' && e.at >= last.startedAt && typeof e.session === 'string' && SESSION_ID.test(e.session));
+        if (started?.kind === 'session-start' && started.session) last.sessionId = started.session;
+      }
+      last.endedAt = receipt.updatedAt;
+    }
   }
   return { kind: 'found', receipt };
 }

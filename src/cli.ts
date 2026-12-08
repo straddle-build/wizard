@@ -221,7 +221,7 @@ function status(): number {
     say(`  ${c.label.padEnd(15)}${c.version ?? 'not found'}${c.version ? `, ${plugin}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`);
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
-  say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is set (warning: looks like a live key, sk_live_; use a Sandbox key)' : "is set (I didn't read the value)") : 'is not set'}`);
+  say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is set (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'is set') : 'is not set'}`);
   say(`  Environment    ${config.environment}`);
   if (config.errors.length) say(`  Configuration error for Straddle requests: ${config.errors.join('; ')}`);
   say(`  Saved run      ${run === null ? 'none' : 'error' in run ? run.error : `${run.program} program, ${run.state}: ${run.reason}`}`);

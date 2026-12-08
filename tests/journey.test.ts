@@ -126,7 +126,7 @@ test('first run without a bundle previews the release download, and cancelling i
   claude.setState({ installed: true });
   const server = await releaseServer([{ tag: 'v0.1.0' }]);
 
-  const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOOSE_CONTEXT, '2'] });
+  const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOICES, '2'] });
   await server.close();
 
   assert.equal(r.code, 130, r.stdout + r.stderr);
@@ -1737,7 +1737,28 @@ test('wizard audit and wizard get-started finish completed in Cursor Auto and Ma
     assert.equal(gs.code, 0, `get-started ${mode}: ${gs.stdout}${gs.stderr}`);
     assert.equal(readReceipt(getStartedRepo).state, 'completed', `get-started ${mode}`);
     assert.match(gs.stdout, /✓ Get Started/, `get-started ${mode}`);
+    const status = await runWizard(['status', '--json'], { cwd: getStartedRepo, env });
+    assert.equal(JSON.parse(status.stdout).run.progress, 'Get Started ✓');
+    assert.equal(JSON.parse(status.stdout).run.paste, null);
+    const resumed = await runWizard(['resume'], { cwd: getStartedRepo, env });
+    assert.match(resumed.stdout, /nothing to resume/);
   }
+});
+
+test('Cursor aborts Get Started even when the process exits cleanly; resume ignores the previous abort', async () => {
+  const cwd = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const bin = join(fake.env.PATH.split(':')[0]!, 'cursor-agent');
+  const client = readFileSync(bin, 'utf8');
+  const entry = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'STRADDLE_ABORT {"skill":"straddle-get-started","reason":"cancelled"}' }] } });
+  writeFileSync(bin, client.replace("echo '{}'", `echo '${entry}'`));
+  const stopped = await runWizard(['get-started', '--client', 'cursor', '--mode', 'auto'], { cwd, env: fake.env, input: [...CHOICES, '1'] });
+  assert.equal(stopped.code, 130, stopped.stdout);
+  assert.match(readReceipt(cwd).stateReason, /STRADDLE_ABORT for Get Started: cancelled/);
+  writeFileSync(bin, client);
+  const resumed = await runWizard(['resume'], { cwd, env: fake.env, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.equal(readReceipt(cwd).state, 'completed');
 });
 
 test('cancelling Start fresh before choosing agent and mode leaves the prior receipt, events, and contract files intact for wizard resume', async () => {
@@ -1764,6 +1785,22 @@ test('cancelling Start fresh before choosing agent and mode leaves the prior rec
   assert.equal(resumed.code, 0, resumed.stdout);
   assert.match(resumed.stdout, /Resume at Test/);
   assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('resume never assigns a later session-start to a finished Manual handoff', async () => {
+  const cwd = nextRepo();
+  const first = await runWizard(['setup', '--client', 'claude', '--mode', 'manual'], { cwd, input: [...CHOICES, '2'] });
+  assert.equal(first.code, 0, first.stdout);
+  assert.ok(readReceipt(cwd).sessions[0]!.endedAt);
+  writeFileSync(join(cwd, '.straddle-wizard', 'events.jsonl'), JSON.stringify({
+    kind: 'session-start', at: new Date().toISOString(), session: 'other-session-id',
+  }) + '\n');
+  const claude = fakeClaude();
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume', '--mode', 'auto'], { cwd, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.equal(readReceipt(cwd).sessions[0]!.sessionId, null);
+  assert.ok(!launches(claude)[0]!.includes('--resume'));
 });
 
 test('wizard resume recovers a crashed session ID persisted in events.jsonl and reopens the existing agent session', async () => {
@@ -1876,6 +1913,9 @@ test('startup client inspection runs once per client across chooseClient, choose
   const repo = nextRepo();
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const env = { ...CONFIGURED, ...fake.env };
+  const localPlugin = join(env.HOME, '.cursor', 'plugins', 'local', 'straddle', '.cursor-plugin');
+  mkdirSync(localPlugin, { recursive: true });
+  writeFileSync(join(localPlugin, 'plugin.json'), JSON.stringify({ name: 'straddle' }));
 
   // Choices, Cursor (3), Manual (2), then Stop here (2).
   const r = await runWizard(['setup'], { cwd: repo, env, input: [...CHOICES, '3', '2', '2'] });

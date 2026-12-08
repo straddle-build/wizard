@@ -14,7 +14,7 @@ import {
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { changedFiles, discover, readRepoFile, snapshot, type RepoFacts, type Snapshot } from './discovery.ts';
-import { appendEvents, readObservedEvents, transcriptAssistantText, verifyChecklist, type Rollout } from './events.ts';
+import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantText, verifyChecklist, type Rollout } from './events.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
@@ -245,20 +245,17 @@ async function askChoices(io: Prompter, language: string): Promise<Choices | nul
 }
 
 interface ClientInspector {
-  (name: ClientName, bundle?: Bundle | null): ClientState;
+  (name: ClientName): ClientState;
   invalidate(name: ClientName): void;
 }
 
-function createClientInspector(env: NodeJS.ProcessEnv): ClientInspector {
-  const cache = new Map<ClientName, { state: ClientState; bundleKey: string | null }>();
-  const inspect = ((name: ClientName, bundle: Bundle | null = null): ClientState => {
-    const key = bundle?.contentSha256 ?? null;
+function createClientInspector(env: NodeJS.ProcessEnv, bundle: Bundle): ClientInspector {
+  const cache = new Map<ClientName, ClientState>();
+  const inspect = ((name: ClientName): ClientState => {
     const hit = cache.get(name);
-    if (hit && (key === null || hit.bundleKey === key || hit.state.plugin.state !== 'installed')) {
-      return hit.state;
-    }
+    if (hit) return hit;
     const state = inspectClient(name, env, bundle);
-    cache.set(name, { state, bundleKey: key });
+    cache.set(name, state);
     return state;
   }) as ClientInspector;
   inspect.invalidate = (name: ClientName) => { cache.delete(name); };
@@ -447,20 +444,21 @@ function printReadiness(io: Prompter, receipt: Receipt, bundle: Bundle, client: 
   }
   const override = receipt.pluginLoad === 'session' && client.name === 'claude' ? '; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there' : '';
   row(io, 'Straddle key', config.key === 'present'
-    ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : "STRADDLE_API_KEY is set in your shell (I didn't read the value)"
+    ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'STRADDLE_API_KEY is set in your shell'
     : 'STRADDLE_API_KEY is not set in your shell');
   row(io, 'Environment', `${config.environment} in your shell${override}`);
   io.say();
 }
 
-async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions, inspect: ClientInspector): Promise<{ bundle: Bundle; client: ClientState } | number> {
-  const check = await prepareBundle(io, { override: opts.bundlePath, env: opts.env }, Boolean(opts.yes));
-  if (!check) return finish(receipt, 'aborted', 'you cancelled the Straddle skills download');
-  if (!check.ok) {
-    io.say(`I can't use the Straddle skills: ${check.reason}`);
-    return finish(receipt, 'blocked', `skill bundle: ${check.reason}`);
-  }
-  const bundle = check.bundle;
+async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null): Promise<Bundle | number> {
+  const check = await prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env }, Boolean(opts.yes));
+  if (check?.ok) return check.bundle;
+  if (!check) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
+  opts.io.say(`I can't use the Straddle skills: ${check.reason}`);
+  return receipt ? finish(receipt, 'blocked', `skill bundle: ${check.reason}`) : 1;
+}
+
+async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions, inspect: ClientInspector, bundle: Bundle): Promise<{ bundle: Bundle; client: ClientState } | number> {
   receipt.bundle = { kind: bundle.kind, pluginVersion: bundle.pluginVersion, contentSha256: bundle.contentSha256, path: bundle.path };
   const name = receipt.client!;
   const manual = receipt.mode === 'manual';
@@ -470,7 +468,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   receipt.pluginLoad = !manual && name !== 'codex' ? 'session' : null;
   let repaired = false;
   for (;;) {
-    const client = inspect(name, bundle);
+    const client = inspect(name);
     printReadiness(io, receipt, bundle, client, opts.env);
     // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
     if (manual && (name === 'cursor' || !client.version || client.plugin.state === 'unverified')) { receipt.pluginLoad = 'manual'; return { bundle, client }; }
@@ -550,7 +548,13 @@ const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mod
 
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const { events, skipped } = readObservedEvents(eventsPath(receipt.repo));
-  return { items: progress(receipt.repo, receipt.exclude, steps, events, observedRun(receipt)), skipped };
+  const observed = observedRun(receipt);
+  const items = progress(receipt.repo, receipt.exclude, steps, events, observed);
+  // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
+  if (!observed && receipt.state === 'completed') {
+    for (const item of items) if (!SKILLS[item.skill].record && !SKILLS[item.skill].report) Object.assign(item, { done: true, finished: true });
+  }
+  return { items, skipped };
 }
 
 const skippedNote = (skipped: number) =>
@@ -911,7 +915,6 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const split = reviewed && run.includes('straddle-go-live') && begin !== 'straddle-go-live';
   const leg = split ? run.filter((s) => s !== 'straddle-go-live') : run;
 
-  recoverCrashedSessionIds(receipt);
   const previous = receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
   const done = atStart.filter((p) => p.finished).map((p) => SKILLS[p.skill].title);
   const render = () => {
@@ -924,6 +927,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let before!: Snapshot;
   let eventsFile!: string;
   let chatsBefore: Map<string, string> | null = null;
+  let priorCursorTextLength = 0;
   let exit!: ClientExit;
   let rollout: Rollout | undefined;
   try {
@@ -977,6 +981,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
 
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, previous?.sessionId ?? null) : null;
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
+    const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
+    if (priorChat) priorCursorTextLength = transcriptAssistantText(priorChat).length;
     const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
     exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
     rollout = follower?.stop();
@@ -991,7 +997,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const chat = chatsBefore ? cursorChat(opts.env, repo, previous?.sessionId ?? null, chatsBefore) : null;
   session.sessionId = rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
   const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  session.checklist = verifyChecklist(rollout ? rollout.text.join('\n') : transcripts.map(transcriptAssistantText).join('\n'));
+  const assistantText = rollout ? rollout.text.join('\n') : transcripts.map(transcriptAssistantText).join('\n');
+  session.checklist = verifyChecklist(assistantText);
   const after = snapshot(repo, receipt.exclude);
   session.changedFiles = changedFiles(before, after);
   session.evidenceLimits = [...new Set([...before.limits, ...after.limits])];
@@ -1001,10 +1008,11 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
   for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit before the plan existed: ${e.path}`);
+  const markers = chat?.transcript ? parseMarkers(assistantText.slice(priorCursorTextLength)) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
     .map((skill) => {
-      const last = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
-      return last?.kind === 'marker' && last.marker.kind === 'abort' ? { skill, reason: last.marker.reason } : null;
+      const last = markers.findLast((m) => m.skill === skill && m.kind !== 'progress');
+      return last?.kind === 'abort' ? { skill, reason: last.reason } : null;
     })
     .findLast((a) => a !== null);
   const activeSkill = next ?? leg.at(-1) ?? begin;
@@ -1324,10 +1332,10 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
 
 // ---------- Entry points ----------
 
-async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector): Promise<number> {
+async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle): Promise<number> {
   active.receipt = receipt;
   active.settled = null;
-  const ready = await ensureReady(io, receipt, opts, inspect);
+  const ready = await ensureReady(io, receipt, opts, inspect, bundle);
   if (typeof ready === 'number') {
     io.say('Fix that, then run `wizard resume` and I\'ll pick up from there.');
     return ready;
@@ -1379,29 +1387,9 @@ function withRunFacts(receipt: Receipt): Receipt {
   return { ...receipt, context: { ...receipt.context, providers, bankLink: facts.bankLink } };
 }
 
-// If the Wizard crashed mid-session before saving the agent's session id to receipt.json, recover it from the
-// session-start event persisted in events.jsonl inside that session's time window.
-function recoverCrashedSessionIds(receipt: Receipt): void {
-  if (!receipt.sessions.some((s) => s.sessionId === null && s.role !== 'review')) return;
-  const events = readObservedEvents(eventsPath(receipt.repo)).events;
-  if (!events.length) return;
-  for (let i = 0; i < receipt.sessions.length; i++) {
-    const session = receipt.sessions[i]!;
-    if (session.sessionId !== null || session.role === 'review') continue;
-    const nextStart = receipt.sessions[i + 1]?.startedAt;
-    const started = events.findLast((e) =>
-      e.kind === 'session-start'
-      && typeof e.session === 'string'
-      && SESSION_ID.test(e.session)
-      && e.at >= session.startedAt
-      && (!nextStart || e.at < nextStart));
-    if (started?.kind === 'session-start' && started.session) session.sessionId = started.session;
-  }
-}
 
-async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, confirm: boolean, inspect: ClientInspector): Promise<number> {
+async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, confirm: boolean): Promise<number> {
   const receipt = withRunFacts(saved);
-  recoverCrashedSessionIds(receipt);
   const providers = receipt.context.providers!;
   const now = savedProgress(receipt, providers);
   const start = nextStep(now.items);
@@ -1415,7 +1403,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       io.say(`You finished the saved ${receipt.program} run after Test and skipped Go Live, so there's nothing to resume. Run \`wizard go-live\` whenever you want the Production readiness review.`);
       const fresh = await io.choose('Next', [{ label: 'Leave it finished', value: false }, { label: 'Start fresh (I keep your current files beside the new ones)', value: true }], 0);
       io.say();
-      return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true, inspect) : 0;
+      return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true) : 0;
     }
     const skippable = goLiveSkippable(now.items);
     const go = await io.choose('Next', [
@@ -1435,6 +1423,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (!receipt.context.choices) return finish(receipt, 'aborted', 'you cancelled while choosing');
     saveReceipt(receipt);
   }
+  const bundle = await journeyBundle(opts, receipt);
+  if (typeof bundle === 'number') return bundle;
+  const inspect = createClientInspector(opts.env, bundle);
   if (opts.client && opts.client !== receipt.client) { receipt.client = opts.client; receipt.pluginLoad = null; }
   if (!receipt.client) {
     receipt.client = await chooseClient(io, inspect);
@@ -1444,18 +1435,17 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   receipt.mode = opts.mode ?? receipt.mode ?? await chooseMode(io, receipt.client, inspect);
   if (!receipt.mode) return finish(receipt, 'aborted', 'you cancelled at the Auto or Manual choice');
   saveReceipt(receipt);
-  return runProgram(io, receipt, opts, providers, inspect);
+  return runProgram(io, receipt, opts, providers, inspect, bundle);
 }
 
 export async function resume(opts: JourneyOptions): Promise<number> {
   const { io, repo } = opts;
   active.settled = null;
-  const inspect = createClientInspector(opts.env);
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
     loaded.receipt.exclude = [...new Set([...loaded.receipt.exclude, ...opts.exclude])];
-    return resumeRun(io, loaded.receipt, opts, true, inspect);
+    return resumeRun(io, loaded.receipt, opts, true);
   }
   if (loaded.kind === 'invalid') io.say(`I can't read the saved Wizard receipt (${loaded.reason}). I'm leaving it as it is at ${WIZARD_DIR}/receipt.json.`);
   // Without a receipt, the skills' files still say where the integration stands.
@@ -1465,13 +1455,12 @@ export async function resume(opts: JourneyOptions): Promise<number> {
   }
   io.say("I'll pick up from the Straddle files in this repo. First, confirm the details.");
   io.say();
-  return newRun('integration', opts, loaded, false, inspect);
+  return newRun('integration', opts, loaded, false);
 }
 
 export async function start(program: ProgramName, opts: JourneyOptions): Promise<number> {
   const { io, repo } = opts;
   active.settled = null;
-  const inspect = createClientInspector(opts.env);
   const loaded = loadReceipt(repo);
   const files = program === 'integration' ? existingContractFiles(repo) : [];
   if (loaded.kind === 'found' || files.length) {
@@ -1501,10 +1490,10 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     ], 0);
     io.say();
     if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!);
-    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false, inspect) : newRun('integration', opts, loaded, false, inspect);
+    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun('integration', opts, loaded, false);
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
-  return newRun(program, opts, loaded, true, inspect);
+  return newRun(program, opts, loaded, true);
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.
@@ -1516,7 +1505,7 @@ function keepAside(io: Prompter, dir: string, names: readonly string[], suffix: 
 
 // A new receipt after the context screen, choices and agent. `fresh` also sets the earlier run's files aside, once you've
 // confirmed the new run by choosing an agent; a resume from files keeps them and starts at the first unfinished step.
-async function newRun(program: ProgramName, opts: JourneyOptions, loaded: LoadedReceipt, fresh: boolean, inspect: ClientInspector): Promise<number> {
+async function newRun(program: ProgramName, opts: JourneyOptions, loaded: LoadedReceipt, fresh: boolean): Promise<number> {
   const { io, repo } = opts;
   // A new run over a saved one keeps its exclusions too; nothing here removes a protection the developer added.
   const exclude = loaded.kind === 'found' ? loaded.receipt.exclude : opts.exclude;
@@ -1569,6 +1558,9 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     receipt.context.choices = choices;
     if (!deferReceipt) saveReceipt(receipt);
   }
+  const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);
+  if (typeof bundle === 'number') return bundle;
+  const inspect = createClientInspector(opts.env, bundle);
   receipt.client = opts.client ?? await chooseClient(io, inspect);
   if (!receipt.client) return cancel('you cancelled at agent choice');
   receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, inspect);
@@ -1582,7 +1574,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   }
   saveReceipt(receipt);
   active.receipt = receipt;
-  return runProgram(io, receipt, opts, facts.providers, inspect);
+  return runProgram(io, receipt, opts, facts.providers, inspect, bundle);
 }
 
 // For `wizard status`: the saved program as the status line shows it, from the files and recorded events, and the
