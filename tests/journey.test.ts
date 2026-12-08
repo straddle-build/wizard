@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
-import { start, type JourneyOptions } from '../src/journey.ts';
+import { cursorProjectSlug, start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -1736,4 +1736,66 @@ test('wizard audit and wizard get-started finish completed in Cursor Auto and Ma
     assert.equal(readReceipt(getStartedRepo).state, 'completed', `get-started ${mode}`);
     assert.match(gs.stdout, /✓ Get Started/, `get-started ${mode}`);
   }
+});
+
+test('cancelling Start fresh before choosing agent and mode leaves the prior receipt, events, and contract files intact for wizard resume', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ ...DEFAULT_SESSIONS, 'straddle-integrate': { ...DEFAULT_SESSIONS['straddle-integrate'], stop: true } });
+
+  const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  assert.equal(first.code, 0, first.stdout);
+  const receiptBefore = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+  const eventsBefore = readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8');
+
+  // Start fresh -> Continue -> choices -> Claude Code -> Cancel at Auto/Manual.
+  const cancelled = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['2', ...CHOICES, '1', '3'] });
+  assert.equal(cancelled.code, 130, cancelled.stdout);
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), receiptBefore);
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8'), eventsBefore);
+  assert.equal(readFileSync(join(repo, 'straddle-integration-plan.md'), 'utf8'), APPROVED_PLAN);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard')).filter((f) => f.includes('receipt.json.')), []);
+
+  // Prior run resumes cleanly at Test.
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.match(resumed.stdout, /Resume at Test/);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('wizard resume recovers a crashed session ID persisted in events.jsonl and reopens the existing agent session', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ ...DEFAULT_SESSIONS, 'straddle-integrate': { ...DEFAULT_SESSIONS['straddle-integrate'], stop: true } });
+
+  // First run saves receipt + events.jsonl with a real session-start event.
+  const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  assert.equal(first.code, 0, first.stdout);
+  const original = readReceipt(repo);
+  const originalSessionId = original.sessions[0]!.sessionId!;
+  assert.ok(originalSessionId);
+
+  // Simulate a Wizard crash before saving sessionId or endedAt to receipt.json.
+  const crashed = {
+    ...original,
+    wizardPid: 999_999_999,
+    state: 'running',
+    sessions: [{ ...original.sessions[0]!, sessionId: null, endedAt: null, exit: null }],
+  };
+  writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(crashed, null, 2));
+
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  const [, second] = launches(claude);
+  assert.equal(second![second!.indexOf('--resume') + 1], originalSessionId);
+  assert.equal(readReceipt(repo).sessions[0]!.sessionId, originalSessionId);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('cursorProjectSlug normalizes Unix and Windows path separators, drive colons, and dots', () => {
+  assert.equal(cursorProjectSlug('/Users/dev/my.app'), 'Users-dev-my-app');
+  assert.equal(cursorProjectSlug('C:\\Users\\dev\\my.app'), 'C--Users-dev-my-app');
+  assert.equal(cursorProjectSlug('D:\\work\\.straddle\\app'), 'D--work--straddle-app');
 });

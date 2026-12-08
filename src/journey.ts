@@ -862,6 +862,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const split = reviewed && run.includes('straddle-go-live') && begin !== 'straddle-go-live';
   const leg = split ? run.filter((s) => s !== 'straddle-go-live') : run;
 
+  recoverCrashedSessionIds(receipt);
   const previous = receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
   const done = atStart.filter((p) => p.finished).map((p) => SKILLS[p.skill].title);
   const render = () => {
@@ -985,9 +986,13 @@ function interrupted(io: Prompter, receipt: Receipt, session: SessionRun, reason
 }
 
 // cursor-agent keeps each chat at ~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl, in Claude Code's
-// transcript format; the slug is the workspace's real path with / and . as -. Chat id → transcript.
+// transcript format; the slug replaces path separators, drive colons, and dots with -. Chat id → transcript.
+export function cursorProjectSlug(path: string): string {
+  return path.replace(/[\\/:.]/g, '-').replace(/^-+/, '');
+}
+
 function cursorTranscripts(env: NodeJS.ProcessEnv, repo: string): Map<string, string> {
-  const dir = join(env.HOME || homedir(), '.cursor', 'projects', realpathSync(repo).replace(/[/.]/g, '-').replace(/^-+/, ''), 'agent-transcripts');
+  const dir = join(env.HOME || homedir(), '.cursor', 'projects', cursorProjectSlug(realpathSync(repo)), 'agent-transcripts');
   const found = new Map<string, string>();
   for (const id of existsSync(dir) ? readdirSync(dir) : []) {
     const transcript = join(dir, id, `${id}.jsonl`);
@@ -1299,8 +1304,29 @@ function withRunFacts(receipt: Receipt): Receipt {
   return { ...receipt, context: { ...receipt.context, providers, bankLink: facts.bankLink } };
 }
 
+// If the Wizard crashed mid-session before saving the agent's session id to receipt.json, recover it from the
+// session-start event persisted in events.jsonl inside that session's time window.
+function recoverCrashedSessionIds(receipt: Receipt): void {
+  if (!receipt.sessions.some((s) => s.sessionId === null && s.role !== 'review')) return;
+  const events = readObservedEvents(eventsPath(receipt.repo)).events;
+  if (!events.length) return;
+  for (let i = 0; i < receipt.sessions.length; i++) {
+    const session = receipt.sessions[i]!;
+    if (session.sessionId !== null || session.role === 'review') continue;
+    const nextStart = receipt.sessions[i + 1]?.startedAt;
+    const started = events.findLast((e) =>
+      e.kind === 'session-start'
+      && typeof e.session === 'string'
+      && SESSION_ID.test(e.session)
+      && e.at >= session.startedAt
+      && (!nextStart || e.at < nextStart));
+    if (started?.kind === 'session-start' && started.session) session.sessionId = started.session;
+  }
+}
+
 async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, confirm: boolean): Promise<number> {
   const receipt = withRunFacts(saved);
+  recoverCrashedSessionIds(receipt);
   const providers = receipt.context.providers!;
   const now = savedProgress(receipt, providers);
   const start = nextStep(now.items);
@@ -1439,17 +1465,21 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   }
   printEarlyConfigurationNotice(io, opts.env);
 
-  // The saved receipt goes aside now, so the new run has a record of its own from here. The earlier run's files and
-  // events stay in place until you've chosen an agent.
-  const stamp = Date.now();
-  const suffix = `${loaded.kind === 'found' ? loaded.receipt.state : loaded.kind === 'invalid' ? 'invalid' : 'previous'}-${stamp}`;
-  if (loaded.kind !== 'none') keepAside(io, join(repo, WIZARD_DIR), ['receipt.json'], suffix);
   const receipt = newReceipt({ repo, program, pid: process.pid });
   receipt.context = context;
   receipt.exclude = exclude;
-  saveReceipt(receipt);
-  active.receipt = receipt;
+  // When a prior receipt is on disk (e.g. Start fresh), keep it untouched until choices, agent, and mode are confirmed
+  // so cancelling mid-setup leaves the earlier run and its files intact for `wizard resume`.
+  const deferReceipt = loaded.kind !== 'none';
+  if (!deferReceipt) {
+    saveReceipt(receipt);
+    active.receipt = receipt;
+  }
   const cancel = (reason: string) => {
+    if (deferReceipt) {
+      io.say(fresh && program === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier run and Straddle files stay where they were.' : 'Cancelled. Your earlier run stays where it was.');
+      return 130;
+    }
     io.say(fresh && program === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier Straddle files stay where they were.' : 'Cancelled.');
     return finish(receipt, 'aborted', reason);
   };
@@ -1458,17 +1488,21 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     const choices = await askChoices(io, context.language.value);
     if (!choices) return cancel('you cancelled while choosing');
     receipt.context.choices = choices;
-    saveReceipt(receipt);
+    if (!deferReceipt) saveReceipt(receipt);
   }
   receipt.client = opts.client ?? await chooseClient(io, opts.env);
   if (!receipt.client) return cancel('you cancelled at agent choice');
   receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, opts.env);
   if (!receipt.mode) return cancel('you cancelled at the Auto or Manual choice');
+  const stamp = Date.now();
+  const suffix = `${loaded.kind === 'found' ? loaded.receipt.state : loaded.kind === 'invalid' ? 'invalid' : 'previous'}-${stamp}`;
+  if (deferReceipt) keepAside(io, join(repo, WIZARD_DIR), ['receipt.json'], suffix);
   if (fresh) {
     keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
     if (program === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
   }
   saveReceipt(receipt);
+  active.receipt = receipt;
   return runProgram(io, receipt, opts, facts.providers);
 }
 
