@@ -1,9 +1,11 @@
 // Plugin releases from a local fixture server that answers like the GitHub releases API. No real tag or release is used.
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { unpackRelease } from '../src/bundle.ts';
+import { downloadRelease, listReleases, loadCachedRelease, pickRelease, unpackRelease } from '../src/bundle.ts';
 import { pluginZip, releaseServer, runWizard, sha256, storedZip, tempDir, type FixtureRelease } from './helpers.ts';
 
 async function skillList(releases: FixtureRelease[], cache = tempDir('cache')) {
@@ -78,5 +80,64 @@ test('unpacking refuses entries that could escape the plugin directory or are no
     assert.equal(result.ok, false);
     assert.match(result.ok ? '' : result.reason, new RegExp(reason));
     assert.equal(existsSync(join(root, 'escape.txt')), false);
+  }
+});
+
+test('downloadRelease stages in unique PID-scoped directories, writes release.json atomically, and cleans up on failure', async () => {
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  const cache = tempDir('cache-concurrent');
+  const env = { XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url };
+  try {
+    const picked = pickRelease(await listReleases(env));
+    assert.ok(typeof picked !== 'string', typeof picked === 'string' ? picked : '');
+    const [a, b] = await Promise.all([downloadRelease(picked, env), downloadRelease(picked, env)]);
+    assert.ok(a.ok && b.ok);
+    const loaded = loadCachedRelease(env);
+    assert.ok(loaded.ok, loaded.ok ? '' : loaded.reason);
+    assert.equal(loaded.bundle.pluginVersion, '0.1.2');
+    assert.deepEqual(cached(cache).sort(), ['plugin', 'release.json']);
+
+    // Block setAside by placing a file where `edited/` would be created, and verify staging + temp record are cleaned up.
+    appendFileSync(join(cache, 'straddle-wizard', 'plugin', 'skills', 'straddle-plan', 'SKILL.md'), '\nlocal edit\n');
+    writeFileSync(join(cache, 'straddle-wizard', 'edited'), 'not a directory');
+    await assert.rejects(() => downloadRelease(picked, env));
+    assert.deepEqual(cached(cache).sort(), ['edited', 'plugin', 'release.json']);
+  } finally {
+    await server.close();
+  }
+});
+
+test('GitHub API 403 and 429 responses surface actionable rate-limit, cache, bundle, and mirror guidance', async () => {
+  for (const [status, headers] of [
+    [403, { 'x-ratelimit-remaining': '0' }],
+    [403, {}],
+    [429, { 'retry-after': '60' }],
+  ] as const) {
+    const server = createServer((_req, res) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers });
+      res.end(JSON.stringify({ message: status === 429 ? 'Too Many Requests' : 'API rate limit exceeded' }));
+    });
+    const listening = Promise.withResolvers<void>();
+    server.listen(0, '127.0.0.1', () => listening.resolve());
+    await listening.promise;
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/releases`;
+    try {
+      await assert.rejects(
+        () => listReleases({ STRADDLE_WIZARD_RELEASES: url }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, new RegExp(`HTTP ${status}`));
+          assert.match(error.message, /60 unauthenticated requests\/hour/);
+          assert.match(error.message, /cached release/);
+          assert.match(error.message, /STRADDLE_WIZARD_BUNDLE/);
+          assert.match(error.message, /STRADDLE_WIZARD_RELEASES/);
+          return true;
+        },
+      );
+    } finally {
+      const closed = Promise.withResolvers<void>();
+      server.close(() => closed.resolve());
+      await closed.promise;
+    }
   }
 });

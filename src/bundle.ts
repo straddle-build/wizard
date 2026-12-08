@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -55,11 +55,30 @@ function newestFirst(a: { version: string }, b: { version: string }): number {
   return (y[0]! - x[0]!) || (y[1]! - x[1]!) || (y[2]! - x[2]!);
 }
 
+function unquoteYamlScalar(raw: string): string {
+  const value = raw.trim();
+  if (/^"(?:[^"\\]|\\.)*"$/.test(value)) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      return value.slice(1, -1).replace(/\\(["\\])/g, '$1');
+    }
+  }
+  if (/^'(?:[^']|'')*'$/.test(value)) return value.slice(1, -1).replace(/''/g, "'");
+  return value;
+}
+
 // Reads the frontmatter subset the skills use: top-level scalars and one nested `metadata.version`.
 function frontmatter(text: string): { name?: string; description?: string; version?: string } {
-  const block = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? '';
-  const scalar = (key: string) => new RegExp(`^${key}:\\s*(.+)$`, 'm').exec(block)?.[1]?.trim();
-  return { name: scalar('name'), description: scalar('description'), version: /^\s+version:\s*(\S+)/m.exec(block)?.[1] };
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const block = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(normalized)?.[1] ?? '';
+  const scalar = (key: string) => {
+    const match = new RegExp(`^${key}:\\s*(.+)$`, 'm').exec(block)?.[1];
+    return match ? unquoteYamlScalar(match) : undefined;
+  };
+  const rawVersion = /^\s+version:\s*(.+)$/m.exec(block)?.[1];
+  return { name: scalar('name'), description: scalar('description'), version: rawVersion ? unquoteYamlScalar(rawVersion) : undefined };
 }
 
 // The sha256 of every regular file under the top-level entries `tops` of root, by path; a symlink or anything but
@@ -203,7 +222,8 @@ export interface KeptEdits extends EditedCopy { backup: string }
 
 function setAside(edited: EditedCopy, env: NodeJS.ProcessEnv): KeptEdits {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backup = join(editedDir(env), `plugin-${edited.version ? `v${edited.version}` : 'unknown'}-${stamp}`);
+  const label = edited.version && SEMVER.test(edited.version) ? `v${edited.version}` : 'unknown';
+  const backup = join(editedDir(env), `plugin-${label}-${stamp}`);
   mkdirSync(editedDir(env), { recursive: true });
   renameSync(edited.path, backup);
   return { ...edited, backup };
@@ -228,7 +248,19 @@ export function loadCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
 
 async function get(url: string): Promise<Buffer> {
   const response = await fetch(url, { headers: { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` }, signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) throw new Error(`GET ${url}: HTTP ${response.status}`);
+  if (!response.ok) {
+    if (response.status === 403 || response.status === 429) {
+      const remaining = response.headers.get('x-ratelimit-remaining');
+      const retryAfter = response.headers.get('retry-after');
+      const body = await response.text().catch(() => '');
+      const rateLimited = response.status === 429 || remaining === '0' || retryAfter !== null || /rate limit/i.test(body);
+      const detail = rateLimited
+        ? 'GitHub API rate limit: 60 unauthenticated requests/hour per IP. Wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES'
+        : 'forbidden; if GitHub API rate-limited you at 60 unauthenticated requests/hour per IP, wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES';
+      throw new Error(`GET ${url}: HTTP ${response.status} (${detail}).`);
+    }
+    throw new Error(`GET ${url}: HTTP ${response.status}`);
+  }
   return Buffer.from(await response.arrayBuffer());
 }
 
@@ -377,17 +409,25 @@ export async function downloadRelease(release: Release, env: NodeJS.ProcessEnv):
     return { ok: false, reason: `Downloading plugin release ${release.tag} failed: ${error instanceof Error ? error.message : String(error)}`, keptEdits: null };
   }
   const dir = releaseDir(env);
-  const staging = `${dir}.partial`;
-  rmSync(staging, { recursive: true, force: true });
-  const check = unpackRelease({ version: release.version, archive, sums }, staging);
-  if (!check.ok) { rmSync(staging, { recursive: true, force: true }); return { ...check, keptEdits: null }; }
-  const edited = editedCopy(env);
-  const keptEdits = edited ? setAside(edited, env) : null;
-  rmSync(dir, { recursive: true, force: true });
-  renameSync(staging, dir);
-  const archiveSha256 = createHash('sha256').update(archive).digest('hex');
-  const files = fileDigests(dir, cachedPaths(dir));
-  const entries = cacheEntries(dir);
-  writeFileSync(recordPath(env), `${JSON.stringify({ version: release.version, release: release.page, archiveSha256, contentSha256: check.bundle.contentSha256, files, entries }, null, 2)}\n`);
-  return { ...loadCachedRelease(env), keptEdits };
+  const cacheRoot = dirname(dir);
+  const unique = `${process.pid}-${randomBytes(6).toString('hex')}`;
+  const staging = join(cacheRoot, `plugin.partial.${unique}`);
+  const recordTmp = join(cacheRoot, `release.json.tmp.${unique}`);
+  try {
+    const check = unpackRelease({ version: release.version, archive, sums }, staging);
+    if (!check.ok) return { ...check, keptEdits: null };
+    const archiveSha256 = createHash('sha256').update(archive).digest('hex');
+    const files = fileDigests(staging, cachedPaths(staging));
+    const entries = cacheEntries(staging);
+    writeFileSync(recordTmp, `${JSON.stringify({ version: release.version, release: release.page, archiveSha256, contentSha256: check.bundle.contentSha256, files, entries }, null, 2)}\n`);
+    const edited = editedCopy(env);
+    const keptEdits = edited ? setAside(edited, env) : null;
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(staging, dir);
+    renameSync(recordTmp, recordPath(env));
+    return { ...loadCachedRelease(env), keptEdits };
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+    rmSync(recordTmp, { force: true });
+  }
 }

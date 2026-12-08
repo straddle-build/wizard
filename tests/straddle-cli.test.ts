@@ -70,9 +70,8 @@ for (const layout of ['no platform package', 'no package'] as const) {
     const claude = fakeClaude();
     claude.sessions(SETUP_SESSION);
     const missing = layout === 'no platform package'
-      ? `not available: the Straddle CLI binary for ${TARGET} isn't installed (npm skipped the optional platform package @straddlecom/cli-${TARGET}). To fix it, delete ${root} (npx's cached install of the Wizard) and run it with npx again without \`--omit=optional\`, or install the Straddle CLI. Until then the skills use a \`straddle\` on your PATH, or the Straddle SDK\n`
-      : "not available: @straddlecom/cli 1.0.4 or later isn't installed with the Wizard. To fix it, reinstall the Wizard without `--omit=optional`, or install the Straddle CLI. Until then the skills use a `straddle` on your PATH, or the Straddle SDK\n";
-
+      ? `not available: the Straddle CLI binary for ${TARGET} isn't installed (npm skipped the optional platform package @straddlecom/cli-${TARGET}). To fix it, delete ${root} (npx's cached install of the Wizard) and run it with npx again with \`--include=optional\` (and without \`--omit=optional\`), or run \`npx @straddlecom/cli --version\` to install the Straddle CLI. Until then the skills use a \`straddle\` on your PATH, or the Straddle SDK\n`
+      : "not available: @straddlecom/cli 1.0.4 or later isn't installed with the Wizard. To fix it, reinstall the Wizard with `--include=optional` (and without `--omit=optional`), or run `npx @straddlecom/cli --version` to install the Straddle CLI. Until then the skills use a `straddle` on your PATH, or the Straddle SDK\n";
     const r = await runWizard(['setup', '--client', 'claude'], { cwd: repo, claude, env: CONFIGURED, input: AUTO_START, cli });
     const status = await runWizard(['status'], { cwd: repo, env: CONFIGURED, cli });
 
