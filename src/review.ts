@@ -14,13 +14,15 @@ export const REVIEW_LINE = "Straddle Wizard review: print the report; don't writ
 export const REVIEW_SCOPE_LINE = 'Straddle Wizard review scope: ';
 const BASELINE = 'session-baseline.json';
 const REPORT_LIMIT = 64 * 1024;
-
+const SUBPROCESS_MAX_BUFFER = 64 * 1024 * 1024;
+const GIT_TIMEOUT_MS = 30_000;
+const SESSION_STATE_TIMEOUT_MS = 120_000;
 export const hasReview = (bundle: Bundle | null): boolean => bundle !== null && Object.hasOwn(bundle.skills, REVIEW_SKILL);
 
 const script = (bundle: Bundle) => join(bundle.path, 'skills', REVIEW_SKILL, 'scripts', 'session-state');
 const EXCLUDE_FILE = 'payment-review-exclude';
 // Raw Git: no fsmonitor, pager or hook runs (`update-ref` runs the reference-transaction hook otherwise).
-const git = (repo: string, args: string[]) => execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (repo: string, args: string[]) => execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS }).trim();
 // session-state calls `git commit-tree`, which needs an identity the repository may not configure.
 const IDENTITY = { GIT_AUTHOR_NAME: 'Straddle Wizard', GIT_AUTHOR_EMAIL: 'wizard@straddle.invalid', GIT_COMMITTER_NAME: 'Straddle Wizard', GIT_COMMITTER_EMAIL: 'wizard@straddle.invalid' };
 
@@ -58,7 +60,7 @@ function sessionState(repo: string, bundle: Bundle, args: string[], env: NodeJS.
   const problem = writeExcludes(repo, exclude);
   if (problem) throw new Error(problem);
   // The script applies `exclude` with JavaScript (the skill's exclude-match.mjs); this Node runs it.
-  return execFileSync('bash', [script(bundle), ...args], { cwd: repo, env: { ...env, STRADDLE_NODE: process.execPath }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('bash', [script(bundle), ...args], { cwd: repo, env: { ...env, STRADDLE_NODE: process.execPath }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: SESSION_STATE_TIMEOUT_MS });
 }
 
 export interface Baseline { head: string | null; snapshot: string; startedAt: string }
@@ -141,7 +143,7 @@ export function writeReviewScope(repo: string, bundle: Bundle, snapshot: string,
     for (const line of changes) {
       const path = /^(?:modified|deleted) (.+)$/.exec(line)?.[1];
       if (!path) continue;
-      const blob = execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'cat-file', 'blob', `${snapshot}:${path}`], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+      const blob = execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'cat-file', 'blob', `${snapshot}:${path}`], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
       mkdirSync(dirname(join(dir, 'start', path)), { recursive: true });
       writeFileSync(join(dir, 'start', path), blob);
     }

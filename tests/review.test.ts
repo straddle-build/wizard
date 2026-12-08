@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { discover } from '../src/discovery.ts';
@@ -287,4 +287,45 @@ test('a Codex review\'s printed report is read from its rollout log: the block a
   assert.equal(rollout.session, '01a0ee00-0000-7000-8000-000000000967');
   const report = parseReport(rollout.text.join('\n'));
   assert.equal(report.ok ? report.payload : report.reason, `${REPORT.join('\n')}\n`);
+});
+
+test('payment review scopes modified and deleted files larger than 1 MiB without ENOBUFS', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-large-files');
+  const largeStart = `${'a'.repeat(1023)}\n`.repeat(1536); // 1.5 MiB
+  const largeDeleted = `${'b'.repeat(1023)}\n`.repeat(1536); // 1.5 MiB
+  writeFileSync(join(repo, 'package-lock.json'), largeStart);
+  writeFileSync(join(repo, 'legacy-lock.json'), largeDeleted);
+  const run = '6f1c2a3b-0000-4000-8000-000000000012';
+  const first = ensureBaseline(repo, run, check.bundle, env, [], true);
+  assert.ok(first.ok, JSON.stringify(first));
+
+  writeFileSync(join(repo, 'package-lock.json'), `${largeStart}updated\n`);
+  rmSync(join(repo, 'legacy-lock.json'));
+  const dir = join(repo, '.straddle-wizard', 'runs', run, 'review-scope');
+  const scope = writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', env, [], dir);
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.deepEqual(
+    readFileSync(join(dir, 'changes.txt'), 'utf8').trim().split('\n').slice(1).sort(),
+    ['deleted legacy-lock.json', 'modified package-lock.json'],
+  );
+  assert.equal(readFileSync(join(dir, 'start', 'package-lock.json'), 'utf8'), largeStart);
+  assert.equal(readFileSync(join(dir, 'start', 'legacy-lock.json'), 'utf8'), largeDeleted);
+});
+
+test('payment review applies normalized --exclude globs with trailing /, leading ./, and backslashes', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-normalized-excludes');
+  for (const rel of ['src/private/secret.ts', 'vault/token.txt', 'win/dir/keepout.ts']) {
+    mkdirSync(join(repo, rel, '..'), { recursive: true });
+    writeFileSync(join(repo, rel), 'excluded-bytes\n');
+  }
+  const exclude = ['src/private/', './vault/**', 'win\\dir\\'];
+  const run = '6f1c2a3b-0000-4000-8000-000000000013';
+  const first = ensureBaseline(repo, run, check.bundle, env, exclude, true);
+  assert.ok(first.ok, JSON.stringify(first));
+  const stored = execFileSync('git', ['ls-tree', '-r', '--name-only', first.baseline.snapshot], { cwd: repo, encoding: 'utf8' }).trim().split('\n');
+  assert.deepEqual(stored, ['src/app.ts']);
 });

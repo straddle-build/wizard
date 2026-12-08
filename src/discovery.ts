@@ -37,7 +37,11 @@ function sensitiveReason(name: string): ExclusionReason | null {
 // The regular expression pattern discovery and the payment review's session-state script (`writeExcludes` in review.ts)
 // use to match the same `--exclude` globs.
 export function globPattern(glob: string): string {
-  const body = glob
+  const normalized = glob
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/+$/, '');
+  const body = normalized
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*\*\//g, '\u0000')
     .replace(/\*\*/g, '\u0001')
@@ -63,6 +67,7 @@ function walk(repo: string, exclude: readonly string[]): Walk {
     let names: string[];
     // A directory that cannot be listed, or an entry that disappears while it is walked, is skipped and named.
     try { names = readdirSync(dir).sort(); } catch { result.excluded.push({ path: relative(root, dir).split(sep).join('/') || '.', reason: 'unreadable' }); return; }
+    const subdirs: string[] = [];
     for (const name of names) {
       if (result.files.length >= MAX_FILES) { result.truncated = true; return; }
       const abs = join(dir, name);
@@ -96,10 +101,14 @@ function walk(repo: string, exclude: readonly string[]): Walk {
       }
       if (info.isDirectory()) {
         if (depth >= MAX_DEPTH) { result.truncated = true; continue; }
-        visit(abs, depth + 1);
+        subdirs.push(abs);
       } else if (info.isFile()) {
         result.files.push(rel);
       }
+    }
+    for (const sub of subdirs) {
+      if (result.files.length >= MAX_FILES) { result.truncated = true; return; }
+      visit(sub, depth + 1);
     }
   };
   visit(root, 0);
@@ -198,21 +207,70 @@ const PLAID_PROCESSOR = plaidPattern(String.raw`processor_?token_?create`, Strin
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb)$/;
 // Tests, mocks, fixtures and installed packages name Plaid calls without the app making them.
 const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$/;
-// Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files, and
-// `/* */` and `//` comments elsewhere. Blocks go first, so a line-comment marker inside a string (a URL's `//`, a "#")
-// can't swallow a block's opener and leave its body. An unclosed block runs to the end of the file, which keeps the
-// scan linear. Each span becomes a space, so the text around it can't join into a call. Strings that look like comments
-// are stripped too; every step only removes text, which only loses Link evidence.
-const HASH_BLOCKS = /"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S]))|^=begin[\s\S]*?(?:^=end|$(?![\s\S]))/gm;
-const HASH_LINES = /#.*$/gm;
-const SLASH_BLOCKS = /\/\*[\s\S]*?(?:\*\/|$(?![\s\S]))/g;
-const SLASH_LINES = /\/\/.*$/gm;
+// Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
+// and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
+// Each comment span becomes a space, so the text around it can't join into a call.
+const HASH_BLOCKS = /"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S]))|^=begin[\s\S]*?(?:^=end|$(?![\s\S]))/my;
+
+function stripComments(code: string, rel: string): string {
+  const hash = /\.(?:py|rb)$/.test(rel);
+  const isGo = rel.endsWith('.go');
+  let out = '';
+  let copied = 0;
+  let i = 0;
+  while (i < code.length) {
+    const c = code[i]!;
+    if (hash && (c === '"' || c === "'" || c === '=')) {
+      HASH_BLOCKS.lastIndex = i;
+      if (HASH_BLOCKS.test(code)) {
+        out += code.slice(copied, i) + ' ';
+        copied = i = HASH_BLOCKS.lastIndex;
+        continue;
+      }
+    }
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < code.length && code[i] !== c && code[i] !== '\n') {
+        if (code[i] === '\\') i++;
+        i++;
+      }
+      if (i < code.length && code[i] === c) i++;
+      continue;
+    }
+    if (c === '`') {
+      i++;
+      while (i < code.length && code[i] !== '`') {
+        if (!isGo && code[i] === '\\') i++;
+        i++;
+      }
+      if (i < code.length && code[i] === '`') i++;
+      continue;
+    }
+    if (!hash && c === '/' && code[i + 1] === '*') {
+      out += code.slice(copied, i) + ' ';
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? code.length : end + 2;
+      copied = i;
+      continue;
+    }
+    if (hash ? c === '#' : c === '/' && code[i + 1] === '/') {
+      out += code.slice(copied, i) + ' ';
+      const end = code.indexOf('\n', i + 2);
+      i = end < 0 ? code.length : end;
+      copied = i;
+      continue;
+    }
+    i++;
+  }
+  return copied === 0 ? code : out + code.slice(copied);
+}
+
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
 
 // Which Plaid roles the app's source files show. Read under the same boundary as hashing: walked files only, no
 // symlinks. `complete` is false when the walk hid a directory, a symlink or a source file, or a source file couldn't be
-// read, so missing calls are unknown, not absent. Transfer and Identity Verification count anywhere in the text, comments
-// included; Link counts only outside comments. A misread either way keeps Migrate.
+// read, so missing calls are unknown, not absent. Transfer and Identity Verification calls count anywhere in the text,
+// comments included; Link and Link-token IDV product checks run on live (uncommented) code.
 function plaidUsage(root: string, scan: Walk): PlaidUsage {
   const usage: PlaidUsage = { migrate: false, link: false, processorTokens: false, complete: !scan.truncated };
   if (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || (SOURCE.test(e.path) && !NOT_APP_CODE.test(e.path)))) usage.complete = false;
@@ -223,8 +281,8 @@ function plaidUsage(root: string, scan: Walk): PlaidUsage {
     try {
       if (file.size > MAX_HASH_BYTES) { usage.complete = false; continue; }
       const code = readFileSync(file.fd, 'utf8');
-      const live = /\.(?:py|rb)$/.test(rel) ? code.replace(HASH_BLOCKS, ' ').replace(HASH_LINES, ' ') : code.replace(SLASH_BLOCKS, ' ').replace(SLASH_LINES, ' ');
-      const idvLink = PLAID_LINK_TOKEN.test(code) && PLAID_IDV_PRODUCT.test(code);
+      const live = stripComments(code, rel);
+      const idvLink = PLAID_LINK_TOKEN.test(live) && PLAID_IDV_PRODUCT.test(live);
       const processor = PLAID_PROCESSOR.test(live);
       usage.migrate ||= idvLink || PLAID_MIGRATE.test(code);
       usage.link ||= (!idvLink && PLAID_LINK_TOKEN.test(live)) || processor || PLAID_EXCHANGE.test(live);
@@ -234,6 +292,114 @@ function plaidUsage(root: string, scan: Walk): PlaidUsage {
     }
   }
   return usage;
+}
+
+function stripTomlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (quote) {
+      if (quote === '"' && c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function findClosingBracket(text: string, openAt: number): number {
+  let quote: '"' | "'" | null = null;
+  let depth = 0;
+  for (let i = openAt; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote) {
+      if (quote === '"' && c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '[') {
+      depth++;
+    } else if (c === ']') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+function parsePep508(spec: string, deps: Map<string, string>): void {
+  const m = /^\s*([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([^;]*)/.exec(spec);
+  if (m) deps.set(m[1]!.toLowerCase(), (m[2] ?? '').trim());
+}
+
+const TOML_DEP_TABLES = /^(?:tool\.poetry\.(?:(?:dev-)?dependencies|group\.[^.]+\.dependencies)|(?:dev-)?packages)$/;
+const TOML_POETRY_SUBTABLE = /^tool\.poetry\.(?:(?:dev-)?dependencies|group\.[^.]+\.dependencies)\.([a-z0-9_.-]+)$/;
+const TOML_ARRAY_TABLES = /^(?:project\.optional-dependencies|dependency-groups)$/;
+const TOML_METADATA_KEYS: Record<string, true> = {
+  name: true, version: true, description: true, readme: true, license: true, 'requires-python': true, 'build-backend': true, requires: true,
+};
+
+function parsePythonDeps(file: string, content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  if (file === 'requirements.txt') {
+    for (const raw of content.split('\n')) {
+      const line = raw.replace(/#.*$/, '').trim();
+      if (!line || line.startsWith('-')) continue;
+      parsePep508(line, deps);
+    }
+    return deps;
+  }
+
+  const lines = content.split('\n').map(stripTomlComment);
+  let section = '';
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const header = /^\[([^\[\]]+)\]$/.exec(trimmed);
+    if (header) {
+      section = header[1]!.trim().toLowerCase();
+      const sub = TOML_POETRY_SUBTABLE.exec(section);
+      if (sub && !deps.has(sub[1]!)) deps.set(sub[1]!, '');
+      continue;
+    }
+
+    const sub = TOML_POETRY_SUBTABLE.exec(section);
+    if (sub) {
+      const ver = /^version\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (ver) deps.set(sub[1]!, ver[1] ?? ver[2] ?? '');
+      continue;
+    }
+
+    const kv = /^("[^"]+"|'[^']+'|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(trimmed);
+    if (!kv) continue;
+    const key = kv[1]!.replace(/^["']|["']$/g, '').toLowerCase();
+    const rhs = kv[2]!.trim();
+
+    if (rhs.startsWith('[') && (((section === 'project' || section === '') && key === 'dependencies') || TOML_ARRAY_TABLES.test(section))) {
+      const rest = [rhs, ...lines.slice(i + 1)].join('\n');
+      const close = findClosingBracket(rest, 0);
+      const arrayBody = rest.slice(1, close);
+      for (const item of arrayBody.matchAll(/\{(?:[^}"']|"[^"]*"|'[^']*')*\}|"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
+        if (item[1] !== undefined || item[2] !== undefined) parsePep508(item[1] ?? item[2]!, deps);
+      }
+      i += rest.slice(0, close).split('\n').length - 1;
+      continue;
+    }
+
+    if (TOML_DEP_TABLES.test(section) || (section === '' && !Object.hasOwn(TOML_METADATA_KEYS, key))) {
+      const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+      if (str) {
+        deps.set(key, str[1] ?? str[2] ?? '');
+      } else if (rhs.startsWith('{')) {
+        const ver = /\bversion\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        deps.set(key, ver ? (ver[1] ?? ver[2] ?? '') : '');
+      }
+    }
+  }
+  return deps;
 }
 
 interface Manifest { ecosystem: Ecosystem; language: string; evidence: string[]; deps: Map<string, string>; file: string }
@@ -271,9 +437,7 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
   const python = ['pyproject.toml', 'requirements.txt', 'Pipfile'].find((f) => has.has(f));
   const pythonText = python ? read(python) : null;
   if (python && pythonText !== null) {
-    const deps = new Map<string, string>();
-    for (const m of pythonText.matchAll(/^\s*"?([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*([=<>~!]=?[^"#,\s]*)?/gm)) deps.set(m[1]!.toLowerCase(), m[2] ?? '');
-    manifests.push({ ecosystem: 'python', language: 'Python', evidence: [python], deps, file: python });
+    manifests.push({ ecosystem: 'python', language: 'Python', evidence: [python], deps: parsePythonDeps(python, pythonText), file: python });
   }
   const gemfile = has.has('Gemfile') ? read('Gemfile') : null;
   if (gemfile !== null) {
