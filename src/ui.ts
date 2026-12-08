@@ -10,7 +10,7 @@ const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
 // Numbered menus over plain lines. Cooked terminal mode keeps line editing and Ctrl-C with the terminal, and
 // the same code reads scripted answers from a pipe.
 export class Prompter {
-  #input: NodeJS.ReadableStream;
+  #input: NodeJS.ReadableStream & { isTTY?: boolean };
   #output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number };
   #color: boolean;
   #lines: string[] = [];
@@ -18,7 +18,7 @@ export class Prompter {
   #buffer = '';
   #ended = false;
 
-  constructor(input: NodeJS.ReadableStream, output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number }) {
+  constructor(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number }) {
     this.#input = input;
     this.#output = output;
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
@@ -93,7 +93,7 @@ export class Prompter {
   async ask(question: string): Promise<string | null> {
     this.#output.write(question);
     const line = await this.#nextLine();
-    if (line !== null && !process.stdin.isTTY) this.#output.write('\n');
+    if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
   }
 

@@ -35,5 +35,5 @@ jobs:
 
       - run: npm ci
       - run: npm run build
-      - run: npm install -g npm@^11.5.1
+      - run: npm install -g npm@11.21.3
       - run: npm publish --provenance --access public

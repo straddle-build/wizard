@@ -95,7 +95,7 @@ function answerText(answer: Answer, evidence: string[]): string {
 
 const CHOICE_LABELS: Record<keyof Choices, string> = { products: 'products', integrationType: 'integration type', sdk: 'SDK', notificationPath: 'notification path' };
 const CHOICE_KEYS = Object.keys(CHOICE_LABELS) as (keyof Choices)[];
-const PLAN_LABELS = { ...CHOICE_LABELS, bankConnection: 'bank connection' };
+export const PLAN_LABELS = { ...CHOICE_LABELS, bankConnection: 'bank connection' };
 type PlanDecisions = Partial<Record<keyof typeof PLAN_LABELS, string>>;
 
 // What the integration plan's Decisions table settles, in any plan state. A choice settled there supersedes the one
@@ -1160,7 +1160,7 @@ const FINISH_HERE = 'Finish here (skip Go Live)';
 
 // Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
 // row (skills straddle-integrate step 07-handoff and straddle-test step 06-evidence).
-const RECORDED_IDS = [
+export const RECORDED_IDS = [
   ['straddle-integration-report.md', 'Sandbox writes run', 'Operation', 'Created or reused'],
   ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
 ] as const;

@@ -111,6 +111,6 @@ Use `wizard skill list` to inspect the selected bundle, or `wizard skill run str
 
 ## Contribute
 
-See [Develop and test Wizard](docs/usage.md#develop-and-test-wizard) for the build commands and required skills fixture. The source branch includes changes after npm release `0.1.2`; [source-only behavior](docs/usage.md#source-only-behavior) identifies those differences.
+See [Develop and test Wizard](docs/usage.md#develop-and-test-wizard) for the build commands and required skills fixture.
 
 Report reproducible problems in [GitHub issues](https://github.com/straddle-build/wizard/issues). Licensed under [Apache-2.0](LICENSE).

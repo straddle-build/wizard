@@ -9,7 +9,12 @@ export interface Look { width: number; color: boolean }
 const SGR = { bold: '1', dim: '2', accent: '36', heading: '1;36', green: '32', yellow: '33', red: '31' } as const;
 export type Style = keyof typeof SGR;
 
-export const paint = (look: Look, style: Style, s: string): string => look.color && s ? `\x1b[${SGR[style]}m${s}\x1b[0m` : s;
+export const paint = (look: Look, style: Style, s: string): string => {
+  if (!look.color || !s) return s;
+  const open = `\x1b[${SGR[style]}m`;
+  const inner = s.replace(/\x1b\[0m(?=.)/gs, `\x1b[0m${open}`);
+  return `${open}${inner}${inner.endsWith('\x1b[0m') ? '' : '\x1b[0m'}`;
+};
 
 // Text from a repo file, safe to draw: line endings normalized, tabs as spaces, and escape sequences and every other
 // control character dropped, so a report can't retitle the terminal, write the clipboard or move the cursor.
@@ -48,15 +53,16 @@ function maxOf(values: Iterable<number>, least: number): number {
   return max;
 }
 
-// Splits plain s after at most w cells, between grapheme clusters. A first cluster wider than w goes alone, so it
-// always makes progress.
-function cut(s: string, w: number): [string, string] {
+// Keep a wide first glyph intact for callers that can reflow the layout. Only a glyph wider than
+// the entire terminal needs a one-cell replacement.
+function cut(s: string, w: number, screenWidth: number): [string, string] {
   if (ASCII.test(s)) return [s.slice(0, Math.max(1, w)), s.slice(Math.max(1, w))];
   let used = 0;
   let i = 0;
   for (const { segment } of GRAPHEMES.segment(s)) {
     const c = graphemeCells(segment);
     if (i && used + c > w) break;
+    if (c > screenWidth) return ['�', s.slice(segment.length)];
     used += c;
     i += segment.length;
   }
@@ -65,16 +71,16 @@ function cut(s: string, w: number): [string, string] {
 
 // Breaks a plain word wider than w into pieces, after the last punctuation in each piece when that keeps at least
 // half of it (paths, IDs and keys split at / - _ . : =), else at w.
-function breakWord(word: string, w: number): string[] {
+function breakWord(word: string, w: number, screenWidth: number): string[] {
   const pieces: string[] = [];
   while (cells(word) > w) {
-    let [head, rest] = cut(word, w);
+    let [head, rest] = cut(word, w, screenWidth);
     const at = /^.*[/\-_.,:;=&?]/s.exec(head)?.[0].length ?? 0;
     if (at >= head.length / 2) [head, rest] = [head.slice(0, at), head.slice(at) + rest];
     pieces.push(head);
     word = rest;
   }
-  pieces.push(word);
+  if (word) pieces.push(word);
   return pieces;
 }
 
@@ -119,7 +125,7 @@ export function wrap(text: string, w: number, look: Look): string[] {
   let used = 0;
   for (let { s, w: ww } of words(text, look)) {
     if (ww > w) {
-      const pieces = breakWord(stripVTControlCharacters(s), w);
+      const pieces = breakWord(stripVTControlCharacters(s), w, look.width);
       if (used) lines.push(line);
       for (const piece of pieces.slice(0, -1)) lines.push(piece);
       [line, used, s, ww] = ['', 0, pieces.at(-1)!, cells(pieces.at(-1)!)];
@@ -139,20 +145,40 @@ export function wrap(text: string, w: number, look: Look): string[] {
 // wrapped, and a bare string as a full-width paragraph, '' a blank line. The label column takes at most 28 cells and
 // 40% of the body, so the value column always has room.
 export function card(look: Look, title: string, rows: readonly (string | readonly [string, string])[]): string {
-  const outer = Math.max(12, look.width);
-  const body = outer - 4;
+  const outer = Math.max(1, look.width);
   const plain = { ...look, color: false };
+  if (outer < 7) {
+    const lines: string[] = [];
+    if (title) for (const l of wrap(title, outer, plain)) lines.push(paint(look, 'bold', l));
+    for (const r of rows) {
+      if (typeof r === 'string') for (const l of wrap(r, outer, look)) lines.push(l);
+      else {
+        if (r[0]) for (const l of wrap(r[0], outer, plain)) lines.push(paint(look, 'bold', l));
+        for (const l of wrap(r[1], outer, look)) lines.push(l);
+      }
+    }
+    return lines.join('\n');
+  }
+  const body = outer - 4;
   const labelW = Math.min(28, Math.floor(body * 0.4), maxOf(rows.map((r) => typeof r === 'string' ? 0 : cells(r[0])), 0));
   const valueW = body - labelW - 2;
-  const t = cut(title, outer - 6)[0];
+  const t = cut(title, outer - 5, outer)[0];
   const lines = [t ? `┌─ ${paint(look, 'bold', t)} ${'─'.repeat(outer - 5 - cells(t))}┐` : `┌${'─'.repeat(outer - 2)}┐`];
   for (const r of rows) {
     if (typeof r === 'string') {
       for (const l of wrap(r, body, look)) lines.push(`│ ${pad(l, body)} │`);
       continue;
     }
-    const labels = wrap(r[0], labelW, plain);
-    const values = wrap(r[1], valueW, look);
+    const labels = labelW >= 1 ? wrap(r[0], labelW, plain) : [];
+    const values = valueW >= 1 ? wrap(r[1], valueW, look) : [];
+    const fitsColumns = valueW >= 1 && (!r[0] || labelW >= 1)
+      && labels.every((l) => cells(l) <= labelW)
+      && values.every((l) => cells(l) <= valueW);
+    if (!fitsColumns) {
+      if (r[0]) for (const l of wrap(r[0], body, plain)) lines.push(`│ ${paint(look, 'bold', pad(l, body))} │`);
+      for (const l of wrap(r[1], body, look)) lines.push(`│ ${pad(l, body)} │`);
+      continue;
+    }
     for (let k = 0; k < Math.max(labels.length, values.length); k++) {
       lines.push(`│ ${paint(look, 'bold', pad(labels[k] ?? '', labelW))}  ${pad(values[k] ?? '', valueW)} │`);
     }
@@ -245,7 +271,7 @@ export function markdown(look: Look, text: string): string {
       for (i++; i < lines.length && !lines[i]!.trimStart().startsWith('```'); i++) {
         let rest = `  ${lines[i]}`;
         do {
-          const [head, tail] = cut(rest, look.width);
+          const [head, tail] = cut(rest, look.width, look.width);
           out.push(paint(look, 'dim', head));
           rest = tail && look.width > 4 ? `  ${tail}` : tail;
         } while (rest);
@@ -258,9 +284,15 @@ export function markdown(look: Look, text: string): string {
     } else if ((m = /^(\s*)([-*+]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(line))) {
       // A checkbox item shows its box in place of the bullet.
       const marker = m[3] ? (m[3].trim() === '[ ]' ? '☐ ' : '☑ ') : /\d/.test(m[2]!) ? `${m[2]} ` : '• ';
-      const indent = Math.min(m[1]!.length, 8);
-      const hang = indent + marker.length;
-      wrap(m[4]!, look.width - hang, look).forEach((l, k) => out.push(k ? ' '.repeat(hang) + l : ' '.repeat(indent) + paint(look, 'accent', marker.trimEnd()) + ' ' + l));
+      const width = Math.max(1, look.width);
+      if (marker.length + 2 > width) {
+        for (const l of wrap(marker.trimEnd(), width, { ...look, color: false })) out.push(paint(look, 'accent', l));
+        for (const l of wrap(m[4]!, width, look)) out.push(l);
+      } else {
+        const indent = Math.min(m[1]!.length, 8, Math.max(0, width - marker.length - 2));
+        const hang = indent + marker.length;
+        wrap(m[4]!, width - hang, look).forEach((l, k) => out.push(k ? ' '.repeat(hang) + l : ' '.repeat(indent) + paint(look, 'accent', marker.trimEnd()) + ' ' + l));
+      }
     } else if (!line.trim()) {
       blank();
     } else {
@@ -295,9 +327,10 @@ const GLYPHS: Record<string, readonly [string, string, string]> = {
 };
 const wordmark = (look: Look, word: string) => [0, 1, 2].map((row) => paint(look, 'heading', [...word].map((ch) => GLYPHS[ch]![row]).join('  ').trimEnd()));
 
-// The splash: a wizard beside "STRADDLE WIZARD" in block letters, 12 lines, 68 cells. Under 80 columns it's one line.
+// Under 80 columns the splash uses just its name and star.
 export function splash(look: Look): string[] {
-  if (look.width < 80) return [`${paint(look, 'yellow', '✦')} ${paint(look, 'heading', 'Straddle Wizard')}`];
+  if (look.width < 80) return wrap('✦ Straddle Wizard', look.width, look)
+    .map((line) => line.replace(/✦|[^\s✦].*/g, (run) => paint(look, run === '✦' ? 'yellow' : 'heading', run)));
   const right = ['', '', ...wordmark(look, 'STRADDLE'), '', ...wordmark(look, 'WIZARD'), '', paint(look, 'dim', 'Straddle, set up by your coding agent')];
   return FIGURE.map((f, i) => (f.padEnd(21).replace(/[✦*.]+|[^\s✦*.]+/g, (run) => paint(look, /[✦*.]/.test(run) ? 'yellow' : 'accent', run)) + '  ' + (right[i] ?? '')).trimEnd());
 }

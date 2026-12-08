@@ -2,5 +2,5 @@
   "config": {
     "MD013": false
   },
-  "ignores": ["**/node_modules/**", ".straddle-skills/**"]
+  "ignores": ["**/node_modules/**", ".straddle-skills/**", "tests/fixtures/**"]
 }
