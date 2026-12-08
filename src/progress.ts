@@ -96,7 +96,9 @@ export function progress(repo: string, exclude: readonly string[], steps: Readon
     const reported = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
     const marker = reported?.kind === 'marker' ? reported.marker : undefined;
     const agrees = marker?.kind === 'handoff' && SKILLS[skill].advanceOn.includes(marker.status ?? '');
-    const done = observed ? agrees && (record ? record.done : entered > 0) : record?.done === true;
+    const reportFile = !observed && !record ? SKILLS[skill].report : undefined;
+    const reportPresent = reportFile ? readRepoFile(repo, reportFile, exclude).kind === 'read' : false;
+    const done = observed ? agrees && (record ? record.done : entered > 0) : record ? record.done : reportPresent;
     const finished = record ? record.done : done;
     return { skill, record, entered, total, reported: marker, done, finished, skipped: false };
   });

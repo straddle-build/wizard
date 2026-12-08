@@ -936,12 +936,26 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
   for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit before the plan existed: ${e.path}`);
+  const sessionAbort = leg
+    .map((skill) => {
+      const last = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
+      return last?.kind === 'marker' && last.marker.kind === 'abort' ? { skill, reason: last.marker.reason } : null;
+    })
+    .findLast((a) => a !== null);
+  const activeSkill = next ?? leg.at(-1) ?? begin;
+  const cleanNoFileFinish = !observedRun(receipt)
+    && next !== null
+    && atEnd.items.every((p) => p.finished || (!SKILLS[p.skill].record && !SKILLS[p.skill].report && leg.includes(p.skill)));
   let advanced = false;
-  if (next === null) finish(receipt, 'completed', 'every step is done and on file');
-  else if (exit.error) finish(receipt, 'blocked', ended);
-  else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${SKILLS[next].title}`);
-  else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${SKILLS[next].title}; I don't advance past a failed session`);
-  else if (!run.includes(next) && (sends > 0 || setupLeft)) finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
+  if (exit.error) finish(receipt, 'blocked', ended);
+  else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${SKILLS[activeSkill].title}`);
+  else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${SKILLS[activeSkill].title}; I don't advance past a failed session`);
+  else if (sessionAbort) interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${SKILLS[sessionAbort.skill].title}: ${sessionAbort.reason ?? 'no reason given'}`);
+  else if (next === null) finish(receipt, 'completed', 'every step is done and on file');
+  else if (cleanNoFileFinish) {
+    for (const item of atEnd.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
+    finish(receipt, 'completed', 'every step is done');
+  } else if (!run.includes(next) && (sends > 0 || setupLeft)) finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
   else {
     const at = atEnd.items.find((p) => p.skill === next)!;
     const said = at.reported;
@@ -1019,7 +1033,14 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   if (!back) return finish(receipt, 'ready', `handed off to ${label} at ${SKILLS[run[0]!].title}`);
   const now = currentProgress(receipt, steps);
   const next = nextStep(now.items);
-  finish(receipt, next ? 'ready' : 'completed', next ? `next: ${SKILLS[next].title}` : 'every step is done and on file');
+  const cleanNoFileFinish = next !== null
+    && now.items.every((p) => p.finished || (!SKILLS[p.skill].record && !SKILLS[p.skill].report && run.includes(p.skill)));
+  if (cleanNoFileFinish) {
+    for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
+    finish(receipt, 'completed', 'every step is done');
+  } else {
+    finish(receipt, next ? 'ready' : 'completed', next ? `next: ${SKILLS[next].title}` : 'every step is done and on file');
+  }
   return printReport(io, receipt, now, bundle);
 }
 

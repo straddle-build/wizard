@@ -1006,8 +1006,10 @@ test('the later of a reported abort and handoff decides the tick: a recovered st
   assert.match(recovered.stdout, /✓ Integrate\s+straddle-integration-report\.md: Status: complete, for the current approved plan · reported complete · 2 of/);
 
   const abortedAfterHandoff = await run(`${complete}\n${abort}`);
+  assert.equal(abortedAfterHandoff.code, 130, abortedAfterHandoff.stdout);
   assert.match(abortedAfterHandoff.stdout, /▶ Integrate\s+straddle-integration-report\.md: Status: complete, for the current approved plan · reported STRADDLE_ABORT \(plan not approved\)/);
   assert.doesNotMatch(abortedAfterHandoff.stdout, /reported complete/);
+  assert.doesNotMatch(abortedAfterHandoff.stdout, /integrate program, completed/);
 });
 
 test('resume finishes cancelled upfront choices, applies new exclusions before inspecting, and hands corrected context to the agent', async () => {
@@ -1681,4 +1683,57 @@ test('right after Welcome, Wizard shows a non-blocking notice for missing shell 
   assert.match(betweenLive, /sk_live_/);
   assert.match(betweenLive, /Sandbox key/);
   assert.ok(!live.stdout.includes(liveSecret) && !live.stderr.includes(liveSecret), 'live key value must never be printed');
+});
+
+test('a failed or signaled session over an existing valid contract file never reports completed', async () => {
+  for (const [label, script, expectedCode, expectedState, expectedMatch] of [
+    ['non-zero exit', { steps: ['01-begin'], exit: 7, text: '' }, 1, 'blocked', /exited with code 7 during Integrate/],
+    ['signal', { steps: ['01-begin'], signal: 'SIGTERM', text: '' }, 130, 'aborted', /ended by signal SIGTERM during Integrate/],
+    ['STRADDLE_ABORT', { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-integrate","reason":"developer cancelled"}' }, 130, 'aborted', /STRADDLE_ABORT for Integrate: developer cancelled/],
+  ] as const) {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN, 'straddle-integration-report.md': report('complete') });
+    const claude = fakeClaude();
+    claude.sessions({ 'straddle-integrate': script });
+
+    const r = await runWizard(['integrate', '--client', 'claude'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '1'] });
+
+    assert.equal(r.code, expectedCode, `${label}: ${r.stdout}`);
+    assert.equal(readReceipt(repo).state, expectedState, label);
+    assert.match(r.stdout, expectedMatch, label);
+    assert.doesNotMatch(r.stdout, /integrate program, completed/, label);
+  }
+});
+
+test('aborting Plan when STRADDLE_API_KEY is unset reports Plan abort rather than a configuration error', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"stopped during discovery"}' } });
+
+  const r = await runWizard([], { cwd: repo, claude, env: {}, input: [...CHOOSE_CONTEXT, '1'] });
+
+  assert.equal(r.code, 130, r.stdout);
+  assert.equal(readReceipt(repo).state, 'aborted');
+  assert.match(readReceipt(repo).stateReason, /STRADDLE_ABORT for Plan: stopped during discovery/);
+  assert.match(r.stdout, /Your agent reported STRADDLE_ABORT for Plan: stopped during discovery/);
+});
+
+test('wizard audit and wizard get-started finish completed in Cursor Auto and Manual modes', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  for (const mode of ['auto', 'manual'] as const) {
+    const auditRepo = nextRepo();
+    writeFiles(auditRepo, { 'straddle-audit-report.md': '# Straddle audit\n\nStatus: clean\n' });
+    const audit = await runWizard(['audit', '--client', 'cursor', '--mode', mode], { cwd: auditRepo, env, input: ['1', '1'] });
+    assert.equal(audit.code, 0, `audit ${mode}: ${audit.stdout}${audit.stderr}`);
+    assert.equal(readReceipt(auditRepo).state, 'completed', `audit ${mode}`);
+    assert.match(audit.stdout, /✓ Audit/, `audit ${mode}`);
+
+    const getStartedRepo = nextRepo();
+    const gs = await runWizard(['get-started', '--client', 'cursor', '--mode', mode], { cwd: getStartedRepo, env, input: [...CHOICES, '1'] });
+    assert.equal(gs.code, 0, `get-started ${mode}: ${gs.stdout}${gs.stderr}`);
+    assert.equal(readReceipt(getStartedRepo).state, 'completed', `get-started ${mode}`);
+    assert.match(gs.stdout, /✓ Get Started/, `get-started ${mode}`);
+  }
 });
