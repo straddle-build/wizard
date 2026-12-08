@@ -1,8 +1,9 @@
-// Straddle configuration as the developer's shell declares it. Presence only: the key value is never read into
-// Wizard state, printed or stored.
+// Straddle configuration as the developer's shell declares it. Presence and the `sk_live_` prefix only: the key value
+// is never stored in Wizard state or printed.
 
 export interface StraddleConfiguration {
   key: 'present' | 'missing';
+  liveKey: boolean;
   environment: string;
   // Each entry blocks every Straddle request by the skills that send them.
   errors: string[];
@@ -10,7 +11,9 @@ export interface StraddleConfiguration {
 
 export function straddleConfiguration(env: NodeJS.ProcessEnv): StraddleConfiguration {
   const errors: string[] = [];
-  const key = env.STRADDLE_API_KEY ? 'present' : 'missing';
+  const rawKey = env.STRADDLE_API_KEY?.trim() ?? '';
+  const key = rawKey ? 'present' : 'missing';
+  const liveKey = rawKey.startsWith('sk_live_');
   if (key === 'missing') errors.push('STRADDLE_API_KEY is not set');
 
   const declared = env.STRADDLE_ENVIRONMENT?.trim() || undefined;
@@ -20,7 +23,7 @@ export function straddleConfiguration(env: NodeJS.ProcessEnv): StraddleConfigura
   let environment: string;
   if (baseUrl) {
     const sandbox = baseUrl === 'https://sandbox.straddle.com';
-    const local = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(baseUrl);
+    const local = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(baseUrl);
     environment = sandbox ? 'sandbox (STRADDLE_BASE_URL)' : local ? `offline synthetic target ${baseUrl} (the skill checks its conditions)` : `${baseUrl} (STRADDLE_BASE_URL)`;
     if (!sandbox && !local) errors.push(`STRADDLE_BASE_URL is ${baseUrl}, not the Sandbox host`);
     if (declared && (declared === 'sandbox') !== (sandbox || local)) {
@@ -36,5 +39,5 @@ export function straddleConfiguration(env: NodeJS.ProcessEnv): StraddleConfigura
     environment = 'not declared';
     errors.push('no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
   }
-  return { key, environment, errors };
+  return { key, liveKey, environment, errors };
 }

@@ -2,12 +2,15 @@
 // This is simulated-adapter evidence. Native client proof is recorded separately.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { CLIENT_LABEL, launchCommand } from '../src/clients.ts';
-import { start, type JourneyOptions } from '../src/journey.ts';
+import { straddleConfiguration } from '../src/configuration.ts';
+import { cursorProjectSlug, start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -123,7 +126,7 @@ test('first run without a bundle previews the release download, and cancelling i
   claude.setState({ installed: true });
   const server = await releaseServer([{ tag: 'v0.1.0' }]);
 
-  const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOOSE_CONTEXT, '2'] });
+  const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOICES, '2'] });
   await server.close();
 
   assert.equal(r.code, 130, r.stdout + r.stderr);
@@ -1005,8 +1008,10 @@ test('the later of a reported abort and handoff decides the tick: a recovered st
   assert.match(recovered.stdout, /✓ Integrate\s+straddle-integration-report\.md: Status: complete, for the current approved plan · reported complete · 2 of/);
 
   const abortedAfterHandoff = await run(`${complete}\n${abort}`);
+  assert.equal(abortedAfterHandoff.code, 130, abortedAfterHandoff.stdout);
   assert.match(abortedAfterHandoff.stdout, /▶ Integrate\s+straddle-integration-report\.md: Status: complete, for the current approved plan · reported STRADDLE_ABORT \(plan not approved\)/);
   assert.doesNotMatch(abortedAfterHandoff.stdout, /reported complete/);
+  assert.doesNotMatch(abortedAfterHandoff.stdout, /integrate program, completed/);
 });
 
 test('resume finishes cancelled upfront choices, applies new exclusions before inspecting, and hands corrected context to the agent', async () => {
@@ -1232,7 +1237,7 @@ test('Manual starts no agent process for any client: it prints the paste text, a
     assert.match(resumed.stdout, /Mode\s+Manual \(I tell you what to paste\)/);
     assert.match(resumed.stdout, paste);
     // Every call a fake recorded is an inspection: no agent ran.
-    for (const call of fake.calls()) assert.match(call, /^(claude|codex|cursor-agent) (--version|status|auth status --json|login status|plugin (marketplace )?list --json|mcp list --json)$/, `${client}: ${call}`);
+    for (const call of fake.calls()) assert.match(call, /^(claude|codex|cursor-agent) (--version|status( --format json)?|auth status --json|login status|plugin (marketplace )?list --json|mcp list --json)$/, `${client}: ${call}`);
   }
 });
 
@@ -1635,4 +1640,429 @@ test('Go Live not ready: a terminal shows its report once, without repeating the
   assert.ok(!screen.includes('Go Live gaps'), screen);
   assert.match(pipe.stdout, /Go Live gaps \(straddle-go-live-report\.md\)\n  \| Gap \| Fix \|\n  \| --- \| --- \|\n  \| No Production webhook secret \| Set STRADDLE_WEBHOOK_SECRET in Production \|\n/);
   assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
+});
+
+test('straddleConfiguration trims whitespace keys, detects sk_live_ without storing it, and accepts IPv6 loopback [::1]', () => {
+  const blank = straddleConfiguration({ STRADDLE_API_KEY: '   \t\n ', STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(blank.key, 'missing');
+  assert.equal(blank.liveKey, false);
+  assert.deepEqual(blank.errors, ['STRADDLE_API_KEY is not set']);
+
+  const secret = 'sk_live_super_secret_value_999';
+  const live = straddleConfiguration({ STRADDLE_API_KEY: `  ${secret}  `, STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(live.key, 'present');
+  assert.equal(live.liveKey, true);
+  assert.deepEqual(live.errors, []);
+  assert.ok(!JSON.stringify(live).includes(secret), 'key value must never appear in configuration state');
+
+  const ipv6Port = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1]:4010', STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(ipv6Port.liveKey, false);
+  assert.deepEqual(ipv6Port.errors, []);
+  assert.match(ipv6Port.environment, /offline synthetic target http:\/\/\[::1\]:4010/);
+
+  const ipv6Bare = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1]' });
+  assert.deepEqual(ipv6Bare.errors, []);
+
+  const ipv6BadHost = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1].evil.com' });
+  assert.match(ipv6BadHost.errors[0] ?? '', /not the Sandbox host/);
+});
+
+test('right after Welcome, Wizard shows a non-blocking notice for missing shell key (.env not read) or sk_live_ without printing the key', async () => {
+  const missingRepo = nextRepo();
+  const missing = await runWizard(['plan', '--client', 'claude'], { cwd: missingRepo, claude: fakeClaude(), env: { STRADDLE_API_KEY: '   ' }, input: ['1', '5'] });
+  assert.equal(missing.code, 130, missing.stdout);
+  const welcomeEnd = missing.stdout.indexOf('Ready?');
+  const choicesStart = missing.stdout.indexOf('What do you want to build?');
+  const betweenMissing = missing.stdout.slice(welcomeEnd, choicesStart);
+  assert.match(betweenMissing, /STRADDLE_API_KEY is not set in this shell/);
+  assert.match(betweenMissing, /\.env/);
+
+  const liveSecret = 'sk_live_never_echo_this_token_42';
+  const liveRepo = nextRepo();
+  const live = await runWizard(['plan', '--client', 'claude'], { cwd: liveRepo, claude: fakeClaude(), env: { STRADDLE_API_KEY: liveSecret, STRADDLE_ENVIRONMENT: 'sandbox' }, input: ['1', '5'] });
+  assert.equal(live.code, 130, live.stdout);
+  const betweenLive = live.stdout.slice(live.stdout.indexOf('Ready?'), live.stdout.indexOf('What do you want to build?'));
+  assert.match(betweenLive, /sk_live_/);
+  assert.match(betweenLive, /Sandbox key/);
+  assert.ok(!live.stdout.includes(liveSecret) && !live.stderr.includes(liveSecret), 'live key value must never be printed');
+});
+
+test('a failed or signaled session over an existing valid contract file never reports completed', async () => {
+  for (const [label, script, expectedCode, expectedState, expectedMatch] of [
+    ['non-zero exit', { steps: ['01-begin'], exit: 7, text: '' }, 1, 'blocked', /exited with code 7 during Integrate/],
+    ['signal', { steps: ['01-begin'], signal: 'SIGTERM', text: '' }, 130, 'aborted', /ended by signal SIGTERM during Integrate/],
+    ['STRADDLE_ABORT', { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-integrate","reason":"developer cancelled"}' }, 130, 'aborted', /STRADDLE_ABORT for Integrate: developer cancelled/],
+  ] as const) {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN, 'straddle-integration-report.md': report('complete') });
+    const claude = fakeClaude();
+    claude.sessions({ 'straddle-integrate': script });
+
+    const r = await runWizard(['integrate', '--client', 'claude'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '1'] });
+
+    assert.equal(r.code, expectedCode, `${label}: ${r.stdout}`);
+    assert.equal(readReceipt(repo).state, expectedState, label);
+    assert.match(r.stdout, expectedMatch, label);
+    assert.doesNotMatch(r.stdout, /integrate program, completed/, label);
+  }
+});
+
+test('aborting Plan when STRADDLE_API_KEY is unset reports Plan abort rather than a configuration error', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"stopped during discovery"}' } });
+
+  const r = await runWizard([], { cwd: repo, claude, env: {}, input: [...CHOOSE_CONTEXT, '1'] });
+
+  assert.equal(r.code, 130, r.stdout);
+  assert.equal(readReceipt(repo).state, 'aborted');
+  assert.match(readReceipt(repo).stateReason, /STRADDLE_ABORT for Plan: stopped during discovery/);
+  assert.match(r.stdout, /Your agent reported STRADDLE_ABORT for Plan: stopped during discovery/);
+});
+
+test('wizard audit and wizard get-started finish completed in Cursor Auto and Manual modes', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  for (const mode of ['auto', 'manual'] as const) {
+    const auditRepo = nextRepo();
+    writeFiles(auditRepo, { 'straddle-audit-report.md': '# Straddle audit\n\nStatus: clean\n' });
+    const audit = await runWizard(['audit', '--client', 'cursor', '--mode', mode], { cwd: auditRepo, env, input: ['1', '1'] });
+    assert.equal(audit.code, 0, `audit ${mode}: ${audit.stdout}${audit.stderr}`);
+    assert.equal(readReceipt(auditRepo).state, 'completed', `audit ${mode}`);
+    assert.match(audit.stdout, /✓ Audit/, `audit ${mode}`);
+
+    const getStartedRepo = nextRepo();
+    const gs = await runWizard(['get-started', '--client', 'cursor', '--mode', mode], { cwd: getStartedRepo, env, input: [...CHOICES, '1'] });
+    assert.equal(gs.code, 0, `get-started ${mode}: ${gs.stdout}${gs.stderr}`);
+    assert.equal(readReceipt(getStartedRepo).state, 'completed', `get-started ${mode}`);
+    assert.match(gs.stdout, /✓ Get Started/, `get-started ${mode}`);
+    const status = await runWizard(['status', '--json'], { cwd: getStartedRepo, env });
+    assert.equal(JSON.parse(status.stdout).run.progress, 'Get Started ✓');
+    assert.equal(JSON.parse(status.stdout).run.paste, null);
+    const resumed = await runWizard(['resume'], { cwd: getStartedRepo, env });
+    assert.match(resumed.stdout, /nothing to resume/);
+  }
+});
+
+test('Cursor aborts Get Started even when the process exits cleanly; resume ignores the previous abort', async () => {
+  const cwd = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const bin = join(fake.env.PATH.split(':')[0]!, 'cursor-agent');
+  const client = readFileSync(bin, 'utf8');
+  const entry = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'STRADDLE_ABORT {"skill":"straddle-get-started","reason":"cancelled"}' }] } });
+  writeFileSync(bin, client.replace("echo '{}'", `echo '${entry}'`));
+  const stopped = await runWizard(['get-started', '--client', 'cursor', '--mode', 'auto'], { cwd, env: fake.env, input: [...CHOICES, '1'] });
+  assert.equal(stopped.code, 130, stopped.stdout);
+  assert.match(readReceipt(cwd).stateReason, /STRADDLE_ABORT for Get Started: cancelled/);
+  writeFileSync(bin, client);
+  const resumed = await runWizard(['resume'], { cwd, env: fake.env, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.equal(readReceipt(cwd).state, 'completed');
+});
+
+test('cancelling Start fresh before choosing agent and mode leaves the prior receipt, events, and contract files intact for wizard resume', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ ...DEFAULT_SESSIONS, 'straddle-integrate': { ...DEFAULT_SESSIONS['straddle-integrate'], stop: true } });
+
+  const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  assert.equal(first.code, 0, first.stdout);
+  const receiptBefore = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+  const eventsBefore = readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8');
+
+  // Start fresh -> Continue -> choices -> Claude Code -> Cancel at Auto/Manual.
+  const cancelled = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['2', ...CHOICES, '1', '3'] });
+  assert.equal(cancelled.code, 130, cancelled.stdout);
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), receiptBefore);
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8'), eventsBefore);
+  assert.equal(readFileSync(join(repo, 'straddle-integration-plan.md'), 'utf8'), APPROVED_PLAN);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard')).filter((f) => f.includes('receipt.json.')), []);
+
+  // Prior run resumes cleanly at Test.
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.match(resumed.stdout, /Resume at Test/);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('resume never assigns a later session-start to a finished Manual handoff', async () => {
+  const cwd = nextRepo();
+  const first = await runWizard(['setup', '--client', 'claude', '--mode', 'manual'], { cwd, input: [...CHOICES, '2'] });
+  assert.equal(first.code, 0, first.stdout);
+  assert.ok(readReceipt(cwd).sessions[0]!.endedAt);
+  writeFileSync(join(cwd, '.straddle-wizard', 'events.jsonl'), JSON.stringify({
+    kind: 'session-start', at: new Date().toISOString(), session: 'other-session-id',
+  }) + '\n');
+  const claude = fakeClaude();
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume', '--mode', 'auto'], { cwd, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.equal(readReceipt(cwd).sessions[0]!.sessionId, null);
+  assert.ok(!launches(claude)[0]!.includes('--resume'));
+});
+
+test('wizard resume recovers a crashed session ID persisted in events.jsonl and reopens the existing agent session', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ ...DEFAULT_SESSIONS, 'straddle-integrate': { ...DEFAULT_SESSIONS['straddle-integrate'], stop: true } });
+
+  // First run saves receipt + events.jsonl with a real session-start event.
+  const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  assert.equal(first.code, 0, first.stdout);
+  const original = readReceipt(repo);
+  const originalSessionId = original.sessions[0]!.sessionId!;
+  assert.ok(originalSessionId);
+
+  // Simulate a Wizard crash before saving sessionId or endedAt to receipt.json.
+  const crashed = {
+    ...original,
+    wizardPid: 999_999_999,
+    state: 'running',
+    sessions: [{ ...original.sessions[0]!, sessionId: null, endedAt: null, exit: null }],
+  };
+  writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(crashed, null, 2));
+
+  claude.sessions(DEFAULT_SESSIONS);
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  const [, second] = launches(claude);
+  assert.equal(second![second!.indexOf('--resume') + 1], originalSessionId);
+  assert.equal(readReceipt(repo).sessions[0]!.sessionId, originalSessionId);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('cursorProjectSlug normalizes Unix and Windows path separators, drive colons, and dots', () => {
+  assert.equal(cursorProjectSlug('/Users/dev/my.app'), 'Users-dev-my-app');
+  assert.equal(cursorProjectSlug('C:\\Users\\dev\\my.app'), 'C--Users-dev-my-app');
+  assert.equal(cursorProjectSlug('D:\\work\\.straddle\\app'), 'D--work--straddle-app');
+});
+
+test('--yes skips the bundle download prompt during guided runs', async () => {
+  const repo = nextRepo();
+  const cache = tempDir('cache');
+  const claude = fakeClaude();
+  claude.sessions(DEFAULT_SESSIONS);
+  const server = await releaseServer([{ tag: 'v0.1.0' }]);
+  const env = { ...CONFIGURED, ...RELEASES(cache, server) };
+
+  // Choices + Claude + Auto + Start (no download confirmation prompt).
+  const r = await runWizard(['setup', '--yes'], { cwd: repo, claude, env, input: [...CHOOSE_CONTEXT, '1'] });
+  await server.close();
+
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /Download the Straddle skills\?/);
+  assert.match(r.stdout, /Verified straddle-plugin-0\.1\.0\.zip against the v0\.1\.0 SHA256SUMS\./);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('wizard install repairs an already-installed plugin using updatePlan', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.setState({ installed: true });
+
+  const r = await runWizard(['install', '--client', 'claude', '--yes'], { cwd: repo, claude });
+
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /claude plugin uninstall straddle@straddle/);
+  assert.match(r.stdout, /claude plugin install straddle@straddle/);
+  assert.match(r.stdout, /matches the Wizard's bundle/);
+});
+
+test('wizard status merges CLI and environment --exclude without mutating receipt.json', async () => {
+  const repo = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+  writeFiles(repo, { 'straddle-setup.md': SETUP_FILE });
+
+  await runWizard(['setup', '--client', 'cursor', '--mode', 'manual'], { cwd: repo, env, input: [...CHOICES, '1'] });
+  const before = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+
+  const plain = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, env })).stdout);
+  assert.equal(plain.run.progress, 'Setup ✓');
+
+  const cliExcluded = JSON.parse((await runWizard(['status', '--json', '--exclude', 'straddle-setup.md'], { cwd: repo, env })).stdout);
+  assert.doesNotMatch(cliExcluded.run.progress, /Setup ✓/);
+
+  const envExcluded = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, env: { ...env, STRADDLE_WIZARD_EXCLUDE: 'straddle-setup.md' } })).stdout);
+  assert.doesNotMatch(envExcluded.run.progress, /Setup ✓/);
+
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), before);
+});
+
+test('empty --dir or --bundle and --json on interactive commands exit with code 2', async () => {
+  const repo = nextRepo();
+  const cases: Array<[string[], RegExp]> = [
+    [['--dir', ''], /--dir requires a non-empty path/],
+    [['--dir', '   '], /--dir requires a non-empty path/],
+    [['--bundle', ''], /--bundle requires a non-empty path/],
+    [['--json'], /--json/],
+    [['plan', '--json'], /--json/],
+    [['resume', '--json'], /--json/],
+    [['install', '--client', 'claude', '--json'], /--json/],
+  ];
+  for (const [args, expected] of cases) {
+    const r = await runWizard(args, { cwd: repo });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, expected, args.join(' '));
+  }
+});
+
+test('startup client inspection runs once per client across chooseClient, chooseMode, and ensureReady', async () => {
+  const repo = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+  const localPlugin = join(env.HOME, '.cursor', 'plugins', 'local', 'straddle', '.cursor-plugin');
+  mkdirSync(localPlugin, { recursive: true });
+  writeFileSync(join(localPlugin, 'plugin.json'), JSON.stringify({ name: 'straddle' }));
+
+  // Choices, Cursor (3), Manual (2), then Stop here (2).
+  const r = await runWizard(['setup'], { cwd: repo, env, input: [...CHOICES, '3', '2', '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+
+  const calls = fake.calls();
+  assert.equal(calls.filter((c) => c === 'claude --version').length, 1, calls.join('\n'));
+  assert.equal(calls.filter((c) => c === 'codex --version').length, 1, calls.join('\n'));
+  assert.equal(calls.filter((c) => c === 'cursor-agent --version').length, 1, calls.join('\n'));
+});
+
+test('Ctrl-C at Finish here preserves the ready receipt', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions(STOP_AFTER_TEST);
+  const env = {
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: repo,
+    NO_COLOR: '1',
+    STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+    STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+    FAKE_CLAUDE_STATE: claude.state,
+    ...CONFIGURED,
+  };
+  const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts')], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  const prompted = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.includes('Finish here (skip Go Live)')) prompted.resolve();
+  });
+  const closed = Promise.withResolvers<number | null>();
+  child.on('close', (code) => { prompted.resolve(); closed.resolve(code); });
+  child.stdin.write([...CHOOSE_CONTEXT, '1'].join('\n') + '\n');
+  await prompted.promise;
+  child.kill('SIGINT');
+  assert.equal(await closed.promise, 0, stdout);
+  const receipt = readReceipt(repo);
+  assert.equal(receipt.state, 'ready');
+  assert.equal(receipt.stateReason, 'next: Go Live');
+});
+
+test('a second Ctrl-C force-exits a stalled payment reviewer that ignores SIGTERM', async () => {
+  const repo = realpathSync(nextRepo());
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  // First run through Test using standard fakeClaude, then resume at Go Live with a stalled reviewer wrapper.
+  const claude = fakeClaude();
+  claude.sessions(STOP_AFTER_TEST);
+  const first = await runWizard([], { cwd: repo, claude, env: WITH_REVIEW, input: [...CHOOSE_CONTEXT, '1', '1'] });
+  assert.equal(first.code, 0, first.stdout);
+
+  const stubBin = tempDir('stalled-claude');
+  const marker = `zqstalled${process.pid}`;
+  writeFileSync(join(stubBin, 'claude'), [
+    '#!/bin/sh',
+    'case "$1" in',
+    '  --version) echo "2.1.283 (Claude Code)"; exit 0;;',
+    '  auth) echo \'{"loggedIn":true}\'; exit 0;;',
+    '  plugin) echo "[]"; exit 0;;',
+    'esac',
+    `exec node -e "process.on('SIGTERM', () => {}); process.stdin.resume(); console.log('stalled reviewer started');" -- "${marker}"`,
+  ].join('\n'));
+  chmodSync(join(stubBin, 'claude'), 0o755);
+
+  const env = {
+    PATH: [stubBin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: repo,
+    NO_COLOR: '1',
+    STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+    ...WITH_REVIEW,
+  };
+  const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'resume'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  const started = Promise.withResolvers<void>();
+  const warned = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.includes('stalled reviewer started')) started.resolve();
+    if (stdout.includes('Press Ctrl-C again to force exit')) warned.resolve();
+  });
+  const closed = Promise.withResolvers<number | null>();
+  child.on('close', (code) => { started.resolve(); warned.resolve(); closed.resolve(code); });
+  child.stdin.write('1\n1\n');
+  await started.promise;
+  child.kill('SIGINT');
+  await warned.promise;
+  child.kill('SIGINT');
+  assert.equal(await closed.promise, 130, stdout);
+  assert.match(stdout, /Forced exit of the payment review/);
+  assert.notEqual(spawnSync('pgrep', ['-f', marker]).status, 0, 'stalled reviewer process still alive');
+});
+
+test('in a terminal the end-of-run report renders straddle-payment-review.md', async () => {
+  const repo = realpathSync(nextRepo());
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  const claude = fakeClaude();
+  claude.sessions(REVIEWED);
+  const env = {
+    ...WITH_REVIEW,
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: repo,
+    FAKE_CLAUDE_STATE: claude.state,
+    STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+  };
+  const screen = await inTerminal((opts) => start('integration', opts), { repo, env, bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false }, [...CHOOSE_CONTEXT, '1', '1', '1']);
+
+  assert.ok(screen.includes('Payment review report (straddle-payment-review.md)'), screen);
+  assert.ok(screen.includes('Straddle payment review'), screen);
+  assert.ok(screen.includes('Session files reviewed: 2'), screen);
+});
+
+test('asset-download failure falls back to an intact cached release without falsely calling it the newest', async () => {
+  const cache = tempDir('cache');
+  const initial = await releaseServer([{ tag: 'v0.1.1' }]);
+  const seed = await runWizard(['skill', 'list', '--yes'], { cwd: nextRepo(), env: RELEASES(cache, initial) });
+  await initial.close();
+  assert.equal(seed.code, 0, seed.stdout);
+
+  // Server lists v0.1.2, but serving its zip asset fails with HTTP 500.
+  let base = '';
+  const broken = createServer((req, res) => {
+    if ((req.url ?? '').startsWith('/releases')) {
+      const list = [{
+        tag_name: 'v0.1.2',
+        draft: false,
+        prerelease: false,
+        html_url: `${base}/v0.1.2`,
+        body: '',
+        assets: ['straddle-plugin-0.1.2.zip', 'SHA256SUMS'].map((name) => ({ name, browser_download_url: `${base}/v0.1.2/${name}` })),
+      }];
+      res.writeHead(200).end(JSON.stringify(list));
+      return;
+    }
+    res.writeHead(500).end('asset server unavailable');
+  });
+  const listening = Promise.withResolvers<void>();
+  broken.listen(0, '127.0.0.1', () => listening.resolve());
+  await listening.promise;
+  base = `http://127.0.0.1:${(broken.address() as AddressInfo).port}`;
+  const r = await runWizard(['skill', 'list', '--yes'], {
+    cwd: nextRepo(),
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: `${base}/releases` },
+  });
+  const closed = Promise.withResolvers<void>();
+  broken.close(() => closed.resolve());
+  await closed.promise;
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Downloading plugin release v0\.1\.2 failed.*Using the plugin release v0\.1\.1/);
+  assert.match(r.stdout, /Skills in the plugin release v0\.1\.1/);
 });

@@ -69,13 +69,15 @@ function readArgs() {
 
 const { values, positionals } = readArgs();
 const env = process.env;
-const repo = resolve(values.dir ?? process.cwd());
-const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
-const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map((s) => s.trim()).filter(Boolean) ?? [])];
 const say = (line = '') => process.stdout.write(`${line}\n`);
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
 if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
+if (values.dir !== undefined && !values.dir.trim()) fail('--dir requires a non-empty path.');
+if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
+const repo = resolve(values.dir ?? process.cwd());
+const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
+const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map((s) => s.trim()).filter(Boolean) ?? [])];
 if (!existsSync(repo) || !statSync(repo).isDirectory()) fail(`${repo} is not a directory.`);
 
 function clientOption(): ClientName | undefined {
@@ -134,7 +136,8 @@ async function configure(kind: 'install' | 'remove' | 'mcp add' | 'mcp remove'):
   if (kind === 'mcp remove') return confirmAndRun(mcpRemovePlan(state), `Remove the Straddle MCP servers from ${state.label}:`);
   const prepared = await preparedBundle();
   if (!prepared) return 1;
-  return configurePlugin('install', state, prepared.bundle);
+  const pluginState: string = state.plugin.state;
+  return configurePlugin(pluginState === 'installed' || pluginState === 'disabled' ? 'update' : 'install', state, prepared.bundle);
 }
 
 async function configurePlugin(kind: 'install' | 'update', state: ClientState, bundle: Bundle): Promise<number> {
@@ -161,7 +164,10 @@ async function update(): Promise<number> {
     say(`The Straddle skills on this machine are already the newest ${PLUGIN_RELEASES.range} plugin release, v${bundle.pluginVersion}.`);
   }
   if (namedState) return configurePlugin('update', namedState, bundle);
-  const installed = CLIENT_NAMES.map((name) => inspectClient(name, env, bundle)).filter((c) => c.plugin.state === 'installed');
+  const installed = CLIENT_NAMES.map((name) => inspectClient(name, env, bundle)).filter((c) => {
+    const pluginState: string = c.plugin.state;
+    return pluginState === 'installed' || pluginState === 'disabled';
+  });
   if (!installed.length) {
     say('No agent here has the Straddle plugin installed, so the skills are all up to date. `wizard` loads them into the sessions it starts; `wizard install --client <name>` installs them in an agent.');
     return 0;
@@ -177,13 +183,16 @@ async function update(): Promise<number> {
 
 function status(): number {
   const loaded = loadReceipt(repo);
+  const mergedReceipt = loaded.kind === 'found'
+    ? { ...loaded.receipt, exclude: [...new Set([...loaded.receipt.exclude, ...exclude])] }
+    : null;
   const check = findBundle({ override: bundlePath, env });
   const clients = CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null));
   const config = straddleConfiguration(env);
   const cli = bundledCli();
-  const handoff = loaded.kind === 'found' ? savedHandoff(loaded.receipt, env) : null;
-  const run = loaded.kind === 'found'
-    ? { program: loaded.receipt.program, state: loaded.receipt.state, reason: loaded.receipt.stateReason, updatedAt: loaded.receipt.updatedAt, client: loaded.receipt.client, mode: loaded.receipt.mode, ...savedStatus(loaded.receipt), paste: handoff?.prompt ?? null }
+  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, env) : null;
+  const run = mergedReceipt
+    ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt), paste: handoff?.prompt ?? null }
     : loaded.kind === 'invalid' ? { error: `unreadable receipt: ${loaded.reason}` } : null;
   const report = {
     wizard: WIZARD_VERSION,
@@ -203,11 +212,16 @@ function status(): number {
   say(`  Repository     ${repo}`);
   say(`  Skill bundle   ${check.ok ? bundleLabel(check.bundle) : check.reason}`);
   for (const c of clients) {
-    const plugin = c.plugin.state === 'installed' ? `plugin ${c.plugin.version}${c.plugin.verified ? '' : " (differs from the Wizard's bundle)"}` : `plugin ${c.plugin.state}`;
+    const pluginState: string = c.plugin.state;
+    const plugin = pluginState === 'installed'
+      ? `plugin ${c.plugin.version}${c.plugin.verified ? '' : " (differs from the Wizard's bundle)"}`
+      : pluginState === 'disabled'
+        ? `plugin ${c.plugin.version ? `${c.plugin.version} ` : ''}(disabled)`
+        : `plugin ${c.plugin.state}`;
     say(`  ${c.label.padEnd(15)}${c.version ?? 'not found'}${c.version ? `, ${plugin}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`);
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
-  say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? "is set (I didn't read the value)" : 'is not set'}`);
+  say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is set (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'is set') : 'is not set'}`);
   say(`  Environment    ${config.environment}`);
   if (config.errors.length) say(`  Configuration error for Straddle requests: ${config.errors.join('; ')}`);
   say(`  Saved run      ${run === null ? 'none' : 'error' in run ? run.error : `${run.program} program, ${run.state}: ${run.reason}`}`);
@@ -237,7 +251,7 @@ async function skillList(): Promise<number> {
 async function journey(run: (opts: JourneyOptions) => Promise<number>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
-  const opts = { repo, env, io: io(), bundlePath, client: clientOption(), mode: modeOption(), exclude, offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY) };
+  const opts = { repo, env, io: io(), bundlePath, client: clientOption(), mode: modeOption(), exclude, yes: Boolean(values.yes), offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY) };
   process.on('SIGINT', () => handleInterrupt(io()));
   await io().splash();
   return run(opts);
@@ -256,6 +270,8 @@ async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) fail(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
+  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list');
+  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status` and `wizard skill list`.');
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);

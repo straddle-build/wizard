@@ -172,3 +172,21 @@ test('finishing without Go Live counts only while Test is complete for the plan 
   assert.deepEqual(at({ ...tested, 'straddle-go-live-report.md': notReady }), ['straddle-go-live', 'Setup · Plan · Integrate · Test · Go Live ▶ 0/5']);
 });
 
+
+test('in non-observed mode (Cursor, Manual), Audit finishes once straddle-audit-report.md exists and respects exclusions', () => {
+  const auditSteps = [{ skill: 'straddle-audit' as const, total: 5 }];
+  const empty = nextRepo();
+  assert.equal(nextStep(progress(empty, [], auditSteps, [], false)), 'straddle-audit');
+
+  const withReport = nextRepo();
+  writeFiles(withReport, { 'straddle-audit-report.md': '# Straddle audit\n\nStatus: clean\n' });
+  const doneItems = progress(withReport, [], auditSteps, [], false);
+  assert.equal(nextStep(doneItems), null);
+  assert.equal(doneItems[0]!.done, true);
+
+  const excludedItems = progress(withReport, ['straddle-audit-report.md'], auditSteps, [], false);
+  assert.equal(nextStep(excludedItems), 'straddle-audit');
+
+  // Observed mode (Claude/Codex Auto) still requires observed handoff + step entry.
+  assert.equal(nextStep(progress(withReport, [], auditSteps, [], true)), 'straddle-audit');
+});
