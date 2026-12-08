@@ -22,18 +22,18 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: straddle-build/skills
-          ref: 1809adfb0e22f99e9b78d5b228aa01109a05da35
+          ref: ea34b5bb0636b4dabd115ae233508e7778124370
           path: .straddle-skills
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Lint Markdown
         uses: DavidAnson/markdownlint-cli2-action@v24.2.0
         with:
-          globs: "*.md"
+          globs: "**/*.md"
 
       - run: npm ci
       - run: npm run typecheck

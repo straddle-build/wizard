@@ -216,7 +216,7 @@ For offline integration fixtures, the configuration reader accepts a loopback sy
 
 ## Added in 0.1.3
 
-The following behavior ships in npm release `0.1.3` (after `0.1.2`).
+The following behavior ships in npm release `0.1.3`.
 
 ### Update the skills with one command
 
@@ -243,11 +243,11 @@ If a published plugin release is outside this Wizard's range, Wizard names it an
 
 ### Use decisions from a revised plan
 
-The source build uses resolved choices from the integration plan's Decisions table in later handoffs. Its final report also lists sandbox resource IDs recorded by the agent, with synthetic targets and earlier test runs excluded. Those IDs are reported evidence, not an independent API readback.
+Wizard uses resolved choices from the integration plan's Decisions table in later handoffs. The final report also lists sandbox resource IDs recorded by the agent, with synthetic targets and earlier test runs excluded. Those IDs are reported evidence, not an independent API readback.
 
 ### Review payment code after testing
 
-With a local skills bundle containing `straddle-payment-review`, the source build runs an advisory payment review between Test and Go Live. It applies to Claude Code and Codex Auto, plus Claude Code Manual.
+When the selected skills bundle includes `straddle-payment-review`, Wizard runs an advisory payment review between Test and Go Live. It applies to Claude Code and Codex Auto, plus Claude Code Manual.
 
 Before the first session changes files, Wizard saves the starting state under `refs/straddle-wizard/<run id>`. The comparison excludes existing edits, sensitive files, and paths supplied through `--exclude`. After Test, a fresh session reviews the run's changes. Go Live then resumes the original session.
 
