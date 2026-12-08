@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { CLIENT_LABEL, launchCommand } from '../src/clients.ts';
+import { straddleConfiguration } from '../src/configuration.ts';
 import { start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
@@ -1635,4 +1636,49 @@ test('Go Live not ready: a terminal shows its report once, without repeating the
   assert.ok(!screen.includes('Go Live gaps'), screen);
   assert.match(pipe.stdout, /Go Live gaps \(straddle-go-live-report\.md\)\n  \| Gap \| Fix \|\n  \| --- \| --- \|\n  \| No Production webhook secret \| Set STRADDLE_WEBHOOK_SECRET in Production \|\n/);
   assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
+});
+
+test('straddleConfiguration trims whitespace keys, detects sk_live_ without storing it, and accepts IPv6 loopback [::1]', () => {
+  const blank = straddleConfiguration({ STRADDLE_API_KEY: '   \t\n ', STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(blank.key, 'missing');
+  assert.equal(blank.liveKey, false);
+  assert.deepEqual(blank.errors, ['STRADDLE_API_KEY is not set']);
+
+  const secret = 'sk_live_super_secret_value_999';
+  const live = straddleConfiguration({ STRADDLE_API_KEY: `  ${secret}  `, STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(live.key, 'present');
+  assert.equal(live.liveKey, true);
+  assert.deepEqual(live.errors, []);
+  assert.ok(!JSON.stringify(live).includes(secret), 'key value must never appear in configuration state');
+
+  const ipv6Port = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1]:4010', STRADDLE_ENVIRONMENT: 'sandbox' });
+  assert.equal(ipv6Port.liveKey, false);
+  assert.deepEqual(ipv6Port.errors, []);
+  assert.match(ipv6Port.environment, /offline synthetic target http:\/\/\[::1\]:4010/);
+
+  const ipv6Bare = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1]' });
+  assert.deepEqual(ipv6Bare.errors, []);
+
+  const ipv6BadHost = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1].evil.com' });
+  assert.match(ipv6BadHost.errors[0] ?? '', /not the Sandbox host/);
+});
+
+test('right after Welcome, Wizard shows a non-blocking notice for missing shell key (.env not read) or sk_live_ without printing the key', async () => {
+  const missingRepo = nextRepo();
+  const missing = await runWizard(['plan', '--client', 'claude'], { cwd: missingRepo, claude: fakeClaude(), env: { STRADDLE_API_KEY: '   ' }, input: ['1', '5'] });
+  assert.equal(missing.code, 130, missing.stdout);
+  const welcomeEnd = missing.stdout.indexOf('Ready?');
+  const choicesStart = missing.stdout.indexOf('What do you want to build?');
+  const betweenMissing = missing.stdout.slice(welcomeEnd, choicesStart);
+  assert.match(betweenMissing, /STRADDLE_API_KEY is not set in this shell/);
+  assert.match(betweenMissing, /\.env/);
+
+  const liveSecret = 'sk_live_never_echo_this_token_42';
+  const liveRepo = nextRepo();
+  const live = await runWizard(['plan', '--client', 'claude'], { cwd: liveRepo, claude: fakeClaude(), env: { STRADDLE_API_KEY: liveSecret, STRADDLE_ENVIRONMENT: 'sandbox' }, input: ['1', '5'] });
+  assert.equal(live.code, 130, live.stdout);
+  const betweenLive = live.stdout.slice(live.stdout.indexOf('Ready?'), live.stdout.indexOf('What do you want to build?'));
+  assert.match(betweenLive, /sk_live_/);
+  assert.match(betweenLive, /Sandbox key/);
+  assert.ok(!live.stdout.includes(liveSecret) && !live.stderr.includes(liveSecret), 'live key value must never be printed');
 });

@@ -162,6 +162,17 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
+function printEarlyConfigurationNotice(io: Prompter, env: NodeJS.ProcessEnv): void {
+  const config = straddleConfiguration(env);
+  if (config.key === 'missing') {
+    io.say('Note: STRADDLE_API_KEY is not set in this shell. The Wizard does not read .env files; export STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your shell before steps that send Straddle requests.');
+    io.say();
+  } else if (config.liveKey) {
+    io.say('Warning: STRADDLE_API_KEY looks like a live key (sk_live_). Use a Sandbox key for guided setup and testing.');
+    io.say();
+  }
+}
+
 function printPrivacy(io: Prompter, facts: RepoFacts): void {
   io.say(io.bold('Privacy and data'));
   io.say('  I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.');
@@ -393,7 +404,9 @@ function printReadiness(io: Prompter, receipt: Receipt, bundle: Bundle, client: 
     if (client.name === 'codex' && receipt.mode !== 'manual') row(io, 'Session settings', "yours: I start Codex with your own sandbox, approval policy and configuration and don't change them.");
   }
   const override = receipt.pluginLoad === 'session' && client.name === 'claude' ? '; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there' : '';
-  row(io, 'Straddle key', config.key === 'present' ? "STRADDLE_API_KEY is set in your shell (I didn't read the value)" : 'STRADDLE_API_KEY is not set in your shell');
+  row(io, 'Straddle key', config.key === 'present'
+    ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : "STRADDLE_API_KEY is set in your shell (I didn't read the value)"
+    : 'STRADDLE_API_KEY is not set in your shell');
   row(io, 'Environment', `${config.environment} in your shell${override}`);
   io.say();
 }
@@ -1403,6 +1416,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     else if (pick === 'privacy') printPrivacy(io, facts);
     else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
   }
+  printEarlyConfigurationNotice(io, opts.env);
 
   // The saved receipt goes aside now, so the new run has a record of its own from here. The earlier run's files and
   // events stay in place until you've chosen an agent.
