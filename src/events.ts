@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { field, parseJson, text } from './json.ts';
 
 // Recorded from native client events: the Claude Code hook, or the Codex session log the Wizard follows.
@@ -28,7 +28,7 @@ export interface ReportedMarker {
 
 const MARKER = /^STRADDLE_(PROGRESS|ABORT|HANDOFF) (\{.*\})\s*$/;
 // A skill step file named in a tool call, such as `cat <bundle>/skills/straddle-integrate/steps/06-review.md`.
-export const STEP_FILES = /\/skills\/(straddle-[a-z-]+)\/steps\/(\d{2}-[a-z0-9-]+)\.md\b/g;
+export const STEP_FILES = /[\\/]+skills[\\/]+(straddle-[a-z-]+)[\\/]+steps[\\/]+(\d{2}-[a-z0-9-]+)\.md\b/g;
 
 export function parseMarkers(output: string): ReportedMarker[] {
   const markers: ReportedMarker[] = [];
@@ -77,14 +77,69 @@ function isObservedEvent(value: unknown): value is ObservedEvent {
   return markerKind !== undefined && Object.hasOwn(MARKER_KINDS, markerKind) && strings(marker, ['skill'], ['step', 'status', 'reason', 'report']);
 }
 
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
+const LOCK_PID_GRACE_MS = 100;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function isLockStale(lockPath: string): boolean {
+  let info;
+  try { info = lstatSync(lockPath); } catch { return false; }
+  const age = Date.now() - info.mtimeMs;
+  if (age > LOCK_STALE_MS) return true;
+  if (age < LOCK_PID_GRACE_MS || !info.isFile()) return false;
+  try {
+    const pid = Number(readFileSync(lockPath, 'utf8').trim());
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return !!(error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH');
+  }
+}
+
+function withFileLock<T>(path: string, fn: () => T): T {
+  const lockPath = `${path}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
+      acquired = true;
+      break;
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+      if (code !== 'EEXIST') throw error;
+      if (isLockStale(lockPath)) {
+        try { unlinkSync(lockPath); } catch { /* another waiter already cleared it */ }
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      Atomics.wait(SLEEP_BUF, 0, 0, 10 + Math.floor(Math.random() * 10));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) rmSync(lockPath, { force: true });
+  }
+}
+
 function parseEvents(content: string): { events: ObservedEvent[]; skipped: number } {
   const events: ObservedEvent[] = [];
+  const seenKeys = new Set<string>();
   let skipped = 0;
   for (const line of content.split('\n')) {
     if (!line.trim()) continue;
     const value = parseJson(line);
-    if (isObservedEvent(value)) events.push(value);
-    else skipped++;
+    if (!isObservedEvent(value)) { skipped++; continue; }
+    const key = text(field(value, 'key'));
+    if (key !== undefined) {
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+    }
+    events.push(value);
   }
   return { events, skipped };
 }
@@ -94,14 +149,25 @@ export function readObservedEvents(path: string): { events: ObservedEvent[]; ski
   return existsSync(path) ? parseEvents(readFileSync(path, 'utf8')) : { events: [], skipped: 0 };
 }
 
-// Appends the events not recorded yet: a keyed event already in the file is skipped. Every writer appends here. A
-// writer cut off mid-line leaves no final newline, so one goes first and the new events aren't glued onto the broken
+// Appends the events not recorded yet under a cross-process lock: a keyed event already in the file is skipped.
+// A writer cut off mid-line leaves no final newline, so one goes first and the new events aren't glued onto the broken
 // line and dropped with it.
 export function appendEvents(path: string, events: readonly ObservedEvent[]): void {
-  const recorded = existsSync(path) ? readFileSync(path, 'utf8') : '';
-  const seen = new Set(parseEvents(recorded).events.map((e) => text(field(e, 'key'))));
-  const fresh = events.filter((e) => { const key = text(field(e, 'key')); return key === undefined || !seen.has(key); });
-  if (fresh.length) appendFileSync(path, (recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''));
+  if (!events.length) return;
+  withFileLock(path, () => {
+    const recorded = existsSync(path) ? readFileSync(path, 'utf8') : '';
+    const seen = new Set(parseEvents(recorded).events.flatMap((e) => { const k = text(field(e, 'key')); return k !== undefined ? [k] : []; }));
+    const fresh: ObservedEvent[] = [];
+    for (const e of events) {
+      const key = text(field(e, 'key'));
+      if (key !== undefined) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      fresh.push(e);
+    }
+    if (fresh.length) appendFileSync(path, (recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''));
+  });
 }
 
 export function stepEntries(events: readonly ObservedEvent[], skill: string): string[] {

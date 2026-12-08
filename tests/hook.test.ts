@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, nextRepo, tempDir, writeFiles } from './helpers.ts';
 
 const HOOK = join(ROOT, 'src', 'hook.ts');
 
-function runHook(repo: string, events: string, gate: string, payload: object) {
-  const r = spawnSync(process.execPath, [HOOK, '--events', events, '--repo', repo, '--gate', gate], { input: JSON.stringify(payload), encoding: 'utf8' });
+function runHook(repo: string, events: string, gate: string, payload: object, cwd?: string) {
+  const r = spawnSync(process.execPath, [HOOK, '--events', events, '--repo', repo, '--gate', gate], { input: JSON.stringify(payload), encoding: 'utf8', ...(cwd ? { cwd } : {}) });
   return { status: r.status, decision: r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision : undefined };
 }
 
@@ -80,5 +80,124 @@ test('every completed tool call, Stop and SessionEnd record the markers the agen
     ['marker', 'straddle-setup', 'ready'],
     ['turn-end'],
     ['session-end'],
+  ]);
+});
+
+test('accepts backslash paths in Read and Bash PostToolUse hooks for step detection', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-win-steps'), 'e.jsonl');
+  runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: 'C:\\Users\\dev\\.straddle\\skills\\straddle-plan\\steps\\01-decisions.md' },
+  });
+  runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Bash',
+    tool_input: { command: 'type C:\\bundle\\skills\\straddle-integrate\\steps\\06-review.md' },
+  });
+  assert.deepEqual(recorded(events).map((e) => [e.kind, e.skill, e.step]), [
+    ['step-entered', 'straddle-plan', '01-decisions'],
+    ['step-entered', 'straddle-integrate', '06-review'],
+  ]);
+});
+
+test('resolves relative tool-input paths against repo instead of process.cwd()', () => {
+  const repo = nextRepo();
+  const elsewhere = tempDir('hook-other-cwd');
+  const events = join(tempDir('hook-rel'), 'e.jsonl');
+
+  // Relative path before plan exists must be denied even when hook cwd differs from --repo.
+  const pre = runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Edit',
+    tool_input: { file_path: 'src/straddle.ts' },
+  }, elsewhere);
+  assert.equal(pre.decision, 'deny');
+
+  writeFiles(repo, { 'straddle-integration-plan.md': '# Plan\n' });
+  const post = runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Edit',
+    tool_input: { file_path: './src/straddle.ts' },
+  }, elsewhere);
+  assert.equal(post.status, 0);
+  assert.deepEqual(recorded(events).map((e) => [e.kind, e.path]), [
+    ['edit-denied', 'src/straddle.ts'],
+    ['edit', 'src/straddle.ts'],
+  ]);
+});
+
+test('rejects symlinks escaping the repository, including non-existent targets and skill-artifact aliases', () => {
+  const repo = nextRepo();
+  const outside = tempDir('hook-outside');
+  writeFileSync(join(outside, 'secret.txt'), 'keep');
+  const events = join(tempDir('hook-symlink'), 'e.jsonl');
+
+  // 1. Existing symlink pointing outside repo.
+  symlinkSync(join(outside, 'secret.txt'), join(repo, 'escape.txt'));
+  // 2. Symlinked directory pointing outside repo with a non-existent child target.
+  symlinkSync(outside, join(repo, 'escape-dir'));
+  // 3. Dangling symlink named after a skill artifact pointing outside repo.
+  symlinkSync(join(outside, 'nonexistent.md'), join(repo, 'straddle-setup.md'));
+  // 4. Symlink named after a skill artifact pointing to app code inside repo (must not bypass plan gate).
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const x = 1;\n');
+  symlinkSync(join(repo, 'src', 'app.ts'), join(repo, 'straddle-audit-report.md'));
+
+  const pre = (file_path: string) => runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Write',
+    tool_input: { file_path, content: 'pwn' },
+  });
+
+  assert.equal(pre(join(repo, 'escape.txt')).decision, 'deny');
+  assert.equal(pre('escape-dir/sub/new-file.ts').decision, 'deny');
+  assert.equal(pre('straddle-setup.md').decision, 'deny');
+  assert.equal(pre('straddle-audit-report.md').decision, 'deny');
+
+  // Even after the durable plan exists, escaping symlinks remain denied.
+  writeFiles(repo, { 'straddle-integration-plan.md': '# Plan\n' });
+  assert.equal(pre(join(repo, 'escape.txt')).decision, 'deny');
+  assert.equal(pre('escape-dir/another.ts').decision, 'deny');
+  assert.equal(pre('straddle-setup.md').decision, 'deny');
+  // A direct file outside the repo (not via a repo symlink) is still deferred to the client.
+  assert.equal(pre(join(outside, 'secret.txt')).decision, undefined);
+});
+
+test('parallel PostToolUse hook invocations sweeping the same transcript never duplicate markers', async () => {
+  const repo = nextRepo();
+  const dir = tempDir('hook-concurrent');
+  const events = join(dir, 'e.jsonl');
+  const transcript = join(dir, 't.jsonl');
+  writeFileSync(
+    transcript,
+    [
+      JSON.stringify({ type: 'assistant', uuid: 'u1', message: { content: [{ type: 'text', text: 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}' }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'u2', message: { content: [{ type: 'text', text: 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft"}' }] } }),
+    ].join('\n') + '\n',
+  );
+  const payload = JSON.stringify({
+    hook_event_name: 'PostToolUse',
+    tool_name: 'mcp__plugin_straddle_straddle-docs__search',
+    tool_input: {},
+    transcript_path: transcript,
+  });
+  const exits = await Promise.all(
+    Array.from({ length: 10 }, () => {
+      const { promise, resolve, reject } = Promise.withResolvers<number | null>();
+      const child = spawn(process.execPath, [HOOK, '--events', events, '--repo', repo, '--gate', 'straddle-integration-plan.md'], { stdio: ['pipe', 'ignore', 'inherit'] });
+      child.on('error', reject);
+      child.on('exit', resolve);
+      child.stdin.end(payload);
+      return promise;
+    }),
+  );
+  assert.deepEqual(exits, Array(10).fill(0));
+  const lines = recorded(events);
+  assert.equal(lines.length, 2, `expected exactly 2 unique marker lines, got ${lines.length}`);
+  assert.deepEqual(lines.map((e) => [e.key, e.marker.kind]), [
+    ['u1:0', 'progress'],
+    ['u2:0', 'handoff'],
   ]);
 });

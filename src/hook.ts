@@ -6,14 +6,14 @@
 // an attempted call the client or developer denies is never recorded as progress or a change.
 // Stop (each turn end), SessionEnd and every PostToolUse sweep the transcript for markers, recording each one once.
 // PreToolUse enforces "no code edit before the durable plan exists" for Claude Code's file-edit tools.
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { STEP_FILES, appendEvents, transcriptMarkers, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
 import { SKILL_ARTIFACTS } from './programs.ts';
 
-const STEP_FILE = /\/skills\/(straddle-[a-z-]+)\/steps\/(\d{2}-[a-z0-9-]+)\.md$/;
+const STEP_FILE = /[\\/]skills[\\/](straddle-[a-z-]+)[\\/]steps[\\/](\d{2}-[a-z0-9-]+)\.md$/;
 const EDIT_TOOLS: Record<string, true> = { Edit: true, Write: true, MultiEdit: true, NotebookEdit: true };
 
 const { values } = parseArgs({ options: { events: { type: 'string' }, repo: { type: 'string' }, gate: { type: 'string' } } });
@@ -31,15 +31,56 @@ function record(event: ObservedEvent): void {
   appendEvents(eventsFile, [event]);
 }
 
-function repoRelative(path: string): string | null {
-  const abs = resolve(path);
-  const roots = [resolve(repo)];
-  if (existsSync(repo)) roots.push(realpathSync(repo));
-  for (const root of roots) {
-    const rel = relative(root, abs);
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return rel.split(sep).join('/');
+type TargetPath =
+  | { kind: 'inside'; rel: string }
+  | { kind: 'outside' }
+  | { kind: 'symlink-escape'; rel: string };
+
+function relativeInside(root: string, candidate: string): string | null {
+  const rel = relative(root, candidate);
+  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel.split(sep).join('/') : null;
+}
+
+function resolveWithSymlinks(target: string, depth = 0): string | null {
+  if (depth > 40) return null;
+  try { return realpathSync(target); } catch { /* walk up to nearest existing ancestor or dangling symlink */ }
+  const tail: string[] = [];
+  let cur = target;
+  while (true) {
+    let info;
+    try {
+      info = lstatSync(cur);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return null;
+      tail.push(basename(cur));
+      cur = parent;
+      continue;
+    }
+    if (info.isSymbolicLink()) {
+      let linkTarget: string;
+      try { linkTarget = readlinkSync(cur); } catch { return null; }
+      const next = join(resolve(dirname(cur), linkTarget), ...tail.reverse());
+      return resolveWithSymlinks(next, depth + 1);
+    }
+    try {
+      return join(realpathSync(cur), ...tail.reverse());
+    } catch {
+      return null;
+    }
   }
-  return null;
+}
+
+function classifyTarget(inputPath: string): TargetPath {
+  const repoLex = resolve(repo);
+  const repoReal = existsSync(repoLex) ? realpathSync(repoLex) : repoLex;
+  const abs = resolve(repoLex, inputPath);
+  const lexicalRel = relativeInside(repoLex, abs) ?? relativeInside(repoReal, abs);
+  const resolved = resolveWithSymlinks(abs);
+  const realRel = resolved ? relativeInside(repoReal, resolved) : null;
+  if (realRel !== null) return { kind: 'inside', rel: realRel };
+  if (lexicalRel !== null) return { kind: 'symlink-escape', rel: lexicalRel };
+  return { kind: 'outside' };
 }
 
 function deny(reason: string): void {
@@ -62,18 +103,23 @@ if (hookEvent === 'SessionStart') {
   for (const step of (text(field(input, 'command')) ?? '').matchAll(STEP_FILES)) record({ at, kind: 'step-entered', skill: step[1]!, step: step[2]! });
 } else if (hookEvent === 'PostToolUse' && EDIT_TOOLS[tool]) {
   const path = text(field(input, 'file_path')) ?? text(field(input, 'notebook_path'));
-  const rel = path ? repoRelative(path) : null;
-  if (rel !== null) record({ at, kind: 'edit', path: rel });
+  const target = path ? classifyTarget(path) : null;
+  if (target?.kind === 'inside') record({ at, kind: 'edit', path: target.rel });
 } else if (hookEvent === 'PreToolUse' && EDIT_TOOLS[tool]) {
   const path = text(field(input, 'file_path')) ?? text(field(input, 'notebook_path'));
-  const rel = path ? repoRelative(path) : null;
   if (!path) {
     deny('Straddle Wizard could not read the edit target, so it cannot confirm the durable plan exists.');
-  } else if (rel === null || (SKILL_ARTIFACTS as readonly string[]).includes(rel) || gate.some((file) => existsSync(join(repo, file)))) {
-    // Allowed by the gate. Outside the repository, or once the plan exists, the client's own permission settings or managed policy decide.
   } else {
-    record({ at, kind: 'edit-denied', path: rel });
-    deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`);
+    const target = classifyTarget(path);
+    if (target.kind === 'symlink-escape') {
+      record({ at, kind: 'edit-denied', path: target.rel });
+      deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`);
+    } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => existsSync(join(repo, file)))) {
+      // Allowed by the gate. Outside the repository, or once the plan exists, the client's own permission settings or managed policy decide.
+    } else {
+      record({ at, kind: 'edit-denied', path: target.rel });
+      deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`);
+    }
   }
 }
 // A turn can run several steps between two turn ends, so every completed tool call also sweeps the transcript for the
