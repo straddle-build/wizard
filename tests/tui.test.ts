@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { card, cells, markdown, splash, table } from '../src/tui.ts';
+import { card, cells, markdown, paint, splash, table } from '../src/tui.ts';
 import { Prompter } from '../src/ui.ts';
 
 const plain = { width: 60, color: false };
@@ -260,32 +260,41 @@ test('table headers keep bold styling after inline code resets without changing 
   for (const line of lines) assert.equal(cells(line), cells(lines[0]!));
 });
 
+test('nested styles resume across a newline without adding visible cells', () => {
+  const look = { width: 60, color: true };
+  const spans = paint(look, 'accent', 'one') + '\n' + paint(look, 'accent', 'two') + ' more';
+  const text = paint(look, 'heading', paint(look, 'dim', spans) + ' end');
+  assert.ok(text.includes('\x1b[0m\x1b[1;36m\x1b[2m\n'));
+  assert.ok(text.includes('\x1b[0m\x1b[1;36m\x1b[2m more\x1b[0m\x1b[1;36m end\x1b[0m'));
+  assert.deepEqual(text.split('\n').map(cells), [3, 12]);
+});
+
 test('narrow terminal widths stay within look.width across cards, tables, and indented markdown lists', () => {
   const doc = [
     '# Heading',
-    '        - deeply indented bullet item with words',
+    '        - 状態 deeply indented bullet item with words',
     '        1000. deeply indented numbered item',
     '| Key | Value |',
     '| --- | --- |',
     '| `straddle` | long-value-without-spaces |',
     '```',
-    'straddle charges create --amount 1000',
+    'straddle charges create --amount 1000 完了',
     '```',
   ].join('\n');
-  for (const width of [4, 5, 6, 8, 10]) {
+  for (let width = 1; width <= 12; width++) {
     for (const color of [false, true]) {
       const look = { width, color };
       for (const out of [
-        card(look, 'Straddle Wizard', [['Directory', '/Users/dev/project'], 'Plain paragraph line']),
-        table(look, ['Step', 'Status'], [['Setup', '`ready`']]),
+        card(look, 'Straddle Wizard', [['状態', '完了'], 'Plain paragraph line']),
+        table(look, ['Step', '状態'], [['Setup', '`完了`']]),
+        ...splash(look),
         markdown(look, doc),
       ]) {
         for (const line of out.split('\n')) assert.ok(cells(line) <= width, `width=${width} color=${color}: ${cells(line)} cells: ${line}`);
       }
-      // A 2-cell CJK glyph cannot split inside a 1-cell column (width 5 has body 1), so width >= 6 fits strictly and narrower stays within +1.
-      const wideCard = card(look, '中', [['状態', '完了']]);
-      const limit = width >= 6 ? width : width + 1;
-      for (const line of wideCard.split('\n')) assert.ok(cells(line) <= limit, `wide width=${width} color=${color}: ${cells(line)} cells: ${line}`);
+      const wide = markdown(look, '- 日本');
+      if (width === 1) assert.ok(wide.includes('�'));
+      else for (const glyph of '日本') assert.ok(wide.includes(glyph), `lost ${glyph} at width ${width}`);
     }
   }
 });

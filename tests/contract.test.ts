@@ -147,27 +147,39 @@ test('parseReport accepts every status alternative of the straddle-payment-revie
   assert.ok(statusLine, 'payment review template has Status line');
   const alternatives = statusLine.split(' | ');
   assert.deepEqual(alternatives.map((s) => s.split(' (')[0]), ['clean', 'findings', 'incomplete']);
+  const hashes = (label: string, sample: string) => {
+    const formats = template.split('\n').find((l) => l.startsWith(`${label}: `))?.slice(label.length + 2).split(' | ');
+    assert.ok(formats, `payment review template has ${label}`);
+    return formats.map((format) => format.replace('<64 hex characters>', sample));
+  };
+  const plans = hashes('Plan hash', hash);
+  const codes = hashes('Code hash', codeHash);
+  assert.deepEqual(new Set(plans), new Set([hash, 'none', 'unknown']));
+  assert.deepEqual(new Set(codes), new Set([codeHash, 'none']));
 
   for (const alt of alternatives) {
     const word = alt.split(' (')[0]!;
     const statusValue = alt.replace('<reason>', 'scope unavailable');
-    const body = template
-      .replace(/^Status: .*$/m, `Status: ${statusValue}`)
-      .replace(/^Plan hash: .*$/m, `Plan hash: ${hash}`)
-      .replace(/^Code hash: .*$/m, `Code hash: ${word === 'incomplete' ? 'none' : codeHash}`)
-      .trimEnd();
+    const code = word === 'incomplete' ? 'none' : codeHash;
     const handoffLine = handoff
       .replace('<clean|findings|incomplete>', word)
       .replace('<one-paragraph summary>', 'summary');
-    const parsed = parseReport([begin, body, end, '', handoffLine].join('\n'));
-    assert.equal(parsed.ok, true, `${word}: ${parsed.ok ? '' : parsed.reason}`);
-    assert.equal(parsed.status, word);
-    assert.equal(parsed.planHash, hash);
-    assert.equal(parsed.codeHash, word === 'incomplete' ? null : codeHash);
+    for (const plan of plans) {
+      const body = template
+        .replace(/^Status: .*$/m, `Status: ${statusValue}`)
+        .replace(/^Plan hash: .*$/m, `Plan hash: ${plan}`)
+        .replace(/^Code hash: .*$/m, `Code hash: ${code}`)
+        .trimEnd();
+      const parsed = parseReport([begin, body, end, '', handoffLine].join('\n'));
+      assert.equal(parsed.ok, true, `${word}: ${parsed.ok ? '' : parsed.reason}`);
+      assert.equal(parsed.status, word);
+      assert.equal(parsed.planHash, plan);
+      assert.equal(parsed.codeHash, code === 'none' ? null : code);
 
-    const wrongWord = word === 'clean' ? 'findings' : 'clean';
-    const mismatched = parseReport([begin, body, end, '', handoffLine.replace(`"status":"${word}"`, `"status":"${wrongWord}"`)].join('\n'));
-    assert.equal(mismatched.ok, false, `mismatched handoff for ${word} must be rejected`);
+      const wrongWord = word === 'clean' ? 'findings' : 'clean';
+      const mismatched = parseReport([begin, body, end, '', handoffLine.replace(`"status":"${word}"`, `"status":"${wrongWord}"`)].join('\n'));
+      assert.equal(mismatched.ok, false, `mismatched handoff for ${word} must be rejected`);
+    }
   }
 });
 
