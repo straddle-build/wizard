@@ -26,6 +26,30 @@ test('reads a local skills checkout as a local bundle with its plugin and skill 
   assert.equal(bundle.skills['straddle-plan']?.version, '0.1.0');
 });
 
+test('frontmatter handles CRLF line endings and unquotes double- and single-quoted YAML scalars', () => {
+  const copy = copyOf();
+  writeFileSync(
+    join(copy, 'skills', 'straddle-plan', 'SKILL.md'),
+    '---\r\nname: "straddle-plan"\r\ndescription: "Plan \\"Straddle\\" payments with clean quotes"\r\nmetadata:\r\n  version: "0.1.4"\r\n---\r\n# Plan\r\n',
+  );
+  writeFileSync(
+    join(copy, 'skills', 'straddle-setup', 'SKILL.md'),
+    "---\r\nname: 'straddle-setup'\r\ndescription: 'Don''t retain single quotes'\r\nmetadata:\r\n  version: '0.1.4'\r\n---\r\n# Setup\r\n",
+  );
+
+  const loaded = loadLocalBundle(copy);
+  assert.ok(loaded.ok, loaded.ok ? '' : loaded.reason);
+  assert.equal(loaded.bundle.skills['straddle-plan']?.description, 'Plan "Straddle" payments with clean quotes');
+  assert.equal(loaded.bundle.skills['straddle-plan']?.version, '0.1.4');
+  assert.equal(loaded.bundle.skills['straddle-setup']?.description, "Don't retain single quotes");
+  assert.equal(loaded.bundle.skills['straddle-setup']?.version, '0.1.4');
+
+  const real = localBundle();
+  const best = real.skills['straddle-best-practices']?.description ?? '';
+  assert.ok(best.length > 0);
+  assert.equal(best.startsWith('"') && best.endsWith('"'), false, best);
+});
+
 test('a copy without Git metadata has the same content, as a native marketplace copy or unpacked archive has it', () => {
   assert.equal(matchesBundle(copyOf(), localBundle()), true);
 });

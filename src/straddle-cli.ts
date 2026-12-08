@@ -15,7 +15,7 @@ const VERSION_TIMEOUT_MS = 10_000;
 export function bundledCli(): StraddleCli {
   // npx installs into <npm cache>/_npx/<hash> and reuses that tree on every later run, so reinstalling means deleting it.
   const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]/.exec(fileURLToPath(import.meta.url))?.[1];
-  const fix = `${npx ? `delete ${npx} (npx's cached install of the Wizard) and run it with npx again` : 'reinstall the Wizard'} without \`--omit=optional\`, or install the Straddle CLI`;
+  const fix = `${npx ? `delete ${npx} (npx's cached install of the Wizard) and run it with npx again` : 'reinstall the Wizard'} with \`--include=optional\` (and without \`--omit=optional\`). To check the standalone CLI separately, run \`npx @straddlecom/cli --version\``;
   let binaryPath: () => string | null;
   try {
     ({ binaryPath } = createRequire(import.meta.url)('@straddlecom/cli/resolve') as { binaryPath: () => string | null });
