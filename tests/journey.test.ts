@@ -1976,9 +1976,7 @@ test('a second Ctrl-C force-exits a stalled payment reviewer that ignores SIGTER
     '  auth) echo \'{"loggedIn":true}\'; exit 0;;',
     '  plugin) echo "[]"; exit 0;;',
     'esac',
-    `trap '' TERM`,
-    'echo "stalled reviewer started"',
-    `exec node -e "process.on('SIGTERM', () => {}); process.stdin.resume();" -- "${marker}"`,
+    `exec node -e "process.on('SIGTERM', () => {}); process.stdin.resume(); console.log('stalled reviewer started');" -- "${marker}"`,
   ].join('\n'));
   chmodSync(join(stubBin, 'claude'), 0o755);
 
