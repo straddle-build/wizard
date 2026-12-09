@@ -533,3 +533,213 @@ test('missing, non-directory, and unreadable repository paths fail safely in dis
     chmodSync(locked, 0o755);
   }
 });
+
+test('detects Java projects from pom.xml, build.gradle, and build.gradle.kts including comments, exclusions, and malformed XML', () => {
+  const mavenRepo = tempDir('java-maven');
+  writeFiles(mavenRepo, {
+    'pom.xml': [
+      '<project>',
+      '  <!-- <dependency><groupId>com.dwolla</groupId><artifactId>dwolla-java</artifactId></dependency> -->',
+      '  <dependencies>',
+      '    <dependency>',
+      '      <groupId> org.springframework.boot </groupId>',
+      '      <artifactId> spring-boot-starter-web </artifactId>',
+      '      <version>3.3.0</version>',
+      '      <exclusions>',
+      '        <exclusion><groupId>com.plaid</groupId><artifactId>plaid-java</artifactId></exclusion>',
+      '      </exclusions>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>com.stripe</groupId>',
+      '      <artifactId>stripe-java</artifactId>',
+      '      <version>25.0.0</version>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>io.moov</groupId>',
+      '      <artifactId>moov-java</artifactId>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>com.moderntreasury</groupId>',
+      '      <artifactId>modern-treasury-java</artifactId>',
+      '    </dependency>',
+      '  </dependencies>',
+      '</project>',
+    ].join('\n'),
+  });
+  const mavenFacts = discover(mavenRepo, []);
+  assert.equal(mavenFacts.language.value, 'Java');
+  assert.deepEqual(mavenFacts.language.evidence, ['pom.xml']);
+  assert.equal(mavenFacts.framework.value, 'Spring Boot');
+  assert.deepEqual(mavenFacts.providers, ['modern-treasury', 'moov', 'stripe']);
+
+  const gradleGroovyRepo = tempDir('java-gradle');
+  writeFiles(gradleGroovyRepo, {
+    'build.gradle': [
+      '// implementation "com.stripe:stripe-java:25.0.0"',
+      'dependencies {',
+      "  implementation 'io.quarkus:quarkus-rest:3.15.0'",
+      "  implementation group: 'com.plaid', name: 'plaid-java', version: '29.0.0'",
+      "  implementation 'com.dwolla:dwolla-v2-kotlin:0.3.0'",
+      '}',
+    ].join('\n'),
+  });
+  const groovyFacts = discover(gradleGroovyRepo, []);
+  assert.equal(groovyFacts.language.value, 'Java');
+  assert.equal(groovyFacts.framework.value, 'Quarkus');
+  assert.deepEqual(groovyFacts.providers, ['dwolla', 'plaid']);
+
+  const gradleKtsRepo = tempDir('java-gradle-kts');
+  writeFiles(gradleKtsRepo, {
+    'build.gradle.kts': [
+      'plugins { id("io.ktor.plugin") version "2.3.12" }',
+      'dependencies {',
+      '  implementation("io.ktor:ktor-server-netty:2.3.12")',
+      '  implementation("com.stripe:stripe-java:25.0.0")',
+      '}',
+    ].join('\n'),
+  });
+  const ktsFacts = discover(gradleKtsRepo, []);
+  assert.equal(ktsFacts.language.value, 'Java');
+  assert.equal(ktsFacts.framework.value, 'Ktor');
+  assert.deepEqual(ktsFacts.providers, ['stripe']);
+
+  const badPom = tempDir('java-bad-pom');
+  writeFiles(badPom, { 'pom.xml': '<<< not valid xml' });
+  const badPomFacts = discover(badPom, []);
+  assert.equal(badPomFacts.language.value, 'unknown');
+  assert.deepEqual(badPomFacts.errors, ['pom.xml is malformed XML']);
+});
+
+test('detects PHP projects from composer.json and reports malformed JSON cleanly', () => {
+  const laravelRepo = tempDir('php-laravel');
+  writeFiles(laravelRepo, {
+    'composer.json': JSON.stringify({
+      require: { 'laravel/framework': '^11.0', 'stripe/stripe-php': '^16.0' },
+      'require-dev': { 'tomorrow-ideas/plaid-sdk-php': '^1.0', 'dwolla/dwollaswagger': '^2.0' },
+    }),
+  });
+  const laravelFacts = discover(laravelRepo, []);
+  assert.equal(laravelFacts.language.value, 'PHP');
+  assert.deepEqual(laravelFacts.language.evidence, ['composer.json']);
+  assert.equal(laravelFacts.framework.value, 'Laravel');
+  assert.deepEqual(laravelFacts.providers, ['dwolla', 'plaid', 'stripe']);
+
+  const symfonyRepo = tempDir('php-symfony');
+  writeFiles(symfonyRepo, {
+    'composer.json': JSON.stringify({ require: { 'symfony/http-kernel': '^7.1' } }),
+  });
+  assert.equal(discover(symfonyRepo, []).framework.value, 'Symfony');
+
+  const badComposer = tempDir('php-bad-composer');
+  writeFiles(badComposer, { 'composer.json': '{ broken json' });
+  const badFacts = discover(badComposer, []);
+  assert.equal(badFacts.language.value, 'unknown');
+  assert.deepEqual(badFacts.errors, ['composer.json is malformed JSON']);
+});
+
+test('detects Rust projects from Cargo.toml across dependency tables, subtables, and inline tables', () => {
+  const axumRepo = tempDir('rust-axum');
+  writeFiles(axumRepo, {
+    'Cargo.toml': [
+      '[package]',
+      'name = "payments"',
+      'version = "0.1.0"',
+      '',
+      '[dependencies]',
+      '# actix-web = "4"',
+      'axum = "0.7"',
+      'async-stripe = {',
+      '  version = "0.39",',
+      '  features = ["runtime-tokio-hyper"]',
+      '}',
+      '',
+      '[dev-dependencies.plaid]',
+      'version = "2.0"',
+    ].join('\n'),
+  });
+  const axumFacts = discover(axumRepo, []);
+  assert.equal(axumFacts.language.value, 'Rust');
+  assert.deepEqual(axumFacts.language.evidence, ['Cargo.toml']);
+  assert.equal(axumFacts.framework.value, 'Axum');
+  assert.deepEqual(axumFacts.providers, ['plaid', 'stripe']);
+
+  const workspaceDepsRepo = tempDir('rust-workspace-deps');
+  writeFiles(workspaceDepsRepo, {
+    'Cargo.toml': [
+      '[workspace.dependencies]',
+      'actix_web = "4.9"',
+      'my_stripe = { package = "stripe-rust", version = "0.12" }',
+    ].join('\n'),
+  });
+  const wsFacts = discover(workspaceDepsRepo, []);
+  assert.equal(wsFacts.language.value, 'Rust');
+  assert.equal(wsFacts.framework.value, 'Actix Web');
+  assert.deepEqual(wsFacts.providers, ['stripe']);
+
+  const malformedCargo = tempDir('rust-malformed');
+  writeFiles(malformedCargo, { 'Cargo.toml': '[dependencies\naxum = { unclosed = "0.7"' });
+  assert.equal(discover(malformedCargo, []).language.value, 'Rust');
+});
+
+test('detects Go /v2+ module paths, pseudo-versions, and +incompatible versions while ignoring replace/exclude blocks', () => {
+  const goRepo = tempDir('go-v2-modules');
+  writeFiles(goRepo, {
+    'go.mod': [
+      'module example.com/payments',
+      '',
+      'require (',
+      '\tgithub.com/go-chi/chi/v5 v5.1.0-20240101120000-abcdef123456',
+      '\tgithub.com/straddle-build/straddle-go/v2 v2.1.0',
+      '\tgithub.com/stripe/stripe-go/v79 v79.12.0+incompatible',
+      '\tgithub.com/modern-treasury/modern-treasury-go/v2 v2.0.0 // indirect',
+      '\t// github.com/plaid/plaid-go/v29 v29.0.0',
+      ')',
+      '',
+      'replace (',
+      '\tgithub.com/moovfinancial/moov-go/v2 v2.0.0 => ../local-moov',
+      ')',
+    ].join('\n'),
+  });
+  const goFacts = discover(goRepo, []);
+  assert.equal(goFacts.language.value, 'Go');
+  assert.equal(goFacts.framework.value, 'chi');
+  assert.deepEqual(goFacts.straddleSdk, { package: 'github.com/straddle-build/straddle-go/v2', version: 'v2.1.0', manifest: 'go.mod' });
+  assert.deepEqual(goFacts.providers, ['modern-treasury', 'stripe']);
+
+  const echoRepo = tempDir('go-echo-v4');
+  writeFiles(echoRepo, {
+    'go.mod': 'module example.com/api\n\nrequire github.com/labstack/echo/v4 v4.12.0\nrequire github.com/straddleio/straddle-go/v2 v2.0.1\n',
+  });
+  const echoFacts = discover(echoRepo, []);
+  assert.equal(echoFacts.framework.value, 'Echo');
+  assert.deepEqual(echoFacts.straddleSdk, { package: 'github.com/straddleio/straddle-go/v2', version: 'v2.0.1', manifest: 'go.mod' });
+});
+
+test('detects C# payment packages across attribute order, quotes, child Version elements, casing, and multiple .csproj files', () => {
+  const csharpRepo = tempDir('csharp-payments');
+  writeFiles(csharpRepo, {
+    'src/Api/Api.csproj': [
+      "<Project Sdk='Microsoft.NET.Sdk.Web'>",
+      '  <!-- <PackageReference Include="Going.Plaid" Version="5.0.0" /> -->',
+      '  <ItemGroup>',
+      '    <PackageReference Version="45.0.0" Include="stripe.net" />',
+      '    <PackageReference Include="straddle">',
+      '      <Version>1.2.0</Version>',
+      '    </PackageReference>',
+      '  </ItemGroup>',
+      '</Project>',
+    ].join('\n'),
+    'src/Bank/Bank.csproj': [
+      '<Project Sdk="Microsoft.NET.Sdk">',
+      '  <ItemGroup>',
+      "    <PackageReference Include='Going.Plaid' Version='6.1.0' />",
+      '  </ItemGroup>',
+      '</Project>',
+    ].join('\n'),
+  });
+  const csFacts = discover(csharpRepo, []);
+  assert.equal(csFacts.language.value, 'C#');
+  assert.equal(csFacts.framework.value, 'ASP.NET Core');
+  assert.deepEqual(csFacts.straddleSdk, { package: 'straddle', version: '1.2.0', manifest: 'src/Api/Api.csproj' });
+  assert.deepEqual(csFacts.providers, ['plaid', 'stripe']);
+});

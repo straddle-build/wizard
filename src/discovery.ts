@@ -197,22 +197,44 @@ export interface RepoFacts {
   errors: string[];
 }
 
-type Ecosystem = 'node' | 'python' | 'ruby' | 'go' | 'csharp';
+type Ecosystem = 'node' | 'python' | 'ruby' | 'go' | 'csharp' | 'java' | 'php' | 'rust';
 
-const FRAMEWORKS: Record<Ecosystem, Array<[string, string]>> = {
+const FRAMEWORKS: Record<Ecosystem, Array<[string | RegExp, string]>> = {
   node: [['next', 'Next.js'], ['@nestjs/core', 'NestJS'], ['@remix-run/node', 'Remix'], ['@sveltejs/kit', 'SvelteKit'], ['nuxt', 'Nuxt'], ['express', 'Express'], ['fastify', 'Fastify'], ['hono', 'Hono'], ['koa', 'Koa'], ['react', 'React'], ['vue', 'Vue']],
   python: [['django', 'Django'], ['fastapi', 'FastAPI'], ['flask', 'Flask']],
   ruby: [['rails', 'Rails'], ['sinatra', 'Sinatra']],
   go: [['github.com/gin-gonic/gin', 'Gin'], ['github.com/labstack/echo', 'Echo'], ['github.com/go-chi/chi', 'chi'], ['github.com/gofiber/fiber', 'Fiber']],
   csharp: [['Microsoft.NET.Sdk.Web', 'ASP.NET Core']],
+  java: [
+    [/^org\.springframework\.boot(?::spring-boot-starter.*)?$/, 'Spring Boot'],
+    [/^io\.quarkus(?::quarkus-.*)?$/, 'Quarkus'],
+    [/^io\.micronaut(?:\.[^:]+)?(?::micronaut-.*)?$/, 'Micronaut'],
+    [/^io\.dropwizard:dropwizard-/, 'Dropwizard'],
+    [/^io\.ktor(?:\.plugin|:ktor-)/, 'Ktor'],
+  ],
+  php: [
+    ['laravel/framework', 'Laravel'],
+    ['symfony/framework-bundle', 'Symfony'],
+    ['symfony/http-kernel', 'Symfony'],
+    ['slim/slim', 'Slim'],
+    ['cakephp/cakephp', 'CakePHP'],
+    ['codeigniter4/framework', 'CodeIgniter'],
+  ],
+  rust: [
+    ['axum', 'Axum'],
+    ['actix-web', 'Actix Web'],
+    ['rocket', 'Rocket'],
+    ['warp', 'Warp'],
+    ['poem', 'Poem'],
+  ],
 };
 
 const PROVIDERS: Array<[RegExp, string]> = [
-  [/^(stripe|github\.com\/stripe\/stripe-go.*)$/, 'stripe'],
-  [/^(plaid|plaid-python|github\.com\/plaid\/plaid-go.*)$/, 'plaid'],
-  [/^(@moovio\/.*|moov|github\.com\/moovfinancial\/.*)$/, 'moov'],
-  [/^(dwolla-v2|dwollav2|dwolla_v2|dwolla)$/, 'dwolla'],
-  [/^(modern-treasury|modern_treasury|github\.com\/modern-treasury\/.*)$/, 'modern-treasury'],
+  [/^(?:stripe|stripe\.net|com\.stripe:stripe-java|stripe\/stripe-php|async-stripe|stripe-rust|github\.com\/stripe\/stripe-go(?:\/.*)?)$/i, 'stripe'],
+  [/^(?:plaid|plaid-python|going\.plaid|com\.plaid:plaid-java|tomorrow-ideas\/plaid-sdk-php|github\.com\/plaid\/plaid-go(?:\/.*)?)$/i, 'plaid'],
+  [/^(?:@moovio\/.*|moov|io\.moov:.*|github\.com\/moovfinancial\/.*)$/i, 'moov'],
+  [/^(?:dwolla-v2|dwollav2|dwolla_v2|dwolla|com\.dwolla:.*|dwolla\/dwollaswagger)$/i, 'dwolla'],
+  [/^(?:modern-treasury|modern_treasury|com\.moderntreasury:.*|github\.com\/modern-treasury\/.*)$/i, 'modern-treasury'],
 ];
 export const PROVIDER_NAMES: readonly string[] = PROVIDERS.map(([, name]) => name);
 
@@ -235,9 +257,9 @@ const PLAID_LINK_TOKEN = plaidPattern(String.raw`link_?token_?create`, String.ra
 const PLAID_IDV_PRODUCT = /['"]identity_verification['"]|Products\.IdentityVerification\b|PRODUCTS_IDENTITY_VERIFICATION\b/;
 const PLAID_EXCHANGE = plaidPattern(String.raw`item_?public_?token_?exchange`, String.raw`item\/public_token\/exchange`);
 const PLAID_PROCESSOR = plaidPattern(String.raw`processor_?token_?create`, String.raw`processor\/token\/create`);
-const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb)$/;
+const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb|cs|java|kt|php|rs)$/;
 // Tests, mocks, fixtures and installed packages name Plaid calls without the app making them.
-const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$/;
+const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages|[^/]+\.Tests)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$|Tests?\.(?:cs|java|kt|php)$/;
 // Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
 // and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
 // Each comment span becomes a space, so the text around it can't join into a call.
@@ -341,7 +363,7 @@ function stripTomlComment(line: string): string {
   return line;
 }
 
-function findClosingBracket(text: string, openAt: number): number {
+function findClosing(text: string, openAt: number, open: string, close: string): number {
   let quote: '"' | "'" | null = null;
   let depth = 0;
   for (let i = openAt; i < text.length; i++) {
@@ -351,9 +373,9 @@ function findClosingBracket(text: string, openAt: number): number {
       if (c === quote) quote = null;
     } else if (c === '"' || c === "'") {
       quote = c;
-    } else if (c === '[') {
+    } else if (c === open) {
       depth++;
-    } else if (c === ']') {
+    } else if (c === close) {
       depth--;
       if (depth === 0) return i;
     }
@@ -411,7 +433,7 @@ function parsePythonDeps(file: string, content: string): Map<string, string> {
 
     if (rhs.startsWith('[') && (((section === 'project' || section === '') && key === 'dependencies') || TOML_ARRAY_TABLES.test(section))) {
       const rest = [rhs, ...lines.slice(i + 1)].join('\n');
-      const close = findClosingBracket(rest, 0);
+      const close = findClosing(rest, 0, '[', ']');
       const arrayBody = rest.slice(1, close);
       for (const item of arrayBody.matchAll(/\{(?:[^}"']|"[^"]*"|'[^']*')*\}|"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
         if (item[1] !== undefined || item[2] !== undefined) parsePep508(item[1] ?? item[2]!, deps);
@@ -431,6 +453,176 @@ function parsePythonDeps(file: string, content: string): Map<string, string> {
     }
   }
   return deps;
+}
+
+function parseGoMod(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  let block: string | null = null;
+  for (const raw of content.split('\n')) {
+    const line = raw.replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+    if (block) {
+      if (line === ')') { block = null; continue; }
+      if (block === 'require') {
+        const m = /^([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)/.exec(line);
+        if (m) deps.set(m[1]!, m[2]!);
+      }
+      continue;
+    }
+    const inline = /^require\s*\(\s*([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)\s*\)$/.exec(line);
+    if (inline) { deps.set(inline[1]!, inline[2]!); continue; }
+    const open = /^(require|replace|exclude|retract)\s*\($/.exec(line);
+    if (open) { block = open[1]!; continue; }
+    const single = /^require\s+([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)/.exec(line);
+    if (single) deps.set(single[1]!, single[2]!);
+  }
+  return deps;
+}
+
+function xmlAttr(attrs: string, name: string): string | undefined {
+  const m = new RegExp(String.raw`(?:^|\s)${name}\s*=\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(attrs);
+  return m ? (m[1] ?? m[2]) : undefined;
+}
+
+function parseCsproj(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  const clean = content.replace(/<!--[\s\S]*?-->/g, '');
+  for (const m of clean.matchAll(/<PackageReference\b([^>]*?)(?:\/>|>([\s\S]*?)<\/PackageReference>)/gi)) {
+    const include = xmlAttr(m[1]!, 'Include')?.trim();
+    if (!include) continue;
+    const body = m[2] ?? '';
+    const version = xmlAttr(m[1]!, 'Version')?.trim() ?? /<Version>\s*([^<\s][^<]*?)\s*<\/Version>/i.exec(body)?.[1]?.trim() ?? '';
+    deps.set(include, version);
+  }
+  const project = /<Project\b([^>]*)>/i.exec(clean);
+  const sdk = project ? xmlAttr(project[1]!, 'Sdk')?.trim() : undefined;
+  if (sdk) deps.set(sdk, '');
+  for (const m of clean.matchAll(/<Sdk\b([^>]*)\/?>/gi)) {
+    const name = xmlAttr(m[1]!, 'Name')?.trim();
+    if (name) deps.set(name, '');
+  }
+  return deps;
+}
+
+function parsePomXml(content: string): { deps: Map<string, string>; valid: boolean; hasModules: boolean } {
+  const deps = new Map<string, string>();
+  const clean = content.replace(/<!--[\s\S]*?-->/g, '');
+  const valid = /<project\b/i.test(clean);
+  const hasModules = /<modules\b/i.test(clean);
+  if (!valid) return { deps, valid, hasModules };
+  for (const m of clean.matchAll(/<(?:dependency|parent)\b[^>]*>([\s\S]*?)<\/(?:dependency|parent)>/gi)) {
+    const body = m[1]!.replace(/<exclusions\b[^>]*>[\s\S]*?<\/exclusions>/gi, '');
+    const groupId = /<groupId>\s*([^<\s][^<]*?)\s*<\/groupId>/i.exec(body)?.[1]?.trim();
+    const artifactId = /<artifactId>\s*([^<\s][^<]*?)\s*<\/artifactId>/i.exec(body)?.[1]?.trim();
+    if (!groupId || !artifactId) continue;
+    const version = /<version>\s*([^<\s][^<]*?)\s*<\/version>/i.exec(body)?.[1]?.trim() ?? '';
+    deps.set(`${groupId}:${artifactId}`, version);
+  }
+  return { deps, valid, hasModules };
+}
+
+function parseGradle(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  const clean = stripComments(content, 'build.gradle');
+  for (const m of clean.matchAll(/['"]([A-Za-z0-9_-]+\.[A-Za-z0-9._-]+:[A-Za-z0-9._-]+)(?::([^'"\s:]+))?['"]/g)) {
+    deps.set(m[1]!, m[2] ?? '');
+  }
+  for (const m of clean.matchAll(/\bgroup\s*:\s*['"]([A-Za-z0-9._-]+)['"]\s*,\s*name\s*:\s*['"]([A-Za-z0-9._-]+)['"](?:\s*,\s*version\s*:\s*['"]([^'"]+)['"])?/g)) {
+    deps.set(`${m[1]}:${m[2]}`, m[3] ?? '');
+  }
+  for (const m of clean.matchAll(/\bid\s*(?:\(\s*|\s+)['"]([A-Za-z0-9_-]+\.[A-Za-z0-9._-]+)['"]\s*\)?(?:\s+version\s+['"]([^'"]+)['"])?/g)) {
+    deps.set(m[1]!, m[2] ?? '');
+  }
+  return deps;
+}
+
+const CARGO_DEP_TABLES = /^(?:(?:dev-|workspace\.)?dependencies|target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-)?dependencies)$/;
+const CARGO_DEP_SUBTABLE = /^(?:(?:dev-|workspace\.)?dependencies|target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-)?dependencies)\.("[^"]+"|'[^']+'|[A-Za-z0-9_-]+)$/;
+
+function normalizeCrate(name: string): string {
+  return name.replace(/^["']|["']$/g, '').toLowerCase().replaceAll('_', '-');
+}
+
+function parseCargoToml(content: string): { deps: Map<string, string>; hasWorkspace: boolean; hasPackage: boolean } {
+  const deps = new Map<string, string>();
+  const lines = content.split('\n').map(stripTomlComment);
+  let section = '';
+  let hasWorkspace = false;
+  let hasPackage = false;
+  let subTarget: string | null = null;
+  let subVersion = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const header = /^\[+([^\[\]]+)\]+$/.exec(trimmed);
+    if (header) {
+      section = header[1]!.trim().toLowerCase();
+      if (section === 'workspace' || section.startsWith('workspace.')) hasWorkspace = true;
+      if (section === 'package') hasPackage = true;
+      const sub = CARGO_DEP_SUBTABLE.exec(section);
+      if (sub) {
+        subTarget = normalizeCrate(sub[1]!);
+        subVersion = deps.get(subTarget) ?? '';
+        if (!deps.has(subTarget)) deps.set(subTarget, '');
+      } else {
+        subTarget = null;
+        subVersion = '';
+      }
+      continue;
+    }
+
+    if (subTarget) {
+      const pkg = /^package\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (pkg) {
+        subTarget = normalizeCrate(pkg[1] ?? pkg[2] ?? subTarget);
+        deps.set(subTarget, subVersion);
+        continue;
+      }
+      const ver = /^version\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (ver) {
+        subVersion = ver[1] ?? ver[2] ?? '';
+        deps.set(subTarget, subVersion);
+      }
+      continue;
+    }
+
+    if (!CARGO_DEP_TABLES.test(section)) continue;
+    const kv = /^("[^"]+"|'[^']+'|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(trimmed);
+    if (!kv) continue;
+    const rawKey = kv[1]!;
+    const rhs = kv[2]!.trim();
+
+    if (!rawKey.startsWith('"') && !rawKey.startsWith("'") && rawKey.includes('.')) {
+      const [head, fieldName] = rawKey.split('.', 2);
+      const crate = normalizeCrate(head!);
+      if (!deps.has(crate)) deps.set(crate, '');
+      if (fieldName === 'version') {
+        const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        if (str) deps.set(crate, str[1] ?? str[2] ?? '');
+      } else if (fieldName === 'package') {
+        const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        if (str) deps.set(normalizeCrate(str[1] ?? str[2] ?? ''), deps.get(crate) ?? '');
+      }
+      continue;
+    }
+
+    const crate = normalizeCrate(rawKey);
+    const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+    if (str) {
+      deps.set(crate, str[1] ?? str[2] ?? '');
+    } else if (rhs.startsWith('{')) {
+      const rest = [rhs, ...lines.slice(i + 1)].join('\n');
+      const close = findClosing(rest, 0, '{', '}');
+      const body = rest.slice(1, close);
+      const ver = /\bversion\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(body);
+      const pkg = /\bpackage\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(body);
+      const target = pkg ? normalizeCrate(pkg[1] ?? pkg[2] ?? crate) : crate;
+      deps.set(target, ver ? (ver[1] ?? ver[2] ?? '') : '');
+      i += rest.slice(0, close).split('\n').length - 1;
+    }
+  }
+  return { deps, hasWorkspace, hasPackage };
 }
 
 interface Manifest { ecosystem: Ecosystem; language: string; evidence: string[]; deps: Map<string, string>; file: string }
@@ -478,18 +670,47 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
   }
   const goMod = has.has('go.mod') ? read('go.mod') : null;
   if (goMod !== null) {
-    const deps = new Map<string, string>();
-    for (const m of goMod.matchAll(/^\s*(?:require\s+)?([a-z0-9.-]+\.[a-z]+\/[^\s]+)\s+(v[^\s]+)/gm)) deps.set(m[1]!, m[2]!);
-    manifests.push({ ecosystem: 'go', language: 'Go', evidence: ['go.mod'], deps, file: 'go.mod' });
+    manifests.push({ ecosystem: 'go', language: 'Go', evidence: ['go.mod'], deps: parseGoMod(goMod), file: 'go.mod' });
   }
-  const csproj = files.find((f) => f.endsWith('.csproj') && f.split('/').length <= 3);
-  const text = csproj ? read(csproj) : null;
-  if (csproj && text !== null) {
-    const deps = new Map<string, string>();
-    for (const m of text.matchAll(/<PackageReference\s+Include="([^"]+)"(?:\s+Version="([^"]+)")?/g)) deps.set(m[1]!, m[2] ?? '');
-    const sdk = /<Project\s+Sdk="([^"]+)"/.exec(text)?.[1];
-    if (sdk) deps.set(sdk, '');
-    manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps, file: csproj });
+  const csprojs = files.filter((f) => f.endsWith('.csproj') && f.split('/').length <= 3);
+  for (const csproj of csprojs) {
+    const text = read(csproj);
+    if (text !== null) {
+      manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps: parseCsproj(text), file: csproj });
+    }
+  }
+  const pom = has.has('pom.xml') ? read('pom.xml') : null;
+  if (pom !== null) {
+    const parsed = parsePomXml(pom);
+    if (!parsed.valid) {
+      errors.push('pom.xml is malformed XML');
+    } else {
+      manifests.push({ ecosystem: 'java', language: 'Java', evidence: ['pom.xml'], deps: parsed.deps, file: 'pom.xml' });
+    }
+  }
+  const gradle = ['build.gradle.kts', 'build.gradle'].find((f) => has.has(f));
+  const gradleText = gradle ? read(gradle) : null;
+  if (gradle && gradleText !== null) {
+    manifests.push({ ecosystem: 'java', language: 'Java', evidence: [gradle], deps: parseGradle(gradleText), file: gradle });
+  }
+  const composer = has.has('composer.json') ? read('composer.json') : null;
+  if (composer !== null) {
+    const pkg = parseJson(composer);
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+      errors.push('composer.json is malformed JSON');
+    } else {
+      const deps = new Map<string, string>();
+      for (const key of ['require', 'require-dev']) {
+        const block = field(pkg, key);
+        if (block && typeof block === 'object') for (const [name, version] of Object.entries(block)) deps.set(name.toLowerCase(), String(version));
+      }
+      manifests.push({ ecosystem: 'php', language: 'PHP', evidence: ['composer.json'], deps, file: 'composer.json' });
+    }
+  }
+  const cargo = has.has('Cargo.toml') ? read('Cargo.toml') : null;
+  if (cargo !== null) {
+    const parsed = parseCargoToml(cargo);
+    manifests.push({ ecosystem: 'rust', language: 'Rust', evidence: ['Cargo.toml'], deps: parsed.deps, file: 'Cargo.toml' });
   }
   return { manifests, errors };
 }
@@ -500,7 +721,28 @@ const SDK_PACKAGES: Record<Ecosystem, string[]> = {
   ruby: ['straddle'],
   go: ['github.com/straddle-build/straddle-go', 'github.com/straddleio/straddle-go'],
   csharp: ['Straddle'],
+  java: [],
+  php: [],
+  rust: [],
 };
+
+function matchDep(m: Manifest, matcher: string | RegExp): [string, string] | undefined {
+  if (matcher instanceof RegExp) {
+    for (const entry of m.deps) if (matcher.test(entry[0])) return entry;
+    return undefined;
+  }
+  if (m.ecosystem === 'go') {
+    for (const entry of m.deps) if (entry[0].replace(/\/v(?:[2-9]|[1-9]\d+)$/, '') === matcher) return entry;
+    return undefined;
+  }
+  if (m.ecosystem === 'csharp') {
+    const lower = matcher.toLowerCase();
+    for (const entry of m.deps) if (entry[0].toLowerCase() === lower) return entry;
+    return undefined;
+  }
+  const ver = m.deps.get(matcher);
+  return ver !== undefined ? [matcher, ver] : undefined;
+}
 
 export function discover(root: string, exclude: readonly string[]): RepoFacts {
   const scan = walk(root, exclude);
@@ -513,10 +755,17 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   let straddleSdk: StraddleSdk | null = null;
   const providers = new Set<string>();
   for (const m of manifests) {
-    const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => m.deps.has(dep));
+    const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
-    const sdk = SDK_PACKAGES[m.ecosystem].find((p) => m.deps.has(p));
-    if (sdk && !straddleSdk) straddleSdk = { package: sdk, version: m.deps.get(sdk) ?? '', manifest: m.file };
+    if (!straddleSdk) {
+      for (const p of SDK_PACKAGES[m.ecosystem]) {
+        const found = matchDep(m, p);
+        if (found) {
+          straddleSdk = { package: found[0], version: found[1], manifest: m.file };
+          break;
+        }
+      }
+    }
     for (const dep of m.deps.keys()) {
       const provider = PROVIDERS.find(([re]) => re.test(dep));
       if (provider) providers.add(provider[1]);
