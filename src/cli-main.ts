@@ -11,7 +11,7 @@ import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHan
 import { PROGRAMS, isRunnableSkill, type ProgramName } from './programs.ts';
 import { openFile, writeLog } from './log.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
-import { REVIEW_SKILL } from './review.ts';
+import { REVIEW_SKILL, formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { sanitize } from './tui.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
@@ -25,6 +25,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
   wizard get-started | migrate | go-live | audit
+  wizard review --base <ref> [--ci] [--json] [--client claude|codex]
+                               Run isolated read-only payment review on git diff from <ref> to HEAD
   wizard skill list | skill run <name>
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
   wizard install | update | remove [--client claude|codex|cursor] [--yes]
@@ -36,14 +38,20 @@ Options
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
+  --base <ref>        Git base ref for wizard review (required with wizard review)
+  --ci                Run wizard review non-interactively without prompts
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
-  --json              Machine-readable output for status and skill list`;
+  --json              Machine-readable output for status, skill list, and review`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
   process.exit(code);
+}
+function emitReviewJson(result: StandaloneReviewResult): never {
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  process.exit(result.exitCode);
 }
 function readArgs() {
   try {
@@ -53,6 +61,8 @@ function readArgs() {
         dir: { type: 'string' },
         client: { type: 'string' },
         mode: { type: 'string' },
+        base: { type: 'string' },
+        ci: { type: 'boolean' },
         bundle: { type: 'string' },
         exclude: { type: 'string', multiple: true },
         yes: { type: 'boolean' },
@@ -62,23 +72,40 @@ function readArgs() {
       },
     });
   } catch (error) {
-    return fail(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    const rawArgs = process.argv.slice(2);
+    const message = error instanceof Error ? error.message : String(error);
+    const valueFlags: Record<string, true> = { '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
+    let firstCommand: string | undefined;
+    for (let i = 0; i < rawArgs.length; i++) {
+      const arg = rawArgs[i]!;
+      if (Object.hasOwn(valueFlags, arg)) { i++; continue; }
+      if (!arg.startsWith('-')) { firstCommand = arg; break; }
+    }
+    if (firstCommand === 'review' && rawArgs.includes('--json')) {
+      emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
+    }
+    return fail(`${message}\n\n${USAGE}`);
   }
 }
-
 const { values, positionals } = readArgs();
 const env = process.env;
 const say = (line = '') => process.stdout.write(`${line}\n`);
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
 if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
-if (values.dir !== undefined && !values.dir.trim()) fail('--dir requires a non-empty path.');
-if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
+const isReviewPositional = positionals[0] === 'review';
+const failOrReviewJson = (message: string, code = 2): never => {
+  if (isReviewPositional && values.json) {
+    emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: values.base ?? '', ci: Boolean(values.ci), exitCode: code }, message));
+  }
+  return fail(message, code);
+};
+if (values.dir !== undefined && !values.dir.trim()) failOrReviewJson('--dir requires a non-empty path.');
+if (values.bundle !== undefined && !values.bundle.trim()) failOrReviewJson('--bundle requires a non-empty path.');
 const repo = resolve(values.dir ?? process.cwd());
 const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
 const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map((s) => s.trim()).filter(Boolean) ?? [])];
-if (!existsSync(repo) || !statSync(repo).isDirectory()) fail(`${repo} is not a directory.`);
-
+if (!existsSync(repo) || !statSync(repo).isDirectory()) failOrReviewJson(`${repo} is not a directory.`);
 function clientOption(): ClientName | undefined {
   if (values.client === undefined) return undefined;
   if ((CLIENT_NAMES as readonly string[]).includes(values.client)) return values.client as ClientName;
@@ -270,16 +297,87 @@ async function log(): Promise<number> {
   say(`Session log: ${path}`);
   return 0;
 }
+async function review(): Promise<number> {
+  const ci = Boolean(values.ci);
+  const json = Boolean(values.json);
+  const baseRef = values.base ?? '';
+  const emit = (result: StandaloneReviewResult): number => {
+    say(json ? JSON.stringify(result, null, 2) : formatReviewSummary(result));
+    return result.exitCode;
+  };
+  const usageError = (reason: string): number => {
+    if (json) return emit(reviewErrorResult({ repo, baseRef, ci, exitCode: 2 }, reason));
+    fail(reason, 2);
+  };
+
+  if (values.base === undefined) return usageError('`wizard review` requires `--base <ref>`.');
+  const baseErr = validateBaseRef(values.base);
+  if (baseErr) return usageError(baseErr);
+
+  let explicitClient: ReviewClientName | undefined;
+  if (values.client !== undefined) {
+    if (values.client === 'cursor') {
+      return usageError('Payment review is not supported in Cursor because Cursor has no read-only isolated review sandbox. Use --client claude or --client codex.');
+    }
+    if (values.client !== 'claude' && values.client !== 'codex') {
+      return usageError(`Unknown client "${values.client}". Use claude or codex for wizard review.`);
+    }
+    explicitClient = values.client;
+  }
+
+  const result = await runStandaloneReview({
+    repo,
+    baseRef: values.base,
+    exclude,
+    env,
+    ci,
+    json,
+    client: explicitClient,
+    prepare: async () => {
+      let client: ReviewClientName;
+      if (explicitClient) {
+        const state = inspectClient(explicitClient, env);
+        if (state.version === null) {
+          return { ok: false, reason: `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+        }
+        client = explicitClient;
+      } else {
+        const found = (['claude', 'codex'] as const).filter((name) => inspectClient(name, env).version !== null);
+        if (found.length === 0) {
+          return { ok: false, reason: 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.', exitCode: 1 };
+        }
+        if (found.length > 1 && !ci) {
+          return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
+        }
+        client = found[0]!;
+      }
+      const bundleIo = json ? new Prompter(process.stdin, process.stderr) : io();
+      const check = await prepareBundle(bundleIo, { override: bundlePath, env }, Boolean(values.yes || ci));
+      if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
+      if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
+      if (!hasReview(check.bundle)) {
+        return { ok: false, reason: `the selected Straddle skills bundle does not include ${REVIEW_SKILL}`, exitCode: 1 };
+      }
+      return { ok: true, client, bundle: check.bundle };
+    },
+  });
+  return emit(result);
+}
 
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
+  if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
-  if (extra.length) fail(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
-  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list');
-  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status` and `wizard skill list`.');
+  if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
+  const isReview = command === 'review' && sub === undefined;
+  if (values.base !== undefined && !isReview) fail('`--base` is only supported with `wizard review`.');
+  if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
+  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || isReview;
+  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status`, `wizard skill list`, and `wizard review`.');
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
+  if (command === 'review' && sub === undefined) return review();
   if (command === 'update' && sub === undefined) return update();
   if ((command === 'install' || command === 'remove') && sub === undefined) return configure(command);
   if (command === 'status' && sub === undefined) return status();
@@ -294,5 +392,4 @@ async function main(): Promise<number> {
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
 }
-
-process.exit(await main());
+process.exitCode = await main();
