@@ -889,3 +889,74 @@ test('wizard log refuses mismatched Codex metadata and never crosses client tran
   assert.match(html, /belongs to a different session/);
   assert.match(html, /isn't bound to a recorded Claude Code session/);
 });
+
+test('failure badges: Claude Code tool_result errors, MCP errors, empty-result failures, and edit-denied events render visible badges without false positives', async () => {
+  const repo = realpathSync(tempDir('log-failures-claude'));
+  const dir = tempDir('log-failures-claude-transcript');
+  const session = 'fail1234-0000';
+  const transcriptPath = join(dir, `${session}.jsonl`);
+  const events = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session, transcript: transcriptPath },
+    { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+    { at: '2026-10-03T10:00:08.000Z', kind: 'edit-denied', path: 'src/payments.ts' },
+  ];
+  const transcript = [
+    assistant('2026-10-03T10:00:02.000Z', { type: 'tool_use', id: 'pass-bash', name: 'Bash', input: { command: 'npm test' } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:02.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'pass-bash', is_error: false, content: 'Exit code: 0\nError: expected validation error handled\n12 passing' }] } }),
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'pass-read', name: 'Read', input: { file_path: 'fixtures/error.json' } }),
+    result('pass-read', '{"status":"failed","error":"insufficient_funds"}'),
+    assistant('2026-10-03T10:00:04.000Z', { type: 'tool_use', id: 'fail-bash', name: 'Bash', input: { command: 'npm run build' } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:04.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'fail-bash', is_error: true, content: 'Exit code 2\nTS2322: Type error' }] } }),
+    assistant('2026-10-03T10:00:05.000Z', { type: 'tool_use', id: 'fail-mcp', name: 'mcp__plugin_straddle_straddle-api__execute-request', input: { path: '/v1/charges' } }),
+    result('fail-mcp', JSON.stringify({ isError: true, content: [{ type: 'text', text: '401 Unauthorized' }] })),
+    assistant('2026-10-03T10:00:06.000Z', { type: 'tool_use', id: 'fail-empty', name: 'mcp__plugin_straddle_straddle-api__ping', input: { probe: true } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:06.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'fail-empty', is_error: true, content: '' }] } }),
+  ].join('\n');
+  saveSessions(repo, [{ client: 'claude', sessionId: session }]);
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  writeFiles(dir, { [`${session}.jsonl`]: transcript });
+
+  const html = await page(repo);
+  assert.match(html, /<summary>\$ npm test<\/summary>/, 'passing Bash call should not have a failure badge');
+  assert.doesNotMatch(html, /id="failure-\d+"[^>]*>[\s\S]*?fixtures\/error\.json/, 'Read of JSON fixture with error text must not trigger failure');
+  assert.match(html, /class="row tool is-failed" id="failure-1"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 2\)<\/span> \$ npm run build<\/summary>/);
+  assert.match(html, /class="row tool is-failed" id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
+  assert.match(html, /class="row tool is-failed" id="failure-3"[\s\S]*?<p class="failure-status"><span class="badge fail">FAILED<\/span><\/p>/);
+  assert.match(html, /class="row wizard is-denied" id="failure-4"[\s\S]*?<span class="badge denied">DENIED<\/span> Blocked an edit before the plan existed: src\/payments\.ts/);
+  assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
+});
+
+test('failure badges: Codex non-zero exit_code, Exit code header, Process exited header, and status failed get badges while exit_code 0 stays clean', async () => {
+  const repo = realpathSync(tempDir('log-failures-codex'));
+  const codexHome = tempDir('log-failures-codex-home');
+  const id = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a70';
+  const events = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: id },
+    { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+  ];
+  const rollout = [
+    { timestamp: '2026-10-03T10:00:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: '{"command":["npm","test"]}', call_id: 'c-ok' } },
+    { timestamp: '2026-10-03T10:00:02.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-ok', output: JSON.stringify({ output: 'Error: expected test case passed', metadata: { exit_code: 0 } }) } },
+    { timestamp: '2026-10-03T10:00:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: '{"command":["npm","run","lint"]}', call_id: 'c-meta' } },
+    { timestamp: '2026-10-03T10:00:03.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-meta', output: JSON.stringify({ output: 'lint failed', metadata: { exit_code: 1 } }) } },
+    { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"pytest"}', call_id: 'c-header' } },
+    { timestamp: '2026-10-03T10:00:04.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-header', output: 'Chunk ID: 1\nWall time: 0.4 seconds\nProcess exited with code 127\nOutput:\npytest: not found' } },
+    { timestamp: '2026-10-03T10:00:05.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: { command: 'make check' }, call_id: 'c-custom' } },
+    { timestamp: '2026-10-03T10:00:05.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-custom', output: 'Exit code: 3\nmissing target' } },
+    { timestamp: '2026-10-03T10:00:06.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__charge', arguments: '{"amount":100}', call_id: 'c-status' } },
+    { timestamp: '2026-10-03T10:00:06.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-status', status: 'failed', output: 'connection refused' } },
+  ];
+  saveSessions(repo, [{ client: 'codex', sessionId: id }]);
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  writeFiles(codexHome, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: rollout.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+
+  const r = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: codexHome } });
+  assert.equal(r.code, 0, r.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.match(html, /<summary>\$ npm test<\/summary>/, 'exit_code 0 must not render a failure badge');
+  assert.match(html, /id="failure-1"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 1\)<\/span> \$ npm run lint<\/summary>/);
+  assert.match(html, /id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 127\)<\/span> \$ pytest<\/summary>/);
+  assert.match(html, /id="failure-3"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 3\)<\/span> result<\/summary>/);
+  assert.match(html, /id="failure-4"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
+  assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
+});

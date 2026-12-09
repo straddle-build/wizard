@@ -15,13 +15,14 @@ import type { Prompter } from './ui.ts';
 // A tool call's highlighted view, as Northwind's integration log draws it (app/integration-log/code.ts).
 interface CodeBlock { code: string; language: string; meta?: string; props: { frame: 'terminal' | 'code' | 'none'; title?: string } }
 
+interface ToolFailure { exitCode?: number }
+
 // One line of the session, from events.jsonl or the client transcript, in time order.
 type Entry =
   | { at: string; kind: 'step'; title: string; file: string }
-  | { at: string; kind: 'tool'; name: string; input: string; block: CodeBlock | null }
+  | { at: string; kind: 'tool'; name: string; input: string; block: CodeBlock | null; failure?: ToolFailure; anchorId?: string }
   | { at: string; kind: 'text'; text: string }
-  | { at: string; kind: 'event'; text: string };
-
+  | { at: string; kind: 'event'; text: string; denied?: boolean; anchorId?: string };
 interface Step { title: string; entries: Entry[] }
 // A transcript the session named but the page can't show, and why.
 interface Unavailable { path: string; problem: string }
@@ -295,18 +296,114 @@ function resultText(value: unknown): string {
   return text(field(parseJson(raw), 'output')) ?? raw;
 }
 
+interface RawToolResult {
+  source: 'claude' | 'codex';
+  text: string;
+  isError?: boolean;
+  status?: string;
+  rawOutput: unknown;
+}
+
+const SHELL_TOOLS = new Set(['Bash', 'shell', 'exec_command', 'shell_command']);
+const READ_ONLY_FILE_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'read_file', 'list_dir', 'grep_search']);
+const EXIT_CODE_HEADER = /^(?:(?:Chunk ID|Wall time|Total output lines|Original token count):[^\n]*\n)*(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
+const EXIT_CODE_IN_ERROR = /\b(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
+
+function parseExitCode(pattern: RegExp, output: string): number | null {
+  const match = pattern.exec(output);
+  if (!match) return null;
+  const code = Number(match[1]);
+  return Number.isInteger(code) ? code : null;
+}
+
+function parsedJsonObject(raw: RawToolResult): Record<string, unknown> | null {
+  const candidate = raw.rawOutput !== null && typeof raw.rawOutput === 'object' && !Array.isArray(raw.rawOutput)
+    ? raw.rawOutput
+    : typeof raw.rawOutput === 'string'
+      ? parseJson(raw.rawOutput)
+      : raw.text.trimStart().startsWith('{')
+        ? parseJson(raw.text)
+        : null;
+  return candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate) ? (candidate as Record<string, unknown>) : null;
+}
+
+function detectToolFailure(toolName: string, raw: RawToolResult): ToolFailure | null {
+  const parsed = READ_ONLY_FILE_TOOLS.has(toolName) ? null : parsedJsonObject(raw);
+  const metaExit = field(field(parsed, 'metadata'), 'exit_code');
+  const directExit = field(parsed, 'exit_code');
+  const structuredExit = typeof metaExit === 'number' && Number.isInteger(metaExit)
+    ? metaExit
+    : typeof directExit === 'number' && Number.isInteger(directExit)
+      ? directExit
+      : null;
+
+  if (structuredExit !== null && structuredExit !== 0) return { exitCode: structuredExit };
+
+  const envelopeFailed = raw.isError === true || raw.status === 'failed' || raw.status === 'error';
+  if (envelopeFailed) {
+    const exitCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart()) ?? parseExitCode(EXIT_CODE_IN_ERROR, raw.text);
+    return exitCode !== null && exitCode !== 0 ? { exitCode } : {};
+  }
+
+  if (structuredExit === 0 || READ_ONLY_FILE_TOOLS.has(toolName)) return null;
+
+  if (parsed) {
+    if (field(parsed, 'is_error') === true || field(parsed, 'isError') === true) return {};
+    const parsedStatus = text(field(parsed, 'status'));
+    if (parsedStatus === 'failed' || parsedStatus === 'error') return {};
+  }
+
+  const isMcp = toolName.startsWith('mcp__') || toolName.includes('__');
+  if (isMcp) {
+    const err = parsed ? field(parsed, 'error') : undefined;
+    if ((typeof err === 'string' && err.trim().length > 0) || (err !== null && typeof err === 'object')) return {};
+    if (/^MCP error\b/i.test(raw.text.trimStart())) return {};
+  }
+
+  if (raw.isError === false) return null;
+
+  if (SHELL_TOOLS.has(toolName) || raw.source === 'codex') {
+    const headerCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart());
+    if (headerCode !== null && headerCode !== 0) return { exitCode: headerCode };
+  }
+
+  return null;
+}
+
 // Claude Code transcripts and Codex rollouts: assistant text and tool calls, timestamped, each call with the result
 // recorded for it (paired by id, so a resumed session appending to the same file keeps its pairs).
 function transcriptEntries(content: string): Entry[] {
   const rows = content.split('\n').map(parseJson);
-  const results = new Map<string, string>();
+  const results = new Map<string, RawToolResult>();
   for (const row of rows) {
     const payload = field(row, 'payload');
     const call = text(field(payload, 'call_id'));
-    if (call && (text(field(payload, 'type')) ?? '').endsWith('_output')) results.set(call, resultText(field(payload, 'output')));
+    if (call && (text(field(payload, 'type')) ?? '').endsWith('_output')) {
+      const rawOutput = field(payload, 'output');
+      const isErrorField = field(payload, 'is_error') ?? field(payload, 'isError');
+      results.set(call, {
+        source: 'codex',
+        text: resultText(rawOutput),
+        isError: typeof isErrorField === 'boolean' ? isErrorField : undefined,
+        status: text(field(payload, 'status')),
+        rawOutput,
+      });
+    }
     const content = field(field(row, 'message'), 'content');
     if (field(row, 'type') === 'user' && Array.isArray(content)) {
-      for (const block of content) if (field(block, 'type') === 'tool_result') results.set(text(field(block, 'tool_use_id')) ?? '', resultText(field(block, 'content')));
+      for (const block of content) {
+        if (field(block, 'type') !== 'tool_result') continue;
+        const id = text(field(block, 'tool_use_id'));
+        if (!id) continue;
+        const rawOutput = field(block, 'content');
+        const isErrorField = field(block, 'is_error') ?? field(block, 'isError');
+        results.set(id, {
+          source: 'claude',
+          text: resultText(rawOutput),
+          isError: typeof isErrorField === 'boolean' ? isErrorField : undefined,
+          rawOutput,
+        });
+      }
     }
   }
   return rows.flatMap((entry): Entry[] => {
@@ -319,7 +416,10 @@ function transcriptEntries(content: string): Entry[] {
         const args = text(field(payload, 'arguments'));
         const input = args === undefined ? field(payload, 'input') : parseJson(args) ?? args;
         const name = text(field(payload, 'name')) ?? type;
-        return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, results.get(text(field(payload, 'call_id')) ?? '') ?? '') }];
+        const callId = text(field(payload, 'call_id'));
+        const res = callId ? results.get(callId) : undefined;
+        const failure = res ? detectToolFailure(name, res) : null;
+        return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, res?.text ?? ''), ...(failure ? { failure } : {}) }];
       }
       const content = field(payload, 'content');
       if (type !== 'message' || field(payload, 'role') !== 'assistant' || !Array.isArray(content)) return [];
@@ -333,7 +433,10 @@ function transcriptEntries(content: string): Entry[] {
       if (type !== 'tool_use') return [];
       const name = text(field(block, 'name')) ?? 'tool';
       const input = field(block, 'input');
-      return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, results.get(text(field(block, 'id')) ?? '') ?? '') }];
+      const id = text(field(block, 'id'));
+      const res = id ? results.get(id) : undefined;
+      const failure = res ? detectToolFailure(name, res) : null;
+      return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, res?.text ?? ''), ...(failure ? { failure } : {}) }];
     });
   });
 }
@@ -504,7 +607,7 @@ function sessionLog(repo: string): SessionLog | null {
     ...events.flatMap((e): Entry[] => {
       if (e.kind === 'step-entered') return [{ at: e.at, kind: 'step', title: `${e.skill} · ${e.step}`, file: `/skills/${e.skill}/steps/${e.step}.md` }];
       const line = eventText(e);
-      return line ? [{ at: e.at, kind: 'event', text: line }] : [];
+      return line ? [{ at: e.at, kind: 'event', text: line, ...(e.kind === 'edit-denied' ? { denied: true } : {}) }] : [];
     }),
     ...transcripts.flatMap((t) => ('text' in t ? transcriptEntries(t.text) : [])),
   ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
@@ -516,7 +619,16 @@ function sessionLog(repo: string): SessionLog | null {
     const opener = last?.kind === 'tool' && last.input.includes(e.file) ? steps.at(-1)!.entries.pop()! : null;
     steps.push({ title: e.title, entries: opener ? [opener] : [] });
   }
-  return { steps: steps.filter((s, i) => i > 0 || s.entries.length), unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
+  const keptSteps = steps.filter((s, i) => i > 0 || s.entries.length);
+  let failureIndex = 0;
+  for (const step of keptSteps) {
+    for (const entry of step.entries) {
+      if ((entry.kind === 'tool' && entry.failure) || (entry.kind === 'event' && entry.denied)) {
+        entry.anchorId = `failure-${++failureIndex}`;
+      }
+    }
+  }
+  return { steps: keptSteps, unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
 }
 
 const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -580,7 +692,12 @@ function tableHtml(lines: readonly string[]): string {
   return `<div class="md" tabindex="0"><pre aria-hidden="true">${terminalHtml(lines.join('\n'))}</pre><div class="visually-hidden"><table><thead><tr>${head.map((c) => cell('th', c)).join('')}</tr></thead><tbody>${body.map((r) => `<tr>${r.map((c) => cell('td', c)).join('')}</tr>`).join('')}</tbody></table></div></div>`;
 }
 
-const row = (at: string, who: string, body: string, kind = '') => `<div class="row${kind}"><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
+const failureBadgeText = (kind: 'failed' | 'denied', exitCode?: number): string =>
+  kind === 'denied' ? 'DENIED' : exitCode !== undefined ? `FAILED (exit ${exitCode})` : 'FAILED';
+const failureBadgeHtml = (kind: 'failed' | 'denied', exitCode?: number): string =>
+  `<span class="badge ${kind === 'denied' ? 'denied' : 'fail'}">${escape(failureBadgeText(kind, exitCode))}</span>`;
+const row = (at: string, who: string, body: string, kind = '', id?: string) =>
+  `<div class="row${kind}"${id ? ` id="${escape(id)}"` : ''}><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
 
 // Highlights every tool block with Expressive Code and Shiki's Ayu Mirage. Imported here, not at the top: every Wizard
 // command loads this module, and only `wizard log` should pay for the highlighter. Everything comes from installed
@@ -633,13 +750,21 @@ async function renderLog(log: SessionLog, repo: string): Promise<string> {
         const summary = !e.block ? '' : e.block.props.frame === 'terminal' ? e.block.code.split('\n')[0]! : e.block.props.title || 'result';
         const fields = e.block && e.block.props.frame !== 'none' ? '' : `<pre class="fields">${escape(clip(redact(e.input)))}</pre>`;
         const name = e.name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
-        return row(e.at, clean(name), `<div class="body">${fields}${e.block ? `<details><summary>${escape(summary)}</summary>${highlighted.get(e.block)}</details>` : ''}</div>`, ' tool');
+        const badge = e.failure ? failureBadgeHtml('failed', e.failure.exitCode) : '';
+        const details = e.block
+          ? `<details><summary>${badge}${badge && summary ? ' ' : ''}${escape(summary)}</summary>${highlighted.get(e.block)}</details>`
+          : '';
+        const statusLine = !e.block && badge ? `<p class="failure-status">${badge}</p>` : '';
+        return row(e.at, clean(name), `<div class="body">${statusLine}${fields}${details}</div>`, e.failure ? ' tool is-failed' : ' tool', e.anchorId);
       }
       // A reply's prose and tables keep the terminal's 96 columns, so they scroll sideways on a narrow screen and take
       // keyboard focus for that.
       if (e.kind === 'text') {
         const parts = replies.get(e)!.map((p) => ('block' in p ? highlighted.get(p.block)! : 'table' in p ? tableHtml(p.table) : `<pre class="md" tabindex="0">${terminalHtml(p.prose)}</pre>`));
         return row(e.at, 'agent', `<div class="body">${parts.join('')}</div>`);
+      }
+      if (e.kind === 'event' && e.denied) {
+        return row(e.at, 'wizard', `<div class="body">${failureBadgeHtml('denied')} ${clean(e.text)}</div>`, ' wizard is-denied', e.anchorId);
       }
       return row(e.at, 'wizard', `<div class="body">${clean(e.kind === 'event' ? e.text : e.title)}</div>`, ' wizard');
     });
@@ -670,6 +795,14 @@ summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-
 .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
 .t1{font-weight:bold}.t2{color:var(--muted)}.t36{color:var(--accent)}.t1-36{color:var(--heading);font-weight:bold}.t32{color:#bae67e}.t33{color:var(--heading)}.t31{color:#f28779}
 .warn{color:#f28779}
+.badge{display:inline-block;font-size:.75rem;font-weight:700;line-height:1.2;padding:.1rem .4rem;border-radius:.25rem;vertical-align:baseline;margin-right:.35rem;letter-spacing:.02em}
+.badge.fail{background:#4a2328;color:#ffb4a8;border:1px solid #f28779}
+.badge.denied{background:#42331c;color:#ffd580;border:1px solid #ffcc66}
+.badge.ok{background:#20352a;color:#bae67e;border:1px solid #7fb069}
+.failure-status{margin:0 0 .25rem}
+.row.is-failed{background:rgba(242,135,121,.06);border-top-color:#6b353c}
+.row.is-denied{background:rgba(255,204,102,.06);border-top-color:#6b5530}
+.row:target{outline:2px solid var(--accent);outline-offset:-2px}
 @media (max-width:640px){body{padding:1rem}h1{font-size:1.2rem}.row{display:flex;flex-wrap:wrap;gap:0 1rem}.row .body{flex:0 0 100%;margin-top:.25rem}}
 .md{line-height:1.2}
 </style>
