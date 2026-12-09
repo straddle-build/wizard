@@ -4,11 +4,13 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
-import { openRegular } from './discovery.ts';
+import { globPattern, openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt } from './receipt.ts';
+import { CONTRACT_FILES } from './programs.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, type LoadedReceipt } from './receipt.ts';
+import { REVIEW_REPORT } from './review.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
@@ -26,8 +28,18 @@ type Entry =
 interface Step { title: string; entries: Entry[] }
 // A transcript the session named but the page can't show, and why.
 interface Unavailable { path: string; problem: string }
-interface SessionLog { steps: Step[]; unavailable: Unavailable[] }
-
+interface FailureJump { id: string; kind: 'failed' | 'denied'; exitCode?: number; label: string }
+interface RunSummary {
+  program: string | null;
+  outcome: string;
+  stateReason: string | null;
+  client: string | null;
+  mode: string | null;
+  bundle: string | null;
+  contractFiles: string[];
+  failures: FailureJump[];
+}
+interface SessionLog { summary: RunSummary; steps: Step[]; unavailable: Unavailable[] }
 // Northwind's integration log rules (lib/recorded-session.ts): sk_/pk_/rk_/whsec_ keys, Bearer and Basic credentials,
 // `KEY=value` and `"secret": "value"` pairs, JWTs, long base64/hex runs, and home directories as `~`. Order matters:
 // Bearer before `Authorization:`. Added here: account and routing numbers, named or standing alone as 8 to 17 digits
@@ -529,8 +541,7 @@ function transcriptBindingProblem(content: string, sessionId: string, repo: stri
   return window && !verified ? "isn't bound to a recorded session run" : null;
 }
 
-function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[]): ({ text: string } | Unavailable)[] {
-  const loaded = loadReceipt(repo);
+function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[], loaded: LoadedReceipt): ({ text: string } | Unavailable)[] {
   const recordedSessions = new Map<string, Set<ClientName>>();
   const claudeWindows: RunWindow[] = [];
   if (loaded.kind === 'found') {
@@ -598,11 +609,76 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[])
   return results;
 }
 
+const SUMMARY_CONTRACT_FILES: readonly string[] = [...CONTRACT_FILES, REVIEW_REPORT];
+
+const formatToolName = (name: string) => name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
+
+function existingContractFiles(repo: string, exclude: readonly string[]): string[] {
+  const matchers = exclude.map((glob) => new RegExp(globPattern(glob)));
+  const found: string[] = [];
+  for (const name of SUMMARY_CONTRACT_FILES) {
+    if (matchers.some((re) => re.test(name))) continue;
+    const file = openRegular(join(repo, name));
+    if (!file) continue;
+    closeSync(file.fd);
+    found.push(name);
+  }
+  return found;
+}
+
+function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly Step[]): RunSummary {
+  const failures: FailureJump[] = [];
+  let failureIndex = 0;
+  for (const step of steps) {
+    for (const entry of step.entries) {
+      if (entry.kind === 'tool' && entry.failure) {
+        const id = `failure-${++failureIndex}`;
+        entry.anchorId = id;
+        const displayName = formatToolName(entry.name);
+        const detail = entry.block?.props.frame === 'terminal'
+          ? entry.block.code.split('\n')[0]!
+          : entry.block?.props.title || entry.input;
+        const label = detail.trim() ? `${displayName}: ${detail}` : displayName;
+        failures.push({ id, kind: 'failed', exitCode: entry.failure.exitCode, label });
+      } else if (entry.kind === 'event' && entry.denied) {
+        const id = `failure-${++failureIndex}`;
+        entry.anchorId = id;
+        failures.push({ id, kind: 'denied', label: entry.text });
+      }
+    }
+  }
+  if (loaded.kind === 'found') {
+    const { receipt } = loaded;
+    const client = receipt.client ?? ([...new Set(receipt.sessions.map((s) => s.client))].join(', ') || null);
+    return {
+      program: receipt.program,
+      outcome: receipt.state,
+      stateReason: receipt.stateReason.trim() || null,
+      client,
+      mode: receipt.mode,
+      bundle: receipt.bundle ? `${receipt.bundle.pluginVersion} (${receipt.bundle.kind})` : null,
+      contractFiles: existingContractFiles(repo, receipt.exclude),
+      failures,
+    };
+  }
+  return {
+    program: null,
+    outcome: loaded.kind === 'invalid' ? 'invalid receipt' : 'no receipt',
+    stateReason: loaded.kind === 'invalid' ? loaded.reason : null,
+    client: null,
+    mode: null,
+    bundle: null,
+    contractFiles: existingContractFiles(repo, []),
+    failures,
+  };
+}
+
 // Null when the Wizard recorded no session here.
 function sessionLog(repo: string): SessionLog | null {
   const { events } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
   if (!events.length) return null;
-  const transcripts = resolveBoundTranscripts(repo, events);
+  const loaded = loadReceipt(repo);
+  const transcripts = resolveBoundTranscripts(repo, events, loaded);
   const entries: Entry[] = [
     ...events.flatMap((e): Entry[] => {
       if (e.kind === 'step-entered') return [{ at: e.at, kind: 'step', title: `${e.skill} · ${e.step}`, file: `/skills/${e.skill}/steps/${e.step}.md` }];
@@ -620,17 +696,9 @@ function sessionLog(repo: string): SessionLog | null {
     steps.push({ title: e.title, entries: opener ? [opener] : [] });
   }
   const keptSteps = steps.filter((s, i) => i > 0 || s.entries.length);
-  let failureIndex = 0;
-  for (const step of keptSteps) {
-    for (const entry of step.entries) {
-      if ((entry.kind === 'tool' && entry.failure) || (entry.kind === 'event' && entry.denied)) {
-        entry.anchorId = `failure-${++failureIndex}`;
-      }
-    }
-  }
-  return { steps: keptSteps, unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
+  const summary = buildRunSummary(repo, loaded, keptSteps);
+  return { summary, steps: keptSteps, unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
 }
-
 const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 // Redaction first, then HTML escaping, for every recorded string the page shows.
 const clean = (s: string) => escape(redact(s));
@@ -696,6 +764,25 @@ const failureBadgeText = (kind: 'failed' | 'denied', exitCode?: number): string 
   kind === 'denied' ? 'DENIED' : exitCode !== undefined ? `FAILED (exit ${exitCode})` : 'FAILED';
 const failureBadgeHtml = (kind: 'failed' | 'denied', exitCode?: number): string =>
   `<span class="badge ${kind === 'denied' ? 'denied' : 'fail'}">${escape(failureBadgeText(kind, exitCode))}</span>`;
+const summaryLabel = (raw: string, max = 96): string => {
+  const singleLine = redact(raw).replace(/\s+/g, ' ').trim();
+  return escape(singleLine.length > max ? `${singleLine.slice(0, max - 1)}…` : singleLine);
+};
+function renderRunSummary(summary: RunSummary): string {
+  const outcome = summary.stateReason
+    ? `${clean(summary.outcome)} <span class="summary-reason">(${clean(summary.stateReason)})</span>`
+    : clean(summary.outcome);
+  const client = summary.client
+    ? clean(summary.mode ? `${summary.client} (${summary.mode})` : summary.client)
+    : 'Not recorded';
+  const contracts = summary.contractFiles.length
+    ? `<span class="contract-list">${summary.contractFiles.map((f) => `<code class="contract-file">${clean(f)}</code>`).join('')}</span>`
+    : 'None';
+  const failures = summary.failures.length
+    ? `<span>${summary.failures.length} ${summary.failures.length === 1 ? 'failure' : 'failures'}</span><ul class="failure-jumps">${summary.failures.map((f) => `<li><a class="jump-link" href="#${escape(f.id)}">${failureBadgeHtml(f.kind, f.exitCode)}<span>${summaryLabel(f.label)}</span></a></li>`).join('')}</ul>`
+    : '<span class="badge ok">0 failures</span>';
+  return `<header class="run-summary" aria-label="Run summary"><dl class="summary-grid"><div><dt>Program</dt><dd>${summary.program ? clean(summary.program) : 'Not recorded'}</dd></div><div><dt>Outcome</dt><dd>${outcome}</dd></div><div><dt>Client</dt><dd>${client}</dd></div><div><dt>Bundle</dt><dd>${summary.bundle ? clean(summary.bundle) : 'Not recorded'}</dd></div><div class="summary-wide"><dt>Contract files</dt><dd>${contracts}</dd></div><div class="summary-wide"><dt>Failures</dt><dd>${failures}</dd></div></dl></header>`;
+}
 const row = (at: string, who: string, body: string, kind = '', id?: string) =>
   `<div class="row${kind}"${id ? ` id="${escape(id)}"` : ''}><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
 
@@ -749,7 +836,7 @@ async function renderLog(log: SessionLog, repo: string): Promise<string> {
       if (e.kind === 'tool') {
         const summary = !e.block ? '' : e.block.props.frame === 'terminal' ? e.block.code.split('\n')[0]! : e.block.props.title || 'result';
         const fields = e.block && e.block.props.frame !== 'none' ? '' : `<pre class="fields">${escape(clip(redact(e.input)))}</pre>`;
-        const name = e.name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
+        const name = formatToolName(e.name);
         const badge = e.failure ? failureBadgeHtml('failed', e.failure.exitCode) : '';
         const details = e.block
           ? `<details><summary>${badge}${badge && summary ? ' ' : ''}${escape(summary)}</summary>${highlighted.get(e.block)}</details>`
@@ -803,12 +890,25 @@ summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-
 .row.is-failed{background:rgba(242,135,121,.06);border-top-color:#6b353c}
 .row.is-denied{background:rgba(255,204,102,.06);border-top-color:#6b5530}
 .row:target{outline:2px solid var(--accent);outline-offset:-2px}
+.run-summary{background:var(--panel);border:1px solid var(--line);border-radius:.35rem;padding:.85rem 1rem;margin:1rem 0 1.25rem}
+.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.65rem 1.25rem;margin:0}
+.summary-grid>div{min-width:0}
+.summary-wide{grid-column:1/-1;border-top:1px solid var(--line);padding-top:.65rem}
+.summary-grid dt{color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;margin:0 0 .15rem}
+.summary-grid dd{margin:0;color:var(--fg);overflow-wrap:anywhere}
+.summary-reason{color:var(--muted)}
+.contract-list{display:flex;flex-wrap:wrap;gap:.35rem}
+.contract-file{background:var(--bg);border:1px solid var(--line);border-radius:.2rem;padding:.05rem .35rem;font-size:.82rem}
+.failure-jumps{list-style:none;margin:.35rem 0 0;padding:0;display:flex;flex-direction:column;gap:.3rem}
+.jump-link{color:var(--accent);text-decoration:none;display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.2rem}
+.jump-link:hover,.jump-link:focus-visible{text-decoration:underline;outline-offset:2px}
 @media (max-width:640px){body{padding:1rem}h1{font-size:1.2rem}.row{display:flex;flex-wrap:wrap;gap:0 1rem}.row .body{flex:0 0 100%;margin-top:.25rem}}
 .md{line-height:1.2}
 </style>
 <style>${code.styles}</style>
 <script type="module">${code.script}</script>
 <main><h1>Straddle Wizard session log</h1><p>${clean(repo)}. Built on this machine from ${WIZARD_DIR}/events.jsonl and your agent's transcript; nothing was uploaded.</p>
+${renderRunSummary(log.summary)}
 ${missing.join('\n')}
 ${steps.join('\n')}
 </main>

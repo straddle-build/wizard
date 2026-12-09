@@ -960,3 +960,105 @@ test('failure badges: Codex non-zero exit_code, Exit code header, Process exited
   assert.match(html, /id="failure-4"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
   assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
 });
+
+test('run-summary header: renders metadata, on-disk contract files respecting exclusions and symlinks, jump links, and redacts secrets', async () => {
+  const repo = realpathSync(tempDir('log-summary'));
+  const dir = tempDir('log-summary-transcript');
+  const outside = tempDir('log-summary-outside');
+  const session = 'sum12345-0000';
+  const transcriptPath = join(dir, `${session}.jsonl`);
+
+  const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
+  receipt.client = 'claude';
+  receipt.mode = 'auto';
+  const stateKey = ['sk', 'live', '51SummarySecretCanary01'].join('_');
+  receipt.state = 'blocked';
+  receipt.stateReason = `Auth failed with ${stateKey}`;
+  receipt.exclude = ['straddle-go-live-report.md'];
+  receipt.bundle = { kind: 'release', pluginVersion: '0.1.5', contentSha256: 'a'.repeat(64), path: '/bundle' };
+  receipt.sessions = [{
+    client: 'claude',
+    sessionId: session,
+    skills: ['straddle-setup', 'straddle-plan'],
+    startedAt: '2026-10-03T09:59:59.000Z',
+    endedAt: '2026-10-03T10:00:10.000Z',
+    exit: { code: 1, signal: null },
+    changedFiles: [],
+    evidenceLimits: [],
+    checklist: [],
+  }];
+  saveReceipt(receipt);
+
+  writeFiles(outside, { 'secret-target.md': 'NEVER_READ_SYMLINK_CONTENT' });
+  writeFiles(repo, {
+    'straddle-setup.md': '# Setup\nNEVER_READ_CONTRACT_CONTENT',
+    'straddle-payment-review.md': '# Review\n',
+    'straddle-go-live-report.md': '# Excluded\n',
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session, transcript: transcriptPath },
+      { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
+      { at: '2026-10-03T10:00:05.000Z', kind: 'edit-denied', path: 'src/index.ts' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  symlinkSync(join(outside, 'secret-target.md'), join(repo, 'straddle-integration-plan.md'));
+  writeFiles(dir, {
+    [`${session}.jsonl`]: [
+      assistant('2026-10-03T10:00:02.000Z', { type: 'tool_use', id: 'cmd1', name: 'Bash', input: { command: 'API_KEY=zqSummaryCmdSecret123 npm test' } }),
+      JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:02.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd1', is_error: true, content: 'Exit code 1\nfailed' }] } }),
+    ].join('\n'),
+  });
+
+  const html = await page(repo);
+  const header = /<header class="run-summary"[\s\S]*?<\/header>/.exec(html)?.[0] ?? '';
+  assert.ok(header.length > 0, 'missing run-summary header');
+  assert.match(header, /<dt>Program<\/dt><dd>integrate<\/dd>/);
+  assert.match(header, /<dt>Outcome<\/dt><dd>blocked <span class="summary-reason">\(Auth failed with \[redacted\]\)<\/span><\/dd>/);
+  assert.match(header, /<dt>Client<\/dt><dd>claude \(auto\)<\/dd>/);
+  assert.match(header, /<dt>Bundle<\/dt><dd>0\.1\.5 \(release\)<\/dd>/);
+  assert.ok(header.includes('straddle-setup.md'), 'on-disk contract file should be listed');
+  assert.ok(header.includes('straddle-payment-review.md'), 'on-disk review report should be listed');
+  assert.ok(!header.includes('straddle-go-live-report.md'), 'excluded contract file must not be revealed');
+  assert.ok(!header.includes('straddle-integration-plan.md'), 'symlinked contract file must not be listed');
+  assert.ok(!html.includes('NEVER_READ_SYMLINK_CONTENT'));
+  assert.ok(!html.includes('NEVER_READ_CONTRACT_CONTENT'));
+  assert.ok(!html.includes(stateKey), 'stateReason secret must be redacted');
+  assert.ok(!html.includes('zqSummaryCmdSecret123'), 'failure jump label secret must be redacted');
+
+  const jumpIds = [...header.matchAll(/href="#(failure-\d+)"/g)].map((m) => m[1]);
+  const rowIds = [...html.matchAll(/id="(failure-\d+)"/g)].map((m) => m[1]);
+  assert.deepEqual(jumpIds, ['failure-1', 'failure-2']);
+  assert.deepEqual(rowIds, jumpIds);
+  assert.match(header, /href="#failure-1"[\s\S]*?FAILED \(exit 1\)[\s\S]*?Bash: \$ API_KEY=\[redacted\] npm test/);
+  assert.match(header, /href="#failure-2"[\s\S]*?DENIED[\s\S]*?Blocked an edit before the plan existed: src\/index\.ts/);
+});
+
+test('run-summary header: falls back cleanly when receipt is absent or invalid and shows 0 failures on clean runs', async () => {
+  const cleanRepo = recorded(assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: 'All good.' }));
+  const cleanHtml = await page(cleanRepo);
+  const cleanHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(cleanHtml)?.[0] ?? '';
+  assert.match(cleanHeader, /<span class="badge ok">0 failures<\/span>/);
+
+  const noReceiptRepo = realpathSync(tempDir('log-no-receipt'));
+  writeFiles(noReceiptRepo, {
+    'straddle-setup.md': '# Setup\n',
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start' },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'edit-denied', path: 'app.ts' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const noReceiptHtml = await page(noReceiptRepo);
+  const noReceiptHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(noReceiptHtml)?.[0] ?? '';
+  assert.match(noReceiptHeader, /<dt>Outcome<\/dt><dd>no receipt<\/dd>/);
+  assert.ok(noReceiptHeader.includes('straddle-setup.md'));
+  assert.match(noReceiptHeader, /href="#failure-1"[\s\S]*?DENIED/);
+
+  const invalidReceiptRepo = realpathSync(tempDir('log-invalid-receipt'));
+  writeFiles(invalidReceiptRepo, {
+    '.straddle-wizard/receipt.json': '{not valid json',
+    '.straddle-wizard/events.jsonl': JSON.stringify({ at: '2026-10-03T10:00:00.000Z', kind: 'session-start' }) + '\n',
+  });
+  const invalidHtml = await page(invalidReceiptRepo);
+  const invalidHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(invalidHtml)?.[0] ?? '';
+  assert.match(invalidHeader, /<dt>Outcome<\/dt><dd>invalid receipt/);
+  assert.match(invalidHeader, /<span class="badge ok">0 failures<\/span>/);
+});
