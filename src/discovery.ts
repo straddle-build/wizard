@@ -723,7 +723,7 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
 
     const csprojs = isRoot
       ? files.filter((f) => f.endsWith('.csproj') && f.split('/').length <= 3 && !(WORKSPACE_PREFIX.test(f) && f.split('/').length >= 3))
-      : files.filter((f) => f.startsWith(prefix) && f.endsWith('.csproj') && f.slice(prefix.length).split('/').length <= 2);
+      : files.filter((f) => f.startsWith(prefix) && f.endsWith('.csproj') && f.slice(prefix.length).split('/').length <= 3);
     for (const csproj of csprojs) {
       const text = read(csproj);
       if (text !== null) {
@@ -772,13 +772,19 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
     const cargo = has.has(cargoPath) ? read(cargoPath) : null;
     if (cargo !== null) {
       const parsed = parseCargoToml(cargo);
-      if (isRoot && parsed.hasWorkspace && !parsed.hasPackage) {
+      if (isRoot && parsed.hasWorkspace) {
         isWorkspaceRoot = true;
-        coordinatorRoot = true;
+        if (!parsed.hasPackage) coordinatorRoot = true;
       }
       manifests.push({ ecosystem: 'rust', language: 'Rust', evidence: [cargoPath], deps: parsed.deps, file: cargoPath });
     }
 
+    const first = manifests[0];
+    if (manifests.length > 1 && first?.ecosystem === 'node' && !FRAMEWORKS.node.some(([dep]) => matchDep(first, dep))) {
+      // Frontend build tooling beside a recognized backend is not the primary app.
+      const backend = manifests.findIndex((m) => m !== first && FRAMEWORKS[m.ecosystem].some(([dep]) => matchDep(m, dep)));
+      if (backend > 0) manifests.unshift(...manifests.splice(backend, 1));
+    }
     return manifests;
   };
 

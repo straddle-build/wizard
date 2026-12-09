@@ -613,6 +613,7 @@ test('detects Java projects from pom.xml, build.gradle, and build.gradle.kts inc
 test('detects PHP projects from composer.json and reports malformed JSON cleanly', () => {
   const laravelRepo = tempDir('php-laravel');
   writeFiles(laravelRepo, {
+    'package.json': JSON.stringify({ devDependencies: { vite: '^6' } }),
     'composer.json': JSON.stringify({
       require: { 'laravel/framework': '^11.0', 'stripe/stripe-php': '^16.0' },
       'require-dev': { 'tomorrow-ideas/plaid-sdk-php': '^1.0', 'dwolla/dwollaswagger': '^2.0' },
@@ -807,7 +808,7 @@ test('surfaces workspace stacks for workspace-root monorepos while keeping stand
   writeFiles(pnpmWs, {
     'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n  - "services/*"\n',
     'package.json': JSON.stringify({ name: 'acme', private: true }),
-    'services/api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Stripe.net" Version="45.0.0" /></ItemGroup></Project>',
+    'services/api/src/Api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Stripe.net" Version="45.0.0" /></ItemGroup></Project>',
   });
   const pnpmFacts = discover(pnpmWs, []);
   assert.equal(pnpmFacts.language.value, 'C#');
@@ -824,6 +825,20 @@ test('surfaces workspace stacks for workspace-root monorepos while keeping stand
   assert.equal(cargoFacts.framework.value, 'Axum');
   assert.deepEqual(cargoFacts.framework.evidence, ['services/payments/Cargo.toml']);
   assert.deepEqual(cargoFacts.providers, ['stripe']);
+
+  writeFiles(cargoWs, {
+    'Cargo.toml': '[package]\nname = "root"\nversion = "0.1.0"\n[workspace]\nmembers = ["services/*"]\n',
+  });
+  const mixedCargo = discover(cargoWs, []);
+  assert.deepEqual(mixedCargo.language.evidence, ['Cargo.toml']);
+  assert.deepEqual(mixedCargo.framework, { value: 'Axum', evidence: ['services/payments/Cargo.toml'] });
+
+  const mavenWs = tempDir('monorepo-maven-ws');
+  writeFiles(mavenWs, {
+    'pom.xml': '<project><modules><module>services/api</module></modules></project>',
+    'services/api/pom.xml': '<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent></project>',
+  });
+  assert.deepEqual(discover(mavenWs, []).framework, { value: 'Spring Boot', evidence: ['services/api/pom.xml'] });
 
   // Standalone root-manifest repos do not pull dependencies from nested packages/* directories.
   const standalone = tempDir('standalone-with-packages');
