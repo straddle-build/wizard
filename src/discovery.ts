@@ -181,6 +181,40 @@ export function readRepoFile(root: string, name: string, exclude: readonly strin
 export interface Detected { value: string; evidence: string[] }
 export interface StraddleSdk { package: string; version: string; manifest: string }
 
+export const PROVIDER_NAMES = ['stripe', 'plaid', 'moov', 'dwolla', 'modern-treasury'] as const;
+export type ProviderName = (typeof PROVIDER_NAMES)[number];
+
+export const MAX_PROVIDER_MANIFESTS = 20;
+export const MAX_PROVIDER_PACKAGES = 20;
+export const MAX_PROVIDER_FILES = 20;
+const MAX_PROVIDER_PATH_LENGTH = 260;
+const MAX_PROVIDER_PACKAGE_LENGTH = 160;
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+const SAFE_PACKAGE_NAME = /^[A-Za-z0-9@._:/-]+$/;
+
+export function isProviderPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PROVIDER_PATH_LENGTH) return false;
+  if (CONTROL_CHARS.test(value) || value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
+  return value.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+export function isProviderPackage(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_PROVIDER_PACKAGE_LENGTH
+    && value === value.trim()
+    && !CONTROL_CHARS.test(value)
+    && !value.includes('..')
+    && SAFE_PACKAGE_NAME.test(value);
+}
+
+export interface ProviderDetection {
+  name: ProviderName;
+  manifests: string[];
+  packages: string[];
+  files: string[];
+}
+
 export interface RepoFacts {
   root: string;
   language: Detected;
@@ -188,7 +222,9 @@ export interface RepoFacts {
   straddleSdk: StraddleSdk | null;
   // Providers to migrate from. A declared Plaid leaves only when the whole scan shows Link calls and no Transfer or
   // Identity Verification call.
-  providers: string[];
+  providers: ProviderName[];
+  // Evidence for each provider in `providers`: manifests, SDK packages, and bounded source integration points.
+  providerDetails: ProviderDetection[];
   // A bank connection the code already uses (Plaid Link): a Plan decision, not a migration. Null when none was found.
   bankLink: BankLink | null;
   files: number;
@@ -229,14 +265,136 @@ const FRAMEWORKS: Record<Ecosystem, Array<[string | RegExp, string]>> = {
   ],
 };
 
-const PROVIDERS: Array<[RegExp, string]> = [
-  [/^(?:stripe|stripe\.net|com\.stripe:stripe-java|stripe\/stripe-php|async-stripe|stripe-rust|github\.com\/stripe\/stripe-go(?:\/.*)?)$/i, 'stripe'],
-  [/^(?:plaid|plaid-python|going\.plaid|com\.plaid:plaid-java|tomorrow-ideas\/plaid-sdk-php|github\.com\/plaid\/plaid-go(?:\/.*)?)$/i, 'plaid'],
-  [/^(?:@moovio\/.*|moov|io\.moov:.*|github\.com\/moovfinancial\/.*)$/i, 'moov'],
-  [/^(?:dwolla-v2|dwollav2|dwolla_v2|dwolla|com\.dwolla:.*|dwolla\/dwollaswagger)$/i, 'dwolla'],
-  [/^(?:modern-treasury|modern_treasury|com\.moderntreasury:.*|github\.com\/modern-treasury\/.*)$/i, 'modern-treasury'],
+interface ProviderSpec {
+  name: ProviderName;
+  label: string;
+  packagePattern: RegExp;
+  sourcePattern: RegExp;
+}
+
+const PROVIDER_SPECS: readonly ProviderSpec[] = [
+  {
+    name: 'stripe',
+    label: 'Stripe',
+    packagePattern: /^(?:stripe|@stripe\/stripe-js|stripe\.net|com\.stripe:stripe-java|stripe\/stripe-php|async-stripe|stripe-rust|github\.com\/stripe\/stripe-go(?:\/.*)?)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"](?:stripe|@stripe\/stripe-js)['"]`,
+      String.raw`require\s*\(\s*['"](?:stripe|@stripe\/stripe-js)['"]\s*\)`,
+      String.raw`\b(?:import|from)\s+stripe\b`,
+      String.raw`\brequire\s+['"]stripe['"]`,
+      String.raw`\bnew\s+Stripe\s*\(`,
+      String.raw`\bStripe::`,
+      String.raw`\busing\s+Stripe\b`,
+      String.raw`\bimport\s+com\.stripe\b`,
+      String.raw`\buse\s+Stripe\\`,
+      String.raw`\\Stripe\\`,
+      String.raw`\buse\s+(?:async_)?stripe\b`,
+      String.raw`github\.com\/stripe\/stripe-go\b`,
+      String.raw`api\.stripe\.com\b`,
+      String.raw`\b(?:us_bank_account|payment_intents|paymentIntents|setup_intents|setupIntents|financial_connections|financialConnections|mandate_data|verify_with_microdeposits|verifyMicrodeposits|collectBankAccountForPayment|confirmUsBankAccountPayment|transfer_group|ach_debit|STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET)\b`,
+      String.raw`transfer_data\[destination\]`,
+      String.raw`\.constructEvent\s*\(`,
+      String.raw`\bStripe-(?:Signature|Account)\b`,
+    ].join('|'), 'i'),
+  },
+  {
+    name: 'plaid',
+    label: 'Plaid',
+    packagePattern: /^(?:plaid|plaid-python|going\.plaid|com\.plaid:plaid-java|tomorrow-ideas\/plaid-sdk-php|github\.com\/plaid\/plaid-go(?:\/.*)?)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"](?:plaid|react-plaid-link)['"]`,
+      String.raw`require\s*\(\s*['"](?:plaid|react-plaid-link)['"]\s*\)`,
+      String.raw`\b(?:import|from)\s+plaid\b`,
+      String.raw`\brequire\s+['"]plaid['"]`,
+      String.raw`\bnew\s+PlaidApi\s*\(`,
+      String.raw`\bPlaid::`,
+      String.raw`\busing\s+Going\.Plaid\b`,
+      String.raw`\bimport\s+com\.plaid\b`,
+      String.raw`\buse\s+TomorrowIdeas\\Plaid\b`,
+      String.raw`github\.com\/plaid\/plaid-go\b`,
+      String.raw`(?:cdn|sandbox|development|production)\.plaid\.com\b`,
+      String.raw`\.(?:transfer_?event_?sync|auth_?get)\s*\(`,
+      String.raw`['"\x60}](?:https:\/\/[a-z]+\.plaid\.com)?\/(?:transfer\/event\/sync|auth\/get)\b`,
+      String.raw`\b(?:TRANSFER_EVENTS_UPDATE|Plaid-Verification|PLAID_CLIENT_ID|PLAID_SECRET|PLAID_ENV)\b`,
+    ].join('|'), 'i'),
+  },
+  {
+    name: 'moov',
+    label: 'Moov',
+    packagePattern: /^(?:@moovio\/.*|moov|moovio[-_]sdk|moov_ruby|moov\.sdk|moov\/moov-php|io\.moov:.*|github\.com\/moovfinancial\/.*)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"]@moovio\/[^'"]+['"]`,
+      String.raw`require\s*\(\s*['"]@moovio\/[^'"]+['"]\s*\)`,
+      String.raw`\b(?:import|from)\s+moovio_sdk\b`,
+      String.raw`\brequire\s+['"]moov_ruby['"]`,
+      String.raw`\bnew\s+Moov\s*\(`,
+      String.raw`\bMoov::`,
+      String.raw`\busing\s+Moov\.Sdk\b`,
+      String.raw`\bimport\s+io\.moov\b`,
+      String.raw`\buse\s+Moov\\`,
+      String.raw`github\.com\/moovfinancial\/moov-go\b`,
+      String.raw`api\.moov\.io\b`,
+      String.raw`\b(?:X-Moov-Version|ach-debit-collect|ach-credit-standard|ach-credit-same-day|achDetails|paymentMethodID|MOOV_PUBLIC_KEY|MOOV_SECRET_KEY|MOOV_ACCOUNT_ID)\b`,
+      String.raw`\/accounts\/[^'"\s]+\/transfers\b`,
+    ].join('|'), 'i'),
+  },
+  {
+    name: 'dwolla',
+    label: 'Dwolla',
+    packagePattern: /^(?:dwolla-v2|dwollav2|dwolla_v2|dwolla|dwolla\.client|com\.dwolla:.*|dwolla\/dwolla-php|dwolla\/dwollaswagger)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"](?:dwolla-v2|dwolla)['"]`,
+      String.raw`require\s*\(\s*['"](?:dwolla-v2|dwolla)['"]\s*\)`,
+      String.raw`\b(?:import|from)\s+dwollav2\b`,
+      String.raw`\brequire\s+['"]dwolla_v2['"]`,
+      String.raw`\bDwollaV2::`,
+      String.raw`\busing\s+Dwolla\.Client\b`,
+      String.raw`\bimport\s+com\.dwolla\b`,
+      String.raw`\buse\s+Dwolla(?:Swagger)?\\`,
+      String.raw`api(?:-sandbox)?\.dwolla\.com\b`,
+      String.raw`application\/vnd\.dwolla\.v1\.hal\+json`,
+      String.raw`['"\x60}]\/(?:funding-sources|mass-payments|on-demand-authorizations)\b`,
+      String.raw`\b(?:X-Request-Signature-SHA-256|X-Dwolla-Topic|DWOLLA_KEY|DWOLLA_SECRET|DWOLLA_WEBHOOK_SECRET)\b`,
+      String.raw`dwolla-web\.js\b`,
+      String.raw`\bdwolla\.(?:Client|post|get|auth)\b`,
+    ].join('|'), 'i'),
+  },
+  {
+    name: 'modern-treasury',
+    label: 'Modern Treasury',
+    packagePattern: /^(?:modern-treasury|modern_treasury|com\.moderntreasury:.*|github\.com\/modern-treasury\/.*)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"]modern-treasury['"]`,
+      String.raw`require\s*\(\s*['"]modern-treasury['"]\s*\)`,
+      String.raw`\b(?:import|from)\s+modern_treasury\b`,
+      String.raw`\brequire\s+['"]modern_treasury['"]`,
+      String.raw`\bnew\s+ModernTreasury\s*\(`,
+      String.raw`\bModernTreasury::`,
+      String.raw`github\.com\/modern-treasury\/modern-treasury-go\b`,
+      String.raw`\bimport\s+com\.moderntreasury\b`,
+      String.raw`app\.moderntreasury\.com\/api\b`,
+      String.raw`\bpayment_?[Oo]rders\.(?:create|update|retrieve|list)\s*\(`,
+      String.raw`['"\x60}]\/api\/(?:payment_orders|counterparties|external_accounts)\b`,
+      String.raw`\b(?:originating_account_id|receiving_account_id|plaid_processor_token|MODERN_TREASURY_API_KEY|MODERN_TREASURY_ORGANIZATION_ID|MODERN_TREASURY_WEBHOOK_KEY)\b`,
+    ].join('|'), 'i'),
+  },
 ];
-export const PROVIDER_NAMES: readonly string[] = PROVIDERS.map(([, name]) => name);
+
+const PROVIDER_BY_NAME: Record<ProviderName, ProviderSpec> = Object.fromEntries(
+  PROVIDER_SPECS.map((spec) => [spec.name, spec]),
+) as Record<ProviderName, ProviderSpec>;
+
+export const PROVIDER_LABEL: Record<ProviderName, string> = Object.fromEntries(
+  PROVIDER_SPECS.map((spec) => [spec.name, spec.label]),
+) as Record<ProviderName, string>;
+
+export function isProviderName(value: unknown): value is ProviderName {
+  return typeof value === 'string' && Object.hasOwn(PROVIDER_BY_NAME, value);
+}
+
+export function providerReference(provider: ProviderName): string {
+  return `references/providers/${provider}.md`;
+}
 
 // `processorTokens`: the code calls processorTokenCreate, so it hands Plaid processor tokens to a partner.
 export interface BankLink { source: 'plaid'; processorTokens: boolean }
@@ -319,32 +477,46 @@ function stripComments(code: string, rel: string): string {
 }
 
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
+interface ProviderSourceScan { plaid: PlaidUsage; files: Map<ProviderName, Set<string>> }
 
-// Which Plaid roles the app's source files show. Read under the same boundary as hashing: walked files only, no
-// symlinks. `complete` is false when the walk hid a directory, a symlink or a source file, or a source file couldn't be
-// read, so missing calls are unknown, not absent. Transfer and Identity Verification calls count anywhere in the text,
-// comments included; Link and Link-token IDV product checks run on live (uncommented) code.
-function plaidUsage(root: string, scan: Walk): PlaidUsage {
-  const usage: PlaidUsage = { migrate: false, link: false, processorTokens: false, complete: !scan.truncated };
-  if (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || (SOURCE.test(e.path) && !NOT_APP_CODE.test(e.path)))) usage.complete = false;
+// Inspects regular non-test app source files once for all declared providers under the same boundary as hashing:
+// walked files only, no symlinks, bounded by MAX_HASH_BYTES. Plaid Transfer and Identity Verification classification
+// counts comments conservatively, while Link classification and integration-point file discovery inspect live code.
+function scanProviderSource(root: string, scan: Walk, declared: ReadonlySet<ProviderName>): ProviderSourceScan {
+  const hasPlaid = declared.has('plaid');
+  const plaid: PlaidUsage = { migrate: false, link: false, processorTokens: false, complete: !scan.truncated };
+  const files = new Map<ProviderName, Set<string>>([...declared].map((name) => [name, new Set()]));
+  if (hasPlaid && (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || (SOURCE.test(e.path) && !NOT_APP_CODE.test(e.path))))) {
+    plaid.complete = false;
+  }
   for (const rel of scan.files) {
     if (!SOURCE.test(rel) || NOT_APP_CODE.test(rel)) continue;
     const file = openRegular(join(root, rel));
-    if (!file) { usage.complete = false; continue; }
+    if (!file) { if (hasPlaid) plaid.complete = false; continue; }
     try {
-      if (file.size > MAX_HASH_BYTES) { usage.complete = false; continue; }
+      if (file.size > MAX_HASH_BYTES) { if (hasPlaid) plaid.complete = false; continue; }
       const code = readFileSync(file.fd, 'utf8');
       const live = stripComments(code, rel);
-      const idvLink = PLAID_LINK_TOKEN.test(live) && PLAID_IDV_PRODUCT.test(live);
-      const processor = PLAID_PROCESSOR.test(live);
-      usage.migrate ||= idvLink || PLAID_MIGRATE.test(code);
-      usage.link ||= (!idvLink && PLAID_LINK_TOKEN.test(live)) || processor || PLAID_EXCHANGE.test(live);
-      usage.processorTokens ||= processor;
-    } catch { usage.complete = false; } finally {
+      if (hasPlaid) {
+        const idvLink = PLAID_LINK_TOKEN.test(live) && PLAID_IDV_PRODUCT.test(live);
+        const processor = PLAID_PROCESSOR.test(live);
+        const liveLink = (!idvLink && PLAID_LINK_TOKEN.test(live)) || processor || PLAID_EXCHANGE.test(live);
+        plaid.migrate ||= idvLink || PLAID_MIGRATE.test(code);
+        plaid.link ||= liveLink;
+        plaid.processorTokens ||= processor;
+        if ((idvLink || liveLink || PLAID_MIGRATE.test(live) || PROVIDER_BY_NAME.plaid.sourcePattern.test(live)) && isProviderPath(rel)) {
+          files.get('plaid')!.add(rel);
+        }
+      }
+      for (const name of declared) {
+        if (name === 'plaid') continue;
+        if (PROVIDER_BY_NAME[name].sourcePattern.test(live) && isProviderPath(rel)) files.get(name)!.add(rel);
+      }
+    } catch { if (hasPlaid) plaid.complete = false; } finally {
       closeSync(file.fd);
     }
   }
-  return usage;
+  return { plaid, files };
 }
 
 function stripTomlComment(line: string): string {
@@ -840,7 +1012,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
 
   let framework = unknown;
   let straddleSdk: StraddleSdk | null = null;
-  const providers = new Set<string>();
+  const declared = new Map<ProviderName, { manifests: Set<string>; packages: Set<string> }>();
   for (const m of manifests) {
     const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
@@ -854,25 +1026,47 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
       }
     }
     for (const dep of m.deps.keys()) {
-      const provider = PROVIDERS.find(([re]) => re.test(dep));
-      if (provider) providers.add(provider[1]);
+      const spec = PROVIDER_SPECS.find((p) => p.packagePattern.test(dep));
+      if (!spec) continue;
+      let entry = declared.get(spec.name);
+      if (!entry) {
+        entry = { manifests: new Set(), packages: new Set() };
+        declared.set(spec.name, entry);
+      }
+      if (isProviderPath(m.file)) entry.manifests.add(m.file);
+      if (isProviderPackage(dep)) entry.packages.add(dep);
     }
   }
-  // Plaid leaves the providers only on evidence: Link calls found, no Transfer or Identity Verification call, and a
-  // scan that read every source file. Anything less keeps Migrate, as for any declared provider.
+  // Zero source files are opened when no payment provider is declared. Plaid leaves providers only on evidence:
+  // Link calls found, no Transfer or Identity Verification call, and a scan that read every source file.
   let bankLink: BankLink | null = null;
-  if (providers.has('plaid')) {
-    const plaid = plaidUsage(root, scan);
-    if (plaid.link) bankLink = { source: 'plaid', processorTokens: plaid.processorTokens };
-    if (plaid.link && !plaid.migrate && plaid.complete) providers.delete('plaid');
+  let sourceFiles = new Map<ProviderName, Set<string>>();
+  if (declared.size > 0) {
+    const sourceScan = scanProviderSource(root, scan, new Set(declared.keys()));
+    sourceFiles = sourceScan.files;
+    if (declared.has('plaid')) {
+      if (sourceScan.plaid.link) bankLink = { source: 'plaid', processorTokens: sourceScan.plaid.processorTokens };
+      if (sourceScan.plaid.link && !sourceScan.plaid.migrate && sourceScan.plaid.complete) declared.delete('plaid');
+    }
   }
+  const providers = [...declared.keys()].sort();
+  const providerDetails: ProviderDetection[] = providers.map((name) => {
+    const entry = declared.get(name)!;
+    return {
+      name,
+      manifests: [...entry.manifests].sort().slice(0, MAX_PROVIDER_MANIFESTS),
+      packages: [...entry.packages].sort().slice(0, MAX_PROVIDER_PACKAGES),
+      files: [...(sourceFiles.get(name) ?? [])].sort().slice(0, MAX_PROVIDER_FILES),
+    };
+  });
 
   return {
     root,
     language: primary ? { value: primary.language, evidence: primary.evidence } : unknown,
     framework,
     straddleSdk,
-    providers: [...providers].sort(),
+    providers,
+    providerDetails,
     bankLink,
     files: scan.files.length,
     excluded: scan.excluded,

@@ -13,7 +13,7 @@ import {
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
-import { changedFiles, discover, readRepoFile, snapshot, type RepoFacts, type Snapshot } from './discovery.ts';
+import { PROVIDER_LABEL, changedFiles, discover, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
@@ -128,6 +128,43 @@ const SDK_FOR_LANGUAGE: Record<string, Choices['sdk']> = { TypeScript: 'TypeScri
 
 // ---------- First screen ----------
 
+const MAX_WELCOME_MANIFESTS = 2;
+const MAX_WELCOME_FILES = 3;
+
+function formatProviderEvidence(facts: RepoFacts): string {
+  if (!facts.providers.length) return 'none to migrate from';
+  const details = new Map(facts.providerDetails.map((d) => [d.name, d]));
+  return facts.providers.map((slug) => {
+    const label = PROVIDER_LABEL[slug];
+    const detail = details.get(slug);
+    if (!detail) return label;
+    const parts: string[] = [];
+    if (detail.manifests.length) {
+      const shown = detail.manifests.slice(0, MAX_WELCOME_MANIFESTS).map(sanitize).join(', ');
+      const extra = detail.manifests.length > MAX_WELCOME_MANIFESTS ? `, +${detail.manifests.length - MAX_WELCOME_MANIFESTS} more` : '';
+      parts.push(`${shown}${extra}`);
+    }
+    if (detail.files.length) {
+      const shown = detail.files.slice(0, MAX_WELCOME_FILES).map(sanitize).join(', ');
+      const extra = detail.files.length > MAX_WELCOME_FILES ? `, +${detail.files.length - MAX_WELCOME_FILES} more` : '';
+      parts.push(`integration points: ${shown}${extra}`);
+    }
+    return parts.length ? `${label} (${parts.join('; ')})` : label;
+  }).join(' · ');
+}
+
+function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
+  return bankLink && !providers.includes(bankLink.source) ? [...providers, bankLink.source].sort() : providers;
+}
+
+function privacySourceNote(facts: RepoFacts): string[] {
+  const searched = declaredProviders(facts);
+  if (!searched.length) return [];
+  const names = titleList(searched.map((p) => PROVIDER_LABEL[p]));
+  const plaidCalls = searched.includes('plaid') ? ' and Plaid Transfer, Identity Verification and Link calls' : '';
+  return [`${names} ${searched.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points${plaidCalls}.`];
+}
+
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName): void {
   const skills = programSkills(program, facts.providers);
   const rows: [string, string][] = [
@@ -135,7 +172,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
     ['Straddle SDK', facts.straddleSdk ? `${facts.straddleSdk.package} ${facts.straddleSdk.version} (declared in ${facts.straddleSdk.manifest})`.trim() : 'none declared'],
-    ['Provider code', facts.providers.length ? facts.providers.join(', ') : 'none to migrate from'],
+    ['Provider code', formatProviderEvidence(facts)],
     ...facts.bankLink ? [['Bank connection', 'Plaid Link found: Plan will ask whether to keep Plaid tokens or move to Straddle Bridge'] as [string, string]] : [],
     ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')],
     ['Purpose', programFor(program).purpose],
@@ -145,7 +182,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     'Your coding agent reads and edits this repo on your machine. I read dependency manifests and file names, and hash',
     `other files locally so I can tell you what changed. I never open .env files, keys or credential files (${facts.excluded.length} skipped),`,
     'and I send nothing to Straddle.',
-    ...facts.bankLink || facts.providers.includes('plaid') ? ['Plaid is declared, so I also searched your source files for its Transfer, Identity Verification and Link calls.'] : [],
+    ...privacySourceNote(facts),
   ];
   const intro = "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
   const look = io.look;
@@ -184,7 +221,7 @@ function printEarlyConfigurationNotice(io: Prompter, env: NodeJS.ProcessEnv): vo
 function printPrivacy(io: Prompter, facts: RepoFacts): void {
   io.say(io.bold('Privacy and data'));
   io.say('  I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.');
-  io.say('  When a manifest declares Plaid, I search source files for its Transfer, Identity Verification and Link calls.');
+  io.say('  When a manifest declares a payment provider, I search non-test source files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).');
   io.say('  I hash other non-sensitive files locally so I can tell you which files changed. Nothing leaves this machine.');
   const skipped = facts.excluded.slice(0, 20).map((e) => `${e.path} (${e.reason})`);
   if (facts.excluded.length > 20) skipped.push(`and ${facts.excluded.length - 20} more`);
@@ -666,6 +703,26 @@ function showAuditFindings(io: Prompter, receipt: Receipt): void {
   io.say();
 }
 
+function migrationContext(receipt: Receipt): string | null {
+  const providers = (receipt.context.providers ?? []).filter(isProviderName);
+  if (!providers.length || !programSkills(receipt.program, providers).includes('straddle-migrate')) return null;
+  const details = new Map((receipt.context.providerDetails ?? []).map((d) => [d.name, d]));
+  const entries = providers.map((slug) => {
+    const label = PROVIDER_LABEL[slug];
+    const ref = providerReference(slug);
+    const detail = details.get(slug);
+    const parts = [ref];
+    const packages = detail?.packages.map(sanitize).filter(Boolean) ?? [];
+    const manifests = detail?.manifests.map(sanitize).filter(Boolean) ?? [];
+    const files = detail?.files.map(sanitize).filter(Boolean) ?? [];
+    if (packages.length) parts.push(`packages: ${packages.join(', ')}`);
+    if (manifests.length) parts.push(`manifests: ${manifests.join(', ')}`);
+    parts.push(files.length ? `integration points: ${files.join(', ')}` : 'no integration points pre-identified in source, run a full inventory');
+    return `${label} (${parts.join('; ')})`;
+  });
+  return `Detected payment provider migration context: ${entries.join('; ')}. Use these provider guides and discovered integration points when building straddle-migration-plan.md.`;
+}
+
 // Everything the developer confirmed in the Wizard, with where each value came from. Skill instructions stay in the skill.
 function contextForAgent(receipt: Receipt): string {
   const { language, framework, choices: c } = receipt.context;
@@ -675,10 +732,12 @@ function contextForAgent(receipt: Receipt): string {
   // A bank connection the plan settled supersedes the detected one, so the agent isn't told both.
   const bank = link && !plan.bankConnection ? ` Bank connection already in the repo: Plaid Link${link.processorTokens ? ' with processor tokens' : ''} (detected; a Plan decision, not part of a migration).` : '';
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
+  const migrate = migrationContext(receipt);
   const saved = c ? CHOICE_KEYS.filter((k) => !plan[k]).map((k) => `${CHOICE_LABELS[k]} ${c[k]}`) : [];
   const decided = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).filter((k) => plan[k] && (c || k === 'bankConnection')).map((k) => `${PLAN_LABELS[k]} ${plan[k]}`);
   return [
     context,
+    ...migrate ? [migrate] : [],
     ...saved.length ? [`Developer choices from the Straddle Wizard: ${saved.join('; ')}.`] : [],
     ...decided.length ? [`Decided in ${INTEGRATION_PLAN}, which supersedes the Wizard's saved choices: ${decided.join('; ')}.`] : [],
   ].join(' ');
@@ -1403,9 +1462,10 @@ function savedProgress(receipt: Receipt, providers: readonly string[]): Progress
 function withRunFacts(receipt: Receipt): Receipt {
   if (receipt.context.providers) return receipt;
   const facts = discover(receipt.repo, receipt.exclude);
-  // A bank connection is detected only where Plaid is declared.
-  const providers = facts.bankLink && !facts.providers.includes('plaid') ? [...facts.providers, 'plaid'].sort() : facts.providers;
-  return { ...receipt, context: { ...receipt.context, providers, bankLink: facts.bankLink } };
+  return {
+    ...receipt,
+    context: { ...receipt.context, providers: declaredProviders(facts), providerDetails: facts.providerDetails, bankLink: facts.bankLink },
+  };
 }
 
 
@@ -1535,19 +1595,47 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     language: { value: facts.language.value, source: 'detected' },
     framework: { value: facts.framework.value, source: 'detected' },
     choices: null,
-    providers: facts.providers,
+    providers: [...facts.providers],
+    providerDetails: facts.providerDetails,
     bankLink: facts.bankLink,
   };
+  const hasProviderChoice = program === 'integration' && facts.providers.length > 0;
   for (;;) {
     printWelcome(io, facts, context, program);
-    const pick = await io.choose('Ready?', [
-      { label: 'Continue', value: 'continue' as const },
-      { label: 'Change detected context', value: 'change' as const },
-      { label: 'Privacy and data', value: 'privacy' as const },
-      { label: 'Cancel', value: 'cancel' as const },
-    ], 0);
+    const pick = hasProviderChoice
+      ? await io.choose('Ready?', [
+        {
+          label: `Migrate from ${titleList(facts.providers.map((p) => PROVIDER_LABEL[p]))}`,
+          value: 'migrate' as const,
+          hint: `Tailored migration plan (${stepTitles(programSkills('integration', facts.providers))})`,
+        },
+        {
+          label: 'Greenfield Straddle integration',
+          value: 'greenfield' as const,
+          hint: `Skip migration (${stepTitles(programSkills('integration', []))})`,
+        },
+        { label: 'Change detected context', value: 'change' as const },
+        { label: 'Privacy and data', value: 'privacy' as const },
+        { label: 'Cancel', value: 'cancel' as const },
+      ], 0)
+      : await io.choose('Ready?', [
+        { label: 'Continue', value: 'continue' as const },
+        { label: 'Change detected context', value: 'change' as const },
+        { label: 'Privacy and data', value: 'privacy' as const },
+        { label: 'Cancel', value: 'cancel' as const },
+      ], 0);
     io.say();
     if (pick === 'continue') break;
+    if (pick === 'migrate') {
+      context.providers = [...facts.providers];
+      context.providerDetails = facts.providerDetails;
+      break;
+    }
+    if (pick === 'greenfield') {
+      context.providers = [];
+      context.providerDetails = [];
+      break;
+    }
     if (pick === 'change') await correctContext(io, context);
     else if (pick === 'privacy') printPrivacy(io, facts);
     else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
@@ -1595,7 +1683,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   }
   saveReceipt(receipt);
   active.receipt = receipt;
-  return runProgram(io, receipt, opts, facts.providers, inspect, bundle);
+  return runProgram(io, receipt, opts, receipt.context.providers ?? [], inspect, bundle);
 }
 
 // For `wizard status`: the saved program as the status line shows it, from the files and recorded events, and the

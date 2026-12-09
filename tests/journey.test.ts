@@ -781,6 +781,7 @@ test('a run saved before the Wizard recorded Plaid facts keeps the Migrate step 
   await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: fake.env, input: [...CHOICES, '2'] });
   const saved = readReceipt(repo) as unknown as { context: Record<string, unknown> };
   delete saved.context.providers;
+  delete saved.context.providerDetails;
   delete saved.context.bankLink;
   writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(saved));
   const sentence = 'Bank connection already in the repo: Plaid Link (detected; a Plan decision, not part of a migration).';
@@ -2207,4 +2208,201 @@ esac
   assert.equal(calls.includes('mcp remove straddle-docs'), false);
   assert.equal(calls.includes('plugin remove straddle@straddle'), false);
   assert.equal(calls.includes('plugin marketplace remove straddle'), false);
+});
+
+test('detected providers route to a provider-aware migration choice on the start screen and pass guides and integration points to the agent across all five providers', async () => {
+  const cases: Array<{
+    slug: string;
+    label: string;
+    files: Record<string, string>;
+    expectedFile: string;
+    expectedPackage: string;
+    expectedManifest: string;
+  }> = [
+    {
+      slug: 'stripe',
+      label: 'Stripe',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/checkout.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+      },
+      expectedFile: 'src/checkout.ts',
+      expectedPackage: 'stripe',
+      expectedManifest: 'package.json',
+    },
+    {
+      slug: 'plaid',
+      label: 'Plaid',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/transfer.ts': 'await plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+      },
+      expectedFile: 'src/transfer.ts',
+      expectedPackage: 'plaid',
+      expectedManifest: 'package.json',
+    },
+    {
+      slug: 'dwolla',
+      label: 'Dwolla',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'dwolla-v2': '3.4.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/dwolla.ts': "import dwolla from 'dwolla-v2';\nconst url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+      },
+      expectedFile: 'src/dwolla.ts',
+      expectedPackage: 'dwolla-v2',
+      expectedManifest: 'package.json',
+    },
+    {
+      slug: 'modern-treasury',
+      label: 'Modern Treasury',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'modern-treasury': '2.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/mt.ts': "import ModernTreasury from 'modern-treasury';\nawait mt.paymentOrders.create({ originating_account_id: 'a' });\n",
+      },
+      expectedFile: 'src/mt.ts',
+      expectedPackage: 'modern-treasury',
+      expectedManifest: 'package.json',
+    },
+    {
+      slug: 'moov',
+      label: 'Moov',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@moovio/sdk': '1.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+      },
+      expectedFile: 'src/moov.ts',
+      expectedPackage: '@moovio/sdk',
+      expectedManifest: 'package.json',
+    },
+  ];
+
+  for (const c of cases) {
+    const repo = nextRepo();
+    writeFiles(repo, c.files);
+    const claude = fakeClaude();
+
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOICES, '1'] });
+
+    assert.ok(r.stdout.includes(`Provider code`), `${c.slug}: Provider code row`);
+    assert.ok(r.stdout.includes(`${c.label} (${c.expectedManifest}; integration points: ${c.expectedFile})`), `${c.slug}: provider evidence in welcome`);
+    assert.ok(r.stdout.includes(`1) Migrate from ${c.label}`), `${c.slug}: migration choice default`);
+    assert.ok(r.stdout.includes('2) Greenfield Straddle integration'), `${c.slug}: greenfield choice`);
+    assert.ok(r.stdout.includes('searched your source files locally'), `${c.slug}: local source search privacy note`);
+    assert.match(r.stdout, /Your session in Claude Code: Setup → Plan → Migrate → Integrate → Test → Go Live/);
+
+    const receipt = readReceipt(repo);
+    assert.deepEqual(receipt.context.providers, [c.slug]);
+    assert.deepEqual(receipt.context.providerDetails, [{
+      name: c.slug,
+      manifests: [c.expectedManifest],
+      packages: [c.expectedPackage],
+      files: [c.expectedFile],
+    }]);
+
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.ok(prompt.includes(`${c.label} (references/providers/${c.slug}.md; packages: ${c.expectedPackage}; manifests: ${c.expectedManifest}; integration points: ${c.expectedFile})`), `${c.slug}: prompt missing provider migration context:\n${prompt}`);
+    assert.ok(prompt.includes('straddle-migration-plan.md'), `${c.slug}: prompt mentions migration plan`);
+  }
+});
+
+test('Welcome names every searched provider even when Plaid Link is not a migration', async () => {
+  for (const alsoMoov of [false, true]) {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { plaid: '29', stripe: '17', ...(alsoMoov ? { '@moovio/sdk': '1' } : {}) } }),
+      'src/bank.ts': 'await plaid.linkTokenCreate(request);',
+    });
+    const { stdout } = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['5'] });
+    const declarations = stdout.split('\n').find((line) => line.includes('searched your source files'))?.split(' declared')[0] ?? '';
+    assert.match(declarations, /\bStripe\b/);
+    assert.match(declarations, /\bPlaid\b/);
+    if (alsoMoov) assert.match(declarations, /\bMoov\b/);
+    assert.ok(stdout.includes(`1) Migrate from ${alsoMoov ? 'Moov and Stripe' : 'Stripe'}`));
+  }
+});
+
+test('choosing greenfield on a provider repo skips Migrate, persists empty providers while preserving bankLink, and stays greenfield on status and resume', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+    'src/payments.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+    'src/plaid.ts': 'await plaid.linkTokenCreate({ products: ["auth"] });\nawait plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+  });
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const configuredEnv = { ...fake.env, ...CONFIGURED };
+  // Option 2 picks Greenfield Straddle integration; next 4 answers are upfront choices; '2' stops at Manual handoff.
+  const startRun = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: configuredEnv, input: ['2', '1', '1', '1', '1', '2'] });
+
+  assert.ok(startRun.stdout.includes('1) Migrate from Plaid and Stripe'));
+  assert.ok(startRun.stdout.includes('2) Greenfield Straddle integration'));
+  assert.match(startRun.stdout, /Your session in Codex: Setup → Plan → Integrate → Test → Go Live/);
+  assert.match(startRun.stdout, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test → straddle-go-live\./);
+  assert.doesNotMatch(startRun.stdout, /Detected payment provider migration context:/);
+  assert.ok(startRun.stdout.includes('Bank connection already in the repo: Plaid Link'));
+
+  const receipt = readReceipt(repo);
+  assert.deepEqual(receipt.context.providers, []);
+  assert.deepEqual(receipt.context.providerDetails, []);
+  assert.deepEqual(receipt.context.bankLink, { source: 'plaid', processorTokens: false });
+
+  const status = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, env: configuredEnv })).stdout);
+  assert.doesNotMatch(status.run.progress, /Migrate/);
+  assert.doesNotMatch(status.run.paste, /straddle-migrate/);
+  assert.doesNotMatch(status.run.paste, /Detected payment provider migration context:/);
+
+  const resumed = await runWizard(['resume'], { cwd: repo, env: configuredEnv, input: ['1', '2'] });
+  assert.match(resumed.stdout, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test → straddle-go-live\./);
+  assert.doesNotMatch(resumed.stdout, /Detected payment provider migration context:/);
+});
+
+test('migration context persists across Manual, status, resume, legacy receipts, and explicit migrate commands, while no-provider repos keep the exact Welcome screen', async () => {
+  // 1. No-provider repo keeps the exact Welcome screen and Ready? menu unchanged.
+  const cleanRepo = nextRepo();
+  const cleanRun = await runWizard([], { cwd: cleanRepo, claude: fakeClaude(), input: ['4'] });
+  assert.match(cleanRun.stdout, /Provider code\s+none to migrate from/);
+  assert.ok(cleanRun.stdout.includes('1) Continue'));
+  assert.ok(cleanRun.stdout.includes('2) Change detected context'));
+  assert.ok(cleanRun.stdout.includes('3) Privacy and data'));
+  assert.ok(cleanRun.stdout.includes('4) Cancel'));
+  assert.doesNotMatch(cleanRun.stdout, /Migrate from|Greenfield Straddle integration|searched your source files/);
+
+  // 2. Manual + status + resume preserve providerDetails context, and legacy receipts without providerDetails degrade cleanly.
+  const manualRepo = nextRepo();
+  writeFiles(manualRepo, {
+    'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+    'src/billing.ts': "import Stripe from 'stripe';\nstripe.webhooks.constructEvent(body, sig, secret);\n",
+  });
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const manualRun = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: manualRepo, env: fake.env, input: [...CHOICES, '2'] });
+  const expectedContext = 'Stripe (references/providers/stripe.md; packages: stripe; manifests: package.json; integration points: src/billing.ts)';
+  assert.ok(manualRun.stdout.includes(expectedContext), manualRun.stdout);
+
+  const status = JSON.parse((await runWizard(['status', '--json'], { cwd: manualRepo, env: fake.env })).stdout);
+  assert.ok(status.run.paste.includes(expectedContext), status.run.paste);
+
+  const resumed = await runWizard(['resume'], { cwd: manualRepo, env: fake.env, input: ['1', '2'] });
+  assert.ok(resumed.stdout.includes(expectedContext), resumed.stdout);
+
+  // Strip providerDetails to simulate a legacy receipt with providers only.
+  const saved = readReceipt(manualRepo) as unknown as { context: Record<string, unknown> };
+  delete saved.context.providerDetails;
+  writeFileSync(join(manualRepo, '.straddle-wizard', 'receipt.json'), JSON.stringify(saved));
+  const legacyStatus = JSON.parse((await runWizard(['status', '--json'], { cwd: manualRepo, env: fake.env })).stdout);
+  assert.ok(legacyStatus.run.paste.includes('Stripe (references/providers/stripe.md; no integration points pre-identified in source, run a full inventory)'), legacyStatus.run.paste);
+
+  // 3. Explicit `wizard migrate` and `wizard skill run straddle-migrate` keep Continue and pass provider context.
+  for (const args of [['migrate', '--client', 'claude', '--mode', 'auto'], ['skill', 'run', 'straddle-migrate', '--client', 'claude', '--mode', 'auto']] as const) {
+    const migrateRepo = nextRepo();
+    writeFiles(migrateRepo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0', dwolla: '3.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/ach.ts': "const endpoint = 'https://api.dwolla.com/funding-sources';\n",
+    });
+    const claude = fakeClaude();
+    const input = args[0] === 'migrate' ? [...CHOICES, '1'] : ['1', '1'];
+    const r = await runWizard([...args], { cwd: migrateRepo, claude, env: CONFIGURED, input });
+    assert.ok(r.stdout.includes('1) Continue'), args.join(' '));
+    assert.doesNotMatch(r.stdout, /Greenfield Straddle integration/, args.join(' '));
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.ok(prompt.includes('Dwolla (references/providers/dwolla.md; packages: dwolla; manifests: package.json; integration points: src/ach.ts)'), `${args.join(' ')}:\n${prompt}`);
+  }
 });
