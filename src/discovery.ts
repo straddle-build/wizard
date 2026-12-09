@@ -627,9 +627,23 @@ function parseCargoToml(content: string): { deps: Map<string, string>; hasWorksp
 
 interface Manifest { ecosystem: Ecosystem; language: string; evidence: string[]; deps: Map<string, string>; file: string }
 
+const WORKSPACE_GROUPS = ['apps', 'services', 'packages'] as const;
+const WORKSPACE_PREFIX = /^(?:apps|services|packages)\//;
+
+function workspacePackageDirs(files: readonly string[]): string[] {
+  const byGroup = new Map<string, Set<string>>(WORKSPACE_GROUPS.map((g) => [g, new Set()]));
+  for (const rel of files) {
+    const parts = rel.split('/');
+    if (parts.length < 3) continue;
+    byGroup.get(parts[0]!)?.add(`${parts[0]}/${parts[1]}/`);
+  }
+  const dirs: string[] = [];
+  for (const group of WORKSPACE_GROUPS) dirs.push(...[...byGroup.get(group)!].sort());
+  return dirs;
+}
+
 function readManifests(root: string, files: readonly string[]): { manifests: Manifest[]; errors: string[] } {
   const has = new Set(files);
-  const manifests: Manifest[] = [];
   const errors: string[] = [];
   const read = (rel: string): string | null => {
     const file = openRegular(join(root, rel));
@@ -642,76 +656,143 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
     return null;
   };
 
-  const raw = has.has('package.json') ? read('package.json') : null;
-  if (raw !== null) {
-    const pkg = parseJson(raw);
-    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
-      errors.push('package.json is malformed JSON');
-    } else {
-      const deps = new Map<string, string>();
-      for (const key of ['dependencies', 'devDependencies']) {
-        const block = field(pkg, key);
-        if (block && typeof block === 'object') for (const [name, version] of Object.entries(block)) deps.set(name, String(version));
+  let isWorkspaceRoot = has.has('pnpm-workspace.yaml');
+  let coordinatorRoot = false;
+
+  const readDir = (prefix: string): Manifest[] => {
+    const manifests: Manifest[] = [];
+    const at = (name: string) => `${prefix}${name}`;
+    const isRoot = prefix === '';
+
+    const pkgPath = at('package.json');
+    const raw = has.has(pkgPath) ? read(pkgPath) : null;
+    if (raw !== null) {
+      const pkg = parseJson(raw);
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        errors.push(`${pkgPath} is malformed JSON`);
+      } else {
+        const deps = new Map<string, string>();
+        for (const key of ['dependencies', 'devDependencies']) {
+          const block = field(pkg, key);
+          if (block && typeof block === 'object' && !Array.isArray(block)) {
+            for (const [name, version] of Object.entries(block)) deps.set(name, String(version));
+          }
+        }
+        const tsconfig = at('tsconfig.json');
+        const ts = has.has(tsconfig) || deps.has('typescript');
+        const manifest: Manifest = {
+          ecosystem: 'node',
+          language: ts ? 'TypeScript' : 'JavaScript',
+          evidence: has.has(tsconfig) ? [pkgPath, tsconfig] : [pkgPath],
+          deps,
+          file: pkgPath,
+        };
+        manifests.push(manifest);
+        if (isRoot) {
+          const workspaces = field(pkg, 'workspaces');
+          const hasWorkspaces = Array.isArray(workspaces)
+            || (workspaces !== null && typeof workspaces === 'object' && Array.isArray(field(workspaces, 'packages')));
+          if (hasWorkspaces) isWorkspaceRoot = true;
+          if (isWorkspaceRoot && !ts && !FRAMEWORKS.node.some(([dep]) => matchDep(manifest, dep) !== undefined)) {
+            coordinatorRoot = true;
+          }
+        }
       }
-      const ts = has.has('tsconfig.json') || deps.has('typescript');
-      manifests.push({ ecosystem: 'node', language: ts ? 'TypeScript' : 'JavaScript', evidence: has.has('tsconfig.json') ? ['package.json', 'tsconfig.json'] : ['package.json'], deps, file: 'package.json' });
     }
-  }
-  const python = ['pyproject.toml', 'requirements.txt', 'Pipfile'].find((f) => has.has(f));
-  const pythonText = python ? read(python) : null;
-  if (python && pythonText !== null) {
-    manifests.push({ ecosystem: 'python', language: 'Python', evidence: [python], deps: parsePythonDeps(python, pythonText), file: python });
-  }
-  const gemfile = has.has('Gemfile') ? read('Gemfile') : null;
-  if (gemfile !== null) {
-    const deps = new Map<string, string>();
-    for (const m of gemfile.matchAll(/^\s*gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/gm)) deps.set(m[1]!, m[2] ?? '');
-    manifests.push({ ecosystem: 'ruby', language: 'Ruby', evidence: ['Gemfile'], deps, file: 'Gemfile' });
-  }
-  const goMod = has.has('go.mod') ? read('go.mod') : null;
-  if (goMod !== null) {
-    manifests.push({ ecosystem: 'go', language: 'Go', evidence: ['go.mod'], deps: parseGoMod(goMod), file: 'go.mod' });
-  }
-  const csprojs = files.filter((f) => f.endsWith('.csproj') && f.split('/').length <= 3);
-  for (const csproj of csprojs) {
-    const text = read(csproj);
-    if (text !== null) {
-      manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps: parseCsproj(text), file: csproj });
+
+    const pythonName = ['pyproject.toml', 'requirements.txt', 'Pipfile'].find((f) => has.has(at(f)));
+    const pythonPath = pythonName ? at(pythonName) : null;
+    const pythonText = pythonPath ? read(pythonPath) : null;
+    if (pythonName && pythonPath && pythonText !== null) {
+      manifests.push({ ecosystem: 'python', language: 'Python', evidence: [pythonPath], deps: parsePythonDeps(pythonName, pythonText), file: pythonPath });
     }
-  }
-  const pom = has.has('pom.xml') ? read('pom.xml') : null;
-  if (pom !== null) {
-    const parsed = parsePomXml(pom);
-    if (!parsed.valid) {
-      errors.push('pom.xml is malformed XML');
-    } else {
-      manifests.push({ ecosystem: 'java', language: 'Java', evidence: ['pom.xml'], deps: parsed.deps, file: 'pom.xml' });
-    }
-  }
-  const gradle = ['build.gradle.kts', 'build.gradle'].find((f) => has.has(f));
-  const gradleText = gradle ? read(gradle) : null;
-  if (gradle && gradleText !== null) {
-    manifests.push({ ecosystem: 'java', language: 'Java', evidence: [gradle], deps: parseGradle(gradleText), file: gradle });
-  }
-  const composer = has.has('composer.json') ? read('composer.json') : null;
-  if (composer !== null) {
-    const pkg = parseJson(composer);
-    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
-      errors.push('composer.json is malformed JSON');
-    } else {
+
+    const gemPath = at('Gemfile');
+    const gemfile = has.has(gemPath) ? read(gemPath) : null;
+    if (gemfile !== null) {
       const deps = new Map<string, string>();
-      for (const key of ['require', 'require-dev']) {
-        const block = field(pkg, key);
-        if (block && typeof block === 'object') for (const [name, version] of Object.entries(block)) deps.set(name.toLowerCase(), String(version));
-      }
-      manifests.push({ ecosystem: 'php', language: 'PHP', evidence: ['composer.json'], deps, file: 'composer.json' });
+      for (const m of gemfile.matchAll(/^\s*gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/gm)) deps.set(m[1]!, m[2] ?? '');
+      manifests.push({ ecosystem: 'ruby', language: 'Ruby', evidence: [gemPath], deps, file: gemPath });
     }
+
+    const goPath = at('go.mod');
+    const goMod = has.has(goPath) ? read(goPath) : null;
+    if (goMod !== null) {
+      manifests.push({ ecosystem: 'go', language: 'Go', evidence: [goPath], deps: parseGoMod(goMod), file: goPath });
+    }
+
+    const csprojs = isRoot
+      ? files.filter((f) => f.endsWith('.csproj') && f.split('/').length <= 3 && !(WORKSPACE_PREFIX.test(f) && f.split('/').length >= 3))
+      : files.filter((f) => f.startsWith(prefix) && f.endsWith('.csproj') && f.slice(prefix.length).split('/').length <= 2);
+    for (const csproj of csprojs) {
+      const text = read(csproj);
+      if (text !== null) {
+        manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps: parseCsproj(text), file: csproj });
+      }
+    }
+
+    const pomPath = at('pom.xml');
+    const pom = has.has(pomPath) ? read(pomPath) : null;
+    if (pom !== null) {
+      const parsed = parsePomXml(pom);
+      if (!parsed.valid) {
+        errors.push(`${pomPath} is malformed XML`);
+      } else {
+        if (isRoot && parsed.hasModules) isWorkspaceRoot = true;
+        manifests.push({ ecosystem: 'java', language: 'Java', evidence: [pomPath], deps: parsed.deps, file: pomPath });
+      }
+    }
+
+    const gradleName = ['build.gradle.kts', 'build.gradle'].find((f) => has.has(at(f)));
+    const gradlePath = gradleName ? at(gradleName) : null;
+    const gradleText = gradlePath ? read(gradlePath) : null;
+    if (gradlePath && gradleText !== null) {
+      manifests.push({ ecosystem: 'java', language: 'Java', evidence: [gradlePath], deps: parseGradle(gradleText), file: gradlePath });
+    }
+
+    const composerPath = at('composer.json');
+    const composer = has.has(composerPath) ? read(composerPath) : null;
+    if (composer !== null) {
+      const pkg = parseJson(composer);
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        errors.push(`${composerPath} is malformed JSON`);
+      } else {
+        const deps = new Map<string, string>();
+        for (const key of ['require', 'require-dev']) {
+          const block = field(pkg, key);
+          if (block && typeof block === 'object' && !Array.isArray(block)) {
+            for (const [name, version] of Object.entries(block)) deps.set(name.toLowerCase(), String(version));
+          }
+        }
+        manifests.push({ ecosystem: 'php', language: 'PHP', evidence: [composerPath], deps, file: composerPath });
+      }
+    }
+
+    const cargoPath = at('Cargo.toml');
+    const cargo = has.has(cargoPath) ? read(cargoPath) : null;
+    if (cargo !== null) {
+      const parsed = parseCargoToml(cargo);
+      if (isRoot && parsed.hasWorkspace && !parsed.hasPackage) {
+        isWorkspaceRoot = true;
+        coordinatorRoot = true;
+      }
+      manifests.push({ ecosystem: 'rust', language: 'Rust', evidence: [cargoPath], deps: parsed.deps, file: cargoPath });
+    }
+
+    return manifests;
+  };
+
+  const rootManifests = readDir('');
+  const inspectWorkspaces = isWorkspaceRoot || (rootManifests.length === 0 && errors.length === 0);
+  if (!inspectWorkspaces) return { manifests: rootManifests, errors };
+
+  const workspaceManifests: Manifest[] = [];
+  for (const dir of workspacePackageDirs(files)) {
+    workspaceManifests.push(...readDir(dir));
   }
-  const cargo = has.has('Cargo.toml') ? read('Cargo.toml') : null;
-  if (cargo !== null) {
-    const parsed = parseCargoToml(cargo);
-    manifests.push({ ecosystem: 'rust', language: 'Rust', evidence: ['Cargo.toml'], deps: parsed.deps, file: 'Cargo.toml' });
-  }
+  const manifests = coordinatorRoot && rootManifests.length === 1 && workspaceManifests.length > 0
+    ? [...workspaceManifests, ...rootManifests]
+    : [...rootManifests, ...workspaceManifests];
   return { manifests, errors };
 }
 

@@ -743,3 +743,110 @@ test('detects C# payment packages across attribute order, quotes, child Version 
   assert.deepEqual(csFacts.straddleSdk, { package: 'straddle', version: '1.2.0', manifest: 'src/Api/Api.csproj' });
   assert.deepEqual(csFacts.providers, ['plaid', 'stripe']);
 });
+
+test('discovers stacks in rootless monorepos under apps/*, services/*, and packages/* in deterministic order without polluting from nested non-workspace manifests', () => {
+  const repo = tempDir('monorepo-rootless');
+  writeFiles(repo, {
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/web/tsconfig.json': '{}',
+    'services/billing/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115.0", "straddle>=1.0.4", "stripe>=11.0.0"]\n',
+    'packages/shared/package.json': JSON.stringify({ dependencies: { moov: '1.0.0' } }),
+    'examples/demo/package.json': JSON.stringify({ dependencies: { express: '4.21.0', dwolla: '1.0.0' } }),
+    'apps/web/examples/sub/package.json': JSON.stringify({ dependencies: { 'modern-treasury': '1.0.0' } }),
+  });
+
+  const facts = discover(repo, []);
+  assert.equal(facts.language.value, 'TypeScript');
+  assert.deepEqual(facts.language.evidence, ['apps/web/package.json', 'apps/web/tsconfig.json']);
+  assert.equal(facts.framework.value, 'Next.js');
+  assert.deepEqual(facts.framework.evidence, ['apps/web/package.json']);
+  assert.deepEqual(facts.straddleSdk, { package: 'straddle', version: '>=1.0.4', manifest: 'services/billing/pyproject.toml' });
+  assert.deepEqual(facts.providers, ['moov', 'stripe']);
+
+  // Services take precedence over packages, and lexicographic order holds within each group.
+  const serviceFirst = tempDir('monorepo-order');
+  writeFiles(serviceFirst, {
+    'packages/aaa/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'services/zeta/go.mod': 'module zeta\n\nrequire github.com/gofiber/fiber/v2 v2.52.5\n',
+    'services/alpha/Cargo.toml': '[package]\nname = "alpha"\n[dependencies]\naxum = "0.7"\n',
+  });
+  const orderFacts = discover(serviceFirst, []);
+  assert.equal(orderFacts.language.value, 'Rust');
+  assert.deepEqual(orderFacts.language.evidence, ['services/alpha/Cargo.toml']);
+  assert.equal(orderFacts.framework.value, 'Axum');
+  assert.deepEqual(orderFacts.framework.evidence, ['services/alpha/Cargo.toml']);
+
+  // Non-workspace nested manifests alone still report unknown.
+  const nestedOnly = tempDir('monorepo-nested-only');
+  writeFiles(nestedOnly, {
+    'examples/demo/package.json': JSON.stringify({ dependencies: { express: '4.21.0', stripe: '17.0.0' } }),
+    'apps/web/examples/sub/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+  });
+  const nestedFacts = discover(nestedOnly, []);
+  assert.equal(nestedFacts.language.value, 'unknown');
+  assert.equal(nestedFacts.framework.value, 'unknown');
+  assert.deepEqual(nestedFacts.providers, []);
+});
+
+test('surfaces workspace stacks for workspace-root monorepos while keeping standalone root-manifest repos isolated', () => {
+  const npmWs = tempDir('monorepo-npm-ws');
+  writeFiles(npmWs, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: ['apps/*', 'packages/*'] }),
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' } }),
+    'apps/web/tsconfig.json': '{}',
+    'packages/payments/package.json': JSON.stringify({ dependencies: { stripe: '17.0.0' } }),
+  });
+  const npmFacts = discover(npmWs, []);
+  assert.equal(npmFacts.language.value, 'TypeScript');
+  assert.deepEqual(npmFacts.language.evidence, ['apps/web/package.json', 'apps/web/tsconfig.json']);
+  assert.equal(npmFacts.framework.value, 'Next.js');
+  assert.deepEqual(npmFacts.straddleSdk, { package: '@straddlecom/straddle', version: '^1.0.4', manifest: 'apps/web/package.json' });
+  assert.deepEqual(npmFacts.providers, ['stripe']);
+
+  const pnpmWs = tempDir('monorepo-pnpm-ws');
+  writeFiles(pnpmWs, {
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n  - "services/*"\n',
+    'package.json': JSON.stringify({ name: 'acme', private: true }),
+    'services/api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Stripe.net" Version="45.0.0" /></ItemGroup></Project>',
+  });
+  const pnpmFacts = discover(pnpmWs, []);
+  assert.equal(pnpmFacts.language.value, 'C#');
+  assert.equal(pnpmFacts.framework.value, 'ASP.NET Core');
+  assert.deepEqual(pnpmFacts.providers, ['stripe']);
+
+  const cargoWs = tempDir('monorepo-cargo-ws');
+  writeFiles(cargoWs, {
+    'Cargo.toml': '[workspace]\nmembers = ["services/*"]\n[workspace.dependencies]\nasync-stripe = "0.39"\n',
+    'services/payments/Cargo.toml': '[package]\nname = "payments"\n[dependencies]\naxum = "0.7"\nasync-stripe = { workspace = true }\n',
+  });
+  const cargoFacts = discover(cargoWs, []);
+  assert.equal(cargoFacts.language.value, 'Rust');
+  assert.equal(cargoFacts.framework.value, 'Axum');
+  assert.deepEqual(cargoFacts.framework.evidence, ['services/payments/Cargo.toml']);
+  assert.deepEqual(cargoFacts.providers, ['stripe']);
+
+  // Standalone root-manifest repos do not pull dependencies from nested packages/* directories.
+  const standalone = tempDir('standalone-with-packages');
+  writeFiles(standalone, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'packages/example/package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' } }),
+  });
+  const standaloneFacts = discover(standalone, []);
+  assert.equal(standaloneFacts.language.value, 'JavaScript');
+  assert.equal(standaloneFacts.framework.value, 'Express');
+  assert.deepEqual(standaloneFacts.providers, []);
+});
+
+test('never follows symlinked workspace manifests in monorepos', () => {
+  const outside = tempDir('outside-ws-manifest');
+  writeFiles(outside, { 'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' } }) });
+  const repo = tempDir('monorepo-symlink-manifest');
+  mkdirSync(join(repo, 'apps/web'), { recursive: true });
+  symlinkSync(join(outside, 'package.json'), join(repo, 'apps/web/package.json'));
+
+  const facts = discover(repo, []);
+  assert.equal(facts.language.value, 'unknown');
+  assert.equal(facts.framework.value, 'unknown');
+  assert.deepEqual(facts.providers, []);
+  assert.deepEqual(facts.excluded, [{ path: 'apps/web/package.json', reason: 'symlink escapes the repository' }]);
+});
