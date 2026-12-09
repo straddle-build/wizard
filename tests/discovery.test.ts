@@ -454,3 +454,414 @@ test('parses single-line PEP 621 dependencies arrays and Poetry versions in pypr
   assert.deepEqual(poetryFacts.straddleSdk, { package: 'straddle', version: '^1.0.4', manifest: 'pyproject.toml' });
   assert.deepEqual(poetryFacts.providers, ['plaid']);
 });
+
+test('skips .direnv, .pnpm-store, .yarn, and env virtualenvs with a regular pyvenv.cfg without skipping plain env directories', () => {
+  const repo = tempDir('skipped-caches-and-venv');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    '.direnv/flake-profile/file.txt': 'x',
+    '.pnpm-store/v3/files/pkg.tgz': 'x',
+    '.yarn/cache/pkg.zip': 'x',
+    'env/pyvenv.cfg': 'home = /usr/bin\n',
+    'env/lib/python3.12/site-packages/mod.py': 'x = 1\n',
+    'src/env/config.ts': 'export const ok = true;\n',
+  });
+
+  const facts = discover(repo, []);
+  const snap = snapshot(repo, []);
+
+  assert.equal(facts.files, 2);
+  assert.deepEqual(Object.keys(snap.hashes).sort(), ['package.json', 'src/env/config.ts']);
+  assert.deepEqual(facts.excluded, []);
+
+  // A symlinked pyvenv.cfg must never be followed to hide an env/ directory.
+  const symlinkVenv = tempDir('symlink-pyvenv');
+  const outside = tempDir('outside-pyvenv');
+  writeFiles(outside, { 'pyvenv.cfg': 'home = /usr/bin\n' });
+  writeFiles(symlinkVenv, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'env/app.ts': 'export const visible = true;\n',
+  });
+  symlinkSync(join(outside, 'pyvenv.cfg'), join(symlinkVenv, 'env/pyvenv.cfg'));
+
+  const symlinkFacts = discover(symlinkVenv, []);
+  const symlinkSnap = snapshot(symlinkVenv, []);
+  assert.ok('env/app.ts' in symlinkSnap.hashes);
+  assert.deepEqual(symlinkFacts.excluded, [{ path: 'env/pyvenv.cfg', reason: 'symlink escapes the repository' }]);
+});
+
+test('missing, non-directory, and unreadable repository paths fail safely in discover() and snapshot()', () => {
+  const missing = join(tempDir('missing-parent'), 'does-not-exist');
+  const missingFacts = discover(missing, []);
+  const missingSnap = snapshot(missing, []);
+
+  assert.equal(missingFacts.language.value, 'unknown');
+  assert.equal(missingFacts.framework.value, 'unknown');
+  assert.equal(missingFacts.files, 0);
+  assert.deepEqual(missingFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+  assert.equal(missingFacts.errors.length, 1);
+  assert.match(missingFacts.errors[0]!, /does not exist/);
+  assert.deepEqual(missingSnap.hashes, {});
+  assert.deepEqual(missingSnap.limits, ['not readable, so not compared: .']);
+
+  const fileRepo = join(tempDir('file-repo-parent'), 'not-a-dir.txt');
+  writeFiles(join(fileRepo, '..'), { 'not-a-dir.txt': 'hello' });
+  const fileFacts = discover(fileRepo, []);
+  const fileSnap = snapshot(fileRepo, []);
+  assert.equal(fileFacts.language.value, 'unknown');
+  assert.deepEqual(fileFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+  assert.equal(fileFacts.errors.length, 1);
+  assert.match(fileFacts.errors[0]!, /not a directory/);
+  assert.deepEqual(fileSnap.limits, ['not readable, so not compared: .']);
+
+  const locked = tempDir('locked-root');
+  writeFiles(locked, { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }), 'nested/package.json': '{}' });
+  chmodSync(locked, 0o000);
+  try {
+    for (const target of [locked, join(locked, 'nested')]) {
+      const lockedFacts = discover(target, []);
+      const lockedSnap = snapshot(target, []);
+      assert.equal(lockedFacts.language.value, 'unknown');
+      assert.equal(lockedFacts.framework.value, 'unknown');
+      assert.deepEqual(lockedFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+      assert.equal(lockedFacts.errors.length, 1);
+      assert.match(lockedFacts.errors[0]!, /permission denied/);
+      assert.deepEqual(lockedSnap.hashes, {});
+      assert.deepEqual(lockedSnap.limits, ['not readable, so not compared: .']);
+    }
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+});
+
+test('detects Java projects from pom.xml, build.gradle, and build.gradle.kts including comments, exclusions, and malformed XML', () => {
+  const mavenRepo = tempDir('java-maven');
+  writeFiles(mavenRepo, {
+    'pom.xml': [
+      '<project>',
+      '  <!-- <dependency><groupId>com.dwolla</groupId><artifactId>dwolla-java</artifactId></dependency> -->',
+      '  <dependencies>',
+      '    <dependency>',
+      '      <groupId> org.springframework.boot </groupId>',
+      '      <artifactId> spring-boot-starter-web </artifactId>',
+      '      <version>3.3.0</version>',
+      '      <exclusions>',
+      '        <exclusion><groupId>com.plaid</groupId><artifactId>plaid-java</artifactId></exclusion>',
+      '      </exclusions>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>com.stripe</groupId>',
+      '      <artifactId>stripe-java</artifactId>',
+      '      <version>25.0.0</version>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>io.moov</groupId>',
+      '      <artifactId>moov-java</artifactId>',
+      '    </dependency>',
+      '    <dependency>',
+      '      <groupId>com.moderntreasury</groupId>',
+      '      <artifactId>modern-treasury-java</artifactId>',
+      '    </dependency>',
+      '  </dependencies>',
+      '</project>',
+    ].join('\n'),
+  });
+  const mavenFacts = discover(mavenRepo, []);
+  assert.equal(mavenFacts.language.value, 'Java');
+  assert.deepEqual(mavenFacts.language.evidence, ['pom.xml']);
+  assert.equal(mavenFacts.framework.value, 'Spring Boot');
+  assert.deepEqual(mavenFacts.providers, ['modern-treasury', 'moov', 'stripe']);
+
+  const gradleGroovyRepo = tempDir('java-gradle');
+  writeFiles(gradleGroovyRepo, {
+    'build.gradle': [
+      '// implementation "com.stripe:stripe-java:25.0.0"',
+      'dependencies {',
+      "  implementation 'io.quarkus:quarkus-rest:3.15.0'",
+      "  implementation group: 'com.plaid', name: 'plaid-java', version: '29.0.0'",
+      "  implementation 'com.dwolla:dwolla-v2-kotlin:0.3.0'",
+      '}',
+    ].join('\n'),
+  });
+  const groovyFacts = discover(gradleGroovyRepo, []);
+  assert.equal(groovyFacts.language.value, 'Java');
+  assert.equal(groovyFacts.framework.value, 'Quarkus');
+  assert.deepEqual(groovyFacts.providers, ['dwolla', 'plaid']);
+
+  const gradleKtsRepo = tempDir('java-gradle-kts');
+  writeFiles(gradleKtsRepo, {
+    'build.gradle.kts': [
+      'plugins { id("io.ktor.plugin") version "2.3.12" }',
+      'dependencies {',
+      '  implementation("io.ktor:ktor-server-netty:2.3.12")',
+      '  implementation("com.stripe:stripe-java:25.0.0")',
+      '}',
+    ].join('\n'),
+  });
+  const ktsFacts = discover(gradleKtsRepo, []);
+  assert.equal(ktsFacts.language.value, 'Java');
+  assert.equal(ktsFacts.framework.value, 'Ktor');
+  assert.deepEqual(ktsFacts.providers, ['stripe']);
+
+  const badPom = tempDir('java-bad-pom');
+  writeFiles(badPom, { 'pom.xml': '<<< not valid xml' });
+  const badPomFacts = discover(badPom, []);
+  assert.equal(badPomFacts.language.value, 'unknown');
+  assert.deepEqual(badPomFacts.errors, ['pom.xml is malformed XML']);
+});
+
+test('detects PHP projects from composer.json and reports malformed JSON cleanly', () => {
+  const laravelRepo = tempDir('php-laravel');
+  writeFiles(laravelRepo, {
+    'package.json': JSON.stringify({ devDependencies: { vite: '^6' } }),
+    'composer.json': JSON.stringify({
+      require: { 'laravel/framework': '^11.0', 'stripe/stripe-php': '^16.0' },
+      'require-dev': { 'tomorrow-ideas/plaid-sdk-php': '^1.0', 'dwolla/dwollaswagger': '^2.0' },
+    }),
+  });
+  const laravelFacts = discover(laravelRepo, []);
+  assert.equal(laravelFacts.language.value, 'PHP');
+  assert.deepEqual(laravelFacts.language.evidence, ['composer.json']);
+  assert.equal(laravelFacts.framework.value, 'Laravel');
+  assert.deepEqual(laravelFacts.providers, ['dwolla', 'plaid', 'stripe']);
+
+  const symfonyRepo = tempDir('php-symfony');
+  writeFiles(symfonyRepo, {
+    'composer.json': JSON.stringify({ require: { 'symfony/http-kernel': '^7.1' } }),
+  });
+  assert.equal(discover(symfonyRepo, []).framework.value, 'Symfony');
+
+  const badComposer = tempDir('php-bad-composer');
+  writeFiles(badComposer, { 'composer.json': '{ broken json' });
+  const badFacts = discover(badComposer, []);
+  assert.equal(badFacts.language.value, 'unknown');
+  assert.deepEqual(badFacts.errors, ['composer.json is malformed JSON']);
+});
+
+test('detects Rust projects from Cargo.toml across dependency tables, subtables, and inline tables', () => {
+  const axumRepo = tempDir('rust-axum');
+  writeFiles(axumRepo, {
+    'Cargo.toml': [
+      '[package]',
+      'name = "payments"',
+      'version = "0.1.0"',
+      '',
+      '[dependencies]',
+      '# actix-web = "4"',
+      'axum = "0.7"',
+      'async-stripe = {',
+      '  version = "0.39",',
+      '  features = ["runtime-tokio-hyper"]',
+      '}',
+      '',
+      '[dev-dependencies.plaid]',
+      'version = "2.0"',
+    ].join('\n'),
+  });
+  const axumFacts = discover(axumRepo, []);
+  assert.equal(axumFacts.language.value, 'Rust');
+  assert.deepEqual(axumFacts.language.evidence, ['Cargo.toml']);
+  assert.equal(axumFacts.framework.value, 'Axum');
+  assert.deepEqual(axumFacts.providers, ['plaid', 'stripe']);
+
+  const workspaceDepsRepo = tempDir('rust-workspace-deps');
+  writeFiles(workspaceDepsRepo, {
+    'Cargo.toml': [
+      '[workspace.dependencies]',
+      'actix_web = "4.9"',
+      'my_stripe = { package = "stripe-rust", version = "0.12" }',
+    ].join('\n'),
+  });
+  const wsFacts = discover(workspaceDepsRepo, []);
+  assert.equal(wsFacts.language.value, 'Rust');
+  assert.equal(wsFacts.framework.value, 'Actix Web');
+  assert.deepEqual(wsFacts.providers, ['stripe']);
+
+  const malformedCargo = tempDir('rust-malformed');
+  writeFiles(malformedCargo, { 'Cargo.toml': '[dependencies\naxum = { unclosed = "0.7"' });
+  assert.equal(discover(malformedCargo, []).language.value, 'Rust');
+});
+
+test('detects Go /v2+ module paths, pseudo-versions, and +incompatible versions while ignoring replace/exclude blocks', () => {
+  const goRepo = tempDir('go-v2-modules');
+  writeFiles(goRepo, {
+    'go.mod': [
+      'module example.com/payments',
+      '',
+      'require (',
+      '\tgithub.com/go-chi/chi/v5 v5.1.0-20240101120000-abcdef123456',
+      '\tgithub.com/straddle-build/straddle-go/v2 v2.1.0',
+      '\tgithub.com/stripe/stripe-go/v79 v79.12.0+incompatible',
+      '\tgithub.com/modern-treasury/modern-treasury-go/v2 v2.0.0 // indirect',
+      '\t// github.com/plaid/plaid-go/v29 v29.0.0',
+      ')',
+      '',
+      'replace (',
+      '\tgithub.com/moovfinancial/moov-go/v2 v2.0.0 => ../local-moov',
+      ')',
+    ].join('\n'),
+  });
+  const goFacts = discover(goRepo, []);
+  assert.equal(goFacts.language.value, 'Go');
+  assert.equal(goFacts.framework.value, 'chi');
+  assert.deepEqual(goFacts.straddleSdk, { package: 'github.com/straddle-build/straddle-go/v2', version: 'v2.1.0', manifest: 'go.mod' });
+  assert.deepEqual(goFacts.providers, ['modern-treasury', 'stripe']);
+
+  const echoRepo = tempDir('go-echo-v4');
+  writeFiles(echoRepo, {
+    'go.mod': 'module example.com/api\n\nrequire github.com/labstack/echo/v4 v4.12.0\nrequire github.com/straddleio/straddle-go/v2 v2.0.1\n',
+  });
+  const echoFacts = discover(echoRepo, []);
+  assert.equal(echoFacts.framework.value, 'Echo');
+  assert.deepEqual(echoFacts.straddleSdk, { package: 'github.com/straddleio/straddle-go/v2', version: 'v2.0.1', manifest: 'go.mod' });
+});
+
+test('detects C# payment packages across attribute order, quotes, child Version elements, casing, and multiple .csproj files', () => {
+  const csharpRepo = tempDir('csharp-payments');
+  writeFiles(csharpRepo, {
+    'src/Api/Api.csproj': [
+      "<Project Sdk='Microsoft.NET.Sdk.Web'>",
+      '  <!-- <PackageReference Include="Going.Plaid" Version="5.0.0" /> -->',
+      '  <ItemGroup>',
+      '    <PackageReference Version="45.0.0" Include="stripe.net" />',
+      '    <PackageReference Include="straddle">',
+      '      <Version>1.2.0</Version>',
+      '    </PackageReference>',
+      '  </ItemGroup>',
+      '</Project>',
+    ].join('\n'),
+    'src/Bank/Bank.csproj': [
+      '<Project Sdk="Microsoft.NET.Sdk">',
+      '  <ItemGroup>',
+      "    <PackageReference Include='Going.Plaid' Version='6.1.0' />",
+      '  </ItemGroup>',
+      '</Project>',
+    ].join('\n'),
+  });
+  const csFacts = discover(csharpRepo, []);
+  assert.equal(csFacts.language.value, 'C#');
+  assert.equal(csFacts.framework.value, 'ASP.NET Core');
+  assert.deepEqual(csFacts.straddleSdk, { package: 'straddle', version: '1.2.0', manifest: 'src/Api/Api.csproj' });
+  assert.deepEqual(csFacts.providers, ['plaid', 'stripe']);
+});
+
+test('discovers stacks in rootless monorepos under apps/*, services/*, and packages/* in deterministic order without polluting from nested non-workspace manifests', () => {
+  const repo = tempDir('monorepo-rootless');
+  writeFiles(repo, {
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/web/tsconfig.json': '{}',
+    'services/billing/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115.0", "straddle>=1.0.4", "stripe>=11.0.0"]\n',
+    'packages/shared/package.json': JSON.stringify({ dependencies: { moov: '1.0.0' } }),
+    'examples/demo/package.json': JSON.stringify({ dependencies: { express: '4.21.0', dwolla: '1.0.0' } }),
+    'apps/web/examples/sub/package.json': JSON.stringify({ dependencies: { 'modern-treasury': '1.0.0' } }),
+  });
+
+  const facts = discover(repo, []);
+  assert.equal(facts.language.value, 'TypeScript');
+  assert.deepEqual(facts.language.evidence, ['apps/web/package.json', 'apps/web/tsconfig.json']);
+  assert.equal(facts.framework.value, 'Next.js');
+  assert.deepEqual(facts.framework.evidence, ['apps/web/package.json']);
+  assert.deepEqual(facts.straddleSdk, { package: 'straddle', version: '>=1.0.4', manifest: 'services/billing/pyproject.toml' });
+  assert.deepEqual(facts.providers, ['moov', 'stripe']);
+
+  // Services take precedence over packages, and lexicographic order holds within each group.
+  const serviceFirst = tempDir('monorepo-order');
+  writeFiles(serviceFirst, {
+    'packages/aaa/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'services/zeta/go.mod': 'module zeta\n\nrequire github.com/gofiber/fiber/v2 v2.52.5\n',
+    'services/alpha/Cargo.toml': '[package]\nname = "alpha"\n[dependencies]\naxum = "0.7"\n',
+  });
+  const orderFacts = discover(serviceFirst, []);
+  assert.equal(orderFacts.language.value, 'Rust');
+  assert.deepEqual(orderFacts.language.evidence, ['services/alpha/Cargo.toml']);
+  assert.equal(orderFacts.framework.value, 'Axum');
+  assert.deepEqual(orderFacts.framework.evidence, ['services/alpha/Cargo.toml']);
+
+  // Non-workspace nested manifests alone still report unknown.
+  const nestedOnly = tempDir('monorepo-nested-only');
+  writeFiles(nestedOnly, {
+    'examples/demo/package.json': JSON.stringify({ dependencies: { express: '4.21.0', stripe: '17.0.0' } }),
+    'apps/web/examples/sub/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+  });
+  const nestedFacts = discover(nestedOnly, []);
+  assert.equal(nestedFacts.language.value, 'unknown');
+  assert.equal(nestedFacts.framework.value, 'unknown');
+  assert.deepEqual(nestedFacts.providers, []);
+});
+
+test('surfaces workspace stacks for workspace-root monorepos while keeping standalone root-manifest repos isolated', () => {
+  const npmWs = tempDir('monorepo-npm-ws');
+  writeFiles(npmWs, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: ['apps/*', 'packages/*'] }),
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' } }),
+    'apps/web/tsconfig.json': '{}',
+    'packages/payments/package.json': JSON.stringify({ dependencies: { stripe: '17.0.0' } }),
+  });
+  const npmFacts = discover(npmWs, []);
+  assert.equal(npmFacts.language.value, 'TypeScript');
+  assert.deepEqual(npmFacts.language.evidence, ['apps/web/package.json', 'apps/web/tsconfig.json']);
+  assert.equal(npmFacts.framework.value, 'Next.js');
+  assert.deepEqual(npmFacts.straddleSdk, { package: '@straddlecom/straddle', version: '^1.0.4', manifest: 'apps/web/package.json' });
+  assert.deepEqual(npmFacts.providers, ['stripe']);
+
+  const pnpmWs = tempDir('monorepo-pnpm-ws');
+  writeFiles(pnpmWs, {
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n  - "services/*"\n',
+    'package.json': JSON.stringify({ name: 'acme', private: true }),
+    'services/api/src/Api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Stripe.net" Version="45.0.0" /></ItemGroup></Project>',
+  });
+  const pnpmFacts = discover(pnpmWs, []);
+  assert.equal(pnpmFacts.language.value, 'C#');
+  assert.equal(pnpmFacts.framework.value, 'ASP.NET Core');
+  assert.deepEqual(pnpmFacts.providers, ['stripe']);
+
+  const cargoWs = tempDir('monorepo-cargo-ws');
+  writeFiles(cargoWs, {
+    'Cargo.toml': '[workspace]\nmembers = ["services/*"]\n[workspace.dependencies]\nasync-stripe = "0.39"\n',
+    'services/payments/Cargo.toml': '[package]\nname = "payments"\n[dependencies]\naxum = "0.7"\nasync-stripe = { workspace = true }\n',
+  });
+  const cargoFacts = discover(cargoWs, []);
+  assert.equal(cargoFacts.language.value, 'Rust');
+  assert.equal(cargoFacts.framework.value, 'Axum');
+  assert.deepEqual(cargoFacts.framework.evidence, ['services/payments/Cargo.toml']);
+  assert.deepEqual(cargoFacts.providers, ['stripe']);
+
+  writeFiles(cargoWs, {
+    'Cargo.toml': '[package]\nname = "root"\nversion = "0.1.0"\n[workspace]\nmembers = ["services/*"]\n',
+  });
+  const mixedCargo = discover(cargoWs, []);
+  assert.deepEqual(mixedCargo.language.evidence, ['Cargo.toml']);
+  assert.deepEqual(mixedCargo.framework, { value: 'Axum', evidence: ['services/payments/Cargo.toml'] });
+
+  const mavenWs = tempDir('monorepo-maven-ws');
+  writeFiles(mavenWs, {
+    'pom.xml': '<project><modules><module>services/api</module></modules></project>',
+    'services/api/pom.xml': '<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent></project>',
+  });
+  assert.deepEqual(discover(mavenWs, []).framework, { value: 'Spring Boot', evidence: ['services/api/pom.xml'] });
+
+  // Standalone root-manifest repos do not pull dependencies from nested packages/* directories.
+  const standalone = tempDir('standalone-with-packages');
+  writeFiles(standalone, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'packages/example/package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' } }),
+  });
+  const standaloneFacts = discover(standalone, []);
+  assert.equal(standaloneFacts.language.value, 'JavaScript');
+  assert.equal(standaloneFacts.framework.value, 'Express');
+  assert.deepEqual(standaloneFacts.providers, []);
+});
+
+test('never follows symlinked workspace manifests in monorepos', () => {
+  const outside = tempDir('outside-ws-manifest');
+  writeFiles(outside, { 'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' } }) });
+  const repo = tempDir('monorepo-symlink-manifest');
+  mkdirSync(join(repo, 'apps/web'), { recursive: true });
+  symlinkSync(join(outside, 'package.json'), join(repo, 'apps/web/package.json'));
+
+  const facts = discover(repo, []);
+  assert.equal(facts.language.value, 'unknown');
+  assert.equal(facts.framework.value, 'unknown');
+  assert.deepEqual(facts.providers, []);
+  assert.deepEqual(facts.excluded, [{ path: 'apps/web/package.json', reason: 'symlink escapes the repository' }]);
+});

@@ -12,6 +12,7 @@ const MAX_HASH_BYTES = 5 * 1024 * 1024;
 const SKIPPED_DIRS: Record<string, true> = {
   '.git': true, node_modules: true, '.straddle-wizard': true, dist: true, build: true, '.next': true, vendor: true, target: true,
   '.venv': true, venv: true, __pycache__: true, bin: true, obj: true, coverage: true, '.turbo': true, '.cache': true,
+  '.direnv': true, '.pnpm-store': true, '.yarn': true,
 };
 
 export type ExclusionReason =
@@ -57,16 +58,46 @@ function globToRegExp(glob: string): RegExp {
 }
 
 // `hidden`: excluded directories, and symlinks that may lead to one or to source, whose contents the walk never saw.
-interface Walk { files: string[]; excluded: Exclusion[]; hidden: string[]; truncated: boolean }
+interface Walk { files: string[]; excluded: Exclusion[]; hidden: string[]; truncated: boolean; rootError?: string }
+
+function isPythonVenvDir(abs: string): boolean {
+  try {
+    return lstatSync(join(abs, 'pyvenv.cfg')).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function rootAccessError(repo: string, err: unknown): string {
+  const code = err !== null && typeof err === 'object' && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+  if (code === 'ENOENT') return `I couldn't read ${repo}: path does not exist`;
+  if (code === 'EACCES' || code === 'EPERM') return `I couldn't read ${repo}: permission denied`;
+  if (code === 'ENOTDIR') return `I couldn't read ${repo}: not a directory`;
+  return `I couldn't read ${repo}`;
+}
 
 function walk(repo: string, exclude: readonly string[]): Walk {
-  const root = realpathSync(repo);
-  const configured = exclude.map(globToRegExp);
   const result: Walk = { files: [], excluded: [], hidden: [], truncated: false };
+  let root: string;
+  try {
+    root = realpathSync(repo);
+  } catch (err) {
+    result.excluded.push({ path: '.', reason: 'unreadable' });
+    result.rootError = rootAccessError(repo, err);
+    return result;
+  }
+  const configured = exclude.map(globToRegExp);
   const visit = (dir: string, depth: number) => {
     let names: string[];
     // A directory that cannot be listed, or an entry that disappears while it is walked, is skipped and named.
-    try { names = readdirSync(dir).sort(); } catch { result.excluded.push({ path: relative(root, dir).split(sep).join('/') || '.', reason: 'unreadable' }); return; }
+    try {
+      names = readdirSync(dir).sort();
+    } catch (err) {
+      const rel = relative(root, dir).split(sep).join('/') || '.';
+      result.excluded.push({ path: rel, reason: 'unreadable' });
+      if (depth === 0) result.rootError = rootAccessError(repo, err);
+      return;
+    }
     const subdirs: string[] = [];
     for (const name of names) {
       if (result.files.length >= MAX_FILES) { result.truncated = true; return; }
@@ -74,7 +105,7 @@ function walk(repo: string, exclude: readonly string[]): Walk {
       const rel = relative(root, abs).split(sep).join('/');
       let info;
       try { info = lstatSync(abs); } catch { result.excluded.push({ path: rel, reason: 'unreadable' }); continue; }
-      if (info.isDirectory() && Object.hasOwn(SKIPPED_DIRS, name)) continue;
+      if (info.isDirectory() && (Object.hasOwn(SKIPPED_DIRS, name) || (name === 'env' && isPythonVenvDir(abs)))) continue;
       if (info.isSymbolicLink()) {
         let target: string | null = null;
         try { target = realpathSync(abs); } catch { target = null; }
@@ -166,22 +197,44 @@ export interface RepoFacts {
   errors: string[];
 }
 
-type Ecosystem = 'node' | 'python' | 'ruby' | 'go' | 'csharp';
+type Ecosystem = 'node' | 'python' | 'ruby' | 'go' | 'csharp' | 'java' | 'php' | 'rust';
 
-const FRAMEWORKS: Record<Ecosystem, Array<[string, string]>> = {
+const FRAMEWORKS: Record<Ecosystem, Array<[string | RegExp, string]>> = {
   node: [['next', 'Next.js'], ['@nestjs/core', 'NestJS'], ['@remix-run/node', 'Remix'], ['@sveltejs/kit', 'SvelteKit'], ['nuxt', 'Nuxt'], ['express', 'Express'], ['fastify', 'Fastify'], ['hono', 'Hono'], ['koa', 'Koa'], ['react', 'React'], ['vue', 'Vue']],
   python: [['django', 'Django'], ['fastapi', 'FastAPI'], ['flask', 'Flask']],
   ruby: [['rails', 'Rails'], ['sinatra', 'Sinatra']],
   go: [['github.com/gin-gonic/gin', 'Gin'], ['github.com/labstack/echo', 'Echo'], ['github.com/go-chi/chi', 'chi'], ['github.com/gofiber/fiber', 'Fiber']],
   csharp: [['Microsoft.NET.Sdk.Web', 'ASP.NET Core']],
+  java: [
+    [/^org\.springframework\.boot(?::spring-boot-starter.*)?$/, 'Spring Boot'],
+    [/^io\.quarkus(?::quarkus-.*)?$/, 'Quarkus'],
+    [/^io\.micronaut(?:\.[^:]+)?(?::micronaut-.*)?$/, 'Micronaut'],
+    [/^io\.dropwizard:dropwizard-/, 'Dropwizard'],
+    [/^io\.ktor(?:\.plugin|:ktor-)/, 'Ktor'],
+  ],
+  php: [
+    ['laravel/framework', 'Laravel'],
+    ['symfony/framework-bundle', 'Symfony'],
+    ['symfony/http-kernel', 'Symfony'],
+    ['slim/slim', 'Slim'],
+    ['cakephp/cakephp', 'CakePHP'],
+    ['codeigniter4/framework', 'CodeIgniter'],
+  ],
+  rust: [
+    ['axum', 'Axum'],
+    ['actix-web', 'Actix Web'],
+    ['rocket', 'Rocket'],
+    ['warp', 'Warp'],
+    ['poem', 'Poem'],
+  ],
 };
 
 const PROVIDERS: Array<[RegExp, string]> = [
-  [/^(stripe|github\.com\/stripe\/stripe-go.*)$/, 'stripe'],
-  [/^(plaid|plaid-python|github\.com\/plaid\/plaid-go.*)$/, 'plaid'],
-  [/^(@moovio\/.*|moov|github\.com\/moovfinancial\/.*)$/, 'moov'],
-  [/^(dwolla-v2|dwollav2|dwolla_v2|dwolla)$/, 'dwolla'],
-  [/^(modern-treasury|modern_treasury|github\.com\/modern-treasury\/.*)$/, 'modern-treasury'],
+  [/^(?:stripe|stripe\.net|com\.stripe:stripe-java|stripe\/stripe-php|async-stripe|stripe-rust|github\.com\/stripe\/stripe-go(?:\/.*)?)$/i, 'stripe'],
+  [/^(?:plaid|plaid-python|going\.plaid|com\.plaid:plaid-java|tomorrow-ideas\/plaid-sdk-php|github\.com\/plaid\/plaid-go(?:\/.*)?)$/i, 'plaid'],
+  [/^(?:@moovio\/.*|moov|io\.moov:.*|github\.com\/moovfinancial\/.*)$/i, 'moov'],
+  [/^(?:dwolla-v2|dwollav2|dwolla_v2|dwolla|com\.dwolla:.*|dwolla\/dwollaswagger)$/i, 'dwolla'],
+  [/^(?:modern-treasury|modern_treasury|com\.moderntreasury:.*|github\.com\/modern-treasury\/.*)$/i, 'modern-treasury'],
 ];
 export const PROVIDER_NAMES: readonly string[] = PROVIDERS.map(([, name]) => name);
 
@@ -204,9 +257,9 @@ const PLAID_LINK_TOKEN = plaidPattern(String.raw`link_?token_?create`, String.ra
 const PLAID_IDV_PRODUCT = /['"]identity_verification['"]|Products\.IdentityVerification\b|PRODUCTS_IDENTITY_VERIFICATION\b/;
 const PLAID_EXCHANGE = plaidPattern(String.raw`item_?public_?token_?exchange`, String.raw`item\/public_token\/exchange`);
 const PLAID_PROCESSOR = plaidPattern(String.raw`processor_?token_?create`, String.raw`processor\/token\/create`);
-const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb)$/;
+const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb|cs|java|kt|php|rs)$/;
 // Tests, mocks, fixtures and installed packages name Plaid calls without the app making them.
-const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$/;
+const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages|[^/]+\.Tests)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$|Tests?\.(?:cs|java|kt|php)$/;
 // Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
 // and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
 // Each comment span becomes a space, so the text around it can't join into a call.
@@ -310,7 +363,7 @@ function stripTomlComment(line: string): string {
   return line;
 }
 
-function findClosingBracket(text: string, openAt: number): number {
+function findClosing(text: string, openAt: number, open: string, close: string): number {
   let quote: '"' | "'" | null = null;
   let depth = 0;
   for (let i = openAt; i < text.length; i++) {
@@ -320,9 +373,9 @@ function findClosingBracket(text: string, openAt: number): number {
       if (c === quote) quote = null;
     } else if (c === '"' || c === "'") {
       quote = c;
-    } else if (c === '[') {
+    } else if (c === open) {
       depth++;
-    } else if (c === ']') {
+    } else if (c === close) {
       depth--;
       if (depth === 0) return i;
     }
@@ -380,7 +433,7 @@ function parsePythonDeps(file: string, content: string): Map<string, string> {
 
     if (rhs.startsWith('[') && (((section === 'project' || section === '') && key === 'dependencies') || TOML_ARRAY_TABLES.test(section))) {
       const rest = [rhs, ...lines.slice(i + 1)].join('\n');
-      const close = findClosingBracket(rest, 0);
+      const close = findClosing(rest, 0, '[', ']');
       const arrayBody = rest.slice(1, close);
       for (const item of arrayBody.matchAll(/\{(?:[^}"']|"[^"]*"|'[^']*')*\}|"((?:\\.|[^"\\])*)"|'([^']*)'/g)) {
         if (item[1] !== undefined || item[2] !== undefined) parsePep508(item[1] ?? item[2]!, deps);
@@ -402,11 +455,195 @@ function parsePythonDeps(file: string, content: string): Map<string, string> {
   return deps;
 }
 
+function parseGoMod(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  let block: string | null = null;
+  for (const raw of content.split('\n')) {
+    const line = raw.replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+    if (block) {
+      if (line === ')') { block = null; continue; }
+      if (block === 'require') {
+        const m = /^([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)/.exec(line);
+        if (m) deps.set(m[1]!, m[2]!);
+      }
+      continue;
+    }
+    const inline = /^require\s*\(\s*([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)\s*\)$/.exec(line);
+    if (inline) { deps.set(inline[1]!, inline[2]!); continue; }
+    const open = /^(require|replace|exclude|retract)\s*\($/.exec(line);
+    if (open) { block = open[1]!; continue; }
+    const single = /^require\s+([A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\/[^\s]+)\s+(v[^\s]+)/.exec(line);
+    if (single) deps.set(single[1]!, single[2]!);
+  }
+  return deps;
+}
+
+function xmlAttr(attrs: string, name: string): string | undefined {
+  const m = new RegExp(String.raw`(?:^|\s)${name}\s*=\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(attrs);
+  return m ? (m[1] ?? m[2]) : undefined;
+}
+
+function parseCsproj(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  const clean = content.replace(/<!--[\s\S]*?-->/g, '');
+  for (const m of clean.matchAll(/<PackageReference\b([^>]*?)(?:\/>|>([\s\S]*?)<\/PackageReference>)/gi)) {
+    const include = xmlAttr(m[1]!, 'Include')?.trim();
+    if (!include) continue;
+    const body = m[2] ?? '';
+    const version = xmlAttr(m[1]!, 'Version')?.trim() ?? /<Version>\s*([^<\s][^<]*?)\s*<\/Version>/i.exec(body)?.[1]?.trim() ?? '';
+    deps.set(include, version);
+  }
+  const project = /<Project\b([^>]*)>/i.exec(clean);
+  const sdk = project ? xmlAttr(project[1]!, 'Sdk')?.trim() : undefined;
+  if (sdk) deps.set(sdk, '');
+  for (const m of clean.matchAll(/<Sdk\b([^>]*)\/?>/gi)) {
+    const name = xmlAttr(m[1]!, 'Name')?.trim();
+    if (name) deps.set(name, '');
+  }
+  return deps;
+}
+
+function parsePomXml(content: string): { deps: Map<string, string>; valid: boolean; hasModules: boolean } {
+  const deps = new Map<string, string>();
+  const clean = content.replace(/<!--[\s\S]*?-->/g, '');
+  const valid = /<project\b/i.test(clean);
+  const hasModules = /<modules\b/i.test(clean);
+  if (!valid) return { deps, valid, hasModules };
+  for (const m of clean.matchAll(/<(?:dependency|parent)\b[^>]*>([\s\S]*?)<\/(?:dependency|parent)>/gi)) {
+    const body = m[1]!.replace(/<exclusions\b[^>]*>[\s\S]*?<\/exclusions>/gi, '');
+    const groupId = /<groupId>\s*([^<\s][^<]*?)\s*<\/groupId>/i.exec(body)?.[1]?.trim();
+    const artifactId = /<artifactId>\s*([^<\s][^<]*?)\s*<\/artifactId>/i.exec(body)?.[1]?.trim();
+    if (!groupId || !artifactId) continue;
+    const version = /<version>\s*([^<\s][^<]*?)\s*<\/version>/i.exec(body)?.[1]?.trim() ?? '';
+    deps.set(`${groupId}:${artifactId}`, version);
+  }
+  return { deps, valid, hasModules };
+}
+
+function parseGradle(content: string): Map<string, string> {
+  const deps = new Map<string, string>();
+  const clean = stripComments(content, 'build.gradle');
+  for (const m of clean.matchAll(/['"]([A-Za-z0-9_-]+\.[A-Za-z0-9._-]+:[A-Za-z0-9._-]+)(?::([^'"\s:]+))?['"]/g)) {
+    deps.set(m[1]!, m[2] ?? '');
+  }
+  for (const m of clean.matchAll(/\bgroup\s*:\s*['"]([A-Za-z0-9._-]+)['"]\s*,\s*name\s*:\s*['"]([A-Za-z0-9._-]+)['"](?:\s*,\s*version\s*:\s*['"]([^'"]+)['"])?/g)) {
+    deps.set(`${m[1]}:${m[2]}`, m[3] ?? '');
+  }
+  for (const m of clean.matchAll(/\bid\s*(?:\(\s*|\s+)['"]([A-Za-z0-9_-]+\.[A-Za-z0-9._-]+)['"]\s*\)?(?:\s+version\s+['"]([^'"]+)['"])?/g)) {
+    deps.set(m[1]!, m[2] ?? '');
+  }
+  return deps;
+}
+
+const CARGO_DEP_TABLES = /^(?:(?:dev-|workspace\.)?dependencies|target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-)?dependencies)$/;
+const CARGO_DEP_SUBTABLE = /^(?:(?:dev-|workspace\.)?dependencies|target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dev-)?dependencies)\.("[^"]+"|'[^']+'|[A-Za-z0-9_-]+)$/;
+
+function normalizeCrate(name: string): string {
+  return name.replace(/^["']|["']$/g, '').toLowerCase().replaceAll('_', '-');
+}
+
+function parseCargoToml(content: string): { deps: Map<string, string>; hasWorkspace: boolean; hasPackage: boolean } {
+  const deps = new Map<string, string>();
+  const lines = content.split('\n').map(stripTomlComment);
+  let section = '';
+  let hasWorkspace = false;
+  let hasPackage = false;
+  let subTarget: string | null = null;
+  let subVersion = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const header = /^\[+([^\[\]]+)\]+$/.exec(trimmed);
+    if (header) {
+      section = header[1]!.trim().toLowerCase();
+      if (section === 'workspace' || section.startsWith('workspace.')) hasWorkspace = true;
+      if (section === 'package') hasPackage = true;
+      const sub = CARGO_DEP_SUBTABLE.exec(section);
+      if (sub) {
+        subTarget = normalizeCrate(sub[1]!);
+        subVersion = deps.get(subTarget) ?? '';
+        if (!deps.has(subTarget)) deps.set(subTarget, '');
+      } else {
+        subTarget = null;
+        subVersion = '';
+      }
+      continue;
+    }
+
+    if (subTarget) {
+      const pkg = /^package\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (pkg) {
+        subTarget = normalizeCrate(pkg[1] ?? pkg[2] ?? subTarget);
+        deps.set(subTarget, subVersion);
+        continue;
+      }
+      const ver = /^version\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (ver) {
+        subVersion = ver[1] ?? ver[2] ?? '';
+        deps.set(subTarget, subVersion);
+      }
+      continue;
+    }
+
+    if (!CARGO_DEP_TABLES.test(section)) continue;
+    const kv = /^("[^"]+"|'[^']+'|[A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(trimmed);
+    if (!kv) continue;
+    const rawKey = kv[1]!;
+    const rhs = kv[2]!.trim();
+
+    if (!rawKey.startsWith('"') && !rawKey.startsWith("'") && rawKey.includes('.')) {
+      const [head, fieldName] = rawKey.split('.', 2);
+      const crate = normalizeCrate(head!);
+      if (!deps.has(crate)) deps.set(crate, '');
+      if (fieldName === 'version') {
+        const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        if (str) deps.set(crate, str[1] ?? str[2] ?? '');
+      } else if (fieldName === 'package') {
+        const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+        if (str) deps.set(normalizeCrate(str[1] ?? str[2] ?? ''), deps.get(crate) ?? '');
+      }
+      continue;
+    }
+
+    const crate = normalizeCrate(rawKey);
+    const str = /^(?:"([^"]*)"|'([^']*)')/.exec(rhs);
+    if (str) {
+      deps.set(crate, str[1] ?? str[2] ?? '');
+    } else if (rhs.startsWith('{')) {
+      const rest = [rhs, ...lines.slice(i + 1)].join('\n');
+      const close = findClosing(rest, 0, '{', '}');
+      const body = rest.slice(1, close);
+      const ver = /\bversion\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(body);
+      const pkg = /\bpackage\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(body);
+      const target = pkg ? normalizeCrate(pkg[1] ?? pkg[2] ?? crate) : crate;
+      deps.set(target, ver ? (ver[1] ?? ver[2] ?? '') : '');
+      i += rest.slice(0, close).split('\n').length - 1;
+    }
+  }
+  return { deps, hasWorkspace, hasPackage };
+}
+
 interface Manifest { ecosystem: Ecosystem; language: string; evidence: string[]; deps: Map<string, string>; file: string }
+
+const WORKSPACE_GROUPS = ['apps', 'services', 'packages'] as const;
+const WORKSPACE_PREFIX = /^(?:apps|services|packages)\//;
+
+function workspacePackageDirs(files: readonly string[]): string[] {
+  const byGroup = new Map<string, Set<string>>(WORKSPACE_GROUPS.map((g) => [g, new Set()]));
+  for (const rel of files) {
+    const parts = rel.split('/');
+    if (parts.length < 3) continue;
+    byGroup.get(parts[0]!)?.add(`${parts[0]}/${parts[1]}/`);
+  }
+  const dirs: string[] = [];
+  for (const group of WORKSPACE_GROUPS) dirs.push(...[...byGroup.get(group)!].sort());
+  return dirs;
+}
 
 function readManifests(root: string, files: readonly string[]): { manifests: Manifest[]; errors: string[] } {
   const has = new Set(files);
-  const manifests: Manifest[] = [];
   const errors: string[] = [];
   const read = (rel: string): string | null => {
     const file = openRegular(join(root, rel));
@@ -419,47 +656,149 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
     return null;
   };
 
-  const raw = has.has('package.json') ? read('package.json') : null;
-  if (raw !== null) {
-    const pkg = parseJson(raw);
-    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
-      errors.push('package.json is malformed JSON');
-    } else {
-      const deps = new Map<string, string>();
-      for (const key of ['dependencies', 'devDependencies']) {
-        const block = field(pkg, key);
-        if (block && typeof block === 'object') for (const [name, version] of Object.entries(block)) deps.set(name, String(version));
+  let isWorkspaceRoot = has.has('pnpm-workspace.yaml');
+  let coordinatorRoot = false;
+
+  const readDir = (prefix: string): Manifest[] => {
+    const manifests: Manifest[] = [];
+    const at = (name: string) => `${prefix}${name}`;
+    const isRoot = prefix === '';
+
+    const pkgPath = at('package.json');
+    const raw = has.has(pkgPath) ? read(pkgPath) : null;
+    if (raw !== null) {
+      const pkg = parseJson(raw);
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        errors.push(`${pkgPath} is malformed JSON`);
+      } else {
+        const deps = new Map<string, string>();
+        for (const key of ['dependencies', 'devDependencies']) {
+          const block = field(pkg, key);
+          if (block && typeof block === 'object' && !Array.isArray(block)) {
+            for (const [name, version] of Object.entries(block)) deps.set(name, String(version));
+          }
+        }
+        const tsconfig = at('tsconfig.json');
+        const ts = has.has(tsconfig) || deps.has('typescript');
+        const manifest: Manifest = {
+          ecosystem: 'node',
+          language: ts ? 'TypeScript' : 'JavaScript',
+          evidence: has.has(tsconfig) ? [pkgPath, tsconfig] : [pkgPath],
+          deps,
+          file: pkgPath,
+        };
+        manifests.push(manifest);
+        if (isRoot) {
+          const workspaces = field(pkg, 'workspaces');
+          const hasWorkspaces = Array.isArray(workspaces)
+            || (workspaces !== null && typeof workspaces === 'object' && Array.isArray(field(workspaces, 'packages')));
+          if (hasWorkspaces) isWorkspaceRoot = true;
+          if (isWorkspaceRoot && !ts && !FRAMEWORKS.node.some(([dep]) => matchDep(manifest, dep) !== undefined)) {
+            coordinatorRoot = true;
+          }
+        }
       }
-      const ts = has.has('tsconfig.json') || deps.has('typescript');
-      manifests.push({ ecosystem: 'node', language: ts ? 'TypeScript' : 'JavaScript', evidence: has.has('tsconfig.json') ? ['package.json', 'tsconfig.json'] : ['package.json'], deps, file: 'package.json' });
     }
+
+    const pythonName = ['pyproject.toml', 'requirements.txt', 'Pipfile'].find((f) => has.has(at(f)));
+    const pythonPath = pythonName ? at(pythonName) : null;
+    const pythonText = pythonPath ? read(pythonPath) : null;
+    if (pythonName && pythonPath && pythonText !== null) {
+      manifests.push({ ecosystem: 'python', language: 'Python', evidence: [pythonPath], deps: parsePythonDeps(pythonName, pythonText), file: pythonPath });
+    }
+
+    const gemPath = at('Gemfile');
+    const gemfile = has.has(gemPath) ? read(gemPath) : null;
+    if (gemfile !== null) {
+      const deps = new Map<string, string>();
+      for (const m of gemfile.matchAll(/^\s*gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/gm)) deps.set(m[1]!, m[2] ?? '');
+      manifests.push({ ecosystem: 'ruby', language: 'Ruby', evidence: [gemPath], deps, file: gemPath });
+    }
+
+    const goPath = at('go.mod');
+    const goMod = has.has(goPath) ? read(goPath) : null;
+    if (goMod !== null) {
+      manifests.push({ ecosystem: 'go', language: 'Go', evidence: [goPath], deps: parseGoMod(goMod), file: goPath });
+    }
+
+    const csprojs = isRoot
+      ? files.filter((f) => f.endsWith('.csproj') && f.split('/').length <= 3 && !(WORKSPACE_PREFIX.test(f) && f.split('/').length >= 3))
+      : files.filter((f) => f.startsWith(prefix) && f.endsWith('.csproj') && f.slice(prefix.length).split('/').length <= 3);
+    for (const csproj of csprojs) {
+      const text = read(csproj);
+      if (text !== null) {
+        manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps: parseCsproj(text), file: csproj });
+      }
+    }
+
+    const pomPath = at('pom.xml');
+    const pom = has.has(pomPath) ? read(pomPath) : null;
+    if (pom !== null) {
+      const parsed = parsePomXml(pom);
+      if (!parsed.valid) {
+        errors.push(`${pomPath} is malformed XML`);
+      } else {
+        if (isRoot && parsed.hasModules) isWorkspaceRoot = true;
+        manifests.push({ ecosystem: 'java', language: 'Java', evidence: [pomPath], deps: parsed.deps, file: pomPath });
+      }
+    }
+
+    const gradleName = ['build.gradle.kts', 'build.gradle'].find((f) => has.has(at(f)));
+    const gradlePath = gradleName ? at(gradleName) : null;
+    const gradleText = gradlePath ? read(gradlePath) : null;
+    if (gradlePath && gradleText !== null) {
+      manifests.push({ ecosystem: 'java', language: 'Java', evidence: [gradlePath], deps: parseGradle(gradleText), file: gradlePath });
+    }
+
+    const composerPath = at('composer.json');
+    const composer = has.has(composerPath) ? read(composerPath) : null;
+    if (composer !== null) {
+      const pkg = parseJson(composer);
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        errors.push(`${composerPath} is malformed JSON`);
+      } else {
+        const deps = new Map<string, string>();
+        for (const key of ['require', 'require-dev']) {
+          const block = field(pkg, key);
+          if (block && typeof block === 'object' && !Array.isArray(block)) {
+            for (const [name, version] of Object.entries(block)) deps.set(name.toLowerCase(), String(version));
+          }
+        }
+        manifests.push({ ecosystem: 'php', language: 'PHP', evidence: [composerPath], deps, file: composerPath });
+      }
+    }
+
+    const cargoPath = at('Cargo.toml');
+    const cargo = has.has(cargoPath) ? read(cargoPath) : null;
+    if (cargo !== null) {
+      const parsed = parseCargoToml(cargo);
+      if (isRoot && parsed.hasWorkspace) {
+        isWorkspaceRoot = true;
+        if (!parsed.hasPackage) coordinatorRoot = true;
+      }
+      manifests.push({ ecosystem: 'rust', language: 'Rust', evidence: [cargoPath], deps: parsed.deps, file: cargoPath });
+    }
+
+    const first = manifests[0];
+    if (manifests.length > 1 && first?.ecosystem === 'node' && !FRAMEWORKS.node.some(([dep]) => matchDep(first, dep))) {
+      // Frontend build tooling beside a recognized backend is not the primary app.
+      const backend = manifests.findIndex((m) => m !== first && FRAMEWORKS[m.ecosystem].some(([dep]) => matchDep(m, dep)));
+      if (backend > 0) manifests.unshift(...manifests.splice(backend, 1));
+    }
+    return manifests;
+  };
+
+  const rootManifests = readDir('');
+  const inspectWorkspaces = isWorkspaceRoot || (rootManifests.length === 0 && errors.length === 0);
+  if (!inspectWorkspaces) return { manifests: rootManifests, errors };
+
+  const workspaceManifests: Manifest[] = [];
+  for (const dir of workspacePackageDirs(files)) {
+    workspaceManifests.push(...readDir(dir));
   }
-  const python = ['pyproject.toml', 'requirements.txt', 'Pipfile'].find((f) => has.has(f));
-  const pythonText = python ? read(python) : null;
-  if (python && pythonText !== null) {
-    manifests.push({ ecosystem: 'python', language: 'Python', evidence: [python], deps: parsePythonDeps(python, pythonText), file: python });
-  }
-  const gemfile = has.has('Gemfile') ? read('Gemfile') : null;
-  if (gemfile !== null) {
-    const deps = new Map<string, string>();
-    for (const m of gemfile.matchAll(/^\s*gem\s+['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?/gm)) deps.set(m[1]!, m[2] ?? '');
-    manifests.push({ ecosystem: 'ruby', language: 'Ruby', evidence: ['Gemfile'], deps, file: 'Gemfile' });
-  }
-  const goMod = has.has('go.mod') ? read('go.mod') : null;
-  if (goMod !== null) {
-    const deps = new Map<string, string>();
-    for (const m of goMod.matchAll(/^\s*(?:require\s+)?([a-z0-9.-]+\.[a-z]+\/[^\s]+)\s+(v[^\s]+)/gm)) deps.set(m[1]!, m[2]!);
-    manifests.push({ ecosystem: 'go', language: 'Go', evidence: ['go.mod'], deps, file: 'go.mod' });
-  }
-  const csproj = files.find((f) => f.endsWith('.csproj') && f.split('/').length <= 3);
-  const text = csproj ? read(csproj) : null;
-  if (csproj && text !== null) {
-    const deps = new Map<string, string>();
-    for (const m of text.matchAll(/<PackageReference\s+Include="([^"]+)"(?:\s+Version="([^"]+)")?/g)) deps.set(m[1]!, m[2] ?? '');
-    const sdk = /<Project\s+Sdk="([^"]+)"/.exec(text)?.[1];
-    if (sdk) deps.set(sdk, '');
-    manifests.push({ ecosystem: 'csharp', language: 'C#', evidence: [csproj], deps, file: csproj });
-  }
+  const manifests = coordinatorRoot && rootManifests.length === 1 && workspaceManifests.length > 0
+    ? [...workspaceManifests, ...rootManifests]
+    : [...rootManifests, ...workspaceManifests];
   return { manifests, errors };
 }
 
@@ -469,11 +808,33 @@ const SDK_PACKAGES: Record<Ecosystem, string[]> = {
   ruby: ['straddle'],
   go: ['github.com/straddle-build/straddle-go', 'github.com/straddleio/straddle-go'],
   csharp: ['Straddle'],
+  java: [],
+  php: [],
+  rust: [],
 };
+
+function matchDep(m: Manifest, matcher: string | RegExp): [string, string] | undefined {
+  if (matcher instanceof RegExp) {
+    for (const entry of m.deps) if (matcher.test(entry[0])) return entry;
+    return undefined;
+  }
+  if (m.ecosystem === 'go') {
+    for (const entry of m.deps) if (entry[0].replace(/\/v(?:[2-9]|[1-9]\d+)$/, '') === matcher) return entry;
+    return undefined;
+  }
+  if (m.ecosystem === 'csharp') {
+    const lower = matcher.toLowerCase();
+    for (const entry of m.deps) if (entry[0].toLowerCase() === lower) return entry;
+    return undefined;
+  }
+  const ver = m.deps.get(matcher);
+  return ver !== undefined ? [matcher, ver] : undefined;
+}
 
 export function discover(root: string, exclude: readonly string[]): RepoFacts {
   const scan = walk(root, exclude);
   const { manifests, errors } = readManifests(root, scan.files);
+  if (scan.rootError) errors.unshift(scan.rootError);
   const primary = manifests[0];
   const unknown: Detected = { value: 'unknown', evidence: [] };
 
@@ -481,10 +842,17 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   let straddleSdk: StraddleSdk | null = null;
   const providers = new Set<string>();
   for (const m of manifests) {
-    const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => m.deps.has(dep));
+    const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
-    const sdk = SDK_PACKAGES[m.ecosystem].find((p) => m.deps.has(p));
-    if (sdk && !straddleSdk) straddleSdk = { package: sdk, version: m.deps.get(sdk) ?? '', manifest: m.file };
+    if (!straddleSdk) {
+      for (const p of SDK_PACKAGES[m.ecosystem]) {
+        const found = matchDep(m, p);
+        if (found) {
+          straddleSdk = { package: found[0], version: found[1], manifest: m.file };
+          break;
+        }
+      }
+    }
     for (const dep of m.deps.keys()) {
       const provider = PROVIDERS.find(([re]) => re.test(dep));
       if (provider) providers.add(provider[1]);
