@@ -7,6 +7,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, DOCS_MCP_URL } from '../src/clients.ts';
+import { PROVIDER_NAMES, providerReference } from '../src/discovery.ts';
 import { PLAN_LABELS, RECORDED_IDS } from '../src/journey.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
@@ -232,5 +233,15 @@ test('RECORDED_IDS match the files, headings, and table columns in the Integrate
     for (const expected of [nameCol, 'ID', originCol]) {
       assert.ok(cols.includes(expected), `${source.step} "${heading}" table is missing column "${expected}" (found: ${cols.join(', ')})`);
     }
+  }
+});
+
+test('every provider in PROVIDER_NAMES maps to an existing straddle-migrate provider reference guide', () => {
+  assert.ok(PROVIDER_NAMES.length > 0);
+  for (const provider of PROVIDER_NAMES) {
+    const rel = `straddle-migrate/${providerReference(provider)}`;
+    const doc = skillFile(rel);
+    assert.ok(doc.startsWith('# '), `${rel} should start with a markdown heading`);
+    assert.ok(doc.includes('## Find it'), `${rel} should include a ## Find it section`);
   }
 });

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { discover, snapshot, changedFiles } from '../src/discovery.ts';
+import { MAX_PROVIDER_FILES, PROVIDER_LABEL, PROVIDER_NAMES, discover, snapshot, changedFiles } from '../src/discovery.ts';
 import { programSkills } from '../src/programs.ts';
 import { nextRepo, tempDir, writeFiles } from './helpers.ts';
 
@@ -864,4 +864,204 @@ test('never follows symlinked workspace manifests in monorepos', () => {
   assert.equal(facts.framework.value, 'unknown');
   assert.deepEqual(facts.providers, []);
   assert.deepEqual(facts.excluded, [{ path: 'apps/web/package.json', reason: 'symlink escapes the repository' }]);
+});
+
+test('detects provider manifests, SDK packages, and live integration-point files across all five providers', () => {
+  const cases: Array<{
+    provider: (typeof PROVIDER_NAMES)[number];
+    label: string;
+    files: Record<string, string>;
+    expectedManifests: string[];
+    expectedPackages: string[];
+    expectedFiles: string[];
+  }> = [
+    {
+      provider: 'stripe',
+      label: 'Stripe',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { '@stripe/stripe-js': '^4.0.0', stripe: '17.0.0' } }),
+        'src/checkout.ts': "import Stripe from 'stripe';\nconst intent = await stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+        'src/webhooks.ts': "const event = stripe.webhooks.constructEvent(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);\n",
+        'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n',
+      },
+      expectedManifests: ['package.json'],
+      expectedPackages: ['@stripe/stripe-js', 'stripe'],
+      expectedFiles: ['src/checkout.ts', 'src/webhooks.ts'],
+    },
+    {
+      provider: 'plaid',
+      label: 'Plaid',
+      files: {
+        'requirements.txt': 'plaid-python==25.0.0\n',
+        'app/transfers.py': 'from plaid.api import plaid_api\nclient.transfer_create(req)\n',
+        'app/utils.py': 'def ok():\n    return True\n',
+      },
+      expectedManifests: ['requirements.txt'],
+      expectedPackages: ['plaid-python'],
+      expectedFiles: ['app/transfers.py'],
+    },
+    {
+      provider: 'dwolla',
+      label: 'Dwolla',
+      files: {
+        'composer.json': JSON.stringify({ require: { 'dwolla/dwolla-php': '^1.0' } }),
+        'src/DwollaClient.php': "<?php\n$url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+        'src/Health.php': "<?php\necho 'ok';\n",
+      },
+      expectedManifests: ['composer.json'],
+      expectedPackages: ['dwolla/dwolla-php'],
+      expectedFiles: ['src/DwollaClient.php'],
+    },
+    {
+      provider: 'modern-treasury',
+      label: 'Modern Treasury',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { 'modern-treasury': '^2.0.0' } }),
+        'src/payouts.ts': "import ModernTreasury from 'modern-treasury';\nconst client = new ModernTreasury();\nawait client.paymentOrders.create({ originating_account_id: 'a' });\n",
+        'src/unrelated.ts': 'export const version = 1;\n',
+      },
+      expectedManifests: ['package.json'],
+      expectedPackages: ['modern-treasury'],
+      expectedFiles: ['src/payouts.ts'],
+    },
+    {
+      provider: 'moov',
+      label: 'Moov',
+      files: {
+        'requirements.txt': 'moovio_sdk==0.5.0\n',
+        'app/moov_pay.py': "import moovio_sdk\nrail = 'ach-debit-collect'\n",
+        'app/other.py': 'x = 42\n',
+      },
+      expectedManifests: ['requirements.txt'],
+      expectedPackages: ['moovio_sdk'],
+      expectedFiles: ['app/moov_pay.py'],
+    },
+  ];
+
+  for (const c of cases) {
+    assert.equal(PROVIDER_LABEL[c.provider], c.label);
+    const repo = tempDir(`provider-${c.provider}`);
+    writeFiles(repo, c.files);
+    const facts = discover(repo, []);
+    assert.deepEqual(facts.providers, [c.provider]);
+    assert.deepEqual(facts.providerDetails, [{
+      name: c.provider,
+      manifests: c.expectedManifests,
+      packages: c.expectedPackages,
+      files: c.expectedFiles,
+    }]);
+  }
+
+  // Additional SDK package names from straddle-migrate/references/providers/*.md across ecosystems.
+  const extraSdkCases: Array<[string, Record<string, string>, string, string]> = [
+    ['Dwolla.Client', { 'Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Dwolla.Client" Version="5.1.0" /></ItemGroup></Project>' }, 'dwolla', 'Dwolla.Client'],
+    ['moovio-sdk', { 'pyproject.toml': '[project]\ndependencies = ["moovio-sdk>=0.4"]\n' }, 'moov', 'moovio-sdk'],
+    ['moov_ruby', { Gemfile: "gem 'moov_ruby', '~> 0.2'\n" }, 'moov', 'moov_ruby'],
+    ['Moov.Sdk', { 'Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Moov.Sdk" Version="1.0.0" /></ItemGroup></Project>' }, 'moov', 'Moov.Sdk'],
+    ['moov/moov-php', { 'composer.json': JSON.stringify({ require: { 'moov/moov-php': '^0.3' } }) }, 'moov', 'moov/moov-php'],
+  ];
+  for (const [label, files, expectedProvider, expectedPackage] of extraSdkCases) {
+    const repo = tempDir(`extra-sdk-${expectedProvider}`);
+    writeFiles(repo, files);
+    const facts = discover(repo, []);
+    assert.deepEqual(facts.providers, [expectedProvider], label);
+    assert.deepEqual(facts.providerDetails.map((d) => d.packages), [[expectedPackage]], label);
+  }
+});
+
+test('keeps providerDetails synchronized with providers for Plaid Link-only and multi-provider repos, and respects privacy, comment, test-file, symlink, size, and count bounds', () => {
+  // Plaid Link-only omits plaid from both providers and providerDetails.
+  const linkOnly = tempDir('plaid-link-details');
+  writeFiles(linkOnly, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0', plaid: '29.0.0' } }),
+    'src/link.ts': 'await plaid.linkTokenCreate({ products: ["auth"] });\nawait plaid.itemPublicTokenExchange({ public_token });\n',
+  });
+  const linkFacts = discover(linkOnly, []);
+  assert.deepEqual(linkFacts.providers, []);
+  assert.deepEqual(linkFacts.providerDetails, []);
+  assert.deepEqual(linkFacts.bankLink, { source: 'plaid', processorTokens: false });
+
+  // Multi-provider repo separates evidence per provider and ignores comments, tests, .env, excluded paths, symlinks, and >5MB files.
+  const outside = tempDir('provider-symlink-outside');
+  writeFiles(outside, { 'leaked.ts': "import Stripe from 'stripe';\nstripe.paymentIntents.create({});\n" });
+  const repo = tempDir('provider-boundaries');
+  const oversized = `import Stripe from 'stripe';\n// ${'x'.repeat(5 * 1024 * 1024 + 64)}\n`;
+  const manyStripeFiles: Record<string, string> = {};
+  for (let i = 1; i <= MAX_PROVIDER_FILES + 5; i++) {
+    manyStripeFiles[`src/stripe-${String(i).padStart(2, '0')}.ts`] = "const kind = 'us_bank_account';\n";
+  }
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { stripe: '17.0.0', '@moovio/sdk': '1.0.0' } }),
+    ...manyStripeFiles,
+    'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+    'src/commented-only.ts': "// import Stripe from 'stripe';\n/* stripe.paymentIntents.create({}) */\nexport const ok = true;\n",
+    'src/payments.test.ts': "import Stripe from 'stripe';\nstripe.paymentIntents.create({});\n",
+    'tests/moov.test.ts': "import { Moov } from '@moovio/sdk';\n",
+    'src/private/secret-stripe.ts': "import Stripe from 'stripe';\n",
+    '.env': 'STRIPE_SECRET_KEY=sk_test_123\n',
+    'src/oversized.ts': oversized,
+  });
+  symlinkSync(join(outside, 'leaked.ts'), join(repo, 'src/symlinked.ts'));
+
+  const facts = discover(repo, ['src/private/**']);
+  assert.deepEqual(facts.providers, ['moov', 'stripe']);
+  const moov = facts.providerDetails.find((d) => d.name === 'moov')!;
+  const stripe = facts.providerDetails.find((d) => d.name === 'stripe')!;
+  assert.deepEqual(moov.files, ['src/moov.ts']);
+  assert.equal(stripe.files.length, MAX_PROVIDER_FILES);
+  assert.equal(stripe.files[0], 'src/stripe-01.ts');
+  assert.equal(stripe.files.at(-1), `src/stripe-${String(MAX_PROVIDER_FILES).padStart(2, '0')}.ts`);
+  assert.ok(!stripe.files.includes('src/commented-only.ts'));
+  assert.ok(!stripe.files.includes('src/payments.test.ts'));
+  assert.ok(!stripe.files.includes('src/private/secret-stripe.ts'));
+  assert.ok(!stripe.files.includes('src/symlinked.ts'));
+  assert.ok(!stripe.files.includes('src/oversized.ts'));
+  // Unreadable source file in a declared provider repo is skipped cleanly without failing discovery.
+  const unreadableStripe = tempDir('stripe-unreadable-src');
+  writeFiles(unreadableStripe, {
+    'package.json': JSON.stringify({ dependencies: { stripe: '17.0.0' } }),
+    'src/ok.ts': "import Stripe from 'stripe';\n",
+    'src/locked.ts': "import Stripe from 'stripe';\n",
+  });
+  chmodSync(join(unreadableStripe, 'src/locked.ts'), 0o000);
+  try {
+    const unreadableFacts = discover(unreadableStripe, []);
+    assert.deepEqual(unreadableFacts.providers, ['stripe']);
+    assert.deepEqual(unreadableFacts.providerDetails[0]?.files, ['src/ok.ts']);
+  } finally {
+    chmodSync(join(unreadableStripe, 'src/locked.ts'), 0o644);
+  }
+
+  // Plaid keeps conservative comment classification for Migrate while excluding comment-only files from integration points.
+  const plaidCommented = tempDir('plaid-commented-transfer');
+  writeFiles(plaidCommented, {
+    'package.json': JSON.stringify({ dependencies: { plaid: '29.0.0' } }),
+    'src/link.ts': 'await plaid.linkTokenCreate({ products: ["auth"] });\n',
+    'src/notes.ts': '// await plaid.transferCreate({ access_token, account_id })\nexport const ok = true;\n',
+  });
+  const plaidFacts = discover(plaidCommented, []);
+  assert.deepEqual(plaidFacts.providers, ['plaid']);
+  assert.deepEqual(plaidFacts.bankLink, { source: 'plaid', processorTokens: false });
+  assert.deepEqual(plaidFacts.providerDetails, [{
+    name: 'plaid',
+    manifests: ['package.json'],
+    packages: ['plaid'],
+    files: ['src/link.ts'],
+  }]);
+
+  // No declared provider opens zero source files (an unreadable source file produces no error or provider).
+  const noProvider = tempDir('no-provider-unreadable-src');
+  writeFiles(noProvider, {
+    'package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'src/secret.ts': "import Stripe from 'stripe';\n",
+  });
+  chmodSync(join(noProvider, 'src/secret.ts'), 0o000);
+  try {
+    const clean = discover(noProvider, []);
+    assert.deepEqual(clean.providers, []);
+    assert.deepEqual(clean.providerDetails, []);
+    assert.deepEqual(clean.errors, []);
+  } finally {
+    chmodSync(join(noProvider, 'src/secret.ts'), 0o644);
+  }
 });
