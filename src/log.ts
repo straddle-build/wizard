@@ -183,21 +183,49 @@ function redactAuthSchemes(text: string): string {
   return out + text.slice(copied);
 }
 
-const SECRETS: [RegExp, string][] = [
+type RedactRule = [RegExp, string | ((match: string) => string)];
+
+const UUID_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GIT_SHA1 = /^[0-9a-f]{40}$/;
+// Non-secret Straddle resource IDs stay readable; secret prefixes (`sk_`, `pk_`, `rk_`, `whsec_`, `paykey_`) are excluded.
+const SAFE_STRADDLE_ID = /^(?:acc|chg|pay|payout|cus|cust|org|evt|req|rep|lba|fe|fnd|cap|brg|lnk|bnk|rev)_[A-Za-z0-9-]+$/;
+const DATE_FRAGMENT = /\d{4}-\d{2}-\d{2}/;
+const KEBAB_WORDS = /(?:^|-)[a-z]{2,}(?:-[a-z]{2,}){2,}(?:-|$)/;
+
+function redactLongToken(token: string): string {
+  const eq = token.indexOf('=');
+  const value = eq > 0 && eq < token.length - 2 ? token.slice(eq + 1) : token;
+  if (value.length < 32 || !/\d/.test(value) || !/[A-Za-z]/.test(value)) return token;
+  if (UUID_TOKEN.test(value) || GIT_SHA1.test(value) || SAFE_STRADDLE_ID.test(value)) return token;
+  if (value.includes('-')) {
+    if (DATE_FRAGMENT.test(value) || KEBAB_WORDS.test(value)) return token;
+    const mixedCase = /[A-Z]/.test(value) && /[a-z]/.test(value);
+    if (!mixedCase && !value.includes('_')) return token;
+  }
+  return '[redacted]';
+}
+
+const SECRETS: RedactRule[] = [
+  [/\b([A-Za-z][A-Za-z0-9+.-]{1,31}:\/\/)[^/\s"'`<>\\:]*:[^/\s"'`<>\\@]+@/g, '$1[redacted]@'],
   [/\b(?:sk|pk|rk|whsec)_[A-Za-z0-9_-]{6,}/g, '[redacted]'],
   [/\bpk\d+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, '[redacted]'],
 ];
-const AFTER_NAMED: [RegExp, string][] = [
+const AFTER_NAMED: RedactRule[] = [
+  [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,24}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g, '[redacted]'],
   [/(?<![\w.:/-])\d{3}-\d{2}-\d{4}(?![\w/-])/g, '[redacted]'],
+  [/(?<![\w.:/-])\d{2}-\d{7}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])(?:\+?1[-. \t]?)?(?:\(\d{3}\)[-. \t]?|\d{3}[-. \t])\d{3}[-. \t]\d{4}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])\+[1-9]\d{9,14}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])\+[1-9]\d{0,2}(?:[-. \t]\(?\d{1,5}\)?){2,5}(?![\w:/-]|[.,]\d)/g, (m) => { const n = m.replace(/\D/g, '').length; return n >= 10 && n <= 15 ? '[redacted]' : m; }],
   [/(?<![\w.:/-])\d{8,17}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '[redacted]'],
-  [/(?<![\w+=])(?=[\w+=]*\d)(?=[\w+=]*[A-Za-z])[A-Za-z0-9+_=]{32,}/g, '[redacted]'],
+  [/(?<![\w+=-])[A-Za-z0-9+_=-]{32,}(?![\w+=-])/g, redactLongToken],
   [/\b[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)[^\\/<>:"|?*\x00-\x1f]+/gi, '~'],
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
 ];
 
 export function redact(raw: string): string {
-  const apply = (s: string, rules: [RegExp, string][]) => rules.reduce((t, [pattern, to]) => t.replace(pattern, to), s);
+  const apply = (s: string, rules: readonly RedactRule[]) => rules.reduce((t, [pattern, to]) => (typeof to === 'string' ? t.replace(pattern, to) : t.replace(pattern, to)), s);
   return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
 }
 

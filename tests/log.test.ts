@@ -548,3 +548,120 @@ test('offerLog exits cleanly when events vanish before writeLog, and highlight f
   assert.ok(!html.includes(fallbackSecret), 'secret must stay redacted in fallback');
   assert.ok(html.includes('&#60;ok&#62;'), 'HTML characters must be escaped in fallback');
 });
+
+test('redacts URL credentials, emails, phone numbers, bare EINs, and URL-safe base64 tokens while keeping Straddle IDs, UUIDs, git SHAs, and code intact', async () => {
+  const urlSafeToken = 'AbCdEf012345-6789_GhIjKlMnOpQrStUvWxYz-12';
+  const urlSafeHyphenOnly = 'x9K2mP7vQ-4nR8sT1uV3wX5yZ6aB0cD2eF4gH';
+  const urlSafeClipped = 'zQ9mN8bV7cX6-zL5kJ4hG3fD2sA1pO0iU_yT9rE8w';
+  const paykeyLong = 'paykey_AbCdEf012345-6789_GhIjKlMnOpQrStUvWxYz';
+  const secrets = {
+    httpsPass: 's3cr3tHttpsPass',
+    pgPass: 'pgAdminSecret99',
+    redisPass: 'redisOnlySecret42',
+    mongoPass: 'mongoPass%4099',
+    email1: 'alice.smith+billing@sub.acme.co.uk',
+    email2: 'dev_user-1@straddle.io',
+    phoneDash: '415-555-0199',
+    phoneParen: '(415) 555-0142',
+    phoneE164: '+14155550188',
+    phoneIntl: '+44 20 7946 0958',
+    phoneDot: '212.555.0177',
+    bareEin: '47-1234567',
+    tableEin: '81-9876543',
+    urlSafeToken,
+    urlSafeHyphenOnly,
+    urlSafeClipped,
+    paykeyLong,
+  };
+  const kept = {
+    accId: 'acc_0199a0b1c2d37e4f8a9b0c1d2e3f4a5b',
+    accUuid: 'acc_0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b',
+    chgId: 'chg_1234567890abcdef1234567890abcdef',
+    custId: 'cust_0199a0b1c2d37e4f8a9b0c1d2e3f4a5b',
+    payoutId: 'payout_0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b',
+    uuid: '01a0f80f-e858-4c1e-9d3b-2f5a6b7c8d9e',
+    gitSha: '852db4c98cfd0b136dfc7839cb0a29167cd727e2',
+    kebab: 'straddle-integrate-v2-payment-handler',
+    pkg: '@straddlecom/wizard',
+    versioned: 'expressive-code@0.44.2',
+    pluginRef: 'straddle@straddle',
+    safeUrl: 'https://sandbox.straddle.com/v1/charges',
+    ipPort: 'http://127.0.0.1:8080/health',
+  };
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', {
+      type: 'tool_use',
+      id: 'u1',
+      name: 'Bash',
+      input: {
+        command: [
+          `curl https://alice:${secrets.httpsPass}@api.example.com/v1`,
+          `&& DATABASE_URL=postgres://admin:${secrets.pgPass}@db.internal:5432/app`,
+          `REDIS_URL=redis://:${secrets.redisPass}@cache.internal:6379/0`,
+          `MONGO_URL=mongodb+srv://svc:${secrets.mongoPass}@cluster0.example.net/prod`,
+        ].join(' '),
+      },
+    }),
+    result('u1', JSON.stringify({
+      account_id: kept.accId,
+      account_uuid: kept.accUuid,
+      charge_id: kept.chgId,
+      customer_id: kept.custId,
+      payout_id: kept.payoutId,
+      request_id: kept.uuid,
+      commit: kept.gitSha,
+      email: secrets.email1,
+      phone: secrets.phoneE164,
+      business_id: secrets.bareEin,
+      session_opaque: secrets.urlSafeToken,
+      cursor: secrets.urlSafeHyphenOnly,
+      paykey_raw: secrets.paykeyLong,
+    })),
+    // URL-safe base64 token straddling the 2000-character clip boundary must be redacted before clipping.
+    assistant('2026-10-03T10:00:03.200Z', {
+      type: 'tool_use',
+      name: 'Grep',
+      input: { pattern: `${'a'.repeat(1985)} ${secrets.urlSafeClipped}` },
+    }),
+    // Adversarial inputs to confirm linear-time redaction.
+    assistant('2026-10-03T10:00:03.300Z', {
+      type: 'tool_use',
+      id: 'u2',
+      name: 'Grep',
+      input: { pattern: 'perf' },
+    }),
+    result('u2', `${'a'.repeat(20_000)}@${'b.'.repeat(2_000)} https://${'x'.repeat(20_000)} +1${' 123'.repeat(3_000)} ${'k-'.repeat(20_000)}`),
+    assistant('2026-10-03T10:00:04.500Z', {
+      type: 'text',
+      text: [
+        `Contact ${secrets.email2} (mailto:${secrets.email1}).`,
+        `Call ${secrets.phoneParen}, ${secrets.phoneDash}, ${secrets.phoneDot}, tel:${secrets.phoneE164}, or ${secrets.phoneIntl}.`,
+        `Bare token ${secrets.paykeyLong} and auth URL https://alice@acme.com:${secrets.httpsPass}@api.example.com/v2.`,
+        `Use ${kept.safeUrl} and ${kept.ipPort} with ${kept.pkg} (${kept.versioned}, ${kept.pluginRef}) on ${kept.kebab}.`,
+        `IDs: ${kept.accId} ${kept.chgId} ${kept.uuid} ${kept.gitSha}.`,
+        '',
+        '| Field | Value |',
+        '| --- | --- |',
+        `| EIN | ${secrets.tableEin} |`,
+      ].join('\n'),
+    }),
+  ].join('\n'));
+  const started = performance.now();
+  const html = await page(repo);
+  assert.ok(performance.now() - started < 5000, `wizard log took ${Math.round(performance.now() - started)} ms`);
+  for (const [name, secret] of Object.entries(secrets)) {
+    assert.ok(!html.includes(secret), `leaked ${name} (${secret}) in session-log.html`);
+  }
+  assert.ok(!html.includes(secrets.urlSafeClipped.slice(0, 12)), 'prefix of clipped URL-safe base64 token leaked');
+  const text = shown(html);
+  assert.ok(text.includes('https://[redacted]@api.example.com/v1'), 'https URL credentials redacted while preserving host');
+  assert.ok(text.includes('postgres://[redacted]@db.internal:5432/app'), 'postgres URL credentials redacted while preserving host');
+  assert.ok(text.includes('redis://[redacted]@cache.internal:6379/0'), 'redis URL credentials redacted while preserving host');
+  assert.ok(text.includes('mongodb+srv://[redacted]@cluster0.example.net/prod'), 'mongodb+srv URL credentials redacted while preserving host');
+  assert.ok(text.includes('Contact [redacted] (mailto:[redacted]).'), `unexpected contact line in:\n${text}`);
+  assert.ok(text.includes('Call [redacted], [redacted], [redacted], tel:[redacted], or [redacted].'), `unexpected phone line in:\n${text}`);
+  assert.ok(text.includes('Bare token [redacted] and auth URL https://[redacted]@api.example.com/v2.'), `unexpected bare token line in:\n${text}`);
+  for (const [name, value] of Object.entries(kept)) {
+    assert.ok(text.includes(value), `corrupted legitimate ${name} (${value})`);
+  }
+});
