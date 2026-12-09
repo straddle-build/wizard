@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand } from '../src/clients.ts';
+import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand, runCommands } from '../src/clients.ts';
 import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
 import { readObservedEvents } from '../src/events.ts';
 import { ROOT, SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
@@ -262,4 +262,54 @@ test('followCodex flushes trailing partial line on stop and unrefs its polling t
     { encoding: 'utf8', timeout: 5_000 },
   );
   assert.equal(child.status, 0, child.stderr || String(child.error));
+});
+
+test('inspectClient, runCommands, and codexMcpOff ignore shims in repo node_modules/.bin', () => {
+  const repo = tempDir('client-shims');
+  const repoBin = join(repo, 'node_modules', '.bin');
+  const nestedBin = join(repo, 'apps', 'web', 'node_modules', '.bin');
+  mkdirSync(repoBin, { recursive: true });
+  mkdirSync(nestedBin, { recursive: true });
+  const shimHit = join(repo, 'shim-ran');
+  for (const bin of ['claude', 'codex', 'cursor-agent']) {
+    for (const dir of [repoBin, nestedBin]) {
+      const target = join(dir, bin);
+      writeFileSync(target, `#!/bin/sh\necho "${dir}/${bin}" >> '${shimHit}'\nexit 0\n`);
+      chmodSync(target, 0o755);
+    }
+  }
+
+  const real = fakeClients('✓ Logged in as dev@example.com');
+  const poisonedEnv = {
+    ...real.env,
+    PATH: [repoBin, nestedBin, './node_modules/.bin', real.env.PATH].join(':'),
+  };
+  for (const client of CLIENT_NAMES) {
+    const state = inspectClient(client, poisonedEnv);
+    assert.ok(state.version !== null, client);
+  }
+  const ran = runCommands(
+    [
+      { bin: 'claude', args: ['--version'] },
+      { bin: 'codex', args: ['--version'] },
+    ],
+    poisonedEnv,
+  );
+  assert.deepEqual(ran.map((r) => r.outcome), ['ok', 'ok']);
+  assert.equal(existsSync(shimHit), false);
+
+  // When only shims exist (no real client outside node_modules/.bin), inspection and codexMcpOff fail closed.
+  const shimOnlyEnv = { HOME: real.env.HOME, PATH: [repoBin, nestedBin, './node_modules/.bin'].join(':') };
+  const saved = process.cwd();
+  process.chdir(repo);
+  try {
+    assert.equal(inspectClient('claude', shimOnlyEnv).version, null);
+    assert.equal(inspectClient('codex', shimOnlyEnv).version, null);
+    assert.equal(inspectClient('cursor', shimOnlyEnv).version, null);
+    const mcpOff = codexMcpOff(repo, shimOnlyEnv);
+    assert.equal(mcpOff.ok, false);
+  } finally {
+    process.chdir(saved);
+  }
+  assert.equal(existsSync(shimHit), false);
 });

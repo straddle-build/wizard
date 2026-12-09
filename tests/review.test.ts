@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { discover } from '../src/discovery.ts';
 import { findBundle } from '../src/journey.ts';
-import { codeHash, ensureBaseline, parseReport, runRef, saveReport, writeReviewScope } from '../src/review.ts';
+import { codeHash, currentBaseline, ensureBaseline, parseReport, runRef, saveReport, writeReviewScope } from '../src/review.ts';
 import { followCodex } from '../src/codex.ts';
 import { SKILLS_SOURCE, tempDir } from './helpers.ts';
 
@@ -328,4 +328,34 @@ test('payment review applies normalized --exclude globs with trailing /, leading
   assert.ok(first.ok, JSON.stringify(first));
   const stored = execFileSync('git', ['ls-tree', '-r', '--name-only', first.baseline.snapshot], { cwd: repo, encoding: 'utf8' }).trim().split('\n');
   assert.deepEqual(stored, ['src/app.ts']);
+});
+
+test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git shims in repo node_modules/.bin', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-git-shim');
+  const repoBin = join(repo, 'node_modules', '.bin');
+  const nestedBin = join(repo, 'packages', 'api', 'node_modules', '.bin');
+  mkdirSync(repoBin, { recursive: true });
+  mkdirSync(nestedBin, { recursive: true });
+  const shimHit = join(repo, 'git-shim-ran');
+  for (const dir of [repoBin, nestedBin]) {
+    const target = join(dir, 'git');
+    writeFileSync(target, `#!/bin/sh\necho "${dir}/git $*" >> '${shimHit}'\nexit 42\n`);
+    chmodSync(target, 0o755);
+  }
+  const poisonedEnv = { ...env, PATH: [repoBin, nestedBin, './node_modules/.bin', env.PATH ?? ''].join(':') };
+  const run = '6f1c2a3b-0000-4000-8000-000000000014';
+
+  const first = ensureBaseline(repo, run, check.bundle, poisonedEnv, [], true);
+  assert.ok(first.ok, JSON.stringify(first));
+  assert.ok(currentBaseline(repo, run, poisonedEnv) !== null);
+
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 2;\n');
+  const hash = codeHash(repo, check.bundle, first.baseline.snapshot, poisonedEnv, []);
+  assert.ok(hash.ok, JSON.stringify(hash));
+  const scopeDir = join(repo, '.straddle-wizard', 'runs', run, 'review-scope');
+  const scope = writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', poisonedEnv, [], scopeDir);
+  assert.ok(scope.ok && scope.hash === hash.hash, JSON.stringify(scope));
+  assert.equal(existsSync(shimHit), false);
 });

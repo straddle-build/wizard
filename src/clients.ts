@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { matchesBundle, type Bundle } from './bundle.ts';
+import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 
 export type ClientName = 'claude' | 'codex' | 'cursor';
@@ -45,7 +46,10 @@ export function displayCommand(command: Command): string {
 
 // `stdout` is what callers parse; `out` adds stderr, which clients use for warnings, and is only for showing or matching messages.
 function native(bin: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; stdout: string; out: string } {
-  const r = spawnSync(bin, args, { env, encoding: 'utf8', timeout: NATIVE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+  const safe = safeSubprocessEnv(env);
+  const resolved = resolveExecutable(bin, safe);
+  if (!resolved) return { status: null, stdout: '', out: `spawnSync ${bin} ENOENT` };
+  const r = spawnSync(resolved, args, { env: safe, encoding: 'utf8', timeout: NATIVE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error) return { status: null, stdout: '', out: r.error.message };
   return { status: r.status, stdout: r.stdout.trim(), out: `${r.stdout}${r.stderr}`.trim() };
 }
@@ -387,8 +391,11 @@ export function reviewCommand(req: { client: ClientName; repo: string; settingsP
 // straddle-api and straddle-docs) has no config entry to merge into, and Codex rejects an override without a transport,
 // so each entry restates the listed `url` or `command`. The developer's config files are only read.
 export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; config: string[] } | { ok: false; reason: string } {
+  const safe = safeSubprocessEnv(env, { cwd: repo });
+  const codex = resolveExecutable('codex', safe, { cwd: repo });
+  if (!codex) return { ok: false, reason: "Codex couldn't list its MCP servers, so I can't turn them off for the review" };
   const list = (config: string[]) => {
-    const r = spawnSync('codex', [...config, 'mcp', 'list', '--json'], { cwd: repo, env, encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync(codex, [...config, 'mcp', 'list', '--json'], { cwd: repo, env: safe, encoding: 'utf8', timeout: 30_000 });
     const servers = r.status === 0 ? parseJson(r.stdout) : undefined;
     return Array.isArray(servers) ? servers.map((s) => {
       const transport = field(s, 'transport');

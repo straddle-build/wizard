@@ -15,6 +15,7 @@ import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { changedFiles, discover, readRepoFile, snapshot, type RepoFacts, type Snapshot } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantText, verifyChecklist, type Rollout } from './events.ts';
+import { resolveExecutable } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
@@ -726,10 +727,13 @@ function processTree(root: number): number[] {
 }
 
 function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, onChild?: (child: ChildProcess) => void): Promise<ClientExit> {
+  // Resolve outside repo-local node_modules/.bin while keeping the developer's full env for project commands.
+  const bin = resolveExecutable(command.bin, env, { cwd });
+  if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT` });
   const { promise, resolve } = Promise.withResolvers<ClientExit>();
   const forward = (signal: NodeJS.Signals) => child.kill(signal);
   active.clientRunning = true;
-  const child = spawn(command.bin, command.args, { cwd, env, stdio: 'inherit' });
+  const child = spawn(bin, command.args, { cwd, env, stdio: 'inherit' });
   onChild?.(child);
   process.on('SIGTERM', forward);
   process.on('SIGHUP', forward);
@@ -782,7 +786,7 @@ function recordBaseline(io: Prompter, receipt: Receipt, skills: readonly SkillNa
 }
 
 function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv): boolean {
-  const baseline = currentBaseline(receipt.repo, receipt.runId);
+  const baseline = currentBaseline(receipt.repo, receipt.runId, env);
   const report = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
   const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
   if (!baseline || report.kind !== 'read' || plan.kind !== 'read') return false;
@@ -798,7 +802,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const { repo } = receipt;
   const client = receipt.client!;
   const label = CLIENT_LABEL[client];
-  const baseline = currentBaseline(repo, receipt.runId);
+  const baseline = currentBaseline(repo, receipt.runId, opts.env);
   if (!baseline) return { ok: false, reason: "this run has no baseline from its first session, so the review can't tell its changes apart" };
   const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
   mkdirSync(runDir, { recursive: true });
