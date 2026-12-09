@@ -454,3 +454,82 @@ test('parses single-line PEP 621 dependencies arrays and Poetry versions in pypr
   assert.deepEqual(poetryFacts.straddleSdk, { package: 'straddle', version: '^1.0.4', manifest: 'pyproject.toml' });
   assert.deepEqual(poetryFacts.providers, ['plaid']);
 });
+
+test('skips .direnv, .pnpm-store, .yarn, and env virtualenvs with a regular pyvenv.cfg without skipping plain env directories', () => {
+  const repo = tempDir('skipped-caches-and-venv');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    '.direnv/flake-profile/file.txt': 'x',
+    '.pnpm-store/v3/files/pkg.tgz': 'x',
+    '.yarn/cache/pkg.zip': 'x',
+    'env/pyvenv.cfg': 'home = /usr/bin\n',
+    'env/lib/python3.12/site-packages/mod.py': 'x = 1\n',
+    'src/env/config.ts': 'export const ok = true;\n',
+  });
+
+  const facts = discover(repo, []);
+  const snap = snapshot(repo, []);
+
+  assert.equal(facts.files, 2);
+  assert.deepEqual(Object.keys(snap.hashes).sort(), ['package.json', 'src/env/config.ts']);
+  assert.deepEqual(facts.excluded, []);
+
+  // A symlinked pyvenv.cfg must never be followed to hide an env/ directory.
+  const symlinkVenv = tempDir('symlink-pyvenv');
+  const outside = tempDir('outside-pyvenv');
+  writeFiles(outside, { 'pyvenv.cfg': 'home = /usr/bin\n' });
+  writeFiles(symlinkVenv, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'env/app.ts': 'export const visible = true;\n',
+  });
+  symlinkSync(join(outside, 'pyvenv.cfg'), join(symlinkVenv, 'env/pyvenv.cfg'));
+
+  const symlinkFacts = discover(symlinkVenv, []);
+  const symlinkSnap = snapshot(symlinkVenv, []);
+  assert.ok('env/app.ts' in symlinkSnap.hashes);
+  assert.deepEqual(symlinkFacts.excluded, [{ path: 'env/pyvenv.cfg', reason: 'symlink escapes the repository' }]);
+});
+
+test('missing, non-directory, and unreadable repository paths fail safely in discover() and snapshot()', () => {
+  const missing = join(tempDir('missing-parent'), 'does-not-exist');
+  const missingFacts = discover(missing, []);
+  const missingSnap = snapshot(missing, []);
+
+  assert.equal(missingFacts.language.value, 'unknown');
+  assert.equal(missingFacts.framework.value, 'unknown');
+  assert.equal(missingFacts.files, 0);
+  assert.deepEqual(missingFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+  assert.equal(missingFacts.errors.length, 1);
+  assert.match(missingFacts.errors[0]!, /does not exist/);
+  assert.deepEqual(missingSnap.hashes, {});
+  assert.deepEqual(missingSnap.limits, ['not readable, so not compared: .']);
+
+  const fileRepo = join(tempDir('file-repo-parent'), 'not-a-dir.txt');
+  writeFiles(join(fileRepo, '..'), { 'not-a-dir.txt': 'hello' });
+  const fileFacts = discover(fileRepo, []);
+  const fileSnap = snapshot(fileRepo, []);
+  assert.equal(fileFacts.language.value, 'unknown');
+  assert.deepEqual(fileFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+  assert.equal(fileFacts.errors.length, 1);
+  assert.match(fileFacts.errors[0]!, /not a directory/);
+  assert.deepEqual(fileSnap.limits, ['not readable, so not compared: .']);
+
+  const locked = tempDir('locked-root');
+  writeFiles(locked, { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }), 'nested/package.json': '{}' });
+  chmodSync(locked, 0o000);
+  try {
+    for (const target of [locked, join(locked, 'nested')]) {
+      const lockedFacts = discover(target, []);
+      const lockedSnap = snapshot(target, []);
+      assert.equal(lockedFacts.language.value, 'unknown');
+      assert.equal(lockedFacts.framework.value, 'unknown');
+      assert.deepEqual(lockedFacts.excluded, [{ path: '.', reason: 'unreadable' }]);
+      assert.equal(lockedFacts.errors.length, 1);
+      assert.match(lockedFacts.errors[0]!, /permission denied/);
+      assert.deepEqual(lockedSnap.hashes, {});
+      assert.deepEqual(lockedSnap.limits, ['not readable, so not compared: .']);
+    }
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+});

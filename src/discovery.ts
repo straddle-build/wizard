@@ -12,6 +12,7 @@ const MAX_HASH_BYTES = 5 * 1024 * 1024;
 const SKIPPED_DIRS: Record<string, true> = {
   '.git': true, node_modules: true, '.straddle-wizard': true, dist: true, build: true, '.next': true, vendor: true, target: true,
   '.venv': true, venv: true, __pycache__: true, bin: true, obj: true, coverage: true, '.turbo': true, '.cache': true,
+  '.direnv': true, '.pnpm-store': true, '.yarn': true,
 };
 
 export type ExclusionReason =
@@ -57,16 +58,46 @@ function globToRegExp(glob: string): RegExp {
 }
 
 // `hidden`: excluded directories, and symlinks that may lead to one or to source, whose contents the walk never saw.
-interface Walk { files: string[]; excluded: Exclusion[]; hidden: string[]; truncated: boolean }
+interface Walk { files: string[]; excluded: Exclusion[]; hidden: string[]; truncated: boolean; rootError?: string }
+
+function isPythonVenvDir(abs: string): boolean {
+  try {
+    return lstatSync(join(abs, 'pyvenv.cfg')).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function rootAccessError(repo: string, err: unknown): string {
+  const code = err !== null && typeof err === 'object' && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+  if (code === 'ENOENT') return `I couldn't read ${repo}: path does not exist`;
+  if (code === 'EACCES' || code === 'EPERM') return `I couldn't read ${repo}: permission denied`;
+  if (code === 'ENOTDIR') return `I couldn't read ${repo}: not a directory`;
+  return `I couldn't read ${repo}`;
+}
 
 function walk(repo: string, exclude: readonly string[]): Walk {
-  const root = realpathSync(repo);
-  const configured = exclude.map(globToRegExp);
   const result: Walk = { files: [], excluded: [], hidden: [], truncated: false };
+  let root: string;
+  try {
+    root = realpathSync(repo);
+  } catch (err) {
+    result.excluded.push({ path: '.', reason: 'unreadable' });
+    result.rootError = rootAccessError(repo, err);
+    return result;
+  }
+  const configured = exclude.map(globToRegExp);
   const visit = (dir: string, depth: number) => {
     let names: string[];
     // A directory that cannot be listed, or an entry that disappears while it is walked, is skipped and named.
-    try { names = readdirSync(dir).sort(); } catch { result.excluded.push({ path: relative(root, dir).split(sep).join('/') || '.', reason: 'unreadable' }); return; }
+    try {
+      names = readdirSync(dir).sort();
+    } catch (err) {
+      const rel = relative(root, dir).split(sep).join('/') || '.';
+      result.excluded.push({ path: rel, reason: 'unreadable' });
+      if (depth === 0) result.rootError = rootAccessError(repo, err);
+      return;
+    }
     const subdirs: string[] = [];
     for (const name of names) {
       if (result.files.length >= MAX_FILES) { result.truncated = true; return; }
@@ -74,7 +105,7 @@ function walk(repo: string, exclude: readonly string[]): Walk {
       const rel = relative(root, abs).split(sep).join('/');
       let info;
       try { info = lstatSync(abs); } catch { result.excluded.push({ path: rel, reason: 'unreadable' }); continue; }
-      if (info.isDirectory() && Object.hasOwn(SKIPPED_DIRS, name)) continue;
+      if (info.isDirectory() && (Object.hasOwn(SKIPPED_DIRS, name) || (name === 'env' && isPythonVenvDir(abs)))) continue;
       if (info.isSymbolicLink()) {
         let target: string | null = null;
         try { target = realpathSync(abs); } catch { target = null; }
@@ -474,6 +505,7 @@ const SDK_PACKAGES: Record<Ecosystem, string[]> = {
 export function discover(root: string, exclude: readonly string[]): RepoFacts {
   const scan = walk(root, exclude);
   const { manifests, errors } = readManifests(root, scan.files);
+  if (scan.rootError) errors.unshift(scan.rootError);
   const primary = manifests[0];
   const unknown: Detected = { value: 'unknown', evidence: [] };
 
