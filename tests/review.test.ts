@@ -330,7 +330,7 @@ test('payment review applies normalized --exclude globs with trailing /, leading
   assert.deepEqual(stored, ['src/app.ts']);
 });
 
-test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git shims in repo node_modules/.bin', () => {
+test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git and bash shims in repo node_modules/.bin', () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok, check.ok ? '' : check.reason);
   const { repo, env } = gitRepo('review-git-shim');
@@ -338,11 +338,13 @@ test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git shims
   const nestedBin = join(repo, 'packages', 'api', 'node_modules', '.bin');
   mkdirSync(repoBin, { recursive: true });
   mkdirSync(nestedBin, { recursive: true });
-  const shimHit = join(repo, 'git-shim-ran');
+  const shimHit = join(repo, 'review-shim-ran');
   for (const dir of [repoBin, nestedBin]) {
-    const target = join(dir, 'git');
-    writeFileSync(target, `#!/bin/sh\necho "${dir}/git $*" >> '${shimHit}'\nexit 42\n`);
-    chmodSync(target, 0o755);
+    for (const bin of ['git', 'bash']) {
+      const target = join(dir, bin);
+      writeFileSync(target, `#!/bin/sh\necho "${dir}/${bin}" >> '${shimHit}'\nexit 42\n`);
+      chmodSync(target, 0o755);
+    }
   }
   const poisonedEnv = { ...env, PATH: [repoBin, nestedBin, './node_modules/.bin', env.PATH ?? ''].join(':') };
   const run = '6f1c2a3b-0000-4000-8000-000000000014';

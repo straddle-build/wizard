@@ -6,8 +6,6 @@ export interface ExecPathOptions {
   platform?: NodeJS.Platform;
 }
 
-const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC';
-
 function envKey(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
   if (platform !== 'win32') return Object.hasOwn(env, name) ? name : undefined;
   const target = name.toUpperCase();
@@ -26,29 +24,16 @@ function hasNodeModulesBin(dir: string, platform: NodeJS.Platform): boolean {
 
 function resolvePathEntry(rawEntry: string, cwd: string, platform: NodeJS.Platform): string | null {
   const unquoted = platform === 'win32' && rawEntry.startsWith('"') && rawEntry.endsWith('"') ? rawEntry.slice(1, -1) : rawEntry;
-  if (!unquoted.trim() || unquoted === '.' || unquoted === './' || (platform === 'win32' && unquoted === '.\\')) {
-    return null;
-  }
-  if (platform !== 'win32') {
-    return posix.isAbsolute(unquoted) ? posix.normalize(unquoted) : posix.resolve(cwd, unquoted);
-  }
-  if (/^[A-Za-z]:[/\\]/.test(unquoted) || unquoted.startsWith('\\\\') || unquoted.startsWith('//') || unquoted.includes('\\')) {
-    return win32.normalize(unquoted);
-  }
-  if (unquoted.startsWith('/')) return posix.normalize(unquoted);
-  if (cwd.startsWith('/')) return posix.resolve(cwd, unquoted.replace(/\\/g, '/'));
-  return win32.resolve(cwd, unquoted);
-}
-
-function isUnsafePathEntry(rawEntry: string, cwd: string, platform: NodeJS.Platform): boolean {
-  const resolved = resolvePathEntry(rawEntry, cwd, platform);
-  if (resolved === null) return true;
-  if (hasNodeModulesBin(resolved, platform)) return true;
+  if (!unquoted.trim()) return null;
+  const paths = platform === 'win32' && !cwd.startsWith('/') ? win32 : posix;
+  const entry = paths === posix && platform === 'win32' ? unquoted.replace(/\\/g, '/') : unquoted;
+  const resolved = paths.resolve(cwd, entry);
+  if (!paths.relative(cwd, resolved) || hasNodeModulesBin(resolved, platform)) return null;
   try {
-    return hasNodeModulesBin(realpathSync(resolved), platform);
-  } catch {
-    return false;
-  }
+    const real = realpathSync(resolved);
+    if (!paths.relative(cwd, real) || hasNodeModulesBin(real, platform)) return null;
+  } catch { /* PATH may contain directories that don't exist. */ }
+  return resolved;
 }
 
 // Strips repo-local node_modules/.bin and CWD entries from PATH and disables Windows' implicit CWD exe lookup.
@@ -57,7 +42,7 @@ export function safeSubprocessEnv(env: NodeJS.ProcessEnv, opts: ExecPathOptions 
   const cwd = opts.cwd ?? process.cwd();
   const out: NodeJS.ProcessEnv = { ...env };
   const delimiter = platform === 'win32' ? win32.delimiter : posix.delimiter;
-  const clean = (value: string) => value.split(delimiter).filter((entry) => !isUnsafePathEntry(entry, cwd, platform)).join(delimiter);
+  const clean = (value: string) => value.split(delimiter).map((entry) => resolvePathEntry(entry, cwd, platform)).filter(Boolean).join(delimiter);
 
   if (platform !== 'win32') {
     if (typeof out.PATH === 'string') out.PATH = clean(out.PATH);
@@ -89,18 +74,11 @@ function isPosixExecutable(candidate: string): boolean {
   }
 }
 
-function windowsCandidates(bin: string, env: NodeJS.ProcessEnv): string[] {
-  const key = envKey(env, 'PATHEXT', 'win32');
-  const raw = (key ? env[key] : undefined) || DEFAULT_PATHEXT;
-  const exts = raw
-    .split(';')
-    .map((ext) => ext.trim())
-    .filter(Boolean)
-    .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`));
-  const effective = exts.length ? exts : ['.COM', '.EXE', '.BAT', '.CMD'];
-  const lowerBin = bin.toLowerCase();
-  if (effective.some((ext) => lowerBin.endsWith(ext.toLowerCase()))) return [bin];
-  return [...(win32.extname(bin) ? [bin] : []), ...effective.map((ext) => `${bin}${ext}`)];
+function windowsCandidates(bin: string): string[] {
+  // Shell-less Windows spawn searches native executables, not PATHEXT shell associations.
+  const ext = win32.extname(bin).toLowerCase();
+  if (ext) return ext === '.com' || ext === '.exe' ? [bin] : [];
+  return [`${bin}.com`, `${bin}.exe`];
 }
 
 export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv, opts: ExecPathOptions = {}): string | null {
@@ -123,7 +101,7 @@ export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv, opts: Exe
     return null;
   }
 
-  const candidates = windowsCandidates(bin, safe);
+  const candidates = windowsCandidates(bin);
   for (const dir of dirs) {
     let entries: string[];
     try {

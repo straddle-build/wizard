@@ -15,7 +15,7 @@ import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { changedFiles, discover, readRepoFile, snapshot, type RepoFacts, type Snapshot } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantText, verifyChecklist, type Rollout } from './events.ts';
-import { resolveExecutable } from './exec-path.ts';
+import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
@@ -715,7 +715,10 @@ interface ClientExit { code: number | null; signal: string | null; error: string
 // descendant that already left the tree (a double-forked daemon) isn't found. Without `ps`, the process alone.
 function processTree(root: number): number[] {
   let out = '';
-  try { out = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }); } catch { return [root]; }
+  const env = safeSubprocessEnv(process.env);
+  const ps = resolveExecutable('ps', env);
+  if (!ps) return [root];
+  try { out = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env }); } catch { return [root]; }
   const children = new Map<number, number[]>();
   for (const line of out.trim().split('\n')) {
     const [pid, ppid] = line.trim().split(/\s+/).map(Number);
@@ -732,8 +735,13 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
   if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT` });
   const { promise, resolve } = Promise.withResolvers<ClientExit>();
   const forward = (signal: NodeJS.Signals) => child.kill(signal);
+  let child: ChildProcess;
+  try {
+    child = spawn(bin, command.args, { cwd, env, stdio: 'inherit' });
+  } catch (error) {
+    return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error) });
+  }
   active.clientRunning = true;
-  const child = spawn(bin, command.args, { cwd, env, stdio: 'inherit' });
   onChild?.(child);
   process.on('SIGTERM', forward);
   process.on('SIGHUP', forward);

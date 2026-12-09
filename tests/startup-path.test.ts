@@ -65,6 +65,9 @@ test('safeSubprocessEnv strips repo, nested, ancestor, relative, empty, and syml
       PATH: [
         '',
         '.',
+        './.',
+        './/',
+        repo,
         './node_modules/.bin',
         '../../node_modules/.bin',
         `${repoBin}/`,
@@ -81,6 +84,8 @@ test('safeSubprocessEnv strips repo, nested, ancestor, relative, empty, and syml
 
   assert.equal(safe.PATH, [bundledStraddleBin, realBin, '/usr/bin'].join(':'));
   assert.equal(safe.NoDefaultCurrentDirectoryInExePath, undefined);
+  writeFileSync(join(realBin, 'tool'), '', { mode: 0o755 });
+  assert.equal(resolveExecutable('tool', { PATH: '../../real-bin' }, { cwd: repo, platform: 'linux' }), join(realBin, 'tool'));
 });
 
 test('safeSubprocessEnv and resolveExecutable handle Windows Path, PATHEXT, and NoDefaultCurrentDirectoryInExePath', () => {
@@ -92,6 +97,7 @@ test('safeSubprocessEnv and resolveExecutable handle Windows Path, PATHEXT, and 
         '.\\node_modules\\.bin',
         '"C:\\monorepo\\apps\\web\\node_modules\\.bin"',
         '.',
+        '.\\.',
         '',
         'C:\\Tools',
       ].join(';'),
@@ -107,6 +113,10 @@ test('safeSubprocessEnv and resolveExecutable handle Windows Path, PATHEXT, and 
   const repo = join(root, 'repo');
   const shimDir = join(repo, 'node_modules', '.bin');
   const realDir = join(root, 'tools');
+  const npmDir = join(root, 'npm');
+  mkdirSync(npmDir);
+  writeFileSync(join(npmDir, 'codex.bat'), '');
+  writeFileSync(join(npmDir, 'codex.cmd'), '');
   mkdirSync(shimDir, { recursive: true });
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(shimDir, 'codex.exe'), 'shim');
@@ -114,10 +124,10 @@ test('safeSubprocessEnv and resolveExecutable handle Windows Path, PATHEXT, and 
   writeFileSync(join(realDir, 'codex.exe'), 'exe');
   writeFileSync(join(realDir, 'claude.cmd'), 'claude-cmd');
 
-  const lookupEnv = { Path: [shimDir, realDir].join(';'), PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+  const lookupEnv = { Path: [shimDir, npmDir, realDir].join(';'), PATHEXT: '.CMD;.BAT;.COM;.EXE' };
   assert.equal(resolveExecutable('codex', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'codex.exe'));
-  assert.equal(resolveExecutable('claude', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'claude.cmd'));
-  assert.equal(resolveExecutable('claude.cmd', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'claude.cmd'));
+  assert.equal(resolveExecutable('claude', lookupEnv, { cwd: repo, platform: 'win32' }), null);
+  assert.equal(resolveExecutable('claude.cmd', lookupEnv, { cwd: repo, platform: 'win32' }), null);
   assert.equal(resolveExecutable('claude', { Path: shimDir }, { cwd: repo, platform: 'win32' }), null);
 });
 
