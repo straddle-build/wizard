@@ -815,6 +815,7 @@ function checkoutReview(repo: string, env: NodeJS.ProcessEnv, baseRef: string) {
   const output = [BEGIN, cleanReviewReport(head.hash).trimEnd(), END, handoff('clean')].join('\n');
   writeFileSync(join(bin, 'claude'), `#!/usr/bin/env node
 const fs = require('node:fs');
+if (process.env.LAUNCH_MARKER) fs.writeFileSync(process.env.LAUNCH_MARKER, '');
 if (process.env.REWRITE_EOL) fs.writeFileSync('data', fs.readFileSync('data', 'utf8').replaceAll('\\r\\n', '\\n'));
 console.log(${JSON.stringify(output)});`, { mode: 0o755 });
   return (extra: NodeJS.ProcessEnv = {}) => runStandaloneReview({
@@ -881,17 +882,23 @@ test('standalone review verifies hydrated LFS content against the committed poin
   assert.match((await run()).reason ?? '', /asset differs from HEAD/);
 });
 
-test('standalone review permits missing sparse entries but checks their content if present', async () => {
+test('standalone review permits missing unchanged sparse files but requires changed files on disk', async () => {
   const { repo, env } = gitRepo('checkout-sparse');
   const baseRef = gitCommitAll(repo, env, 'base');
   const file = join(repo, 'data');
   writeFileSync(file, 'committed\n');
   gitCommitAll(repo, env, 'feature');
-  execFileSync('git', ['update-index', '--skip-worktree', 'data'], { cwd: repo, env });
-  rmSync(file);
+  execFileSync('git', ['update-index', '--skip-worktree', 'src/app.ts', 'data'], { cwd: repo, env });
+  rmSync(join(repo, 'src/app.ts'));
   const run = checkoutReview(repo, env, baseRef);
   const clean = await run();
   assert.equal(clean.status, 'clean', clean.reason);
+  rmSync(file);
+  const marker = join(tempDir('sparse-agent'), 'launched');
+  const refused = await run({ LAUNCH_MARKER: marker });
+  assert.equal(refused.exitCode, 1);
+  assert.match(refused.reason ?? '', /data is missing from the sparse checkout/);
+  assert.equal(existsSync(marker), false);
   writeFileSync(file, 'modified\n');
   assert.match((await run()).reason ?? '', /data differs from HEAD/);
 });

@@ -813,6 +813,7 @@ function worktreeDigest(
   repo: string,
   headEntries: ReadonlyMap<string, KeptTreeEntry>,
   deleted: ReadonlySet<string>,
+  changed: ReadonlySet<string>,
   excludeMatchers: readonly RegExp[],
   env: NodeJS.ProcessEnv,
 ): { ok: true; digest: string } | { ok: false; reason: string } {
@@ -852,6 +853,7 @@ function worktreeDigest(
       } catch (error) {
         if (['ENOENT', 'ENOTDIR'].includes(String(field(error, 'code')))) {
           if (entry && !sparse.has(rel)) return mismatch;
+          if (entry && changed.has(rel)) return { ok: false, reason: `${rel} is missing from the sparse checkout; include it before reviewing` };
           hasher.update(`absent\0${rel}\0`);
           continue;
         }
@@ -1115,8 +1117,10 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
 
   const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
   const headEntries = new Map(scope.headEntries.map((entry) => [entry.rel, entry]));
-  const deleted = new Set(scope.changes.filter((c) => c.kind === 'deleted').map((c) => c.path));
-  const beforeWorktree = worktreeDigest(repo, headEntries, deleted, excludeMatchers, env);
+  const deleted = new Set<string>();
+  const changed = new Set<string>();
+  for (const change of scope.changes) (change.kind === 'deleted' ? deleted : changed).add(change.path);
+  const beforeWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
   if (!beforeWorktree.ok) {
     return reviewErrorResult({ repo, baseRef, ci, client }, beforeWorktree.reason, scope);
   }
@@ -1174,7 +1178,7 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
   }
 
   const afterTree = diffHeadTreeHash(repo, exclude, env);
-  const afterWorktree = worktreeDigest(repo, headEntries, deleted, excludeMatchers, env);
+  const afterWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
   if (
     !afterTree.ok
     || afterTree.headCommit !== scope.headCommit
