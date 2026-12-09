@@ -14,7 +14,7 @@ import {
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { changedFiles, discover, readRepoFile, snapshot, type RepoFacts, type Snapshot } from './discovery.ts';
-import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantText, verifyChecklist, type Rollout } from './events.ts';
+import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
@@ -876,7 +876,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   if (cancelled) return { ok: false, reason: 'you cancelled the payment review', stopped: true };
   if (exit.error) return { ok: false, reason: `${label} couldn't start: ${exit.error}` };
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const report = parseReport(rollout ? rollout.text.join('\n') : transcripts.map(transcriptAssistantText).join('\n'));
+  const report = parseReport(rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages));
   if (!report.ok) return { ok: false, reason: report.reason };
   const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, receipt.exclude);
   if (!after.ok || after.hash !== before.hash) return { ok: false, reason: 'the code changed while the payment review ran' };
@@ -939,7 +939,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let before!: Snapshot;
   let eventsFile!: string;
   let chatsBefore: Map<string, string> | null = null;
-  let priorCursorTextLength = 0;
+  let priorCursorMessages = 0;
   let exit!: ClientExit;
   let rollout: Rollout | undefined;
   try {
@@ -994,7 +994,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, previous?.sessionId ?? null) : null;
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
-    if (priorChat) priorCursorTextLength = transcriptAssistantText(priorChat).length;
+    if (priorChat) priorCursorMessages = transcriptAssistantMessages(priorChat).length;
     const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
     exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
     rollout = follower?.stop();
@@ -1009,8 +1009,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const chat = chatsBefore ? cursorChat(opts.env, repo, previous?.sessionId ?? null, chatsBefore) : null;
   session.sessionId = rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
   const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const assistantText = rollout ? rollout.text.join('\n') : transcripts.map(transcriptAssistantText).join('\n');
-  session.checklist = verifyChecklist(assistantText);
+  const messages = rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages);
+  session.checklist = verifyChecklist(messages.join('\n'));
   const after = snapshot(repo, receipt.exclude);
   session.changedFiles = changedFiles(before, after);
   session.evidenceLimits = [...new Set([...before.limits, ...after.limits])];
@@ -1020,7 +1020,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
   for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit before the plan existed: ${e.path}`);
-  const markers = chat?.transcript ? parseMarkers(assistantText.slice(priorCursorTextLength)) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
+  const markers = chat?.transcript ? messages.slice(priorCursorMessages).flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
     .map((skill) => {
       const last = markers.findLast((m) => m.skill === skill && m.kind !== 'progress');

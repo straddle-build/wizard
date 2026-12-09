@@ -8,19 +8,64 @@ import { followCodex } from '../src/codex.ts';
 import { STEP_FILES, appendEvents, newRollout, parseMarkers, readObservedEvents, rolloutEvents, stepEntries, transcriptMarkers, verifyChecklist, type ObservedEvent } from '../src/events.ts';
 import { ROOT, tempDir } from './helpers.ts';
 
-test('parses model-reported markers, including ones inside code fences, and ignores malformed ones', () => {
+test('parses standalone model-reported markers and ignores malformed or fenced ones', () => {
   const text = [
     'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}',
     '```text',
     'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"plan at straddle-integration-plan.md"}',
+    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"quoted example"}',
+    'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"02-sources"}',
     '```',
     'STRADDLE_ABORT {not json}',
     'mention of STRADDLE_HANDOFF {"skill":"x"} mid-line is not a marker',
+    'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"real handoff"}',
   ].join('\n');
 
   assert.deepEqual(parseMarkers(text), [
     { kind: 'progress', skill: 'straddle-plan', step: '01-decisions' },
-    { kind: 'handoff', skill: 'straddle-plan', status: 'draft', report: 'plan at straddle-integration-plan.md' },
+    { kind: 'handoff', skill: 'straddle-plan', status: 'draft', report: 'real handoff' },
+  ]);
+});
+
+test('parseMarkers respects indented fences, matching closers, info strings, unclosed fences, and CRLF', () => {
+  // Tilde fences, 3-space indentation, longer/mismatched closers, trailing whitespace vs info string on close.
+  const fenced = [
+    '   ~~~markdown',
+    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"in 3-space tilde"}',
+    '```',
+    'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft"}',
+    '~~~ not-a-close',
+    'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}',
+    '   ~~~~  \t ',
+    'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"02-sources"}',
+    '````ts',
+    '```',
+    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"3 backticks cannot close 4-backtick fence"}',
+    '    ````',
+    '```inline```',
+    'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"approved"}',
+    '~~~`backtick-in-tilde-info',
+    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"inside tilde fence whose info has backtick"}',
+    '~~~',
+    '```text',
+    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"inside unclosed fence"}',
+  ].join('\r\n');
+
+  assert.deepEqual(parseMarkers(fenced), [
+    { kind: 'progress', skill: 'straddle-plan', step: '02-sources' },
+    { kind: 'handoff', skill: 'straddle-plan', status: 'approved' },
+  ]);
+
+  // Fences nested in lists suppress their contents, including indented markers.
+  const fourSpacesAndLongerClose = [
+    '    ```text',
+    '    STRADDLE_PROGRESS {"skill":"straddle-setup","step":"01-begin"}',
+    '\t````',
+    'STRADDLE_ABORT {"skill":"straddle-setup","reason":"after longer close"}',
+  ].join('\n');
+
+  assert.deepEqual(parseMarkers(fourSpacesAndLongerClose), [
+    { kind: 'abort', skill: 'straddle-setup', reason: 'after longer close' },
   ]);
 });
 

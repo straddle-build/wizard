@@ -31,9 +31,30 @@ const MARKER = /^STRADDLE_(PROGRESS|ABORT|HANDOFF) (\{.*\})\s*$/;
 // A skill step file named in a tool call, such as `cat <bundle>/skills/straddle-integrate/steps/06-review.md`.
 export const STEP_FILES = /[\\/]+skills[\\/]+(straddle-[a-z-]+)[\\/]+steps[\\/]+(\d{2}-[a-z0-9-]+)\.md\b/g;
 
+// Create one scanner per assistant message: a fence never continues into a later reply.
+export function outsideFence(): (line: string) => boolean {
+  let fence = '';
+  return (line) => {
+    const match = /^(`{3,}|~{3,})(.*)$/.exec(line.trimStart());
+    if (!match) return !fence;
+    const mark = match[1]!;
+    const info = match[2]!;
+    if (fence) {
+      if (mark[0] === fence[0] && mark.length >= fence.length && /^[ \t]*$/.test(info)) fence = '';
+    } else {
+      // Backticks in the info string distinguish inline code like ```x``` from an opening fence.
+      if (mark[0] === '`' && info.includes('`')) return true;
+      fence = mark;
+    }
+    return false;
+  };
+}
+
 export function parseMarkers(output: string): ReportedMarker[] {
   const markers: ReportedMarker[] = [];
-  for (const line of output.split('\n')) {
+  const outside = outsideFence();
+  for (const line of output.split(/\r?\n/)) {
+    if (!outside(line)) continue;
     const match = MARKER.exec(line.trim());
     if (!match) continue;
     const body = parseJson(match[2]!);
@@ -155,9 +176,8 @@ function transcriptEntries(path: string): unknown[] {
   return readFileSync(path, 'utf8').split('\n').map((line) => parseJson(line)).filter((entry) => field(entry, 'type') === 'assistant');
 }
 
-// Assistant text from a Claude Code session transcript (JSONL). Only used to find marker and checklist lines.
-export function transcriptAssistantText(path: string): string {
-  return transcriptEntries(path).map(assistantText).join('\n');
+export function transcriptAssistantMessages(path: string): string[] {
+  return transcriptEntries(path).map(assistantText);
 }
 
 // The markers in a Claude Code transcript, keyed by transcript entry.

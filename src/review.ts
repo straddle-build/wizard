@@ -3,6 +3,7 @@ import { constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { globPattern } from './discovery.ts';
+import { outsideFence } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { WIZARD_DIR } from './receipt.ts';
@@ -185,31 +186,45 @@ const delimiter = (re: RegExp, line: string, file: boolean) => {
 // The review's printed report, by the contract's Report transport rule: the last complete BEGIN and END pair in the
 // review session's assistant text that a later STRADDLE_HANDOFF for the skill matches by status. Anything else is
 // rejected, and a rejected or missing block is an incomplete review.
-export function parseReport(assistantText: string): ParsedReport {
-  const lines = assistantText.split('\n').map((l) => l.replace(/\r$/, ''));
-  const begins = lines.flatMap((l, i) => (delimiter(BEGIN, l, true) ? [i] : []));
-  if (!begins.length) return { ok: false, reason: 'the review printed no report' };
-  const start = begins.at(-1)!;
-  const endAt = lines.findIndex((l, i) => i > start && delimiter(END, l, false));
+export function parseReport(assistantText: string | readonly string[]): ParsedReport {
+  const lines: string[] = [];
+  let start = -1;
+  let endAt = -1;
+  let nested = false;
+  let handoff: string | undefined;
+  for (const message of typeof assistantText === 'string' ? [assistantText] : assistantText) {
+    const outside = outsideFence();
+    for (const line of message.split(/\r?\n/)) {
+      const i = lines.push(line) - 1;
+      if (!outside(line)) continue;
+      if (delimiter(BEGIN, line, true)) {
+        nested = start >= 0 && endAt < 0;
+        start = i;
+        endAt = -1;
+        handoff = undefined;
+      } else if (start >= 0 && endAt < 0 && delimiter(END, line, false)) {
+        endAt = i;
+      } else if (endAt >= 0) {
+        const match = HANDOFF.exec(line.trim());
+        if (!match) continue;
+        const marker = parseJson(match[1]!);
+        if (text(field(marker, 'skill')) === REVIEW_SKILL) handoff = text(field(marker, 'status'));
+      }
+    }
+  }
+  if (start < 0) return { ok: false, reason: 'the review printed no report' };
   if (endAt < 0) return { ok: false, reason: 'the report has no end line' };
   const body = lines.slice(start + 1, endAt);
   const payload = body.join('\n') + '\n';
   if (Buffer.byteLength(payload) > REPORT_LIMIT) return { ok: false, reason: 'the report is over 64 KiB' };
   if (body[0] !== '# Straddle payment review') return { ok: false, reason: 'the report has no "# Straddle payment review" heading' };
   const statusLine = body.find((l) => l.startsWith('Status: '));
-  // An earlier BEGIN with no END before this one: this block opened inside another.
-  const previous = begins.at(-2);
-  if (previous !== undefined && !lines.slice(previous + 1, start).some((l) => delimiter(END, l, false))) return { ok: false, reason: 'a second report begins inside the report' };
+  if (nested) return { ok: false, reason: 'a second report begins inside the report' };
   const status = /^Status: (clean|findings|incomplete \(.+\))$/.exec(statusLine ?? '');
   const plan = body.map((l) => /^Plan hash: ([0-9a-f]{64}|none|unknown)$/.exec(l)).find(Boolean);
   const code = body.map((l) => /^Code hash: ([0-9a-f]{64}|none)$/.exec(l)).find(Boolean);
   if (!status || !plan || !code) return { ok: false, reason: 'the report lacks its Status, Plan hash or Code hash line' };
   const word: ReviewStatus = status[1]!.startsWith('incomplete') ? 'incomplete' : status[1] === 'clean' ? 'clean' : 'findings';
-  const handoff = lines.slice(endAt + 1).flatMap((l) => {
-    const m = HANDOFF.exec(l.trim());
-    const b = m ? parseJson(m[1]!) : undefined;
-    return m && text(field(b, 'skill')) === REVIEW_SKILL ? [text(field(b, 'status'))] : [];
-  }).at(-1);
   if (handoff !== word) return { ok: false, reason: `no handoff with status ${word} follows the report` };
   return { ok: true, payload, status: word, statusLine: status[1]!, planHash: plan[1]!, codeHash: code[1] === 'none' ? null : code[1]! };
 }
