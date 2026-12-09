@@ -215,6 +215,12 @@ export interface ProviderDetection {
   files: string[];
 }
 
+export interface WorkspaceApp {
+  path: string;
+  language: string;
+  framework: string;
+}
+
 export interface RepoFacts {
   root: string;
   language: Detected;
@@ -227,6 +233,8 @@ export interface RepoFacts {
   providerDetails: ProviderDetection[];
   // A bank connection the code already uses (Plaid Link): a Plan decision, not a migration. Null when none was found.
   bankLink: BankLink | null;
+  // Detected candidate app directories under apps/*, services/*, or packages/* in a monorepo.
+  workspaceApps: WorkspaceApp[];
   files: number;
   excluded: Exclusion[];
   truncated: boolean;
@@ -814,7 +822,7 @@ function workspacePackageDirs(files: readonly string[]): string[] {
   return dirs;
 }
 
-function readManifests(root: string, files: readonly string[]): { manifests: Manifest[]; errors: string[] } {
+function readManifests(root: string, files: readonly string[]): { manifests: Manifest[]; workspaceApps: WorkspaceApp[]; errors: string[] } {
   const has = new Set(files);
   const errors: string[] = [];
   const read = (rel: string): string | null => {
@@ -962,16 +970,26 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
 
   const rootManifests = readDir('');
   const inspectWorkspaces = isWorkspaceRoot || (rootManifests.length === 0 && errors.length === 0);
-  if (!inspectWorkspaces) return { manifests: rootManifests, errors };
+  if (!inspectWorkspaces) return { manifests: rootManifests, workspaceApps: [], errors };
 
   const workspaceManifests: Manifest[] = [];
+  const workspaceApps: WorkspaceApp[] = [];
   for (const dir of workspacePackageDirs(files)) {
-    workspaceManifests.push(...readDir(dir));
+    const dirManifests = readDir(dir);
+    if (!dirManifests.length) continue;
+    workspaceManifests.push(...dirManifests);
+    const primary = dirManifests[0]!;
+    let framework = 'unknown';
+    for (const m of dirManifests) {
+      const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
+      if (hit) { framework = hit[1]; break; }
+    }
+    workspaceApps.push({ path: dir.slice(0, -1), language: primary.language, framework });
   }
   const manifests = coordinatorRoot && rootManifests.length === 1 && workspaceManifests.length > 0
     ? [...workspaceManifests, ...rootManifests]
     : [...rootManifests, ...workspaceManifests];
-  return { manifests, errors };
+  return { manifests, workspaceApps, errors };
 }
 
 const SDK_PACKAGES: Record<Ecosystem, string[]> = {
@@ -1003,9 +1021,14 @@ function matchDep(m: Manifest, matcher: string | RegExp): [string, string] | und
   return ver !== undefined ? [matcher, ver] : undefined;
 }
 
+export function discoverWorkspaceApps(root: string, exclude: readonly string[]): WorkspaceApp[] {
+  const scan = walk(root, exclude);
+  return readManifests(root, scan.files).workspaceApps;
+}
+
 export function discover(root: string, exclude: readonly string[]): RepoFacts {
   const scan = walk(root, exclude);
-  const { manifests, errors } = readManifests(root, scan.files);
+  const { manifests, workspaceApps, errors } = readManifests(root, scan.files);
   if (scan.rootError) errors.unshift(scan.rootError);
   const primary = manifests[0];
   const unknown: Detected = { value: 'unknown', evidence: [] };
@@ -1068,6 +1091,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
     providers,
     providerDetails,
     bankLink,
+    workspaceApps,
     files: scan.files.length,
     excluded: scan.excluded,
     truncated: scan.truncated,
