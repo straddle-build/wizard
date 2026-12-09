@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   PLUGIN_RELEASES, bundleLabel, cachedVersion, compareUrl, downloadRelease, editedCopy, editedDir, listReleases, loadCachedRelease, loadLocalBundle, newerOutsideRange, pickRelease,
@@ -13,7 +13,7 @@ import {
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
-import { PROVIDER_LABEL, changedFiles, discover, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot } from './discovery.ts';
+import { PROVIDER_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
@@ -28,6 +28,7 @@ import { WIZARD_VERSION } from './version.ts';
 
 export interface JourneyOptions {
   repo: string;
+  explicitDir?: boolean;
   env: NodeJS.ProcessEnv;
   io: Prompter;
   bundlePath: string | undefined;
@@ -168,7 +169,7 @@ function privacySourceNote(facts: RepoFacts): string[] {
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName): void {
   const skills = programSkills(program, facts.providers);
   const rows: [string, string][] = [
-    ['Directory', facts.root],
+    ['Directory', sanitizeOneLine(facts.root)],
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
     ['Straddle SDK', facts.straddleSdk ? `${facts.straddleSdk.package} ${facts.straddleSdk.version} (declared in ${facts.straddleSdk.manifest})`.trim() : 'none declared'],
@@ -905,7 +906,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     // Manual: the developer starts the reviewer, a new session with this review's own read-only settings file. Only
     // that file carries the Wizard's hooks, so the session that started from it after this point is the review's.
     writeSettings();
-    io.say(`  Test is done. Run this in a new terminal in ${repo}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
+    io.say(`  Test is done. Run this in a new terminal in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
     io.say(sanitize(`    ${displayCommand(command)}`));
     io.say('  Come back here when it ends.');
     receipt.sessions.push(session);
@@ -1290,7 +1291,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
     ['Reason', receipt.stateReason],
-    ['Repository', receipt.repo],
+    ['Repository', sanitizeOneLine(receipt.repo)],
     ...receipt.client ? [['Agent', `${CLIENT_LABEL[receipt.client]}, plugin ${receipt.pluginLoad === 'session' ? 'loaded into the session with --plugin-dir (not installed)' : receipt.pluginLoad ?? 'not ready'}`] as [string, string]] : [],
     ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
     ['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`],
@@ -1436,6 +1437,103 @@ function existingContractFiles(repo: string): string[] {
   return CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
 }
 
+function sanitizeOneLine(value: string): string {
+  return sanitize(value).replace(/\n+/g, ' ');
+}
+
+function formatWorkspaceStack(app: WorkspaceApp): string {
+  return app.framework !== 'unknown' ? `${app.language}, ${app.framework}` : app.language;
+}
+
+function programCommandArgs(program: ProgramName): string[] {
+  if (program === 'integration') return [];
+  if (program.startsWith('skill:')) return ['skill', 'run', program.slice('skill:'.length)];
+  return [program];
+}
+
+function resolveSubprojectDir(repo: string, appPath: string): string | null {
+  try {
+    const rootReal = realpathSync(repo);
+    let current = repo;
+    for (const seg of appPath.split('/')) {
+      current = join(current, seg);
+      const info = lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    }
+    const candidateReal = realpathSync(current);
+    if (candidateReal === rootReal || !candidateReal.startsWith(rootReal + sep)) return null;
+    return current;
+  } catch {
+    return null;
+  }
+}
+
+function scopeExcludes(exclude: readonly string[], picked: string): string[] {
+  const scoped = new Set<string>(exclude);
+  for (const raw of exclude) {
+    const normalized = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    // The app boundary can land at a slash or inside a globstar. In the latter
+    // case the same ** can still consume more of the path below the app.
+    for (const { 0: token, index } of normalized.matchAll(/\*\*|\//g)) {
+      const globstar = token === '**';
+      if (!globstar && normalized.endsWith('**', index)) continue;
+      const head = normalized.slice(0, globstar ? index + 2 : index);
+      if (new RegExp(globPattern(head)).test(picked)) {
+        scoped.add(normalized.slice(globstar ? index : index + 1));
+      }
+    }
+  }
+  return [...scoped];
+}
+
+async function resolveWorkspaceTarget(opts: JourneyOptions, commandArgs: readonly string[]): Promise<JourneyOptions | number> {
+  if (opts.explicitDir) return opts;
+  if (loadReceipt(opts.repo).kind !== 'none' || existingContractFiles(opts.repo).length > 0) return opts;
+  const apps = discoverWorkspaceApps(opts.repo, opts.exclude);
+  if (apps.length < 2) return opts;
+
+  const { io } = opts;
+  if (opts.yes) {
+    io.say(`Found ${apps.length} workspace apps in this repository:`);
+    for (const app of apps) io.say(`  ${sanitizeOneLine(app.path)}  ${formatWorkspaceStack(app)}`);
+    const example = apps.find((app) => app.path === sanitizeOneLine(app.path));
+    let hint = 'Re-run with --dir and make any --exclude paths relative to that app.';
+    if (example && opts.exclude.every((glob) => glob === sanitizeOneLine(glob))) {
+      const excludes = scopeExcludes(opts.exclude, example.path).flatMap((glob) => ['--exclude', glob]);
+      const command = displayCommand({ bin: 'wizard', args: [...commandArgs, '--dir', example.path, ...excludes] });
+      hint = `Re-run with --dir, for example: ${command}`;
+    }
+    io.say(`Non-interactive mode (--yes) won't guess a target app. ${hint}`);
+    return 2;
+  }
+
+  const options = apps.map((app) => {
+    const subDir = resolveSubprojectDir(opts.repo, app.path);
+    const hasSaved = subDir !== null && loadReceipt(subDir).kind === 'found';
+    const stack = formatWorkspaceStack(app);
+    return {
+      label: sanitizeOneLine(app.path),
+      value: app.path as string | null,
+      hint: hasSaved ? `${stack}, saved run` : stack,
+    };
+  });
+  const picked = await io.choose('Which workspace app should I work in?', [
+    ...options,
+    { label: 'Cancel', value: null },
+  ]);
+  io.say();
+  if (picked === null) {
+    io.say("Cancelled. I haven't saved or changed anything.");
+    return 130;
+  }
+  const subRepo = resolveSubprojectDir(opts.repo, picked);
+  if (!subRepo) {
+    io.say(sanitizeOneLine(`I can't use ${picked}: it is no longer a directory inside this repository.`));
+    return 1;
+  }
+  return { ...opts, repo: subRepo, exclude: scopeExcludes(opts.exclude, picked) };
+}
+
 function printSaved(io: Prompter, receipt: Receipt, now: Progress): void {
   io.say(io.bold(`Saved run: ${receipt.program} program, ${receipt.state}: ${receipt.stateReason}`));
   row(io, 'Updated', receipt.updatedAt);
@@ -1520,8 +1618,11 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
 }
 
 export async function resume(opts: JourneyOptions): Promise<number> {
-  const { io, repo } = opts;
   active.settled = null;
+  const target = await resolveWorkspaceTarget(opts, ['resume']);
+  if (typeof target === 'number') return target;
+  opts = target;
+  const { io, repo } = opts;
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
@@ -1540,8 +1641,11 @@ export async function resume(opts: JourneyOptions): Promise<number> {
 }
 
 export async function start(program: ProgramName, opts: JourneyOptions): Promise<number> {
-  const { io, repo } = opts;
   active.settled = null;
+  const target = await resolveWorkspaceTarget(opts, programCommandArgs(program));
+  if (typeof target === 'number') return target;
+  opts = target;
+  const { io, repo } = opts;
   const loaded = loadReceipt(repo);
   const files = program === 'integration' ? existingContractFiles(repo) : [];
   if (loaded.kind === 'found' || files.length) {

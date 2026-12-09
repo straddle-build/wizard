@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MAX_PROVIDER_FILES, PROVIDER_LABEL, PROVIDER_NAMES, discover, snapshot, changedFiles } from '../src/discovery.ts';
+import { MAX_PROVIDER_FILES, PROVIDER_LABEL, PROVIDER_NAMES, discover, discoverWorkspaceApps, snapshot, changedFiles } from '../src/discovery.ts';
 import { programSkills } from '../src/programs.ts';
 import { nextRepo, tempDir, writeFiles } from './helpers.ts';
 
@@ -1064,4 +1064,133 @@ test('keeps providerDetails synchronized with providers for Plaid Link-only and 
   } finally {
     chmodSync(join(noProvider, 'src/secret.ts'), 0o644);
   }
+});
+
+test('lists candidate workspaceApps in deterministic order for rootless and workspace-root monorepos', () => {
+  // Rootless polyglot monorepo: apps/* sorted, then services/* sorted, then packages/* sorted.
+  const polyglot = tempDir('workspace-apps-polyglot');
+  writeFiles(polyglot, {
+    'packages/sdk/go.mod': 'module acme/sdk\n',
+    'services/billing/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115"]\n',
+    'services/api/package.json': JSON.stringify({ devDependencies: { prettier: '3.0.0' } }),
+    'services/api/requirements.txt': 'django==5.1.0\n',
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/web/tsconfig.json': '{}',
+    'apps/admin/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'examples/demo/package.json': JSON.stringify({ dependencies: { react: '19.0.0' } }),
+  });
+  const expectedPolyglot = [
+    { path: 'apps/admin', language: 'JavaScript', framework: 'Express' },
+    { path: 'apps/web', language: 'TypeScript', framework: 'Next.js' },
+    { path: 'services/api', language: 'Python', framework: 'Django' },
+    { path: 'services/billing', language: 'Python', framework: 'FastAPI' },
+    { path: 'packages/sdk', language: 'Go', framework: 'unknown' },
+  ];
+  assert.deepEqual(discover(polyglot, []).workspaceApps, expectedPolyglot);
+  assert.deepEqual(discoverWorkspaceApps(polyglot, []), expectedPolyglot);
+
+  // npm / yarn workspaces (both array and { packages: [...] } forms).
+  const npmWs = tempDir('workspace-apps-npm');
+  writeFiles(npmWs, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: ['apps/*', 'packages/*'] }),
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/web/tsconfig.json': '{}',
+    'packages/payments/package.json': JSON.stringify({ dependencies: { stripe: '17.0.0' } }),
+  });
+  assert.deepEqual(discover(npmWs, []).workspaceApps, [
+    { path: 'apps/web', language: 'TypeScript', framework: 'Next.js' },
+    { path: 'packages/payments', language: 'JavaScript', framework: 'unknown' },
+  ]);
+
+  const yarnWs = tempDir('workspace-apps-yarn');
+  writeFiles(yarnWs, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: { packages: ['apps/*'] } }),
+    'apps/a/package.json': JSON.stringify({ dependencies: { hono: '4.0.0' } }),
+    'apps/b/package.json': JSON.stringify({ dependencies: { fastify: '5.0.0' } }),
+  });
+  assert.deepEqual(discover(yarnWs, []).workspaceApps, [
+    { path: 'apps/a', language: 'JavaScript', framework: 'Hono' },
+    { path: 'apps/b', language: 'JavaScript', framework: 'Fastify' },
+  ]);
+
+  // pnpm workspace.
+  const pnpmWs = tempDir('workspace-apps-pnpm');
+  writeFiles(pnpmWs, {
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n  - "services/*"\n',
+    'package.json': JSON.stringify({ name: 'acme', private: true }),
+    'apps/portal/package.json': JSON.stringify({ dependencies: { react: '19.0.0' } }),
+    'services/api/src/Api/Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>',
+  });
+  assert.deepEqual(discover(pnpmWs, []).workspaceApps, [
+    { path: 'apps/portal', language: 'JavaScript', framework: 'React' },
+    { path: 'services/api', language: 'C#', framework: 'ASP.NET Core' },
+  ]);
+
+  // Cargo workspace.
+  const cargoWs = tempDir('workspace-apps-cargo');
+  writeFiles(cargoWs, {
+    'Cargo.toml': '[workspace]\nmembers = ["services/*"]\n',
+    'services/ledger/Cargo.toml': '[package]\nname = "ledger"\n[dependencies]\naxum = "0.7"\n',
+    'services/worker/Cargo.toml': '[package]\nname = "worker"\n[dependencies]\ntokio = "1"\n',
+  });
+  assert.deepEqual(discover(cargoWs, []).workspaceApps, [
+    { path: 'services/ledger', language: 'Rust', framework: 'Axum' },
+    { path: 'services/worker', language: 'Rust', framework: 'unknown' },
+  ]);
+
+  // Maven multi-module workspace.
+  const mavenWs = tempDir('workspace-apps-maven');
+  writeFiles(mavenWs, {
+    'pom.xml': '<project><modules><module>services/api</module><module>services/jobs</module></modules></project>',
+    'services/api/pom.xml': '<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent></project>',
+    'services/jobs/pom.xml': '<project><artifactId>jobs</artifactId></project>',
+  });
+  assert.deepEqual(discover(mavenWs, []).workspaceApps, [
+    { path: 'services/api', language: 'Java', framework: 'Spring Boot' },
+    { path: 'services/jobs', language: 'Java', framework: 'unknown' },
+  ]);
+});
+
+test('omits non-app, standalone, malformed, symlinked, and excluded directories from workspaceApps', () => {
+  // Single-app workspace returns 1 entry.
+  const singleWs = tempDir('workspace-apps-single');
+  writeFiles(singleWs, {
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n',
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+  });
+  assert.deepEqual(discover(singleWs, []).workspaceApps, [
+    { path: 'apps/web', language: 'JavaScript', framework: 'Next.js' },
+  ]);
+
+  // Standalone single-app repo with nested packages/* and examples/* returns [].
+  const standalone = tempDir('workspace-apps-standalone');
+  writeFiles(standalone, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'packages/example/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'examples/demo/package.json': JSON.stringify({ dependencies: { react: '19.0.0' } }),
+  });
+  assert.deepEqual(discover(standalone, []).workspaceApps, []);
+
+  // Docs-only, malformed-only, symlinked directory, symlinked manifest, and excluded app dirs are omitted.
+  const outside = tempDir('workspace-apps-outside');
+  writeFiles(outside, {
+    'package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'linked-app/package.json': JSON.stringify({ dependencies: { fastify: '5.0.0' } }),
+  });
+  const filtered = tempDir('workspace-apps-filtered');
+  writeFiles(filtered, {
+    'apps/valid/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'apps/docs/README.md': '# Docs only\n',
+    'apps/broken/package.json': '{not json',
+    'apps/excluded/package.json': JSON.stringify({ dependencies: { hono: '4.0.0' } }),
+    'services/excluded-glob/package.json': JSON.stringify({ dependencies: { koa: '2.0.0' } }),
+  });
+  mkdirSync(join(filtered, 'apps/symlink-manifest'), { recursive: true });
+  symlinkSync(join(outside, 'package.json'), join(filtered, 'apps/symlink-manifest/package.json'));
+  symlinkSync(join(outside, 'linked-app'), join(filtered, 'apps/symlink-dir'));
+
+  const facts = discover(filtered, ['apps/excluded', 'services/excluded-glob/**']);
+  assert.deepEqual(facts.workspaceApps, [
+    { path: 'apps/valid', language: 'JavaScript', framework: 'Express' },
+  ]);
 });

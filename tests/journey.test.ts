@@ -2406,3 +2406,296 @@ test('migration context persists across Manual, status, resume, legacy receipts,
     assert.ok(prompt.includes('Dwolla (references/providers/dwolla.md; packages: dwolla; manifests: package.json; integration points: src/ach.ts)'), `${args.join(' ')}:\n${prompt}`);
   }
 });
+
+function multiAppMonorepo(label = 'monorepo'): string {
+  const repo = tempDir(label);
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: ['apps/*', 'services/*', 'packages/*'] }),
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+    'apps/web/tsconfig.json': '{}',
+    'apps/web/src/billing.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+    'services/api/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115"]\n',
+    'services/api/main.py': 'from fastapi import FastAPI\napp = FastAPI()\n',
+    'packages/sdk/go.mod': 'module acme/sdk\n',
+  });
+  return repo;
+}
+
+test('monorepo root with 2+ apps shows a numbered workspace picker and scopes discovery, receipt, events, agent cwd, and reports to the chosen app', async () => {
+  const repo = multiAppMonorepo('picker-scope');
+  const claude = fakeClaude();
+  claude.setState({ installed: true });
+  claude.sessions(DEFAULT_SESSIONS);
+
+  // Pick 1 (apps/web) at the workspace picker, then Continue + choices + Claude Code + Auto + Start.
+  const r = await runWizard(['setup'], { cwd: repo, claude, env: CONFIGURED, input: ['1', ...CHOOSE_CONTEXT, '1'] });
+
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const pickerIndex = r.stdout.indexOf('Which workspace app should I work in?');
+  const welcomeIndex = r.stdout.indexOf("I'll set up Straddle in this repo");
+  assert.ok(pickerIndex >= 0 && welcomeIndex > pickerIndex, 'workspace picker appears before Welcome');
+  assert.match(r.stdout, /1\) apps\/web\s+TypeScript, Next\.js/);
+  assert.match(r.stdout, /2\) services\/api\s+Python, FastAPI/);
+  assert.match(r.stdout, /3\) packages\/sdk\s+Go/);
+  assert.match(r.stdout, /4\) Cancel/);
+
+  const webDir = join(repo, 'apps/web');
+  assert.match(r.stdout, new RegExp(`Directory\\s+${webDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(r.stdout, /Provider code\s+Stripe \(package\.json; integration points: src\/billing\.ts\)/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false, 'monorepo root stays untouched');
+  assert.equal(existsSync(join(repo, 'straddle-setup.md')), false, 'report stays out of monorepo root');
+  assert.equal(readReceipt(webDir).repo, webDir);
+  assert.equal(existsSync(join(webDir, '.straddle-wizard', 'events.jsonl')), true);
+  assert.equal(existsSync(join(webDir, 'straddle-setup.md')), true, 'agent cwd and generated report are scoped to chosen app');
+
+  // Picking services/api scopes discovery to Python/FastAPI with no leaked Stripe provider from apps/web.
+  const apiRun = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['2', '4'] });
+  assert.equal(apiRun.code, 130);
+  assert.match(apiRun.stdout, /1\) apps\/web\s+TypeScript, Next\.js, saved run/);
+  assert.match(apiRun.stdout, /Language\s+Python \(detected: pyproject\.toml\)/);
+  assert.match(apiRun.stdout, /Framework\s+FastAPI \(detected: pyproject\.toml\)/);
+  assert.match(apiRun.stdout, /Provider code\s+none to migrate from/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('cancelling or hitting EOF at the workspace picker exits 130 and writes nothing', async () => {
+  const repo = multiAppMonorepo('picker-cancel');
+
+  const cancelled = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['4'] });
+  assert.equal(cancelled.code, 130);
+  assert.match(cancelled.stdout, /Cancelled\. I haven't saved or changed anything\./);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  assert.equal(existsSync(join(repo, 'apps/web/.straddle-wizard')), false);
+
+  const eof = await runWizard([], { cwd: repo, claude: fakeClaude() });
+  assert.equal(eof.code, 130);
+  assert.match(eof.stdout, /Cancelled\. I haven't saved or changed anything\./);
+  assert.doesNotMatch(eof.stdout, /I'll set up Straddle in this repo/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  assert.equal(existsSync(join(repo, 'apps/web/.straddle-wizard')), false);
+});
+
+test('wizard resume at a multi-app monorepo root picks the target app and resumes its saved run', async () => {
+  const repo = multiAppMonorepo('picker-resume');
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const configuredEnv = { ...fake.env, ...CONFIGURED };
+
+  // Start and save a Manual run in services/api (option 2), then stop at the Manual handoff.
+  const first = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: configuredEnv, input: ['2', ...CHOICES, '2'] });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  const apiDir = join(repo, 'services/api');
+  assert.equal(readReceipt(apiDir).repo, apiDir);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+
+  // Resume from monorepo root: picker marks services/api as having a saved run and resumes it.
+  const resumed = await runWizard(['resume'], { cwd: repo, env: configuredEnv, input: ['2', '1', '2'] });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.match(resumed.stdout, /2\) services\/api\s+Python, FastAPI, saved run/);
+  assert.match(resumed.stdout, /Saved run: integration program/);
+  assert.match(resumed.stdout, /Language\s+Python/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('explicit --dir, single-app workspaces, and monorepo roots with existing state skip the workspace picker', async () => {
+  const repo = multiAppMonorepo('picker-skip');
+  const claude = fakeClaude();
+
+  // Explicit --dir <subproject> skips picker.
+  const sub = await runWizard(['--dir', 'services/api'], { cwd: repo, claude, input: ['4'] });
+  assert.equal(sub.code, 130);
+  assert.doesNotMatch(sub.stdout, /Which workspace app should I work in\?/);
+  assert.match(sub.stdout, /Language\s+Python/);
+
+  // Explicit --dir . skips picker even at the multi-app monorepo root.
+  const dot = await runWizard(['--dir', '.'], { cwd: repo, claude, input: ['5'] });
+  assert.equal(dot.code, 130);
+  assert.doesNotMatch(dot.stdout, /Which workspace app should I work in\?/);
+  assert.match(dot.stdout, /I'll set up Straddle in this repo/);
+
+  // Workspace monorepo with only 1 detected app skips picker automatically.
+  const singleAppWs = tempDir('picker-single-ws');
+  writeFiles(singleAppWs, {
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n',
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+  });
+  const single = await runWizard([], { cwd: singleAppWs, claude, input: ['4'] });
+  assert.equal(single.code, 130);
+  assert.doesNotMatch(single.stdout, /Which workspace app should I work in\?/);
+  assert.match(single.stdout, /Framework\s+Next\.js/);
+
+  // Monorepo root with an existing contract file keeps root-level runs working without the picker.
+  const withContract = multiAppMonorepo('picker-root-contract');
+  writeFiles(withContract, { 'straddle-setup.md': SETUP_FILE });
+  const rootContract = await runWizard([], { cwd: withContract, claude, input: ['3'] });
+  assert.equal(rootContract.code, 130);
+  assert.doesNotMatch(rootContract.stdout, /Which workspace app should I work in\?/);
+  assert.match(rootContract.stdout, /This repo already has Straddle files from an earlier run/);
+
+  // Monorepo root with an existing receipt skips the picker.
+  const withReceipt = multiAppMonorepo('picker-root-receipt');
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  await runWizard(['--dir', '.', '--client', 'codex', '--mode', 'manual'], { cwd: withReceipt, env: fake.env, input: ['2', '1', '1', '1', '1', '2'] });
+  const rootReceipt = await runWizard([], { cwd: withReceipt, env: fake.env, input: ['3'] });
+  assert.equal(rootReceipt.code, 130);
+  assert.doesNotMatch(rootReceipt.stdout, /Which workspace app should I work in\?/);
+  assert.match(rootReceipt.stdout, /Saved run: integration program/);
+});
+
+test('non-interactive --yes mode refuses to guess on multi-app monorepos and prints a --dir hint, while --dir --yes runs cleanly', async () => {
+  const repo = multiAppMonorepo('picker-yes');
+  const claude = fakeClaude();
+  claude.setState({ installed: true });
+  claude.sessions(DEFAULT_SESSIONS);
+
+  const cases: Array<[string[], string]> = [
+    [['--yes'], 'wizard --dir apps/web'],
+    [['plan', '--yes'], 'wizard plan --dir apps/web'],
+    [['resume', '--yes'], 'wizard resume --dir apps/web'],
+    [['skill', 'run', 'straddle-plan', '--yes'], 'wizard skill run straddle-plan --dir apps/web'],
+  ];
+  for (const [args, expectedHint] of cases) {
+    const r = await runWizard(args, { cwd: repo, claude, env: CONFIGURED });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}\n${r.stderr}`);
+    assert.match(r.stdout, /apps\/web\s+TypeScript, Next\.js/);
+    assert.match(r.stdout, /services\/api\s+Python, FastAPI/);
+    assert.match(r.stdout, /packages\/sdk\s+Go/);
+    assert.ok(r.stdout.includes(expectedHint), `${args.join(' ')} missing hint "${expectedHint}":\n${r.stdout}`);
+    assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  }
+
+  // Passing --dir <subproject> --yes skips the picker and runs cleanly.
+  const ok = await runWizard(['setup', '--dir', 'apps/web', '--yes'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+  assert.doesNotMatch(ok.stdout, /Which workspace app should I work in\?/);
+  assert.equal(existsSync(join(repo, 'apps/web/straddle-setup.md')), true);
+});
+
+test('monorepo --exclude globs filter apps from the picker and keep protecting subproject paths after scoping', async () => {
+  const repo = multiAppMonorepo('picker-exclude');
+  writeFiles(repo, {
+    'apps/web/vault/stripe-key.ts': "import Stripe from 'stripe';\nstripe.paymentIntents.create({});\n",
+    'apps/web/private/notes.ts': "import Stripe from 'stripe';\n",
+  });
+  const claude = fakeClaude();
+
+  // Exclude packages/sdk from the picker AND exclude nested paths inside apps/web.
+  // Choose 1 (apps/web), then 4 (Privacy and data on provider repo), then 5 (Cancel).
+  const r = await runWizard(
+    ['--exclude', 'packages/sdk/**', '--exclude', 'apps/web/vault/**', '--exclude', './apps/web/private/'],
+    { cwd: repo, claude, input: ['1', '4', '5'] },
+  );
+  assert.equal(r.code, 130, r.stdout + r.stderr);
+  assert.match(r.stdout, /1\) apps\/web/);
+  assert.match(r.stdout, /2\) services\/api/);
+  assert.doesNotMatch(r.stdout, /packages\/sdk/);
+  assert.match(r.stdout, /Provider code\s+Stripe \(package\.json; integration points: src\/billing\.ts\)\n/);
+  assert.match(r.stdout, /Skipped without opening:.*private \(configured sensitive path\)/);
+  assert.match(r.stdout, /Skipped without opening:.*vault\/stripe-key\.ts \(configured sensitive path\)/);
+});
+
+test('workspace selection keeps wildcard exclusions scoped to the matching app', async () => {
+  const repo = multiAppMonorepo('picker-wildcards');
+  const source = "import Stripe from 'stripe';\nstripe.paymentIntents.create({});\n";
+  writeFiles(repo, {
+    'apps/web/vault/pay.ts': source,
+    'apps/web/nested/private/pay.ts': 'export {};',
+    'apps/web/private/pay.ts': 'export {};',
+    'apps/web/secret/pay.ts': 'export {};',
+    'apps/web/billing-data/vault/pay.ts': 'export {};',
+  });
+  const cases: [string, string][] = [
+    ['apps/*/vault/**', 'vault/pay.ts'],
+    ['apps/**/vault/**', 'vault/pay.ts'],
+    ['apps/**/private/**', 'nested/private/pay.ts'],
+    ['**/web/private/**', 'private/pay.ts'],
+    ['**/apps/web/private/**', 'private/pay.ts'],
+    ['apps/w**-data/vault/**', 'billing-data/vault/pay.ts'],
+  ];
+  for (const [glob, path] of cases) {
+    const r = await runWizard(['--exclude', glob], { cwd: repo, input: ['1', '4', '5'] });
+    assert.equal(r.code, 130, r.stdout + r.stderr);
+    const skipped = r.stdout.split('\n').find((line) => line.includes('Skipped without opening:'));
+    assert.ok(skipped?.includes(`${path} (configured sensitive path)`), `${glob}: ${skipped}`);
+  }
+
+  const sibling = await runWizard(['--exclude', 'services/**/vault/**', '--exclude', '**/web/secret/**'], {
+    cwd: repo, input: ['1', '4', '5'],
+  });
+  assert.equal(sibling.code, 130, sibling.stdout + sibling.stderr);
+  assert.match(sibling.stdout, /Provider code[^\n]+vault\/pay\.ts/);
+  assert.match(sibling.stdout, /Skipped without opening:[^\n]+secret \(credential or CLI configuration\)/);
+
+  const hint = await runWizard(['--yes', '--exclude', 'apps/*/vault/**'], { cwd: repo });
+  assert.equal(hint.code, 2);
+  assert.ok(hint.stdout.includes("wizard --dir apps/web --exclude 'apps/*/vault/**' --exclude 'vault/**'"));
+});
+
+test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints, and rejects symlink escapes', async () => {
+  const outside = tempDir('picker-symlink-outside');
+  writeFiles(outside, {
+    'linked/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+  });
+  const repo = tempDir('picker-hostile');
+  writeFiles(repo, {
+    'apps/my web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/bad\x1b[31mapp\x07/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+  });
+  symlinkSync(join(outside, 'linked'), join(repo, 'apps/linked'));
+
+  // Non-interactive --yes and interactive picker strip ANSI/control characters; symlinked app is omitted.
+  const yesRun = await runWizard(['--yes'], { cwd: repo, claude: fakeClaude() });
+  assert.equal(yesRun.code, 2);
+  assert.doesNotMatch(yesRun.stdout, /\x1b|\x07/);
+  assert.doesNotMatch(yesRun.stdout, /apps\/linked/);
+  assert.match(yesRun.stdout, /apps\/badapp +JavaScript, Express/);
+  assert.ok(yesRun.stdout.includes('apps/my web'), yesRun.stdout);
+  assert.ok(yesRun.stdout.includes("wizard --dir 'apps/my web'"), yesRun.stdout);
+
+  const interactiveHostile = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['1', '4'] });
+  assert.equal(interactiveHostile.code, 130);
+  assert.doesNotMatch(interactiveHostile.stdout, /\x1b|\x07/);
+  assert.doesNotMatch(interactiveHostile.stdout, /apps\/linked/);
+  assert.match(interactiveHostile.stdout, /1\) apps\/badapp +JavaScript, Express/);
+  assert.match(interactiveHostile.stdout, /Directory +[^\n]*\/apps\/badapp\n/);
+  assert.match(interactiveHostile.stdout, /2\) apps\/my web\s+JavaScript, Next\.js/);
+  // Spaces as the first sorted app verify clean shell quoting in the --dir hint.
+  const spaced = tempDir('picker-spaces');
+  writeFiles(spaced, {
+    'apps/a web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    'apps/b api/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115"]\n',
+  });
+  const spacedRun = await runWizard(['--yes'], { cwd: spaced, claude: fakeClaude() });
+  assert.equal(spacedRun.code, 2);
+  assert.ok(spacedRun.stdout.includes("wizard --dir 'apps/a web'"), spacedRun.stdout);
+
+  // Interactive picker also sanitizes hostile directory names and fails closed if a symlink swap occurs before selection.
+  const swapRepo = multiAppMonorepo('picker-symlink-swap');
+  const swapOutside = tempDir('picker-swap-target');
+  writeFiles(swapOutside, { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }) });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let printed = '';
+  output.on('data', (chunk) => {
+    printed += chunk.toString('utf8');
+    if (printed.includes('Choose: ') && !existsSync(join(swapRepo, 'apps/web-moved'))) {
+      rmSync(join(swapRepo, 'apps/web'), { recursive: true, force: true });
+      symlinkSync(swapOutside, join(swapRepo, 'apps/web'));
+      writeFileSync(join(swapRepo, 'apps/web-moved'), '1');
+      input.write('1\n');
+      input.end();
+    }
+  });
+  const code = await start('integration', {
+    repo: swapRepo,
+    env: process.env,
+    io: new Prompter(input, output),
+    bundlePath: BUNDLE_WITHOUT_REVIEW,
+    client: undefined,
+    mode: undefined,
+    exclude: [],
+    offerLog: false,
+  });
+  assert.equal(code, 1);
+  assert.match(printed, /no longer a directory inside this repository/);
+  assert.equal(existsSync(join(swapOutside, '.straddle-wizard')), false);
+});
