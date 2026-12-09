@@ -9,7 +9,7 @@ import {
 } from './bundle.ts';
 import {
   CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, EVENT_SURFACE_NOTE, codexMcpOff, displayCommand, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand, reviewSettings, runCommands, updatePlan,
-  type ClientName, type ClientState, type Command, type CommandResult, type ConfigPlan, type Handoff,
+  type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
@@ -407,9 +407,18 @@ function printKeptEdits(io: Prompter, kept: KeptEdits, dir: string): void {
   io.say('  Carry over any edit you still need. The Wizard never loads the kept copy.');
 }
 
-export function printPlan(say: (line: string) => void, plan: ConfigPlan): void {
+export function printPlan(say: (line: string) => void, plan: McpConfigPlan): void {
   if (plan.kind === 'nothing') { say(sanitize(plan.note)); return; }
   if (plan.kind === 'manual') { for (const step of plan.steps) say(sanitize(`  ${step}`)); return; }
+  if (plan.kind === 'file') {
+    say(sanitize(`  File: ${plan.path}`));
+    for (const action of plan.actions) say(sanitize(`    - ${action}`));
+    if (plan.preview) {
+      for (const line of plan.preview.split('\n')) say(sanitize(`    ${line}`));
+    }
+    say(sanitize(`  ${plan.note}`));
+    return;
+  }
   for (const command of plan.commands) say(sanitize(`    ${displayCommand(command)}`));
   say(sanitize(`  ${plan.note}`));
 }
