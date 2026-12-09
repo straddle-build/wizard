@@ -196,7 +196,7 @@ const AFTER_NAMED: [RegExp, string][] = [
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
 ];
 
-function redact(raw: string): string {
+export function redact(raw: string): string {
   const apply = (s: string, rules: [RegExp, string][]) => rules.reduce((t, [pattern, to]) => t.replace(pattern, to), s);
   return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
 }

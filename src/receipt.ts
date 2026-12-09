@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
 import { PROVIDER_NAMES, type BankLink } from './discovery.ts';
 import { field } from './json.ts';
+import { redact } from './log.ts';
 import { PROGRAMS, isRunnableSkill, type ProgramName, type SkillName } from './programs.ts';
 
 export const RECEIPT_SCHEMA = 'straddle-wizard/receipt@2';
@@ -95,15 +96,54 @@ export function receiptPath(repo: string): string {
   return join(repo, WIZARD_DIR, 'receipt.json');
 }
 
+const MAX_STATE_REASON = 200;
+const MAX_ABORT_DETAIL = 100;
+const ABORT_PREFIX = /^(your agent reported STRADDLE_ABORT for [^:\r\n]+:\s*)([\s\S]*)$/;
+
+function compactSingleLine(value: string, max: number): string {
+  const lines = value
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, ' ')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean);
+  const first = lines[0] ?? '';
+  const clipped = lines.length > 1;
+  if (first.length > max) return `${first.slice(0, max - 1).trimEnd()}…`;
+  if (clipped) return first.length >= max ? `${first.slice(0, max - 1).trimEnd()}…` : `${first}…`;
+  return first;
+}
+
+function persistStateReason(raw: string): string {
+  const redacted = redact(raw);
+  const abort = ABORT_PREFIX.exec(redacted);
+  if (abort) {
+    const detail = compactSingleLine(abort[2]!, MAX_ABORT_DETAIL) || 'no reason given';
+    return compactSingleLine(`${abort[1]!}${detail}`, MAX_STATE_REASON);
+  }
+  return compactSingleLine(redacted, MAX_STATE_REASON);
+}
+
 export function saveReceipt(receipt: Receipt): void {
   const dir = join(receipt.repo, WIZARD_DIR);
-  mkdirSync(dir, { recursive: true });
-  // Keeps Wizard state out of the developer's commits without editing their .gitignore.
-  if (!existsSync(join(dir, '.gitignore'))) writeFileSync(join(dir, '.gitignore'), '*\n');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(join(dir, '.gitignore'), '*\n', { flag: 'wx' });
+  } catch (error) {
+    if (field(error, 'code') !== 'EEXIST') throw error;
+  }
   receipt.updatedAt = new Date().toISOString();
-  const tmp = `${receiptPath(receipt.repo)}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(receipt, null, 2) + '\n');
-  renameSync(tmp, receiptPath(receipt.repo));
+  const path = receiptPath(receipt.repo);
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const persisted: Receipt = { ...receipt, stateReason: persistStateReason(receipt.stateReason) };
+  let created = false;
+  try {
+    writeFileSync(tmp, JSON.stringify(persisted, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    created = true;
+    renameSync(tmp, path);
+  } catch (error) {
+    if (created) rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 export type LoadedReceipt = { kind: 'none' } | { kind: 'invalid'; reason: string } | { kind: 'found'; receipt: Receipt };
