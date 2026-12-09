@@ -49,15 +49,37 @@ if (args[0] === 'plugin' && args[1] === 'uninstall') {
   if (!state.installed) { out(JSON.stringify({ outcome: 'failed', failureCode: 'not_installed' })); process.exit(1); }
   state.installed = false; save(); out(JSON.stringify({ outcome: 'ok' })); process.exit(0);
 }
+const claudeConfigPath = join(process.env.CLAUDE_CONFIG_DIR || process.env.HOME || stateDir, '.claude.json');
+const readClaudeConfig = () => {
+  if (!existsSync(claudeConfigPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(claudeConfigPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+};
 if (args[0] === 'mcp' && args[1] === 'add') {
-  const name = args[args.indexOf('user') + 1];
-  if (state.mcp[name]) { out(`MCP server ${name} already exists in user config`); process.exit(1); }
-  state.mcp[name] = args; save(); out(`Added HTTP MCP server ${name}`); process.exit(0);
+  const userIdx = args.indexOf('user');
+  const name = args[userIdx + 1];
+  const url = args[userIdx + 2];
+  const cfg = readClaudeConfig();
+  const servers = cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) ? { ...cfg.mcpServers } : {};
+  if (state.mcp[name] || Object.hasOwn(servers, name)) { out(`MCP server ${name} already exists in user config`); process.exit(1); }
+  state.mcp[name] = args; save();
+  servers[name] = { type: 'http', url };
+  writeFileSync(claudeConfigPath, JSON.stringify({ ...cfg, mcpServers: servers }, null, 2));
+  out(`Added HTTP MCP server ${name}`); process.exit(0);
 }
 if (args[0] === 'mcp' && args[1] === 'remove') {
   const name = args[args.length - 1];
-  if (!state.mcp[name]) { out(`No MCP server named "${name}" in user scope`); process.exit(1); }
-  delete state.mcp[name]; save(); out(`Removed MCP server ${name}`); process.exit(0);
+  const cfg = readClaudeConfig();
+  const servers = cfg.mcpServers && typeof cfg.mcpServers === 'object' && !Array.isArray(cfg.mcpServers) ? { ...cfg.mcpServers } : {};
+  if (!state.mcp[name] && !Object.hasOwn(servers, name)) { out(`No MCP server named "${name}" in user scope`); process.exit(1); }
+  delete state.mcp[name]; save();
+  delete servers[name];
+  writeFileSync(claudeConfigPath, JSON.stringify({ ...cfg, mcpServers: servers }, null, 2));
+  out(`Removed MCP server ${name}`); process.exit(0);
 }
 
 // Interactive session: `--settings <file>`, optionally `--resume <id>`, and a prompt that starts with /straddle:<skill>.

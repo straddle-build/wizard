@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { CLIENT_LABEL, launchCommand } from '../src/clients.ts';
+import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { cursorProjectSlug, start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
@@ -2065,4 +2065,132 @@ test('asset-download failure falls back to an intact cached release without fals
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Downloading plugin release v0\.1\.2 failed.*Using the plugin release v0\.1\.1/);
   assert.match(r.stdout, /Skills in the plugin release v0\.1\.1/);
+});
+
+test('wizard remove preserves foreign or unverified marketplaces and prints manual removal steps', async () => {
+  const repo = nextRepo();
+  const foreignDir = tempDir('foreign-straddle');
+  const claude = fakeClaude();
+  claude.setState({ marketplace: foreignDir, installed: true });
+
+  const foreign = await runWizard(['remove', '--client', 'claude', '--yes'], { cwd: repo, claude });
+  assert.equal(foreign.code, 1, foreign.stdout + foreign.stderr);
+  assert.ok(foreign.stdout.includes(foreignDir), foreign.stdout);
+  assert.match(foreign.stdout, /claude plugin uninstall straddle@straddle/);
+  assert.match(foreign.stdout, /claude plugin marketplace remove straddle/);
+  assert.match(foreign.stdout, /I didn't change anything/);
+  const stateAfterForeign = JSON.parse(readFileSync(join(claude.state, 'state.json'), 'utf8'));
+  assert.equal(stateAfterForeign.marketplace, foreignDir);
+  assert.equal(stateAfterForeign.installed, true);
+  assert.equal(claude.calls().some((line) => line.includes('"uninstall"') || line.includes('"remove"')), false);
+
+  // Without a verified bundle on disk, Wizard refuses to remove an existing "straddle" marketplace automatically.
+  const unverifiedClaude = fakeClaude();
+  unverifiedClaude.setState({ marketplace: BUNDLE_WITHOUT_REVIEW, installed: true });
+  const emptyCache = tempDir('empty-cache');
+  const unverified = await runWizard(['remove', '--client', 'claude', '--yes'], {
+    cwd: nextRepo(),
+    claude: unverifiedClaude,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: emptyCache },
+  });
+  assert.equal(unverified.code, 1, unverified.stdout + unverified.stderr);
+  assert.match(unverified.stdout, /no verified Wizard bundle/);
+  assert.match(unverified.stdout, /--bundle <path>/);
+  assert.match(unverified.stdout, /claude plugin marketplace remove straddle/);
+  assert.equal(unverifiedClaude.calls().some((line) => line.includes('"uninstall"') || line.includes('"remove"')), false);
+});
+
+test('wizard mcp remove deletes only Straddle-owned MCP entries and preserves custom or unreadable configs', async () => {
+  // Mixed state: straddle-api points to Straddle, straddle-docs points to a custom server.
+  const mixedRepo = nextRepo();
+  const mixedClaude = fakeClaude();
+  writeFileSync(join(mixedRepo, '.claude.json'), JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'http', url: API_MCP_URL },
+      'straddle-docs': { type: 'http', url: 'https://custom-docs.example.test/docs' },
+      unrelated: { type: 'http', url: 'https://unrelated.example.test/mcp' },
+    },
+  }, null, 2));
+  const mixed = await runWizard(['mcp', 'remove', '--client', 'claude', '--yes'], { cwd: mixedRepo, claude: mixedClaude });
+  assert.equal(mixed.code, 0, mixed.stdout + mixed.stderr);
+  assert.match(mixed.stdout, /ok\s+claude mcp remove -s user straddle-api/);
+  assert.doesNotMatch(mixed.stdout, /ok\s+claude mcp remove -s user straddle-docs/);
+  assert.match(mixed.stdout, /straddle-docs points to https:\/\/custom-docs\.example\.test\/docs/);
+  assert.match(mixed.stdout, /claude mcp remove -s user straddle-docs/);
+  const mixedAfter = JSON.parse(readFileSync(join(mixedRepo, '.claude.json'), 'utf8'));
+  assert.equal('straddle-api' in mixedAfter.mcpServers, false);
+  assert.deepEqual(mixedAfter.mcpServers['straddle-docs'], { type: 'http', url: 'https://custom-docs.example.test/docs' });
+  assert.deepEqual(mixedAfter.mcpServers.unrelated, { type: 'http', url: 'https://unrelated.example.test/mcp' });
+
+  // Foreign spoofed URL: nothing removed, exits 1 with manual instructions.
+  const foreignRepo = nextRepo();
+  const foreignClaude = fakeClaude();
+  writeFileSync(join(foreignRepo, '.claude.json'), JSON.stringify({
+    mcpServers: { 'straddle-api': { type: 'http', url: 'https://mcp.straddle.com.evil.test/mcp' } },
+  }, null, 2));
+  const foreign = await runWizard(['mcp', 'remove', '--client', 'claude', '--yes'], { cwd: foreignRepo, claude: foreignClaude });
+  assert.equal(foreign.code, 1, foreign.stdout + foreign.stderr);
+  assert.match(foreign.stdout, /https:\/\/mcp\.straddle\.com\.evil\.test\/mcp/);
+  assert.match(foreign.stdout, /claude mcp remove -s user straddle-api/);
+  assert.equal(foreignClaude.calls().some((line) => line.includes('"remove"')), false);
+  const foreignAfter = JSON.parse(readFileSync(join(foreignRepo, '.claude.json'), 'utf8'));
+  assert.equal(foreignAfter.mcpServers['straddle-api'].url, 'https://mcp.straddle.com.evil.test/mcp');
+
+  // Corrupt .claude.json: fails closed, removes nothing.
+  const corruptRepo = nextRepo();
+  const corruptClaude = fakeClaude();
+  writeFileSync(join(corruptRepo, '.claude.json'), '{not-valid-json');
+  const corrupt = await runWizard(['mcp', 'remove', '--client', 'claude', '--yes'], { cwd: corruptRepo, claude: corruptClaude });
+  assert.equal(corrupt.code, 1, corrupt.stdout + corrupt.stderr);
+  assert.match(corrupt.stdout, /couldn't inspect Claude Code's configured MCP servers/);
+  assert.equal(corruptClaude.calls().some((line) => line.includes('"remove"')), false);
+});
+
+test('Codex CLI remove and mcp remove verify marketplace and MCP ownership end to end', async () => {
+  const foreignDir = tempDir('codex-foreign-market');
+  const dir = tempDir('fake-codex-bin');
+  const logPath = join(dir, 'calls.log');
+  const mcpJson = JSON.stringify([
+    { name: 'straddle-api', transport: { type: 'streamable_http', url: API_MCP_URL } },
+    { name: 'straddle-docs', transport: { type: 'streamable_http', url: 'https://custom.codex.example/docs' } },
+  ]);
+  const marketJson = JSON.stringify({ marketplaces: [{ name: 'straddle', root: foreignDir }] });
+  const pluginJson = JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: '0.1.0' }] });
+  writeFileSync(join(dir, 'codex'), `#!/bin/sh
+echo "$*" >> '${logPath}'
+case "$*" in
+  --version) echo 'codex-cli 0.156.1' ;;
+  "login status") echo 'Logged in' ;;
+  "plugin list --json") printf '%s\\n' '${pluginJson}' ;;
+  "plugin marketplace list --json") printf '%s\\n' '${marketJson}' ;;
+  "mcp list --json") printf '%s\\n' '${mcpJson}' ;;
+  "mcp remove straddle-api") echo 'Removed straddle-api' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`);
+  chmodSync(join(dir, 'codex'), 0o755);
+  const env = {
+    HOME: dir,
+    CODEX_HOME: join(dir, '.codex'),
+    PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+  };
+  const repo = nextRepo();
+
+  const remove = await runWizard(['remove', '--client', 'codex', '--yes'], { cwd: repo, env });
+  assert.equal(remove.code, 1, remove.stdout + remove.stderr);
+  assert.ok(remove.stdout.includes(foreignDir), remove.stdout);
+  assert.match(remove.stdout, /codex plugin remove straddle@straddle/);
+  assert.match(remove.stdout, /codex plugin marketplace remove straddle/);
+
+  const mcpRemove = await runWizard(['mcp', 'remove', '--client', 'codex', '--yes'], { cwd: repo, env });
+  assert.equal(mcpRemove.code, 0, mcpRemove.stdout + mcpRemove.stderr);
+  assert.match(mcpRemove.stdout, /ok\s+codex mcp remove straddle-api/);
+  assert.match(mcpRemove.stdout, /straddle-docs points to https:\/\/custom\.codex\.example\/docs/);
+  assert.match(mcpRemove.stdout, /codex mcp remove straddle-docs/);
+
+  const calls = readFileSync(logPath, 'utf8').trim().split('\n');
+  assert.equal(calls.includes('mcp remove straddle-api'), true);
+  assert.equal(calls.includes('mcp remove straddle-docs'), false);
+  assert.equal(calls.includes('plugin remove straddle@straddle'), false);
+  assert.equal(calls.includes('plugin marketplace remove straddle'), false);
 });

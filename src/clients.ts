@@ -126,8 +126,8 @@ function matchesStraddleMcpUrl(candidate: string, expected: string): boolean {
     && actual.port === target.port
     && actual.username === ''
     && actual.password === ''
-    && actual.search === ''
-    && actual.hash === ''
+    && !actual.href.includes('?')
+    && !actual.href.includes('#')
     && stripSlash(actual.pathname) === stripSlash(target.pathname);
 }
 
