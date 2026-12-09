@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
@@ -68,6 +68,28 @@ export function runCommands(commands: readonly Command[], env: NodeJS.ProcessEnv
 // `verified`: every copy the client reports loading the plugin from has exactly the content of the Wizard's bundle.
 export interface PluginState { state: 'installed' | 'disabled' | 'missing' | 'unverified'; version: string | null; verified: boolean }
 
+export type MarketplaceState =
+  | { state: 'missing' }
+  | { state: 'present'; path: string | null }
+  | { state: 'unverified' };
+
+export type StraddleMcpName = 'straddle-api' | 'straddle-docs';
+
+export type McpServerOwnership =
+  | { state: 'missing' }
+  | { state: 'owned'; url: string }
+  | { state: 'foreign'; url: string | null };
+
+export type McpServersState =
+  | { state: 'known'; servers: Record<StraddleMcpName, McpServerOwnership> }
+  | { state: 'unverified'; reason: string };
+
+const STRADDLE_MCP_URLS: Record<StraddleMcpName, string> = {
+  'straddle-api': API_MCP_URL,
+  'straddle-docs': DOCS_MCP_URL,
+};
+const STRADDLE_MCP_NAMES: readonly StraddleMcpName[] = ['straddle-api', 'straddle-docs'];
+
 export interface ClientState {
   name: ClientName;
   label: string;
@@ -75,14 +97,102 @@ export interface ClientState {
   loggedIn: boolean | null;
   plugin: PluginState;
   marketplacePath: string | null;
+  marketplace: MarketplaceState;
+  mcpServers: McpServersState;
   apiMcp: string;
 }
 
+function samePath(a: string, b: string): boolean {
+  const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+  return canonical(a) === canonical(b);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function matchesStraddleMcpUrl(candidate: string, expected: string): boolean {
+  let actual: URL;
+  let target: URL;
+  try {
+    actual = new URL(candidate);
+    target = new URL(expected);
+  } catch {
+    return false;
+  }
+  const stripSlash = (p: string) => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p);
+  return actual.protocol === target.protocol
+    && actual.hostname === target.hostname
+    && actual.port === target.port
+    && actual.username === ''
+    && actual.password === ''
+    && actual.search === ''
+    && actual.hash === ''
+    && stripSlash(actual.pathname) === stripSlash(target.pathname);
+}
+
+function classifyMcpEntry(name: StraddleMcpName, config: unknown): McpServerOwnership {
+  const command = text(field(config, 'command'));
+  const type = text(field(config, 'type'));
+  const url = text(field(config, 'url')) ?? null;
+  if (!command && type !== 'stdio' && url !== null && matchesStraddleMcpUrl(url, STRADDLE_MCP_URLS[name])) {
+    return { state: 'owned', url };
+  }
+  return { state: 'foreign', url };
+}
+
+function readClaudeMcpServers(env: NodeJS.ProcessEnv): McpServersState {
+  const path = join(env.CLAUDE_CONFIG_DIR || env.HOME || homedir(), '.claude.json');
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } };
+    }
+    return { state: 'unverified', reason: `could not read ${path}` };
+  }
+  const parsed = parseJson(raw);
+  if (!isPlainObject(parsed)) return { state: 'unverified', reason: `could not parse ${path}` };
+  const mcpServers = parsed.mcpServers;
+  if (mcpServers === undefined) {
+    return { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } };
+  }
+  if (!isPlainObject(mcpServers)) return { state: 'unverified', reason: `unexpected mcpServers format in ${path}` };
+  return {
+    state: 'known',
+    servers: {
+      'straddle-api': Object.hasOwn(mcpServers, 'straddle-api') ? classifyMcpEntry('straddle-api', mcpServers['straddle-api']) : { state: 'missing' },
+      'straddle-docs': Object.hasOwn(mcpServers, 'straddle-docs') ? classifyMcpEntry('straddle-docs', mcpServers['straddle-docs']) : { state: 'missing' },
+    },
+  };
+}
+
+function inspectCodexMcpServers(listed: unknown): McpServersState {
+  if (!Array.isArray(listed)) return { state: 'unverified', reason: '`codex mcp list --json` failed' };
+  const classify = (name: StraddleMcpName): McpServerOwnership => {
+    const matches = listed.filter((s) => field(s, 'name') === name);
+    if (!matches.length) return { state: 'missing' };
+    if (matches.length > 1) return { state: 'foreign', url: null };
+    return classifyMcpEntry(name, field(matches[0], 'transport'));
+  };
+  return {
+    state: 'known',
+    servers: {
+      'straddle-api': classify('straddle-api'),
+      'straddle-docs': classify('straddle-docs'),
+    },
+  };
+}
+
 // Where Claude Code keeps the "straddle" marketplace: the directory it was added from, or its own copy of a Git source.
-function claudeMarketplacePath(env: NodeJS.ProcessEnv): string | null {
-  const markets = parseJson(native('claude', ['plugin', 'marketplace', 'list', '--json'], env).stdout);
-  const market = Array.isArray(markets) ? markets.find((m) => field(m, 'name') === 'straddle') : undefined;
-  return text(field(market, 'installLocation')) ?? text(field(market, 'path')) ?? null;
+function claudeMarketplace(env: NodeJS.ProcessEnv): MarketplaceState {
+  const res = native('claude', ['plugin', 'marketplace', 'list', '--json'], env);
+  const markets = res.status === 0 ? parseJson(res.stdout) : undefined;
+  if (!Array.isArray(markets)) return { state: 'unverified' };
+  const market = markets.find((m) => field(m, 'name') === 'straddle');
+  if (!market) return { state: 'missing' };
+  return { state: 'present', path: text(field(market, 'installLocation')) ?? text(field(market, 'path')) ?? null };
 }
 
 function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<string | null>, bundle: Bundle | null): PluginState {
@@ -97,9 +207,11 @@ function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<
 function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
   const auth = native('claude', ['auth', 'status', '--json'], env);
   const loggedIn = field(parseJson(auth.stdout), 'loggedIn');
-  const listed = parseJson(native('claude', ['plugin', 'list', '--json'], env).stdout);
+  const pluginList = native('claude', ['plugin', 'list', '--json'], env);
+  const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const entry = Array.isArray(listed) ? listed.find((p) => field(p, 'id') === PLUGIN_ID) : undefined;
-  const marketplacePath = claudeMarketplacePath(env);
+  const marketplace = claudeMarketplace(env);
+  const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
   // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
   const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, text(field(entry, 'installPath')) ?? null], bundle);
   return {
@@ -109,6 +221,8 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
     loggedIn: typeof loggedIn === 'boolean' ? loggedIn : null,
     plugin,
     marketplacePath,
+    marketplace,
+    mcpServers: readClaudeMcpServers(env),
     apiMcp: plugin.state === 'installed'
       ? 'declared by the Straddle plugin; Claude Code sends STRADDLE_API_KEY from the environment it starts in'
       : plugin.state === 'disabled'
@@ -119,15 +233,24 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
 
 function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
   const login = native('codex', ['login', 'status'], env);
-  const listed = parseJson(native('codex', ['plugin', 'list', '--json'], env).stdout);
+  const pluginList = native('codex', ['plugin', 'list', '--json'], env);
+  const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const installed = field(listed, 'installed');
   const entry = Array.isArray(installed) ? installed.find((p) => field(p, 'pluginId') === PLUGIN_ID) : undefined;
-  const markets = field(parseJson(native('codex', ['plugin', 'marketplace', 'list', '--json'], env).stdout), 'marketplaces');
+  const marketList = native('codex', ['plugin', 'marketplace', 'list', '--json'], env);
+  const markets = marketList.status === 0 ? field(parseJson(marketList.stdout), 'marketplaces') : undefined;
   const market = Array.isArray(markets) ? markets.find((m) => field(m, 'name') === 'straddle') : undefined;
+  const marketplace: MarketplaceState = !Array.isArray(markets)
+    ? { state: 'unverified' }
+    : market
+      ? { state: 'present', path: text(field(market, 'root')) ?? null }
+      : { state: 'missing' };
+  const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
   // Codex loads the copy `codex plugin add` makes in its plugin cache, not the marketplace directory.
   const pluginVersion = text(field(entry, 'version'));
   const cached = pluginVersion ? join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'plugins', 'cache', 'straddle', 'straddle', pluginVersion) : null;
-  const servers = parseJson(native('codex', ['mcp', 'list', '--json'], env).stdout);
+  const mcpList = native('codex', ['mcp', 'list', '--json'], env);
+  const servers = mcpList.status === 0 ? parseJson(mcpList.stdout) : undefined;
   const api = Array.isArray(servers) ? servers.find((s) => field(s, 'name') === 'straddle-api') : undefined;
   const bearer = text(field(field(api, 'transport'), 'bearer_token_env_var'));
   return {
@@ -136,7 +259,9 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     version,
     loggedIn: login.status === null ? null : login.status === 0,
     plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
-    marketplacePath: text(field(market, 'root')) ?? null,
+    marketplacePath,
+    marketplace,
+    mcpServers: inspectCodexMcpServers(servers),
     apiMcp: bearer
       ? `straddle-api reads ${bearer} (codex mcp)`
       : api
@@ -203,6 +328,8 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
       ? { state: 'installed', version: text(field(manifest(copies[0]!), 'version')) ?? null, verified: bundle !== null && copies.every((d) => matchesBundle(d, bundle)) }
       : { state: 'unverified', version: null, verified: false },
     marketplacePath: null,
+    marketplace: { state: 'unverified' },
+    mcpServers: { state: 'unverified', reason: 'Cursor MCP servers are managed manually' },
     apiMcp: configured
       ? `${configured} in ~/.cursor/mcp.json`
       : declaring
@@ -217,7 +344,17 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
   const version = probe.status === 0 ? (/(\d+\.\d+\.\d+\S*)/.exec(probe.stdout)?.[1] ?? probe.stdout) : null;
   if (name === 'cursor') return inspectCursor(env, version, bundle);
   if (version === null) {
-    return { name, label: CLIENT_LABEL[name], version, loggedIn: null, plugin: { state: 'missing', version: null, verified: false }, marketplacePath: null, apiMcp: 'unverified' };
+    return {
+      name,
+      label: CLIENT_LABEL[name],
+      version,
+      loggedIn: null,
+      plugin: { state: 'missing', version: null, verified: false },
+      marketplacePath: null,
+      marketplace: { state: 'unverified' },
+      mcpServers: { state: 'unverified', reason: `${CLIENT_LABEL[name]} is not installed` },
+      apiMcp: 'unverified',
+    };
   }
   return name === 'claude' ? inspectClaude(env, version, bundle) : inspectCodex(env, version, bundle);
 }
@@ -233,8 +370,7 @@ const CURSOR_PLUGIN_STEPS = [
 export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: [...CURSOR_PLUGIN_STEPS] };
   // A "straddle" marketplace registered from another place is the developer's; the Wizard never replaces it.
-  const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
-  if (state.marketplacePath && real(state.marketplacePath) !== real(bundle.path)) {
+  if (state.marketplacePath && !samePath(state.marketplacePath, bundle.path)) {
     return { kind: 'manual', steps: [`${state.label} already has a marketplace named "straddle" at ${state.marketplacePath}, not the verified ${bundle.path}. I won't replace it. If it's stale, remove it with \`${state.name} plugin marketplace remove straddle\`, then run \`wizard install\` again.`] };
   }
   const commands: Command[] = [];
@@ -267,25 +403,75 @@ export function updatePlan(state: ClientState, bundle: Bundle): ConfigPlan {
   };
 }
 
-export function removePlan(state: ClientState): ConfigPlan {
+export function removePlan(state: ClientState, bundle: Bundle | null = null): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Uninstall the "straddle" plugin in Cursor and remove its team marketplace if you added it only for Straddle.'] };
-  if (state.name === 'claude') {
+  const client = state.name;
+  const uninstallCmd: Command = client === 'claude'
+    ? { bin: 'claude', args: ['plugin', 'uninstall', PLUGIN_ID], already: /not_installed|not found in installed plugins/ }
+    : { bin: 'codex', args: ['plugin', 'remove', PLUGIN_ID] };
+  const marketplaceCmd: Command = client === 'claude'
+    ? { bin: 'claude', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not found/i }
+    : { bin: 'codex', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not (found|configured)|No marketplace/i };
+  const removeNote = client === 'claude'
+    ? 'Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with `wizard mcp add` stay until `wizard mcp remove`.'
+    : 'Only the Straddle plugin and its "straddle" marketplace are removed. Run `wizard mcp remove --client codex` to remove the straddle-api credential route.';
+
+  if (state.marketplace.state === 'unverified') {
     return {
-      kind: 'commands',
-      commands: [
-        { bin: 'claude', args: ['plugin', 'uninstall', PLUGIN_ID], already: /not_installed|not found in installed plugins/ },
-        { bin: 'claude', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not found/i },
+      kind: 'manual',
+      steps: [
+        `I couldn't inspect ${state.label}'s "straddle" marketplace to confirm it belongs to the Wizard. I won't remove it automatically.`,
+        'If you want to remove the plugin and marketplace manually, run:',
+        `  ${displayCommand(uninstallCmd)}`,
+        `  ${displayCommand(marketplaceCmd)}`,
       ],
-      note: 'Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with `wizard mcp add` stay until `wizard mcp remove`.',
     };
   }
+
+  if (state.marketplace.state === 'present') {
+    const owned = bundle !== null && state.marketplace.path !== null && samePath(state.marketplace.path, bundle.path);
+    if (!owned) {
+      const why = bundle === null
+        ? `${state.label} has a "straddle" marketplace${state.marketplace.path ? ` at ${state.marketplace.path}` : ''}, and there is no verified Wizard bundle on this machine to confirm ownership. I won't remove it automatically.`
+        : state.marketplace.path
+          ? `${state.label}'s "straddle" marketplace points to ${state.marketplace.path}, not the Wizard's verified bundle (${bundle.path}). I won't remove it or any plugin installed from it.`
+          : `${state.label} has a "straddle" marketplace whose location doesn't match the Wizard's verified bundle (${bundle.path}). I won't remove it or any plugin installed from it.`;
+      const steps = [why];
+      if (bundle === null) steps.push('Pass `--bundle <path>` if you installed from a local bundle, or remove it manually:');
+      else steps.push('If you want to remove it manually, run:');
+      if (state.plugin.state !== 'missing') steps.push(`  ${displayCommand(uninstallCmd)}`);
+      steps.push(`  ${displayCommand(marketplaceCmd)}`);
+      return { kind: 'manual', steps };
+    }
+    if (state.plugin.state === 'unverified') {
+      return {
+        kind: 'manual',
+        steps: [
+          `I couldn't inspect ${state.label}'s installed plugins to confirm whether ${PLUGIN_ID} is installed. I won't remove it automatically.`,
+          'If you want to remove the plugin and marketplace manually, run:',
+          `  ${displayCommand(uninstallCmd)}`,
+          `  ${displayCommand(marketplaceCmd)}`,
+        ],
+      };
+    }
+    const commands: Command[] = [];
+    if (state.plugin.state !== 'missing') commands.push(uninstallCmd);
+    commands.push(marketplaceCmd);
+    return { kind: 'commands', commands, note: removeNote };
+  }
+
+  if (state.plugin.state === 'missing') {
+    return { kind: 'nothing', note: `No Straddle plugin or "straddle" marketplace is registered in ${state.label}. Nothing to remove.` };
+  }
+  if (state.plugin.state === 'installed' && state.plugin.verified) {
+    return { kind: 'commands', commands: [uninstallCmd], note: removeNote };
+  }
+  const reason = state.plugin.state === 'unverified'
+    ? `I couldn't inspect ${state.label}'s installed plugins to confirm ownership of ${PLUGIN_ID}. I won't remove it automatically.`
+    : `${state.label} has ${PLUGIN_ID} installed without a Wizard-owned "straddle" marketplace or a copy matching the verified bundle. I won't remove it automatically.`;
   return {
-    kind: 'commands',
-    commands: [
-      { bin: 'codex', args: ['plugin', 'remove', PLUGIN_ID] },
-      { bin: 'codex', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not (found|configured)|No marketplace/i },
-    ],
-    note: 'Only the Straddle plugin and its "straddle" marketplace are removed. Run `wizard mcp remove --client codex` to remove the straddle-api credential route.',
+    kind: 'manual',
+    steps: [reason, 'If you want to remove it manually, run:', `  ${displayCommand(uninstallCmd)}`],
   };
 }
 
@@ -316,19 +502,54 @@ export function mcpAddPlan(state: ClientState): ConfigPlan {
   return { kind: 'commands', commands, note: 'straddle-api reads STRADDLE_API_KEY from the environment Codex starts in. Other MCP servers stay as they are.' };
 }
 
+function mcpRemoveCommand(client: 'claude' | 'codex', name: StraddleMcpName): Command {
+  return client === 'claude'
+    ? { bin: 'claude', args: ['mcp', 'remove', '-s', 'user', name], already: /No MCP server named/ }
+    : { bin: 'codex', args: ['mcp', 'remove', name], already: /No MCP server named/ };
+}
+
+function foreignMcpLine(client: 'claude' | 'codex', name: StraddleMcpName, url: string | null): string {
+  const target = url ? `points to ${url}` : 'is not configured with Straddle\'s URL';
+  return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). I left it untouched; remove it manually with \`${displayCommand(mcpRemoveCommand(client, name))}\` if desired.`;
+}
+
 export function mcpRemovePlan(state: ClientState): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Remove straddle-api and straddle-docs in Cursor (Settings > MCP) or from ~/.cursor/mcp.json.'] };
-  if (state.name === 'claude') {
+  const client = state.name;
+  if (state.mcpServers.state === 'unverified') {
     return {
-      kind: 'commands',
-      commands: ['straddle-api', 'straddle-docs'].map((name) => ({ bin: 'claude', args: ['mcp', 'remove', '-s', 'user', name], already: /No MCP server named/ })),
-      note: 'Removes only the client-level Straddle servers. Servers the Straddle plugin declares go with `wizard remove`.',
+      kind: 'manual',
+      steps: [
+        `I couldn't inspect ${state.label}'s configured MCP servers (${state.mcpServers.reason}), so I can't confirm which entries point to Straddle. I won't remove them automatically.`,
+        'Check your MCP configuration and remove any Straddle-owned entries manually:',
+        ...STRADDLE_MCP_NAMES.map((name) => `  ${displayCommand(mcpRemoveCommand(client, name))}`),
+      ],
     };
   }
+  const owned: StraddleMcpName[] = [];
+  const foreign: Array<{ name: StraddleMcpName; url: string | null }> = [];
+  for (const name of STRADDLE_MCP_NAMES) {
+    const entry = state.mcpServers.servers[name];
+    if (entry.state === 'owned') owned.push(name);
+    else if (entry.state === 'foreign') foreign.push({ name, url: entry.url });
+  }
+  if (!owned.length && !foreign.length) {
+    return { kind: 'nothing', note: `No client-level Straddle MCP servers are registered in ${state.label}. Nothing to remove.` };
+  }
+  if (!owned.length) {
+    return {
+      kind: 'manual',
+      steps: foreign.map(({ name, url }) => foreignMcpLine(client, name, url)),
+    };
+  }
+  const baseNote = client === 'claude'
+    ? 'Removes only the client-level Straddle servers. Servers the Straddle plugin declares go with `wizard remove`.'
+    : 'Removes only the client-level Straddle servers.';
+  const preservedNote = foreign.map(({ name, url }) => foreignMcpLine(client, name, url)).join(' ');
   return {
     kind: 'commands',
-    commands: ['straddle-api', 'straddle-docs'].map((name) => ({ bin: 'codex', args: ['mcp', 'remove', name], already: /No MCP server named/ })),
-    note: 'Removes only the client-level Straddle servers.',
+    commands: owned.map((name) => mcpRemoveCommand(client, name)),
+    note: preservedNote ? `${baseNote} ${preservedNote}` : baseNote,
   };
 }
 

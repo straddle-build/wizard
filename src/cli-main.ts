@@ -128,9 +128,11 @@ async function confirmAndRun(plan: ConfigPlan, heading: string): Promise<number>
 
 async function configure(kind: 'install' | 'remove' | 'mcp add' | 'mcp remove'): Promise<number> {
   const client = pickClient();
-  const state = inspectClient(client, env);
+  const localBundle = kind === 'remove' ? findBundle({ override: bundlePath, env }) : null;
+  const bundle = localBundle?.ok ? localBundle.bundle : null;
+  const state = inspectClient(client, env, bundle);
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }
-  if (kind === 'remove') return confirmAndRun(removePlan(state), `Remove the Straddle plugin from ${state.label}:`);
+  if (kind === 'remove') return confirmAndRun(removePlan(state, bundle), `Remove the Straddle plugin from ${state.label}:`);
   if (kind === 'mcp add') return confirmAndRun(mcpAddPlan(state), `Register the Straddle API MCP and Docs MCP in ${state.label}:`);
   if (kind === 'mcp remove') return confirmAndRun(mcpRemovePlan(state), `Remove the Straddle MCP servers from ${state.label}:`);
   const prepared = await preparedBundle();

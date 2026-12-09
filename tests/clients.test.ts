@@ -5,7 +5,7 @@ import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { CLIENT_NAMES, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand, runCommands } from '../src/clients.ts';
+import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, mcpRemovePlan, removePlan, reviewCommand, runCommands } from '../src/clients.ts';
 import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
 import { readObservedEvents } from '../src/events.ts';
 import { ROOT, SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
@@ -312,4 +312,343 @@ test('inspectClient, runCommands, and codexMcpOff ignore shims in repo node_modu
     process.chdir(saved);
   }
   assert.equal(existsSync(shimHit), false);
+});
+
+function stubClientEnv(bin: 'claude' | 'codex', outputs: Record<string, string | { stdout?: string; status: number }>) {
+  const dir = tempDir(`stub-${bin}`);
+  const home = join(dir, 'home');
+  mkdirSync(home, { recursive: true });
+  const cases = Object.entries(outputs).map(([args, res]) => {
+    const stdout = typeof res === 'string' ? res : (res.stdout ?? '');
+    const status = typeof res === 'string' ? 0 : res.status;
+    return `  ${JSON.stringify(args)}) printf '%s\\n' '${stdout.replace(/'/g, `'\\''`)}'; exit ${status} ;;`;
+  }).join('\n');
+  writeFileSync(join(dir, bin), `#!/bin/sh\ncase "$*" in\n${cases}\n  *) exit 1 ;;\nesac\n`);
+  chmodSync(join(dir, bin), 0o755);
+  return {
+    home,
+    env: { HOME: home, CODEX_HOME: join(home, '.codex'), PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') },
+  };
+}
+
+test('removePlan verifies marketplace and plugin ownership for Claude Code, Codex, and Cursor', () => {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+  const bundle = check.bundle;
+  const symlinkedBundle = join(tempDir('bundle-link'), 'straddle-link');
+  symlinkSync(bundle.path, symlinkedBundle);
+  const foreignDir = tempDir('foreign-marketplace');
+
+  // Claude Code: owned marketplace (even through a symlink) removes plugin and marketplace automatically.
+  const claudeOwned = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: symlinkedBundle }]),
+  });
+  const claudeOwnedPlan = removePlan(inspectClient('claude', claudeOwned.env, bundle), bundle);
+  assert.equal(claudeOwnedPlan.kind, 'commands');
+  if (claudeOwnedPlan.kind === 'commands') {
+    assert.deepEqual(claudeOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['claude', 'plugin', 'uninstall', 'straddle@straddle'],
+      ['claude', 'plugin', 'marketplace', 'remove', 'straddle'],
+    ]);
+  }
+
+  // Claude Code: owned marketplace with disabled plugin removes both; with missing plugin removes only the marketplace.
+  const claudeDisabled = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: false, installPath: bundle.path }]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
+  });
+  const claudeDisabledPlan = removePlan(inspectClient('claude', claudeDisabled.env, bundle), bundle);
+  assert.equal(claudeDisabledPlan.kind, 'commands');
+  if (claudeDisabledPlan.kind === 'commands') assert.equal(claudeDisabledPlan.commands.length, 2);
+
+  const claudeMarketOnly = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
+  });
+  const claudeMarketOnlyPlan = removePlan(inspectClient('claude', claudeMarketOnly.env, bundle), bundle);
+  assert.equal(claudeMarketOnlyPlan.kind, 'commands');
+  if (claudeMarketOnlyPlan.kind === 'commands') {
+    assert.deepEqual(claudeMarketOnlyPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['claude', 'plugin', 'marketplace', 'remove', 'straddle'],
+    ]);
+  }
+
+  // Claude Code: foreign marketplace preserves both marketplace and plugin and prints manual removal steps.
+  const claudeForeign = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: '0.1.0', enabled: true, installPath: foreignDir }]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: foreignDir }]),
+  });
+  const claudeForeignPlan = removePlan(inspectClient('claude', claudeForeign.env, bundle), bundle);
+  assert.equal(claudeForeignPlan.kind, 'manual');
+  if (claudeForeignPlan.kind === 'manual') {
+    const text = claudeForeignPlan.steps.join('\n');
+    assert.ok(text.includes(foreignDir), text);
+    assert.ok(text.includes(bundle.path), text);
+    assert.match(text, /claude plugin uninstall straddle@straddle/);
+    assert.match(text, /claude plugin marketplace remove straddle/);
+  }
+
+  // Claude Code: marketplace with no reported path (e.g. remote/git) or missing verified bundle fails closed to manual.
+  const claudeRemote = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([]),
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', source: 'github' }]),
+  });
+  const claudeRemotePlan = removePlan(inspectClient('claude', claudeRemote.env, bundle), bundle);
+  assert.equal(claudeRemotePlan.kind, 'manual');
+  const claudeNoBundlePlan = removePlan(inspectClient('claude', claudeOwned.env, null), null);
+  assert.equal(claudeNoBundlePlan.kind, 'manual');
+  if (claudeNoBundlePlan.kind === 'manual') {
+    const text = claudeNoBundlePlan.steps.join('\n');
+    assert.match(text, /no verified Wizard bundle/);
+    assert.match(text, /--bundle <path>/);
+    assert.match(text, /claude plugin marketplace remove straddle/);
+  }
+
+  // Claude Code: failed marketplace or plugin inspection fails closed to manual.
+  const claudeMarketFail = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([]),
+    'plugin marketplace list --json': { stdout: 'error', status: 1 },
+  });
+  assert.equal(removePlan(inspectClient('claude', claudeMarketFail.env, bundle), bundle).kind, 'manual');
+
+  const claudePluginFail = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': { stdout: 'error', status: 1 },
+    'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
+  });
+  assert.equal(removePlan(inspectClient('claude', claudePluginFail.env, bundle), bundle).kind, 'manual');
+
+  // Claude Code: nothing registered returns nothing; orphaned verified plugin removes plugin only; orphaned unverified plugin is manual.
+  const claudeEmpty = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([]),
+    'plugin marketplace list --json': JSON.stringify([]),
+  });
+  assert.equal(removePlan(inspectClient('claude', claudeEmpty.env, null), null).kind, 'nothing');
+
+  const claudeOrphanVerified = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
+    'plugin marketplace list --json': JSON.stringify([]),
+  });
+  const orphanVerifiedPlan = removePlan(inspectClient('claude', claudeOrphanVerified.env, bundle), bundle);
+  assert.equal(orphanVerifiedPlan.kind, 'commands');
+  if (orphanVerifiedPlan.kind === 'commands') {
+    assert.deepEqual(orphanVerifiedPlan.commands.map((c) => [c.bin, ...c.args]), [['claude', 'plugin', 'uninstall', 'straddle@straddle']]);
+  }
+
+  const claudeOrphanUnverified = stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: '0.1.0', enabled: true, installPath: foreignDir }]),
+    'plugin marketplace list --json': JSON.stringify([]),
+  });
+  assert.equal(removePlan(inspectClient('claude', claudeOrphanUnverified.env, bundle), bundle).kind, 'manual');
+
+  // Codex: owned marketplace removes automatically; foreign or unverified marketplace stays manual; missing returns nothing.
+  const codexOwned = stubClientEnv('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in',
+    'plugin list --json': JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: bundle.pluginVersion }] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: bundle.path }] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  const codexOwnedPlan = removePlan(inspectClient('codex', codexOwned.env, bundle), bundle);
+  assert.equal(codexOwnedPlan.kind, 'commands');
+  if (codexOwnedPlan.kind === 'commands') {
+    assert.deepEqual(codexOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['codex', 'plugin', 'remove', 'straddle@straddle'],
+      ['codex', 'plugin', 'marketplace', 'remove', 'straddle'],
+    ]);
+  }
+
+  const codexForeign = stubClientEnv('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in',
+    'plugin list --json': JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: '0.1.0' }] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: foreignDir }] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  const codexForeignPlan = removePlan(inspectClient('codex', codexForeign.env, bundle), bundle);
+  assert.equal(codexForeignPlan.kind, 'manual');
+  if (codexForeignPlan.kind === 'manual') {
+    const text = codexForeignPlan.steps.join('\n');
+    assert.ok(text.includes(foreignDir), text);
+    assert.match(text, /codex plugin remove straddle@straddle/);
+    assert.match(text, /codex plugin marketplace remove straddle/);
+  }
+
+  const codexMarketFail = stubClientEnv('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in',
+    'plugin list --json': JSON.stringify({ installed: [] }),
+    'plugin marketplace list --json': { stdout: 'error', status: 1 },
+    'mcp list --json': JSON.stringify([]),
+  });
+  assert.equal(removePlan(inspectClient('codex', codexMarketFail.env, bundle), bundle).kind, 'manual');
+
+  const codexEmpty = stubClientEnv('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in',
+    'plugin list --json': JSON.stringify({ installed: [] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  assert.equal(removePlan(inspectClient('codex', codexEmpty.env, bundle), bundle).kind, 'nothing');
+
+  // Cursor remains manual.
+  const cursorState = inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, bundle);
+  assert.equal(removePlan(cursorState, bundle).kind, 'manual');
+});
+
+test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spoofed, missing, and unverified states', () => {
+  const baseClaude = () => stubClientEnv('claude', {
+    '--version': '2.1.293 (Claude Code)',
+    'auth status --json': JSON.stringify({ loggedIn: true }),
+    'plugin list --json': JSON.stringify([]),
+    'plugin marketplace list --json': JSON.stringify([]),
+  });
+
+  // Claude: absent .claude.json means nothing to remove.
+  const claudeNone = baseClaude();
+  assert.equal(mcpRemovePlan(inspectClient('claude', claudeNone.env)).kind, 'nothing');
+
+  // Claude: both owned (with normalized trailing slash, uppercase host, default port) under CLAUDE_CONFIG_DIR.
+  const claudeOwned = baseClaude();
+  const cfgDir = join(claudeOwned.home, 'custom-claude-cfg');
+  mkdirSync(cfgDir, { recursive: true });
+  writeFileSync(join(cfgDir, '.claude.json'), JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'http', url: 'HTTPS://MCP.STRADDLE.COM:443/mcp/' },
+      'straddle-docs': { type: 'http', url: `${DOCS_MCP_URL}/` },
+      unrelated: { type: 'http', url: 'https://example.invalid/mcp' },
+    },
+  }));
+  const claudeOwnedPlan = mcpRemovePlan(inspectClient('claude', { ...claudeOwned.env, CLAUDE_CONFIG_DIR: cfgDir }));
+  assert.equal(claudeOwnedPlan.kind, 'commands');
+  if (claudeOwnedPlan.kind === 'commands') {
+    assert.deepEqual(claudeOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['claude', 'mcp', 'remove', '-s', 'user', 'straddle-api'],
+      ['claude', 'mcp', 'remove', '-s', 'user', 'straddle-docs'],
+    ]);
+  }
+
+  // Claude: mixed state removes only owned server and prints manual removal steps for the foreign server.
+  const claudeMixed = baseClaude();
+  writeFileSync(join(claudeMixed.home, '.claude.json'), JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'http', url: API_MCP_URL },
+      'straddle-docs': { type: 'http', url: 'https://docs.custom.example/docs' },
+    },
+  }));
+  const claudeMixedPlan = mcpRemovePlan(inspectClient('claude', claudeMixed.env));
+  assert.equal(claudeMixedPlan.kind, 'commands');
+  if (claudeMixedPlan.kind === 'commands') {
+    assert.deepEqual(claudeMixedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['claude', 'mcp', 'remove', '-s', 'user', 'straddle-api'],
+    ]);
+    assert.match(claudeMixedPlan.note, /straddle-docs points to https:\/\/docs\.custom\.example\/docs/);
+    assert.match(claudeMixedPlan.note, /claude mcp remove -s user straddle-docs/);
+  }
+
+  // Claude: spoofed hosts, wrong ports/protocols/paths/queries/credentials, swapped URLs, and stdio servers are rejected.
+  for (const badEntry of [
+    { type: 'http', url: 'https://mcp.straddle.com.evil.test/mcp' },
+    { type: 'http', url: 'http://mcp.straddle.com/mcp' },
+    { type: 'http', url: 'https://mcp.straddle.com:8443/mcp' },
+    { type: 'http', url: 'https://mcp.straddle.com/mcp/extra' },
+    { type: 'http', url: 'https://mcp.straddle.com/mcp?env=custom' },
+    { type: 'http', url: 'https://mcp.straddle.com/mcp#frag' },
+    { type: 'http', url: 'https://user:pass@mcp.straddle.com/mcp' },
+    { type: 'http', url: DOCS_MCP_URL },
+    { type: 'stdio', command: 'node', args: ['proxy.js'], url: API_MCP_URL },
+  ]) {
+    const claudeBad = baseClaude();
+    writeFileSync(join(claudeBad.home, '.claude.json'), JSON.stringify({ mcpServers: { 'straddle-api': badEntry } }));
+    const plan = mcpRemovePlan(inspectClient('claude', claudeBad.env));
+    assert.equal(plan.kind, 'manual', JSON.stringify(badEntry));
+    if (plan.kind === 'manual') {
+      assert.match(plan.steps.join('\n'), /claude mcp remove -s user straddle-api/);
+    }
+  }
+
+  // Claude: unreadable or corrupt .claude.json fails closed to manual.
+  const claudeCorrupt = baseClaude();
+  writeFileSync(join(claudeCorrupt.home, '.claude.json'), '{not-json');
+  assert.equal(mcpRemovePlan(inspectClient('claude', claudeCorrupt.env)).kind, 'manual');
+
+  const claudeBadShape = baseClaude();
+  writeFileSync(join(claudeBadShape.home, '.claude.json'), JSON.stringify({ mcpServers: ['bad'] }));
+  assert.equal(mcpRemovePlan(inspectClient('claude', claudeBadShape.env)).kind, 'manual');
+
+  // Codex: owned, mixed, foreign, missing, and failed inspection.
+  const codexStub = (mcpResult: string | { stdout?: string; status: number }) => stubClientEnv('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in',
+    'plugin list --json': JSON.stringify({ installed: [] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [] }),
+    'mcp list --json': mcpResult,
+  });
+
+  assert.equal(mcpRemovePlan(inspectClient('codex', codexStub('[]').env)).kind, 'nothing');
+
+  const codexOwnedPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+    { name: 'straddle-api', transport: { type: 'streamable_http', url: API_MCP_URL } },
+    { name: 'straddle-docs', transport: { type: 'streamable_http', url: DOCS_MCP_URL } },
+  ])).env));
+  assert.equal(codexOwnedPlan.kind, 'commands');
+  if (codexOwnedPlan.kind === 'commands') {
+    assert.deepEqual(codexOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['codex', 'mcp', 'remove', 'straddle-api'],
+      ['codex', 'mcp', 'remove', 'straddle-docs'],
+    ]);
+  }
+
+  const codexMixedPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+    { name: 'straddle-api', transport: { type: 'streamable_http', url: 'https://proxy.example.com/mcp' } },
+    { name: 'straddle-docs', transport: { type: 'streamable_http', url: DOCS_MCP_URL } },
+  ])).env));
+  assert.equal(codexMixedPlan.kind, 'commands');
+  if (codexMixedPlan.kind === 'commands') {
+    assert.deepEqual(codexMixedPlan.commands.map((c) => [c.bin, ...c.args]), [
+      ['codex', 'mcp', 'remove', 'straddle-docs'],
+    ]);
+    assert.match(codexMixedPlan.note, /straddle-api points to https:\/\/proxy\.example\.com\/mcp/);
+    assert.match(codexMixedPlan.note, /codex mcp remove straddle-api/);
+  }
+
+  const codexForeignPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+    { name: 'straddle-api', transport: { type: 'stdio', command: '/usr/local/bin/my-mcp' } },
+  ])).env));
+  assert.equal(codexForeignPlan.kind, 'manual');
+  if (codexForeignPlan.kind === 'manual') {
+    assert.match(codexForeignPlan.steps.join('\n'), /codex mcp remove straddle-api/);
+  }
+
+  const codexFailPlan = mcpRemovePlan(inspectClient('codex', codexStub({ stdout: 'error', status: 1 }).env));
+  assert.equal(codexFailPlan.kind, 'manual');
+  if (codexFailPlan.kind === 'manual') {
+    const text = codexFailPlan.steps.join('\n');
+    assert.match(text, /codex mcp remove straddle-api/);
+    assert.match(text, /codex mcp remove straddle-docs/);
+  }
+
+  // Cursor remains manual.
+  assert.equal(mcpRemovePlan(inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env)).kind, 'manual');
 });
