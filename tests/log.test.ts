@@ -797,3 +797,63 @@ test('wizard log binds transcripts to the recorded session run and refuses arbit
   const crashedHtml = await page(crashedRepo);
   assert.ok(shown(crashedHtml).includes('Recovered crashed session reply.'), crashedHtml);
 });
+
+test('wizard log renders both sides of /clear, but a hook timestamp alone cannot bind a transcript', async () => {
+  const repo = realpathSync(tempDir('log-clear'));
+  const config = tempDir('log-claude-config');
+  const projects = join(config, 'projects', 'example');
+  const at = '2026-10-03T10:00:03.000Z';
+  const beforeRun = '2026-10-03T09:59:58.000Z';
+  const rows = [
+    { id: 'pre-clear', text: 'First conversation' },
+    { id: 'post-clear', text: 'Second conversation' },
+    { id: 'old-event', text: 'Outside event', eventAt: beforeRun },
+    { id: 'old-content', text: 'Outside content', timestamp: beforeRun },
+    { id: 'wrong-path', text: 'Outside projects', dir: config },
+    { id: 'wrong-name', text: 'Different filename', name: 'prefix-wrong-name.jsonl' },
+    { id: 'absent-id', text: 'Missing session identity', sessionId: null },
+    { id: 'absent-cwd', text: 'Missing repository identity', cwd: null },
+    { id: 'gone-path', text: 'Deleted repository', cwd: join(repo, 'missing') },
+  ];
+  saveSessions(repo, [{ client: 'claude', sessionId: 'post-clear' }]);
+  const events = rows.map(({ id, text, eventAt, timestamp, dir = projects, name = `${id}.jsonl`, sessionId = id, cwd = repo }) => {
+    writeFiles(dir, { [name]: JSON.stringify({
+      type: 'assistant', timestamp: timestamp ?? at, sessionId, cwd, message: { content: [{ type: 'text', text }] },
+    }) });
+    return JSON.stringify({ at: eventAt ?? at, kind: 'session-start', session: id, transcript: join(dir, name) });
+  });
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.join('\n') });
+  const run = await runWizard(['log'], { cwd: repo, env: { CLAUDE_CONFIG_DIR: config } });
+  assert.equal(run.code, 0, run.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.ok(html.includes('First conversation'), 'missing pre-clear transcript');
+  assert.ok(html.includes('Second conversation'), 'missing post-clear transcript');
+  for (const { text } of rows.slice(2)) assert.ok(!html.includes(text), `included ${text}`);
+});
+
+test('wizard log refuses mismatched Codex metadata and never crosses client transcript formats', async () => {
+  const repo = realpathSync(tempDir('log-client-binding'));
+  const home = tempDir('log-client-home');
+  const at = '2026-10-03T10:00:03.000Z';
+  const codex = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a60';
+  const claude = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a61';
+  saveSessions(repo, [{ client: 'codex', sessionId: codex }, { client: 'claude', sessionId: claude }]);
+  for (const [id, text] of [[codex, 'Wrong rollout identity'], [claude, 'Unexpected rollout lookup']] as const) {
+    writeFiles(home, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: [
+      { timestamp: at, type: 'session_meta', payload: { id: claude, cwd: repo } },
+      { timestamp: at, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
+    ].map((row) => JSON.stringify(row)).join('\n') });
+  }
+  writeFiles(home, { [`${codex}.jsonl`]: assistant(at, { type: 'text', text: 'Unexpected Claude transcript' }) });
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': [
+    { session: codex }, { session: codex, transcript: join(home, `${codex}.jsonl`) }, { session: claude },
+  ].map((event) => JSON.stringify({ at, kind: 'session-start', ...event })).join('\n') });
+  const run = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: home } });
+  assert.equal(run.code, 0, run.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  for (const text of ['Wrong rollout identity', 'Unexpected Claude transcript', 'Unexpected rollout lookup']) {
+    assert.ok(!html.includes(text), `included ${text}`);
+  }
+  assert.match(html, /belongs to a different session/);
+  assert.match(html, /isn't bound to a recorded Claude Code session/);
+});

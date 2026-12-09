@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
@@ -135,13 +135,16 @@ export function saveReceipt(receipt: Receipt): void {
   const path = receiptPath(receipt.repo);
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   const persisted: Receipt = { ...receipt, stateReason: persistStateReason(receipt.stateReason) };
-  let created = false;
+  const fd = openSync(tmp, 'wx', 0o600);
   try {
-    writeFileSync(tmp, JSON.stringify(persisted, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-    created = true;
+    try {
+      writeFileSync(fd, JSON.stringify(persisted, null, 2) + '\n');
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, path);
   } catch (error) {
-    if (created) rmSync(tmp, { force: true });
+    rmSync(tmp, { force: true });
     throw error;
   }
 }

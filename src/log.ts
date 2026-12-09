@@ -364,7 +364,7 @@ function isInsideDir(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 }
 
-function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: string): boolean {
+function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: string, inferred: boolean): boolean {
   if (!isAbsolute(path) || path.includes('\0') || path.split(/[\\/]/).includes('..')) return false;
   const file = basename(path);
   if (file !== `${sessionId}.jsonl` && !file.endsWith(`-${sessionId}.jsonl`)) return false;
@@ -374,6 +374,10 @@ function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: stri
   const realRepo = safeRealpath(resolvedRepo);
   const realParent = safeRealpath(dirname(resolvedPath));
   const realProjects = safeRealpath(claudeProjects);
+  if (inferred) {
+    return file === `${sessionId}.jsonl` && realProjects !== null && realParent !== null && realRepo !== null
+      && isInsideDir(realProjects, realParent) && !isInsideDir(realRepo, realParent);
+  }
   const inClaudeProjects = isInsideDir(resolve(claudeProjects), resolvedPath)
     || (realProjects !== null && realParent !== null && isInsideDir(realProjects, realParent));
   if (inClaudeProjects) return true;
@@ -382,8 +386,11 @@ function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: stri
   return !inRepo;
 }
 
-function transcriptBindingProblem(content: string, sessionId: string, repo: string, client: 'claude' | 'codex'): string | null {
+type RunWindow = { start: number; end: number };
+
+function transcriptBindingProblem(content: string, sessionId: string, repo: string, client: 'claude' | 'codex', window?: RunWindow): string | null {
   const realRepo = safeRealpath(resolve(repo));
+  let verified = false;
   for (const line of content.split('\n')) {
     if (!line.trim()) continue;
     const row = parseJson(line);
@@ -395,7 +402,7 @@ function transcriptBindingProblem(content: string, sessionId: string, repo: stri
       const cwd = text(field(payload, 'cwd'));
       if (cwd && realRepo) {
         const realCwd = safeRealpath(cwd);
-        if (realCwd && realCwd !== realRepo) return 'belongs to a different repository';
+        if (realCwd !== realRepo) return 'belongs to a different repository';
       }
       continue;
     }
@@ -404,17 +411,30 @@ function transcriptBindingProblem(content: string, sessionId: string, repo: stri
     const rowCwd = text(field(row, 'cwd'));
     if (rowCwd && realRepo) {
       const realCwd = safeRealpath(rowCwd);
-      if (realCwd && realCwd !== realRepo) return 'belongs to a different repository';
+      if (realCwd !== realRepo) return 'belongs to a different repository';
+    }
+    if (window) {
+      const stamp = text(field(row, 'timestamp'));
+      if (stamp) {
+        const time = Date.parse(stamp);
+        if (!(time >= window.start && time <= window.end)) return 'falls outside the recorded session run';
+        if (rowSession === sessionId && rowCwd && isAbsolute(rowCwd) && realRepo) verified = true;
+      }
     }
   }
-  return null;
+  return window && !verified ? "isn't bound to a recorded session run" : null;
 }
 
 function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[]): ({ text: string } | Unavailable)[] {
   const loaded = loadReceipt(repo);
   const recordedSessions = new Map<string, Set<ClientName>>();
+  const claudeWindows: RunWindow[] = [];
   if (loaded.kind === 'found') {
     for (const session of loaded.receipt.sessions) {
+      if (session.client === 'claude' && typeof session.startedAt === 'string'
+        && (session.endedAt === null || typeof session.endedAt === 'string')) {
+        claudeWindows.push({ start: Date.parse(session.startedAt), end: session.endedAt === null ? Date.now() : Date.parse(session.endedAt) });
+      }
       if (session.sessionId && SESSION_ID.test(session.sessionId)) {
         let clients = recordedSessions.get(session.sessionId);
         if (!clients) { clients = new Set(); recordedSessions.set(session.sessionId, clients); }
@@ -430,30 +450,34 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[])
     const key = `${e.session ?? ''}\0${e.transcript ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const clients = e.session && SESSION_ID.test(e.session) ? recordedSessions.get(e.session) : undefined;
-    if (!e.session || !clients) {
+    const clients = e.session ? recordedSessions.get(e.session) : undefined;
+    // /clear rotates the hook's ID; the receipt retains only the last one. For earlier IDs,
+    // corroborate the event against the client-owned transcript, not just the event clock.
+    const at = !clients && e.transcript ? Date.parse(e.at) : NaN;
+    const window = Number.isFinite(at) ? claudeWindows.find(({ start, end }) => at >= start && at <= end) : undefined;
+    if (!e.session || !SESSION_ID.test(e.session) || (!clients && !window)) {
       results.push({ path: e.transcript ?? `session ${e.session ?? '(unknown)'}`, problem: "isn't bound to a recorded session run" });
       continue;
     }
     if (e.transcript) {
-      if (!clients.has('claude')) {
+      if (clients && !clients.has('claude')) {
         results.push({ path: e.transcript, problem: "isn't bound to a recorded Claude Code session" });
         continue;
       }
-      if (!isBoundClaudeTranscriptPath(e.transcript, e.session, repo)) {
+      if (!isBoundClaudeTranscriptPath(e.transcript, e.session, repo, !!window)) {
         results.push({ path: e.transcript, problem: "isn't a valid transcript path for the recorded session" });
         continue;
       }
       const read = readTranscript(e.transcript);
       if ('text' in read) {
-        const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'claude');
+        const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'claude', window);
         results.push(mismatch ? { path: e.transcript, problem: mismatch } : read);
       } else {
         results.push(read);
       }
       continue;
     }
-    if (!clients.has('codex')) continue;
+    if (!clients?.has('codex')) continue;
     const rollout = findRollout(process.env, repo, 0, e.session);
     if (!rollout) {
       results.push({ path: `the Codex rollout for session ${e.session}`, problem: 'is missing (moved or deleted)' });
