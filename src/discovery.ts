@@ -187,6 +187,26 @@ export type ProviderName = (typeof PROVIDER_NAMES)[number];
 export const MAX_PROVIDER_MANIFESTS = 20;
 export const MAX_PROVIDER_PACKAGES = 20;
 export const MAX_PROVIDER_FILES = 20;
+const MAX_PROVIDER_PATH_LENGTH = 260;
+const MAX_PROVIDER_PACKAGE_LENGTH = 160;
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+const SAFE_PACKAGE_NAME = /^[A-Za-z0-9@._:/-]+$/;
+
+export function isProviderPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PROVIDER_PATH_LENGTH) return false;
+  if (CONTROL_CHARS.test(value) || value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
+  return value.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+export function isProviderPackage(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_PROVIDER_PACKAGE_LENGTH
+    && value === value.trim()
+    && !CONTROL_CHARS.test(value)
+    && !value.includes('..')
+    && SAFE_PACKAGE_NAME.test(value);
+}
 
 export interface ProviderDetection {
   name: ProviderName;
@@ -484,13 +504,13 @@ function scanProviderSource(root: string, scan: Walk, declared: ReadonlySet<Prov
         plaid.migrate ||= idvLink || PLAID_MIGRATE.test(code);
         plaid.link ||= liveLink;
         plaid.processorTokens ||= processor;
-        if (idvLink || liveLink || PLAID_MIGRATE.test(live) || PROVIDER_BY_NAME.plaid.sourcePattern.test(live)) {
+        if ((idvLink || liveLink || PLAID_MIGRATE.test(live) || PROVIDER_BY_NAME.plaid.sourcePattern.test(live)) && isProviderPath(rel)) {
           files.get('plaid')!.add(rel);
         }
       }
       for (const name of declared) {
         if (name === 'plaid') continue;
-        if (PROVIDER_BY_NAME[name].sourcePattern.test(live)) files.get(name)!.add(rel);
+        if (PROVIDER_BY_NAME[name].sourcePattern.test(live) && isProviderPath(rel)) files.get(name)!.add(rel);
       }
     } catch { if (hasPlaid) plaid.complete = false; } finally {
       closeSync(file.fd);
@@ -1013,8 +1033,8 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
         entry = { manifests: new Set(), packages: new Set() };
         declared.set(spec.name, entry);
       }
-      entry.manifests.add(m.file);
-      entry.packages.add(dep);
+      if (isProviderPath(m.file)) entry.manifests.add(m.file);
+      if (isProviderPackage(dep)) entry.packages.add(dep);
     }
   }
   // Zero source files are opened when no payment provider is declared. Plaid leaves providers only on evidence:

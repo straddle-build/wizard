@@ -781,6 +781,7 @@ test('a run saved before the Wizard recorded Plaid facts keeps the Migrate step 
   await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: fake.env, input: [...CHOICES, '2'] });
   const saved = readReceipt(repo) as unknown as { context: Record<string, unknown> };
   delete saved.context.providers;
+  delete saved.context.providerDetails;
   delete saved.context.bankLink;
   writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(saved));
   const sentence = 'Bank connection already in the repo: Plaid Link (detected; a Plan decision, not part of a migration).';
@@ -2301,6 +2302,22 @@ test('detected providers route to a provider-aware migration choice on the start
     const prompt = launches(claude)[0]!.at(-1)!;
     assert.ok(prompt.includes(`${c.label} (references/providers/${c.slug}.md; packages: ${c.expectedPackage}; manifests: ${c.expectedManifest}; integration points: ${c.expectedFile})`), `${c.slug}: prompt missing provider migration context:\n${prompt}`);
     assert.ok(prompt.includes('straddle-migration-plan.md'), `${c.slug}: prompt mentions migration plan`);
+  }
+});
+
+test('Welcome names every searched provider even when Plaid Link is not a migration', async () => {
+  for (const alsoMoov of [false, true]) {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { plaid: '29', stripe: '17', ...(alsoMoov ? { '@moovio/sdk': '1' } : {}) } }),
+      'src/bank.ts': 'await plaid.linkTokenCreate(request);',
+    });
+    const { stdout } = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['5'] });
+    const declarations = stdout.split('\n').find((line) => line.includes('searched your source files'))?.split(' declared')[0] ?? '';
+    assert.match(declarations, /\bStripe\b/);
+    assert.match(declarations, /\bPlaid\b/);
+    if (alsoMoov) assert.match(declarations, /\bMoov\b/);
+    assert.ok(stdout.includes(`1) Migrate from ${alsoMoov ? 'Moov and Stripe' : 'Stripe'}`));
   }
 });
 

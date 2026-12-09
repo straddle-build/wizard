@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
-import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, PROVIDER_NAMES, isProviderName, type BankLink, type ProviderDetection } from './discovery.ts';
+import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, PROVIDER_NAMES, isProviderName, isProviderPackage, isProviderPath, type BankLink, type ProviderDetection } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
 import { PROGRAMS, isRunnableSkill, type ProgramName, type SkillName } from './programs.ts';
@@ -156,27 +156,6 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
 const RUN_STATES: Record<string, true> = { ready: true, running: true, blocked: true, aborted: true, completed: true };
 const PLUGIN_LOADS: Record<string, true> = { installed: true, session: true, manual: true };
-const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
-const MAX_PROVIDER_PATH_LENGTH = 260;
-const MAX_PROVIDER_PACKAGE_LENGTH = 160;
-const SAFE_PACKAGE_NAME = /^[A-Za-z0-9@._:/-]+$/;
-
-function isSafeRepoRelPath(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PROVIDER_PATH_LENGTH) return false;
-  if (CONTROL_CHARS.test(value) || value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
-  return value.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
-}
-
-function isSafePackageName(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length > 0
-    && value.length <= MAX_PROVIDER_PACKAGE_LENGTH
-    && value === value.trim()
-    && !CONTROL_CHARS.test(value)
-    && !value.includes('..')
-    && SAFE_PACKAGE_NAME.test(value);
-}
-
 function isBoundedUniqueList(value: unknown, max: number, valid: (item: unknown) => item is string): boolean {
   if (!Array.isArray(value) || value.length > max) return false;
   const seen = new Set<string>();
@@ -189,17 +168,16 @@ function isBoundedUniqueList(value: unknown, max: number, valid: (item: unknown)
 
 function validProviderDetails(value: unknown, providers: unknown): boolean {
   if (value === undefined) return true;
-  if (!Array.isArray(value) || value.length > PROVIDER_NAMES.length) return false;
+  if (!Array.isArray(providers) || !Array.isArray(value) || value.length > PROVIDER_NAMES.length) return false;
   const seen = new Set<string>();
   for (const entry of value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
     const name = field(entry, 'name');
-    if (!isProviderName(name) || seen.has(name)) return false;
-    if (Array.isArray(providers) && !providers.includes(name)) return false;
+    if (!isProviderName(name) || seen.has(name) || !providers.includes(name)) return false;
     seen.add(name);
-    if (!isBoundedUniqueList(field(entry, 'manifests'), MAX_PROVIDER_MANIFESTS, isSafeRepoRelPath)) return false;
-    if (!isBoundedUniqueList(field(entry, 'packages'), MAX_PROVIDER_PACKAGES, isSafePackageName)) return false;
-    if (!isBoundedUniqueList(field(entry, 'files'), MAX_PROVIDER_FILES, isSafeRepoRelPath)) return false;
+    if (!isBoundedUniqueList(field(entry, 'manifests'), MAX_PROVIDER_MANIFESTS, isProviderPath)) return false;
+    if (!isBoundedUniqueList(field(entry, 'packages'), MAX_PROVIDER_PACKAGES, isProviderPackage)) return false;
+    if (!isBoundedUniqueList(field(entry, 'files'), MAX_PROVIDER_FILES, isProviderPath)) return false;
   }
   return true;
 }

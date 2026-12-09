@@ -1001,7 +1001,7 @@ test('keeps providerDetails synchronized with providers for Plaid Link-only and 
     '.env': 'STRIPE_SECRET_KEY=sk_test_123\n',
     'src/oversized.ts': oversized,
   });
-  symlinkSync(join(outside, 'leaked.ts'), join(repo, 'src/symlinked.ts'));
+  symlinkSync(join(outside, 'leaked.ts'), join(repo, 'src/a-symlinked.ts'));
 
   const facts = discover(repo, ['src/private/**']);
   assert.deepEqual(facts.providers, ['moov', 'stripe']);
@@ -1014,7 +1014,7 @@ test('keeps providerDetails synchronized with providers for Plaid Link-only and 
   assert.ok(!stripe.files.includes('src/commented-only.ts'));
   assert.ok(!stripe.files.includes('src/payments.test.ts'));
   assert.ok(!stripe.files.includes('src/private/secret-stripe.ts'));
-  assert.ok(!stripe.files.includes('src/symlinked.ts'));
+  assert.ok(!stripe.files.includes('src/a-symlinked.ts'));
   assert.ok(!stripe.files.includes('src/oversized.ts'));
   // Unreadable source file in a declared provider repo is skipped cleanly without failing discovery.
   const unreadableStripe = tempDir('stripe-unreadable-src');

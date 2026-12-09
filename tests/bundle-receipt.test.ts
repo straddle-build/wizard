@@ -3,9 +3,9 @@ import { appendFileSync, chmodSync, cpSync, lstatSync, mkdirSync, readFileSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle, matchesBundle, type Bundle } from '../src/bundle.ts';
-import { MAX_PROVIDER_FILES } from '../src/discovery.ts';
+import { MAX_PROVIDER_FILES, discover } from '../src/discovery.ts';
 import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
-import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
+import { SKILLS_SOURCE, nextRepo, tempDir, writeFiles } from './helpers.ts';
 
 function localBundle(): Bundle {
   const result = loadLocalBundle(SKILLS_SOURCE);
@@ -143,6 +143,42 @@ test('a receipt whose run id, program, client, session skill or session id is no
   }
 });
 
+test('provider evidence from a long workspace path survives a receipt round trip', () => {
+  const repo = tempDir('long-workspace');
+  const workspace = `apps/${'a'.repeat(249)}`;
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ workspaces: ['apps/*'] }),
+    [`${workspace}/package.json`]: JSON.stringify({ dependencies: { plaid: '29' } }),
+    [`${workspace}/transfer.ts`]: 'await plaid.transferCreate(request);',
+    'src/link.ts': 'await plaid.linkTokenCreate(request);',
+  });
+  const { providers, providerDetails } = discover(repo, []);
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  Object.assign(receipt.context, { providers, providerDetails });
+  saveReceipt(receipt);
+  const loaded = loadReceipt(repo);
+  assert.equal(loaded.kind, 'found');
+  assert.deepEqual(loaded.receipt.context.providerDetails, [
+    { name: 'plaid', manifests: [], packages: ['plaid'], files: ['src/link.ts'] },
+  ]);
+});
+
+test('SDK package names outside the evidence limits do not invalidate a saved receipt', () => {
+  const repo = tempDir('provider-packages');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { '@moovio/sdk': '1', [`@moovio/${'a'.repeat(160)}`]: '1', '@moovio/sdk..v2': '1' } }),
+  });
+  const { providers, providerDetails } = discover(repo, []);
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  Object.assign(receipt.context, { providers, providerDetails });
+  saveReceipt(receipt);
+  const loaded = loadReceipt(repo);
+  assert.equal(loaded.kind, 'found');
+  assert.deepEqual(loaded.receipt.context.providerDetails, [
+    { name: 'moov', manifests: ['package.json'], packages: ['@moovio/sdk'], files: [] },
+  ]);
+});
+
 test('loadReceipt accepts valid providerDetails and legacy receipts, and rejects tampered providerDetails', () => {
   const repo = nextRepo();
   const base = newReceipt({ repo, program: 'integration', pid: process.pid });
@@ -171,6 +207,7 @@ test('loadReceipt accepts valid providerDetails and legacy receipts, and rejects
       { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
     ] }],
     ['duplicate providers entries', { providers: ['stripe', 'stripe'] }],
+    ['providerDetails without providers', { providers: undefined }],
     ['detail provider missing from providers', { providers: [], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] }] }],
     ['leading slash file', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['/etc/passwd'] }] }],
     ['traversal file', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src/../../.env'] }] }],

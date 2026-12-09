@@ -153,19 +153,16 @@ function formatProviderEvidence(facts: RepoFacts): string {
   }).join(' · ');
 }
 
+function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
+  return bankLink && !providers.includes(bankLink.source) ? [...providers, bankLink.source].sort() : providers;
+}
+
 function privacySourceNote(facts: RepoFacts): string[] {
-  const hasPlaid = Boolean(facts.bankLink) || facts.providers.includes('plaid');
-  if (!facts.providers.length) {
-    return hasPlaid ? ['Plaid is declared, so I also searched your source files for its Transfer, Identity Verification and Link calls.'] : [];
-  }
-  const names = titleList(facts.providers.map((p) => PROVIDER_LABEL[p]));
-  if (hasPlaid && facts.providers.length === 1) {
-    return ['Plaid is declared, so I also searched your source files locally for its Transfer, Identity Verification, Link, and integration points.'];
-  }
-  if (hasPlaid) {
-    return [`${names} are declared, so I also searched your source files locally for payment provider integration points and Plaid Transfer, Identity Verification and Link calls.`];
-  }
-  return [`${names} ${facts.providers.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points.`];
+  const searched = declaredProviders(facts);
+  if (!searched.length) return [];
+  const names = titleList(searched.map((p) => PROVIDER_LABEL[p]));
+  const plaidCalls = searched.includes('plaid') ? ' and Plaid Transfer, Identity Verification and Link calls' : '';
+  return [`${names} ${searched.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points${plaidCalls}.`];
 }
 
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName): void {
@@ -1465,17 +1462,9 @@ function savedProgress(receipt: Receipt, providers: readonly string[]): Progress
 function withRunFacts(receipt: Receipt): Receipt {
   if (receipt.context.providers) return receipt;
   const facts = discover(receipt.repo, receipt.exclude);
-  // A bank connection is detected only where Plaid is declared.
-  const providers: ProviderName[] = facts.bankLink && !facts.providers.includes('plaid') ? [...facts.providers, 'plaid' as const].sort() : facts.providers;
-  const providerDetails = facts.providerDetails.filter((d) => providers.includes(d.name));
   return {
     ...receipt,
-    context: {
-      ...receipt.context,
-      providers,
-      ...(providerDetails.length ? { providerDetails } : {}),
-      bankLink: facts.bankLink,
-    },
+    context: { ...receipt.context, providers: declaredProviders(facts), providerDetails: facts.providerDetails, bankLink: facts.bankLink },
   };
 }
 
