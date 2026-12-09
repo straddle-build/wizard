@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import stripAnsi from 'strip-ansi';
 import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { globPattern, openRegular } from './discovery.ts';
@@ -242,7 +243,7 @@ const AFTER_NAMED: RedactRule[] = [
 
 export function redact(raw: string): string {
   const apply = (s: string, rules: readonly RedactRule[]) => rules.reduce((t, [pattern, to]) => (typeof to === 'string' ? t.replace(pattern, to) : t.replace(pattern, to)), s);
-  return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
+  return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS))), AFTER_NAMED);
 }
 
 // Long outputs and inputs stop at 2000 characters, always after redaction, so a clip never splits a secret past its rule.
@@ -776,10 +777,10 @@ function renderRunSummary(summary: RunSummary): string {
     ? clean(summary.mode ? `${summary.client} (${summary.mode})` : summary.client)
     : 'Not recorded';
   const contracts = summary.contractFiles.length
-    ? `<span class="contract-list">${summary.contractFiles.map((f) => `<code class="contract-file">${clean(f)}</code>`).join('')}</span>`
+    ? `<span class="contract-list">${summary.contractFiles.map((f) => `<code class="contract-file">${clean(f)}</code>`).join(' ')}</span>`
     : 'None';
   const failures = summary.failures.length
-    ? `<span>${summary.failures.length} ${summary.failures.length === 1 ? 'failure' : 'failures'}</span><ul class="failure-jumps">${summary.failures.map((f) => `<li><a class="jump-link" href="#${escape(f.id)}">${failureBadgeHtml(f.kind, f.exitCode)}<span>${summaryLabel(f.label)}</span></a></li>`).join('')}</ul>`
+    ? `<span>${summary.failures.length} ${summary.failures.length === 1 ? 'failure' : 'failures'}</span><ul class="failure-jumps">${summary.failures.map((f) => `<li><a class="jump-link" href="#${escape(f.id)}">${failureBadgeHtml(f.kind, f.exitCode)} <span>${summaryLabel(f.label)}</span></a></li>`).join('')}</ul>`
     : '<span class="badge ok">0 failures</span>';
   return `<header class="run-summary" aria-label="Run summary"><dl class="summary-grid"><div><dt>Program</dt><dd>${summary.program ? clean(summary.program) : 'Not recorded'}</dd></div><div><dt>Outcome</dt><dd>${outcome}</dd></div><div><dt>Client</dt><dd>${client}</dd></div><div><dt>Bundle</dt><dd>${summary.bundle ? clean(summary.bundle) : 'Not recorded'}</dd></div><div class="summary-wide"><dt>Contract files</dt><dd>${contracts}</dd></div><div class="summary-wide"><dt>Failures</dt><dd>${failures}</dd></div></dl></header>`;
 }
@@ -906,6 +907,36 @@ summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-
 .md{line-height:1.2}
 </style>
 <style>${code.styles}</style>
+<style>
+@media print{
+:root,.expressive-code{color-scheme:light;--bg:#ffffff;--panel:#f8f9fb;--fg:#111111;--muted:#475569;--line:#cbd5e1;--accent:#0b5cab;--heading:#1f2430;--ec-codeBg:#f8f9fb;--ec-codeFg:#111111;--ec-brdCol:#cbd5e1;--ec-gtrFg:#475569;--ec-gtrBrdCol:#cbd5e1;--ec-frm-edBg:#f8f9fb;--ec-frm-edTabBarBg:#f1f5f9;--ec-frm-edTabBarBrdCol:#cbd5e1;--ec-frm-edTabBarBrdBtmCol:#cbd5e1;--ec-frm-edActTabBg:#ffffff;--ec-frm-edActTabFg:#111111;--ec-frm-edActTabBrdCol:#cbd5e1;--ec-frm-trmBg:#f8f9fb;--ec-frm-trmTtbBg:#f1f5f9;--ec-frm-trmTtbFg:#111111;--ec-frm-trmTtbBrdBtmCol:#cbd5e1;--ec-frm-frameBoxShdCssVal:none;--ec-tm-insBg:#dcfce7;--ec-tm-delBg:#fee2e2;--ec-tm-insDiffIndCol:#166534;--ec-tm-delDiffIndCol:#991b1b}
+html,body{background:#ffffff;color:#111111;max-width:none;padding:0;margin:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+h1,h2,.who,.summary-grid dd{color:#111111}
+h2{border-bottom:1px solid #cbd5e1;padding-bottom:.2rem;break-after:avoid;page-break-after:avoid}
+.tool .who,.jump-link{color:#0b5cab}
+.at,.wizard .body,.summary-grid dt,.summary-reason,.t2{color:#475569}
+.t36{color:#0b5cab}.t1-36{color:#111111;font-weight:bold}.t32{color:#166534}.t33{color:#854d0e}.t31,.warn{color:#991b1b}
+.run-summary{background:#fdfdfd;color:#111111;border:1px solid #cbd5e1;break-inside:avoid;page-break-inside:avoid}
+.contract-file{background:#f1f5f9;color:#111111;border-color:#cbd5e1}
+.jump-link{text-decoration:underline}
+.badge.fail{background:#fee2e2;color:#991b1b;border-color:#dc2626}
+.badge.denied{background:#fef3c7;color:#92400e;border-color:#d97706}
+.badge.ok{background:#dcfce7;color:#166534;border-color:#16a34a}
+.row{border-top-color:#cbd5e1}
+.row.is-failed{background:#fff5f5;border-top-color:#dc2626}
+.row.is-denied{background:#fffbeb;border-top-color:#d97706}
+.row:target{outline:none}
+.md,.md pre,.fields,.code-fallback,pre,code{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}
+.code-fallback{background:#f8f9fb;color:#111111;border:1px solid #cbd5e1}
+.expressive-code,.expressive-code .frame,.expressive-code pre,.expressive-code code,.expressive-code .header,.expressive-code .title{background:#f8f9fb!important;color:#111111!important;border-color:#cbd5e1!important;box-shadow:none!important}
+.expressive-code .header{background:#f1f5f9!important}
+.expressive-code pre,.expressive-code code,.expressive-code .ec-line,.expressive-code .ec-line .code{white-space:pre-wrap!important;overflow:visible!important;overflow-wrap:anywhere!important}
+.expressive-code pre code span{color:#111111!important}
+.expressive-code .ec-line.ins{background:#dcfce7!important}
+.expressive-code .ec-line.del{background:#fee2e2!important}
+.expressive-code .copy{display:none!important}
+}
+</style>
 <script type="module">${code.script}</script>
 <main><h1>Straddle Wizard session log</h1><p>${clean(repo)}. Built on this machine from ${WIZARD_DIR}/events.jsonl and your agent's transcript; nothing was uploaded.</p>
 ${renderRunSummary(log.summary)}

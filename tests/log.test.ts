@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { offerLog, openFile } from '../src/log.ts';
+import { offerLog, openFile, redact } from '../src/log.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { runWizard, tempDir, writeFiles } from './helpers.ts';
@@ -1061,4 +1061,38 @@ test('run-summary header: falls back cleanly when receipt is absent or invalid a
   const invalidHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(invalidHtml)?.[0] ?? '';
   assert.match(invalidHeader, /<dt>Outcome<\/dt><dd>invalid receipt/);
   assert.match(invalidHeader, /<span class="badge ok">0 failures<\/span>/);
+});
+
+test('print styling and self-containment: @media print overrides dark surfaces and Expressive Code blocks with zero external URLs', async () => {
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test' } }),
+    result('b1', [{ type: 'text', text: 'all passing' }]),
+  ].join('\n'));
+  const html = await page(repo);
+  const printStyle = /<style>\s*@media print\{([\s\S]*?)\}\s*<\/style>/.exec(html)?.[1] ?? '';
+  assert.ok(printStyle.length > 0, 'missing @media print stylesheet');
+  assert.match(printStyle, /background:#ffffff/);
+  assert.match(printStyle, /color:#111111/);
+  assert.match(printStyle, /\.run-summary\{[^}]*break-inside:avoid/);
+  assert.match(printStyle, /\.expressive-code pre code span\{color:#111111!important\}/);
+  assert.match(printStyle, /\.expressive-code \.copy\{display:none!important\}/);
+  assert.match(printStyle, /white-space:pre-wrap/);
+
+  assert.doesNotMatch(html, /https?:\/\//i, 'generated session-log.html must not embed external URLs');
+  assert.doesNotMatch(html, /<link\b/i, 'generated session-log.html must not use external <link> tags');
+  assert.doesNotMatch(html, /<script[^>]+src=/i, 'generated session-log.html must not load external scripts');
+  assert.doesNotMatch(html, /@import\b/i, 'generated session-log.html must not use CSS @import');
+  assert.doesNotMatch(printStyle, /url\(/i, 'print stylesheet must not use url()');
+});
+
+test('redact strips ANSI escape sequences before matching secrets, paykeys, auth tokens, JWTs, and PII', () => {
+  const apiKey = ['sk', 'live', 'CANARY998877665544'].join('_');
+  const paykey = 'pk7.ansi.canary.token.0099';
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJhbnNpIn0', 'c2lnbmF0dXJlYW5zaQ'].join('.');
+  assert.equal(redact(`\x1b[31m${apiKey}\x1b[0m`), '[redacted]');
+  assert.equal(redact(`\x1b[32m${paykey}\x1b[0m`), '[redacted]');
+  assert.equal(redact('\x1b[33mBearer ansiBearerSecretToken123\x1b[0m'), 'Bearer [redacted]');
+  assert.equal(redact(`\x1b[1m${jwt}\x1b[0m`), '[redacted]');
+  assert.equal(redact('\x1b[1mAPI_KEY\x1b[0m=\x1b[36mansiNamedSecret99\x1b[0m'), 'API_KEY=[redacted]');
+  assert.equal(redact('\x1b[31m123-45-6789\x1b[0m'), '[redacted]');
 });
