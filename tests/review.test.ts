@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -803,4 +804,112 @@ require('node:fs').writeFileSync(${JSON.stringify(join(sessions, `rollout-2026-1
   assert.equal(codex.exitCode, 0, codex.reason);
   assert.equal(codex.status, 'clean');
   assert.equal(codex.client, 'codex');
+});
+
+function checkoutReview(repo: string, env: NodeJS.ProcessEnv, baseRef: string) {
+  const bundle = findBundle({ override: SKILLS_SOURCE, env });
+  assert.ok(bundle.ok);
+  const head = diffHeadTreeHash(repo, [], env);
+  assert.ok(head.ok);
+  const bin = tempDir('checkout-agent');
+  const output = [BEGIN, cleanReviewReport(head.hash).trimEnd(), END, handoff('clean')].join('\n');
+  writeFileSync(join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.env.REWRITE_EOL) fs.writeFileSync('data', fs.readFileSync('data', 'utf8').replaceAll('\\r\\n', '\\n'));
+console.log(${JSON.stringify(output)});`, { mode: 0o755 });
+  return (extra: NodeJS.ProcessEnv = {}) => runStandaloneReview({
+    repo, baseRef, ci: true, json: true, client: 'claude', bundle: bundle.bundle, exclude: [],
+    env: { ...env, PATH: `${bin}:${env.PATH}`, ...extra },
+  });
+}
+
+for (const crlf of ['eol=crlf', 'core.autocrlf']) {
+  test(`standalone review accepts ${crlf}, rejects edits, and detects even a newline-only rewrite during review`, async () => {
+    const { repo, env } = gitRepo('checkout-crlf');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env });
+    const baseRef = gitCommitAll(repo, env, 'base');
+    if (crlf === 'core.autocrlf') git('config', 'core.autocrlf', 'true');
+    const attrs = crlf === 'eol=crlf' ? 'text eol=crlf' : '';
+    writeFileSync(join(repo, '.gitattributes'), `data ${attrs} filter=trap diff=trap\nbinary -text\n`);
+    writeFileSync(join(repo, 'binary'), 'one\n');
+    const file = join(repo, 'data');
+    writeFileSync(file, 'a'.repeat(65535) + '\nsecond line\n');
+    gitCommitAll(repo, env, 'feature');
+    rmSync(file);
+    git('checkout-index', '--', 'data');
+    const cleanBytes = readFileSync(file);
+    assert.ok(cleanBytes.includes('\r\n'));
+
+    const hooks = join(repo, '.git/trap-hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'post-index-change'), '#!/bin/sh\ntouch ran-hook\n', { mode: 0o755 });
+    git('config', 'core.hooksPath', hooks);
+    for (const driver of ['clean', 'smudge', 'process']) git('config', `filter.trap.${driver}`, `touch ran-${driver}; exit 1`);
+    git('config', 'diff.trap.textconv', 'touch ran-textconv; exit 1');
+
+    const run = checkoutReview(repo, env, baseRef);
+    const clean = await run();
+    assert.equal(clean.status, 'clean', clean.reason);
+    const changed = await run({ REWRITE_EOL: '1' });
+    assert.match(changed.reason ?? '', /code changed while the payment review ran/);
+    cleanBytes[0] = 98;
+    writeFileSync(file, cleanBytes);
+    assert.match((await run()).reason ?? '', /data differs from HEAD/);
+    cleanBytes[0] = 97;
+    writeFileSync(file, cleanBytes);
+    writeFileSync(join(repo, 'binary'), 'one\r\n');
+    assert.match((await run()).reason ?? '', /binary differs from HEAD/);
+    assert.deepEqual(readdirSync(repo).filter(p => p.startsWith('ran-')), []);
+  });
+}
+
+test('standalone review verifies hydrated LFS content against the committed pointer', async () => {
+  const { repo, env } = gitRepo('checkout-lfs');
+  const baseRef = gitCommitAll(repo, env, 'base');
+  const file = join(repo, 'asset');
+  const bytes = Buffer.from([0, 13, 10, 255]);
+  const oid = createHash('sha256').update(bytes).digest('hex');
+  writeFileSync(join(repo, '.gitattributes'), 'asset filter=lfs -text\n');
+  writeFileSync(file, `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${bytes.length}\n`);
+  gitCommitAll(repo, env, 'asset pointer');
+  writeFileSync(file, bytes);
+  const run = checkoutReview(repo, env, baseRef);
+  const clean = await run();
+  assert.equal(clean.status, 'clean', clean.reason);
+  bytes[0] = 1;
+  writeFileSync(file, bytes);
+  assert.match((await run()).reason ?? '', /asset differs from HEAD/);
+});
+
+test('standalone review permits missing sparse entries but checks their content if present', async () => {
+  const { repo, env } = gitRepo('checkout-sparse');
+  const baseRef = gitCommitAll(repo, env, 'base');
+  const file = join(repo, 'data');
+  writeFileSync(file, 'committed\n');
+  gitCommitAll(repo, env, 'feature');
+  execFileSync('git', ['update-index', '--skip-worktree', 'data'], { cwd: repo, env });
+  rmSync(file);
+  const run = checkoutReview(repo, env, baseRef);
+  const clean = await run();
+  assert.equal(clean.status, 'clean', clean.reason);
+  writeFileSync(file, 'modified\n');
+  assert.match((await run()).reason ?? '', /data differs from HEAD/);
+});
+
+test('standalone review permits an ignored copy of a committed deletion, not a staged deletion or an unignored copy', async () => {
+  const { repo, env } = gitRepo('checkout-deleted');
+  writeFileSync(join(repo, 'data'), 'local copy\n');
+  const baseRef = gitCommitAll(repo, env, 'base');
+  execFileSync('git', ['rm', '--cached', 'data'], { cwd: repo, env });
+  const ignore = join(repo, '.git/info/exclude');
+  writeFileSync(ignore, 'data\n');
+  gitCommitAll(repo, env, 'stop tracking data');
+  const run = checkoutReview(repo, env, baseRef);
+  const clean = await run();
+  assert.equal(clean.status, 'clean', clean.reason);
+  writeFileSync(ignore, '');
+  assert.match((await run()).reason ?? '', /data differs from HEAD/);
+  writeFileSync(ignore, 'data\n');
+  execFileSync('git', ['rm', '--cached', 'src/app.ts'], { cwd: repo, env });
+  assert.match((await run()).reason ?? '', /src\/app.ts differs from HEAD/);
 });

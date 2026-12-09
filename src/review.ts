@@ -767,6 +767,48 @@ function hasSymlinkParent(repo: string, rel: string): boolean {
   return false;
 }
 
+// Only built-in representations we can verify ourselves are accepted. Asking Git to
+// clean a working file (including via `status`) can execute repository programs.
+function matchesCheckoutBlob(repo: string, entry: KeptTreeEntry, fd: number, size: number, chunk: Buffer, env: NodeJS.ProcessEnv): boolean {
+  const [, , filter, , , text, , , eol] = gitRaw(repo, ['check-attr', '--cached', '-z', 'filter', 'text', 'eol', '--', entry.rel], env).toString().split('\0');
+  const blobSize = Number(git(repo, ['cat-file', '-s', entry.sha], env));
+  if (filter === 'lfs' && blobSize < 1024) {
+    const pointer = gitRaw(repo, ['cat-file', 'blob', entry.sha], env).toString('latin1');
+    const match = /^version https:\/\/git-lfs.github.com\/spec\/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9]\d*)\n$/.exec(pointer);
+    if (match && match[2] === String(size)) {
+      const oid = createHash('sha256');
+      for (let pos = 0; pos < size;) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+        if (!n) return false;
+        oid.update(chunk.subarray(0, n));
+        pos += n;
+      }
+      return oid.digest('hex') === match[1];
+    }
+  }
+  if (size <= blobSize || text === 'unset') return false;
+  const explicitText = text === 'set' || (text !== 'auto' && (eol === 'crlf' || eol === 'lf'));
+  if (!explicitText && text !== 'auto') {
+    const autocrlf = git(repo, ['config', '--default', 'false', '--get', 'core.autocrlf'], env);
+    if (!/^(true|yes|on|1|input)$/i.test(autocrlf)) return false;
+  }
+  if (!explicitText) {
+    // Git's auto mode leaves binary data and existing CRLF blobs alone.
+    const classification = gitRaw(repo, ['--literal-pathspecs', 'ls-files', '--eol', '-z', '--', entry.rel], env).toString();
+    if (!/^i\/lf\s+w\/(?:crlf|mixed)\s/.test(classification)) return false;
+  }
+  const normalized = createHash(entry.sha.length === 40 ? 'sha1' : 'sha256').update(`blob ${blobSize}\0`);
+  for (let pos = 0; pos < size;) {
+    let n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+    if (!n) return false;
+    // Re-read a trailing CR with the next chunk so a split CRLF remains one newline.
+    if (n > 1 && pos + n < size && chunk[n - 1] === 13) n--;
+    normalized.update(chunk.toString('latin1', 0, n).replaceAll('\r\n', '\n'), 'latin1');
+    pos += n;
+  }
+  return normalized.digest('hex') === entry.sha;
+}
+
 function worktreeDigest(
   repo: string,
   headEntries: ReadonlyMap<string, KeptTreeEntry>,
@@ -776,14 +818,21 @@ function worktreeDigest(
 ): { ok: true; digest: string } | { ok: false; reason: string } {
   try {
     const paths = new Set([...headEntries.keys(), ...deleted]);
-    const rawUntracked = gitRaw(repo, ['ls-files', '-z', '--others', '--exclude-standard'], env);
-    for (let start = 0; start < rawUntracked.length;) {
-      const end = rawUntracked.indexOf(0, start);
-      const slice = end < 0 ? rawUntracked.subarray(start) : rawUntracked.subarray(start, end);
-      const rel = slice.toString('utf8');
-      if (rel && !isExcludedDiffPath(rel, excludeMatchers)) paths.add(rel);
-      if (end < 0) break;
-      start = end + 1;
+    const staged = gitRaw(repo, ['diff-index', '--cached', '--no-renames', '--no-textconv', '--no-ext-diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.'], env);
+    for (const rel of staged.toString().split('\0')) {
+      if (rel && !isExcludedDiffPath(rel, excludeMatchers)) return { ok: false, reason: `${rel} differs from HEAD; commit or stash changes before reviewing` };
+    }
+    const sparse = new Set<string>();
+    const restoredDeletions = new Set<string>();
+    const indexed = gitRaw(repo, ['ls-files', '-t', '-z', '--cached', '--others', '--exclude-standard'], env);
+    for (const record of indexed.toString().split('\0')) {
+      if (record.startsWith('S ')) sparse.add(record.slice(2));
+      if (!record.startsWith('? ')) continue;
+      const rel = record.slice(2);
+      if (!isExcludedDiffPath(rel, excludeMatchers)) {
+        paths.add(rel);
+        if (deleted.has(rel)) restoredDeletions.add(rel);
+      }
     }
     const sorted = [...paths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const hasher = createHash('sha256');
@@ -802,13 +851,13 @@ function worktreeDigest(
         info = lstatSync(abs);
       } catch (error) {
         if (['ENOENT', 'ENOTDIR'].includes(String(field(error, 'code')))) {
-          if (entry) return mismatch;
+          if (entry && !sparse.has(rel)) return mismatch;
           hasher.update(`absent\0${rel}\0`);
           continue;
         }
         return { ok: false, reason: failure(error) };
       }
-      if (deleted.has(rel) && !info.isDirectory()) return mismatch;
+      if (restoredDeletions.has(rel) && !info.isDirectory()) return mismatch;
       if (info.isSymbolicLink()) {
         const target = readlinkSync(abs, { encoding: 'buffer' });
         const hash = createHash(entry?.sha.length === 40 ? 'sha1' : 'sha256').update(`blob ${target.length}\0`).update(target).digest('hex');
@@ -830,7 +879,8 @@ function worktreeDigest(
             fileHash.update(chunk.subarray(0, n));
           }
           const hash = fileHash.digest('hex');
-          if (entry && (entry.sha !== hash || entry.mode !== ((fdStat.mode & 0o100) ? '100755' : '100644'))) return mismatch;
+          if (entry && (entry.mode !== ((fdStat.mode & 0o100) ? '100755' : '100644')
+            || (entry.sha !== hash && !matchesCheckoutBlob(repo, entry, fd, fdStat.size, chunk, env)))) return mismatch;
           hasher.update(`file\0${fdStat.mode}\0${rel}\0${hash}\0`);
         } finally {
           closeSync(fd);
