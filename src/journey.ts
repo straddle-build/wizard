@@ -19,7 +19,7 @@ import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { approvalHash, goLiveSkippable, header, nextStep, progress, statusLine, type StepProgress } from './progress.ts';
+import { approvalHash, goLiveSkippable, header, nextStep, progress, section, statusLine, tableRows, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -644,27 +644,6 @@ const LEGEND = "✓ means the file and your agent's handoff agree. I read each f
 const FILE_LEGEND = "✓ means the file says the step is done. I read each file myself; I can't see your agent's handoffs here.";
 
 // ---------- Session ----------
-
-// The first section whose heading starts with `heading`, at any level from `##`, so a revised plan's
-// `## Future Sandbox writes (revised)` or a run's `### Server-side resources` still matches. It ends at the next heading
-// of the same or a higher level.
-function section(textContent: string, heading: string): string[] {
-  const lines = textContent.split('\n');
-  const name = heading.toLowerCase();
-  const start = lines.findIndex((l) => /^#{2,6} /.test(l.trim()) && l.trim().replace(/^#+ +/, '').toLowerCase().startsWith(name));
-  if (start < 0) return [];
-  const closes = new RegExp(`^#{1,${/^#+/.exec(lines[start]!.trim())![0].length}} `);
-  const end = lines.findIndex((l, i) => i > start && closes.test(l));
-  return lines.slice(start + 1, end < 0 ? undefined : end).filter((l) => l.trim());
-}
-
-function tableRows(lines: readonly string[]): Record<string, string>[] {
-  const cells = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
-  const table = lines.filter((l) => l.trim().startsWith('|'));
-  if (table.length < 2) return [];
-  const head = cells(table[0]!);
-  return table.slice(2).map((l) => Object.fromEntries(cells(l).map((c, i) => [head[i] ?? '', c])));
-}
 
 // Integrate and Test apply the same approval rule to the plan (skills straddle-integrate and straddle-test, step 01-begin).
 function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ObservedEvent } from '../src/events.ts';
 import type { SkillName } from '../src/programs.ts';
-import { approvalHash, nextStep, progress, statusLine } from '../src/progress.ts';
+import { approvalHash, nextStep, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
 import { nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
@@ -189,4 +189,69 @@ test('in non-observed mode (Cursor, Manual), Audit finishes once straddle-audit-
 
   // Observed mode (Claude/Codex Auto) still requires observed handoff + step entry.
   assert.equal(nextStep(progress(withReport, [], auditSteps, [], true)), 'straddle-audit');
+});
+
+test('splitTableRow and tableRows keep pipes inside inline code spans and escaped pipes intact', () => {
+  assert.deepEqual(splitTableRow('| `a | b` | val |'), ['`a | b`', 'val']);
+  assert.deepEqual(splitTableRow('| ``a | b`` | ``c `|` d`` |'), ['``a | b``', '``c `|` d``']);
+  assert.deepEqual(splitTableRow('| a \\| b | c \\|'), ['a | b', 'c |']);
+  assert.deepEqual(splitTableRow('| `a | b` \\| c | `x | y` |'), ['`a | b` | c', '`x | y`']);
+  assert.deepEqual(splitTableRow('| `unclosed | val |'), ['`unclosed', 'val']);
+
+  const md = [
+    '## Sandbox writes run',
+    '',
+    '| Operation | Tool | ID | Created or reused |',
+    '| --- | --- | --- | --- |',
+    '| create charge | `straddle charges create \\| jq .id` | 0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b | created |',
+    '| create customer | ``sdk.customers.create("a | b")`` | 0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c | reused |',
+    '| webhook \\| sync | `POST /webhooks` | 0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d | observed |',
+  ].join('\n');
+
+  assert.deepEqual(tableRows(section(md, 'Sandbox writes run')), [
+    {
+      Operation: 'create charge',
+      Tool: '`straddle charges create \\| jq .id`',
+      ID: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b',
+      'Created or reused': 'created',
+    },
+    {
+      Operation: 'create customer',
+      Tool: '``sdk.customers.create("a | b")``',
+      ID: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c',
+      'Created or reused': 'reused',
+    },
+    {
+      Operation: 'webhook | sync',
+      Tool: '`POST /webhooks`',
+      ID: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d',
+      'Created or reused': 'observed',
+    },
+  ]);
+});
+
+test('section and tableRows ignore headings and pipes inside fenced code blocks and stop at the end of the first table', () => {
+  const md = [
+    '## Decisions',
+    '```markdown',
+    '## Fake heading inside fence',
+    '| Fake | Row |',
+    '| --- | --- |',
+    '| nope | nope |',
+    '```',
+    '| Decision | Answer |',
+    '| --- | --- |',
+    '| Notification path | `webhook | fifo` |',
+    '',
+    'Notes after first table.',
+    '| Other | Table |',
+    '| --- | --- |',
+    '| x | y |',
+    '## Next',
+    '| Ignored | Row |',
+  ].join('\n');
+
+  assert.deepEqual(tableRows(section(md, 'Decisions')), [
+    { Decision: 'Notification path', Answer: '`webhook | fifo`' },
+  ]);
 });
