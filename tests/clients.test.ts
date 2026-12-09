@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
 import {
   API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
-  codexMcpOff, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan, isClientName, isMcpClientName, isMcpOnlyClientName,
-  launchCommand, manualHandoff, mcpConfigPath, mcpRemovePlan, removePlan, reviewCommand, runCommands,
+  applyFilePlan, codexMcpOff, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
+  isClientName, isMcpClientName, isMcpOnlyClientName, launchCommand, manualHandoff, mcpAddPlan,
+  mcpConfigPath, mcpRemovePlan, removePlan, reviewCommand, runCommands,
 } from '../src/clients.ts';
 import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
 import { readObservedEvents } from '../src/events.ts';
@@ -895,4 +896,300 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
   const linkState = inspectExtraMcpClient('vscode', { ...envNoBins, VSCODE_USER_DATA_DIR: join(dir, 'link-dir') }, 'linux');
   assert.equal(linkState.mcpServers.state, 'unverified');
   assert.match(linkState.apiMcp, /symlink/);
+});
+
+test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect foreign entries, and never write raw API keys for vscode, copilot, and opencode', () => {
+  const secret = 'sk_sandbox_secret_must_not_leak';
+  const siblingSecret = 'other_provider_token_must_not_appear_in_preview';
+
+  const cases = [
+    {
+      client: 'vscode' as const,
+      placeholder: '${env:STRADDLE_API_KEY}',
+      expectedApi: { type: 'http', url: API_MCP_URL, headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } },
+      expectedDocs: { type: 'http', url: DOCS_MCP_URL },
+      readServers: (doc: Record<string, unknown>) => doc.servers as Record<string, unknown>,
+      buildDoc: (servers: Record<string, unknown>) => ({ inputs: [{ id: 'x', type: 'promptString' }], servers }),
+    },
+    {
+      client: 'copilot' as const,
+      placeholder: '${STRADDLE_API_KEY}',
+      expectedApi: { type: 'http', url: API_MCP_URL, headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' }, tools: ['*'] },
+      expectedDocs: { type: 'http', url: DOCS_MCP_URL, tools: ['*'] },
+      readServers: (doc: Record<string, unknown>) => doc.mcpServers as Record<string, unknown>,
+      buildDoc: (servers: Record<string, unknown>) => ({ version: 1, mcpServers: servers }),
+    },
+    {
+      client: 'opencode' as const,
+      placeholder: '{env:STRADDLE_API_KEY}',
+      expectedApi: { type: 'remote', url: API_MCP_URL, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+      expectedDocs: { type: 'remote', url: DOCS_MCP_URL },
+      readServers: (doc: Record<string, unknown>) => (doc.mcp as Record<string, unknown>).servers as Record<string, unknown>,
+      buildDoc: (servers: Record<string, unknown>) => ({ $schema: 'https://opencode.ai/config.json', theme: 'dark', mcp: { servers } }),
+    },
+  ];
+
+  for (const tc of cases) {
+    const dir = tempDir(`mcp-add-${tc.client}`);
+    const env: NodeJS.ProcessEnv = {
+      HOME: dir,
+      XDG_CONFIG_HOME: join(dir, 'xdg'),
+      COPILOT_HOME: join(dir, 'copilot'),
+      VSCODE_USER_DATA_DIR: join(dir, 'vscode'),
+      OPENCODE_CONFIG: join(dir, 'opencode', 'opencode.json'),
+      PATH: '',
+      STRADDLE_API_KEY: secret,
+    };
+    const configPath = mcpConfigPath(tc.client, env, 'linux');
+
+    // Dry-run on missing file never creates directories or files.
+    const createPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(createPlan.kind, 'file', tc.client);
+    assert.equal(existsSync(configPath), false, `${tc.client} dry-run must not write`);
+    assert.equal(existsSync(dirname(configPath)), false, `${tc.client} dry-run must not mkdir`);
+    if (createPlan.kind !== 'file') continue;
+    assert.equal(createPlan.path, configPath);
+    assert.equal(createPlan.preview.includes(tc.placeholder), true, tc.client);
+    assert.equal(createPlan.preview.includes(secret), false, tc.client);
+    assert.equal(createPlan.content.includes(secret), false, tc.client);
+    assert.equal(createPlan.note.includes(secret), false, tc.client);
+
+    // Apply creates parent directories and writes owner-only 0o600 config file.
+    const applied = applyFilePlan(createPlan);
+    assert.deepEqual(applied, { ok: true }, tc.client);
+    const written = readFileSync(configPath, 'utf8');
+    assert.equal(written.includes(secret), false, tc.client);
+    assert.equal(written.includes(tc.placeholder), true, tc.client);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(configPath).mode & 0o777, 0o600, tc.client);
+    }
+    const createdDoc = JSON.parse(written) as Record<string, unknown>;
+    assert.deepEqual(tc.readServers(createdDoc), {
+      'straddle-api': tc.expectedApi,
+      'straddle-docs': tc.expectedDocs,
+    });
+
+    // Idempotent: re-running returns nothing.
+    const idempotent = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(idempotent.kind, 'nothing', tc.client);
+
+    // Merge preserves sibling servers, top-level keys, and existing file mode without echoing sibling secrets in preview.
+    const siblingServer = { type: 'http', url: 'https://other.example/mcp', headers: { Authorization: `Bearer ${siblingSecret}` } };
+    const existingDoc = tc.buildDoc({ other: siblingServer });
+    writeFileSync(configPath, `${JSON.stringify(existingDoc, null, 2)}\n`);
+    if (process.platform !== 'win32') chmodSync(configPath, 0o640);
+    const beforeMerge = readFileSync(configPath, 'utf8');
+    const mergePlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(readFileSync(configPath, 'utf8'), beforeMerge, `${tc.client} dry-run must not mutate existing file`);
+    assert.equal(mergePlan.kind, 'file', tc.client);
+    if (mergePlan.kind !== 'file') continue;
+    assert.equal(mergePlan.preview.includes(siblingSecret), false, `${tc.client} preview must not echo sibling secrets`);
+    assert.equal(mergePlan.preview.includes(secret), false, tc.client);
+    assert.deepEqual(applyFilePlan(mergePlan), { ok: true });
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(configPath).mode & 0o777, 0o640, `${tc.client} must preserve existing mode`);
+    }
+    const mergedDoc = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(tc.readServers(mergedDoc), {
+      other: siblingServer,
+      'straddle-api': tc.expectedApi,
+      'straddle-docs': tc.expectedDocs,
+    });
+    for (const key of Object.keys(existingDoc)) {
+      if (key !== 'servers' && key !== 'mcpServers' && key !== 'mcp') {
+        assert.deepEqual(mergedDoc[key], existingDoc[key], `${tc.client} preserved top-level ${key}`);
+      }
+    }
+
+    // Mixed foreign + missing: adds only missing entry, preserves foreign entry untouched, and explains in note.
+    const foreignApi = { type: 'http', url: 'https://custom-proxy.example/mcp' };
+    writeFileSync(configPath, JSON.stringify(tc.buildDoc({ other: siblingServer, 'straddle-api': foreignApi })));
+    const mixedPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(mixedPlan.kind, 'file', tc.client);
+    if (mixedPlan.kind !== 'file') continue;
+    assert.deepEqual(mixedPlan.actions, ['Add straddle-docs']);
+    assert.match(mixedPlan.note, /straddle-api points to https:\/\/custom-proxy\.example\/mcp/);
+    assert.deepEqual(applyFilePlan(mixedPlan), { ok: true });
+    const mixedAfter = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(tc.readServers(mixedAfter), {
+      other: siblingServer,
+      'straddle-api': foreignApi,
+      'straddle-docs': tc.expectedDocs,
+    });
+
+    // Re-running after straddle-docs is added leaves foreign straddle-api untouched and returns manual.
+    const foreignOnlyPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(foreignOnlyPlan.kind, 'manual', tc.client);
+    if (foreignOnlyPlan.kind === 'manual') {
+      assert.match(foreignOnlyPlan.steps.join('\n'), /straddle-api points to https:\/\/custom-proxy\.example\/mcp/);
+      assert.equal(foreignOnlyPlan.steps.join('\n').includes(secret), false);
+    }
+
+    // Owned entry with outdated config (e.g. missing Authorization header) is updated to the safe env placeholder.
+    writeFileSync(configPath, JSON.stringify(tc.buildDoc({
+      'straddle-api': { type: tc.expectedApi.type, url: `${API_MCP_URL}/` },
+      'straddle-docs': tc.expectedDocs,
+    })));
+    const updatePlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(updatePlan.kind, 'file', tc.client);
+    if (updatePlan.kind !== 'file') continue;
+    assert.deepEqual(updatePlan.actions, ['Update straddle-api']);
+    assert.deepEqual(applyFilePlan(updatePlan), { ok: true });
+    const updatedDoc = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(tc.readServers(updatedDoc)['straddle-api'], tc.expectedApi);
+  }
+
+  // OpenCode V1 existing layout stays V1 on add so V1 and V2 keys are never mixed.
+  const ocDir = tempDir('mcp-add-opencode-v1');
+  const ocPath = join(ocDir, 'opencode.json');
+  const ocEnv: NodeJS.ProcessEnv = { HOME: ocDir, OPENCODE_CONFIG: ocPath, PATH: '', STRADDLE_API_KEY: secret };
+  const otherLocal = { type: 'local', command: ['npx', 'other-mcp'] };
+  writeFileSync(ocPath, JSON.stringify({ theme: 'light', mcp: { 'other-tool': otherLocal } }));
+  const ocV1Add = mcpAddPlan(inspectExtraMcpClient('opencode', ocEnv, 'linux'));
+  assert.equal(ocV1Add.kind, 'file');
+  if (ocV1Add.kind === 'file') {
+    assert.deepEqual(applyFilePlan(ocV1Add), { ok: true });
+    const doc = JSON.parse(readFileSync(ocPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc.theme, 'light');
+    assert.deepEqual(doc.mcp, {
+      'other-tool': otherLocal,
+      'straddle-api': { type: 'remote', url: API_MCP_URL, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+      'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
+    });
+  }
+});
+
+test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated servers and top-level keys, support OpenCode V1/V2, and fail closed on corrupt/JSONC/symlinks', () => {
+  const dir = tempDir('mcp-remove-extra');
+  const env: NodeJS.ProcessEnv = {
+    HOME: dir,
+    VSCODE_USER_DATA_DIR: join(dir, 'vscode'),
+    COPILOT_HOME: join(dir, 'copilot'),
+    OPENCODE_CONFIG: join(dir, 'opencode', 'opencode.json'),
+    PATH: '',
+  };
+
+  // Missing config files return nothing.
+  for (const client of MCP_ONLY_CLIENT_NAMES) {
+    assert.equal(mcpRemovePlan(inspectExtraMcpClient(client, env, 'linux')).kind, 'nothing', client);
+  }
+
+  // VS Code: owned removal preserves sibling servers and unrelated top-level keys; dry-run does not touch disk.
+  const vscodePath = mcpConfigPath('vscode', env, 'linux');
+  mkdirSync(dirname(vscodePath), { recursive: true });
+  const vscodeOriginal = JSON.stringify({
+    inputs: [{ id: 'k', type: 'promptString' }],
+    servers: {
+      'straddle-api': { type: 'http', url: API_MCP_URL, headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
+      github: { type: 'http', url: 'https://api.githubcopilot.com/mcp/' },
+    },
+  }, null, 2);
+  writeFileSync(vscodePath, vscodeOriginal);
+  const vscodeRemove = mcpRemovePlan(inspectExtraMcpClient('vscode', env, 'linux'));
+  assert.equal(readFileSync(vscodePath, 'utf8'), vscodeOriginal);
+  assert.equal(vscodeRemove.kind, 'file');
+  if (vscodeRemove.kind === 'file') {
+    assert.deepEqual(vscodeRemove.actions, ['Remove straddle-api', 'Remove straddle-docs']);
+    assert.deepEqual(applyFilePlan(vscodeRemove), { ok: true });
+    assert.deepEqual(JSON.parse(readFileSync(vscodePath, 'utf8')), {
+      inputs: [{ id: 'k', type: 'promptString' }],
+      servers: { github: { type: 'http', url: 'https://api.githubcopilot.com/mcp/' } },
+    });
+    assert.equal(mcpRemovePlan(inspectExtraMcpClient('vscode', env, 'linux')).kind, 'nothing');
+  }
+
+  // Copilot: mixed owned + foreign removes only owned and leaves foreign + unrelated untouched.
+  const copilotPath = mcpConfigPath('copilot', env, 'linux');
+  mkdirSync(dirname(copilotPath), { recursive: true });
+  writeFileSync(copilotPath, JSON.stringify({
+    profile: 'work',
+    mcpServers: {
+      'straddle-api': { type: 'http', url: 'https://proxy.example.com/mcp', tools: ['*'] },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL, tools: ['*'] },
+      linear: { type: 'http', url: 'https://mcp.linear.app/mcp' },
+    },
+  }));
+  const copilotMixed = mcpRemovePlan(inspectExtraMcpClient('copilot', env, 'linux'));
+  assert.equal(copilotMixed.kind, 'file');
+  if (copilotMixed.kind === 'file') {
+    assert.deepEqual(copilotMixed.actions, ['Remove straddle-docs']);
+    assert.match(copilotMixed.note, /straddle-api points to https:\/\/proxy\.example\.com\/mcp/);
+    assert.deepEqual(applyFilePlan(copilotMixed), { ok: true });
+    assert.deepEqual(JSON.parse(readFileSync(copilotPath, 'utf8')), {
+      profile: 'work',
+      mcpServers: {
+        'straddle-api': { type: 'http', url: 'https://proxy.example.com/mcp', tools: ['*'] },
+        linear: { type: 'http', url: 'https://mcp.linear.app/mcp' },
+      },
+    });
+  }
+
+  // OpenCode: local server with array command + spoofed Straddle URL is foreign and left untouched, while owned V1 entry is removed.
+  const opencodePath = mcpConfigPath('opencode', env, 'linux');
+  mkdirSync(dirname(opencodePath), { recursive: true });
+  const spoofedLocal = { type: 'local', command: ['node', 'x.js'], url: API_MCP_URL };
+  writeFileSync(opencodePath, JSON.stringify({
+    theme: 'nord',
+    mcp: {
+      'straddle-api': spoofedLocal,
+      'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
+      other: { type: 'local', command: ['npx', 'other'] },
+    },
+  }));
+  const ocV1Mixed = mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux'));
+  assert.equal(ocV1Mixed.kind, 'file');
+  if (ocV1Mixed.kind === 'file') {
+    assert.deepEqual(ocV1Mixed.actions, ['Remove straddle-docs']);
+    assert.equal(ocV1Mixed.preview, '- mcp.straddle-docs');
+    assert.deepEqual(applyFilePlan(ocV1Mixed), { ok: true });
+    assert.deepEqual(JSON.parse(readFileSync(opencodePath, 'utf8')), {
+      theme: 'nord',
+      mcp: {
+        'straddle-api': spoofedLocal,
+        other: { type: 'local', command: ['npx', 'other'] },
+      },
+    });
+  }
+  // Now only the foreign local entry remains -> manual.
+  assert.equal(mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual');
+
+  // Corrupt JSON, JSONC comments, and non-object roots fail closed to manual on both add and remove without altering the file.
+  for (const raw of ['{corrupt', '{\n  // keep comment\n  "mcp": { "servers": {} }\n}\n', '[]', 'null', '"str"']) {
+    writeFileSync(opencodePath, raw);
+    assert.equal(mcpAddPlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
+    assert.equal(mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
+    assert.equal(readFileSync(opencodePath, 'utf8'), raw);
+  }
+
+  // Symlinked target fails closed on add, remove, and direct applyFilePlan (both live and dangling symlinks).
+  const realTarget = join(dir, 'real-target.json');
+  const realContent = JSON.stringify({ servers: { 'straddle-api': { type: 'http', url: API_MCP_URL } } });
+  writeFileSync(realTarget, realContent);
+  const linkRoot = join(dir, 'sym-vscode');
+  const linkPath = join(linkRoot, 'User', 'mcp.json');
+  mkdirSync(dirname(linkPath), { recursive: true });
+  symlinkSync(realTarget, linkPath);
+  const symEnv: NodeJS.ProcessEnv = { ...env, VSCODE_USER_DATA_DIR: linkRoot };
+  assert.equal(mcpAddPlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
+  assert.equal(mcpRemovePlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
+  const liveSymApply = applyFilePlan({ kind: 'file', path: linkPath, actions: [], preview: '', content: '{}\n', note: '' });
+  assert.equal(liveSymApply.ok, false);
+  if (!liveSymApply.ok) assert.match(liveSymApply.reason, /symlink/);
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+  assert.equal(readFileSync(realTarget, 'utf8'), realContent);
+  assert.deepEqual(readdirSync(dirname(linkPath)), ['mcp.json']);
+
+  const danglingLink = join(dir, 'dangling.json');
+  symlinkSync(join(dir, 'does-not-exist.json'), danglingLink);
+  const danglingApply = applyFilePlan({ kind: 'file', path: danglingLink, actions: [], preview: '', content: '{}\n', note: '' });
+  assert.equal(danglingApply.ok, false);
+  if (!danglingApply.ok) assert.match(danglingApply.reason, /symlink/);
+  assert.equal(lstatSync(danglingLink).isSymbolicLink(), true);
+
+  const dirTarget = join(dir, 'dir-as-file');
+  mkdirSync(dirTarget);
+  const dirApply = applyFilePlan({ kind: 'file', path: dirTarget, actions: [], preview: '', content: '{}\n', note: '' });
+  assert.equal(dirApply.ok, false);
+  if (!dirApply.ok) assert.match(dirApply.reason, /not a regular file/);
 });
