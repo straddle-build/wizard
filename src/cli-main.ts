@@ -129,6 +129,10 @@ async function confirmAndRun(plan: ConfigPlan, heading: string): Promise<number>
 async function configure(kind: 'install' | 'remove' | 'mcp add' | 'mcp remove'): Promise<number> {
   const client = pickClient();
   const localBundle = kind === 'remove' ? findBundle({ override: bundlePath, env }) : null;
+  if (bundlePath && localBundle && !localBundle.ok) {
+    say(sanitize(localBundle.reason));
+    return 1;
+  }
   const bundle = localBundle?.ok ? localBundle.bundle : null;
   const state = inspectClient(client, env, bundle);
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }

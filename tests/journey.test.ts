@@ -2067,6 +2067,20 @@ test('asset-download failure falls back to an intact cached release without fals
   assert.match(r.stdout, /Skills in the plugin release v0\.1\.1/);
 });
 
+test('wizard remove explains an invalid explicit bundle instead of suggesting --bundle again', async () => {
+  const repo = nextRepo();
+  const missing = join(repo, 'missing-bundle');
+  for (const args of [[], ['--bundle', missing]]) {
+    const result = await runWizard(['remove', '--client', 'claude', '--yes', ...args], {
+      cwd: repo,
+      env: { STRADDLE_WIZARD_BUNDLE: args.length ? SKILLS_SOURCE : missing },
+    });
+    assert.equal(result.code, 1, result.stderr);
+    assert.ok(result.stdout.includes(`${missing} is not a Straddle skills bundle (no plugin.json)`), result.stdout);
+    assert.doesNotMatch(result.stdout, /Pass `--bundle/);
+  }
+});
+
 test('wizard remove preserves foreign or unverified marketplaces and prints manual removal steps', async () => {
   const repo = nextRepo();
   const foreignDir = tempDir('foreign-straddle');
