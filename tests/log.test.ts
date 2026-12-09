@@ -1,10 +1,11 @@
-import { execFileSync } from 'node:child_process';
+import childProcess, { ChildProcess, execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { offerLog } from '../src/log.ts';
+import { offerLog, openFile } from '../src/log.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { runWizard, tempDir, writeFiles } from './helpers.ts';
@@ -411,6 +412,37 @@ test('a transcript path that is a directory or a FIFO: the page still shows the 
   assert.ok(html.includes(`The client transcript isn't a regular file I can read: ${fifo}. Showing the Wizard's events only.`), html);
   assert.deepEqual([...html.matchAll(/<h2>(.*?)<\/h2>/g)].map((m) => m[1]), ['Session start', 'straddle-setup · 01-begin', 'straddle-plan · 01-begin']);
   assert.match(html, /Edited straddle-setup\.md/);
+});
+
+test('openFile chooses the trusted opener and skips launch when only a repo shim exists', (t) => {
+  const repo = realpathSync(tempDir('log-opener'));
+  const shim = join(repo, 'node_modules', '.bin');
+  const tools = join(repo, 'tools');
+  const command = process.platform === 'win32' ? 'powershell.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  for (const dir of [shim, tools]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, command), '', { mode: 0o755 });
+  }
+  const spawn = t.mock.method(childProcess, 'spawn', () => new ChildProcess());
+  const originalPath = process.env.PATH;
+  try {
+    syncBuiltinESMExports();
+    process.env.PATH = [shim, tools].join(delimiter);
+    openFile(join(repo, 'session-log.html'));
+    assert.equal(spawn.mock.callCount(), 1);
+    const [bin, , options] = spawn.mock.calls[0]!.arguments;
+    assert.equal(bin, join(tools, command));
+    const pathKey = Object.keys(options.env).find((key) => key.toUpperCase() === 'PATH');
+    assert.ok(pathKey);
+    assert.equal(options.env[pathKey], tools);
+    process.env.PATH = shim;
+    openFile(join(repo, 'session-log.html'));
+    assert.equal(spawn.mock.callCount(), 1);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 // The end-of-session question, answered with `input` (null: input ends, as Ctrl-D does).
