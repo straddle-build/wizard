@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
-import { PROVIDER_NAMES, type BankLink } from './discovery.ts';
+import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, PROVIDER_NAMES, isProviderName, type BankLink, type ProviderDetection } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
 import { PROGRAMS, isRunnableSkill, type ProgramName, type SkillName } from './programs.ts';
@@ -63,7 +63,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; bankLink?: BankLink | null };
+  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -156,6 +156,53 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
 const RUN_STATES: Record<string, true> = { ready: true, running: true, blocked: true, aborted: true, completed: true };
 const PLUGIN_LOADS: Record<string, true> = { installed: true, session: true, manual: true };
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+const MAX_PROVIDER_PATH_LENGTH = 260;
+const MAX_PROVIDER_PACKAGE_LENGTH = 160;
+const SAFE_PACKAGE_NAME = /^[A-Za-z0-9@._:/-]+$/;
+
+function isSafeRepoRelPath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PROVIDER_PATH_LENGTH) return false;
+  if (CONTROL_CHARS.test(value) || value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:/.test(value)) return false;
+  return value.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+function isSafePackageName(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_PROVIDER_PACKAGE_LENGTH
+    && value === value.trim()
+    && !CONTROL_CHARS.test(value)
+    && !value.includes('..')
+    && SAFE_PACKAGE_NAME.test(value);
+}
+
+function isBoundedUniqueList(value: unknown, max: number, valid: (item: unknown) => item is string): boolean {
+  if (!Array.isArray(value) || value.length > max) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!valid(item) || seen.has(item)) return false;
+    seen.add(item);
+  }
+  return true;
+}
+
+function validProviderDetails(value: unknown, providers: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > PROVIDER_NAMES.length) return false;
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const name = field(entry, 'name');
+    if (!isProviderName(name) || seen.has(name)) return false;
+    if (Array.isArray(providers) && !providers.includes(name)) return false;
+    seen.add(name);
+    if (!isBoundedUniqueList(field(entry, 'manifests'), MAX_PROVIDER_MANIFESTS, isSafeRepoRelPath)) return false;
+    if (!isBoundedUniqueList(field(entry, 'packages'), MAX_PROVIDER_PACKAGES, isSafePackageName)) return false;
+    if (!isBoundedUniqueList(field(entry, 'files'), MAX_PROVIDER_FILES, isSafeRepoRelPath)) return false;
+  }
+  return true;
+}
 
 // The receipt sits in the repository, so it is untrusted input: every value that names a path, a program, a skill, a
 // client or a session is checked before the Wizard uses it. The first problem found, or null.
@@ -185,7 +232,8 @@ function receiptProblem(r: unknown): string | null {
   const choices = field(context, 'choices');
   if (choices !== null && !Object.entries(CHOICE_VALUES).every(([key, values]) => (values as readonly unknown[]).includes(field(choices, key)))) return 'invalid choices';
   const providers = field(context, 'providers');
-  if (providers !== undefined && !(Array.isArray(providers) && providers.every((p) => PROVIDER_NAMES.includes(p)))) return 'invalid providers';
+  if (providers !== undefined && !(Array.isArray(providers) && providers.every((p) => isProviderName(p)) && new Set(providers).size === providers.length)) return 'invalid providers';
+  if (!validProviderDetails(field(context, 'providerDetails'), providers)) return 'invalid provider details';
   const bankLink = field(context, 'bankLink');
   if (bankLink !== undefined && bankLink !== null && !(field(bankLink, 'source') === 'plaid' && typeof field(bankLink, 'processorTokens') === 'boolean')) return 'invalid bank link';
   const bundlePath = field(field(r, 'bundle'), 'path');

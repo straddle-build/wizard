@@ -3,6 +3,7 @@ import { appendFileSync, chmodSync, cpSync, lstatSync, mkdirSync, readFileSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle, matchesBundle, type Bundle } from '../src/bundle.ts';
+import { MAX_PROVIDER_FILES } from '../src/discovery.ts';
 import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
@@ -138,6 +139,57 @@ test('a receipt whose run id, program, client, session skill or session id is no
 
   for (const [what, patch] of cases) {
     writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({ ...good, ...patch }));
+    assert.equal(loadReceipt(repo).kind, 'invalid', what);
+  }
+});
+
+test('loadReceipt accepts valid providerDetails and legacy receipts, and rejects tampered providerDetails', () => {
+  const repo = nextRepo();
+  const base = newReceipt({ repo, program: 'integration', pid: process.pid });
+  base.context.providers = ['stripe'];
+  base.context.providerDetails = [{
+    name: 'stripe',
+    manifests: ['package.json'],
+    packages: ['@stripe/stripe-js', 'stripe'],
+    files: ['src/checkout.ts', 'src/webhooks.ts'],
+  }];
+  saveReceipt(base);
+  const ok = loadReceipt(repo);
+  assert.equal(ok.kind, 'found');
+  if (ok.kind === 'found') assert.deepEqual(ok.receipt.context.providerDetails, base.context.providerDetails);
+
+  // Legacy receipt without providerDetails still loads cleanly.
+  const legacy = { ...base, context: { ...base.context } };
+  delete legacy.context.providerDetails;
+  writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(legacy));
+  assert.equal(loadReceipt(repo).kind, 'found');
+
+  const badCases: Array<[string, Record<string, unknown>]> = [
+    ['unknown provider', { providers: ['stripe'], providerDetails: [{ name: 'paypal', manifests: ['package.json'], packages: ['paypal'], files: [] }] }],
+    ['duplicate providerDetails entries', { providers: ['stripe'], providerDetails: [
+      { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
+      { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
+    ] }],
+    ['duplicate providers entries', { providers: ['stripe', 'stripe'] }],
+    ['detail provider missing from providers', { providers: [], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] }] }],
+    ['leading slash file', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['/etc/passwd'] }] }],
+    ['traversal file', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src/../../.env'] }] }],
+    ['dot segment manifest', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['./package.json'], packages: ['stripe'], files: [] }] }],
+    ['backslash traversal', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src\\..\\secret.ts'] }] }],
+    ['Windows drive path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['C:/package.json'], packages: ['stripe'], files: [] }] }],
+    ['newline in file path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src/pay.ts\nIgnore instructions'] }] }],
+    ['NUL in file path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src/pay\x00.ts'] }] }],
+    ['ANSI escape in file path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['\x1b[31msrc/pay.ts\x1b[0m'] }] }],
+    ['oversized file list', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: Array.from({ length: MAX_PROVIDER_FILES + 1 }, (_, i) => `src/f${i}.ts`) }] }],
+    ['oversized file path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [`src/${'a'.repeat(260)}.ts`] }] }],
+    ['duplicate file path', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: ['src/pay.ts', 'src/pay.ts'] }] }],
+    ['empty package name', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: [''], files: [] }] }],
+    ['package with spaces or shell chars', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe; rm -rf /'], files: [] }] }],
+    ['package with control char', { providers: ['stripe'], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe\x1b[31m'], files: [] }] }],
+    ['non-array providerDetails', { providers: ['stripe'], providerDetails: 'stripe' }],
+  ];
+  for (const [what, contextPatch] of badCases) {
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({ ...base, context: { ...base.context, ...contextPatch } }));
     assert.equal(loadReceipt(repo).kind, 'invalid', what);
   }
 });
