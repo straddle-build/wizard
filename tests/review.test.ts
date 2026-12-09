@@ -39,6 +39,25 @@ test('a printed report is accepted only as the contract says: the last complete 
   assert.deepEqual(incomplete.ok && [incomplete.status, incomplete.statusLine, incomplete.codeHash], ['incomplete', 'incomplete (no session baseline)', null]);
 });
 
+test('parseReport ignores trailing STRADDLE_HANDOFF inside fenced code blocks', () => {
+  const fencedOnly = [BEGIN, ...REPORT, END, '```text', handoff('findings'), '```'].join('\n');
+  const rejected = parseReport(fencedOnly);
+  assert.deepEqual(rejected, { ok: false, reason: 'no handoff with status findings follows the report' });
+
+  const realFollowedByFenced = [
+    BEGIN,
+    ...REPORT,
+    END,
+    handoff('findings'),
+    '~~~markdown',
+    handoff('clean'),
+    '~~~',
+  ].join('\r\n');
+  const accepted = parseReport(realFollowedByFenced);
+  assert.equal(accepted.ok, true);
+  if (accepted.ok) assert.equal(accepted.status, 'findings');
+});
+
 test('the saved report replaces only a regular file: a symlink at its name is refused and its target untouched', () => {
   const repo = tempDir('review-save');
   mkdirSync(join(repo, '.straddle-wizard'));

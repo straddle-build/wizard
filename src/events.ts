@@ -31,9 +31,33 @@ const MARKER = /^STRADDLE_(PROGRESS|ABORT|HANDOFF) (\{.*\})\s*$/;
 // A skill step file named in a tool call, such as `cat <bundle>/skills/straddle-integrate/steps/06-review.md`.
 export const STEP_FILES = /[\\/]+skills[\\/]+(straddle-[a-z-]+)[\\/]+steps[\\/]+(\d{2}-[a-z0-9-]+)\.md\b/g;
 
+function parseFence(line: string): { char: '`' | '~'; length: number; info: string } | null {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  const marker = match[1]!;
+  const info = match[2]!;
+  // CommonMark forbids backticks in the info string of a backtick fence so inline code like ```x``` never opens one.
+  if (marker[0] === '`' && info.includes('`')) return null;
+  return { char: marker[0] as '`' | '~', length: marker.length, info };
+}
+
 export function parseMarkers(output: string): ReportedMarker[] {
   const markers: ReportedMarker[] = [];
-  for (const line of output.split('\n')) {
+  let fence: { char: '`' | '~'; length: number } | null = null;
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (fence) {
+      const close = parseFence(line);
+      if (close && close.char === fence.char && close.length >= fence.length && /^[ \t]*$/.test(close.info)) {
+        fence = null;
+      }
+      continue;
+    }
+    const open = parseFence(line);
+    if (open) {
+      fence = { char: open.char, length: open.length };
+      continue;
+    }
     const match = MARKER.exec(line.trim());
     if (!match) continue;
     const body = parseJson(match[2]!);

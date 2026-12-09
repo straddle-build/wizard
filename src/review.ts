@@ -3,6 +3,7 @@ import { constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { globPattern } from './discovery.ts';
+import { parseMarkers } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { WIZARD_DIR } from './receipt.ts';
@@ -174,7 +175,6 @@ export type ParsedReport =
 
 const BEGIN = /^STRADDLE_REPORT_BEGIN (\{.*\})\s*$/;
 const END = /^STRADDLE_REPORT_END (\{.*\})\s*$/;
-const HANDOFF = /^STRADDLE_HANDOFF (\{.*\})\s*$/;
 const delimiter = (re: RegExp, line: string, file: boolean) => {
   const m = re.exec(line);
   if (!m) return false;
@@ -205,11 +205,9 @@ export function parseReport(assistantText: string): ParsedReport {
   const code = body.map((l) => /^Code hash: ([0-9a-f]{64}|none)$/.exec(l)).find(Boolean);
   if (!status || !plan || !code) return { ok: false, reason: 'the report lacks its Status, Plan hash or Code hash line' };
   const word: ReviewStatus = status[1]!.startsWith('incomplete') ? 'incomplete' : status[1] === 'clean' ? 'clean' : 'findings';
-  const handoff = lines.slice(endAt + 1).flatMap((l) => {
-    const m = HANDOFF.exec(l.trim());
-    const b = m ? parseJson(m[1]!) : undefined;
-    return m && text(field(b, 'skill')) === REVIEW_SKILL ? [text(field(b, 'status'))] : [];
-  }).at(-1);
+  const handoff = parseMarkers(lines.slice(endAt + 1).join('\n'))
+    .filter((m) => m.kind === 'handoff' && m.skill === REVIEW_SKILL)
+    .at(-1)?.status;
   if (handoff !== word) return { ok: false, reason: `no handoff with status ${word} follows the report` };
   return { ok: true, payload, status: word, statusLine: status[1]!, planHash: plan[1]!, codeHash: code[1] === 'none' ? null : code[1]! };
 }
