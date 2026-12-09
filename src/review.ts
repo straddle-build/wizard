@@ -874,12 +874,41 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
       stderr += slice.toString('utf8');
     });
   }
+  const signalTree = (signal: NodeJS.Signals) => {
+    if (!child.pid) return;
+    const safe = safeSubprocessEnv(process.env);
+    const ps = resolveExecutable('ps', safe);
+    let pids = [child.pid];
+    if (ps) {
+      try {
+        const out = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env: safe });
+        const children = new Map<number, number[]>();
+        for (const line of out.trim().split('\n')) {
+          const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+          if (pid && ppid !== undefined) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+        }
+        const tree: number[] = [];
+        for (const stack = [child.pid]; stack.length;) {
+          const pid = stack.pop()!;
+          tree.push(pid);
+          stack.push(...(children.get(pid) ?? []));
+        }
+        pids = tree;
+      } catch {
+        // Fall back to signaling the direct child.
+      }
+    }
+    for (const pid of pids) {
+      try { process.kill(pid, signal); } catch { /* already exited */ }
+    }
+  };
   const onSigint = () => {
+    const sig: NodeJS.Signals = cancelled ? 'SIGKILL' : 'SIGTERM';
     cancelled = true;
-    try { child.kill('SIGINT'); } catch {}
+    signalTree(sig);
   };
   const forward = (signal: NodeJS.Signals) => {
-    try { child.kill(signal); } catch {}
+    signalTree(signal);
   };
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', forward);
@@ -976,7 +1005,11 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
   } else if (opts.prepare) {
     const ready = await opts.prepare();
     if (!ready.ok) {
-      return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null, exitCode: ready.exitCode ?? 1 }, ready.reason, scope);
+      return reviewErrorResult(
+        { repo, baseRef, ci, client: opts.client ?? null, exitCode: ready.exitCode ?? 1, status: ready.exitCode === 130 ? 'cancelled' : 'error' },
+        ready.reason,
+        scope,
+      );
     }
     client = ready.client;
     bundle = ready.bundle;
