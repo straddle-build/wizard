@@ -6,6 +6,7 @@ import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
+import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt } from './receipt.ts';
 import { markdown, tableCells } from './tui.ts';
@@ -700,10 +701,13 @@ export async function writeLog(repo: string): Promise<string | null> {
 // The page's path is data on every platform: `open` and xdg-open take it as an argument, and on Windows PowerShell's
 // Invoke-Item reads it from the environment as a literal path, so no cmd or PowerShell parsing sees `&`, `%` or quotes.
 export function openFile(path: string): void {
-  const [command, args, env] = process.platform === 'win32'
-    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Invoke-Item -LiteralPath $env:STRADDLE_WIZARD_LOG'], { ...process.env, STRADDLE_WIZARD_LOG: path }]
-    : [process.platform === 'darwin' ? 'open' : 'xdg-open', [path], process.env];
-  spawn(command, args, { stdio: 'ignore', detached: true, env, windowsHide: true }).on('error', () => {}).unref();
+  const env = safeSubprocessEnv(process.env);
+  const command = process.platform === 'win32' ? 'powershell.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const bin = resolveExecutable(command, env);
+  if (!bin) return;
+  const args = process.platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-Command', 'Invoke-Item -LiteralPath $env:STRADDLE_WIZARD_LOG'] : [path];
+  if (process.platform === 'win32') env.STRADDLE_WIZARD_LOG = path;
+  spawn(bin, args, { stdio: 'ignore', detached: true, env, windowsHide: true }).on('error', () => {}).unref();
 }
 
 // End of a session in a terminal: offers the log when the session recorded anything. Only the event count decides;

@@ -3,6 +3,7 @@ import { constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { globPattern } from './discovery.ts';
+import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { WIZARD_DIR } from './receipt.ts';
 
@@ -21,8 +22,16 @@ export const hasReview = (bundle: Bundle | null): boolean => bundle !== null && 
 
 const script = (bundle: Bundle) => join(bundle.path, 'skills', REVIEW_SKILL, 'scripts', 'session-state');
 const EXCLUDE_FILE = 'payment-review-exclude';
+function gitBin(repo: string, safeEnv: NodeJS.ProcessEnv): string {
+  const resolved = resolveExecutable('git', safeEnv, { cwd: repo });
+  if (!resolved) throw new Error('git not found on PATH');
+  return resolved;
+}
 // Raw Git: no fsmonitor, pager or hook runs (`update-ref` runs the reference-transaction hook otherwise).
-const git = (repo: string, args: string[]) => execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS }).trim();
+function git(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
+  const safe = safeSubprocessEnv(env, { cwd: repo });
+  return execFileSync(gitBin(repo, safe), ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env: safe, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS }).trim();
+}
 // session-state calls `git commit-tree`, which needs an identity the repository may not configure.
 const IDENTITY = { GIT_AUTHOR_NAME: 'Straddle Wizard', GIT_AUTHOR_EMAIL: 'wizard@straddle.invalid', GIT_COMMITTER_NAME: 'Straddle Wizard', GIT_COMMITTER_EMAIL: 'wizard@straddle.invalid' };
 
@@ -59,8 +68,11 @@ function writeExcludes(repo: string, exclude: readonly string[]): string | null 
 function sessionState(repo: string, bundle: Bundle, args: string[], env: NodeJS.ProcessEnv, exclude: readonly string[]): string {
   const problem = writeExcludes(repo, exclude);
   if (problem) throw new Error(problem);
+  const safe = safeSubprocessEnv(env, { cwd: repo });
+  const bash = resolveExecutable('bash', safe, { cwd: repo });
+  if (!bash) throw new Error('bash not found on PATH');
   // The script applies `exclude` with JavaScript (the skill's exclude-match.mjs); this Node runs it.
-  return execFileSync('bash', [script(bundle), ...args], { cwd: repo, env: { ...env, STRADDLE_NODE: process.execPath }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: SESSION_STATE_TIMEOUT_MS });
+  return execFileSync(bash, [script(bundle), ...args], { cwd: repo, env: { ...safe, STRADDLE_NODE: process.execPath }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: SESSION_STATE_TIMEOUT_MS });
 }
 
 export interface Baseline { head: string | null; snapshot: string; startedAt: string }
@@ -89,19 +101,19 @@ export function ensureBaseline(repo: string, runId: string, bundle: Bundle, env:
   const path = join(repo, WIZARD_DIR, BASELINE);
   const ref = runRef(runId);
   let kept: string | null = null;
-  try { kept = git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]); } catch { kept = null; }
+  try { kept = git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], env); } catch { kept = null; }
   const existing = readBaseline(repo);
   if (kept && existing?.snapshot === kept) return { ok: true, baseline: existing, created: false };
   if (kept) return { ok: false, reason: `the baseline file no longer matches ${ref}` };
   if (!fresh) return { ok: false, reason: 'this run has no baseline from its first session' };
   rmSync(path, { force: true });
   try {
-    const head = (() => { try { return git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']); } catch { return null; } })();
+    const head = (() => { try { return git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], env); } catch { return null; } })();
     const startedAt = new Date().toISOString();
     const out = sessionState(repo, bundle, ['snapshot'], { ...env, ...IDENTITY }, exclude).trim();
     if (!/^[0-9a-f]{40,64}$/.test(out)) return { ok: false, reason: 'the snapshot script printed no commit' };
     // An empty old value: the ref must not exist yet, so a run's baseline is never moved.
-    git(repo, ['update-ref', '-m', 'straddle wizard session baseline', ref, out, '']);
+    git(repo, ['update-ref', '-m', 'straddle wizard session baseline', ref, out, ''], env);
     const baseline: Baseline = { head, snapshot: out, startedAt };
     writeFileSync(path, JSON.stringify(baseline, null, 2) + '\n', { mode: 0o600 });
     return { ok: true, baseline, created: true };
@@ -110,10 +122,10 @@ export function ensureBaseline(repo: string, runId: string, bundle: Bundle, env:
   }
 }
 
-export function currentBaseline(repo: string, runId: string): Baseline | null {
+export function currentBaseline(repo: string, runId: string, env: NodeJS.ProcessEnv = process.env): Baseline | null {
   const existing = readBaseline(repo);
   if (!existing) return null;
-  try { return git(repo, ['rev-parse', '--verify', '--quiet', `${runRef(runId)}^{commit}`]) === existing.snapshot ? existing : null; } catch { return null; }
+  try { return git(repo, ['rev-parse', '--verify', '--quiet', `${runRef(runId)}^{commit}`], env) === existing.snapshot ? existing : null; } catch { return null; }
 }
 
 // The code hash of the files on disk against the run's snapshot, by the skill's own script, or the reason it can't be
@@ -140,10 +152,12 @@ export function writeReviewScope(repo: string, bundle: Bundle, snapshot: string,
     mkdirSync(join(dir, 'start'), { recursive: true });
     writeFileSync(join(dir, 'changes.txt'), out);
     writeFileSync(join(dir, 'plan-hash.txt'), `${planHash}\n`);
+    const safe = safeSubprocessEnv(env, { cwd: repo });
+    const gitExe = gitBin(repo, safe);
     for (const line of changes) {
       const path = /^(?:modified|deleted) (.+)$/.exec(line)?.[1];
       if (!path) continue;
-      const blob = execFileSync('git', ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'cat-file', 'blob', `${snapshot}:${path}`], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+      const blob = execFileSync(gitExe, ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'cat-file', 'blob', `${snapshot}:${path}`], { cwd: repo, env: safe, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
       mkdirSync(dirname(join(dir, 'start', path)), { recursive: true });
       writeFileSync(join(dir, 'start', path), blob);
     }
