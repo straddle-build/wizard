@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -247,5 +247,26 @@ test('STEP_FILES and Codex rollouts match both forward-slash and backslash skill
   rolloutEvents(state, JSON.stringify({ timestamp: at, type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'w1', arguments: JSON.stringify({ cmd: 'type C:\\bundle\\skills\\straddle-integrate\\steps\\06-review.md' }) } }));
   const out = rolloutEvents(state, JSON.stringify({ timestamp: at, type: 'response_item', payload: { type: 'function_call_output', call_id: 'w1', output: 'ok' } }));
   assert.deepEqual(stepEntries(out, 'straddle-integrate'), ['06-review']);
+});
+
+test('appendEvents enforces 0o600 permissions on new and existing files and refuses to follow symlinks', () => {
+  const dir = tempDir('events-perms');
+  const file = join(dir, 'events.jsonl');
+
+  appendEvents(file, [{ at: '2026-10-03T10:00:00.000Z', kind: 'turn-end' }]);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  chmodSync(file, 0o644);
+  assert.equal(statSync(file).mode & 0o777, 0o644);
+  appendEvents(file, [{ at: '2026-10-03T10:00:01.000Z', kind: 'turn-end' }]);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(readObservedEvents(file).events.length, 2);
+
+  const outside = join(tempDir('events-outside'), 'target.txt');
+  writeFileSync(outside, 'untouched');
+  const link = join(dir, 'linked-events.jsonl');
+  symlinkSync(outside, link);
+  assert.throws(() => appendEvents(link, [{ at: '2026-10-03T10:00:02.000Z', kind: 'turn-end' }]));
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
 });
 
