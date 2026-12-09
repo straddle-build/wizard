@@ -6,6 +6,7 @@ import { posix } from 'node:path';
 import { readRepoFile } from './discovery.ts';
 import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, SKILLS, type SkillName } from './programs.ts';
+import { sanitize } from './tui.ts';
 
 // The first `Label: value` line, plain or as a list item, as the skills write their status headers.
 export function header(textContent: string, label: string): string | undefined {
@@ -235,4 +236,93 @@ export function statusLine(items: readonly StepProgress[], start?: SkillName): s
   const from = Math.max(0, items.findIndex((p) => p.skill === start));
   const current = items.findIndex((p, i) => i >= from && !p.finished);
   return items.map((p, i) => `${SKILLS[p.skill].title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
+}
+
+export const PLAN_LABELS = {
+  products: 'products',
+  integrationType: 'integration type',
+  sdk: 'SDK',
+  notificationPath: 'notification path',
+  bankConnection: 'bank connection',
+} as const;
+
+export type PlanDecisionKey = keyof typeof PLAN_LABELS;
+export type PlanDecisions = Partial<Record<PlanDecisionKey, string>>;
+
+// What the integration plan's Decisions table settles, in any plan state. Template placeholders (`a / b`),
+// `open (round N)` and `Unresolved` settle nothing (plan-template.md, Decisions).
+export function extractPlanDecisions(planText: string): PlanDecisions {
+  const settled: PlanDecisions = {};
+  for (const row of tableRows(section(planText, 'Decisions'))) {
+    const key = (Object.keys(PLAN_LABELS) as PlanDecisionKey[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
+    const answer = sanitize(row.Answer ?? '');
+    if (key && answer && !answer.includes(' / ') && !answer.startsWith('open (') && answer !== 'Unresolved') settled[key] = answer;
+  }
+  return settled;
+}
+
+// Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
+// row (skills straddle-integrate step 07-handoff and straddle-test step 06-evidence).
+export const RECORDED_IDS = [
+  ['straddle-integration-report.md', 'Sandbox writes run', 'Operation', 'Created or reused'],
+  ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
+] as const;
+
+export type RecordedIdFile = (typeof RECORDED_IDS)[number][0];
+
+export interface SandboxIdRecord {
+  file: RecordedIdFile;
+  label: string;
+  id: string;
+  origin: string | null;
+}
+
+export interface RecordedSandboxIds {
+  records: SandboxIdRecord[];
+  leftOut: number;
+  synthetic: string[];
+}
+
+// Straddle resource IDs are UUIDs. A row with any other ID cell (a key, a token, free text), or whose label isn't plain
+// words, is counted and never printed. Only a known origin is shown.
+const SANDBOX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ROW_LABEL = /^[a-z][a-z ]{0,40}$/i;
+const ORIGIN = /^(created|reused|observed)$/i;
+
+// The test evidence keeps every run, latest first. Only the run `Latest run:` names counts (else the first run
+// section; a file with no run sections is one run). When that run is missing, nothing counts: an older run's
+// resources are never shown as the latest.
+export function latestTestRun(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const runs = lines.flatMap((l, i) => (l.startsWith('## Run ') ? [i] : []));
+  if (!runs.length) return text;
+  const latest = header(text, 'Latest run');
+  const start = latest ? runs.find((i) => lines[i]!.slice('## Run '.length).split(',')[0]!.trim() === latest) : runs[0];
+  if (start === undefined) return '';
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+
+// `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),
+// whose records are nothing Straddle holds, so none of them is listed as a Sandbox ID.
+export function extractRecordedSandboxIds(repo: string, exclude: readonly string[]): RecordedSandboxIds {
+  const records: SandboxIdRecord[] = [];
+  const synthetic: string[] = [];
+  let leftOut = 0;
+  for (const [file, heading, name, originCol] of RECORDED_IDS) {
+    const recorded = readRepoFile(repo, file, exclude);
+    if (recorded.kind !== 'read') continue;
+    const run = file === 'straddle-test-evidence.md' ? latestTestRun(recorded.text) : recorded.text;
+    if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
+    for (const row of tableRows(section(run, heading))) {
+      const rawId = row.ID ?? '';
+      const id = /^`[^`]+`$/.test(rawId) ? rawId.slice(1, -1).trim() : rawId;
+      if (!id || /^(none|-|n\/a)$/i.test(id)) continue;
+      const label = row[name] ?? '';
+      if (!SANDBOX_ID.test(id) || !ROW_LABEL.test(label)) { leftOut++; continue; }
+      const rawOrigin = row[originCol] ?? '';
+      records.push({ file, label, id, origin: ORIGIN.test(rawOrigin) ? rawOrigin.toLowerCase() : null });
+    }
+  }
+  return { records, leftOut, synthetic };
 }

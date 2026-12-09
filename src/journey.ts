@@ -19,7 +19,7 @@ import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { approvalHash, goLiveSkippable, header, nextStep, progress, section, statusLine, tableRows, type StepProgress } from './progress.ts';
+import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -97,22 +97,11 @@ function answerText(answer: Answer, evidence: string[]): string {
 
 const CHOICE_LABELS: Record<keyof Choices, string> = { products: 'products', integrationType: 'integration type', sdk: 'SDK', notificationPath: 'notification path' };
 const CHOICE_KEYS = Object.keys(CHOICE_LABELS) as (keyof Choices)[];
-export const PLAN_LABELS = { ...CHOICE_LABELS, bankConnection: 'bank connection' };
-type PlanDecisions = Partial<Record<keyof typeof PLAN_LABELS, string>>;
+export { PLAN_LABELS, RECORDED_IDS };
 
-// What the integration plan's Decisions table settles, in any plan state. A choice settled there supersedes the one
-// the Wizard saved or detected; reading it approves nothing, and Integrate and Test still run only an approved plan.
-// Template placeholders (`a / b`), `open (round N)` and `Unresolved` settle nothing (plan-template.md, Decisions).
 function planDecisions(receipt: Receipt): PlanDecisions {
   const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
-  if (plan.kind !== 'read') return {};
-  const settled: PlanDecisions = {};
-  for (const row of tableRows(section(plan.text, 'Decisions'))) {
-    const key = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
-    const answer = sanitize(row.Answer ?? '');
-    if (key && answer && !answer.includes(' / ') && !answer.startsWith('open (') && answer !== 'Unresolved') settled[key] = answer;
-  }
-  return settled;
+  return plan.kind === 'read' ? extractPlanDecisions(plan.text) : {};
 }
 
 function choicesText(receipt: Receipt): string {
@@ -1218,52 +1207,13 @@ function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string): 
 
 const FINISH_HERE = 'Finish here (skip Go Live)';
 
-// Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
-// row (skills straddle-integrate step 07-handoff and straddle-test step 06-evidence).
-export const RECORDED_IDS = [
-  ['straddle-integration-report.md', 'Sandbox writes run', 'Operation', 'Created or reused'],
-  ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
-] as const;
-
-// Straddle resource IDs are UUIDs. A row with any other ID cell (a key, a token, free text), or whose label isn't plain
-// words, is counted and never printed. Only a known origin is shown.
-const SANDBOX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ROW_LABEL = /^[a-z][a-z ]{0,40}$/i;
-const ORIGIN = /^(created|reused|observed)$/i;
-
-// The test evidence keeps every run, latest first. Only the run `Latest run:` names counts (else the first run
-// section; a file with no run sections is one run). When that run is missing, nothing counts: an older run's
-// resources are never shown as the latest.
-function latestRun(text: string): string {
-  const lines = text.split('\n');
-  const runs = lines.flatMap((l, i) => (l.startsWith('## Run ') ? [i] : []));
-  if (!runs.length) return text;
-  const latest = header(text, 'Latest run');
-  const start = latest ? runs.find((i) => lines[i]!.slice('## Run '.length).split(',')[0]!.trim() === latest) : runs[0];
-  if (start === undefined) return '';
-  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
-  return lines.slice(start, end < 0 ? undefined : end).join('\n');
-}
-
-// `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),
-// whose records are nothing Straddle holds, so none of them is listed as a Sandbox ID.
 function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number; synthetic: string[] } {
-  const ids: string[] = [];
-  const synthetic: string[] = [];
-  let leftOut = 0;
-  for (const [file, heading, name, origin] of RECORDED_IDS) {
-    const recorded = readRepoFile(receipt.repo, file, receipt.exclude);
-    if (recorded.kind !== 'read') continue;
-    const run = file === 'straddle-test-evidence.md' ? latestRun(recorded.text) : recorded.text;
-    if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
-    for (const row of tableRows(section(run, heading))) {
-      const id = row.ID ?? '';
-      if (!id || /^(none|-|n\/a)$/i.test(id)) continue;
-      if (!SANDBOX_ID.test(id) || !ROW_LABEL.test(row[name] ?? '')) { leftOut++; continue; }
-      ids.push(`${file}: ${row[name]} ${id}${ORIGIN.test(row[origin] ?? '') ? ` (${row[origin]!.toLowerCase()})` : ''}`);
-    }
-  }
-  return { ids, leftOut, synthetic };
+  const { records, leftOut, synthetic } = extractRecordedSandboxIds(receipt.repo, receipt.exclude);
+  return {
+    ids: records.map((r) => `${r.file}: ${r.label} ${r.id}${r.origin ? ` (${r.origin})` : ''}`),
+    leftOut,
+    synthetic,
+  };
 }
 
 async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null): Promise<number> {

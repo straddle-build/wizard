@@ -1,0 +1,499 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { appendEvents } from '../src/events.ts';
+import { redact } from '../src/log.ts';
+import { approvalHash } from '../src/progress.ts';
+import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
+import { PR_SUMMARY_FILE, buildPrSummary, generatePrSummary, writePrSummary } from '../src/summary.ts';
+import { nextRepo, tempDir, writeFiles } from './helpers.ts';
+
+function makePlan(opts?: { approved?: boolean; editAfterApproval?: boolean; extraDecision?: string }): { text: string; hash: string } {
+  const base = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Last reviewed: 2026-10-01',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Integration type | direct | developer | single business account |',
+    '| 2 | Products | charges | developer | pay-by-bank checkout |',
+    '| 3 | SDK | TypeScript | developer | Next.js app |',
+    '| 4 | Notification path | webhook endpoint | developer | server route available |',
+    '| 5 | Bank connection | Bridge widget | developer | default |',
+    ...(opts?.extraDecision ? [opts.extraDecision] : []),
+    '',
+    '## File changes',
+    '',
+    '| File | Existing or new | Change | Behavior proved | Test |',
+    '| --- | --- | --- | --- | --- |',
+    '| `src/straddle.ts` | new | add Straddle SDK client | config error on missing key | `tests/straddle.test.ts` |',
+    '| `src/webhooks.ts` | new | verify webhook signatures | rejects tampered payloads | `tests/webhooks.test.ts` |',
+    '',
+  ].join('\n');
+  const hash = approvalHash(base);
+  if (opts?.approved === false) return { text: base, hash };
+  let approved = base
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-10-01, "approved", recorded by straddle-plan, sha256 ${hash}`);
+  if (opts?.editAfterApproval) approved += '\n## Notes\n\nEdited after approval.\n';
+  return { text: approved, hash };
+}
+
+function makeMigrationPlan(approved = true): { text: string; hash: string } {
+  const base = [
+    '# Straddle migration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    'Provider: Stripe',
+    'Integration model: direct',
+    'SDK: @straddlecom/straddle 1.0.0',
+    'Notification path: webhook endpoint',
+    'Switch: USE_STRADDLE_ACH (default: false)',
+    '',
+    '## Authorized modifications',
+    '',
+    '| # | Path | Change | What is added | Flow / call site |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | `src/payments/router.ts` | modify (additive) | feature-flag Straddle path | `src/payments/router.ts:12` |',
+    '',
+  ].join('\n');
+  const hash = approvalHash(base);
+  if (!approved) return { text: base, hash };
+  const text = base
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-10-01, "approved", recorded by straddle-migrate, sha256 ${hash}`);
+  return { text, hash };
+}
+
+test('complete run with migration, pipe-in-code Sandbox table, payment review, and Go Live builds verified summary', () => {
+  const repo = nextRepo();
+  const plan = makePlan();
+  const migPlan = makeMigrationPlan(true);
+  const custId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+  const chargeId = '0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e';
+  const oldRunChargeId = '11111111-2222-4333-8444-555555555555';
+  const codeHash = 'a'.repeat(64);
+
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.client = 'cursor';
+  receipt.mode = 'manual';
+  receipt.state = 'completed';
+  receipt.stateReason = 'every step is done and on file';
+  receipt.context.providers = ['stripe'];
+  receipt.sessions = [{
+    client: 'cursor',
+    sessionId: null,
+    skills: ['straddle-setup', 'straddle-plan', 'straddle-migrate', 'straddle-integrate', 'straddle-test', 'straddle-go-live'],
+    startedAt: '2026-10-01T10:00:00.000Z',
+    endedAt: '2026-10-01T10:30:00.000Z',
+    exit: { code: 0, signal: null },
+    changedFiles: ['src/straddle.ts', 'package.json'],
+    evidenceLimits: [],
+    checklist: ['- [ ] Every Sandbox write was in an approved preview row.'],
+  }];
+  saveReceipt(receipt);
+
+  writeFiles(repo, {
+    'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n',
+    'straddle-integration-plan.md': plan.text,
+    'straddle-migration-plan.md': migPlan.text,
+    'straddle-migration-report.md': [
+      '# Straddle migration report',
+      '',
+      'Status: migrated',
+      'Plan: straddle-migration-plan.md',
+      `Plan hash: ${migPlan.hash}`,
+      '',
+      '## Changes',
+      '| File | Change | Plan row |',
+      '| --- | --- | --- |',
+      '| `src/payments/router.ts` | route ACH through Straddle flag | 1 |',
+    ].join('\n'),
+    'straddle-integration-report.md': [
+      '# Straddle integration report',
+      '',
+      'Status: complete',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      'Target: Straddle Sandbox',
+      '',
+      '## Changed files',
+      '| File | Change, in one line | Plan row |',
+      '| --- | --- | --- |',
+      '| `src/straddle.ts` | add Straddle SDK client | 1 |',
+      '',
+      '## Sandbox writes run',
+      '| # | Operation | Tool | Acting account | External ID | Idempotency key | Result | ID | Created or reused | Approved at |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      `| 1 | create customer | \`straddle customers create | jq .id\` | platform | cust-1 | k1 | 201 | ${custId} | created | 10:05 |`,
+      '| 2 | create paykey | `sdk.paykeys.create` | platform | pk-1 | k2 | 201 | not-a-uuid-token | created | 10:06 |',
+    ].join('\n'),
+    'straddle-test-evidence.md': [
+      '# Straddle test evidence',
+      '',
+      'Status: complete',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      'Latest run: r2',
+      `Test charge: ${chargeId}`,
+      '',
+      '## Run r2, 2026-10-01',
+      '',
+      '- Status: passed',
+      '- Target: Straddle Sandbox',
+      '',
+      '### Server-side resources',
+      '| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      `| charge | \`${chargeId}\` | ch-2 | platform | paid | \`sdk.charges.create | log\` | no | created |`,
+      '',
+      '## Run r1, 2026-09-30',
+      '',
+      '### Server-side resources',
+      '| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      `| charge | ${oldRunChargeId} | ch-1 | platform | paid | SDK | no | created |`,
+    ].join('\n'),
+    'straddle-payment-review.md': [
+      '# Straddle payment review',
+      '',
+      'Status: findings',
+      `Plan hash: ${plan.hash}`,
+      `Code hash: ${codeHash}`,
+      'Session files reviewed: 3',
+      '',
+      '## Findings',
+      '',
+      '| Severity | File:line | Impact | Fix |',
+      '| --- | --- | --- | --- |',
+      '| Medium | src/webhooks.ts:22 | Duplicate delivery logs twice | Deduplicate before logging |',
+    ].join('\n'),
+    'straddle-go-live-report.md': [
+      '# Straddle Go Live review',
+      '',
+      'Status: ready',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      'Result: ready',
+      '',
+      '## Blocking gaps',
+      '| Row | Result | Evidence | Fix |',
+      '| --- | --- | --- | --- |',
+      '',
+      '## Checklist',
+      '| Section | Row | Result | Evidence |',
+      '| --- | --- | --- | --- |',
+      '| Configuration | Production key | pass | env var |',
+    ].join('\n'),
+  });
+
+  const result = generatePrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.write.ok, true);
+
+  const { summary } = result;
+  assert.equal(summary.complete, true);
+  assert.equal(summary.goLiveSkipped, false);
+  assert.deepEqual(summary.passedSteps, ['Setup', 'Plan', 'Migrate', 'Integrate', 'Test', 'Go Live']);
+  assert.deepEqual(summary.openSteps, []);
+  assert.equal(summary.plans.length, 2);
+  assert.equal(summary.plans[0]!.state, 'approved');
+  assert.equal(summary.plans[0]!.hash, `sha256:${plan.hash.slice(0, 16)}`);
+  assert.equal(summary.plans[1]!.state, 'approved');
+  assert.equal(summary.plans[1]!.hash, `sha256:${migPlan.hash.slice(0, 16)}`);
+
+  // Pipe-inside-code-cell rows parsed accurately; older test run excluded; non-UUID row counted and omitted.
+  assert.deepEqual(summary.sandboxIds.records, [
+    { file: 'straddle-integration-report.md', label: 'create customer', id: custId, origin: 'created' },
+    { file: 'straddle-test-evidence.md', label: 'charge', id: chargeId, origin: 'created' },
+  ]);
+  assert.equal(summary.sandboxIds.excludedCount, 1);
+  assert.ok(!summary.markdown.includes(oldRunChargeId));
+  assert.ok(!summary.markdown.includes('not-a-uuid-token'));
+
+  // Payment review parsed and aligned with approved plan.
+  assert.equal(summary.paymentReview.state, 'present');
+  assert.equal(summary.paymentReview.verdict, 'findings');
+  assert.equal(summary.paymentReview.planHashAlignment, 'matches');
+  assert.equal(summary.paymentReview.counts.medium, 1);
+  assert.equal(summary.paymentReview.codeHash, `sha256:${codeHash.slice(0, 16)}`);
+
+  // Written file matches returned markdown and survives redact() idempotently.
+  const written = readFileSync(join(repo, PR_SUMMARY_FILE), 'utf8');
+  assert.equal(written, summary.markdown);
+  assert.equal(redact(written), written);
+  assert.match(written, /Status: Complete\n/);
+  assert.match(written, /src\/payments\/router\.ts/);
+  assert.match(written, /Every Sandbox write was in an approved preview row/);
+});
+
+test('completed run with Go Live skipped marks Go Live skipped and never claims Go Live passed', () => {
+  const repo = nextRepo();
+  const plan = makePlan();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.client = 'cursor';
+  receipt.mode = 'manual';
+  receipt.state = 'completed';
+  receipt.stateReason = 'you finished after Test and skipped Go Live';
+  saveReceipt(receipt);
+  appendEvents(join(repo, WIZARD_DIR, 'events.jsonl'), [
+    { at: '2026-10-01T11:00:00.000Z', kind: 'go-live-skipped', planHash: plan.hash },
+  ]);
+  writeFiles(repo, {
+    'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n',
+    'straddle-integration-plan.md': plan.text,
+    'straddle-integration-report.md': `# Straddle integration report\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${plan.hash}\n`,
+    'straddle-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${plan.hash}\nLatest run: r1\n\n## Run r1, 2026-10-01\n\n- Target: offline synthetic localhost http://127.0.0.1:4010\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| charge | 0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e | ch-1 | platform | paid | SDK | no | created |\n`,
+  });
+
+  const built = buildPrSummary(repo);
+  assert.equal(built.ok, true);
+  assert.equal(built.summary.complete, true);
+  assert.equal(built.summary.goLiveSkipped, true);
+  assert.deepEqual(built.summary.passedSteps, ['Setup', 'Plan', 'Integrate', 'Test']);
+  assert.deepEqual(built.summary.skippedSteps, ['Go Live']);
+  assert.deepEqual(built.summary.openSteps, []);
+  assert.equal(built.summary.goLive.state, 'skipped');
+  assert.deepEqual(built.summary.sandboxIds.records, []);
+  assert.deepEqual(built.summary.sandboxIds.synthetic, ['straddle-test-evidence.md']);
+  assert.match(built.summary.markdown, /Status: Complete \(Go Live skipped\)/);
+  assert.match(built.summary.markdown, /offline synthetic upstream/);
+});
+
+test('incomplete run with edited-after-approval plan, Go Live gaps, and missing review lists passed vs open honestly', () => {
+  const repo = nextRepo();
+  const editedPlan = makePlan({ approved: true, editAfterApproval: true });
+  writeFiles(repo, {
+    'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n',
+    'straddle-integration-plan.md': editedPlan.text,
+    'straddle-go-live-report.md': [
+      '# Straddle Go Live review',
+      '',
+      'Status: not ready (no Production webhook secret)',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${editedPlan.hash}`,
+      'Result: not_ready',
+      '',
+      '## Blocking gaps',
+      '| Row | Result | Evidence | Fix |',
+      '| --- | --- | --- | --- |',
+      '| Production webhook secret | fail | env missing | Set STRADDLE_WEBHOOK_SECRET in Production |',
+      '',
+      '## Checklist',
+      '| Section | Row | Result | Evidence |',
+      '| --- | --- | --- | --- |',
+      '| Configuration | API key | pass | present |',
+      '| Notifications | Webhook secret | fail | missing |',
+      '',
+      '## Verify before merging',
+      '- [ ] No production resource was created, changed, or deleted.',
+    ].join('\n'),
+  });
+
+  const built = buildPrSummary(repo);
+  assert.equal(built.ok, true);
+  assert.equal(built.summary.complete, false);
+  assert.equal(built.summary.receiptState, null);
+  assert.deepEqual(built.summary.passedSteps, ['Setup']);
+  assert.deepEqual(built.summary.openSteps, ['Plan', 'Integrate', 'Test', 'Go Live']);
+  assert.equal(built.summary.plans[0]!.state, 'modified-after-approval');
+  assert.equal(built.summary.plans[0]!.hash, null);
+  assert.equal(built.summary.paymentReview.state, 'not-run');
+  assert.equal(built.summary.goLive.state, 'present');
+  assert.equal(built.summary.goLive.blockingGaps.length, 1);
+  assert.equal(built.summary.goLive.remainingChecklist.length, 1);
+  assert.equal(built.summary.scope.changedFiles.length, 0);
+  assert.equal(built.summary.scope.plannedFiles.length, 2);
+  assert.deepEqual(built.summary.verifyChecklist, ['- [ ] No production resource was created, changed, or deleted.']);
+  assert.match(built.summary.markdown, /Incomplete \(4 of 5 steps open\)/);
+  assert.match(built.summary.markdown, /NOT APPROVED \(edited after approval\)/);
+  assert.match(built.summary.markdown, /No changed files recorded yet\. Planned file changes:/);
+  assert.match(built.summary.markdown, /Set STRADDLE_WEBHOOK_SECRET in Production/);
+  // Contract-files-only repo never creates .straddle-wizard/.
+  assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
+});
+
+test('unapproved Draft plan is explicitly flagged as NOT APPROVED', () => {
+  const repo = nextRepo();
+  const draft = makePlan({ approved: false });
+  writeFiles(repo, { 'straddle-integration-plan.md': draft.text });
+  const built = buildPrSummary(repo);
+  assert.equal(built.ok, true);
+  assert.equal(built.summary.plans[0]!.state, 'unapproved');
+  assert.match(built.summary.markdown, /NOT APPROVED - Plan state: Draft/);
+});
+
+test('empty repo with neither receipt nor contract files fails cleanly', () => {
+  const repo = nextRepo();
+  const built = buildPrSummary(repo);
+  assert.equal(built.ok, false);
+  assert.match(built.reason, /No Straddle receipt or contract files found/);
+});
+
+test('hostile redaction suite strips all secret, PII, paykey, path, and ANSI canaries from markdown, JSON, and written file', () => {
+  const repo = nextRepo();
+  const canaries = {
+    skLive: ['sk', 'live', 'CANARY998877665544'].join('_'),
+    skSandbox: ['sk', 'sandbox', 'CANARY112233445566'].join('_'),
+    pkKey: ['pk', 'live', 'CANARYPUB77665544'].join('_'),
+    whsec: ['whsec', 'CANARYWEBHOOKSECRET99'].join('_'),
+    rawPaykey: 'pk7.canarypaykey.tokenpart.998877',
+    namedPaykeyVal: 'CANARY_NAMED_PAYKEY_VALUE_42',
+    bearer: 'CANARY_BEARER_TOKEN_SECRET_99',
+    basic: 'Q0FOQVJZX0JBU0lDX1NFQ1JFVA==',
+    jwt: ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJjYW5hcnkifQ', 'CANARYJWTSIG123456'].join('.'),
+    email: 'canary.victim@example.com',
+    ssn: '123-45-6789',
+    ein: '12-3456789',
+    phoneUs: '(415) 555-0199',
+    phoneE164: '+14155550188',
+    accountNum: '000987654321',
+    routingNum: '021000021',
+    homeUser: '/Users/canarydev/secret-repo',
+    ansiSplitSecret: ['sk', 'live', 'CANARYANSISPLIT77'].join('_'),
+  };
+
+  const plan = makePlan({
+    approved: true,
+    extraDecision: `| 6 | Bank connection | Bridge via ${canaries.homeUser} and ${canaries.email} | developer | contact ${canaries.phoneUs} |`,
+  });
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.client = 'cursor';
+  receipt.mode = 'manual';
+  receipt.state = 'blocked';
+  receipt.stateReason = 'placeholder';
+  saveReceipt(receipt);
+  // Plant raw unredacted secrets and ANSI escapes directly in receipt.json to verify summary.ts redacts untrusted disk state.
+  const receiptFile = join(repo, WIZARD_DIR, 'receipt.json');
+  const rawReceipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  rawReceipt.stateReason = `failed with \x1b[31m${canaries.skLive}\x1b[0m and sk_\x1b[31mlive_CANARYANSISPLIT77\x1b[0m Bearer ${canaries.bearer}`;
+  writeFileSync(receiptFile, JSON.stringify(rawReceipt, null, 2));
+
+  writeFiles(repo, {
+    'straddle-setup.md': `# Straddle Setup report\n\nStatus: blocked (key \x1b[31m${canaries.skSandbox}\x1b[0m and ${canaries.pkKey})\n`,
+    'straddle-integration-plan.md': plan.text,
+    'straddle-integration-report.md': [
+      '# Straddle integration report',
+      '',
+      'Status: complete',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      '',
+      '## Changed files',
+      '| File | Change, in one line | Plan row |',
+      '| --- | --- | --- |',
+      `| \`src/pay.ts\` | uses paykey: ${canaries.namedPaykeyVal}, ${canaries.rawPaykey}, Basic ${canaries.basic} | 1 |`,
+      '',
+      '## Sandbox writes run',
+      '| # | Operation | Tool | Acting account | External ID | Idempotency key | Result | ID | Created or reused | Approved at |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      `| 1 | create charge | SDK | platform | c1 | k1 | 201 | ${canaries.whsec} | created | 10:00 |`,
+    ].join('\n'),
+    'straddle-payment-review.md': [
+      '# Straddle payment review',
+      '',
+      'Status: findings',
+      `Plan hash: ${plan.hash}`,
+      'Code hash: none',
+      'Session files reviewed: 1',
+      '',
+      '## Findings',
+      '| Severity | File:line | Impact | Fix |',
+      '| --- | --- | --- | --- |',
+      `| High | ${canaries.homeUser}/src/pay.ts:9 | Leaks JWT ${canaries.jwt}, SSN ${canaries.ssn}, EIN ${canaries.ein} | Strip PII |`,
+    ].join('\n'),
+    'straddle-go-live-report.md': [
+      '# Straddle Go Live review',
+      '',
+      `Status: not ready (account number: ${canaries.accountNum}, routing: ${canaries.routingNum})`,
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      'Result: not_ready',
+      '',
+      '## Blocking gaps',
+      '| Row | Result | Evidence | Fix |',
+      '| --- | --- | --- | --- |',
+      `| Webhook secret | fail | ${canaries.whsec} phone ${canaries.phoneE164} \x1b]0;evil-title\x07 | Rotate secret |`,
+    ].join('\n'),
+  });
+
+  const result = generatePrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.write.ok, true);
+
+  const written = readFileSync(join(repo, PR_SUMMARY_FILE), 'utf8');
+  const serializedJson = JSON.stringify(result.summary, null, 2);
+
+  for (const [name, canary] of Object.entries(canaries)) {
+    assert.ok(!result.summary.markdown.includes(canary), `canary ${name} leaked into markdown`);
+    assert.ok(!written.includes(canary), `canary ${name} leaked into written file`);
+    assert.ok(!serializedJson.includes(canary), `canary ${name} leaked into JSON`);
+  }
+  assert.doesNotMatch(written, /\x1b|\x07/, 'ANSI/control characters leaked into written file');
+  assert.doesNotMatch(serializedJson, /\\u001b|\\u0007/, 'ANSI/control characters leaked into JSON');
+  assert.equal(redact(written), written);
+});
+
+test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches without modifying targets', () => {
+  const repo = nextRepo();
+  const outside = tempDir('summary-outside');
+  const target = join(outside, 'secret.txt');
+  writeFileSync(target, 'ORIGINAL_CONTENT\n');
+
+  // 1) Symlink destination refused; target untouched.
+  const dest = join(repo, PR_SUMMARY_FILE);
+  symlinkSync(target, dest);
+  const symRes = writePrSummary(repo, '# Summary\n');
+  assert.equal(symRes.ok, false);
+  assert.match(symRes.reason, /isn't a regular file/);
+  assert.equal(lstatSync(dest).isSymbolicLink(), true);
+  assert.equal(readFileSync(target, 'utf8'), 'ORIGINAL_CONTENT\n');
+
+  // 2) Directory destination refused.
+  const dirRepo = nextRepo();
+  mkdirSync(join(dirRepo, PR_SUMMARY_FILE));
+  const dirRes = writePrSummary(dirRepo, '# Summary\n');
+  assert.equal(dirRes.ok, false);
+  assert.match(dirRes.reason, /isn't a regular file/);
+
+  // 3) --exclude match refused.
+  const exclRepo = nextRepo();
+  const exclRes = writePrSummary(exclRepo, '# Summary\n', [PR_SUMMARY_FILE]);
+  assert.equal(exclRes.ok, false);
+  assert.match(exclRes.reason, /--exclude/);
+  assert.equal(existsSync(join(exclRepo, PR_SUMMARY_FILE)), false);
+
+  // 4) FIFO destination refused without blocking.
+  const fifoRepo = nextRepo();
+  const fifoPath = join(fifoRepo, PR_SUMMARY_FILE);
+  execFileSync('mkfifo', [fifoPath]);
+  const fifoRes = writePrSummary(fifoRepo, '# Summary\n');
+  assert.equal(fifoRes.ok, false);
+  assert.match(fifoRes.reason, /isn't a regular file/);
+
+  // 5) Excluded or symlinked contract files are never read into the summary.
+  const secretRepo = nextRepo();
+  const plan = makePlan();
+  writeFiles(secretRepo, { 'straddle-integration-plan.md': plan.text });
+  writeFileSync(join(outside, 'secret-review.md'), '# Straddle payment review\n\nStatus: findings\n\n## Findings\n| Severity | File:line | Impact | Fix |\n| --- | --- | --- | --- |\n| High | a.ts:1 | SYMLINK_SENTINEL_LEAK | fix |\n');
+  symlinkSync(join(outside, 'secret-review.md'), join(secretRepo, 'straddle-payment-review.md'));
+  const built = buildPrSummary(secretRepo, ['straddle-integration-plan.md']);
+  assert.equal(built.ok, false);
+  assert.ok(!built.reason.includes('SYMLINK_SENTINEL_LEAK'));
+
+  const builtWithPlan = buildPrSummary(secretRepo);
+  assert.equal(builtWithPlan.ok, true);
+  assert.equal(builtWithPlan.summary.paymentReview.state, 'skipped');
+  assert.ok(!builtWithPlan.summary.markdown.includes('SYMLINK_SENTINEL_LEAK'));
+});
