@@ -3,9 +3,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { reviewCommand } from '../src/clients.ts';
 import { discover } from '../src/discovery.ts';
 import { findBundle } from '../src/journey.ts';
-import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, parseReport, parseReviewFindings, runRef, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
+import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, formatReviewSummary, parseReport, parseReviewFindings, runRef, runStandaloneReview, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
 import { followCodex } from '../src/codex.ts';
 import { SKILLS_SOURCE, tempDir } from './helpers.ts';
 
@@ -632,4 +633,143 @@ test('parseReviewFindings handles severities, Impact/Risk headers, markdown form
   const bogusParsed = parseReviewFindings(bogusRow, 'findings');
   assert.equal(bogusParsed.malformed, true);
   assert.equal(bogusParsed.blocking, true);
+});
+
+test('reviewCommand produces read-only MCP-disabled flags for interactive and non-interactive Claude and Codex, and null for Cursor', () => {
+  const claudeInteractive = reviewCommand({ client: 'claude', repo: '/repo', settingsPath: '/s.json', pluginDir: '/plug', line: 'review line', codexConfig: [] });
+  assert.ok(claudeInteractive);
+  assert.equal(claudeInteractive.bin, 'claude');
+  assert.deepEqual(claudeInteractive.args.slice(0, -1), ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', '/plug', '--settings', '/s.json', '--plugin-dir', '/plug']);
+  assert.equal(claudeInteractive.args.includes('-p'), false);
+
+  const claudeCi = reviewCommand({ client: 'claude', repo: '/repo', settingsPath: '/s.json', pluginDir: '/plug', line: 'review line', codexConfig: [], nonInteractive: true });
+  assert.ok(claudeCi);
+  assert.equal(claudeCi.bin, 'claude');
+  assert.deepEqual(claudeCi.args.slice(0, -1), ['-p', '--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', '/plug', '--settings', '/s.json', '--plugin-dir', '/plug']);
+
+  const codexCi = reviewCommand({ client: 'codex', repo: '/repo', settingsPath: '', pluginDir: '/plug', line: 'review line', codexConfig: ['-c', 'mcp_servers={"a"={url="https://x",enabled=false}}'], nonInteractive: true });
+  assert.ok(codexCi);
+  assert.equal(codexCi.bin, 'codex');
+  assert.deepEqual(codexCi.args.slice(0, -3), ['exec', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers={"a"={url="https://x",enabled=false}}']);
+  assert.deepEqual(codexCi.args.slice(-3, -1), ['-C', '/repo']);
+
+  assert.equal(reviewCommand({ client: 'cursor', repo: '/repo', settingsPath: '', pluginDir: '/plug', line: 'x', codexConfig: [], nonInteractive: true }), null);
+});
+
+test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallback, and catches mid-review mutations, hash mismatches, and symlinks', async () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('standalone-runner');
+  const baseSha = gitCommitAll(repo, env, 'base');
+
+  // Empty diff short-circuit: never invokes prepare or launches an agent.
+  let prepareCalled = false;
+  const emptyRes = await runStandaloneReview({
+    repo,
+    baseRef: baseSha,
+    exclude: [],
+    env,
+    ci: true,
+    json: true,
+    prepare: async () => { prepareCalled = true; return { ok: true, client: 'claude', bundle: check.bundle }; },
+  });
+  assert.equal(prepareCalled, false);
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.exitCode, 0);
+  assert.equal(emptyRes.status, 'clean');
+  assert.equal(emptyRes.filesReviewed, 0);
+  assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), true);
+
+  // Add a payment change for active review tests.
+  writeFileSync(join(repo, 'src', 'charge.ts'), 'export const charge = (amt: number) => amt;\n');
+  gitCommitAll(repo, env, 'add charge');
+  const tree = diffHeadTreeHash(repo, [], env);
+  assert.ok(tree.ok);
+
+  // Fake claude binary that prints report directly to stdout without running hooks (tests CI stdout fallback).
+  const makeShim = (scriptBody: string) => {
+    const dir = tempDir('claude-stdout-shim');
+    writeFileSync(join(dir, 'claude'), `#!/usr/bin/env node\n${scriptBody}\n`);
+    chmodSync(join(dir, 'claude'), 0o755);
+    return { ...env, PATH: [dir, env.PATH ?? ''].join(':') };
+  };
+
+  const reportWithHash = (hash: string, status: string, rows: string[]) => [
+    BEGIN,
+    '# Straddle payment review',
+    '',
+    `Status: ${status}`,
+    'Plan hash: none',
+    `Code hash: ${hash}`,
+    'Session files reviewed: 1',
+    '',
+    '## Findings',
+    '',
+    '| Severity | File:line | Impact | Fix |',
+    '| --- | --- | --- | --- |',
+    ...rows,
+    END,
+    handoff(status.startsWith('incomplete') ? 'incomplete' : status),
+  ].join('\n');
+
+  // 1) Stdout fallback parses Medium-only findings -> exit 0, blocking false.
+  const medEnv = makeShim(`process.stdout.write(${JSON.stringify(reportWithHash(tree.hash, 'findings', ['| Medium | src/charge.ts:1 | missing idempotency key | pass Idempotency-Key |']))} + "\\n");`);
+  const medRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: medEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
+  assert.equal(medRes.ok, true);
+  assert.equal(medRes.exitCode, 0);
+  assert.equal(medRes.blocking, false);
+  assert.deepEqual(medRes.counts, { critical: 0, high: 0, medium: 1, low: 0, total: 1 });
+  assert.match(formatReviewSummary(medRes), /findings \(Medium\/Low only\)/);
+
+  // 2) Report hash mismatch fails closed without replacing report.
+  const priorReport = readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8');
+  const badHashEnv = makeShim(`process.stdout.write(${JSON.stringify(reportWithHash('f'.repeat(64), 'clean', []))} + "\\n");`);
+  const badHashRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: badHashEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
+  assert.equal(badHashRes.ok, false);
+  assert.equal(badHashRes.exitCode, 1);
+  assert.match(badHashRes.reason ?? '', /Code hash/);
+  assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+
+  // 3) Working tree mutated mid-review fails closed without replacing report.
+  const mutateEnv = makeShim(`
+    const fs = require('node:fs');
+    fs.writeFileSync(${JSON.stringify(join(repo, 'src', 'charge.ts'))}, 'export const charge = () => 999;\\n');
+    process.stdout.write(${JSON.stringify(reportWithHash(tree.hash, 'clean', []))} + "\\n");
+  `);
+  const mutateRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: mutateEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
+  assert.equal(mutateRes.ok, false);
+  assert.equal(mutateRes.exitCode, 1);
+  assert.match(mutateRes.reason ?? '', /code changed while the payment review ran/);
+  assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+  // Restore mutated file.
+  writeFileSync(join(repo, 'src', 'charge.ts'), 'export const charge = (amt: number) => amt;\n');
+
+  // 4) Malformed findings (Status: findings with zero rows) fails closed with exit 1.
+  const malformedEnv = makeShim(`process.stdout.write(${JSON.stringify(reportWithHash(tree.hash, 'findings', []))} + "\\n");`);
+  const malformedRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: malformedEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
+  assert.equal(malformedRes.ok, false);
+  assert.equal(malformedRes.exitCode, 1);
+  assert.equal(malformedRes.blocking, true);
+  assert.match(malformedRes.reason ?? '', /findings table could not be parsed/);
+
+  // 5) Symlink planted at straddle-payment-review.md is refused without touching target.
+  rmSync(join(repo, 'straddle-payment-review.md'));
+  symlinkSync('src/charge.ts', join(repo, 'straddle-payment-review.md'));
+  const cleanEnv = makeShim(`process.stdout.write(${JSON.stringify(reportWithHash(tree.hash, 'clean', []))} + "\\n");`);
+  const symRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: cleanEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
+  assert.equal(symRes.ok, false);
+  assert.equal(symRes.exitCode, 1);
+  assert.match(symRes.reason ?? '', /isn't a regular file/);
+  assert.equal(readFileSync(join(repo, 'src', 'charge.ts'), 'utf8'), 'export const charge = (amt: number) => amt;\n');
+  rmSync(join(repo, 'straddle-payment-review.md'));
+
+  // 6) Codex fails closed if MCP servers cannot be disabled.
+  const badCodexDir = tempDir('bad-codex');
+  writeFileSync(join(badCodexDir, 'codex'), '#!/bin/sh\nexit 1\n');
+  chmodSync(join(badCodexDir, 'codex'), 0o755);
+  const badCodexEnv = { ...env, PATH: [badCodexDir, env.PATH ?? ''].join(':') };
+  const codexRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: badCodexEnv, ci: true, json: true, client: 'codex', bundle: check.bundle });
+  assert.equal(codexRes.ok, false);
+  assert.equal(codexRes.exitCode, 1);
+  assert.match(codexRes.reason ?? '', /Codex couldn't list its MCP servers/);
 });

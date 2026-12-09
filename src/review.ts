@@ -1,14 +1,17 @@
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Bundle } from './bundle.ts';
+import { CLIENT_LABEL, codexMcpOff, reviewCommand, reviewSettings, type Command } from './clients.ts';
+import { followCodex } from './codex.ts';
 import { globPattern } from './discovery.ts';
-import { outsideFence } from './events.ts';
+import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { WIZARD_DIR } from './receipt.ts';
-
+import { sanitize } from './tui.ts';
 // The payment review (skills wizard-program.md, "Payment review"). The skill and its session-state script come from
 // the plugin bundle; a bundle without the skill keeps the program as it was.
 export const REVIEW_SKILL = 'straddle-payment-review';
@@ -703,4 +706,466 @@ export function parseReviewFindings(markdown: string, status?: ReviewStatus): Pa
     || (status === 'findings' && (findings.length === 0 || malformed));
 
   return { findings, counts, blocking, malformed };
+}
+
+const REVIEW_HERE = fileURLToPath(import.meta.url);
+const REVIEW_HOOK_SCRIPT = join(dirname(REVIEW_HERE), `hook${extname(REVIEW_HERE)}`);
+const MAX_CAPTURE_STDOUT = 16 * 1024 * 1024;
+const MAX_CAPTURE_STDERR = 2 * 1024 * 1024;
+
+export type ReviewClientName = 'claude' | 'codex';
+
+export interface StandaloneReviewResult {
+  ok: boolean;
+  exitCode: number;
+  status: ReviewStatus | 'error' | 'cancelled';
+  blocking: boolean;
+  repository: string;
+  baseRef: string;
+  baseCommit: string | null;
+  effectiveBaseCommit: string | null;
+  headCommit: string | null;
+  codeHash: string | null;
+  client: ReviewClientName | null;
+  ci: boolean;
+  filesReviewed: number;
+  changedFiles: DiffChange[];
+  reportPath: string | null;
+  counts: FindingCounts;
+  findings: ReviewFinding[];
+  reason?: string;
+}
+
+export interface StandaloneReviewOptions {
+  repo: string;
+  baseRef: string;
+  exclude: readonly string[];
+  env: NodeJS.ProcessEnv;
+  ci: boolean;
+  json: boolean;
+  client?: ReviewClientName;
+  bundle?: Bundle;
+  prepare?: () => Promise<{ ok: true; client: ReviewClientName; bundle: Bundle } | { ok: false; reason: string; exitCode?: number }>;
+}
+
+function emptyCounts(): FindingCounts {
+  return { critical: 0, high: 0, medium: 0, low: 0, total: 0 };
+}
+
+function hasSymlinkParent(repo: string, rel: string): boolean {
+  const parts = rel.split('/');
+  let cur = repo;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]!);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function worktreeDigest(
+  repo: string,
+  keptPaths: readonly string[],
+  excludeMatchers: readonly RegExp[],
+  env: NodeJS.ProcessEnv,
+): { ok: true; digest: string } | { ok: false; reason: string } {
+  try {
+    const paths = new Set<string>(keptPaths);
+    const rawUntracked = gitRaw(repo, ['ls-files', '-z', '--others', '--exclude-standard'], env);
+    for (let start = 0; start < rawUntracked.length;) {
+      const end = rawUntracked.indexOf(0, start);
+      const slice = end < 0 ? rawUntracked.subarray(start) : rawUntracked.subarray(start, end);
+      const rel = slice.toString('utf8');
+      if (rel && !isExcludedDiffPath(rel, excludeMatchers)) paths.add(rel);
+      if (end < 0) break;
+      start = end + 1;
+    }
+    const sorted = [...paths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const hasher = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (const rel of sorted) {
+      if (hasSymlinkParent(repo, rel)) {
+        hasher.update(`symlink-parent\0${rel}\0`);
+        continue;
+      }
+      const abs = join(repo, ...rel.split('/'));
+      let info;
+      try {
+        info = lstatSync(abs);
+      } catch (error) {
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+          hasher.update(`absent\0${rel}\0`);
+          continue;
+        }
+        return { ok: false, reason: failure(error) };
+      }
+      if (info.isSymbolicLink()) {
+        hasher.update(`link\0${rel}\0${readlinkSync(abs)}\0`);
+      } else if (info.isFile()) {
+        const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const fdStat = fstatSync(fd);
+          if (!fdStat.isFile()) {
+            hasher.update(`other\0${fdStat.mode}\0${rel}\0`);
+            continue;
+          }
+          const fileHash = createHash('sha256');
+          for (;;) {
+            const n = readSync(fd, chunk, 0, chunk.length, null);
+            if (n === 0) break;
+            fileHash.update(chunk.subarray(0, n));
+          }
+          hasher.update(`file\0${fdStat.mode}\0${rel}\0${fileHash.digest('hex')}\0`);
+        } finally {
+          closeSync(fd);
+        }
+      } else {
+        hasher.update(`other\0${info.mode}\0${rel}\0`);
+      }
+    }
+    return { ok: true, digest: hasher.digest('hex') };
+  } catch (error) {
+    return { ok: false, reason: failure(error) };
+  }
+}
+
+interface ReviewProcessExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  error: string | null;
+  cancelled: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv, capture: boolean): Promise<ReviewProcessExit> {
+  const bin = resolveExecutable(command.bin, env, { cwd });
+  if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT`, cancelled: false, stdout: '', stderr: '' });
+  const { promise, resolve } = Promise.withResolvers<ReviewProcessExit>();
+  let child: ChildProcess;
+  try {
+    child = spawn(bin, command.args, { cwd, env, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+  } catch (error) {
+    return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelled: false, stdout: '', stderr: '' });
+  }
+  let cancelled = false;
+  let stdout = '';
+  let stderr = '';
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  if (capture && child.stdout) {
+    child.stdout.on('data', (buf: Buffer) => {
+      const remaining = MAX_CAPTURE_STDOUT - stdoutBytes;
+      if (remaining <= 0) return;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stdoutBytes += slice.length;
+      stdout += slice.toString('utf8');
+    });
+  }
+  if (capture && child.stderr) {
+    child.stderr.on('data', (buf: Buffer) => {
+      const remaining = MAX_CAPTURE_STDERR - stderrBytes;
+      if (remaining <= 0) return;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stderrBytes += slice.length;
+      stderr += slice.toString('utf8');
+    });
+  }
+  const onSigint = () => {
+    cancelled = true;
+    try { child.kill('SIGINT'); } catch {}
+  };
+  const forward = (signal: NodeJS.Signals) => {
+    try { child.kill(signal); } catch {}
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', forward);
+  process.on('SIGHUP', forward);
+  const cleanup = () => {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', forward);
+    process.off('SIGHUP', forward);
+  };
+  child.on('error', (error) => {
+    cleanup();
+    resolve({ code: null, signal: null, error: error.message, cancelled, stdout, stderr });
+  });
+  child.on('close', (code, signal) => {
+    cleanup();
+    resolve({ code, signal, error: null, cancelled: cancelled || signal === 'SIGINT', stdout, stderr });
+  });
+  return promise;
+}
+
+export function reviewErrorResult(
+  opts: { repo: string; baseRef: string; ci: boolean; client?: ReviewClientName | null; exitCode?: number; status?: 'error' | 'incomplete' | 'cancelled' },
+  reason: string,
+  scope?: Partial<Pick<DiffReviewScope, 'baseCommit' | 'effectiveBaseCommit' | 'headCommit' | 'hash' | 'changes'>>,
+  reportPath: string | null = null,
+): StandaloneReviewResult {
+  return {
+    ok: false,
+    exitCode: opts.exitCode ?? 1,
+    status: opts.status ?? 'error',
+    blocking: true,
+    repository: opts.repo,
+    baseRef: opts.baseRef,
+    baseCommit: scope?.baseCommit ?? null,
+    effectiveBaseCommit: scope?.effectiveBaseCommit ?? null,
+    headCommit: scope?.headCommit ?? null,
+    codeHash: scope?.hash ?? null,
+    client: opts.client ?? null,
+    ci: opts.ci,
+    filesReviewed: scope?.changes?.length ?? 0,
+    changedFiles: scope?.changes ?? [],
+    reportPath,
+    counts: emptyCounts(),
+    findings: [],
+    reason,
+  };
+}
+
+export async function runStandaloneReview(opts: StandaloneReviewOptions): Promise<StandaloneReviewResult> {
+  const { repo, baseRef, exclude, env, ci, json } = opts;
+  const reviewId = randomUUID();
+  const relativeScope = `${WIZARD_DIR}/reviews/${reviewId}/review-scope`;
+  const reviewDir = join(repo, WIZARD_DIR, 'reviews', reviewId);
+  const scopeDir = join(repo, relativeScope);
+
+  const scoped = writeDiffReviewScope(repo, baseRef, env, exclude, scopeDir);
+  if (!scoped.ok) {
+    return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, scoped.reason);
+  }
+  const { scope } = scoped;
+
+  // Zero non-excluded files changed: write a clean report without launching an agent.
+  if (scope.changes.length === 0) {
+    const saved = saveReport(repo, cleanReviewReport(scope.hash));
+    if (!saved.ok) {
+      return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, saved.reason, scope);
+    }
+    return {
+      ok: true,
+      exitCode: 0,
+      status: 'clean',
+      blocking: false,
+      repository: repo,
+      baseRef,
+      baseCommit: scope.baseCommit,
+      effectiveBaseCommit: scope.effectiveBaseCommit,
+      headCommit: scope.headCommit,
+      codeHash: scope.hash,
+      client: opts.client ?? null,
+      ci,
+      filesReviewed: 0,
+      changedFiles: [],
+      reportPath: join(repo, REVIEW_REPORT),
+      counts: emptyCounts(),
+      findings: [],
+    };
+  }
+
+  let client: ReviewClientName;
+  let bundle: Bundle;
+  if (opts.client && opts.bundle) {
+    client = opts.client;
+    bundle = opts.bundle;
+  } else if (opts.prepare) {
+    const ready = await opts.prepare();
+    if (!ready.ok) {
+      return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null, exitCode: ready.exitCode ?? 1 }, ready.reason, scope);
+    }
+    client = ready.client;
+    bundle = ready.bundle;
+  } else {
+    return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, 'review client and bundle are required', scope);
+  }
+
+  if (!hasReview(bundle)) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, `the selected Straddle skills bundle does not include ${REVIEW_SKILL}`, scope);
+  }
+
+  const label = CLIENT_LABEL[client];
+  const mcp = client === 'codex' ? codexMcpOff(repo, env) : { ok: true as const, config: [] };
+  if (!mcp.ok) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, mcp.reason, scope);
+  }
+
+  const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
+  const trackedAndChanged = [...new Set([...scope.keptPaths, ...scope.changes.map((c) => c.path)])];
+  const beforeWorktree = worktreeDigest(repo, trackedAndChanged, excludeMatchers, env);
+  if (!beforeWorktree.ok) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, beforeWorktree.reason, scope);
+  }
+
+  const eventsFile = join(reviewDir, 'events.jsonl');
+  const settingsPath = join(reviewDir, 'settings.json');
+  const command = reviewCommand({
+    client,
+    repo,
+    settingsPath,
+    pluginDir: bundle.path,
+    line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${relativeScope}`,
+    codexConfig: mcp.config,
+    nonInteractive: ci,
+  });
+  if (!command) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, `the payment review runs in Claude Code or Codex, not ${label}`, scope);
+  }
+
+  if (client === 'claude') {
+    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const hook = [{ type: 'command', command: [process.execPath, REVIEW_HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', ''].map(quote).join(' ') }];
+    writeFileAtomicNoFollow(
+      settingsPath,
+      JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2),
+    );
+  }
+
+  const startedAt = new Date().toISOString();
+  const follower = client === 'codex' ? followCodex(env, repo, eventsFile, Date.now() - 1000, null) : null;
+  const exit = await runReviewProcess(command, repo, env, ci || json);
+  const rollout: Rollout | undefined = follower?.stop();
+
+  if (exit.cancelled) {
+    return reviewErrorResult({ repo, baseRef, ci, client, exitCode: 130, status: 'cancelled' }, 'payment review cancelled', scope);
+  }
+  if (exit.error) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, `${label} couldn't start: ${exit.error}`, scope);
+  }
+
+  const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= startedAt);
+  const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
+  const primaryMessages = client === 'codex' ? (rollout?.text ?? []) : transcripts.flatMap(transcriptAssistantMessages);
+  let report = parseReport(primaryMessages);
+  if (!report.ok && (ci || json) && exit.stdout.trim()) {
+    const fallback = parseReport(exit.stdout);
+    if (fallback.ok) report = fallback;
+  }
+  if (!report.ok) {
+    return reviewErrorResult({ repo, baseRef, ci, client, status: 'incomplete' }, report.reason, scope);
+  }
+
+  const afterTree = diffHeadTreeHash(repo, exclude, env);
+  const afterWorktree = worktreeDigest(repo, trackedAndChanged, excludeMatchers, env);
+  if (
+    !afterTree.ok
+    || afterTree.headCommit !== scope.headCommit
+    || afterTree.hash !== scope.hash
+    || !afterWorktree.ok
+    || afterWorktree.digest !== beforeWorktree.digest
+  ) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, 'the code changed while the payment review ran', scope);
+  }
+
+  if (report.codeHash !== null ? report.codeHash !== scope.hash : report.status !== 'incomplete') {
+    return reviewErrorResult({ repo, baseRef, ci, client }, "the report's Code hash isn't the code's", scope);
+  }
+
+  const saved = saveReport(repo, report.payload);
+  if (!saved.ok) {
+    return reviewErrorResult({ repo, baseRef, ci, client }, saved.reason, scope);
+  }
+  const reportPath = join(repo, REVIEW_REPORT);
+  const parsed = parseReviewFindings(report.payload, report.status);
+
+  if (report.status === 'incomplete') {
+    return {
+      ok: false,
+      exitCode: 1,
+      status: 'incomplete',
+      blocking: true,
+      repository: repo,
+      baseRef,
+      baseCommit: scope.baseCommit,
+      effectiveBaseCommit: scope.effectiveBaseCommit,
+      headCommit: scope.headCommit,
+      codeHash: scope.hash,
+      client,
+      ci,
+      filesReviewed: scope.changes.length,
+      changedFiles: scope.changes,
+      reportPath,
+      counts: parsed.counts,
+      findings: parsed.findings,
+      reason: `the review reported ${report.statusLine}`,
+    };
+  }
+
+  if (report.status === 'findings' && parsed.malformed) {
+    return {
+      ok: false,
+      exitCode: 1,
+      status: 'incomplete',
+      blocking: true,
+      repository: repo,
+      baseRef,
+      baseCommit: scope.baseCommit,
+      effectiveBaseCommit: scope.effectiveBaseCommit,
+      headCommit: scope.headCommit,
+      codeHash: scope.hash,
+      client,
+      ci,
+      filesReviewed: scope.changes.length,
+      changedFiles: scope.changes,
+      reportPath,
+      counts: parsed.counts,
+      findings: parsed.findings,
+      reason: 'the review reported findings, but the findings table could not be parsed',
+    };
+  }
+
+  const blocking = parsed.blocking;
+  return {
+    ok: !blocking,
+    exitCode: blocking ? 1 : 0,
+    status: report.status,
+    blocking,
+    repository: repo,
+    baseRef,
+    baseCommit: scope.baseCommit,
+    effectiveBaseCommit: scope.effectiveBaseCommit,
+    headCommit: scope.headCommit,
+    codeHash: scope.hash,
+    client,
+    ci,
+    filesReviewed: scope.changes.length,
+    changedFiles: scope.changes,
+    reportPath,
+    counts: parsed.counts,
+    findings: parsed.findings,
+  };
+}
+
+export function formatReviewSummary(result: StandaloneReviewResult): string {
+  const lines: string[] = ['Straddle payment review'];
+  const shortSha = (sha: string | null) => (sha ? sha.slice(0, 12) : 'unknown');
+  if (result.baseRef) {
+    const baseDetail = result.effectiveBaseCommit
+      ? result.baseCommit && result.baseCommit !== result.effectiveBaseCommit
+        ? `${result.baseRef} (merge-base ${shortSha(result.effectiveBaseCommit)}, ref ${shortSha(result.baseCommit)})`
+        : `${result.baseRef} (${shortSha(result.effectiveBaseCommit)})`
+      : result.baseRef;
+    lines.push(`  Base            ${sanitize(baseDetail)}`);
+  }
+  if (result.headCommit) lines.push(`  Head            ${shortSha(result.headCommit)}`);
+  if (result.client) lines.push(`  Client          ${CLIENT_LABEL[result.client]}`);
+  lines.push(`  Files reviewed  ${result.filesReviewed}`);
+  if (result.reportPath) lines.push(`  Report          ${sanitize(result.reportPath)}`);
+  const statusDetail = result.status === 'findings'
+    ? (result.blocking ? 'findings (blocking Critical/High)' : 'findings (Medium/Low only)')
+    : result.status;
+  lines.push(`  Status          ${statusDetail}`);
+  if (result.counts.total > 0 || result.status === 'clean' || result.status === 'findings') {
+    lines.push(`  Findings        Critical ${result.counts.critical}, High ${result.counts.high}, Medium ${result.counts.medium}, Low ${result.counts.low} (total ${result.counts.total})`);
+  }
+  for (const finding of result.findings) {
+    lines.push(`    [${finding.severity.toUpperCase()}] ${sanitize(finding.location)} - ${sanitize(finding.impact)}`);
+    lines.push(`      Fix: ${sanitize(finding.fix)}`);
+  }
+  if (result.reason) lines.push(`  Detail          ${sanitize(result.reason)}`);
+  return lines.join('\n');
 }

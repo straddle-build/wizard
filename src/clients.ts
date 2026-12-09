@@ -598,10 +598,27 @@ export function launchCommand(req: LaunchRequest): Command {
 // `--sandbox` flag applies over any profile in the developer's config, with no approval prompt, web search, apps and
 // hooks off, and every MCP server the developer configured disabled for this process only (`codexMcpOff`).
 // Cursor isn't supported: null, so the review stays incomplete.
-export function reviewCommand(req: { client: ClientName; repo: string; settingsPath: string; pluginDir: string; line: string; codexConfig: readonly string[] }): Command | null {
+export function reviewCommand(req: { client: ClientName; repo: string; settingsPath: string; pluginDir: string; line: string; codexConfig: readonly string[]; nonInteractive?: boolean }): Command | null {
   const prompt = startPrompt(req.client, 'straddle-payment-review', req.line);
-  if (req.client === 'claude') return { bin: 'claude', args: ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', req.pluginDir, '--settings', req.settingsPath, '--plugin-dir', req.pluginDir, prompt] };
-  if (req.client === 'codex') return { bin: 'codex', args: ['--sandbox', 'read-only', '--ask-for-approval', 'never', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks', ...req.codexConfig, '-C', req.repo, prompt] };
+  if (req.client === 'claude') {
+    return {
+      bin: 'claude',
+      args: [
+        ...(req.nonInteractive ? ['-p'] : []),
+        '--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill',
+        '--add-dir', req.pluginDir, '--settings', req.settingsPath, '--plugin-dir', req.pluginDir, prompt,
+      ],
+    };
+  }
+  if (req.client === 'codex') {
+    if (req.nonInteractive) {
+      return {
+        bin: 'codex',
+        args: ['exec', '--sandbox', 'read-only', '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks', ...req.codexConfig, '-C', req.repo, prompt],
+      };
+    }
+    return { bin: 'codex', args: ['--sandbox', 'read-only', '--ask-for-approval', 'never', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks', ...req.codexConfig, '-C', req.repo, prompt] };
+  }
   return null;
 }
 
