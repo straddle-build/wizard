@@ -1,27 +1,47 @@
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { lstatSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { offerLog } from '../src/log.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { runWizard, tempDir, writeFiles } from './helpers.ts';
 
+function saveSessions(repo: string, sessions: Array<{ client: 'claude' | 'codex' | 'cursor'; sessionId: string | null; startedAt?: string; endedAt?: string | null }>, opts?: { state?: 'running' | 'completed'; pid?: number }): void {
+  const receipt = newReceipt({ repo, program: 'integrate', pid: opts?.pid ?? process.pid });
+  receipt.client = sessions[0]?.client ?? 'claude';
+  receipt.state = opts?.state ?? 'completed';
+  receipt.sessions = sessions.map((s) => ({
+    client: s.client,
+    sessionId: s.sessionId,
+    skills: ['straddle-setup', 'straddle-plan'],
+    startedAt: s.startedAt ?? '2026-10-03T09:59:59.000Z',
+    endedAt: s.endedAt === undefined ? '2026-10-03T10:00:10.000Z' : s.endedAt,
+    exit: { code: 0, signal: null },
+    changedFiles: [],
+    evidenceLimits: [],
+    checklist: [],
+  }));
+  saveReceipt(receipt);
+}
 // A recorded session: events.jsonl, and the Claude Code transcript it names unless `transcript` is null.
 function recorded(transcript: string | null): string {
   // The CLI names the repo by its real path (macOS temp dirs sit under /private).
   const repo = realpathSync(tempDir('log-repo'));
   const dir = tempDir('log-transcript');
-  const path = join(dir, 'session.jsonl');
+  const session = 'abc12345-0000';
+  const path = join(dir, `${session}.jsonl`);
   const events = [
-    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: 'abc12345-0000', transcript: path },
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session, transcript: path },
     { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
     { at: '2026-10-03T10:00:04.000Z', kind: 'edit', path: 'straddle-setup.md' },
     { at: '2026-10-03T10:00:06.000Z', kind: 'step-entered', skill: 'straddle-plan', step: '01-begin' },
   ];
+  saveSessions(repo, [{ client: 'claude', sessionId: session }]);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
-  if (transcript !== null) writeFiles(dir, { 'session.jsonl': transcript });
+  if (transcript !== null) writeFiles(dir, { [`${session}.jsonl`]: transcript });
   return repo;
 }
 
@@ -338,6 +358,7 @@ test('Codex session: the rollout found by session id gives its tool calls and re
     { timestamp: '2026-10-03T10:00:03.800Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c2', output: 'clean' } },
     { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Tests pass.' }] } },
   ];
+  saveSessions(repo, [{ client: 'codex', sessionId: id }]);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
   writeFiles(codexHome, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: rollout.map((e) => JSON.stringify(e)).join('\n') + '\n' });
   const r = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: codexHome } });
@@ -371,16 +392,18 @@ test('the page replaces a symlink or a world-readable file at its path, never wr
 test('transcript moved: the page still shows the recorded steps and says the transcript is missing', async () => {
   const repo = recorded(null);
   const html = await page(repo);
-  assert.match(html, /The client transcript is missing \(moved or deleted\): .*session\.jsonl\. Showing the Wizard's events only\./);
+  assert.match(html, /The client transcript is missing \(moved or deleted\): .*abc12345-0000\.jsonl\. Showing the Wizard's events only\./);
   assert.deepEqual([...html.matchAll(/<h2>(.*?)<\/h2>/g)].map((m) => m[1]), ['Session start', 'straddle-setup · 01-begin', 'straddle-plan · 01-begin']);
   assert.match(html, /Edited straddle-setup\.md/);
 });
 
 test('a transcript path that is a directory or a FIFO: the page still shows the recorded events, says why, and never hangs', async () => {
   const repo = recorded(null);
-  const fifo = join(tempDir('log-fifo'), 'transcript.jsonl');
+  saveSessions(repo, [{ client: 'claude', sessionId: 'abc12345-0000' }, { client: 'claude', sessionId: 'abc12345-0001' }]);
+  const fifo = join(tempDir('log-fifo'), 'abc12345-0001.jsonl');
   execFileSync('mkfifo', [fifo]);
-  const dir = tempDir('log-dir-transcript');
+  const dir = join(tempDir('log-dir-transcript'), 'abc12345-0000.jsonl');
+  mkdirSync(dir);
   const events = readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8').split('\n').filter(Boolean).slice(1);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': [{ at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: 'abc12345-0000', transcript: dir }, { at: '2026-10-03T10:00:01.000Z', kind: 'session-start', session: 'abc12345-0001', transcript: fifo }].map((e) => JSON.stringify(e)).concat(events).join('\n') + '\n' });
   const html = await page(repo);
@@ -487,6 +510,7 @@ test('Codex exec_command renders as a terminal block, single-line fences keep la
     { timestamp: '2026-10-03T10:00:03.200Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'e1', output: '0 errors' } },
     { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '```inline```\nProse after single-line fence stays visible.\n```ts\nconst ok = true;\n```' }] } },
   ];
+  saveSessions(repo, [{ client: 'codex', sessionId: id }]);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
   writeFiles(codexHome, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: rollout.map((e) => JSON.stringify(e)).join('\n') + '\n' });
   const r = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: codexHome } });
@@ -547,4 +571,289 @@ test('offerLog exits cleanly when events vanish before writeLog, and highlight f
   assert.ok(html.includes('<pre class="code-fallback"><code>'), 'expected plain <pre><code> fallback');
   assert.ok(!html.includes(fallbackSecret), 'secret must stay redacted in fallback');
   assert.ok(html.includes('&#60;ok&#62;'), 'HTML characters must be escaped in fallback');
+});
+
+test('redacts URL credentials, emails, phone numbers, bare EINs, and URL-safe base64 tokens while keeping Straddle IDs, UUIDs, git SHAs, and code intact', async () => {
+  const urlSafeToken = 'AbCdEf012345-6789_GhIjKlMnOpQrStUvWxYz-12';
+  const urlSafeHyphenOnly = 'x9K2mP7vQ-4nR8sT1uV3wX5yZ6aB0cD2eF4gH';
+  const urlSafeClipped = 'zQ9mN8bV7cX6-zL5kJ4hG3fD2sA1pO0iU_yT9rE8w';
+  const paykeyLong = 'paykey_AbCdEf012345-6789_GhIjKlMnOpQrStUvWxYz';
+  const secrets = {
+    httpsPass: 's3cr3tHttpsPass',
+    pgPass: 'pgAdminSecret99',
+    redisPass: 'redisOnlySecret42',
+    mongoPass: 'mongoPass%4099',
+    email1: 'alice.smith+billing@sub.acme.co.uk',
+    email2: 'dev_user-1@straddle.io',
+    phoneDash: '415-555-0199',
+    phoneParen: '(415) 555-0142',
+    phoneE164: '+14155550188',
+    phoneIntl: '+44 20 7946 0958',
+    phoneDot: '212.555.0177',
+    bareEin: '47-1234567',
+    tableEin: '81-9876543',
+    urlSafeToken,
+    urlSafeHyphenOnly,
+    urlSafeClipped,
+    paykeyLong,
+  };
+  const kept = {
+    accId: 'acc_0199a0b1c2d37e4f8a9b0c1d2e3f4a5b',
+    accUuid: 'acc_0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b',
+    chgId: 'chg_1234567890abcdef1234567890abcdef',
+    custId: 'cust_0199a0b1c2d37e4f8a9b0c1d2e3f4a5b',
+    payoutId: 'payout_0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a5b',
+    uuid: '01a0f80f-e858-4c1e-9d3b-2f5a6b7c8d9e',
+    gitSha: '852db4c98cfd0b136dfc7839cb0a29167cd727e2',
+    kebab: 'straddle-integrate-v2-payment-handler',
+    pkg: '@straddlecom/wizard',
+    versioned: 'expressive-code@0.44.2',
+    pluginRef: 'straddle@straddle',
+    safeUrl: 'https://sandbox.straddle.com/v1/charges',
+    ipPort: 'http://127.0.0.1:8080/health',
+  };
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', {
+      type: 'tool_use',
+      id: 'u1',
+      name: 'Bash',
+      input: {
+        command: [
+          `curl https://alice:${secrets.httpsPass}@api.example.com/v1`,
+          `&& DATABASE_URL=postgres://admin:${secrets.pgPass}@db.internal:5432/app`,
+          `REDIS_URL=redis://:${secrets.redisPass}@cache.internal:6379/0`,
+          `MONGO_URL=mongodb+srv://svc:${secrets.mongoPass}@cluster0.example.net/prod`,
+        ].join(' '),
+      },
+    }),
+    result('u1', JSON.stringify({
+      account_id: kept.accId,
+      account_uuid: kept.accUuid,
+      charge_id: kept.chgId,
+      customer_id: kept.custId,
+      payout_id: kept.payoutId,
+      request_id: kept.uuid,
+      commit: kept.gitSha,
+      email: secrets.email1,
+      phone: secrets.phoneE164,
+      business_id: secrets.bareEin,
+      session_opaque: secrets.urlSafeToken,
+      cursor: secrets.urlSafeHyphenOnly,
+      paykey_raw: secrets.paykeyLong,
+    })),
+    // URL-safe base64 token straddling the 2000-character clip boundary must be redacted before clipping.
+    assistant('2026-10-03T10:00:03.200Z', {
+      type: 'tool_use',
+      name: 'Grep',
+      input: { pattern: `${'a'.repeat(1985)} ${secrets.urlSafeClipped}` },
+    }),
+    // Adversarial inputs to confirm linear-time redaction.
+    assistant('2026-10-03T10:00:03.300Z', {
+      type: 'tool_use',
+      id: 'u2',
+      name: 'Grep',
+      input: { pattern: 'perf' },
+    }),
+    result('u2', `${'a'.repeat(20_000)}@${'b.'.repeat(2_000)} https://${'x'.repeat(20_000)} +1${' 123'.repeat(3_000)} ${'k-'.repeat(20_000)}`),
+    assistant('2026-10-03T10:00:04.500Z', {
+      type: 'text',
+      text: [
+        `Contact ${secrets.email2} (mailto:${secrets.email1}).`,
+        `Call ${secrets.phoneParen}, ${secrets.phoneDash}, ${secrets.phoneDot}, tel:${secrets.phoneE164}, or ${secrets.phoneIntl}.`,
+        `Bare token ${secrets.paykeyLong} and auth URL https://alice@acme.com:${secrets.httpsPass}@api.example.com/v2.`,
+        `Use ${kept.safeUrl} and ${kept.ipPort} with ${kept.pkg} (${kept.versioned}, ${kept.pluginRef}) on ${kept.kebab}.`,
+        `IDs: ${kept.accId} ${kept.chgId} ${kept.uuid} ${kept.gitSha}.`,
+        '',
+        '| Field | Value |',
+        '| --- | --- |',
+        `| EIN | ${secrets.tableEin} |`,
+      ].join('\n'),
+    }),
+  ].join('\n'));
+  const started = performance.now();
+  const html = await page(repo);
+  assert.ok(performance.now() - started < 5000, `wizard log took ${Math.round(performance.now() - started)} ms`);
+  for (const [name, secret] of Object.entries(secrets)) {
+    assert.ok(!html.includes(secret), `leaked ${name} (${secret}) in session-log.html`);
+  }
+  assert.ok(!html.includes(secrets.urlSafeClipped.slice(0, 12)), 'prefix of clipped URL-safe base64 token leaked');
+  const text = shown(html);
+  assert.ok(text.includes('https://[redacted]@api.example.com/v1'), 'https URL credentials redacted while preserving host');
+  assert.ok(text.includes('postgres://[redacted]@db.internal:5432/app'), 'postgres URL credentials redacted while preserving host');
+  assert.ok(text.includes('redis://[redacted]@cache.internal:6379/0'), 'redis URL credentials redacted while preserving host');
+  assert.ok(text.includes('mongodb+srv://[redacted]@cluster0.example.net/prod'), 'mongodb+srv URL credentials redacted while preserving host');
+  assert.ok(text.includes('Contact [redacted] (mailto:[redacted]).'), `unexpected contact line in:\n${text}`);
+  assert.ok(text.includes('Call [redacted], [redacted], [redacted], tel:[redacted], or [redacted].'), `unexpected phone line in:\n${text}`);
+  assert.ok(text.includes('Bare token [redacted] and auth URL https://[redacted]@api.example.com/v2.'), `unexpected bare token line in:\n${text}`);
+  for (const [name, value] of Object.entries(kept)) {
+    assert.ok(text.includes(value), `corrupted legitimate ${name} (${value})`);
+  }
+});
+
+test('wizard log binds transcripts to the recorded session run and refuses arbitrary, unbound, or mismatched paths', async () => {
+  const leak = 'UNBOUND_TRANSCRIPT_SECRET_SENTINEL';
+  const secretEntry = assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: leak });
+
+  const noReceiptRepo = realpathSync(tempDir('log-no-receipt'));
+  const noReceiptDir = tempDir('log-no-receipt-t');
+  const noReceiptTranscript = join(noReceiptDir, 'abc12345-0000.jsonl');
+  writeFiles(noReceiptDir, { 'abc12345-0000.jsonl': secretEntry + '\n' });
+  writeFiles(noReceiptRepo, {
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: 'abc12345-0000', transcript: noReceiptTranscript },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const noReceiptHtml = await page(noReceiptRepo);
+  assert.ok(!noReceiptHtml.includes(leak), 'transcript read without a recorded receipt');
+  assert.match(noReceiptHtml, /isn't bound to a recorded session run/);
+
+  const repo = realpathSync(tempDir('log-bound-repo'));
+  const otherRepo = realpathSync(tempDir('log-other-repo'));
+  const tDir = tempDir('log-bound-t');
+  const session = 'sess-bound-0001';
+  const unknownSession = 'sess-other-9999';
+  const arbitraryFile = join(tDir, 'not-a-transcript.txt');
+  const wrongNameFile = join(tDir, 'other-session.jsonl');
+  const traversalPath = `${tDir}/../${basename(tDir)}/${session}.jsonl`;
+  const repoInternalFile = join(repo, `${session}.jsonl`);
+  const unknownSessionFile = join(tDir, `${unknownSession}.jsonl`);
+  const wrongMetaSession = 'sess-meta-0002';
+  const wrongMetaFile = join(tDir, `${wrongMetaSession}.jsonl`);
+  const wrongCwdSession = 'sess-cwd-0003';
+  const wrongCwdFile = join(tDir, `${wrongCwdSession}.jsonl`);
+  writeFiles(tDir, {
+    'not-a-transcript.txt': secretEntry + '\n',
+    'other-session.jsonl': secretEntry + '\n',
+    [`${session}.jsonl`]: secretEntry + '\n',
+    [`${unknownSession}.jsonl`]: secretEntry + '\n',
+    [`${wrongMetaSession}.jsonl`]: JSON.stringify({ type: 'assistant', sessionId: 'different-session-9999', timestamp: '2026-10-03T10:00:03.000Z', message: { content: [{ type: 'text', text: leak }] } }) + '\n',
+    [`${wrongCwdSession}.jsonl`]: JSON.stringify({ type: 'assistant', sessionId: wrongCwdSession, cwd: otherRepo, timestamp: '2026-10-03T10:00:03.000Z', message: { content: [{ type: 'text', text: leak }] } }) + '\n',
+  });
+  writeFiles(repo, { [`${session}.jsonl`]: secretEntry + '\n' });
+  saveSessions(repo, [
+    { client: 'claude', sessionId: session },
+    { client: 'claude', sessionId: wrongMetaSession },
+    { client: 'claude', sessionId: wrongCwdSession },
+  ]);
+  writeFiles(repo, {
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: unknownSession, transcript: unknownSessionFile },
+      { at: '2026-10-03T10:00:00.100Z', kind: 'session-start', session, transcript: arbitraryFile },
+      { at: '2026-10-03T10:00:00.200Z', kind: 'session-start', session, transcript: wrongNameFile },
+      { at: '2026-10-03T10:00:00.300Z', kind: 'session-start', session, transcript: traversalPath },
+      { at: '2026-10-03T10:00:00.400Z', kind: 'session-start', session, transcript: repoInternalFile },
+      { at: '2026-10-03T10:00:00.500Z', kind: 'session-start', session: wrongMetaSession, transcript: wrongMetaFile },
+      { at: '2026-10-03T10:00:00.600Z', kind: 'session-start', session: wrongCwdSession, transcript: wrongCwdFile },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const boundHtml = await page(repo);
+  assert.ok(!boundHtml.includes(leak), 'unbound or mismatched transcript leaked into session-log.html');
+  assert.match(boundHtml, /belongs to a different session/);
+  assert.match(boundHtml, /belongs to a different repository/);
+
+  const codexRepo = realpathSync(tempDir('log-codex-bound'));
+  const codexHome = tempDir('log-codex-bound-home');
+  const recordedCodexId = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a60';
+  const unrecordedCodexId = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a61';
+  const codexRollout = (id: string, cwd: string) => [
+    { timestamp: '2026-10-03T10:00:00.000Z', type: 'session_meta', payload: { id, cwd } },
+    { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: leak }] } },
+  ].map((e) => JSON.stringify(e)).join('\n') + '\n';
+  writeFiles(codexHome, {
+    [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${recordedCodexId}.jsonl`]: codexRollout(recordedCodexId, otherRepo),
+    [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${unrecordedCodexId}.jsonl`]: codexRollout(unrecordedCodexId, codexRepo),
+  });
+  saveSessions(codexRepo, [{ client: 'codex', sessionId: recordedCodexId }]);
+  writeFiles(codexRepo, {
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: recordedCodexId },
+      { at: '2026-10-03T10:00:01.000Z', kind: 'session-start', session: unrecordedCodexId },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const codexRes = await runWizard(['log'], { cwd: codexRepo, env: { CODEX_HOME: codexHome } });
+  assert.equal(codexRes.code, 0, codexRes.stderr);
+  const codexHtml = readFileSync(join(codexRepo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.ok(!codexHtml.includes(leak), 'unrecorded or cross-repo Codex rollout leaked');
+  assert.match(codexHtml, /belongs to a different repository/);
+  assert.match(codexHtml, /isn't bound to a recorded session run/);
+
+  const crashedRepo = realpathSync(tempDir('log-crashed-repo'));
+  const crashedDir = tempDir('log-crashed-t');
+  const crashedSession = 'sess-crash-0004';
+  const crashedTranscript = join(crashedDir, `transcript-${crashedSession}.jsonl`);
+  writeFiles(crashedDir, {
+    [`transcript-${crashedSession}.jsonl`]: assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: 'Recovered crashed session reply.' }) + '\n',
+  });
+  saveSessions(crashedRepo, [{ client: 'claude', sessionId: null, startedAt: '2026-10-03T09:59:59.000Z', endedAt: null }], { state: 'running', pid: 999_999_99 });
+  writeFiles(crashedRepo, {
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: crashedSession, transcript: crashedTranscript },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const crashedHtml = await page(crashedRepo);
+  assert.ok(shown(crashedHtml).includes('Recovered crashed session reply.'), crashedHtml);
+});
+
+test('wizard log renders both sides of /clear, but a hook timestamp alone cannot bind a transcript', async () => {
+  const repo = realpathSync(tempDir('log-clear'));
+  const config = tempDir('log-claude-config');
+  const projects = join(config, 'projects', 'example');
+  const at = '2026-10-03T10:00:03.000Z';
+  const beforeRun = '2026-10-03T09:59:58.000Z';
+  const rows = [
+    { id: 'pre-clear', text: 'First conversation' },
+    { id: 'post-clear', text: 'Second conversation' },
+    { id: 'old-event', text: 'Outside event', eventAt: beforeRun },
+    { id: 'old-content', text: 'Outside content', timestamp: beforeRun },
+    { id: 'wrong-path', text: 'Outside projects', dir: config },
+    { id: 'wrong-name', text: 'Different filename', name: 'prefix-wrong-name.jsonl' },
+    { id: 'absent-id', text: 'Missing session identity', sessionId: null },
+    { id: 'absent-cwd', text: 'Missing repository identity', cwd: null },
+    { id: 'gone-path', text: 'Deleted repository', cwd: join(repo, 'missing') },
+  ];
+  saveSessions(repo, [{ client: 'claude', sessionId: 'post-clear' }]);
+  const events = rows.map(({ id, text, eventAt, timestamp, dir = projects, name = `${id}.jsonl`, sessionId = id, cwd = repo }) => {
+    writeFiles(dir, { [name]: JSON.stringify({
+      type: 'assistant', timestamp: timestamp ?? at, sessionId, cwd, message: { content: [{ type: 'text', text }] },
+    }) });
+    return JSON.stringify({ at: eventAt ?? at, kind: 'session-start', session: id, transcript: join(dir, name) });
+  });
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.join('\n') });
+  const run = await runWizard(['log'], { cwd: repo, env: { CLAUDE_CONFIG_DIR: config } });
+  assert.equal(run.code, 0, run.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.ok(html.includes('First conversation'), 'missing pre-clear transcript');
+  assert.ok(html.includes('Second conversation'), 'missing post-clear transcript');
+  for (const { text } of rows.slice(2)) assert.ok(!html.includes(text), `included ${text}`);
+});
+
+test('wizard log refuses mismatched Codex metadata and never crosses client transcript formats', async () => {
+  const repo = realpathSync(tempDir('log-client-binding'));
+  const home = tempDir('log-client-home');
+  const at = '2026-10-03T10:00:03.000Z';
+  const codex = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a60';
+  const claude = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a61';
+  saveSessions(repo, [{ client: 'codex', sessionId: codex }, { client: 'claude', sessionId: claude }]);
+  for (const [id, text] of [[codex, 'Wrong rollout identity'], [claude, 'Unexpected rollout lookup']] as const) {
+    writeFiles(home, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: [
+      { timestamp: at, type: 'session_meta', payload: { id: claude, cwd: repo } },
+      { timestamp: at, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
+    ].map((row) => JSON.stringify(row)).join('\n') });
+  }
+  writeFiles(home, { [`${codex}.jsonl`]: assistant(at, { type: 'text', text: 'Unexpected Claude transcript' }) });
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': [
+    { session: codex }, { session: codex, transcript: join(home, `${codex}.jsonl`) }, { session: claude },
+  ].map((event) => JSON.stringify({ at, kind: 'session-start', ...event })).join('\n') });
+  const run = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: home } });
+  assert.equal(run.code, 0, run.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  for (const text of ['Wrong rollout identity', 'Unexpected Claude transcript', 'Unexpected rollout lookup']) {
+    assert.ok(!html.includes(text), `included ${text}`);
+  }
+  assert.match(html, /belongs to a different session/);
+  assert.match(html, /isn't bound to a recorded Claude Code session/);
 });

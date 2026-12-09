@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
-import { WIZARD_DIR } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt } from './receipt.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
@@ -183,21 +185,49 @@ function redactAuthSchemes(text: string): string {
   return out + text.slice(copied);
 }
 
-const SECRETS: [RegExp, string][] = [
+type RedactRule = [RegExp, string | ((match: string) => string)];
+
+const UUID_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GIT_SHA1 = /^[0-9a-f]{40}$/;
+// Non-secret Straddle resource IDs stay readable; secret prefixes (`sk_`, `pk_`, `rk_`, `whsec_`, `paykey_`) are excluded.
+const SAFE_STRADDLE_ID = /^(?:acc|chg|pay|payout|cus|cust|org|evt|req|rep|lba|fe|fnd|cap|brg|lnk|bnk|rev)_[A-Za-z0-9-]+$/;
+const DATE_FRAGMENT = /\d{4}-\d{2}-\d{2}/;
+const KEBAB_WORDS = /(?:^|-)[a-z]{2,}(?:-[a-z]{2,}){2,}(?:-|$)/;
+
+function redactLongToken(token: string): string {
+  const eq = token.indexOf('=');
+  const value = eq > 0 && eq < token.length - 2 ? token.slice(eq + 1) : token;
+  if (value.length < 32 || !/\d/.test(value) || !/[A-Za-z]/.test(value)) return token;
+  if (UUID_TOKEN.test(value) || GIT_SHA1.test(value) || SAFE_STRADDLE_ID.test(value)) return token;
+  if (value.includes('-')) {
+    if (DATE_FRAGMENT.test(value) || KEBAB_WORDS.test(value)) return token;
+    const mixedCase = /[A-Z]/.test(value) && /[a-z]/.test(value);
+    if (!mixedCase && !value.includes('_')) return token;
+  }
+  return '[redacted]';
+}
+
+const SECRETS: RedactRule[] = [
+  [/\b([A-Za-z][A-Za-z0-9+.-]{1,31}:\/\/)[^/\s"'`<>\\:]*:[^/\s"'`<>\\@]+@/g, '$1[redacted]@'],
   [/\b(?:sk|pk|rk|whsec)_[A-Za-z0-9_-]{6,}/g, '[redacted]'],
   [/\bpk\d+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, '[redacted]'],
 ];
-const AFTER_NAMED: [RegExp, string][] = [
+const AFTER_NAMED: RedactRule[] = [
+  [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.){1,8}[A-Za-z]{2,24}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g, '[redacted]'],
   [/(?<![\w.:/-])\d{3}-\d{2}-\d{4}(?![\w/-])/g, '[redacted]'],
+  [/(?<![\w.:/-])\d{2}-\d{7}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])(?:\+?1[-. \t]?)?(?:\(\d{3}\)[-. \t]?|\d{3}[-. \t])\d{3}[-. \t]\d{4}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])\+[1-9]\d{9,14}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
+  [/(?<![\w./+-])\+[1-9]\d{0,2}(?:[-. \t]\(?\d{1,5}\)?){2,5}(?![\w:/-]|[.,]\d)/g, (m) => { const n = m.replace(/\D/g, '').length; return n >= 10 && n <= 15 ? '[redacted]' : m; }],
   [/(?<![\w.:/-])\d{8,17}(?![\w:/-]|[.,]\d)/g, '[redacted]'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '[redacted]'],
-  [/(?<![\w+=])(?=[\w+=]*\d)(?=[\w+=]*[A-Za-z])[A-Za-z0-9+_=]{32,}/g, '[redacted]'],
+  [/(?<![\w+=-])[A-Za-z0-9+_=-]{32,}(?![\w+=-])/g, redactLongToken],
   [/\b[A-Za-z]:(?:\\+|\/)Users(?:\\+|\/)[^\\/<>:"|?*\x00-\x1f]+/gi, '~'],
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
 ];
 
-function redact(raw: string): string {
-  const apply = (s: string, rules: [RegExp, string][]) => rules.reduce((t, [pattern, to]) => t.replace(pattern, to), s);
+export function redact(raw: string): string {
+  const apply = (s: string, rules: readonly RedactRule[]) => rules.reduce((t, [pattern, to]) => (typeof to === 'string' ? t.replace(pattern, to) : t.replace(pattern, to)), s);
   return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
 }
 
@@ -325,13 +355,150 @@ function readTranscript(path: string): { text: string } | Unavailable {
   }
 }
 
+function safeRealpath(path: string): string | null {
+  try { return realpathSync(path); } catch { return null; }
+}
+
+function isInsideDir(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: string, inferred: boolean): boolean {
+  if (!isAbsolute(path) || path.includes('\0') || path.split(/[\\/]/).includes('..')) return false;
+  const file = basename(path);
+  if (file !== `${sessionId}.jsonl` && !file.endsWith(`-${sessionId}.jsonl`)) return false;
+  const claudeProjects = join(process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), '.claude'), 'projects');
+  const resolvedPath = resolve(path);
+  const resolvedRepo = resolve(repo);
+  const realRepo = safeRealpath(resolvedRepo);
+  const realParent = safeRealpath(dirname(resolvedPath));
+  const realProjects = safeRealpath(claudeProjects);
+  if (inferred) {
+    return file === `${sessionId}.jsonl` && realProjects !== null && realParent !== null && realRepo !== null
+      && isInsideDir(realProjects, realParent) && !isInsideDir(realRepo, realParent);
+  }
+  const inClaudeProjects = isInsideDir(resolve(claudeProjects), resolvedPath)
+    || (realProjects !== null && realParent !== null && isInsideDir(realProjects, realParent));
+  if (inClaudeProjects) return true;
+  const inRepo = isInsideDir(resolvedRepo, resolvedPath)
+    || (realRepo !== null && realParent !== null && isInsideDir(realRepo, realParent));
+  return !inRepo;
+}
+
+type RunWindow = { start: number; end: number };
+
+function transcriptBindingProblem(content: string, sessionId: string, repo: string, client: 'claude' | 'codex', window?: RunWindow): string | null {
+  const realRepo = safeRealpath(resolve(repo));
+  let verified = false;
+  for (const line of content.split('\n')) {
+    if (!line.trim()) continue;
+    const row = parseJson(line);
+    if (client === 'codex') {
+      if (field(row, 'type') !== 'session_meta') continue;
+      const payload = field(row, 'payload');
+      const id = text(field(payload, 'id'));
+      if (id && id !== sessionId) return 'belongs to a different session';
+      const cwd = text(field(payload, 'cwd'));
+      if (cwd && realRepo) {
+        const realCwd = safeRealpath(cwd);
+        if (realCwd !== realRepo) return 'belongs to a different repository';
+      }
+      continue;
+    }
+    const rowSession = text(field(row, 'sessionId'));
+    if (rowSession && rowSession !== sessionId) return 'belongs to a different session';
+    const rowCwd = text(field(row, 'cwd'));
+    if (rowCwd && realRepo) {
+      const realCwd = safeRealpath(rowCwd);
+      if (realCwd !== realRepo) return 'belongs to a different repository';
+    }
+    if (window) {
+      const stamp = text(field(row, 'timestamp'));
+      if (stamp) {
+        const time = Date.parse(stamp);
+        if (!(time >= window.start && time <= window.end)) return 'falls outside the recorded session run';
+        if (rowSession === sessionId && rowCwd && isAbsolute(rowCwd) && realRepo) verified = true;
+      }
+    }
+  }
+  return window && !verified ? "isn't bound to a recorded session run" : null;
+}
+
+function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[]): ({ text: string } | Unavailable)[] {
+  const loaded = loadReceipt(repo);
+  const recordedSessions = new Map<string, Set<ClientName>>();
+  const claudeWindows: RunWindow[] = [];
+  if (loaded.kind === 'found') {
+    for (const session of loaded.receipt.sessions) {
+      if (session.client === 'claude' && typeof session.startedAt === 'string'
+        && (session.endedAt === null || typeof session.endedAt === 'string')) {
+        claudeWindows.push({ start: Date.parse(session.startedAt), end: session.endedAt === null ? Date.now() : Date.parse(session.endedAt) });
+      }
+      if (session.sessionId && SESSION_ID.test(session.sessionId)) {
+        let clients = recordedSessions.get(session.sessionId);
+        if (!clients) { clients = new Set(); recordedSessions.set(session.sessionId, clients); }
+        clients.add(session.client);
+      }
+    }
+  }
+  const results: ({ text: string } | Unavailable)[] = [];
+  const seen = new Set<string>();
+  for (const e of events) {
+    if (e.kind !== 'session-start') continue;
+    if (!e.transcript && !e.session) continue;
+    const key = `${e.session ?? ''}\0${e.transcript ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const clients = e.session ? recordedSessions.get(e.session) : undefined;
+    // /clear rotates the hook's ID; the receipt retains only the last one. For earlier IDs,
+    // corroborate the event against the client-owned transcript, not just the event clock.
+    const at = !clients && e.transcript ? Date.parse(e.at) : NaN;
+    const window = Number.isFinite(at) ? claudeWindows.find(({ start, end }) => at >= start && at <= end) : undefined;
+    if (!e.session || !SESSION_ID.test(e.session) || (!clients && !window)) {
+      results.push({ path: e.transcript ?? `session ${e.session ?? '(unknown)'}`, problem: "isn't bound to a recorded session run" });
+      continue;
+    }
+    if (e.transcript) {
+      if (clients && !clients.has('claude')) {
+        results.push({ path: e.transcript, problem: "isn't bound to a recorded Claude Code session" });
+        continue;
+      }
+      if (!isBoundClaudeTranscriptPath(e.transcript, e.session, repo, !!window)) {
+        results.push({ path: e.transcript, problem: "isn't a valid transcript path for the recorded session" });
+        continue;
+      }
+      const read = readTranscript(e.transcript);
+      if ('text' in read) {
+        const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'claude', window);
+        results.push(mismatch ? { path: e.transcript, problem: mismatch } : read);
+      } else {
+        results.push(read);
+      }
+      continue;
+    }
+    if (!clients?.has('codex')) continue;
+    const rollout = findRollout(process.env, repo, 0, e.session);
+    if (!rollout) {
+      results.push({ path: `the Codex rollout for session ${e.session}`, problem: 'is missing (moved or deleted)' });
+      continue;
+    }
+    const read = readTranscript(rollout);
+    if ('text' in read) {
+      const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'codex');
+      results.push(mismatch ? { path: rollout, problem: mismatch } : read);
+    } else {
+      results.push(read);
+    }
+  }
+  return results;
+}
+
 // Null when the Wizard recorded no session here.
 function sessionLog(repo: string): SessionLog | null {
   const { events } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
   if (!events.length) return null;
-  // Claude Code's hook names its transcript; a Codex session is found by id among its rollouts. One not found is
-  // listed by what it would have been.
-  const transcripts = [...new Set(events.flatMap((e) => (e.kind !== 'session-start' ? [] : e.transcript ? [e.transcript] : e.session ? [findRollout(process.env, repo, 0, e.session) ?? `the Codex rollout for session ${e.session}`] : [])))].map(readTranscript);
+  const transcripts = resolveBoundTranscripts(repo, events);
   const entries: Entry[] = [
     ...events.flatMap((e): Entry[] => {
       if (e.kind === 'step-entered') return [{ at: e.at, kind: 'step', title: `${e.skill} · ${e.step}`, file: `/skills/${e.skill}/steps/${e.step}.md` }];

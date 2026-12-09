@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, cpSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle, matchesBundle, type Bundle } from '../src/bundle.ts';
@@ -140,4 +140,60 @@ test('a receipt whose run id, program, client, session skill or session id is no
     writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({ ...good, ...patch }));
     assert.equal(loadReceipt(repo).kind, 'invalid', what);
   }
+});
+
+test('saveReceipt writes owner-only 0o600 files, hardens looser existing receipts, and replaces symlinks without following them', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'plan', pid: process.pid });
+  const file = join(repo, '.straddle-wizard', 'receipt.json');
+
+  saveReceipt(receipt);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  chmodSync(file, 0o644);
+  assert.equal(statSync(file).mode & 0o777, 0o644);
+  saveReceipt(receipt);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  const outside = join(tempDir('receipt-outside'), 'target.txt');
+  writeFileSync(outside, 'untouched');
+  rmSync(file);
+  symlinkSync(outside, file);
+  saveReceipt(receipt);
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
+  assert.equal(lstatSync(file).isSymbolicLink(), false);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test('saveReceipt minimizes raw model prose and secrets in persisted stateReason while preserving normal reasons', () => {
+  const repo = nextRepo();
+  const file = join(repo, '.straddle-wizard', 'receipt.json');
+  const normalReasons = [
+    'next: Test',
+    'configuration error: STRADDLE_API_KEY is not set; no environment is declared (STRADDLE_ENVIRONMENT=sandbox)',
+    'your agent reported STRADDLE_ABORT for Plan: stopped during discovery',
+    'your agent reported STRADDLE_ABORT for Get Started: cancelled',
+  ];
+  for (const reason of normalReasons) {
+    const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
+    receipt.stateReason = reason;
+    saveReceipt(receipt);
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { stateReason: string };
+    assert.equal(saved.stateReason, reason);
+  }
+
+  const secret = ['sk', 'live', '51ReceiptLeakTest0001'].join('_');
+  const rawModelReason = `your agent reported STRADDLE_ABORT for Plan: failed with ${secret} while checking ${'details '.repeat(80)}\nSecond paragraph with private model reasoning that must not be persisted`;
+  const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
+  receipt.state = 'aborted';
+  receipt.stateReason = rawModelReason;
+  saveReceipt(receipt);
+
+  const saved = JSON.parse(readFileSync(file, 'utf8')) as { stateReason: string };
+  assert.ok(saved.stateReason.startsWith('your agent reported STRADDLE_ABORT for Plan: '), saved.stateReason);
+  assert.ok(!saved.stateReason.includes(secret), 'secret leaked into receipt.json');
+  assert.ok(!saved.stateReason.includes('Second paragraph'), 'multi-line raw model prose persisted to receipt.json');
+  assert.ok(!saved.stateReason.includes('\n'), 'newline persisted in stateReason');
+  assert.ok(saved.stateReason.length <= 200, `persisted stateReason too long: ${saved.stateReason.length}`);
+  assert.equal(receipt.stateReason, rawModelReason, 'in-memory receipt.stateReason stays intact for terminal output');
 });

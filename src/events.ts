@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
 
@@ -107,18 +107,32 @@ export function readObservedEvents(path: string): { events: ObservedEvent[]; ski
 export function appendEvents(path: string, events: readonly ObservedEvent[]): void {
   if (!events.length) return;
   withFileLock(path, () => {
-    const recorded = existsSync(path) ? readFileSync(path, 'utf8') : '';
-    const seen = new Set(parseEvents(recorded).events.flatMap((e) => { const k = text(field(e, 'key')); return k !== undefined ? [k] : []; }));
-    const fresh: ObservedEvent[] = [];
-    for (const e of events) {
-      const key = text(field(e, 'key'));
-      if (key !== undefined) {
-        if (seen.has(key)) continue;
-        seen.add(key);
-      }
-      fresh.push(e);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Refusing to write events through symlink: ${path}`);
     }
-    if (fresh.length) appendFileSync(path, (recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''));
+    const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile()) throw new Error(`Refusing to write events to non-regular file: ${path}`);
+      if (process.platform !== 'win32' && (info.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+      const recorded = readFileSync(fd, 'utf8');
+      const seen = new Set(parseEvents(recorded).events.flatMap((e) => { const k = text(field(e, 'key')); return k !== undefined ? [k] : []; }));
+      const fresh: ObservedEvent[] = [];
+      for (const e of events) {
+        const key = text(field(e, 'key'));
+        if (key !== undefined) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        fresh.push(e);
+      }
+      if (fresh.length) {
+        const buf = Buffer.from((recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''), 'utf8');
+        for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+      }
+    } finally {
+      closeSync(fd);
+    }
   });
 }
 
