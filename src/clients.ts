@@ -181,7 +181,15 @@ function classifyMcpEntry(name: StraddleMcpName, config: unknown): McpServerOwne
   if (!hasCommand && !invalidType && type !== 'stdio' && type !== 'local' && url !== null && matchesStraddleMcpUrl(url, STRADDLE_MCP_URLS[name])) {
     return { state: 'owned', url };
   }
-  return { state: 'foreign', url };
+  if (url) {
+    try {
+      const target = new URL(url);
+      if ((target.protocol === 'https:' || target.protocol === 'http:') && !target.username && !target.password && !target.search && !target.hash) {
+        return { state: 'foreign', url: target.href };
+      }
+    } catch { /* Not a printable HTTP endpoint. */ }
+  }
+  return { state: 'foreign', url: null };
 }
 
 function joinForPlatform(platform: NodeJS.Platform, base: string, ...segments: string[]): string {
@@ -218,6 +226,7 @@ type McpConfigRead =
   | {
       kind: 'ok';
       path: string;
+      raw: string;
       layout: McpConfigLayout;
       root: Record<string, unknown>;
       serversMap: Record<string, unknown>;
@@ -276,7 +285,7 @@ function extractMcpServersMap(
     }
     return { ok: true, layout: 'opencode-v2', serversMap: mcp.servers };
   }
-  if (Object.keys(mcp).length === 0) return { ok: true, layout: 'opencode-v2', serversMap: {} };
+  if (Object.keys(mcp).every((key) => key === 'timeout')) return { ok: true, layout: 'opencode-v2', serversMap: {} };
   return { ok: true, layout: 'opencode-v1', serversMap: mcp };
 }
 
@@ -296,7 +305,7 @@ function readMcpConfigFile(name: McpOnlyClientName, path: string): McpConfigRead
       ? classifyMcpEntry('straddle-docs', extracted.serversMap['straddle-docs'])
       : { state: 'missing' },
   };
-  return { kind: 'ok', path, layout: extracted.layout, root: parsed, serversMap: extracted.serversMap, servers };
+  return { kind: 'ok', path, raw: read.raw, layout: extracted.layout, root: parsed, serversMap: extracted.serversMap, servers };
 }
 
 function formatFileMcpStatus(name: StraddleMcpName, state: McpServersState, configPath: string): string {
@@ -574,6 +583,7 @@ export type ConfigPlan = { kind: 'commands'; commands: Command[]; note: string }
 
 export interface FileConfigPlan {
   kind: 'file';
+  original: string | null;
   path: string;
   actions: string[];
   preview: string;
@@ -818,6 +828,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
     const nextDoc = buildMcpContainerDoc(layout, {}, entries);
     return {
       kind: 'file',
+      original: null,
       path: state.configPath,
       actions: [`Create ${state.configPath}`, 'Add straddle-api', 'Add straddle-docs'],
       preview: JSON.stringify(nextDoc, null, 2),
@@ -877,6 +888,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
 
   return {
     kind: 'file',
+    original: read.raw,
     path: state.configPath,
     actions,
     preview: JSON.stringify(buildMcpContainerDoc(read.layout, {}, previewEntries), null, 2),
@@ -926,6 +938,7 @@ function fileMcpRemovePlan(state: ExtraMcpClientState): McpConfigPlan {
 
   return {
     kind: 'file',
+    original: read.raw,
     path: state.configPath,
     actions: owned.map((name) => `Remove ${name}`),
     preview: owned.map((name) => `- ${prefix}.${name}`).join('\n'),
@@ -973,10 +986,10 @@ export function applyFilePlan(plan: FileConfigPlan): { ok: true } | { ok: false;
     }
     closeSync(fd);
     fd = null;
-    const beforeRename = inspectTargetForWrite(plan.path);
-    if (!beforeRename.ok) {
-      try { unlinkSync(tmpPath); } catch { /* Best-effort temp cleanup. */ }
-      return beforeRename;
+    const current = readRegularUtf8NoFollow(plan.path);
+    if (current.kind === 'error') return { ok: false, reason: current.reason };
+    if ((current.kind === 'missing' ? null : current.raw) !== plan.original) {
+      return { ok: false, reason: `${plan.path} changed after the preview. Run the command again to use the current configuration.` };
     }
     renameSync(tmpPath, plan.path);
     created = false;

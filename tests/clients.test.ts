@@ -1173,7 +1173,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
   const symEnv: NodeJS.ProcessEnv = { ...env, VSCODE_USER_DATA_DIR: linkRoot };
   assert.equal(mcpAddPlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
   assert.equal(mcpRemovePlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
-  const liveSymApply = applyFilePlan({ kind: 'file', path: linkPath, actions: [], preview: '', content: '{}\n', note: '' });
+  const liveSymApply = applyFilePlan({ kind: 'file', original: null, path: linkPath, actions: [], preview: '', content: '{}\n', note: '' });
   assert.equal(liveSymApply.ok, false);
   if (!liveSymApply.ok) assert.match(liveSymApply.reason, /symlink/);
   assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
@@ -1182,14 +1182,50 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
 
   const danglingLink = join(dir, 'dangling.json');
   symlinkSync(join(dir, 'does-not-exist.json'), danglingLink);
-  const danglingApply = applyFilePlan({ kind: 'file', path: danglingLink, actions: [], preview: '', content: '{}\n', note: '' });
+  const danglingApply = applyFilePlan({ kind: 'file', original: null, path: danglingLink, actions: [], preview: '', content: '{}\n', note: '' });
   assert.equal(danglingApply.ok, false);
   if (!danglingApply.ok) assert.match(danglingApply.reason, /symlink/);
   assert.equal(lstatSync(danglingLink).isSymbolicLink(), true);
 
   const dirTarget = join(dir, 'dir-as-file');
   mkdirSync(dirTarget);
-  const dirApply = applyFilePlan({ kind: 'file', path: dirTarget, actions: [], preview: '', content: '{}\n', note: '' });
+  const dirApply = applyFilePlan({ kind: 'file', original: null, path: dirTarget, actions: [], preview: '', content: '{}\n', note: '' });
   assert.equal(dirApply.ok, false);
   if (!dirApply.ok) assert.match(dirApply.reason, /not a regular file/);
+});
+
+test('OpenCode preserves timeouts without selecting the legacy layout, and refuses stale previews', () => {
+  const path = join(tempDir('opencode-preview'), 'config.json');
+  const inspect = () => inspectExtraMcpClient('opencode', { OPENCODE_CONFIG: path, PATH: '' });
+  const timeout = { startup: 4000 };
+  const original = JSON.stringify({ mcp: { timeout } });
+  const create = mcpAddPlan(inspect());
+  assert.equal(create.kind, 'file');
+  writeFileSync(path, original);
+  assert.equal(applyFilePlan(create).ok, false);
+  assert.equal(readFileSync(path, 'utf8'), original);
+  const add = mcpAddPlan(inspect());
+  assert.equal(add.kind, 'file');
+  assert.deepEqual(applyFilePlan(add), { ok: true });
+  const { mcp } = JSON.parse(readFileSync(path, 'utf8'));
+  assert.deepEqual(mcp.timeout, timeout);
+  assert.equal(mcp.servers['straddle-api'].url, API_MCP_URL);
+  const remove = mcpRemovePlan(inspect());
+  assert.equal(remove.kind, 'file');
+  const edited = JSON.stringify({ mcp, model: 'custom' });
+  writeFileSync(path, edited);
+  assert.equal(applyFilePlan(remove).ok, false);
+  assert.equal(readFileSync(path, 'utf8'), edited);
+});
+
+test('foreign URL credentials stay out of status and plan messages', () => {
+  const path = join(tempDir('opencode-status'), 'config.json');
+  const url = 'https://user:private-password@other.example/mcp?token=private-token';
+  writeFileSync(path, JSON.stringify({ mcp: { servers: { 'straddle-api': { type: 'remote', url } } } }));
+  const state = inspectExtraMcpClient('opencode', { OPENCODE_CONFIG: path, PATH: '' });
+  assert.doesNotMatch(JSON.stringify(state), /private-/);
+  const add = mcpAddPlan(state);
+  assert.equal(add.kind, 'file');
+  assert.doesNotMatch(add.note + add.preview, /private-/);
+  assert.equal(JSON.parse(add.content).mcp.servers['straddle-api'].url, url);
 });

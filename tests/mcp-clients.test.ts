@@ -68,7 +68,7 @@ function isolatedEnv(home: string, extra: Record<string, string> = {}): Record<s
     VSCODE_USER_DATA_DIR: join(home, 'vscode-data'),
     COPILOT_HOME: join(home, 'copilot-home'),
     OPENCODE_CONFIG: join(home, 'opencode', 'opencode.json'),
-    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    PATH: '',
     ...extra,
   };
 }
@@ -414,7 +414,7 @@ test('wizard status and status --json report vscode, copilot, and opencode acros
 
   const binHome = tempDir('mcp-status-bins');
   const bins = fakeBins({ code: '1.99.3\nabc123\nx64', copilot: 'copilot 0.7.1', opencode: '0.2.4' });
-  const binEnv = isolatedEnv(binHome, { PATH: [bins, dirname(process.execPath), '/usr/bin', '/bin'].join(':') });
+  const binEnv = isolatedEnv(binHome, { PATH: bins });
 
   const withBinsClients = statusClients((await runWizard(['status', '--json'], { cwd: repo, env: binEnv })).stdout);
   assert.equal(withBinsClients.find((c) => c.name === 'vscode')?.version, '1.99.3');
@@ -433,7 +433,8 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
   const claude = fakeClaude();
   claude.setState({ installed: false });
   const home = tempDir('mcp-flags');
-  const env = isolatedEnv(home, { PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':') });
+  symlinkSync(process.execPath, join(claude.bin, 'node'));
+  const env = isolatedEnv(home, { PATH: claude.bin });
 
   const claudeDry = await runWizard(['mcp', 'add', '--client', 'claude', '--dry-run'], { cwd: repo, claude, env });
   assert.equal(claudeDry.code, 0, claudeDry.stdout + claudeDry.stderr);
