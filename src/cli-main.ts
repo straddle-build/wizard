@@ -3,8 +3,11 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
-  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, displayCommand, inspectClient, installPlan, mcpAddPlan, mcpRemovePlan, removePlan, runCommands, updatePlan,
-  type ClientName, type ClientState, type ConfigPlan,
+  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
+  applyFilePlan, displayCommand, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
+  isClientName, isExtraMcpClientState, isMcpClientName, isMcpOnlyClientName, mcpAddPlan, mcpRemovePlan,
+  removePlan, runCommands, updatePlan,
+  type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
@@ -30,19 +33,20 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard skill list | skill run <name>
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
   wizard install | update | remove [--client claude|codex|cursor] [--yes]
-  wizard mcp add | mcp remove [--client claude|codex|cursor] [--yes]
+  wizard mcp add | mcp remove [--client claude|codex|cursor|vscode|copilot|opencode] [--yes] [--dry-run]
   wizard status [--json]
   wizard log                   Open this repo's recorded sessions as a local page, grouped by step, secrets redacted
 
 Options
   --dir <path>        Repo to work in (default: current directory)
-  --client <name>     claude, codex or cursor
+  --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
   --base <ref>        Git base ref for wizard review (required with wizard review)
   --ci                Run wizard review non-interactively without prompts
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
+  --dry-run           Print the wizard mcp add/remove plan without modifying anything
   --json              Machine-readable output for status, skill list, and review`;
 
 function fail(message: string, code = 2): never {
@@ -66,6 +70,7 @@ function readArgs() {
         bundle: { type: 'string' },
         exclude: { type: 'string', multiple: true },
         yes: { type: 'boolean' },
+        'dry-run': { type: 'boolean' },
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean', short: 'v' },
@@ -108,8 +113,17 @@ const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.spl
 if (!existsSync(repo) || !statSync(repo).isDirectory()) failOrReviewJson(`${repo} is not a directory.`);
 function clientOption(): ClientName | undefined {
   if (values.client === undefined) return undefined;
-  if ((CLIENT_NAMES as readonly string[]).includes(values.client)) return values.client as ClientName;
+  if (isClientName(values.client)) return values.client;
+  if (isMcpOnlyClientName(values.client)) {
+    fail(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`wizard mcp add\`, \`wizard mcp remove\`, and \`wizard status\`. Use claude, codex or cursor for this command.`);
+  }
   fail(`Unknown client "${values.client}". Use claude, codex or cursor.`);
+}
+
+function mcpClientOption(): McpClientName | undefined {
+  if (values.client === undefined) return undefined;
+  if (isMcpClientName(values.client)) return values.client;
+  fail(`Unknown client "${values.client}". Use ${MCP_CLIENT_NAMES.join(', ')}.`);
 }
 
 function modeOption(): Mode | undefined {
@@ -125,6 +139,14 @@ function pickClient(): ClientName {
   fail(`Pass --client ${found.length ? found.join(' or ') : 'claude, codex or cursor'}.`);
 }
 
+function pickMcpClient(): McpClientName {
+  const chosen = mcpClientOption();
+  if (chosen) return chosen;
+  const found = (['claude', 'codex'] as const).filter((name) => inspectClient(name, env).version !== null);
+  if (found.length === 1) return found[0]!;
+  fail(`Pass --client ${found.length ? found.join(' or ') : MCP_CLIENT_NAMES.join(', ')}.`);
+}
+
 // One reader for stdin, shared by every question in this process.
 let prompter: Prompter | null = null;
 const io = () => (prompter ??= new Prompter(process.stdin, process.stdout));
@@ -136,11 +158,22 @@ async function preparedBundle() {
   return check?.ok ? { bundle: check.bundle, releaseListed: check.releaseListed } : null;
 }
 
-async function confirmAndRun(plan: ConfigPlan, heading: string): Promise<number> {
+async function confirmAndRun(plan: McpConfigPlan, heading: string, dryRun = false): Promise<number> {
   say(sanitize(heading));
   printPlan(say, plan);
   if (plan.kind === 'nothing') return 0;
   if (plan.kind === 'manual') { say("I didn't change anything; follow the steps above in the client."); return 1; }
+  if (dryRun) { say("Dry run: I didn't change anything."); return 0; }
+  if (plan.kind === 'file') {
+    if (!values.yes) {
+      const go = await io().choose(sanitize(`Apply these changes to ${plan.path}?`), [{ label: 'Apply them', value: true }, { label: 'Cancel', value: false }], 0);
+      if (!go) { say("Cancelled. I didn't change anything."); return 130; }
+    }
+    const written = applyFilePlan(plan);
+    if (!written.ok) { say(sanitize(written.reason)); return 1; }
+    say(sanitize(`Updated ${plan.path}.`));
+    return 0;
+  }
   if (!values.yes) {
     const go = await io().choose('Run these commands?', [{ label: 'Run them', value: true }, { label: 'Cancel', value: false }], 0);
     if (!go) { say("Cancelled. I didn't change anything."); return 130; }
@@ -153,7 +186,7 @@ async function confirmAndRun(plan: ConfigPlan, heading: string): Promise<number>
   return ok ? 0 : 1;
 }
 
-async function configure(kind: 'install' | 'remove' | 'mcp add' | 'mcp remove'): Promise<number> {
+async function configure(kind: 'install' | 'remove'): Promise<number> {
   const client = pickClient();
   const localBundle = kind === 'remove' ? findBundle({ override: bundlePath, env }) : null;
   if (bundlePath && localBundle && !localBundle.ok) {
@@ -164,12 +197,24 @@ async function configure(kind: 'install' | 'remove' | 'mcp add' | 'mcp remove'):
   const state = inspectClient(client, env, bundle);
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }
   if (kind === 'remove') return confirmAndRun(removePlan(state, bundle), `Remove the Straddle plugin from ${state.label}:`);
-  if (kind === 'mcp add') return confirmAndRun(mcpAddPlan(state), `Register the Straddle API MCP and Docs MCP in ${state.label}:`);
-  if (kind === 'mcp remove') return confirmAndRun(mcpRemovePlan(state), `Remove the Straddle MCP servers from ${state.label}:`);
   const prepared = await preparedBundle();
   if (!prepared) return 1;
   const pluginState: string = state.plugin.state;
   return configurePlugin(pluginState === 'installed' || pluginState === 'disabled' ? 'update' : 'install', state, prepared.bundle);
+}
+
+async function configureMcp(action: 'add' | 'remove'): Promise<number> {
+  const client = pickMcpClient();
+  const state = inspectMcpClient(client, env);
+  if (!isExtraMcpClientState(state) && state.name !== 'cursor' && state.version === null) {
+    say(`${state.label} isn't installed or isn't on your PATH.`);
+    return 1;
+  }
+  const plan = action === 'add' ? mcpAddPlan(state) : mcpRemovePlan(state);
+  const heading = action === 'add'
+    ? `Register the Straddle API MCP and Docs MCP in ${state.label}:`
+    : `Remove the Straddle MCP servers from ${state.label}:`;
+  return confirmAndRun(plan, heading, Boolean(values['dry-run']));
 }
 
 async function configurePlugin(kind: 'install' | 'update', state: ClientState, bundle: Bundle): Promise<number> {
@@ -220,6 +265,7 @@ function status(): number {
     : null;
   const check = findBundle({ override: bundlePath, env });
   const clients = CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null));
+  const mcpClients = MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env));
   const config = straddleConfiguration(env);
   const cli = bundledCli();
   const handoff = mergedReceipt ? savedHandoff(mergedReceipt, env) : null;
@@ -232,7 +278,10 @@ function status(): number {
     bundle: check.ok
       ? { kind: check.bundle.kind, pluginVersion: check.bundle.pluginVersion, contentSha256: check.bundle.contentSha256, path: check.bundle.path, skills: Object.fromEntries(Object.entries(check.bundle.skills).map(([k, v]) => [k, v.version])) }
       : { error: check.reason },
-    clients: clients.map((c) => ({ name: c.name, label: c.label, version: c.version, loggedIn: c.loggedIn, plugin: c.plugin, apiMcp: c.apiMcp, eventSurface: EVENT_SURFACE[c.name] })),
+    clients: [
+      ...clients.map((c) => ({ name: c.name, label: c.label, version: c.version, loggedIn: c.loggedIn, plugin: c.plugin, apiMcp: c.apiMcp, eventSurface: EVENT_SURFACE[c.name] })),
+      ...mcpClients.map((c) => ({ name: c.name, label: c.label, version: c.version, configPath: c.configPath, mcpServers: c.mcpServers, apiMcp: c.apiMcp, docsMcp: c.docsMcp, mcpOnly: true as const })),
+    ],
     straddleCli: cli,
     credentials: { STRADDLE_API_KEY: config.key },
     environment: config.environment,
@@ -251,6 +300,13 @@ function status(): number {
         ? `plugin ${c.plugin.version ? `${c.plugin.version} ` : ''}(disabled)`
         : `plugin ${c.plugin.state}`;
     say(`  ${c.label.padEnd(15)}${c.version ?? 'not found'}${c.version ? `, ${plugin}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`);
+  }
+  for (const c of mcpClients) {
+    const hasMcpInfo = c.mcpServers.state === 'unverified'
+      || c.mcpServers.servers['straddle-api'].state !== 'missing'
+      || c.mcpServers.servers['straddle-docs'].state !== 'missing';
+    const detail = c.version !== null || hasMcpInfo ? `, API MCP ${c.apiMcp}, Docs MCP ${c.docsMcp}` : '';
+    say(sanitize(`  ${c.label.padEnd(20)}${c.version ?? 'not found'}${detail}`));
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
   say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is set (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'is set') : 'is not set'}`);
@@ -319,6 +375,9 @@ async function review(): Promise<number> {
     if (values.client === 'cursor') {
       return usageError('Payment review is not supported in Cursor because Cursor has no read-only isolated review sandbox. Use --client claude or --client codex.');
     }
+    if (isMcpOnlyClientName(values.client)) {
+      return usageError(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`wizard mcp add\`, \`wizard mcp remove\`, and \`wizard status\`. Use --client claude or --client codex for wizard review.`);
+    }
     if (values.client !== 'claude' && values.client !== 'codex') {
       return usageError(`Unknown client "${values.client}". Use claude or codex for wizard review.`);
     }
@@ -370,8 +429,10 @@ async function main(): Promise<number> {
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
   const isReview = command === 'review' && sub === undefined;
+  const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
   if (values.base !== undefined && !isReview) fail('`--base` is only supported with `wizard review`.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
+  if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
   const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || isReview;
   if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status`, `wizard skill list`, and `wizard review`.');
   if (command === undefined) return journey((opts) => start('integration', opts));
@@ -382,7 +443,7 @@ async function main(): Promise<number> {
   if ((command === 'install' || command === 'remove') && sub === undefined) return configure(command);
   if (command === 'status' && sub === undefined) return status();
   if (command === 'log' && sub === undefined) return log();
-  if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configure(`mcp ${sub}`);
+  if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub);
   if (command === 'skill' && sub === 'list') return skillList();
   if (command === 'skill' && sub === 'run') {
     if (!name) fail('Name the skill: wizard skill run <name>. See `wizard skill list`.');

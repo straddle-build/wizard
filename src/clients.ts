@@ -1,7 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
@@ -9,6 +13,28 @@ import { field, parseJson, text } from './json.ts';
 export type ClientName = 'claude' | 'codex' | 'cursor';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
 export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
+export type McpOnlyClientName = 'vscode' | 'copilot' | 'opencode';
+export type McpClientName = ClientName | McpOnlyClientName;
+export const MCP_ONLY_CLIENT_NAMES: readonly McpOnlyClientName[] = ['vscode', 'copilot', 'opencode'];
+export const MCP_CLIENT_NAMES: readonly McpClientName[] = [...CLIENT_NAMES, ...MCP_ONLY_CLIENT_NAMES];
+export const MCP_CLIENT_LABEL: Record<McpClientName, string> = {
+  ...CLIENT_LABEL,
+  vscode: 'VS Code',
+  copilot: 'GitHub Copilot CLI',
+  opencode: 'OpenCode',
+};
+
+export function isClientName(value: string): value is ClientName {
+  return (CLIENT_NAMES as readonly string[]).includes(value);
+}
+
+export function isMcpOnlyClientName(value: string): value is McpOnlyClientName {
+  return (MCP_ONLY_CLIENT_NAMES as readonly string[]).includes(value);
+}
+
+export function isMcpClientName(value: string): value is McpClientName {
+  return (MCP_CLIENT_NAMES as readonly string[]).includes(value);
+}
 
 export const API_MCP_URL = 'https://mcp.straddle.com/mcp';
 export const DOCS_MCP_URL = 'https://mcp.straddle.com/docs';
@@ -26,6 +52,7 @@ export const EVENT_SURFACE_NOTE: Record<ClientName, string> = {
 };
 
 const BINARY: Record<ClientName, string> = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
+const MCP_ONLY_BINARY: Record<McpOnlyClientName, string> = { vscode: 'code', copilot: 'copilot', opencode: 'opencode' };
 
 export interface Command {
   bin: string;
@@ -102,6 +129,18 @@ export interface ClientState {
   apiMcp: string;
 }
 
+export interface ExtraMcpClientState {
+  name: McpOnlyClientName;
+  label: string;
+  version: string | null;
+  configPath: string;
+  mcpServers: McpServersState;
+  apiMcp: string;
+  docsMcp: string;
+}
+
+export type McpClientState = ClientState | ExtraMcpClientState;
+
 function samePath(a: string, b: string): boolean {
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
   return canonical(a) === canonical(b);
@@ -132,13 +171,149 @@ function matchesStraddleMcpUrl(candidate: string, expected: string): boolean {
 }
 
 function classifyMcpEntry(name: StraddleMcpName, config: unknown): McpServerOwnership {
-  const command = text(field(config, 'command'));
-  const type = text(field(config, 'type'));
+  if (!isPlainObject(config)) return { state: 'foreign', url: null };
+  const rawCommand = field(config, 'command');
+  const hasCommand = rawCommand !== undefined && rawCommand !== null && rawCommand !== '';
+  const rawType = field(config, 'type');
+  const type = typeof rawType === 'string' ? rawType.toLowerCase() : undefined;
+  const invalidType = rawType !== undefined && typeof rawType !== 'string';
   const url = text(field(config, 'url')) ?? null;
-  if (!command && type !== 'stdio' && url !== null && matchesStraddleMcpUrl(url, STRADDLE_MCP_URLS[name])) {
+  if (!hasCommand && !invalidType && type !== 'stdio' && type !== 'local' && url !== null && matchesStraddleMcpUrl(url, STRADDLE_MCP_URLS[name])) {
     return { state: 'owned', url };
   }
-  return { state: 'foreign', url };
+  if (url) {
+    try {
+      const target = new URL(url);
+      if ((target.protocol === 'https:' || target.protocol === 'http:') && !target.username && !target.password && !target.search && !target.hash) {
+        return { state: 'foreign', url: target.href };
+      }
+    } catch { /* Not a printable HTTP endpoint. */ }
+  }
+  return { state: 'foreign', url: null };
+}
+
+function joinForPlatform(platform: NodeJS.Platform, base: string, ...segments: string[]): string {
+  const paths = platform === 'win32' && !base.startsWith('/') ? win32 : posix;
+  return paths.join(base, ...segments);
+}
+
+export function mcpConfigPath(name: McpOnlyClientName, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
+  const home = (platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+  if (name === 'vscode') {
+    if (env.VSCODE_USER_DATA_DIR) return joinForPlatform(platform, env.VSCODE_USER_DATA_DIR, 'User', 'mcp.json');
+    if (platform === 'darwin') return joinForPlatform(platform, home, 'Library', 'Application Support', 'Code', 'User', 'mcp.json');
+    if (platform === 'win32') {
+      const appData = env.APPDATA || joinForPlatform(platform, home, 'AppData', 'Roaming');
+      return joinForPlatform(platform, appData, 'Code', 'User', 'mcp.json');
+    }
+    const configRoot = env.XDG_CONFIG_HOME || joinForPlatform(platform, home, '.config');
+    return joinForPlatform(platform, configRoot, 'Code', 'User', 'mcp.json');
+  }
+  if (name === 'copilot') {
+    const copilotHome = env.COPILOT_HOME || joinForPlatform(platform, home, '.copilot');
+    return joinForPlatform(platform, copilotHome, 'mcp-config.json');
+  }
+  if (env.OPENCODE_CONFIG) return env.OPENCODE_CONFIG;
+  const configRoot = env.XDG_CONFIG_HOME || joinForPlatform(platform, home, '.config');
+  return joinForPlatform(platform, configRoot, 'opencode', 'opencode.json');
+}
+
+type McpConfigLayout = 'vscode' | 'copilot' | 'opencode-v2' | 'opencode-v1';
+
+type McpConfigRead =
+  | { kind: 'missing'; path: string }
+  | { kind: 'unverified'; path: string; reason: string }
+  | {
+      kind: 'ok';
+      path: string;
+      raw: string;
+      layout: McpConfigLayout;
+      root: Record<string, unknown>;
+      serversMap: Record<string, unknown>;
+      servers: Record<StraddleMcpName, McpServerOwnership>;
+    };
+
+function readRegularUtf8NoFollow(path: string): { kind: 'missing' } | { kind: 'ok'; raw: string } | { kind: 'error'; reason: string } {
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return { kind: 'error', reason: `${path} is a symlink` };
+    if (!stat.isFile()) return { kind: 'error', reason: `${path} is not a regular file` };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'missing' };
+    return { kind: 'error', reason: `could not inspect ${path}` };
+  }
+  let fd: number | null = null;
+  try {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    fd = openSync(path, flags);
+    if (!fstatSync(fd).isFile()) return { kind: 'error', reason: `${path} is not a regular file` };
+    return { kind: 'ok', raw: readFileSync(fd, 'utf8') };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { kind: 'missing' };
+    if (code === 'ELOOP' || code === 'EMLINK') return { kind: 'error', reason: `${path} is a symlink` };
+    return { kind: 'error', reason: `could not read ${path}` };
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+function extractMcpServersMap(
+  name: McpOnlyClientName,
+  root: Record<string, unknown>,
+  path: string,
+): { ok: true; layout: McpConfigLayout; serversMap: Record<string, unknown> } | { ok: false; reason: string } {
+  if (name === 'vscode') {
+    const raw = root.servers;
+    if (raw === undefined) return { ok: true, layout: 'vscode', serversMap: {} };
+    if (!isPlainObject(raw)) return { ok: false, reason: `unexpected servers format in ${path}` };
+    return { ok: true, layout: 'vscode', serversMap: raw };
+  }
+  if (name === 'copilot') {
+    const raw = root.mcpServers;
+    if (raw === undefined) return { ok: true, layout: 'copilot', serversMap: {} };
+    if (!isPlainObject(raw)) return { ok: false, reason: `unexpected mcpServers format in ${path}` };
+    return { ok: true, layout: 'copilot', serversMap: raw };
+  }
+  const mcp = root.mcp;
+  if (mcp === undefined) return { ok: true, layout: 'opencode-v2', serversMap: {} };
+  if (!isPlainObject(mcp)) return { ok: false, reason: `unexpected mcp format in ${path}` };
+  if (Object.hasOwn(mcp, 'servers')) {
+    if (!isPlainObject(mcp.servers)) return { ok: false, reason: `unexpected mcp.servers format in ${path}` };
+    if (Object.hasOwn(mcp, 'straddle-api') || Object.hasOwn(mcp, 'straddle-docs')) {
+      return { ok: false, reason: `ambiguous mcp layout in ${path}` };
+    }
+    return { ok: true, layout: 'opencode-v2', serversMap: mcp.servers };
+  }
+  if (Object.keys(mcp).every((key) => key === 'timeout')) return { ok: true, layout: 'opencode-v2', serversMap: {} };
+  return { ok: true, layout: 'opencode-v1', serversMap: mcp };
+}
+
+function readMcpConfigFile(name: McpOnlyClientName, path: string): McpConfigRead {
+  const read = readRegularUtf8NoFollow(path);
+  if (read.kind === 'missing') return { kind: 'missing', path };
+  if (read.kind === 'error') return { kind: 'unverified', path, reason: read.reason };
+  const parsed = parseJson(read.raw);
+  if (!isPlainObject(parsed)) return { kind: 'unverified', path, reason: `could not parse ${path} as a JSON object` };
+  const extracted = extractMcpServersMap(name, parsed, path);
+  if (!extracted.ok) return { kind: 'unverified', path, reason: extracted.reason };
+  const servers: Record<StraddleMcpName, McpServerOwnership> = {
+    'straddle-api': Object.hasOwn(extracted.serversMap, 'straddle-api')
+      ? classifyMcpEntry('straddle-api', extracted.serversMap['straddle-api'])
+      : { state: 'missing' },
+    'straddle-docs': Object.hasOwn(extracted.serversMap, 'straddle-docs')
+      ? classifyMcpEntry('straddle-docs', extracted.serversMap['straddle-docs'])
+      : { state: 'missing' },
+  };
+  return { kind: 'ok', path, raw: read.raw, layout: extracted.layout, root: parsed, serversMap: extracted.serversMap, servers };
+}
+
+function formatFileMcpStatus(name: StraddleMcpName, state: McpServersState, configPath: string): string {
+  if (state.state === 'unverified') return `unverified (${state.reason})`;
+  const entry = state.servers[name];
+  if (entry.state === 'owned') return `${name} in ${configPath}`;
+  if (entry.state === 'foreign') return `${name} points to ${entry.url ?? 'a non-Straddle target'} in ${configPath}`;
+  return 'not registered';
 }
 
 function readClaudeMcpServers(env: NodeJS.ProcessEnv): McpServersState {
@@ -338,6 +513,14 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
   };
 }
 
+function probeVersion(bin: string, env: NodeJS.ProcessEnv): string | null {
+  const probe = native(bin, ['--version'], env);
+  if (probe.status !== 0) return null;
+  const firstLine = probe.stdout.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  if (!firstLine) return null;
+  return /(\d+\.\d+\.\d+\S*)/.exec(firstLine)?.[1] ?? firstLine;
+}
+
 // `bundle`: the bundle the Wizard is using, which an installed plugin must match to count as verified.
 export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null = null): ClientState {
   const probe = native(BINARY[name], ['--version'], env);
@@ -359,7 +542,56 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
   return name === 'claude' ? inspectClaude(env, version, bundle) : inspectCodex(env, version, bundle);
 }
 
+export function inspectExtraMcpClient(
+  name: McpOnlyClientName,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): ExtraMcpClientState {
+  const version = probeVersion(MCP_ONLY_BINARY[name], env);
+  const configPath = mcpConfigPath(name, env, platform);
+  const read = readMcpConfigFile(name, configPath);
+  const mcpServers: McpServersState = read.kind === 'missing'
+    ? { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } }
+    : read.kind === 'unverified'
+      ? { state: 'unverified', reason: read.reason }
+      : { state: 'known', servers: read.servers };
+  return {
+    name,
+    label: MCP_CLIENT_LABEL[name],
+    version,
+    configPath,
+    mcpServers,
+    apiMcp: formatFileMcpStatus('straddle-api', mcpServers, configPath),
+    docsMcp: formatFileMcpStatus('straddle-docs', mcpServers, configPath),
+  };
+}
+
+export function inspectMcpClient(name: ClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null): ClientState;
+export function inspectMcpClient(name: McpOnlyClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): ExtraMcpClientState;
+export function inspectMcpClient(name: McpClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): McpClientState;
+export function inspectMcpClient(
+  name: McpClientName,
+  env: NodeJS.ProcessEnv,
+  bundle: Bundle | null = null,
+  platform: NodeJS.Platform = process.platform,
+): McpClientState {
+  if (isMcpOnlyClientName(name)) return inspectExtraMcpClient(name, env, platform);
+  return inspectClient(name, env, bundle);
+}
+
 export type ConfigPlan = { kind: 'commands'; commands: Command[]; note: string } | { kind: 'manual'; steps: string[] } | { kind: 'nothing'; note: string };
+
+export interface FileConfigPlan {
+  kind: 'file';
+  original: string | null;
+  path: string;
+  actions: string[];
+  preview: string;
+  content: string;
+  note: string;
+}
+
+export type McpConfigPlan = ConfigPlan | FileConfigPlan;
 
 const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
@@ -475,7 +707,313 @@ export function removePlan(state: ClientState, bundle: Bundle | null = null): Co
   };
 }
 
-export function mcpAddPlan(state: ClientState): ConfigPlan {
+const MCP_ENV_PLACEHOLDER: Record<McpOnlyClientName, string> = {
+  vscode: '${env:STRADDLE_API_KEY}',
+  copilot: '${STRADDLE_API_KEY}',
+  opencode: '{env:STRADDLE_API_KEY}',
+};
+
+const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Record<string, unknown>>> = {
+  vscode: {
+    'straddle-api': {
+      type: 'http',
+      url: API_MCP_URL,
+      headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' },
+    },
+    'straddle-docs': {
+      type: 'http',
+      url: DOCS_MCP_URL,
+    },
+  },
+  copilot: {
+    'straddle-api': {
+      type: 'http',
+      url: API_MCP_URL,
+      headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' },
+      tools: ['*'],
+    },
+    'straddle-docs': {
+      type: 'http',
+      url: DOCS_MCP_URL,
+      tools: ['*'],
+    },
+  },
+  opencode: {
+    'straddle-api': {
+      type: 'remote',
+      url: API_MCP_URL,
+      oauth: false,
+      headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' },
+    },
+    'straddle-docs': {
+      type: 'remote',
+      url: DOCS_MCP_URL,
+    },
+  },
+};
+
+const DEFAULT_MCP_LAYOUT: Record<McpOnlyClientName, McpConfigLayout> = {
+  vscode: 'vscode',
+  copilot: 'copilot',
+  opencode: 'opencode-v2',
+};
+
+const MCP_CONTAINER_PATH: Record<McpConfigLayout, string> = {
+  vscode: 'servers',
+  copilot: 'mcpServers',
+  'opencode-v1': 'mcp',
+  'opencode-v2': 'mcp.servers',
+};
+
+function expectedMcpEntry(client: McpOnlyClientName, name: StraddleMcpName): Record<string, unknown> {
+  return structuredClone(MCP_SERVER_TEMPLATES[client][name]);
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    return aKeys.length === bKeys.length && aKeys.every((key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+function buildMcpContainerDoc(
+  layout: McpConfigLayout,
+  root: Record<string, unknown>,
+  nextServers: Record<string, unknown>,
+): Record<string, unknown> {
+  if (layout === 'vscode') return { ...root, servers: nextServers };
+  if (layout === 'copilot') return { ...root, mcpServers: nextServers };
+  if (layout === 'opencode-v1') return { ...root, mcp: nextServers };
+  const existingMcp = isPlainObject(root.mcp) ? root.mcp : {};
+  return { ...root, mcp: { ...existingMcp, servers: nextServers } };
+}
+
+function foreignFileMcpLine(configPath: string, name: StraddleMcpName, url: string | null, verb: 'overwrite' | 'remove'): string {
+  const target = url ? `points to ${url}` : "is not configured with Straddle's URL";
+  const action = verb === 'overwrite' ? "I won't overwrite it; update" : 'I left it untouched; remove it from';
+  return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). ${action} ${configPath} manually if desired.`;
+}
+
+function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
+  const read = readMcpConfigFile(state.name, state.configPath);
+  const placeholder = MCP_ENV_PLACEHOLDER[state.name];
+  if (read.kind === 'unverified') {
+    const snippet = JSON.stringify(buildMcpContainerDoc(DEFAULT_MCP_LAYOUT[state.name], {}, {
+      'straddle-api': expectedMcpEntry(state.name, 'straddle-api'),
+      'straddle-docs': expectedMcpEntry(state.name, 'straddle-docs'),
+    }), null, 2);
+    return {
+      kind: 'manual',
+      steps: [
+        `I couldn't inspect ${state.label}'s MCP configuration at ${state.configPath} (${read.reason}). I won't modify it automatically.`,
+        `Merge these entries into ${state.configPath}:`,
+        snippet,
+        `Guide: ${CONNECT_MCP_GUIDE}`,
+      ],
+    };
+  }
+
+  if (read.kind === 'missing') {
+    const layout = DEFAULT_MCP_LAYOUT[state.name];
+    const entries: Record<string, unknown> = {
+      'straddle-api': expectedMcpEntry(state.name, 'straddle-api'),
+      'straddle-docs': expectedMcpEntry(state.name, 'straddle-docs'),
+    };
+    const nextDoc = buildMcpContainerDoc(layout, {}, entries);
+    return {
+      kind: 'file',
+      original: null,
+      path: state.configPath,
+      actions: [`Create ${state.configPath}`, 'Add straddle-api', 'Add straddle-docs'],
+      preview: JSON.stringify(nextDoc, null, 2),
+      content: `${JSON.stringify(nextDoc, null, 2)}\n`,
+      note: `straddle-api uses the literal placeholder ${placeholder}; ${state.label} reads STRADDLE_API_KEY from your environment.`,
+    };
+  }
+
+  const nextServers: Record<string, unknown> = { ...read.serversMap };
+  const previewEntries: Record<string, unknown> = {};
+  const actions: string[] = [];
+  const foreign: Array<{ name: StraddleMcpName; url: string | null }> = [];
+
+  for (const name of STRADDLE_MCP_NAMES) {
+    const ownership = read.servers[name];
+    if (ownership.state === 'foreign') {
+      foreign.push({ name, url: ownership.url });
+      continue;
+    }
+    const expected = expectedMcpEntry(state.name, name);
+    if (ownership.state === 'missing') {
+      nextServers[name] = expected;
+      previewEntries[name] = expected;
+      actions.push(`Add ${name}`);
+      continue;
+    }
+    if (!jsonEqual(read.serversMap[name], expected)) {
+      nextServers[name] = expected;
+      previewEntries[name] = expected;
+      actions.push(`Update ${name}`);
+    }
+  }
+
+  if (!actions.length) {
+    if (!foreign.length) {
+      return { kind: 'nothing', note: `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. Nothing to change.` };
+    }
+    const manualEntries: Record<string, unknown> = {};
+    for (const { name } of foreign) manualEntries[name] = expectedMcpEntry(state.name, name);
+    return {
+      kind: 'manual',
+      steps: [
+        ...foreign.map(({ name, url }) => foreignFileMcpLine(state.configPath, name, url, 'overwrite')),
+        JSON.stringify(buildMcpContainerDoc(read.layout, {}, manualEntries), null, 2),
+        `Guide: ${CONNECT_MCP_GUIDE}`,
+      ],
+    };
+  }
+
+  const nextDoc = buildMcpContainerDoc(read.layout, read.root, nextServers);
+  const notes: string[] = [];
+  if (Object.hasOwn(previewEntries, 'straddle-api')) {
+    notes.push(`straddle-api uses the literal placeholder ${placeholder}; ${state.label} reads STRADDLE_API_KEY from your environment.`);
+  }
+  notes.push('Other MCP servers and config keys stay as they are.');
+  for (const { name, url } of foreign) notes.push(foreignFileMcpLine(state.configPath, name, url, 'overwrite'));
+
+  return {
+    kind: 'file',
+    original: read.raw,
+    path: state.configPath,
+    actions,
+    preview: JSON.stringify(buildMcpContainerDoc(read.layout, {}, previewEntries), null, 2),
+    content: `${JSON.stringify(nextDoc, null, 2)}\n`,
+    note: notes.join(' '),
+  };
+}
+
+function fileMcpRemovePlan(state: ExtraMcpClientState): McpConfigPlan {
+  const read = readMcpConfigFile(state.name, state.configPath);
+  if (read.kind === 'missing') {
+    return { kind: 'nothing', note: `No Straddle MCP servers are registered in ${state.label} (${state.configPath} does not exist). Nothing to remove.` };
+  }
+  if (read.kind === 'unverified') {
+    return {
+      kind: 'manual',
+      steps: [
+        `I couldn't inspect ${state.label}'s MCP configuration at ${state.configPath} (${read.reason}), so I can't confirm which entries point to Straddle. I won't modify it automatically.`,
+        `Check ${state.configPath} and remove any Straddle-owned straddle-api or straddle-docs entries manually.`,
+      ],
+    };
+  }
+
+  const owned: StraddleMcpName[] = [];
+  const foreign: Array<{ name: StraddleMcpName; url: string | null }> = [];
+  for (const name of STRADDLE_MCP_NAMES) {
+    const entry = read.servers[name];
+    if (entry.state === 'owned') owned.push(name);
+    else if (entry.state === 'foreign') foreign.push({ name, url: entry.url });
+  }
+  if (!owned.length && !foreign.length) {
+    return { kind: 'nothing', note: `No Straddle MCP servers are registered in ${state.label} (${state.configPath}). Nothing to remove.` };
+  }
+  if (!owned.length) {
+    return {
+      kind: 'manual',
+      steps: foreign.map(({ name, url }) => foreignFileMcpLine(state.configPath, name, url, 'remove')),
+    };
+  }
+
+  const nextServers: Record<string, unknown> = { ...read.serversMap };
+  for (const name of owned) delete nextServers[name];
+  const nextDoc = buildMcpContainerDoc(read.layout, read.root, nextServers);
+  const prefix = MCP_CONTAINER_PATH[read.layout];
+  const baseNote = `Removes only the verified Straddle MCP server${owned.length === 1 ? '' : 's'} from ${state.configPath}. Other MCP servers and config keys stay as they are.`;
+  const preservedNote = foreign.map(({ name, url }) => foreignFileMcpLine(state.configPath, name, url, 'remove')).join(' ');
+
+  return {
+    kind: 'file',
+    original: read.raw,
+    path: state.configPath,
+    actions: owned.map((name) => `Remove ${name}`),
+    preview: owned.map((name) => `- ${prefix}.${name}`).join('\n'),
+    content: `${JSON.stringify(nextDoc, null, 2)}\n`,
+    note: preservedNote ? `${baseNote} ${preservedNote}` : baseNote,
+  };
+}
+
+function inspectTargetForWrite(path: string): { ok: true; mode: number } | { ok: false; reason: string } {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return { ok: false, reason: `Refused to write ${path}: target is a symlink` };
+    if (!st.isFile()) return { ok: false, reason: `Refused to write ${path}: target is not a regular file` };
+    return { ok: true, mode: st.mode & 0o777 };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === 'ENOENT') return { ok: true, mode: 0o600 };
+    return { ok: false, reason: `Could not inspect ${path}: ${err.message}` };
+  }
+}
+
+export function applyFilePlan(plan: FileConfigPlan): { ok: true } | { ok: false; reason: string } {
+  const initial = inspectTargetForWrite(plan.path);
+  if (!initial.ok) return initial;
+  const dir = dirname(plan.path);
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    return { ok: false, reason: `Could not create directory ${dir}: ${(error as Error).message}` };
+  }
+  const tmpPath = join(dir, `.${basename(plan.path)}.wizard-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  let fd: number | null = null;
+  let created = false;
+  try {
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    fd = openSync(tmpPath, flags, initial.mode);
+    created = true;
+    writeFileSync(fd, plan.content, 'utf8');
+    if (process.platform !== 'win32') fchmodSync(fd, initial.mode);
+    try {
+      fsyncSync(fd);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EROFS') throw error;
+    }
+    closeSync(fd);
+    fd = null;
+    const current = readRegularUtf8NoFollow(plan.path);
+    if (current.kind === 'error') return { ok: false, reason: current.reason };
+    if ((current.kind === 'missing' ? null : current.raw) !== plan.original) {
+      return { ok: false, reason: `${plan.path} changed after the preview. Run the command again to use the current configuration.` };
+    }
+    renameSync(tmpPath, plan.path);
+    created = false;
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: `Could not write ${plan.path}: ${(error as Error).message}` };
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* Best-effort descriptor close. */ }
+    }
+    if (created) {
+      try { unlinkSync(tmpPath); } catch { /* Best-effort temp cleanup. */ }
+    }
+  }
+}
+export function isExtraMcpClientState(state: McpClientState): state is ExtraMcpClientState {
+  return isMcpOnlyClientName(state.name);
+}
+
+export function mcpAddPlan(state: ClientState): ConfigPlan;
+export function mcpAddPlan(state: ExtraMcpClientState): McpConfigPlan;
+export function mcpAddPlan(state: McpClientState): McpConfigPlan;
+export function mcpAddPlan(state: McpClientState): McpConfigPlan {
+  if (isExtraMcpClientState(state)) return fileMcpAddPlan(state);
   if (state.name === 'cursor') {
     return {
       kind: 'manual',
@@ -513,7 +1051,11 @@ function foreignMcpLine(client: 'claude' | 'codex', name: StraddleMcpName, url: 
   return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). I left it untouched; remove it manually with \`${displayCommand(mcpRemoveCommand(client, name))}\` if desired.`;
 }
 
-export function mcpRemovePlan(state: ClientState): ConfigPlan {
+export function mcpRemovePlan(state: ClientState): ConfigPlan;
+export function mcpRemovePlan(state: ExtraMcpClientState): McpConfigPlan;
+export function mcpRemovePlan(state: McpClientState): McpConfigPlan;
+export function mcpRemovePlan(state: McpClientState): McpConfigPlan {
+  if (isExtraMcpClientState(state)) return fileMcpRemovePlan(state);
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Remove straddle-api and straddle-docs in Cursor (Settings > MCP) or from ~/.cursor/mcp.json.'] };
   const client = state.name;
   if (state.mcpServers.state === 'unverified') {
