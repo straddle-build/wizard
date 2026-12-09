@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
-import { WIZARD_DIR } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt } from './receipt.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
@@ -353,13 +355,126 @@ function readTranscript(path: string): { text: string } | Unavailable {
   }
 }
 
+function safeRealpath(path: string): string | null {
+  try { return realpathSync(path); } catch { return null; }
+}
+
+function isInsideDir(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+function isBoundClaudeTranscriptPath(path: string, sessionId: string, repo: string): boolean {
+  if (!isAbsolute(path) || path.includes('\0') || path.split(/[\\/]/).includes('..')) return false;
+  const file = basename(path);
+  if (file !== `${sessionId}.jsonl` && !file.endsWith(`-${sessionId}.jsonl`)) return false;
+  const claudeProjects = join(process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), '.claude'), 'projects');
+  const resolvedPath = resolve(path);
+  const resolvedRepo = resolve(repo);
+  const realRepo = safeRealpath(resolvedRepo);
+  const realParent = safeRealpath(dirname(resolvedPath));
+  const realProjects = safeRealpath(claudeProjects);
+  const inClaudeProjects = isInsideDir(resolve(claudeProjects), resolvedPath)
+    || (realProjects !== null && realParent !== null && isInsideDir(realProjects, realParent));
+  if (inClaudeProjects) return true;
+  const inRepo = isInsideDir(resolvedRepo, resolvedPath)
+    || (realRepo !== null && realParent !== null && isInsideDir(realRepo, realParent));
+  return !inRepo;
+}
+
+function transcriptBindingProblem(content: string, sessionId: string, repo: string, client: 'claude' | 'codex'): string | null {
+  const realRepo = safeRealpath(resolve(repo));
+  for (const line of content.split('\n')) {
+    if (!line.trim()) continue;
+    const row = parseJson(line);
+    if (client === 'codex') {
+      if (field(row, 'type') !== 'session_meta') continue;
+      const payload = field(row, 'payload');
+      const id = text(field(payload, 'id'));
+      if (id && id !== sessionId) return 'belongs to a different session';
+      const cwd = text(field(payload, 'cwd'));
+      if (cwd && realRepo) {
+        const realCwd = safeRealpath(cwd);
+        if (realCwd && realCwd !== realRepo) return 'belongs to a different repository';
+      }
+      continue;
+    }
+    const rowSession = text(field(row, 'sessionId'));
+    if (rowSession && rowSession !== sessionId) return 'belongs to a different session';
+    const rowCwd = text(field(row, 'cwd'));
+    if (rowCwd && realRepo) {
+      const realCwd = safeRealpath(rowCwd);
+      if (realCwd && realCwd !== realRepo) return 'belongs to a different repository';
+    }
+  }
+  return null;
+}
+
+function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[]): ({ text: string } | Unavailable)[] {
+  const loaded = loadReceipt(repo);
+  const recordedSessions = new Map<string, Set<ClientName>>();
+  if (loaded.kind === 'found') {
+    for (const session of loaded.receipt.sessions) {
+      if (session.sessionId && SESSION_ID.test(session.sessionId)) {
+        let clients = recordedSessions.get(session.sessionId);
+        if (!clients) { clients = new Set(); recordedSessions.set(session.sessionId, clients); }
+        clients.add(session.client);
+      }
+    }
+  }
+  const results: ({ text: string } | Unavailable)[] = [];
+  const seen = new Set<string>();
+  for (const e of events) {
+    if (e.kind !== 'session-start') continue;
+    if (!e.transcript && !e.session) continue;
+    const key = `${e.session ?? ''}\0${e.transcript ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const clients = e.session && SESSION_ID.test(e.session) ? recordedSessions.get(e.session) : undefined;
+    if (!e.session || !clients) {
+      results.push({ path: e.transcript ?? `session ${e.session ?? '(unknown)'}`, problem: "isn't bound to a recorded session run" });
+      continue;
+    }
+    if (e.transcript) {
+      if (!clients.has('claude')) {
+        results.push({ path: e.transcript, problem: "isn't bound to a recorded Claude Code session" });
+        continue;
+      }
+      if (!isBoundClaudeTranscriptPath(e.transcript, e.session, repo)) {
+        results.push({ path: e.transcript, problem: "isn't a valid transcript path for the recorded session" });
+        continue;
+      }
+      const read = readTranscript(e.transcript);
+      if ('text' in read) {
+        const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'claude');
+        results.push(mismatch ? { path: e.transcript, problem: mismatch } : read);
+      } else {
+        results.push(read);
+      }
+      continue;
+    }
+    if (!clients.has('codex')) continue;
+    const rollout = findRollout(process.env, repo, 0, e.session);
+    if (!rollout) {
+      results.push({ path: `the Codex rollout for session ${e.session}`, problem: 'is missing (moved or deleted)' });
+      continue;
+    }
+    const read = readTranscript(rollout);
+    if ('text' in read) {
+      const mismatch = transcriptBindingProblem(read.text, e.session, repo, 'codex');
+      results.push(mismatch ? { path: rollout, problem: mismatch } : read);
+    } else {
+      results.push(read);
+    }
+  }
+  return results;
+}
+
 // Null when the Wizard recorded no session here.
 function sessionLog(repo: string): SessionLog | null {
   const { events } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
   if (!events.length) return null;
-  // Claude Code's hook names its transcript; a Codex session is found by id among its rollouts. One not found is
-  // listed by what it would have been.
-  const transcripts = [...new Set(events.flatMap((e) => (e.kind !== 'session-start' ? [] : e.transcript ? [e.transcript] : e.session ? [findRollout(process.env, repo, 0, e.session) ?? `the Codex rollout for session ${e.session}`] : [])))].map(readTranscript);
+  const transcripts = resolveBoundTranscripts(repo, events);
   const entries: Entry[] = [
     ...events.flatMap((e): Entry[] => {
       if (e.kind === 'step-entered') return [{ at: e.at, kind: 'step', title: `${e.skill} · ${e.step}`, file: `/skills/${e.skill}/steps/${e.step}.md` }];
