@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { globPattern } from './discovery.ts';
 import { outsideFence } from './events.ts';
@@ -28,10 +29,13 @@ function gitBin(repo: string, safeEnv: NodeJS.ProcessEnv): string {
   if (!resolved) throw new Error('git not found on PATH');
   return resolved;
 }
-// Raw Git: no fsmonitor, pager or hook runs (`update-ref` runs the reference-transaction hook otherwise).
-function git(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
+// Raw Git: no fsmonitor, untracked cache, pager or hook runs (`update-ref` runs the reference-transaction hook otherwise).
+function gitRaw(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env): Buffer {
   const safe = safeSubprocessEnv(env, { cwd: repo });
-  return execFileSync(gitBin(repo, safe), ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env: safe, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS }).trim();
+  return execFileSync(gitBin(repo, safe), ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env: safe, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+}
+function git(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
+  return gitRaw(repo, args, env).toString('utf8').trim();
 }
 // session-state calls `git commit-tree`, which needs an identity the repository may not configure.
 const IDENTITY = { GIT_AUTHOR_NAME: 'Straddle Wizard', GIT_AUTHOR_EMAIL: 'wizard@straddle.invalid', GIT_COMMITTER_NAME: 'Straddle Wizard', GIT_COMMITTER_EMAIL: 'wizard@straddle.invalid' };
@@ -239,6 +243,8 @@ export function saveReport(repo: string, payload: string): { ok: true } | { ok: 
   } catch (error) {
     if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) return { ok: false, reason: failure(error) };
   }
+  const wizardDirProblem = ensureRealDir(repo, [WIZARD_DIR]);
+  if (wizardDirProblem) return { ok: false, reason: wizardDirProblem };
   const tmp = join(repo, WIZARD_DIR, `${REVIEW_REPORT}.${process.pid}.tmp`);
   try {
     const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
@@ -249,4 +255,452 @@ export function saveReport(repo: string, payload: string): { ok: true } | { ok: 
     rmSync(tmp, { force: true });
     return { ok: false, reason: failure(error) };
   }
+}
+
+const SHA256_EMPTY_LINE = createHash('sha256').update('\n').digest('hex');
+
+function isSensitiveName(name: string): boolean {
+  if (name.startsWith('.env')) return true;
+  if (/\.(pem|key|p12|pfx|jks|keystore|crt|cer|der)$/i.test(name) || /^id_(rsa|dsa|ecdsa|ed25519)/.test(name)) return true;
+  if (/^\.(npmrc|pypirc|netrc|git-credentials|aws|ssh|gnupg|docker|kube|config|straddle.*)$/.test(name) || /secret|credential|\.tfvars$/i.test(name)) return true;
+  return false;
+}
+
+function isExcludedDiffPath(rel: string, excludeMatchers: readonly RegExp[]): boolean {
+  if (rel === WIZARD_DIR || rel.startsWith(`${WIZARD_DIR}/`) || rel === REVIEW_REPORT || rel === 'straddle-go-live-report.md') return true;
+  const parts = rel.split('/');
+  for (const part of parts) {
+    if (isSensitiveName(part)) return true;
+  }
+  if (excludeMatchers.length === 0) return false;
+  let prefix = '';
+  for (let i = 0; i < parts.length; i++) {
+    prefix = i === 0 ? parts[0]! : `${prefix}/${parts[i]!}`;
+    if (excludeMatchers.some((re) => re.test(prefix))) return true;
+  }
+  return false;
+}
+
+function ensureRealDir(base: string, segments: readonly string[], mode = 0o700): string | null {
+  let cur = base;
+  const walked: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return `invalid directory segment "${seg}"`;
+    cur = join(cur, seg);
+    walked.push(seg);
+    try {
+      const info = lstatSync(cur);
+      if (!info.isDirectory()) return `${walked.join('/')} isn't a directory`;
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        mkdirSync(cur, { mode });
+      } else {
+        return failure(error);
+      }
+    }
+  }
+  return null;
+}
+
+function writeFileAtomicNoFollow(dest: string, data: Buffer | string, mode = 0o600): void {
+  const tmp = `${dest}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
+    try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    renameSync(tmp, dest);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+export function validateBaseRef(ref: string): string | null {
+  if (!ref || !ref.trim()) return '--base requires a non-empty git ref.';
+  if (ref.startsWith('-')) return `--base ref "${ref}" must not start with "-".`;
+  if (/[\0\r\n]/.test(ref)) return '--base ref contains invalid control characters.';
+  return null;
+}
+
+export type DiffChangeKind = 'added' | 'modified' | 'deleted';
+export interface DiffChange {
+  kind: DiffChangeKind;
+  path: string;
+}
+
+interface KeptTreeEntry {
+  mode: string;
+  sha: string;
+  rel: string;
+  fullPath: string;
+}
+
+function readKeptTree(
+  repo: string,
+  commit: string,
+  prefix: string,
+  excludeMatchers: readonly RegExp[],
+  env: NodeJS.ProcessEnv,
+): { ok: true; entries: KeptTreeEntry[]; hash: string } | { ok: false; reason: string } {
+  const raw = gitRaw(repo, ['ls-tree', '-r', '-z', '--full-tree', commit], env);
+  const entries: KeptTreeEntry[] = [];
+  let start = 0;
+  while (start < raw.length) {
+    const end = raw.indexOf(0, start);
+    if (end < 0) return { ok: false, reason: 'git ls-tree output was truncated' };
+    if (end > start) {
+      const record = raw.subarray(start, end).toString('utf8');
+      const tab = record.indexOf('\t');
+      if (tab < 0) return { ok: false, reason: 'malformed git ls-tree record' };
+      const meta = record.slice(0, tab).split(' ');
+      const mode = meta[0] ?? '';
+      const type = meta[1] ?? '';
+      const sha = meta[2] ?? '';
+      const fullPath = record.slice(tab + 1);
+      if (!prefix || fullPath.startsWith(prefix)) {
+        const rel = prefix ? fullPath.slice(prefix.length) : fullPath;
+        if (rel && !isExcludedDiffPath(rel, excludeMatchers)) {
+          if (mode === '160000' || type === 'commit') {
+            return { ok: false, reason: `submodule or nested repository at ${rel} isn't supported` };
+          }
+          const parts = rel.split('/');
+          if (/[\r\n\0]/.test(rel) || rel.startsWith('"') || rel.startsWith('/') || parts.some((p) => p === '' || p === '.' || p === '..')) {
+            return { ok: false, reason: `unsupported path: ${rel}` };
+          }
+          entries.push({ mode, sha, rel, fullPath });
+        }
+      }
+    }
+    start = end + 1;
+  }
+  entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = entries.length === 0
+    ? SHA256_EMPTY_LINE
+    : createHash('sha256').update(`${entries.map((e) => `${e.mode} ${e.sha} ${e.rel}`).join('\n')}\n`).digest('hex');
+  return { ok: true, entries, hash };
+}
+
+export interface DiffReviewScope {
+  baseRef: string;
+  baseCommit: string;
+  effectiveBaseCommit: string;
+  headCommit: string;
+  hash: string;
+  changes: DiffChange[];
+  keptPaths: string[];
+  scopeDir: string;
+}
+
+export type DiffReviewScopeResult =
+  | { ok: true; scope: DiffReviewScope }
+  | { ok: false; reason: string };
+
+export function diffHeadTreeHash(
+  repo: string,
+  exclude: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: true; headCommit: string; hash: string; keptPaths: string[] } | { ok: false; reason: string } {
+  if (exclude.some((g) => /[\r\n]/.test(g))) return { ok: false, reason: 'an --exclude path holds a line break' };
+  try {
+    const prefix = gitRaw(repo, ['rev-parse', '--show-prefix'], env).toString('utf8').replace(/\r?\n$/, '');
+    const headCommit = git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], env);
+    if (!/^[0-9a-f]{40,64}$/.test(headCommit)) return { ok: false, reason: 'HEAD does not resolve to a commit' };
+    const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
+    const tree = readKeptTree(repo, headCommit, prefix, excludeMatchers, env);
+    if (!tree.ok) return tree;
+    return { ok: true, headCommit, hash: tree.hash, keptPaths: tree.entries.map((e) => e.rel) };
+  } catch (error) {
+    return { ok: false, reason: failure(error) };
+  }
+}
+
+export function writeDiffReviewScope(
+  repo: string,
+  baseRef: string,
+  env: NodeJS.ProcessEnv,
+  exclude: readonly string[],
+  dir: string,
+): DiffReviewScopeResult {
+  const refError = validateBaseRef(baseRef);
+  if (refError) return { ok: false, reason: refError };
+  if (exclude.some((g) => /[\r\n]/.test(g))) return { ok: false, reason: 'an --exclude path holds a line break' };
+  try {
+    try {
+      git(repo, ['rev-parse', '--show-toplevel'], env);
+    } catch {
+      return { ok: false, reason: 'not inside a Git repository' };
+    }
+    const prefix = gitRaw(repo, ['rev-parse', '--show-prefix'], env).toString('utf8').replace(/\r?\n$/, '');
+    let baseCommit: string;
+    try {
+      baseCommit = git(repo, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`], env);
+    } catch {
+      return { ok: false, reason: `base ref "${baseRef}" does not resolve to a commit` };
+    }
+    if (!/^[0-9a-f]{40,64}$/.test(baseCommit)) {
+      return { ok: false, reason: `base ref "${baseRef}" does not resolve to a commit` };
+    }
+    let headCommit: string;
+    try {
+      headCommit = git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], env);
+    } catch {
+      return { ok: false, reason: 'HEAD does not resolve to a commit' };
+    }
+    if (!/^[0-9a-f]{40,64}$/.test(headCommit)) {
+      return { ok: false, reason: 'HEAD does not resolve to a commit' };
+    }
+    let effectiveBaseCommit = baseCommit;
+    if (baseCommit !== headCommit) {
+      try {
+        const mergeBase = git(repo, ['merge-base', '--', baseCommit, headCommit], env);
+        if (/^[0-9a-f]{40,64}$/.test(mergeBase) && mergeBase !== headCommit) {
+          effectiveBaseCommit = mergeBase;
+        }
+      } catch {
+        // Unrelated histories have no merge-base; compare directly against baseCommit.
+      }
+    }
+    const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
+    const baseTree = readKeptTree(repo, effectiveBaseCommit, prefix, excludeMatchers, env);
+    if (!baseTree.ok) return baseTree;
+    const headTree = readKeptTree(repo, headCommit, prefix, excludeMatchers, env);
+    if (!headTree.ok) return headTree;
+
+    const baseMap = new Map(baseTree.entries.map((entry) => [entry.rel, entry]));
+    const headMap = new Map(headTree.entries.map((entry) => [entry.rel, entry]));
+    const changes: DiffChange[] = [];
+    for (const entry of headTree.entries) {
+      const prev = baseMap.get(entry.rel);
+      if (!prev) changes.push({ kind: 'added', path: entry.rel });
+      else if (prev.mode !== entry.mode || prev.sha !== entry.sha) changes.push({ kind: 'modified', path: entry.rel });
+    }
+    for (const entry of baseTree.entries) {
+      if (!headMap.has(entry.rel)) changes.push({ kind: 'deleted', path: entry.rel });
+    }
+    changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+    const relDir = relative(repo, dir);
+    if (!relDir || relDir === '..' || relDir.startsWith(`..${sep}`) || isAbsolute(relDir)) {
+      return { ok: false, reason: 'review scope directory must be inside the repository' };
+    }
+    const scopeSegments = relDir.split(sep);
+    const parentProblem = ensureRealDir(repo, scopeSegments.slice(0, -1));
+    if (parentProblem) return { ok: false, reason: parentProblem };
+    try {
+      const existing = lstatSync(dir);
+      if (existing.isSymbolicLink()) return { ok: false, reason: `${scopeSegments.join('/')} isn't a directory` };
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) return { ok: false, reason: failure(error) };
+    }
+    rmSync(dir, { recursive: true, force: true });
+    const scopeDirProblem = ensureRealDir(repo, [...scopeSegments, 'start']);
+    if (scopeDirProblem) return { ok: false, reason: scopeDirProblem };
+
+    const changesText = `code-hash ${headTree.hash}\n${changes.map((c) => `${c.kind} ${c.path}\n`).join('')}`;
+    writeFileAtomicNoFollow(join(dir, 'changes.txt'), changesText);
+    writeFileAtomicNoFollow(join(dir, 'plan-hash.txt'), 'none\n');
+
+    for (const change of changes) {
+      if (change.kind === 'added') continue;
+      const prev = baseMap.get(change.path);
+      if (!prev) continue;
+      const blob = gitRaw(repo, ['cat-file', 'blob', `${effectiveBaseCommit}:${prev.fullPath}`], env);
+      const pathSegments = change.path.split('/');
+      const startParentProblem = ensureRealDir(join(dir, 'start'), pathSegments.slice(0, -1));
+      if (startParentProblem) return { ok: false, reason: startParentProblem };
+      writeFileAtomicNoFollow(join(dir, 'start', ...pathSegments), blob);
+    }
+
+    return {
+      ok: true,
+      scope: {
+        baseRef,
+        baseCommit,
+        effectiveBaseCommit,
+        headCommit,
+        hash: headTree.hash,
+        changes,
+        keptPaths: headTree.entries.map((e) => e.rel),
+        scopeDir: dir,
+      },
+    };
+  } catch (error) {
+    return { ok: false, reason: failure(error) };
+  }
+}
+
+export function cleanReviewReport(hash: string): string {
+  return [
+    '# Straddle payment review',
+    '',
+    'Status: clean',
+    'Plan hash: none',
+    `Code hash: ${hash}`,
+    'Session files reviewed: 0',
+    '',
+    'This review is advisory. It is not a security audit, and a clean report does not mean the code is safe.',
+    '',
+    '## Findings',
+    '',
+    '| Severity | File:line | Impact | Fix |',
+    '| --- | --- | --- | --- |',
+    '',
+    '## What this review did not do',
+    '',
+    '- No code was changed and no command wrote to the working tree.',
+    '- No network request was made and no app code ran.',
+    '- Code the session didn\'t change was read only to judge session changes.',
+    '- It checked the fixed payment-path list in this skill, nothing else. It doesn\'t block Go Live.',
+    '',
+  ].join('\n');
+}
+
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+
+export interface ReviewFinding {
+  severity: FindingSeverity;
+  location: string;
+  impact: string;
+  fix: string;
+}
+
+export interface FindingCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  total: number;
+}
+
+export interface ParsedFindings {
+  findings: ReviewFinding[];
+  counts: FindingCounts;
+  blocking: boolean;
+  malformed: boolean;
+}
+
+function splitMarkdownRow(line: string): string[] {
+  let inner = line.trim();
+  if (inner.startsWith('|')) inner = inner.slice(1);
+  if (inner.endsWith('|') && !inner.endsWith('\\|')) inner = inner.slice(0, -1);
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch === '\\' && inner[i + 1] === '|') {
+      current += '|';
+      i++;
+    } else if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function stripMarkdownWrappers(value: string): string {
+  let s = value.trim();
+  for (let prev = ''; prev !== s;) {
+    prev = s;
+    if ((s.startsWith('**') && s.endsWith('**')) || (s.startsWith('__') && s.endsWith('__'))) {
+      s = s.slice(2, -2).trim();
+    } else if ((s.startsWith('*') && s.endsWith('*')) || (s.startsWith('_') && s.endsWith('_')) || (s.startsWith('`') && s.endsWith('`'))) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  return s;
+}
+
+function parseSeverityCell(cell: string): FindingSeverity | null {
+  const normalized = stripMarkdownWrappers(cell).toLowerCase();
+  if (normalized === 'critical' || normalized === 'high' || normalized === 'medium' || normalized === 'low') return normalized;
+  return null;
+}
+
+function isFindingsHeaderRow(cells: readonly string[]): boolean {
+  if (cells.length < 4) return false;
+  const c0 = stripMarkdownWrappers(cells[0]!).toLowerCase();
+  const c1 = stripMarkdownWrappers(cells[1]!).toLowerCase();
+  const c2 = stripMarkdownWrappers(cells[2]!).toLowerCase();
+  const c3 = stripMarkdownWrappers(cells[3]!).toLowerCase();
+  return c0 === 'severity' && (c1 === 'file:line' || c1 === 'file' || c1 === 'location') && (c2 === 'impact' || c2 === 'risk') && c3 === 'fix';
+}
+
+export function parseReviewFindings(markdown: string, status?: ReviewStatus): ParsedFindings {
+  const counts: FindingCounts = { critical: 0, high: 0, medium: 0, low: 0, total: 0 };
+  const findings: ReviewFinding[] = [];
+  const lines = markdown.split(/\r?\n/);
+  const outside = outsideFence();
+  let inFindingsSection = false;
+  let tableState: 'searching' | 'need-separator' | 'rows' | 'done' = 'searching';
+  let foundTable = false;
+  let malformed = false;
+
+  for (const line of lines) {
+    if (!outside(line)) continue;
+    const trimmed = line.trim();
+    if (/^##\s+/.test(trimmed)) {
+      if (inFindingsSection) break;
+      if (/^##\s+Findings\s*$/i.test(trimmed)) inFindingsSection = true;
+      continue;
+    }
+    if (!inFindingsSection || tableState === 'done') continue;
+    if (tableState === 'searching') {
+      if (!trimmed.startsWith('|')) continue;
+      const cells = splitMarkdownRow(trimmed);
+      if (isFindingsHeaderRow(cells)) {
+        tableState = 'need-separator';
+      }
+      continue;
+    }
+    if (tableState === 'need-separator') {
+      const sepCells = splitMarkdownRow(trimmed);
+      if (trimmed.startsWith('|') && sepCells.length >= 4 && sepCells.every((c) => /^:?-{3,}:?$/.test(c.trim()))) {
+        foundTable = true;
+        tableState = 'rows';
+      } else {
+        malformed = true;
+        tableState = 'done';
+      }
+      continue;
+    }
+    if (!trimmed) {
+      tableState = 'done';
+      continue;
+    }
+    if (!trimmed.startsWith('|')) {
+      tableState = 'done';
+      continue;
+    }
+    const cells = splitMarkdownRow(trimmed);
+    if (cells.length < 4) {
+      malformed = true;
+      continue;
+    }
+    const severity = parseSeverityCell(cells[0]!);
+    if (!severity) {
+      malformed = true;
+      continue;
+    }
+    counts[severity]++;
+    counts.total++;
+    findings.push({
+      severity,
+      location: stripMarkdownWrappers(cells[1]!),
+      impact: cells[2]!.trim(),
+      fix: cells[3]!.trim(),
+    });
+  }
+
+  if (status === 'findings' && (!foundTable || findings.length === 0)) {
+    malformed = true;
+  }
+  const blocking = counts.critical > 0
+    || counts.high > 0
+    || status === 'incomplete'
+    || (status === 'findings' && (findings.length === 0 || malformed));
+
+  return { findings, counts, blocking, malformed };
 }

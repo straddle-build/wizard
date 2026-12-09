@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { discover } from '../src/discovery.ts';
 import { findBundle } from '../src/journey.ts';
-import { codeHash, currentBaseline, ensureBaseline, parseReport, runRef, saveReport, writeReviewScope } from '../src/review.ts';
+import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, parseReport, parseReviewFindings, runRef, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
 import { followCodex } from '../src/codex.ts';
 import { SKILLS_SOURCE, tempDir } from './helpers.ts';
 
@@ -385,4 +385,251 @@ test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git and b
   const scope = writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', poisonedEnv, [], scopeDir);
   assert.ok(scope.ok && scope.hash === hash.hash, JSON.stringify(scope));
   assert.equal(existsSync(shimHit), false);
+});
+
+function gitCommitAll(repo: string, env: NodeJS.ProcessEnv, message: string): string {
+  execFileSync('git', ['add', '-A'], { cwd: repo, env });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', message], { cwd: repo, env });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, env, encoding: 'utf8' }).trim();
+}
+
+test('writeDiffReviewScope computes added/modified/deleted changes, respects exclusions, and never touches session baselines or refs', () => {
+  const { repo, env } = gitRepo('diff-scope');
+  writeFileSync(join(repo, 'src', 'keep.ts'), 'export const keep = 1;\n');
+  writeFileSync(join(repo, 'src', 'drop.ts'), 'export const drop = 1;\n');
+  writeFileSync(join(repo, 'straddle-payment-review.md'), 'old report\n');
+  const baseSha = gitCommitAll(repo, env, 'base');
+
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 2;\n');
+  writeFileSync(join(repo, 'src', 'new.ts'), 'export const added = true;\n');
+  rmSync(join(repo, 'src', 'drop.ts'));
+  // Sensitive files and report/wizard files must never enter changes.txt or start/.
+  writeFileSync(join(repo, '.env.local'), 'STRADDLE_API_KEY=sk_secret\n');
+  mkdirSync(join(repo, 'certs'), { recursive: true });
+  writeFileSync(join(repo, 'certs', 'tls.pem'), 'private key\n');
+  mkdirSync(join(repo, 'private', 'nested'), { recursive: true });
+  writeFileSync(join(repo, 'private', 'nested', 'data.ts'), 'excluded\n');
+  writeFileSync(join(repo, 'straddle-payment-review.md'), 'updated report\n');
+  writeFileSync(join(repo, 'straddle-go-live-report.md'), 'go live report\n');
+  const headSha = gitCommitAll(repo, env, 'feature');
+
+  const scopeDir = join(repo, '.straddle-wizard', 'reviews', 'r1', 'review-scope');
+  const result = writeDiffReviewScope(repo, baseSha, env, ['private/**'], scopeDir);
+  assert.ok(result.ok, result.ok ? '' : result.reason);
+  assert.equal(result.scope.baseCommit, baseSha);
+  assert.equal(result.scope.effectiveBaseCommit, baseSha);
+  assert.equal(result.scope.headCommit, headSha);
+  assert.deepEqual(result.scope.changes, [
+    { kind: 'modified', path: 'src/app.ts' },
+    { kind: 'deleted', path: 'src/drop.ts' },
+    { kind: 'added', path: 'src/new.ts' },
+  ]);
+  assert.equal(
+    readFileSync(join(scopeDir, 'changes.txt'), 'utf8'),
+    `code-hash ${result.scope.hash}\nmodified src/app.ts\ndeleted src/drop.ts\nadded src/new.ts\n`,
+  );
+  assert.equal(readFileSync(join(scopeDir, 'plan-hash.txt'), 'utf8'), 'none\n');
+  assert.equal(readFileSync(join(scopeDir, 'start', 'src', 'app.ts'), 'utf8'), 'export const app = 1;\n');
+  assert.equal(readFileSync(join(scopeDir, 'start', 'src', 'drop.ts'), 'utf8'), 'export const drop = 1;\n');
+  assert.equal(existsSync(join(scopeDir, 'start', 'src', 'new.ts')), false);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), '');
+
+  const recheck = diffHeadTreeHash(repo, ['private/**'], env);
+  assert.ok(recheck.ok && recheck.hash === result.scope.hash && recheck.headCommit === headSha);
+});
+
+test('writeDiffReviewScope uses merge-base on diverged branches and baseCommit when HEAD is an ancestor of base', () => {
+  const { repo, env } = gitRepo('diff-merge-base');
+  const commonSha = gitCommitAll(repo, env, 'common');
+  execFileSync('git', ['checkout', '-qb', 'feature'], { cwd: repo, env });
+  writeFileSync(join(repo, 'src', 'pr.ts'), 'export const pr = 1;\n');
+  const prSha = gitCommitAll(repo, env, 'pr commit');
+
+  execFileSync('git', ['checkout', '-q', commonSha], { cwd: repo, env });
+  execFileSync('git', ['checkout', '-qb', 'main-moved'], { cwd: repo, env });
+  writeFileSync(join(repo, 'src', 'main-only.ts'), 'export const mainOnly = 1;\n');
+  const mainSha = gitCommitAll(repo, env, 'main moved');
+
+  // On feature branch comparing against moved main: merge-base === commonSha, so only src/pr.ts is in diff.
+  execFileSync('git', ['checkout', '-q', 'feature'], { cwd: repo, env });
+  const scopeDir = join(repo, '.straddle-wizard', 'reviews', 'div', 'review-scope');
+  const diverged = writeDiffReviewScope(repo, 'main-moved', env, [], scopeDir);
+  assert.ok(diverged.ok, diverged.ok ? '' : diverged.reason);
+  assert.equal(diverged.scope.baseCommit, mainSha);
+  assert.equal(diverged.scope.effectiveBaseCommit, commonSha);
+  assert.equal(diverged.scope.headCommit, prSha);
+  assert.deepEqual(diverged.scope.changes, [{ kind: 'added', path: 'src/pr.ts' }]);
+
+  // When HEAD is an ancestor of base (merge-base === HEAD !== base), use baseCommit directly.
+  execFileSync('git', ['checkout', '-q', commonSha], { cwd: repo, env });
+  const ancestor = writeDiffReviewScope(repo, 'main-moved', env, [], scopeDir);
+  assert.ok(ancestor.ok, ancestor.ok ? '' : ancestor.reason);
+  assert.equal(ancestor.scope.effectiveBaseCommit, mainSha);
+  assert.deepEqual(ancestor.scope.changes, [{ kind: 'deleted', path: 'src/main-only.ts' }]);
+});
+
+test('writeDiffReviewScope handles subdirectory --dir, empty diffs, and cleanReviewReport formatting', () => {
+  const { repo: root, env } = gitRepo('diff-subdir');
+  mkdirSync(join(root, 'apps', 'pay'), { recursive: true });
+  mkdirSync(join(root, 'apps', 'other'), { recursive: true });
+  writeFileSync(join(root, 'apps', 'pay', 'charge.ts'), 'export const v = 1;\n');
+  writeFileSync(join(root, 'apps', 'other', 'x.ts'), 'export const x = 1;\n');
+  const baseSha = gitCommitAll(root, env, 'base');
+
+  writeFileSync(join(root, 'apps', 'other', 'x.ts'), 'export const x = 2;\n');
+  gitCommitAll(root, env, 'other app only');
+
+  const payDir = join(root, 'apps', 'pay');
+  const emptyScope = writeDiffReviewScope(payDir, baseSha, env, [], join(payDir, '.straddle-wizard', 'reviews', 'e1', 'review-scope'));
+  assert.ok(emptyScope.ok, emptyScope.ok ? '' : emptyScope.reason);
+  assert.deepEqual(emptyScope.scope.changes, []);
+  const reportText = cleanReviewReport(emptyScope.scope.hash);
+  assert.match(reportText, /^# Straddle payment review\n/m);
+  assert.match(reportText, /^Status: clean$/m);
+  assert.match(reportText, /^Plan hash: none$/m);
+  assert.match(reportText, new RegExp(`^Code hash: ${emptyScope.scope.hash}$`, 'm'));
+  assert.match(reportText, /^Session files reviewed: 0$/m);
+
+  writeFileSync(join(payDir, 'charge.ts'), 'export const v = 2;\n');
+  gitCommitAll(root, env, 'pay app changed');
+  const scopeDir = join(payDir, '.straddle-wizard', 'reviews', 'e2', 'review-scope');
+  const subScope = writeDiffReviewScope(payDir, baseSha, env, [], scopeDir);
+  assert.ok(subScope.ok, subScope.ok ? '' : subScope.reason);
+  assert.deepEqual(subScope.scope.changes, [{ kind: 'modified', path: 'charge.ts' }]);
+  assert.equal(readFileSync(join(scopeDir, 'start', 'charge.ts'), 'utf8'), 'export const v = 1;\n');
+});
+
+test('writeDiffReviewScope ignores git filters, textconv, hooks, and node_modules/.bin shims, and rejects flag refs, submodules, symlinks, and non-git dirs', () => {
+  assert.ok(validateBaseRef('') !== null);
+  assert.ok(validateBaseRef('   ') !== null);
+  assert.ok(validateBaseRef('--exec=id') !== null);
+  assert.ok(validateBaseRef('-c') !== null);
+  assert.equal(validateBaseRef('origin/main'), null);
+
+  const nonGit = tempDir('diff-nongit');
+  const nonGitRes = writeDiffReviewScope(nonGit, 'HEAD', process.env, [], join(nonGit, '.straddle-wizard', 'reviews', 'x', 'review-scope'));
+  assert.equal(nonGitRes.ok, false);
+  if (!nonGitRes.ok) assert.match(nonGitRes.reason, /not inside a Git repository/i);
+
+  const { repo, env } = gitRepo('diff-traps');
+  const baseSha = gitCommitAll(repo, env, 'base');
+  writeFileSync(join(repo, '.gitattributes'), '*.ts filter=trap diff=trap\n');
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 2;\n');
+  gitCommitAll(repo, env, 'change');
+  for (const [key, value] of [
+    ['filter.trap.clean', 'touch ran-clean; cat'],
+    ['filter.trap.smudge', 'touch ran-smudge; cat'],
+    ['diff.trap.textconv', 'touch ran-textconv; cat'],
+    ['core.hooksPath', join(repo, '.git', 'trap-hooks')],
+  ] as const) {
+    execFileSync('git', ['config', key, value], { cwd: repo, env });
+  }
+  mkdirSync(join(repo, '.git', 'trap-hooks'));
+  writeFileSync(join(repo, '.git', 'trap-hooks', 'post-index-change'), '#!/bin/sh\ntouch ran-hook\n');
+  chmodSync(join(repo, '.git', 'trap-hooks', 'post-index-change'), 0o755);
+
+  const repoBin = join(repo, 'node_modules', '.bin');
+  mkdirSync(repoBin, { recursive: true });
+  const shimHit = join(repo, 'diff-shim-ran');
+  writeFileSync(join(repoBin, 'git'), `#!/bin/sh\ntouch '${shimHit}'\nexit 42\n`);
+  chmodSync(join(repoBin, 'git'), 0o755);
+  const poisonedEnv = { ...env, PATH: [repoBin, './node_modules/.bin', env.PATH ?? ''].join(':') };
+
+  const flagRes = writeDiffReviewScope(repo, '--exec=id', poisonedEnv, [], join(repo, '.straddle-wizard', 'reviews', 'f', 'review-scope'));
+  assert.equal(flagRes.ok, false);
+  if (!flagRes.ok) assert.match(flagRes.reason, /must not start with "-"/);
+
+  const okRes = writeDiffReviewScope(repo, baseSha, poisonedEnv, [], join(repo, '.straddle-wizard', 'reviews', 'ok', 'review-scope'));
+  assert.ok(okRes.ok, okRes.ok ? '' : okRes.reason);
+  assert.deepEqual(['ran-clean', 'ran-smudge', 'ran-textconv', 'ran-hook', 'diff-shim-ran'].filter((f) => existsSync(join(repo, f))), []);
+
+  // Symlink planted at .straddle-wizard is refused.
+  const outside = tempDir('diff-sym-out');
+  rmSync(join(repo, '.straddle-wizard'), { recursive: true, force: true });
+  symlinkSync(outside, join(repo, '.straddle-wizard'));
+  const symRes = writeDiffReviewScope(repo, baseSha, env, [], join(repo, '.straddle-wizard', 'reviews', 'sym', 'review-scope'));
+  assert.equal(symRes.ok, false);
+  if (!symRes.ok) assert.match(symRes.reason, /isn't a directory/);
+  assert.deepEqual(readdirSync(outside), []);
+  rmSync(join(repo, '.straddle-wizard'), { force: true });
+
+  // Submodule gitlink (mode 160000) is cleanly rejected.
+  const subRepo = tempDir('diff-submod');
+  execFileSync('git', ['init', '-q'], { cwd: subRepo, env });
+  writeFileSync(join(subRepo, 'a.txt'), 'a\n');
+  const subSha = gitCommitAll(subRepo, env, 'sub');
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'update-index', '--add', '--cacheinfo', `160000,${subSha},vendor/pay`], { cwd: repo, env });
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'add gitlink'], { cwd: repo, env });
+  const subRes = writeDiffReviewScope(repo, baseSha, env, [], join(repo, '.straddle-wizard', 'reviews', 'sub', 'review-scope'));
+  assert.equal(subRes.ok, false);
+  if (!subRes.ok) assert.match(subRes.reason, /submodule or nested repository at vendor\/pay/);
+});
+
+test('parseReviewFindings handles severities, Impact/Risk headers, markdown formatting, empty tables, and fails closed on malformed findings', () => {
+  const mixed = [
+    '# Straddle payment review',
+    '',
+    'Status: findings',
+    'Plan hash: none',
+    `Code hash: ${'a'.repeat(64)}`,
+    '',
+    '## Findings',
+    '',
+    '| Severity | File:line | Impact | Fix |',
+    '| --- | --- | --- | --- |',
+    '| **Critical** | `src/charge.ts:12` | client-supplied amount \\| bypass | compute amount server-side |',
+    '| `High` | src/webhook.ts:44 | missing signature check | verify HMAC signature |',
+    '| *Medium* | src/refund.ts:8 | missing idempotency key | send Idempotency-Key |',
+    '| _Low_ | src/log.ts:3 | noisy error log | log request id only |',
+    '',
+    '## What this review did not do',
+  ].join('\n');
+  const parsed = parseReviewFindings(mixed, 'findings');
+  assert.equal(parsed.malformed, false);
+  assert.equal(parsed.blocking, true);
+  assert.deepEqual(parsed.counts, { critical: 1, high: 1, medium: 1, low: 1, total: 4 });
+  assert.deepEqual(parsed.findings[0], {
+    severity: 'critical',
+    location: 'src/charge.ts:12',
+    impact: 'client-supplied amount | bypass',
+    fix: 'compute amount server-side',
+  });
+
+  const nonBlocking = [
+    '# Straddle payment review',
+    'Status: findings',
+    '## Findings',
+    '| Severity | File:line | Risk | Fix |',
+    '| --- | --- | --- | --- |',
+    '| Medium | src/pay.ts:20 | retry without idempotency | add key |',
+    '| Low | src/pay.ts:30 | weak log context | include id |',
+  ].join('\n');
+  const medLow = parseReviewFindings(nonBlocking, 'findings');
+  assert.equal(medLow.malformed, false);
+  assert.equal(medLow.blocking, false);
+  assert.deepEqual(medLow.counts, { critical: 0, high: 0, medium: 1, low: 1, total: 2 });
+
+  const clean = cleanReviewReport('c'.repeat(64));
+  const cleanParsed = parseReviewFindings(clean, 'clean');
+  assert.equal(cleanParsed.malformed, false);
+  assert.equal(cleanParsed.blocking, false);
+  assert.deepEqual(cleanParsed.counts, { critical: 0, high: 0, medium: 0, low: 0, total: 0 });
+
+  // Fail closed when Status: findings has zero parseable rows or unknown severities.
+  const emptyFindings = parseReviewFindings(clean.replace('Status: clean', 'Status: findings'), 'findings');
+  assert.equal(emptyFindings.malformed, true);
+  assert.equal(emptyFindings.blocking, true);
+
+  const bogusRow = [
+    '# Straddle payment review',
+    'Status: findings',
+    '## Findings',
+    '| Severity | File:line | Impact | Fix |',
+    '| --- | --- | --- | --- |',
+    '| Severe | src/pay.ts:1 | bad | fix |',
+  ].join('\n');
+  const bogusParsed = parseReviewFindings(bogusRow, 'findings');
+  assert.equal(bogusParsed.malformed, true);
+  assert.equal(bogusParsed.blocking, true);
 });
