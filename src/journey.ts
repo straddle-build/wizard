@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   PLUGIN_RELEASES, bundleLabel, cachedVersion, compareUrl, downloadRelease, editedCopy, editedDir, listReleases, loadCachedRelease, loadLocalBundle, newerOutsideRange, pickRelease,
@@ -13,7 +13,7 @@ import {
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
-import { PROVIDER_LABEL, changedFiles, discover, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot } from './discovery.ts';
+import { PROVIDER_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
@@ -28,6 +28,7 @@ import { WIZARD_VERSION } from './version.ts';
 
 export interface JourneyOptions {
   repo: string;
+  explicitDir?: boolean;
   env: NodeJS.ProcessEnv;
   io: Prompter;
   bundlePath: string | undefined;
@@ -1436,6 +1437,98 @@ function existingContractFiles(repo: string): string[] {
   return CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
 }
 
+function sanitizeOneLine(value: string): string {
+  return sanitize(value).replace(/\n+/g, ' ');
+}
+
+function formatWorkspaceStack(app: WorkspaceApp): string {
+  return app.framework !== 'unknown' ? `${app.language}, ${app.framework}` : app.language;
+}
+
+function programCommandArgs(program: ProgramName): string[] {
+  if (program === 'integration') return [];
+  if (program.startsWith('skill:')) return ['skill', 'run', program.slice('skill:'.length)];
+  return [program];
+}
+
+function resolveSubprojectDir(repo: string, appPath: string): string | null {
+  try {
+    const rootReal = realpathSync(repo);
+    let current = repo;
+    for (const seg of appPath.split('/')) {
+      current = join(current, seg);
+      const info = lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    }
+    const candidateReal = realpathSync(current);
+    if (candidateReal === rootReal || !candidateReal.startsWith(rootReal + sep)) return null;
+    return current;
+  } catch {
+    return null;
+  }
+}
+
+function scopeExcludes(exclude: readonly string[], picked: string): string[] {
+  const scoped = new Set<string>(exclude);
+  const prefix = `${picked}/`;
+  for (const raw of exclude) {
+    const normalized = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    if (normalized.startsWith(prefix)) {
+      const rest = normalized.slice(prefix.length);
+      if (rest) scoped.add(rest);
+      continue;
+    }
+    const parts = normalized.split('/');
+    if (parts.length >= 3 && parts[0] !== '**' && parts[1] !== '**' && new RegExp(globPattern(`${parts[0]}/${parts[1]}`)).test(picked)) {
+      const rest = parts.slice(2).join('/');
+      if (rest) scoped.add(rest);
+    }
+  }
+  return [...scoped];
+}
+
+async function resolveWorkspaceTarget(opts: JourneyOptions, commandArgs: readonly string[]): Promise<JourneyOptions | number> {
+  if (opts.explicitDir) return opts;
+  if (loadReceipt(opts.repo).kind !== 'none' || existingContractFiles(opts.repo).length > 0) return opts;
+  const apps = discoverWorkspaceApps(opts.repo, opts.exclude);
+  if (apps.length < 2) return opts;
+
+  const { io } = opts;
+  if (opts.yes) {
+    io.say(`Found ${apps.length} workspace apps in this repository:`);
+    for (const app of apps) io.say(`  ${sanitizeOneLine(app.path)}  ${formatWorkspaceStack(app)}`);
+    const hint = displayCommand({ bin: 'wizard', args: [...commandArgs, '--dir', sanitizeOneLine(apps[0]!.path)] });
+    io.say(`Non-interactive mode (--yes) won't guess a target app. Re-run with --dir, for example: ${hint}`);
+    return 2;
+  }
+
+  const options = apps.map((app) => {
+    const subDir = resolveSubprojectDir(opts.repo, app.path);
+    const hasSaved = subDir !== null && loadReceipt(subDir).kind === 'found';
+    const stack = formatWorkspaceStack(app);
+    return {
+      label: sanitizeOneLine(app.path),
+      value: app.path as string | null,
+      hint: hasSaved ? `${stack}, saved run` : stack,
+    };
+  });
+  const picked = await io.choose('Which workspace app should I work in?', [
+    ...options,
+    { label: 'Cancel', value: null },
+  ]);
+  io.say();
+  if (picked === null) {
+    io.say("Cancelled. I haven't saved or changed anything.");
+    return 130;
+  }
+  const subRepo = resolveSubprojectDir(opts.repo, picked);
+  if (!subRepo) {
+    io.say(sanitizeOneLine(`I can't use ${picked}: it is no longer a directory inside this repository.`));
+    return 1;
+  }
+  return { ...opts, repo: subRepo, exclude: scopeExcludes(opts.exclude, picked) };
+}
+
 function printSaved(io: Prompter, receipt: Receipt, now: Progress): void {
   io.say(io.bold(`Saved run: ${receipt.program} program, ${receipt.state}: ${receipt.stateReason}`));
   row(io, 'Updated', receipt.updatedAt);
@@ -1520,8 +1613,11 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
 }
 
 export async function resume(opts: JourneyOptions): Promise<number> {
-  const { io, repo } = opts;
   active.settled = null;
+  const target = await resolveWorkspaceTarget(opts, ['resume']);
+  if (typeof target === 'number') return target;
+  opts = target;
+  const { io, repo } = opts;
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
@@ -1540,8 +1636,11 @@ export async function resume(opts: JourneyOptions): Promise<number> {
 }
 
 export async function start(program: ProgramName, opts: JourneyOptions): Promise<number> {
-  const { io, repo } = opts;
   active.settled = null;
+  const target = await resolveWorkspaceTarget(opts, programCommandArgs(program));
+  if (typeof target === 'number') return target;
+  opts = target;
+  const { io, repo } = opts;
   const loaded = loadReceipt(repo);
   const files = program === 'integration' ? existingContractFiles(repo) : [];
   if (loaded.kind === 'found' || files.length) {

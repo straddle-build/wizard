@@ -339,7 +339,7 @@ async function skillList(): Promise<number> {
 async function journey(run: (opts: JourneyOptions) => Promise<number>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
-  const opts = { repo, env, io: io(), bundlePath, client: clientOption(), mode: modeOption(), exclude, yes: Boolean(values.yes), offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY) };
+  const opts: JourneyOptions = { repo, explicitDir: values.dir !== undefined, env, io: io(), bundlePath, client: clientOption(), mode: modeOption(), exclude, yes: Boolean(values.yes), offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY) };
   process.on('SIGINT', () => handleInterrupt(io()));
   await io().splash();
   return run(opts);
