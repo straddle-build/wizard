@@ -5,7 +5,11 @@ import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, codexMcpOff, inspectClient, installPlan, launchCommand, manualHandoff, mcpRemovePlan, removePlan, reviewCommand, runCommands } from '../src/clients.ts';
+import {
+  API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
+  codexMcpOff, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan, isClientName, isMcpClientName, isMcpOnlyClientName,
+  launchCommand, manualHandoff, mcpConfigPath, mcpRemovePlan, removePlan, reviewCommand, runCommands,
+} from '../src/clients.ts';
 import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
 import { readObservedEvents } from '../src/events.ts';
 import { ROOT, SKILLS_SOURCE, fakeClients, tempDir } from './helpers.ts';
@@ -653,4 +657,242 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
 
   // Cursor remains manual.
   assert.equal(mcpRemovePlan(inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env)).kind, 'manual');
+});
+
+test('MCP client metadata keeps guided ClientName unchanged and exposes vscode, copilot, and opencode', () => {
+  assert.deepEqual(CLIENT_NAMES, ['claude', 'codex', 'cursor']);
+  assert.deepEqual(MCP_ONLY_CLIENT_NAMES, ['vscode', 'copilot', 'opencode']);
+  assert.deepEqual(MCP_CLIENT_NAMES, ['claude', 'codex', 'cursor', 'vscode', 'copilot', 'opencode']);
+  assert.equal(MCP_CLIENT_LABEL.vscode, 'VS Code');
+  assert.equal(MCP_CLIENT_LABEL.copilot, 'GitHub Copilot CLI');
+  assert.equal(MCP_CLIENT_LABEL.opencode, 'OpenCode');
+  assert.equal(isClientName('claude'), true);
+  assert.equal(isClientName('vscode'), false);
+  assert.equal(isMcpOnlyClientName('vscode'), true);
+  assert.equal(isMcpOnlyClientName('claude'), false);
+  assert.equal(isMcpClientName('opencode'), true);
+  assert.equal(isMcpClientName('unknown'), false);
+});
+
+test('mcpConfigPath resolves platform defaults and environment overrides for vscode, copilot, and opencode', () => {
+  assert.equal(
+    mcpConfigPath('vscode', { HOME: '/home/dev', VSCODE_USER_DATA_DIR: '/custom/code-data' }, 'linux'),
+    '/custom/code-data/User/mcp.json',
+  );
+  assert.equal(
+    mcpConfigPath('vscode', { HOME: '/Users/dev' }, 'darwin'),
+    '/Users/dev/Library/Application Support/Code/User/mcp.json',
+  );
+  assert.equal(
+    mcpConfigPath('vscode', { USERPROFILE: 'C:\\Users\\dev', APPDATA: 'C:\\Users\\dev\\AppData\\Roaming' }, 'win32'),
+    'C:\\Users\\dev\\AppData\\Roaming\\Code\\User\\mcp.json',
+  );
+  assert.equal(
+    mcpConfigPath('vscode', { USERPROFILE: 'C:\\Users\\dev' }, 'win32'),
+    'C:\\Users\\dev\\AppData\\Roaming\\Code\\User\\mcp.json',
+  );
+  assert.equal(
+    mcpConfigPath('vscode', { HOME: '/home/dev', XDG_CONFIG_HOME: '/home/dev/.xdg' }, 'linux'),
+    '/home/dev/.xdg/Code/User/mcp.json',
+  );
+  assert.equal(
+    mcpConfigPath('vscode', { HOME: '/home/dev' }, 'linux'),
+    '/home/dev/.config/Code/User/mcp.json',
+  );
+
+  assert.equal(
+    mcpConfigPath('copilot', { HOME: '/home/dev', COPILOT_HOME: '/custom/copilot' }, 'linux'),
+    '/custom/copilot/mcp-config.json',
+  );
+  assert.equal(
+    mcpConfigPath('copilot', { HOME: '/home/dev' }, 'linux'),
+    '/home/dev/.copilot/mcp-config.json',
+  );
+
+  assert.equal(
+    mcpConfigPath('opencode', { HOME: '/home/dev', OPENCODE_CONFIG: '/custom/opencode.json' }, 'linux'),
+    '/custom/opencode.json',
+  );
+  assert.equal(
+    mcpConfigPath('opencode', { HOME: '/home/dev', XDG_CONFIG_HOME: '/home/dev/.xdg' }, 'linux'),
+    '/home/dev/.xdg/opencode/opencode.json',
+  );
+  assert.equal(
+    mcpConfigPath('opencode', { HOME: '/home/dev' }, 'linux'),
+    '/home/dev/.config/opencode/opencode.json',
+  );
+});
+
+test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V1 & V2, corrupt/JSONC files, and symlinks without leaking secrets', () => {
+  const secret = 'sk_sandbox_secret_must_not_leak';
+  const dir = tempDir('mcp-extra-inspect');
+  const binDir = join(dir, 'bin');
+  const home = join(dir, 'home');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(binDir, 'code'), '#!/bin/sh\nprintf "1.99.3\\n17baf841131aa23349f217ca7c570c76ee87b957\\nx64\\n"\n');
+  writeFileSync(join(binDir, 'copilot'), '#!/bin/sh\necho "GitHub Copilot CLI 0.0.412"\n');
+  writeFileSync(join(binDir, 'opencode'), '#!/bin/sh\necho "opencode 0.2.15"\n');
+  chmodSync(join(binDir, 'code'), 0o755);
+  chmodSync(join(binDir, 'copilot'), 0o755);
+  chmodSync(join(binDir, 'opencode'), 0o755);
+
+  const envWithBins: NodeJS.ProcessEnv = {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    COPILOT_HOME: join(home, '.copilot'),
+    PATH: [binDir, '/usr/bin', '/bin'].join(':'),
+    STRADDLE_API_KEY: secret,
+  };
+  const envNoBins: NodeJS.ProcessEnv = {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    COPILOT_HOME: join(home, '.copilot'),
+    PATH: '',
+    STRADDLE_API_KEY: secret,
+  };
+
+  // Absent files report missing servers cleanly and parse optional CLI version.
+  const vscodeAbsent = inspectMcpClient('vscode', envWithBins, null, 'linux');
+  assert.equal(vscodeAbsent.version, '1.99.3');
+  assert.equal(vscodeAbsent.apiMcp, 'not registered');
+  assert.equal(vscodeAbsent.docsMcp, 'not registered');
+  assert.deepEqual(vscodeAbsent.mcpServers, {
+    state: 'known',
+    servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } },
+  });
+  assert.equal(JSON.stringify(vscodeAbsent).includes(secret), false);
+
+  const copilotAbsent = inspectMcpClient('copilot', envWithBins, null, 'linux');
+  assert.equal(copilotAbsent.version, '0.0.412');
+  const opencodeAbsent = inspectMcpClient('opencode', envWithBins, null, 'linux');
+  assert.equal(opencodeAbsent.version, '0.2.15');
+
+  // VS Code owned servers work even without `code` on PATH.
+  const vscodePath = mcpConfigPath('vscode', envNoBins, 'linux');
+  mkdirSync(dirname(vscodePath), { recursive: true });
+  writeFileSync(vscodePath, JSON.stringify({
+    servers: {
+      'straddle-api': { type: 'http', url: 'HTTPS://MCP.STRADDLE.COM:443/mcp/', headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
+    },
+  }));
+  const vscodeOwned = inspectExtraMcpClient('vscode', envNoBins, 'linux');
+  assert.equal(vscodeOwned.version, null);
+  assert.deepEqual(vscodeOwned.mcpServers, {
+    state: 'known',
+    servers: {
+      'straddle-api': { state: 'owned', url: 'HTTPS://MCP.STRADDLE.COM:443/mcp/' },
+      'straddle-docs': { state: 'owned', url: DOCS_MCP_URL },
+    },
+  });
+  assert.equal(vscodeOwned.apiMcp, `straddle-api in ${vscodePath}`);
+  assert.equal(vscodeOwned.docsMcp, `straddle-docs in ${vscodePath}`);
+  assert.equal(JSON.stringify(vscodeOwned).includes(secret), false);
+
+  // Copilot mixed owned + foreign.
+  const copilotPath = mcpConfigPath('copilot', envNoBins, 'linux');
+  mkdirSync(dirname(copilotPath), { recursive: true });
+  writeFileSync(copilotPath, JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'http', url: 'https://proxy.example.com/mcp', headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' }, tools: ['*'] },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL, tools: ['*'] },
+    },
+  }));
+  const copilotMixed = inspectExtraMcpClient('copilot', envNoBins, 'linux');
+  assert.deepEqual(copilotMixed.mcpServers, {
+    state: 'known',
+    servers: {
+      'straddle-api': { state: 'foreign', url: 'https://proxy.example.com/mcp' },
+      'straddle-docs': { state: 'owned', url: DOCS_MCP_URL },
+    },
+  });
+  assert.equal(copilotMixed.apiMcp, `straddle-api points to https://proxy.example.com/mcp in ${copilotPath}`);
+  assert.equal(copilotMixed.docsMcp, `straddle-docs in ${copilotPath}`);
+
+  // OpenCode V2 (`mcp.servers`) and V1 (`mcp`) layouts.
+  const opencodePath = mcpConfigPath('opencode', envNoBins, 'linux');
+  mkdirSync(dirname(opencodePath), { recursive: true });
+  writeFileSync(opencodePath, JSON.stringify({
+    mcp: {
+      servers: {
+        'straddle-api': { type: 'remote', url: API_MCP_URL, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+        'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
+      },
+    },
+  }));
+  const ocV2 = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+  assert.deepEqual(ocV2.mcpServers, {
+    state: 'known',
+    servers: {
+      'straddle-api': { state: 'owned', url: API_MCP_URL },
+      'straddle-docs': { state: 'owned', url: DOCS_MCP_URL },
+    },
+  });
+
+  writeFileSync(opencodePath, JSON.stringify({
+    mcp: {
+      'straddle-api': { type: 'remote', url: API_MCP_URL, oauth: false },
+      'other-tool': { type: 'local', command: ['npx', 'other-mcp'] },
+    },
+  }));
+  const ocV1 = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+  assert.deepEqual(ocV1.mcpServers, {
+    state: 'known',
+    servers: {
+      'straddle-api': { state: 'owned', url: API_MCP_URL },
+      'straddle-docs': { state: 'missing' },
+    },
+  });
+
+  // Foreign entries: spoofed hosts, wrong port/scheme/path/query/fragment/userinfo, swapped URLs, stdio & OpenCode local array command.
+  for (const badEntry of [
+    { type: 'remote', url: 'https://mcp.straddle.com.evil.test/mcp' },
+    { type: 'remote', url: 'http://mcp.straddle.com/mcp' },
+    { type: 'remote', url: 'https://mcp.straddle.com:8443/mcp' },
+    { type: 'remote', url: 'https://mcp.straddle.com/mcp/extra' },
+    { type: 'remote', url: 'https://mcp.straddle.com/mcp?env=custom' },
+    { type: 'remote', url: 'https://mcp.straddle.com/mcp#frag' },
+    { type: 'remote', url: 'https://user:pass@mcp.straddle.com/mcp' },
+    { type: 'remote', url: DOCS_MCP_URL },
+    { type: 'stdio', command: 'node', args: ['proxy.js'], url: API_MCP_URL },
+    { type: 'local', command: ['node', 'x.js'], url: API_MCP_URL },
+    { command: ['node', 'x.js'], url: API_MCP_URL },
+    { type: 'local', url: API_MCP_URL },
+    'not-an-object',
+  ]) {
+    writeFileSync(opencodePath, JSON.stringify({ mcp: { servers: { 'straddle-api': badEntry } } }));
+    const inspected = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+    assert.equal(inspected.mcpServers.state, 'known', JSON.stringify(badEntry));
+    if (inspected.mcpServers.state === 'known') {
+      assert.equal(inspected.mcpServers.servers['straddle-api'].state, 'foreign', JSON.stringify(badEntry));
+    }
+  }
+
+  // Corrupt JSON, JSONC comments, non-object JSON roots, bad container shapes, and ambiguous OpenCode layouts fail closed to unverified.
+  for (const raw of [
+    '{broken',
+    '{\n  // JSONC comment\n  "mcp": { "servers": {} }\n}\n',
+    '[]',
+    'null',
+    '"str"',
+    JSON.stringify({ mcp: ['bad'] }),
+    JSON.stringify({ mcp: { servers: ['bad'] } }),
+    JSON.stringify({ mcp: { servers: {}, 'straddle-api': { type: 'remote', url: API_MCP_URL } } }),
+  ]) {
+    writeFileSync(opencodePath, raw);
+    const inspected = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+    assert.equal(inspected.mcpServers.state, 'unverified', raw);
+    assert.match(inspected.apiMcp, /^unverified \(/);
+  }
+
+  // Symlinked config file fails closed to unverified.
+  const realTarget = join(dir, 'real-mcp.json');
+  writeFileSync(realTarget, JSON.stringify({ servers: { 'straddle-api': { type: 'http', url: API_MCP_URL } } }));
+  const linkPath = join(dir, 'link-dir', 'User', 'mcp.json');
+  mkdirSync(dirname(linkPath), { recursive: true });
+  symlinkSync(realTarget, linkPath);
+  const linkState = inspectExtraMcpClient('vscode', { ...envNoBins, VSCODE_USER_DATA_DIR: join(dir, 'link-dir') }, 'linux');
+  assert.equal(linkState.mcpServers.state, 'unverified');
+  assert.match(linkState.apiMcp, /symlink/);
 });
