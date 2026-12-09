@@ -169,7 +169,7 @@ function privacySourceNote(facts: RepoFacts): string[] {
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName): void {
   const skills = programSkills(program, facts.providers);
   const rows: [string, string][] = [
-    ['Directory', facts.root],
+    ['Directory', sanitizeOneLine(facts.root)],
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
     ['Straddle SDK', facts.straddleSdk ? `${facts.straddleSdk.package} ${facts.straddleSdk.version} (declared in ${facts.straddleSdk.manifest})`.trim() : 'none declared'],
@@ -906,7 +906,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     // Manual: the developer starts the reviewer, a new session with this review's own read-only settings file. Only
     // that file carries the Wizard's hooks, so the session that started from it after this point is the review's.
     writeSettings();
-    io.say(`  Test is done. Run this in a new terminal in ${repo}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
+    io.say(`  Test is done. Run this in a new terminal in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
     io.say(sanitize(`    ${displayCommand(command)}`));
     io.say('  Come back here when it ends.');
     receipt.sessions.push(session);
@@ -1291,7 +1291,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
     ['Reason', receipt.stateReason],
-    ['Repository', receipt.repo],
+    ['Repository', sanitizeOneLine(receipt.repo)],
     ...receipt.client ? [['Agent', `${CLIENT_LABEL[receipt.client]}, plugin ${receipt.pluginLoad === 'session' ? 'loaded into the session with --plugin-dir (not installed)' : receipt.pluginLoad ?? 'not ready'}`] as [string, string]] : [],
     ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
     ['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`],
@@ -1470,18 +1470,17 @@ function resolveSubprojectDir(repo: string, appPath: string): string | null {
 
 function scopeExcludes(exclude: readonly string[], picked: string): string[] {
   const scoped = new Set<string>(exclude);
-  const prefix = `${picked}/`;
   for (const raw of exclude) {
     const normalized = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
-    if (normalized.startsWith(prefix)) {
-      const rest = normalized.slice(prefix.length);
-      if (rest) scoped.add(rest);
-      continue;
-    }
-    const parts = normalized.split('/');
-    if (parts.length >= 3 && parts[0] !== '**' && parts[1] !== '**' && new RegExp(globPattern(`${parts[0]}/${parts[1]}`)).test(picked)) {
-      const rest = parts.slice(2).join('/');
-      if (rest) scoped.add(rest);
+    // The app boundary can land at a slash or inside a globstar. In the latter
+    // case the same ** can still consume more of the path below the app.
+    for (const { 0: token, index } of normalized.matchAll(/\*\*|\//g)) {
+      const globstar = token === '**';
+      if (!globstar && normalized.endsWith('**', index)) continue;
+      const head = normalized.slice(0, globstar ? index + 2 : index);
+      if (new RegExp(globPattern(head)).test(picked)) {
+        scoped.add(normalized.slice(globstar ? index : index + 1));
+      }
     }
   }
   return [...scoped];
@@ -1497,8 +1496,14 @@ async function resolveWorkspaceTarget(opts: JourneyOptions, commandArgs: readonl
   if (opts.yes) {
     io.say(`Found ${apps.length} workspace apps in this repository:`);
     for (const app of apps) io.say(`  ${sanitizeOneLine(app.path)}  ${formatWorkspaceStack(app)}`);
-    const hint = displayCommand({ bin: 'wizard', args: [...commandArgs, '--dir', sanitizeOneLine(apps[0]!.path)] });
-    io.say(`Non-interactive mode (--yes) won't guess a target app. Re-run with --dir, for example: ${hint}`);
+    const example = apps.find((app) => app.path === sanitizeOneLine(app.path));
+    let hint = 'Re-run with --dir and make any --exclude paths relative to that app.';
+    if (example && opts.exclude.every((glob) => glob === sanitizeOneLine(glob))) {
+      const excludes = scopeExcludes(opts.exclude, example.path).flatMap((glob) => ['--exclude', glob]);
+      const command = displayCommand({ bin: 'wizard', args: [...commandArgs, '--dir', example.path, ...excludes] });
+      hint = `Re-run with --dir, for example: ${command}`;
+    }
+    io.say(`Non-interactive mode (--yes) won't guess a target app. ${hint}`);
     return 2;
   }
 

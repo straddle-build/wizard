@@ -1,7 +1,7 @@
 // Terminal screens in the Straddle CLI's human-mode look (straddle-cli internal/cli/detail_card_render.go): hand-drawn
 // boxes, bold labels and headers. Color goes on after the plain width is measured, so a box is the same width with or
 // without it. Only a TTY gets these; a pipe gets the plain lines.
-import { stripVTControlCharacters } from 'node:util';
+import stripAnsi from 'strip-ansi';
 
 export interface Look { width: number; color: boolean }
 
@@ -19,7 +19,7 @@ export const paint = (look: Look, style: Style, s: string): string => {
 // Text from a repo file, safe to draw: line endings normalized, tabs as spaces, and escape sequences and every other
 // control character dropped, so a report can't retitle the terminal, write the clipboard or move the cursor.
 export function sanitize(text: string): string {
-  return stripVTControlCharacters(text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ')).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+  return stripAnsi(text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ')).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
 }
 
 // Width is measured per grapheme cluster, so a ZWJ family, a skin-toned emoji or a flag is one glyph. A cluster takes
@@ -36,7 +36,7 @@ const ASCII = /^[ -~]*$/;
 
 // The visible width of s in terminal cells, ignoring SGR codes.
 export function cells(s: string): number {
-  const plain = stripVTControlCharacters(s);
+  const plain = stripAnsi(s);
   if (ASCII.test(plain)) return plain.length;
   let n = 0;
   for (const { segment } of GRAPHEMES.segment(plain)) n += graphemeCells(segment);
@@ -125,7 +125,7 @@ export function wrap(text: string, w: number, look: Look): string[] {
   let used = 0;
   for (let { s, w: ww } of words(text, look)) {
     if (ww > w) {
-      const pieces = breakWord(stripVTControlCharacters(s), w, look.width);
+      const pieces = breakWord(stripAnsi(s), w, look.width);
       if (used) lines.push(line);
       for (const piece of pieces.slice(0, -1)) lines.push(piece);
       [line, used, s, ww] = ['', 0, pieces.at(-1)!, cells(pieces.at(-1)!)];
@@ -196,7 +196,7 @@ export function card(look: Look, title: string, rows: readonly (string | readonl
 export function table(look: Look, headers: readonly string[], rows: readonly (readonly string[])[]): string {
   const longestWord = (texts: readonly string[]) => maxOf(texts.flatMap((s) => words(s, look).map((w) => w.w)), 1);
   const widestGlyph = (texts: readonly string[]) => maxOf(texts.map((s) => {
-    const plain = stripVTControlCharacters(s);
+    const plain = stripAnsi(s);
     return ASCII.test(plain) ? 1 : maxOf([...GRAPHEMES.segment(plain)].map((g) => graphemeCells(g.segment)), 0);
   }), 1);
   const column = (i: number) => [headers[i]!, ...rows.map((r) => r[i] ?? '')];

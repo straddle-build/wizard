@@ -2593,6 +2593,43 @@ test('monorepo --exclude globs filter apps from the picker and keep protecting s
   assert.match(r.stdout, /Skipped without opening:.*vault\/stripe-key\.ts \(configured sensitive path\)/);
 });
 
+test('workspace selection keeps wildcard exclusions scoped to the matching app', async () => {
+  const repo = multiAppMonorepo('picker-wildcards');
+  const source = "import Stripe from 'stripe';\nstripe.paymentIntents.create({});\n";
+  writeFiles(repo, {
+    'apps/web/vault/pay.ts': source,
+    'apps/web/nested/private/pay.ts': 'export {};',
+    'apps/web/private/pay.ts': 'export {};',
+    'apps/web/secret/pay.ts': 'export {};',
+    'apps/web/billing-data/vault/pay.ts': 'export {};',
+  });
+  const cases: [string, string][] = [
+    ['apps/*/vault/**', 'vault/pay.ts'],
+    ['apps/**/vault/**', 'vault/pay.ts'],
+    ['apps/**/private/**', 'nested/private/pay.ts'],
+    ['**/web/private/**', 'private/pay.ts'],
+    ['**/apps/web/private/**', 'private/pay.ts'],
+    ['apps/w**-data/vault/**', 'billing-data/vault/pay.ts'],
+  ];
+  for (const [glob, path] of cases) {
+    const r = await runWizard(['--exclude', glob], { cwd: repo, input: ['1', '4', '5'] });
+    assert.equal(r.code, 130, r.stdout + r.stderr);
+    const skipped = r.stdout.split('\n').find((line) => line.includes('Skipped without opening:'));
+    assert.ok(skipped?.includes(`${path} (configured sensitive path)`), `${glob}: ${skipped}`);
+  }
+
+  const sibling = await runWizard(['--exclude', 'services/**/vault/**', '--exclude', '**/web/secret/**'], {
+    cwd: repo, input: ['1', '4', '5'],
+  });
+  assert.equal(sibling.code, 130, sibling.stdout + sibling.stderr);
+  assert.match(sibling.stdout, /Provider code[^\n]+vault\/pay\.ts/);
+  assert.match(sibling.stdout, /Skipped without opening:[^\n]+secret \(credential or CLI configuration\)/);
+
+  const hint = await runWizard(['--yes', '--exclude', 'apps/*/vault/**'], { cwd: repo });
+  assert.equal(hint.code, 2);
+  assert.ok(hint.stdout.includes("wizard --dir apps/web --exclude 'apps/*/vault/**' --exclude 'vault/**'"));
+});
+
 test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints, and rejects symlink escapes', async () => {
   const outside = tempDir('picker-symlink-outside');
   writeFiles(outside, {
@@ -2610,15 +2647,16 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   assert.equal(yesRun.code, 2);
   assert.doesNotMatch(yesRun.stdout, /\x1b|\x07/);
   assert.doesNotMatch(yesRun.stdout, /apps\/linked/);
-  assert.ok(yesRun.stdout.includes('apps/bad'), yesRun.stdout);
+  assert.match(yesRun.stdout, /apps\/badapp +JavaScript, Express/);
   assert.ok(yesRun.stdout.includes('apps/my web'), yesRun.stdout);
-  assert.ok(yesRun.stdout.includes('wizard --dir apps/bad'), yesRun.stdout);
+  assert.ok(yesRun.stdout.includes("wizard --dir 'apps/my web'"), yesRun.stdout);
 
-  const interactiveHostile = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['3'] });
+  const interactiveHostile = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['1', '4'] });
   assert.equal(interactiveHostile.code, 130);
   assert.doesNotMatch(interactiveHostile.stdout, /\x1b|\x07/);
   assert.doesNotMatch(interactiveHostile.stdout, /apps\/linked/);
-  assert.match(interactiveHostile.stdout, /1\) apps\/bad\s+JavaScript, Express/);
+  assert.match(interactiveHostile.stdout, /1\) apps\/badapp +JavaScript, Express/);
+  assert.match(interactiveHostile.stdout, /Directory +[^\n]*\/apps\/badapp\n/);
   assert.match(interactiveHostile.stdout, /2\) apps\/my web\s+JavaScript, Next\.js/);
   // Spaces as the first sorted app verify clean shell quoting in the --dir hint.
   const spaced = tempDir('picker-spaces');
