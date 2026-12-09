@@ -10,6 +10,7 @@ import { globPattern } from './discovery.ts';
 import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
+import { redact } from './log.ts';
 import { WIZARD_DIR } from './receipt.ts';
 import { sanitize } from './tui.ts';
 // The payment review (skills wizard-program.md, "Payment review"). The skill and its session-state script come from
@@ -389,7 +390,7 @@ export interface DiffReviewScope {
   headCommit: string;
   hash: string;
   changes: DiffChange[];
-  keptPaths: string[];
+  headEntries: KeptTreeEntry[];
   scopeDir: string;
 }
 
@@ -522,7 +523,7 @@ export function writeDiffReviewScope(
         headCommit,
         hash: headTree.hash,
         changes,
-        keptPaths: headTree.entries.map((e) => e.rel),
+        headEntries: headTree.entries,
         scopeDir: dir,
       },
     };
@@ -768,12 +769,13 @@ function hasSymlinkParent(repo: string, rel: string): boolean {
 
 function worktreeDigest(
   repo: string,
-  keptPaths: readonly string[],
+  headEntries: ReadonlyMap<string, KeptTreeEntry>,
+  deleted: ReadonlySet<string>,
   excludeMatchers: readonly RegExp[],
   env: NodeJS.ProcessEnv,
 ): { ok: true; digest: string } | { ok: false; reason: string } {
   try {
-    const paths = new Set<string>(keptPaths);
+    const paths = new Set([...headEntries.keys(), ...deleted]);
     const rawUntracked = gitRaw(repo, ['ls-files', '-z', '--others', '--exclude-standard'], env);
     for (let start = 0; start < rawUntracked.length;) {
       const end = rawUntracked.indexOf(0, start);
@@ -787,7 +789,10 @@ function worktreeDigest(
     const hasher = createHash('sha256');
     const chunk = Buffer.allocUnsafe(64 * 1024);
     for (const rel of sorted) {
+      const entry = headEntries.get(rel);
+      const mismatch = { ok: false as const, reason: `${rel} differs from HEAD; commit or stash changes before reviewing` };
       if (hasSymlinkParent(repo, rel)) {
+        if (entry) return mismatch;
         hasher.update(`symlink-parent\0${rel}\0`);
         continue;
       }
@@ -796,33 +801,42 @@ function worktreeDigest(
       try {
         info = lstatSync(abs);
       } catch (error) {
-        if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        if (['ENOENT', 'ENOTDIR'].includes(String(field(error, 'code')))) {
+          if (entry) return mismatch;
           hasher.update(`absent\0${rel}\0`);
           continue;
         }
         return { ok: false, reason: failure(error) };
       }
+      if (deleted.has(rel) && !info.isDirectory()) return mismatch;
       if (info.isSymbolicLink()) {
-        hasher.update(`link\0${rel}\0${readlinkSync(abs)}\0`);
+        const target = readlinkSync(abs, { encoding: 'buffer' });
+        const hash = createHash(entry?.sha.length === 40 ? 'sha1' : 'sha256').update(`blob ${target.length}\0`).update(target).digest('hex');
+        if (entry && (entry.mode !== '120000' || entry.sha !== hash)) return mismatch;
+        hasher.update(`link\0${rel}\0${hash}\0`);
       } else if (info.isFile()) {
         const fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         try {
           const fdStat = fstatSync(fd);
           if (!fdStat.isFile()) {
+            if (entry) return mismatch;
             hasher.update(`other\0${fdStat.mode}\0${rel}\0`);
             continue;
           }
-          const fileHash = createHash('sha256');
+          const fileHash = createHash(entry?.sha.length === 40 ? 'sha1' : 'sha256').update(`blob ${fdStat.size}\0`);
           for (;;) {
             const n = readSync(fd, chunk, 0, chunk.length, null);
             if (n === 0) break;
             fileHash.update(chunk.subarray(0, n));
           }
-          hasher.update(`file\0${fdStat.mode}\0${rel}\0${fileHash.digest('hex')}\0`);
+          const hash = fileHash.digest('hex');
+          if (entry && (entry.sha !== hash || entry.mode !== ((fdStat.mode & 0o100) ? '100755' : '100644'))) return mismatch;
+          hasher.update(`file\0${fdStat.mode}\0${rel}\0${hash}\0`);
         } finally {
           closeSync(fd);
         }
       } else {
+        if (entry) return mismatch;
         hasher.update(`other\0${info.mode}\0${rel}\0`);
       }
     }
@@ -852,8 +866,8 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
     return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelled: false, stdout: '', stderr: '' });
   }
   let cancelled = false;
-  let stdout = '';
-  let stderr = '';
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
   let stdoutBytes = 0;
   let stderrBytes = 0;
   if (capture && child.stdout) {
@@ -862,7 +876,7 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
       if (remaining <= 0) return;
       const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
       stdoutBytes += slice.length;
-      stdout += slice.toString('utf8');
+      stdout.push(slice);
     });
   }
   if (capture && child.stderr) {
@@ -871,7 +885,7 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
       if (remaining <= 0) return;
       const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
       stderrBytes += slice.length;
-      stderr += slice.toString('utf8');
+      stderr.push(slice);
     });
   }
   const signalTree = (signal: NodeJS.Signals) => {
@@ -920,11 +934,11 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
   };
   child.on('error', (error) => {
     cleanup();
-    resolve({ code: null, signal: null, error: error.message, cancelled, stdout, stderr });
+    resolve({ code: null, signal: null, error: error.message, cancelled, stdout: '', stderr: '' });
   });
   child.on('close', (code, signal) => {
     cleanup();
-    resolve({ code, signal, error: null, cancelled: cancelled || signal === 'SIGINT', stdout, stderr });
+    resolve({ code, signal, error: null, cancelled: cancelled || signal === 'SIGINT', stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
   });
   return promise;
 }
@@ -958,10 +972,32 @@ export function reviewErrorResult(
 }
 
 export async function runStandaloneReview(opts: StandaloneReviewOptions): Promise<StandaloneReviewResult> {
-  const { repo, baseRef, exclude, env, ci, json } = opts;
+  const { repo, baseRef, ci } = opts;
   const reviewId = randomUUID();
   const relativeScope = `${WIZARD_DIR}/reviews/${reviewId}/review-scope`;
   const reviewDir = join(repo, WIZARD_DIR, 'reviews', reviewId);
+  const errorResult = (reason: string) => reviewErrorResult({ repo, baseRef, ci, client: opts.client }, reason);
+  try {
+    const problem = ensureRealDir(repo, [WIZARD_DIR, 'reviews']);
+    if (problem) return errorResult(problem);
+    try {
+      writeFileSync(join(repo, WIZARD_DIR, 'reviews', '.gitignore'), '*\n', { flag: 'wx' });
+    } catch (error) {
+      if (field(error, 'code') !== 'EEXIST') throw error;
+    }
+    mkdirSync(reviewDir, { mode: 0o700 });
+    try {
+      return await runScopedReview(opts, reviewDir, relativeScope);
+    } finally {
+      rmSync(reviewDir, { recursive: true, force: true });
+    }
+  } catch (error) {
+    return errorResult(failure(error));
+  }
+}
+
+async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string, relativeScope: string): Promise<StandaloneReviewResult> {
+  const { repo, baseRef, exclude, env, ci, json } = opts;
   const scopeDir = join(repo, relativeScope);
 
   const scoped = writeDiffReviewScope(repo, baseRef, env, exclude, scopeDir);
@@ -1028,8 +1064,9 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
   }
 
   const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
-  const trackedAndChanged = [...new Set([...scope.keptPaths, ...scope.changes.map((c) => c.path)])];
-  const beforeWorktree = worktreeDigest(repo, trackedAndChanged, excludeMatchers, env);
+  const headEntries = new Map(scope.headEntries.map((entry) => [entry.rel, entry]));
+  const deleted = new Set(scope.changes.filter((c) => c.kind === 'deleted').map((c) => c.path));
+  const beforeWorktree = worktreeDigest(repo, headEntries, deleted, excludeMatchers, env);
   if (!beforeWorktree.ok) {
     return reviewErrorResult({ repo, baseRef, ci, client }, beforeWorktree.reason, scope);
   }
@@ -1043,7 +1080,7 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
     pluginDir: bundle.path,
     line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${relativeScope}`,
     codexConfig: mcp.config,
-    nonInteractive: ci,
+    nonInteractive: ci || json,
   });
   if (!command) {
     return reviewErrorResult({ repo, baseRef, ci, client }, `the payment review runs in Claude Code or Codex, not ${label}`, scope);
@@ -1069,6 +1106,10 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
   if (exit.error) {
     return reviewErrorResult({ repo, baseRef, ci, client }, `${label} couldn't start: ${exit.error}`, scope);
   }
+  if (exit.code !== 0) {
+    const detail = redact(sanitize(exit.stderr)).trim().split('\n').slice(-5).join('\n').slice(-1000);
+    return reviewErrorResult({ repo, baseRef, ci, client, status: 'incomplete' }, `${label} exited ${exit.signal ?? exit.code}${detail ? `: ${detail}` : ''}`, scope);
+  }
 
   const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= startedAt);
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
@@ -1083,7 +1124,7 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
   }
 
   const afterTree = diffHeadTreeHash(repo, exclude, env);
-  const afterWorktree = worktreeDigest(repo, trackedAndChanged, excludeMatchers, env);
+  const afterWorktree = worktreeDigest(repo, headEntries, deleted, excludeMatchers, env);
   if (
     !afterTree.ok
     || afterTree.headCommit !== scope.headCommit

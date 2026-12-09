@@ -723,6 +723,18 @@ test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallbac
 
   // 2) Report hash mismatch fails closed without replacing report.
   const priorReport = readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8');
+  const failedEnv = makeShim(`process.stderr.write('Auth expired: sk_private123'); process.exitCode = 17;`);
+  const options = { repo, baseRef: baseSha, exclude: [], ci: true, json: true, client: 'claude' as const, bundle: check.bundle };
+  const failed = await runStandaloneReview({ ...options, env: failedEnv });
+  assert.equal(failed.exitCode, 1);
+  assert.match(failed.reason ?? '', /17.*Auth expired: \[redacted\]/s);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+  writeFileSync(join(repo, 'src', 'charge.ts'), 'uncommitted change');
+  const dirty = await runStandaloneReview({ ...options, env: medEnv });
+  assert.equal(dirty.exitCode, 1);
+  assert.match(dirty.reason ?? '', /commit or stash/);
+  assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+  writeFileSync(join(repo, 'src', 'charge.ts'), 'export const charge = (amt: number) => amt;\n');
   const badHashEnv = makeShim(`process.stdout.write(${JSON.stringify(reportWithHash('f'.repeat(64), 'clean', []))} + "\\n");`);
   const badHashRes = await runStandaloneReview({ repo, baseRef: baseSha, exclude: [], env: badHashEnv, ci: true, json: true, client: 'claude', bundle: check.bundle });
   assert.equal(badHashRes.ok, false);
@@ -772,4 +784,23 @@ test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallbac
   assert.equal(codexRes.ok, false);
   assert.equal(codexRes.exitCode, 1);
   assert.match(codexRes.reason ?? '', /Codex couldn't list its MCP servers/);
+
+  const home = tempDir('codex-standalone');
+  const session = '01a0ee00-0000-7000-8000-000000000967';
+  const sessions = join(home, 'sessions', '2026', '10', '04');
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(badCodexDir, 'codex'), `#!/usr/bin/env node
+if (process.argv.includes('list')) { console.log('[]'); process.exit(0); }
+if (process.argv[2] !== 'exec') process.exit(2);
+const timestamp = new Date().toISOString();
+const payload = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ${JSON.stringify(reportWithHash(tree.hash, 'clean', []))} }] };
+require('node:fs').writeFileSync(${JSON.stringify(join(sessions, `rollout-2026-10-04T01-00-00-${session}.jsonl`))}, [
+  { timestamp, type: 'session_meta', payload: { id: '${session}', cwd: process.cwd(), timestamp } },
+  { timestamp, type: 'response_item', payload },
+].map(x => JSON.stringify(x)).join('\\n') + '\\n');
+`);
+  const codex = await runStandaloneReview({ ...options, env: { ...badCodexEnv, CODEX_HOME: home }, ci: false, client: 'codex' });
+  assert.equal(codex.exitCode, 0, codex.reason);
+  assert.equal(codex.status, 'clean');
+  assert.equal(codex.client, 'codex');
 });

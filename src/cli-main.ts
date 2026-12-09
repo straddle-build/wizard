@@ -93,7 +93,7 @@ const say = (line = '') => process.stdout.write(`${line}\n`);
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
 if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
-const isReviewPositional = positionals[0] === 'review' && positionals[1] === undefined;
+const isReviewPositional = positionals[0] === 'review';
 const failOrReviewJson = (message: string, code = 2): never => {
   if (isReviewPositional && values.json) {
     emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: values.base ?? '', ci: Boolean(values.ci), exitCode: code }, message));
@@ -366,6 +366,7 @@ async function review(): Promise<number> {
 
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
+  if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
   const isReview = command === 'review' && sub === undefined;
@@ -391,4 +392,4 @@ async function main(): Promise<number> {
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
 }
-process.exit(await main());
+process.exitCode = await main();

@@ -84,17 +84,21 @@ test('wizard review --base <ref> runs isolated MCP-disabled review with clean, a
 
   // Add a payment file change.
   commitChange(repo, { ...process.env, ...env }, 'src/checkout.ts', 'export const amount = req.body.amount;\n', 'add checkout');
+  const excluded = await runWizard(['review', '--base', baseSha, '--json', '--exclude', 'src/checkout.ts'], { cwd: repo, claude, env });
+  assert.equal(excluded.code, 0);
+  assert.deepEqual(JSON.parse(excluded.stdout).changedFiles, []);
+  assert.equal(claude.calls().length, 0);
   const tree = diffHeadTreeHash(repo, [], { ...process.env, ...env });
   assert.ok(tree.ok);
 
-  // 2) Clean review via --ci --json -> exits 0, passes -p and read-only MCP-disabled flags.
+  // JSON alone also needs a headless agent: its stdin is closed.
   claude.sessions({
     'straddle-payment-review': {
       steps: ['01-scope', '02-review', '03-report'],
       text: makeReportText(tree.hash, 'clean', []),
     },
   });
-  const cleanRes = await runWizard(['review', '--base', baseSha, '--ci', '--json'], { cwd: repo, claude, env });
+  const cleanRes = await runWizard(['review', '--base', baseSha, '--json'], { cwd: repo, claude, env });
   assert.equal(cleanRes.code, 0, cleanRes.stderr);
   const cleanJson = JSON.parse(cleanRes.stdout);
   assert.equal(cleanJson.ok, true);
@@ -102,7 +106,7 @@ test('wizard review --base <ref> runs isolated MCP-disabled review with clean, a
   assert.equal(cleanJson.blocking, false);
   assert.equal(cleanJson.filesReviewed, 1);
   assert.equal(cleanJson.client, 'claude');
-  assert.equal(cleanJson.ci, true);
+  assert.equal(cleanJson.ci, false);
   assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), '');
 
@@ -167,7 +171,7 @@ test('wizard review handles incomplete review, hash mismatch, usage errors, non-
   assert.match(missingPlain.stderr, /--base/);
 
   // Flag-like --base (both space-separated and equals form) with --json.
-  for (const args of [['review', '--base', '--exec=id', '--json'], ['review', '--base=--exec=id', '--json'], ['review', '--base', '', '--json']]) {
+  for (const args of [['review', 'extra', '--json'], ['review', '--base', '--exec=id', '--json'], ['review', '--base=--exec=id', '--json'], ['review', '--base', '', '--json']]) {
     const r = await runWizard(args, { cwd: repo, claude, env });
     assert.equal(r.code, 2, `expected exit 2 for ${args.join(' ')}`);
     const parsed = JSON.parse(r.stdout);
