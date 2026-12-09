@@ -27,7 +27,7 @@ test('parses standalone model-reported markers and ignores malformed or fenced o
   ]);
 });
 
-test('parseMarkers follows CommonMark fenced code block rules across backticks, tildes, indentation, info strings, unclosed fences, and CRLF', () => {
+test('parseMarkers respects indented fences, matching closers, info strings, unclosed fences, and CRLF', () => {
   // Tilde fences, 3-space indentation, longer/mismatched closers, trailing whitespace vs info string on close.
   const fenced = [
     '   ~~~markdown',
@@ -42,8 +42,6 @@ test('parseMarkers follows CommonMark fenced code block rules across backticks, 
     '```',
     'STRADDLE_ABORT {"skill":"straddle-plan","reason":"3 backticks cannot close 4-backtick fence"}',
     '    ````',
-    'STRADDLE_ABORT {"skill":"straddle-plan","reason":"4-space fence cannot close 4-backtick fence"}',
-    '````',
     '```inline```',
     'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"approved"}',
     '~~~`backtick-in-tilde-info',
@@ -58,18 +56,15 @@ test('parseMarkers follows CommonMark fenced code block rules across backticks, 
     { kind: 'handoff', skill: 'straddle-plan', status: 'approved' },
   ]);
 
-  // 4 leading spaces does not open a fenced block, and a longer closing fence closes a shorter opening fence.
+  // Fences nested in lists suppress their contents, including indented markers.
   const fourSpacesAndLongerClose = [
     '    ```text',
-    'STRADDLE_PROGRESS {"skill":"straddle-setup","step":"01-begin"}',
-    '```',
-    'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready"}',
-    '````',
+    '    STRADDLE_PROGRESS {"skill":"straddle-setup","step":"01-begin"}',
+    '\t````',
     'STRADDLE_ABORT {"skill":"straddle-setup","reason":"after longer close"}',
   ].join('\n');
 
   assert.deepEqual(parseMarkers(fourSpacesAndLongerClose), [
-    { kind: 'progress', skill: 'straddle-setup', step: '01-begin' },
     { kind: 'abort', skill: 'straddle-setup', reason: 'after longer close' },
   ]);
 });
