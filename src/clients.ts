@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+  readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
@@ -59,6 +59,8 @@ export interface Command {
   args: string[];
   // Output that means the change is already in place, so the command is a no-op, not a failure.
   already?: RegExp;
+  // A native OAuth flow needs to show its browser link before the command exits.
+  showSignIn?: boolean;
 }
 
 export interface CommandResult { command: Command; outcome: 'ok' | 'already' | 'failed'; output: string }
@@ -72,19 +74,22 @@ export function displayCommand(command: Command): string {
 }
 
 // `stdout` is what callers parse; `out` adds stderr, which clients use for warnings, and is only for showing or matching messages.
-function native(bin: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; stdout: string; out: string } {
+function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn = false): { status: number | null; stdout: string; out: string } {
   const safe = safeSubprocessEnv(env);
   const resolved = resolveExecutable(bin, safe);
   if (!resolved) return { status: null, stdout: '', out: `spawnSync ${bin} ENOENT` };
-  const r = spawnSync(resolved, args, { env: safe, encoding: 'utf8', timeout: NATIVE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
+  const r = spawnSync(resolved, args, {
+    env: safe, encoding: 'utf8', timeout: showSignIn ? 10 * 60_000 : NATIVE_TIMEOUT_MS,
+    stdio: showSignIn ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
+  });
   if (r.error) return { status: null, stdout: '', out: r.error.message };
-  return { status: r.status, stdout: r.stdout.trim(), out: `${r.stdout}${r.stderr}`.trim() };
+  return { status: r.status, stdout: r.stdout?.trim() ?? '', out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() };
 }
 
 export function runCommands(commands: readonly Command[], env: NodeJS.ProcessEnv): CommandResult[] {
   const results: CommandResult[] = [];
   for (const command of commands) {
-    const r = native(command.bin, command.args, env);
+    const r = native(command.bin, command.args, env, command.showSignIn);
     const outcome = command.already?.test(r.out) ? 'already' : r.status === 0 ? 'ok' : 'failed';
     results.push({ command, outcome, output: r.out });
     if (outcome === 'failed') break;
@@ -258,6 +263,35 @@ function readRegularUtf8NoFollow(path: string): { kind: 'missing' } | { kind: 'o
   }
 }
 
+function readMcpJson(path: string): unknown {
+  try {
+    return statSync(path).isFile() ? parseJson(readFileSync(path, 'utf8')) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function apiAuthDescription(server: unknown): string {
+  if (classifyMcpEntry('straddle-api', server).state !== 'owned') return 'authentication unverified';
+  const bearer = text(field(server, 'bearer_token_env_var'));
+  if (bearer) return `reads ${bearer}`;
+  for (const key of ['headers', 'http_headers', 'env_http_headers']) {
+    const headers = field(server, key);
+    if (!isPlainObject(headers)) continue;
+    const authorization = Object.keys(headers).find((name) => name.toLowerCase() === 'authorization');
+    if (authorization) return headers[authorization] === 'Bearer ${STRADDLE_API_KEY}'
+      ? 'reads STRADDLE_API_KEY' : 'uses a configured Authorization header';
+  }
+  if (field(server, 'http_headers_helper')) return 'uses configured HTTP headers';
+  return 'uses OAuth';
+}
+
+export function pluginApiAuth(dir: string | null, client: ClientName): string {
+  const path = client === 'codex' ? '.codex-plugin/plugin.json' : 'mcp.json';
+  const servers = dir ? field(readMcpJson(join(dir, path)), 'mcpServers') : null;
+  return apiAuthDescription(field(servers, 'straddle-api'));
+}
+
 function extractMcpServersMap(
   name: McpOnlyClientName,
   root: Record<string, unknown>,
@@ -388,7 +422,8 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
   const marketplace = claudeMarketplace(env);
   const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
   // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
-  const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, text(field(entry, 'installPath')) ?? null], bundle);
+  const installPath = text(field(entry, 'installPath')) ?? null;
+  const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, installPath], bundle);
   return {
     name: 'claude',
     label: CLIENT_LABEL.claude,
@@ -399,7 +434,9 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
     marketplace,
     mcpServers: readClaudeMcpServers(env),
     apiMcp: plugin.state === 'installed'
-      ? 'declared by the Straddle plugin (connects via OAuth when prompted)'
+      ? `declared by the Straddle plugin; ${field(entry, 'mcpServers') !== undefined
+        ? apiAuthDescription(field(field(entry, 'mcpServers'), 'straddle-api'))
+        : pluginApiAuth(text(field(entry, 'readFromFolder')) ?? installPath ?? marketplacePath, 'claude')}`
       : plugin.state === 'disabled'
         ? 'Straddle plugin is installed but disabled (enable it, or run `wizard install --client claude` or `wizard mcp add --client claude`)'
         : 'not declared (install the plugin, or `wizard mcp add --client claude`)',
@@ -427,7 +464,11 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
   const mcpList = native('codex', ['mcp', 'list', '--json'], env);
   const servers = mcpList.status === 0 ? parseJson(mcpList.stdout) : undefined;
   const api = Array.isArray(servers) ? servers.find((s) => field(s, 'name') === 'straddle-api') : undefined;
-  const bearer = text(field(field(api, 'transport'), 'bearer_token_env_var'));
+  const mcpServers = inspectCodexMcpServers(servers);
+  const apiMcp = mcpServers.state !== 'known' || mcpServers.servers['straddle-api'].state !== 'owned'
+    ? formatFileMcpStatus('straddle-api', mcpServers, 'codex mcp')
+    : field(api, 'enabled') === false ? 'straddle-api is disabled (codex mcp)'
+      : `straddle-api ${apiAuthDescription(field(api, 'transport'))} (codex mcp)`;
   return {
     name: 'codex',
     label: CLIENT_LABEL.codex,
@@ -436,12 +477,8 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
     marketplacePath,
     marketplace,
-    mcpServers: inspectCodexMcpServers(servers),
-    apiMcp: bearer
-      ? `straddle-api reads ${bearer} (codex mcp)`
-      : api
-        ? 'straddle-api uses OAuth (codex mcp)'
-        : 'not registered',
+    mcpServers,
+    apiMcp,
   };
 }
 
@@ -483,17 +520,21 @@ function cursorLoggedIn(env: NodeJS.ProcessEnv): boolean | null {
 function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: Bundle | null): ClientState {
   const loggedIn = version === null ? null : cursorLoggedIn(env);
   const home = join(env.HOME || homedir(), '.cursor');
-  const read = (path: string) => (existsSync(path) ? parseJson(readFileSync(path, 'utf8')) : null);
-  const manifest = (dir: string) => read(join(dir, '.cursor-plugin', 'plugin.json'));
-  // Server names from a server map, or from the mcp.json a plugin manifest points to (Straddle's says "./mcp.json").
-  const names = (servers: unknown, dir: string): string[] => {
-    const map = typeof servers === 'string' ? field(read(join(dir, servers)), 'mcpServers') : servers;
-    return Object.keys(map && typeof map === 'object' ? map : {});
+  const manifest = (dir: string) => readMcpJson(join(dir, '.cursor-plugin', 'plugin.json'));
+  const apiEntry = (servers: unknown, dir: string) => {
+    const map = typeof servers === 'string' ? field(readMcpJson(join(dir, servers)), 'mcpServers') : servers;
+    return isPlainObject(map) ? Object.entries(map).find(([name]) => isStraddleServer(name, 'straddle-api')) : undefined;
   };
   const local = join(home, 'plugins', 'local');
   const copies = (existsSync(local) ? readdirSync(local) : []).map((d) => join(local, d)).filter((d) => field(manifest(d), 'name') === 'straddle');
-  const configured = names(field(read(join(home, 'mcp.json')), 'mcpServers'), home).find((n) => isStraddleServer(n, 'straddle-api'));
-  const declaring = copies.find((d) => names(field(manifest(d), 'mcpServers'), d).some((n) => isStraddleServer(n, 'straddle-api')));
+  const configured = apiEntry(field(readMcpJson(join(home, 'mcp.json')), 'mcpServers'), home);
+  let declaration: string | undefined;
+  for (const dir of copies) {
+    const api = apiEntry(field(manifest(dir), 'mcpServers'), dir);
+    if (!api) continue;
+    declaration = `declared by the Straddle plugin in ${dir}, which Cursor names plugin-${basename(dir)}-${api[0]}; ${apiAuthDescription(api[1])}`;
+    break;
+  }
   return {
     name: 'cursor',
     label: CLIENT_LABEL.cursor,
@@ -506,10 +547,8 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
     marketplace: { state: 'unverified' },
     mcpServers: { state: 'unverified', reason: 'Cursor MCP servers are managed manually' },
     apiMcp: configured
-      ? `${configured} in ~/.cursor/mcp.json`
-      : declaring
-        ? `declared by the Straddle plugin in ${declaring}, which Cursor names plugin-${basename(declaring)}-straddle-api; connects via OAuth when prompted`
-        : 'not detected: no straddle-api in ~/.cursor/mcp.json or a local Straddle plugin (I can\'t see team-marketplace installs)',
+      ? `${configured[0]} in ~/.cursor/mcp.json`
+      : declaration ?? 'not detected: no straddle-api in ~/.cursor/mcp.json or a local Straddle plugin (I can\'t see team-marketplace installs)',
   };
 }
 
@@ -596,7 +635,7 @@ export type McpConfigPlan = ConfigPlan | FileConfigPlan;
 const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
   `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the "straddle" plugin.`,
-  'Sign in to straddle-api via OAuth when Cursor prompts to connect. Never paste an API key into the Wizard.',
+  'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into the Wizard.',
 ];
 
 export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
@@ -615,7 +654,7 @@ export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
   return {
     kind: 'commands',
     commands,
-    note: 'The Straddle plugin declares straddle-api (OAuth) and straddle-docs. Other plugins and MCP servers stay as they are.',
+    note: `The Straddle plugin declares both servers. straddle-api ${pluginApiAuth(bundle.path, 'codex')}. Other plugins and MCP servers stay as they are.`,
   };
 }
 
@@ -1021,8 +1060,8 @@ export function mcpAddPlan(state: McpClientState): McpConfigPlan {
   }
   if (state.plugin.state === 'installed') return { kind: 'nothing', note: 'The Straddle plugin already declares straddle-api and straddle-docs in Codex. Nothing to add.' };
   const commands: Command[] = [
-    { bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL] },
-    { bin: 'codex', args: ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL] },
+    { bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL], showSignIn: true },
+    { bin: 'codex', args: ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL], showSignIn: true },
   ];
   return { kind: 'commands', commands, note: 'straddle-api uses OAuth; Codex prompts you to sign in when it connects. Other MCP servers stay as they are.' };
 }

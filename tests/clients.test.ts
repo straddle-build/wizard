@@ -72,7 +72,9 @@ test('Cursor: login from `cursor-agent status`, a local plugin copy checked agai
   const cursor = join(fake.env.HOME!, '.cursor');
   mkdirSync(join(cursor, 'plugins', 'local'), { recursive: true });
   symlinkSync(SKILLS_SOURCE, join(cursor, 'plugins', 'local', 'straddle'));
-  writeFileSync(join(cursor, 'mcp.json'), JSON.stringify({ mcpServers: { 'straddle-api-old': {}, 'plugin-straddle-straddle-api': {} } }));
+  const userConfig = join(fake.env.HOME!, 'cursor-mcp.json');
+  writeFileSync(userConfig, JSON.stringify({ mcpServers: { 'straddle-api-old': {}, 'plugin-straddle-straddle-api': {} } }));
+  symlinkSync(userConfig, join(cursor, 'mcp.json'));
   const state = inspectClient('cursor', fake.env, check.bundle);
   assert.equal(state.version, '2026.09.28-64d2043');
   assert.equal(state.loggedIn, true);
@@ -100,7 +102,7 @@ test('Cursor manual install instructs importing the GitHub skills repo as a team
   assert.ok(plan.steps.some((step) => step.includes('https://github.com/straddle-build/skills')), plan.steps.join('\n'));
   assert.equal(plan.steps.some((step) => step.includes(check.bundle.path)), false, plan.steps.join('\n'));
   assert.ok(plan.steps.some((step) => step.includes('OAuth')), plan.steps.join('\n'));
-  assert.equal(plan.steps.some((step) => step.includes('STRADDLE_API_KEY')), false, plan.steps.join('\n'));
+  assert.ok(plan.steps.some((step) => step.includes('older') && step.includes('STRADDLE_API_KEY')), plan.steps.join('\n'));
   const mcpPlan = mcpAddPlan(state);
   assert.equal(mcpPlan.kind, 'manual');
   if (mcpPlan.kind === 'manual') {

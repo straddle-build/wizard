@@ -38,6 +38,7 @@ test('Codex: install, plugin MCP registration, client-level MCP removal, and plu
   const config = readFileSync(join(env.CODEX_HOME, 'config.toml'), 'utf8');
 
   assert.equal(install.code, 0, install.stdout + install.stderr);
+  assert.match(install.stdout, expectedBearer ? /straddle-api reads STRADDLE_API_KEY/ : /straddle-api uses OAuth/);
   const api = listed.find((s: { name: string }) => s.name === 'straddle-api');
   const docs = listed.find((s: { name: string }) => s.name === 'straddle-docs');
   assert.equal(api?.transport?.url, 'https://mcp.straddle.com/mcp');

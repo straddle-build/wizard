@@ -62,7 +62,9 @@ The plugin connects your agent to the following services.
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
 
-Claude Code and Codex receive both servers through the Straddle plugin and sign in to `straddle-api` via OAuth when prompted. To configure client-level servers separately:
+Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `wizard status` shows which mode your installed plugin uses when the client exposes it.
+
+To configure Codex without the plugin, run:
 
 ```sh
 wizard mcp add --client codex
