@@ -417,6 +417,37 @@ test('sweepTranscriptMarkers holds partial trailing lines, preserves multibyte U
   );
 });
 
+test('one sweep skips an oversized assistant marker but records the markers on either side', () => {
+  const dir = tempDir('events-line-cap');
+  const transcript = join(dir, 't.jsonl');
+  const line = (uuid: string, padding = '') => JSON.stringify({
+    type: 'assistant', uuid, message: { content: [{ type: 'text', text: `${padding}\nSTRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}` }] },
+  });
+  writeFileSync(transcript, [line('before'), line('oversize', 'x'.repeat(2048)), line('after'), ''].join('\n'));
+  const markers = sweepTranscriptMarkers(join(dir, 'events.jsonl'), transcript, 't', { maxSweepBytes: 8192, maxLineBytes: 512, chunkBytes: 64 });
+  assert.deepEqual(markers.map((e) => e.kind === 'marker' && e.key), ['before:0', 'after:0']);
+});
+
+test('bounded transcript reads return recent assistant messages, not the prefix or a partial first line', () => {
+  const transcript = join(tempDir('events-tail-window'), 't.jsonl');
+  const line = (text: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+  const earlier = `${line('earlier')}\n`;
+  const tail = `${line('truncated')}\n${line('latest')}`;
+  writeFileSync(transcript, `${earlier}  ${tail}`);
+  // The window starts in leading whitespace: its first fragment would parse as a complete entry.
+  assert.deepEqual(transcriptAssistantMessages(transcript, { maxBytes: Buffer.byteLength(tail) + 1 }), ['latest']);
+  assert.deepEqual(transcriptAssistantMessages(transcript, { startOffset: Buffer.byteLength(earlier) }), ['truncated', 'latest']);
+});
+
+test('a flushing sweep reads an unterminated final marker exactly at the byte limit', () => {
+  const dir = tempDir('events-eof-limit');
+  const transcript = join(dir, 't.jsonl');
+  const entry = JSON.stringify({ type: 'assistant', uuid: 'last', message: { content: [{ type: 'text', text: 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}' }] } });
+  writeFileSync(transcript, entry);
+  const markers = sweepTranscriptMarkers(join(dir, 'events.jsonl'), transcript, 't', { maxSweepBytes: Buffer.byteLength(entry), flushTrailing: true });
+  assert.deepEqual(markers.map((e) => e.kind === 'marker' && e.key), ['last:0']);
+});
+
 test('transcript readers and sweepTranscriptMarkers refuse symlinked transcripts, FIFOs, and symlinked cursor files', () => {
   const dir = tempDir('events-hostile');
   const outside = tempDir('events-hostile-out');

@@ -1055,6 +1055,34 @@ test('pruneReviewArtifacts refuses symlinks at every directory level and succeed
   assert.equal(readFileSync(join(outsideWizard, 'session-baseline.json'), 'utf8'), '{"snapshot":"keep"}\n');
 });
 
+test('workspace cleanup prunes only its own refs and leaves a sibling payment review resumable', () => {
+  const { repo, env } = gitRepo('review-prune-workspace');
+  const snapshot = gitCommitAll(repo, env, 'initial');
+  const web = join(repo, 'apps', 'web');
+  const api = join(repo, 'apps', 'api');
+  const baseline = { head: snapshot, snapshot, startedAt: '2026-01-01T00:00:00.000Z' };
+  for (const app of [web, api]) {
+    mkdirSync(join(app, '.straddle-wizard'), { recursive: true });
+    writeFileSync(join(app, '.straddle-wizard', 'session-baseline.json'), JSON.stringify(baseline));
+  }
+  const webScope = join(web, '.straddle-wizard', 'runs', 'web-scoped', 'review-scope');
+  mkdirSync(webScope, { recursive: true });
+  writeFileSync(join(web, '.straddle-wizard', 'receipt.json.completed-1'), JSON.stringify({ runId: 'web-archived' }));
+  const apiReceipt = join(api, '.straddle-wizard', 'receipt.json');
+  writeFileSync(apiReceipt, JSON.stringify({ runId: 'api-active' }));
+  symlinkSync(apiReceipt, join(web, '.straddle-wizard', 'receipt.json.linked'));
+  for (const run of ['web-current', 'web-scoped', 'web-archived', 'api-active']) {
+    execFileSync('git', ['update-ref', runRef(run), snapshot], { cwd: repo, env });
+  }
+
+  const result = pruneReviewArtifacts(web, { env, pruneRunIds: ['web-current', 'absent'] });
+  assert.deepEqual(currentBaseline(api, 'api-active', env), baseline);
+  assert.deepEqual(result.removedRefs.sort(), ['web-archived', 'web-current', 'web-scoped'].map(runRef));
+  assert.equal(existsSync(webScope), false);
+  assert.equal(existsSync(join(web, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), runRef('api-active'));
+});
+
 test('finishWithoutGoLive preserves active run baseline while pruning stale runs, and Start fresh prunes only after confirmation', async () => {
   const draftPlan = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/pay.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
   const approvedPlan = draftPlan

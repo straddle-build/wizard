@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { Bundle } from './bundle.ts';
 import { CLIENT_LABEL, codexMcpOff, reviewCommand, reviewSettings, type Command } from './clients.ts';
 import { followCodex } from './codex.ts';
-import { globPattern } from './discovery.ts';
+import { globPattern, openRegular } from './discovery.ts';
 import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
@@ -162,52 +162,60 @@ function isRealFile(path: string): boolean {
   }
 }
 
+function directoryNames(dir: string): string[] {
+  try { return readdirSync(dir); } catch { return []; }
+}
+
+const MAX_ARCHIVED_RECEIPT_BYTES = 1024 * 1024;
+function archivedRunId(path: string): string | undefined {
+  const file = openRegular(path);
+  if (!file) return undefined;
+  try {
+    if (file.size > MAX_ARCHIVED_RECEIPT_BYTES) return undefined;
+    const buf = Buffer.allocUnsafe(file.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(file.fd, buf, offset, buf.length - offset, offset);
+      if (!n) return undefined;
+      offset += n;
+    }
+    return text(field(parseJson(buf.toString('utf8')), 'runId'));
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(file.fd);
+  }
+}
+
 // Best-effort cleanup of obsolete payment-review git snapshot refs, per-run review-scope directories, and stale
 // session-baseline.json. Never deletes refs outside `refs/straddle-wizard/`, never follows symlinks, and never fails
 // run completion or Start fresh if the directory is not a Git repository or an artifact is already absent.
 export function pruneReviewArtifacts(
   repo: string,
-  options: { keepRunId?: string | null; env?: NodeJS.ProcessEnv } = {},
+  options: { pruneRunIds?: readonly string[]; keepRunId?: string | null; env?: NodeJS.ProcessEnv } = {},
 ): PruneReviewArtifactsResult {
   const env = options.env ?? process.env;
   const keepRunId = options.keepRunId ?? null;
-  const keepRef = keepRunId ? runRef(keepRunId) : null;
+  const ownedRuns = new Set(options.pruneRunIds);
   const removedRefs: string[] = [];
   const removedScopes: string[] = [];
   let removedBaseline = false;
 
-  try {
-    const listed = git(repo, ['for-each-ref', '--format=%(refname)', RUN_REF_PREFIX], env);
-    for (const ref of listed.split('\n').map((line) => line.trim()).filter(Boolean)) {
-      if (!ref.startsWith(RUN_REF_PREFIX) || ref.length <= RUN_REF_PREFIX.length) continue;
-      if (keepRef && ref === keepRef) continue;
-      try {
-        git(repo, ['update-ref', '-d', ref], env);
-        removedRefs.push(ref);
-      } catch {
-        // Best-effort: ref may already be deleted or concurrently pruned.
-      }
-    }
-  } catch {
-    // Not a Git repository or git unavailable.
-  }
-
   const wizardDir = join(repo, WIZARD_DIR);
   if (!isRealDirectory(wizardDir)) return { removedRefs, removedScopes, removedBaseline };
 
+  for (const name of directoryNames(wizardDir)) {
+    if (!name.startsWith('receipt.json.')) continue;
+    const id = archivedRunId(join(wizardDir, name));
+    if (id) ownedRuns.add(id);
+  }
   const runsDir = join(wizardDir, 'runs');
   if (isRealDirectory(runsDir)) {
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(runsDir);
-    } catch {
-      entries = [];
-    }
-    for (const name of entries) {
-      if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) continue;
-      if (keepRunId && name === keepRunId) continue;
+    for (const name of directoryNames(runsDir)) {
+      if (name === keepRunId) continue;
       const runDir = join(runsDir, name);
       if (!isRealDirectory(runDir)) continue;
+      ownedRuns.add(name);
       const scopeDir = join(runDir, 'review-scope');
       if (!isRealDirectory(scopeDir)) continue;
       try {
@@ -216,6 +224,19 @@ export function pruneReviewArtifacts(
       } catch {
         // Best-effort cleanup.
       }
+    }
+  }
+
+  // Refs are shared by all workspace apps; only local run records establish ownership.
+  for (const runId of ownedRuns) {
+    if (runId === keepRunId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(runId)) continue;
+    const ref = runRef(runId);
+    try {
+      const old = git(repo, ['show-ref', '--verify', '--hash', ref], env);
+      git(repo, ['update-ref', '--no-deref', '-d', ref, old], env);
+      removedRefs.push(ref);
+    } catch {
+      // Not a Git repository, or this ref is absent or changed.
     }
   }
 
@@ -1265,7 +1286,7 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
 
   const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= startedAt);
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const primaryMessages = client === 'codex' ? (rollout?.text ?? []) : transcripts.flatMap(transcriptAssistantMessages);
+  const primaryMessages = client === 'codex' ? (rollout?.text ?? []) : transcripts.flatMap((path) => transcriptAssistantMessages(path));
   let report = parseReport(primaryMessages);
   if (!report.ok && (ci || json) && exit.stdout.trim()) {
     const fallback = parseReport(exit.stdout);

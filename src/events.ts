@@ -284,9 +284,10 @@ function writeCursorStore(cursorPath: string, store: CursorStore): void {
 function readTranscriptChunked(
   fd: number,
   startOffset: number,
-  opts: { maxReadBytes: number; maxLineBytes: number; chunkBytes: number; flushTrailing: boolean },
+  fileSize: number,
+  opts: { maxReadBytes: number; maxLineBytes: number; chunkBytes: number; flushTrailing: boolean; skipFirstLine?: boolean },
 ): { entries: unknown[]; nextOffset: number } {
-  const maxReadBytes = Math.max(1, opts.maxReadBytes);
+  const maxReadBytes = Math.min(fileSize - startOffset, Math.max(1, opts.maxReadBytes));
   const chunkBytes = Math.max(1, Math.min(opts.chunkBytes, maxReadBytes));
   const maxLineBytes = Math.max(1, Math.min(opts.maxLineBytes, maxReadBytes));
   const readBuf = Buffer.allocUnsafe(chunkBytes);
@@ -296,8 +297,7 @@ function readTranscriptChunked(
   let consumedOffset = startOffset;
   let lineChunks: Buffer[] = [];
   let lineLen = 0;
-  let lineOversize = false;
-  let reachedEof = false;
+  let lineOversize = opts.skipFirstLine ?? false;
 
   const parseLine = (raw: string): boolean => {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
@@ -311,10 +311,7 @@ function readTranscriptChunked(
   while (totalRead < maxReadBytes) {
     const toRead = Math.min(chunkBytes, maxReadBytes - totalRead);
     const n = readSync(fd, readBuf, 0, toRead, pos);
-    if (n === 0) {
-      reachedEof = true;
-      break;
-    }
+    if (n === 0) break;
     const chunkStart = pos;
     pos += n;
     totalRead += n;
@@ -348,6 +345,7 @@ function readTranscriptChunked(
     }
   }
 
+  const reachedEof = pos === fileSize || totalRead < maxReadBytes;
   if (reachedEof && opts.flushTrailing && !lineOversize && lineLen > 0) {
     const raw = (lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks)).toString('utf8');
     if (parseLine(raw)) consumedOffset = pos;
@@ -366,13 +364,18 @@ function markersFromEntries(entries: readonly unknown[], at: string): ObservedEv
   });
 }
 
-function transcriptEntries(path: string): unknown[] {
+function transcriptEntries(path: string, { maxBytes = MAX_TRANSCRIPT_BYTES, startOffset = 0 }: { maxBytes?: number; startOffset?: number } = {}): unknown[] {
   if (!path) return [];
   const file = openRegular(path);
   if (!file) return [];
   try {
-    return readTranscriptChunked(file.fd, 0, {
-      maxReadBytes: MAX_TRANSCRIPT_BYTES,
+    const limit = Math.min(MAX_TRANSCRIPT_BYTES, maxBytes);
+    if (limit <= 0) return [];
+    const windowStart = file.size - limit;
+    const sessionStart = startOffset <= file.size ? startOffset : 0;
+    return readTranscriptChunked(file.fd, Math.max(sessionStart, windowStart), file.size, {
+      maxReadBytes: limit,
+      skipFirstLine: windowStart > sessionStart,
       maxLineBytes: MAX_TRANSCRIPT_LINE_BYTES,
       chunkBytes: TRANSCRIPT_CHUNK_BYTES,
       flushTrailing: true,
@@ -382,8 +385,8 @@ function transcriptEntries(path: string): unknown[] {
   }
 }
 
-export function transcriptAssistantMessages(path: string): string[] {
-  return transcriptEntries(path).map(assistantText);
+export function transcriptAssistantMessages(path: string, options?: { maxBytes?: number; startOffset?: number }): string[] {
+  return transcriptEntries(path, options).map(assistantText);
 }
 
 // The markers in a Claude Code transcript, keyed by transcript entry.
@@ -426,7 +429,7 @@ export function sweepTranscriptMarkers(
         nextOffset = startOffset;
         changed = !validCursor || needsPermissionFix;
       } else {
-        const slice = readTranscriptChunked(file.fd, startOffset, {
+        const slice = readTranscriptChunked(file.fd, startOffset, fileSize, {
           maxReadBytes: options.maxSweepBytes ?? MAX_TRANSCRIPT_SWEEP_BYTES,
           maxLineBytes: options.maxLineBytes ?? MAX_TRANSCRIPT_LINE_BYTES,
           chunkBytes: options.chunkBytes ?? TRANSCRIPT_CHUNK_BYTES,
