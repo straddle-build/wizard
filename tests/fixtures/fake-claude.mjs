@@ -123,7 +123,10 @@ statusLine();
 let script = { exit: 0 };
 for (const skill of program.slice(program.indexOf(first))) {
   // `withoutKey`: what the step does when STRADDLE_API_KEY isn't set, as real Setup stops at the missing key.
-  script = !process.env.STRADDLE_API_KEY && sessions[skill]?.withoutKey ? sessions[skill].withoutKey : sessions[skill];
+  const entry = sessions[skill];
+  const chosen = Array.isArray(entry) ? entry.shift() : entry;
+  if (Array.isArray(entry)) writeFileSync(join(stateDir, 'sessions.json'), JSON.stringify(sessions));
+  script = !process.env.STRADDLE_API_KEY && chosen?.withoutKey ? chosen.withoutKey : chosen;
   if (!script) break;
   // Like Claude Code: PreToolUse before the permission decision, PostToolUse only after the tool completed.
   // `denied` lists tool targets the developer refuses at the client's own permission prompt.
@@ -159,7 +162,11 @@ for (const skill of program.slice(program.indexOf(first))) {
     const scope = /^Straddle Wizard review scope: (.+)$/m.exec(prompt)?.[1];
     return /^code-hash ([0-9a-f]{64})/m.exec(readFileSync(join(scope, 'changes.txt'), 'utf8'))[1];
   };
-  assistant([{ type: 'text', text: (script.text ?? '').replaceAll('{{CODE_HASH}}', codeHash).replaceAll('{{SCOPE_HASH}}', scopeHash) }]);
+  const planHash = () => {
+    const scope = /^Straddle Wizard review scope: (.+)$/m.exec(prompt)?.[1];
+    return scope ? readFileSync(join(scope, 'plan-hash.txt'), 'utf8').trim() : 'none';
+  };
+  assistant([{ type: 'text', text: (script.text ?? '').replaceAll('{{CODE_HASH}}', codeHash).replaceAll('{{SCOPE_HASH}}', scopeHash).replaceAll('{{PLAN_HASH}}', planHash) }]);
   // `hang`: the agent is still working when the developer presses Ctrl-C (and leaves a marked child running).
   if (script.hang) {
     // `; :` keeps the shell from exec-ing sleep, so the marked process is the agent's child with a child of its own.

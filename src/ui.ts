@@ -75,6 +75,10 @@ export class Prompter {
     return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
   }
 
+  get isInteractive(): boolean {
+    return Boolean(this.#input.isTTY && this.#output.isTTY);
+  }
+
   // The start splash, drawn a line at a time over ~300 ms in a color terminal. A pipe, CI and a dumb terminal get none.
   async splash(): Promise<void> {
     const look = this.look;

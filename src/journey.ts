@@ -5,6 +5,10 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  actionableAuditFindings, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
+  type AuditFinding, type AuditRemediationDiff,
+} from './audit.ts';
+import {
   PLUGIN_RELEASES, bundleLabel, cachedVersion, compareUrl, downloadRelease, editedCopy, editedDir, listReleases, loadCachedRelease, loadLocalBundle, newerOutsideRange, pickRelease,
   releaseCommits, releaseDir, releaseNotes, releasesSince, type Bundle, type BundleCheck, type EditedCopy, type KeptEdits, type Release,
 } from './bundle.ts';
@@ -18,8 +22,8 @@ import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL,
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog, redact } from './log.ts';
-import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName } from './review.ts';
-import { CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
+import { AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
@@ -721,13 +725,13 @@ function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
 
 // Auto's audit findings. In a terminal the report at the end of the session renders the whole file instead.
 function showAuditFindings(io: Prompter, receipt: Receipt): void {
-  const report = readRepoFile(receipt.repo, 'straddle-audit-report.md', receipt.exclude);
-  if (report.kind === 'absent') { io.say("  straddle-audit-report.md wasn't written."); return; }
-  if (report.kind === 'skipped') { io.say(`  straddle-audit-report.md isn't shown: I don't open it because ${report.reason}.`); return; }
+  const report = readRepoFile(receipt.repo, AUDIT_REPORT, receipt.exclude);
+  if (report.kind === 'absent') { io.say(`  ${AUDIT_REPORT} wasn't written.`); return; }
+  if (report.kind === 'skipped') { io.say(`  ${AUDIT_REPORT} isn't shown: I don't open it because ${sanitizeOneLine(report.reason)}.`); return; }
   if (io.look) return;
-  io.say(io.bold('Findings (straddle-audit-report.md)'));
+  io.say(io.bold(`Findings (${AUDIT_REPORT})`));
   const table = section(report.text, 'Findings').filter((l) => l.trim().startsWith('|'));
-  for (const line of table.length ? table : ['(no findings table in the report)']) io.say(`  ${line.trim()}`);
+  for (const line of table.length ? table : ['(no findings table in the report)']) io.say(`  ${sanitize(line.trim())}`);
   io.say();
 }
 
@@ -922,12 +926,30 @@ function contextForAgent(receipt: Receipt): string {
 // Said to a reopened session, whose earlier previews and yeses are back in its context (wizard-program.md).
 const REOPENED = "This session was reopened by the Straddle Wizard. Approvals given before this message don't count: show every Sandbox write preview again and ask; a plan approval counts only as recorded in the plan file.";
 
+const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
+
 // The skills recognize a line beginning `Straddle Wizard program:` and walk the listed steps in this one session.
 function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: boolean): string {
   return [
     `Straddle Wizard program: ${run.join(' → ')}. Start at ${run[0]}.`,
     "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
+    ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...(reopened ? [REOPENED] : []),
+    contextForAgent(receipt),
+  ].join('\n');
+}
+
+function auditRemediationPrompt(selectedNumbers: readonly number[], receipt: Receipt, hasPostReview: boolean): string {
+  const list = selectedNumbers.map((n) => `#${n}`).join(', ');
+  return [
+    'Straddle Wizard program: straddle-audit. Start at straddle-audit.',
+    `Audit remediation phase: open \`steps/06-recover.md\` directly for the existing \`${AUDIT_REPORT}\`. Do not repeat steps 1 to 5 or regenerate finding numbers.`,
+    `Developer-approved finding numbers to fix: ${list}. Fix ONLY these finding numbers and their tests.`,
+    'After running repository tests, offer Sandbox verification where applicable (for example `straddle webhook fire` or `straddle sandbox seed`) with a full `--dry-run` preview and explicit developer approval before any Sandbox write.',
+    `Update \`${AUDIT_REPORT}\` keeping finding \`#\` and \`Severity\` intact, recording each approved finding's status (\`resolved\` or \`remaining\`), test result, and Sandbox verification result.`,
+    hasPostReview
+      ? 'Straddle Wizard will run an isolated read-only payment review after your STRADDLE_HANDOFF; return control at the handoff without starting a second review.'
+      : 'Return control at STRADDLE_HANDOFF and summarize what is resolved and what remains.',
     contextForAgent(receipt),
   ].join('\n');
 }
@@ -1052,10 +1074,21 @@ function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv)
   return now.ok && (status === 'clean' || status === 'findings') && header(report.text, 'Code hash') === now.hash && header(report.text, 'Plan hash') === approvalHash(plan.text);
 }
 
-// The fresh, read-only review session after Test. It writes nothing; the Wizard saves the report it prints, only when
-// the printed block passes the contract's checks and the code hash before the review, after it and in the report
-// match. A cancelled review saves nothing, and an earlier report stays as it was.
-async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: JourneyOptions): Promise<{ ok: true } | { ok: false; reason: string; stopped?: true }> {
+interface RunReviewOptions {
+  allowNoPlan?: boolean;
+  intro?: string;
+  stopLabel?: string;
+  autoStart?: boolean;
+}
+
+type RunReviewResult =
+  | { ok: true; status: ReviewStatus; statusLine: string }
+  | { ok: false; reason: string; stopped?: true };
+
+// The fresh, read-only review session after Test (or after opt-in audit remediation). It writes nothing; the Wizard
+// saves the report it prints, only when the printed block passes the contract's checks and the code hash before the
+// review, after it and in the report match. A cancelled review saves nothing, and an earlier report stays as it was.
+async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: JourneyOptions, reviewOpts: RunReviewOptions = {}): Promise<RunReviewResult> {
   const { repo } = receipt;
   const client = receipt.client!;
   const label = CLIENT_LABEL[client];
@@ -1065,7 +1098,11 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   mkdirSync(runDir, { recursive: true });
   const scope = `${WIZARD_DIR}/runs/${receipt.runId}/review-scope`;
   const planFile = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
-  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
+  if (reviewOpts.allowNoPlan && planFile.kind === 'skipped') {
+    return { ok: false, reason: `cannot read ${INTEGRATION_PLAN}: ${planFile.reason}` };
+  }
+  const expectedPlanHash = planFile.kind === 'read' ? approvalHash(planFile.text) : 'none';
+  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, expectedPlanHash, opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
   if (!before.ok) return { ok: false, reason: before.reason };
   const eventsFile = eventsPath(repo);
   const settingsPath = join(runDir, `review-${receipt.sessions.length + 1}.settings.json`);
@@ -1074,6 +1111,8 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const command = reviewCommand({ client, repo, settingsPath, pluginDir: ready.bundle.path, line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${scope}`, codexConfig: mcp.config });
   if (!command) return { ok: false, reason: `the payment review runs in Claude Code or Codex, not ${label}` };
   const manual = receipt.mode === 'manual';
+  const intro = reviewOpts.intro ?? 'Test is done.';
+  const stopLabel = reviewOpts.stopLabel ?? 'Stop here (resume later with `wizard resume`)';
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', ''].map(quote).join(' ') }];
   const writeSettings = () => { if (client === 'claude') writeFileSync(settingsPath, JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2)); };
@@ -1086,20 +1125,22 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     // Manual: the developer starts the reviewer, a new session with this review's own read-only settings file. Only
     // that file carries the Wizard's hooks, so the session that started from it after this point is the review's.
     writeSettings();
-    io.say(`  Test is done. Run this in a new terminal in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
+    io.say(`  ${intro} Run this in a new terminal in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
     io.say(sanitize(`    ${displayCommand(command)}`));
     io.say('  Come back here when it ends.');
     receipt.sessions.push(session);
     saveReceipt(receipt);
-    const back = await io.choose('Next', [{ label: "I'm back: read the review", value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
+    const back = await io.choose('Next', [{ label: "I'm back: read the review", value: true }, { label: stopLabel, value: false }], 0);
     io.say();
     if (!back) return { ok: false, reason: 'you stopped before the payment review', stopped: true };
   } else {
-    io.say(`  Test is done. ${label} opens once more, in a fresh read-only session, to review the code this run changed. It can't edit files, reach the network or change your settings; I save the report it prints to ${REVIEW_REPORT}.`);
-    io.say('  Press Ctrl-C once to cancel it. Your original session and the run\'s starting state stay as they are.');
-    const go = await io.choose('Next', [{ label: 'Start the payment review', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
-    io.say();
-    if (!go) return { ok: false, reason: 'you stopped before the payment review', stopped: true };
+    io.say(`  ${intro} ${label} opens once more, in a fresh read-only session, to review the code this run changed. It can't edit files, reach the network or change your settings; I save the report it prints to ${REVIEW_REPORT}.`);
+    io.say("  Press Ctrl-C once to cancel it. Your original session and the run's starting state stay as they are.");
+    if (!reviewOpts.autoStart) {
+      const go = await io.choose('Next', [{ label: 'Start the payment review', value: true }, { label: stopLabel, value: false }], 0);
+      io.say();
+      if (!go) return { ok: false, reason: 'you stopped before the payment review', stopped: true };
+    }
     writeSettings();
     session.startedAt = new Date().toISOString();
     receipt.sessions.push(session);
@@ -1131,12 +1172,300 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   if (!after.ok || after.hash !== before.hash) return { ok: false, reason: 'the code changed while the payment review ran' };
   if (report.codeHash !== null ? report.codeHash !== before.hash : report.status !== 'incomplete') return { ok: false, reason: "the report's Code hash isn't the code's" };
   // The same plan binding Go Live and a saved report need: a review of another plan never counts.
-  const plan = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
-  if (report.status !== 'incomplete' && (plan.kind !== 'read' || report.planHash !== approvalHash(plan.text))) return { ok: false, reason: "the report's Plan hash isn't the current plan's" };
+  // Audit remediation on an existing repo without a plan binds to `planHash: 'none'` while still checking codeHash.
+  const planAfter = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
+  if (report.status !== 'incomplete') {
+    if (reviewOpts.allowNoPlan) {
+      if (planAfter.kind === 'skipped') return { ok: false, reason: `cannot verify ${INTEGRATION_PLAN}: ${planAfter.reason}` };
+      const actualPlanHash = planAfter.kind === 'read' ? approvalHash(planAfter.text) : 'none';
+      if (actualPlanHash !== expectedPlanHash || report.planHash !== actualPlanHash) {
+        return { ok: false, reason: "the report's Plan hash isn't the current plan's" };
+      }
+    } else if (planAfter.kind !== 'read' || report.planHash !== approvalHash(planAfter.text)) {
+      return { ok: false, reason: "the report's Plan hash isn't the current plan's" };
+    }
+  }
   const saved = saveReport(repo, report.payload);
   if (!saved.ok) return { ok: false, reason: saved.reason };
-  io.say(`  Payment review: ${report.statusLine}. I saved it to ${REVIEW_REPORT}.`);
-  return report.status === 'incomplete' ? { ok: false, reason: `the review reported ${report.statusLine}` } : { ok: true };
+  io.say(`  Payment review: ${sanitizeOneLine(report.statusLine)}. I saved it to ${REVIEW_REPORT}.`);
+  return report.status === 'incomplete'
+    ? { ok: false, reason: `the review reported ${report.statusLine}` }
+    : { ok: true, status: report.status, statusLine: report.statusLine };
+}
+
+function formatAuditFindingLine(finding: AuditFinding): string {
+  const loc = finding.fileLine ? ` ${sanitizeOneLine(finding.fileLine)}` : '';
+  const desc = finding.finding ? `: ${sanitizeOneLine(finding.finding)}` : '';
+  return `#${finding.number} [${formatSeverityLabel(finding.severity)}]${loc}${desc}`;
+}
+
+function printAuditRemediationSummary(
+  io: Prompter,
+  selectedNumbers: readonly number[],
+  diff: AuditRemediationDiff,
+  reviewOutcome: string,
+): void {
+  io.say(io.bold('Audit remediation summary'));
+  row(io, 'Selected', selectedNumbers.map((n) => `#${n}`).join(', '));
+  row(io, 'Resolved', diff.resolved.length ? `${diff.resolved.length}` : 'none');
+  for (const f of diff.resolved) io.say(`    ${formatAuditFindingLine(f)}`);
+  if (diff.previouslyResolved.length) {
+    row(io, 'Earlier resolved', `${diff.previouslyResolved.length}`);
+  }
+  row(io, 'Remaining', diff.remaining.length ? `${diff.remaining.length}` : 'none');
+  for (const f of diff.remaining) io.say(`    ${formatAuditFindingLine(f)}`);
+  if (!diff.reportChanged) {
+    io.say(`  Note: ${AUDIT_REPORT} was not updated during remediation, so open findings remain listed as remaining.`);
+  } else if (diff.selectedStillOpen.length) {
+    io.say(`  Selected findings still open: ${diff.selectedStillOpen.map((f) => `#${f.number}`).join(', ')}.`);
+  }
+  row(io, 'Payment review', sanitizeOneLine(reviewOutcome));
+  io.say();
+}
+
+async function maybeOfferAuditRemediation(
+  io: Prompter,
+  receipt: Receipt,
+  steps: Steps,
+  ready: Ready,
+  opts: JourneyOptions,
+): Promise<void> {
+  const skills = steps.map((s) => s.skill);
+  const isAuditRun = receipt.program === 'audit' || skills.includes('straddle-audit');
+  if (!isAuditRun || receipt.state !== 'completed') return;
+  if (!opts.fix && !io.isInteractive) return;
+
+  const { repo } = receipt;
+  const beforeFile = readRepoFile(repo, AUDIT_REPORT, receipt.exclude);
+  if (beforeFile.kind !== 'read') {
+    if (opts.fix) {
+      io.say(beforeFile.kind === 'absent'
+        ? `  Skipping remediation: ${AUDIT_REPORT} was not written.`
+        : `  Skipping remediation: ${AUDIT_REPORT} could not be opened (${sanitizeOneLine(beforeFile.reason)}).`);
+      io.say();
+    }
+    return;
+  }
+  const beforeReport = parseAuditReport(beforeFile.text);
+  const actionable = actionableAuditFindings(beforeReport.findings);
+  if (!actionable.length) {
+    if (opts.fix) {
+      io.say(`  No open Critical or High findings in ${AUDIT_REPORT}; staying read-only.`);
+      io.say();
+    }
+    return;
+  }
+
+  io.say(io.bold(`Actionable Critical and High findings (${AUDIT_REPORT})`));
+  for (const f of actionable) io.say(`  ${formatAuditFindingLine(f)}`);
+  io.say();
+
+  const allLabel = actionable.map((f) => `#${f.number}`).join(', ');
+  const pick = await io.choose(`Remediate findings from ${AUDIT_REPORT}?`, [
+    { label: `Fix all Critical/High findings (${allLabel})`, value: 'all' as const },
+    { label: 'Select specific finding numbers', value: 'select' as const },
+    { label: 'Skip (stay read-only)', value: 'skip' as const },
+  ], opts.fix ? 0 : 2);
+  io.say();
+  if (!pick || pick === 'skip') {
+    io.say('  Keeping the audit read-only; no code changes were made.');
+    io.say();
+    return;
+  }
+
+  let selectedNumbers: number[];
+  if (pick === 'all') {
+    selectedNumbers = actionable.map((f) => f.number);
+  } else {
+    const available = actionable.map((f) => f.number);
+    let chosen: number[] | null = null;
+    for (;;) {
+      const raw = await io.ask(`Finding numbers to fix (available: ${available.join(', ')}; e.g. 1, 3 or all; leave blank to skip): `);
+      if (!raw) break;
+      const parsed = parseFindingSelection(raw, available);
+      if (parsed.ok) {
+        chosen = parsed.numbers;
+        break;
+      }
+      io.say(`  ${sanitizeOneLine(parsed.reason)}`);
+    }
+    io.say();
+    if (!chosen) {
+      io.say('  Keeping the audit read-only; no code changes were made.');
+      io.say();
+      return;
+    }
+    selectedNumbers = chosen;
+  }
+
+  const client = receipt.client!;
+  const label = CLIENT_LABEL[client];
+  const manual = receipt.mode === 'manual';
+  const canReviewClient = manual ? client === 'claude' : client !== 'cursor';
+  const reviewSupported = hasReview(ready.bundle) && canReviewClient;
+  let baselineReady = false;
+  let baselineReason: string | null = null;
+  if (reviewSupported) {
+    const baseline = ensureBaseline(repo, receipt.runId, ready.bundle, opts.env, reviewExcludes(receipt.exclude), true);
+    if (baseline.ok) {
+      baselineReady = true;
+      io.say(`  Recorded pre-fix baseline (${runRef(receipt.runId)}) so payment review scopes only the remediation diff.`);
+    } else {
+      baselineReason = baseline.reason;
+      io.say(`  The payment review can't scope this repo (${sanitizeOneLine(baseline.reason)}); remediation will still run, and payment review will be skipped.`);
+    }
+  } else if (!hasReview(ready.bundle)) {
+    baselineReason = `the selected Straddle skills bundle does not include ${REVIEW_SKILL}`;
+  } else {
+    baselineReason = manual
+      ? `in-session payment review runs in Manual Claude Code, not Manual ${label}`
+      : `payment review runs in Claude Code or Codex, not ${label}`;
+  }
+
+  const remediationPrompt = auditRemediationPrompt(selectedNumbers, receipt, baselineReady);
+  const selectedLabel = selectedNumbers.map((n) => `#${n}`).join(', ');
+  let remediationOk = false;
+  let remediationOutcome = 'failed';
+
+  if (manual) {
+    const cli = bundledCli();
+    const { prompt, steps: todo } = manualHandoff({ client, skill: 'straddle-audit', repo, context: remediationPrompt, cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform });
+    io.say(io.bold(`Audit remediation in ${label} (${selectedLabel})`));
+    io.say("  Manual: I start no agent. Here's the remediation handoff:");
+    todo.slice(0, 2).forEach((s, i) => io.say(`    ${i + 1}. ${s}`));
+    for (const line of prompt.split('\n')) io.say(`         ${line}`);
+    todo.slice(2).forEach((s, i) => io.say(`    ${i + 3}. ${s}`));
+    io.say();
+    const before = snapshot(repo, receipt.exclude);
+    const startedAt = new Date().toISOString();
+    const back = await io.choose('Next', [{ label: "I'm back: check updated report and review", value: true }, { label: 'Stop here', value: false }], 0);
+    io.say();
+    const after = snapshot(repo, receipt.exclude);
+    receipt.sessions.push({
+      client,
+      sessionId: null,
+      skills: ['straddle-audit'],
+      startedAt,
+      endedAt: new Date().toISOString(),
+      exit: null,
+      changedFiles: changedFiles(before, after),
+      evidenceLimits: [...new Set([...before.limits, ...after.limits])],
+      checklist: [],
+    });
+    if (!back) {
+      finish(receipt, 'ready', 'stopped during audit remediation');
+      return;
+    }
+    remediationOk = true;
+    remediationOutcome = 'completed';
+  } else {
+    const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
+    mkdirSync(runDir, { recursive: true });
+    const eventsFile = eventsPath(repo);
+    const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
+    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    // Only this explicitly approved follow-on remediation session unlocks source edits via straddle-audit-report.md.
+    const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', AUDIT_REPORT].map(quote).join(' ') }];
+    const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', 'straddle-audit', ...receipt.exclude.flatMap((e) => ['--exclude', e])];
+    const hooks = {
+      SessionStart: [{ hooks: hook }],
+      SessionEnd: [{ hooks: hook }],
+      Stop: [{ hooks: hook }],
+      PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
+      PostToolUse: [{ hooks: hook }],
+    };
+    if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
+      hooks,
+      statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
+    }, null, 2));
+
+    io.say(io.bold(`Audit remediation in ${label} (${selectedLabel})`));
+    io.say(`  ${label} opens here in a fresh session to fix ONLY ${selectedLabel} from ${AUDIT_REPORT}.`);
+    io.say('  Approve or deny each code change and any Sandbox verification preview in your agent.');
+    io.say();
+
+    const remSession: SessionRun = { client, sessionId: null, skills: ['straddle-audit'], startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
+    const before = snapshot(repo, receipt.exclude);
+    receipt.sessions.push(remSession);
+    receipt.state = 'running';
+    receipt.stateReason = `Audit remediation running in ${label}`;
+    saveReceipt(receipt);
+
+    const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, null) : null;
+    const chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
+    const command = launchCommand({ client, skill: 'straddle-audit', repo, context: remediationPrompt, settingsPath, pluginDir: ready.bundle.path, resume: null });
+    const exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
+    const rollout = follower?.stop();
+
+    remSession.endedAt = new Date().toISOString();
+    remSession.exit = { code: exit.code, signal: exit.signal };
+    const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= remSession.startedAt);
+    const claudeSession = events.findLast((e) => e.kind === 'session-start' && e.session);
+    const chat = chatsBefore ? cursorChat(opts.env, repo, null, chatsBefore) : null;
+    remSession.sessionId = rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
+    const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
+    const messages = rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path));
+    remSession.checklist = verifyChecklist(messages.join('\n'));
+    const after = snapshot(repo, receipt.exclude);
+    remSession.changedFiles = changedFiles(before, after);
+    remSession.evidenceLimits = [...new Set([...before.limits, ...after.limits])];
+
+    const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
+    io.say(io.bold(`Remediation session ended (${ended})`));
+    for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit during remediation: ${sanitizeOneLine(e.path)}`);
+    const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
+    const remAbort = markers.findLast((m) => m.skill === 'straddle-audit' && m.kind !== 'progress');
+    if (exit.error) {
+      finish(receipt, 'blocked', ended);
+      remediationOutcome = ended;
+    } else if (exit.signal) {
+      interrupted(io, receipt, remSession, `${ended} during Audit remediation`);
+      remediationOutcome = `interrupted (${ended})`;
+    } else if (exit.code !== 0) {
+      finish(receipt, 'blocked', `${ended} during Audit remediation`);
+      remediationOutcome = ended;
+    } else if (remAbort?.kind === 'abort') {
+      interrupted(io, receipt, remSession, `your agent reported STRADDLE_ABORT for Audit remediation: ${remAbort.reason ?? 'no reason given'}`);
+      remediationOutcome = `aborted (${remAbort.reason ?? 'no reason given'})`;
+    } else {
+      remediationOk = true;
+      remediationOutcome = 'completed';
+    }
+    io.say();
+  }
+
+  const afterFile = readRepoFile(repo, AUDIT_REPORT, receipt.exclude);
+  const afterReport = afterFile.kind === 'read' ? parseAuditReport(afterFile.text) : null;
+  const reportChanged = afterFile.kind === 'read' && afterFile.text !== beforeFile.text;
+  const diff = compareAuditReports(beforeReport, afterReport, selectedNumbers, reportChanged);
+
+  let reviewOutcome: string;
+  if (!remediationOk) {
+    reviewOutcome = `skipped (remediation ${remediationOutcome})`;
+  } else if (baselineReady) {
+    const review = await runReview(io, receipt, ready, opts, {
+      allowNoPlan: true,
+      intro: 'Audit remediation is done.',
+      stopLabel: 'Skip payment review',
+      autoStart: true,
+    });
+    if (!review.ok && review.stopped) {
+      finish(receipt, 'aborted', review.reason, { env: opts.env });
+      reviewOutcome = `cancelled (${review.reason}; remediation edits stay in place)`;
+    } else if (!review.ok) {
+      finish(receipt, 'completed', 'audit remediation completed; payment review incomplete', { env: opts.env });
+      reviewOutcome = `incomplete (${review.reason})`;
+    } else {
+      finish(receipt, 'completed', `audit remediation completed; payment review: ${review.statusLine}`, { env: opts.env });
+      reviewOutcome = `${review.statusLine} (saved to ${REVIEW_REPORT})`;
+    }
+    io.say();
+  } else {
+    finish(receipt, 'completed', 'audit remediation completed', { env: opts.env });
+    reviewOutcome = `skipped (${baselineReason ?? 'unavailable'}; run \`wizard review --base <pre-fix-commit>\` after committing)`;
+  }
+
+  printAuditRemediationSummary(io, selectedNumbers, diff, reviewOutcome);
 }
 
 async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions): Promise<number> {
@@ -1203,7 +1532,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   try {
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
-    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live', opts.env); }
+    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready, opts, reviewed && begin === 'straddle-go-live'); }
     const watch = page
       ? `Follow the checklist at ${page.url}`
       : client === 'claude'
@@ -1280,7 +1609,20 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
   if (generatedVisual) io.say(`  Generated draft visual fallback: ${PLAN_VISUAL} (Draft / Unapproved; review and approve ${INTEGRATION_PLAN} before running \`wizard test\` or \`wizard integrate\`).`);
-  for (const e of events) if (e.kind === 'edit-denied') io.say(receipt.program === 'adopt' ? `  Blocked an application code edit during adopt: ${e.path}` : `  Blocked an edit before the plan existed: ${e.path}`);
+  for (const e of events) if (e.kind === 'edit-denied') {
+    const safePath = sanitizeOneLine(e.path);
+    io.say(receipt.program === 'adopt'
+      ? `  Blocked an application code edit during adopt: ${safePath}`
+      : leg.includes('straddle-audit')
+        ? `  Blocked an application code edit during read-only audit: ${safePath}`
+        : `  Blocked an edit before the plan existed: ${safePath}`);
+  }
+  const unexpectedAuditEdits = leg.includes('straddle-audit')
+    ? session.changedFiles.filter((file) => !(SKILL_ARTIFACTS as readonly string[]).includes(file))
+    : [];
+  if (unexpectedAuditEdits.length) {
+    io.say(`  Warning: unexpected repository file changes detected during the read-only audit: ${unexpectedAuditEdits.map(sanitizeOneLine).join(', ')}.`);
+  }
   const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
     .map((skill) => {
@@ -1315,8 +1657,9 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   }
   io.say();
   if (skills.includes('straddle-audit')) showAuditFindings(io, receipt);
-  const code = await printReport(io, receipt, atEnd, ready.bundle, opts.env);
-  if (opts.offerLog && events.length) {
+  await maybeOfferAuditRemediation(io, receipt, steps, ready, opts);
+  const code = await printReport(io, receipt, currentProgress(receipt, steps), ready.bundle, opts.env);
+  if (opts.offerLog && readObservedEvents(eventsFile).events.length) {
     active.settled = code;
     await offerLog(io, repo);
   }
@@ -1367,7 +1710,9 @@ function handoffFor(receipt: Receipt, run: readonly SkillName[]): Handoff {
 }
 
 // Manual: the developer runs the program in their own agent and the files decide. I start no process.
-async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: readonly SkillName[], bundle: Bundle, afterReview = false, env?: NodeJS.ProcessEnv): Promise<number> {
+async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: readonly SkillName[], ready: Ready, opts: JourneyOptions, afterReview = false): Promise<number> {
+  const { bundle } = ready;
+  const { env } = opts;
   const label = CLIENT_LABEL[receipt.client!];
   const { prompt, steps: todo } = handoffFor(receipt, run);
   io.say("  Manual: I start no agent. Here's the handoff:");
@@ -1395,7 +1740,8 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   } else {
     finish(receipt, next ? 'ready' : 'completed', next ? `next: ${skillRoute(next).title}` : 'every step is done and on file', { env });
   }
-  return printReport(io, receipt, now, bundle, env);
+  await maybeOfferAuditRemediation(io, receipt, steps, ready, opts);
+  return printReport(io, receipt, currentProgress(receipt, steps), bundle, env);
 }
 
 // ---------- Report ----------
