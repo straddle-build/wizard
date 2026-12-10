@@ -99,6 +99,16 @@ test('Cursor manual install instructs importing the GitHub skills repo as a team
   if (plan.kind !== 'manual') return;
   assert.ok(plan.steps.some((step) => step.includes('https://github.com/straddle-build/skills')), plan.steps.join('\n'));
   assert.equal(plan.steps.some((step) => step.includes(check.bundle.path)), false, plan.steps.join('\n'));
+  assert.ok(plan.steps.some((step) => step.includes('OAuth')), plan.steps.join('\n'));
+  assert.equal(plan.steps.some((step) => step.includes('STRADDLE_API_KEY')), false, plan.steps.join('\n'));
+  const mcpPlan = mcpAddPlan(state);
+  assert.equal(mcpPlan.kind, 'manual');
+  if (mcpPlan.kind === 'manual') {
+    const joined = mcpPlan.steps.join('\n');
+    assert.ok(joined.includes(API_MCP_URL), joined);
+    assert.equal(joined.includes('Authorization'), false, joined);
+    assert.equal(joined.includes('STRADDLE_API_KEY'), false, joined);
+  }
 });
 
 test('Cursor login detection parses structured JSON status, falls back to plain status on unsupported flags, and reports null on unknown or failed status', () => {
@@ -905,24 +915,24 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
   const cases = [
     {
       client: 'vscode' as const,
-      placeholder: '${env:STRADDLE_API_KEY}',
-      expectedApi: { type: 'http', url: API_MCP_URL, headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } },
+      legacyApi: { type: 'http', url: `${API_MCP_URL}/`, headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } },
+      expectedApi: { type: 'http', url: API_MCP_URL },
       expectedDocs: { type: 'http', url: DOCS_MCP_URL },
       readServers: (doc: Record<string, unknown>) => doc.servers as Record<string, unknown>,
       buildDoc: (servers: Record<string, unknown>) => ({ inputs: [{ id: 'x', type: 'promptString' }], servers }),
     },
     {
       client: 'copilot' as const,
-      placeholder: '${STRADDLE_API_KEY}',
-      expectedApi: { type: 'http', url: API_MCP_URL, headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' }, tools: ['*'] },
+      legacyApi: { type: 'http', url: `${API_MCP_URL}/`, headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' }, tools: ['*'] },
+      expectedApi: { type: 'http', url: API_MCP_URL, tools: ['*'] },
       expectedDocs: { type: 'http', url: DOCS_MCP_URL, tools: ['*'] },
       readServers: (doc: Record<string, unknown>) => doc.mcpServers as Record<string, unknown>,
       buildDoc: (servers: Record<string, unknown>) => ({ version: 1, mcpServers: servers }),
     },
     {
       client: 'opencode' as const,
-      placeholder: '{env:STRADDLE_API_KEY}',
-      expectedApi: { type: 'remote', url: API_MCP_URL, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+      legacyApi: { type: 'remote', url: `${API_MCP_URL}/`, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+      expectedApi: { type: 'remote', url: API_MCP_URL },
       expectedDocs: { type: 'remote', url: DOCS_MCP_URL },
       readServers: (doc: Record<string, unknown>) => (doc.mcp as Record<string, unknown>).servers as Record<string, unknown>,
       buildDoc: (servers: Record<string, unknown>) => ({ $schema: 'https://opencode.ai/config.json', theme: 'dark', mcp: { servers } }),
@@ -949,17 +959,18 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     assert.equal(existsSync(dirname(configPath)), false, `${tc.client} dry-run must not mkdir`);
     if (createPlan.kind !== 'file') continue;
     assert.equal(createPlan.path, configPath);
-    assert.equal(createPlan.preview.includes(tc.placeholder), true, tc.client);
+    assert.equal(createPlan.preview.includes('Authorization'), false, tc.client);
+    assert.equal(createPlan.preview.includes('STRADDLE_API_KEY'), false, tc.client);
     assert.equal(createPlan.preview.includes(secret), false, tc.client);
     assert.equal(createPlan.content.includes(secret), false, tc.client);
+    assert.equal(createPlan.note.includes('OAuth'), true, tc.client);
     assert.equal(createPlan.note.includes(secret), false, tc.client);
-
     // Apply creates parent directories and writes owner-only 0o600 config file.
     const applied = applyFilePlan(createPlan);
     assert.deepEqual(applied, { ok: true }, tc.client);
     const written = readFileSync(configPath, 'utf8');
     assert.equal(written.includes(secret), false, tc.client);
-    assert.equal(written.includes(tc.placeholder), true, tc.client);
+    assert.equal(written.includes('Authorization'), false, tc.client);
     if (process.platform !== 'win32') {
       assert.equal(statSync(configPath).mode & 0o777, 0o600, tc.client);
     }
@@ -1025,9 +1036,9 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
       assert.equal(foreignOnlyPlan.steps.join('\n').includes(secret), false);
     }
 
-    // Owned entry with outdated config (e.g. missing Authorization header) is updated to the safe env placeholder.
+    // Owned entry with legacy header-auth config is migrated cleanly to keyless OAuth.
     writeFileSync(configPath, JSON.stringify(tc.buildDoc({
-      'straddle-api': { type: tc.expectedApi.type, url: `${API_MCP_URL}/` },
+      'straddle-api': tc.legacyApi,
       'straddle-docs': tc.expectedDocs,
     })));
     const updatePlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
@@ -1053,7 +1064,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     assert.equal(doc.theme, 'light');
     assert.deepEqual(doc.mcp, {
       'other-tool': otherLocal,
-      'straddle-api': { type: 'remote', url: API_MCP_URL, oauth: false, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } },
+      'straddle-api': { type: 'remote', url: API_MCP_URL },
       'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
     });
   }

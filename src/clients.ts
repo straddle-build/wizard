@@ -399,7 +399,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
     marketplace,
     mcpServers: readClaudeMcpServers(env),
     apiMcp: plugin.state === 'installed'
-      ? 'declared by the Straddle plugin; Claude Code sends STRADDLE_API_KEY from the environment it starts in'
+      ? 'declared by the Straddle plugin (connects via OAuth when prompted)'
       : plugin.state === 'disabled'
         ? 'Straddle plugin is installed but disabled (enable it, or run `wizard install --client claude` or `wizard mcp add --client claude`)'
         : 'not declared (install the plugin, or `wizard mcp add --client claude`)',
@@ -440,7 +440,7 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     apiMcp: bearer
       ? `straddle-api reads ${bearer} (codex mcp)`
       : api
-        ? 'registered without a credential: run `wizard mcp add --client codex` so straddle-api reads STRADDLE_API_KEY'
+        ? 'straddle-api uses OAuth (codex mcp)'
         : 'not registered',
   };
 }
@@ -508,7 +508,7 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
     apiMcp: configured
       ? `${configured} in ~/.cursor/mcp.json`
       : declaring
-        ? `declared by the Straddle plugin in ${declaring}, which Cursor names plugin-${basename(declaring)}-straddle-api; cursor-agent sends STRADDLE_API_KEY from the environment it starts in`
+        ? `declared by the Straddle plugin in ${declaring}, which Cursor names plugin-${basename(declaring)}-straddle-api; connects via OAuth when prompted`
         : 'not detected: no straddle-api in ~/.cursor/mcp.json or a local Straddle plugin (I can\'t see team-marketplace installs)',
   };
 }
@@ -596,7 +596,7 @@ export type McpConfigPlan = ConfigPlan | FileConfigPlan;
 const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
   `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the "straddle" plugin.`,
-  'Enter your Straddle API key when Cursor asks for STRADDLE_API_KEY. Never paste it into the Wizard.',
+  'Sign in to straddle-api via OAuth when Cursor prompts to connect. Never paste an API key into the Wizard.',
 ];
 
 export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
@@ -611,14 +611,11 @@ export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
     commands.push({ bin: 'claude', args: ['plugin', 'install', PLUGIN_ID] });
     return { kind: 'commands', commands, note: 'User scope. Other plugins, marketplaces and MCP servers stay as they are.' };
   }
-  commands.push(
-    { bin: 'codex', args: ['plugin', 'add', PLUGIN_ID] },
-    { bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL, '--bearer-token-env-var', 'STRADDLE_API_KEY'] },
-  );
+  commands.push({ bin: 'codex', args: ['plugin', 'add', PLUGIN_ID] });
   return {
     kind: 'commands',
     commands,
-    note: 'The last command lets straddle-api read STRADDLE_API_KEY from the environment Codex starts in; the plugin alone cannot carry a credential. Other plugins and MCP servers stay as they are.',
+    note: 'The Straddle plugin declares straddle-api (OAuth) and straddle-docs. Other plugins and MCP servers stay as they are.',
   };
 }
 
@@ -644,9 +641,7 @@ export function removePlan(state: ClientState, bundle: Bundle | null = null): Co
   const marketplaceCmd: Command = client === 'claude'
     ? { bin: 'claude', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not found/i }
     : { bin: 'codex', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not (found|configured)|No marketplace/i };
-  const removeNote = client === 'claude'
-    ? 'Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with `wizard mcp add` stay until `wizard mcp remove`.'
-    : 'Only the Straddle plugin and its "straddle" marketplace are removed. Run `wizard mcp remove --client codex` to remove the straddle-api credential route.';
+  const removeNote = 'Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with `wizard mcp add` stay until `wizard mcp remove`.';
 
   if (state.marketplace.state === 'unverified') {
     return {
@@ -707,18 +702,11 @@ export function removePlan(state: ClientState, bundle: Bundle | null = null): Co
   };
 }
 
-const MCP_ENV_PLACEHOLDER: Record<McpOnlyClientName, string> = {
-  vscode: '${env:STRADDLE_API_KEY}',
-  copilot: '${STRADDLE_API_KEY}',
-  opencode: '{env:STRADDLE_API_KEY}',
-};
-
 const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Record<string, unknown>>> = {
   vscode: {
     'straddle-api': {
       type: 'http',
       url: API_MCP_URL,
-      headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' },
     },
     'straddle-docs': {
       type: 'http',
@@ -729,7 +717,6 @@ const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Re
     'straddle-api': {
       type: 'http',
       url: API_MCP_URL,
-      headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' },
       tools: ['*'],
     },
     'straddle-docs': {
@@ -742,8 +729,6 @@ const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Re
     'straddle-api': {
       type: 'remote',
       url: API_MCP_URL,
-      oauth: false,
-      headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' },
     },
     'straddle-docs': {
       type: 'remote',
@@ -802,7 +787,6 @@ function foreignFileMcpLine(configPath: string, name: StraddleMcpName, url: stri
 
 function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
   const read = readMcpConfigFile(state.name, state.configPath);
-  const placeholder = MCP_ENV_PLACEHOLDER[state.name];
   if (read.kind === 'unverified') {
     const snippet = JSON.stringify(buildMcpContainerDoc(DEFAULT_MCP_LAYOUT[state.name], {}, {
       'straddle-api': expectedMcpEntry(state.name, 'straddle-api'),
@@ -833,7 +817,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
       actions: [`Create ${state.configPath}`, 'Add straddle-api', 'Add straddle-docs'],
       preview: JSON.stringify(nextDoc, null, 2),
       content: `${JSON.stringify(nextDoc, null, 2)}\n`,
-      note: `straddle-api uses the literal placeholder ${placeholder}; ${state.label} reads STRADDLE_API_KEY from your environment.`,
+      note: `straddle-api uses OAuth; ${state.label} prompts you to sign in when it connects.`,
     };
   }
 
@@ -881,7 +865,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
   const nextDoc = buildMcpContainerDoc(read.layout, read.root, nextServers);
   const notes: string[] = [];
   if (Object.hasOwn(previewEntries, 'straddle-api')) {
-    notes.push(`straddle-api uses the literal placeholder ${placeholder}; ${state.label} reads STRADDLE_API_KEY from your environment.`);
+    notes.push(`straddle-api uses OAuth; ${state.label} prompts you to sign in when it connects.`);
   }
   notes.push('Other MCP servers and config keys stay as they are.');
   for (const { name, url } of foreign) notes.push(foreignFileMcpLine(state.configPath, name, url, 'overwrite'));
@@ -1018,8 +1002,8 @@ export function mcpAddPlan(state: McpClientState): McpConfigPlan {
     return {
       kind: 'manual',
       steps: [
-        "I don't configure Cursor's MCP servers. Add these in Cursor (Settings > MCP), or merge them into ~/.cursor/mcp.json:",
-        JSON.stringify({ mcpServers: { 'straddle-api': { url: API_MCP_URL, headers: { Authorization: 'Bearer ${env:STRADDLE_API_KEY}' } }, 'straddle-docs': { url: DOCS_MCP_URL } } }, null, 2),
+        "I don't configure Cursor's MCP servers. Add these in Cursor (Settings > MCP), or merge them into ~/.cursor/mcp.json (Cursor prompts for OAuth sign-in when straddle-api connects):",
+        JSON.stringify({ mcpServers: { 'straddle-api': { url: API_MCP_URL }, 'straddle-docs': { url: DOCS_MCP_URL } } }, null, 2),
         `Guide: ${CONNECT_MCP_GUIDE}`,
       ],
     };
@@ -1029,15 +1013,18 @@ export function mcpAddPlan(state: McpClientState): McpConfigPlan {
     return {
       kind: 'commands',
       commands: [
-        { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-api', API_MCP_URL, '-H', 'Authorization: Bearer ${STRADDLE_API_KEY}'], already: /already exists/ },
+        { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-api', API_MCP_URL], already: /already exists/ },
         { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-docs', DOCS_MCP_URL], already: /already exists/ },
       ],
-      note: 'User scope. The header holds the literal text ${STRADDLE_API_KEY}; Claude Code reads the value from the environment it starts in. Other MCP servers stay as they are.',
+      note: 'User scope. straddle-api uses OAuth; Claude Code prompts you to sign in when it connects. Other MCP servers stay as they are.',
     };
   }
-  const commands: Command[] = [{ bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL, '--bearer-token-env-var', 'STRADDLE_API_KEY'] }];
-  if (state.plugin.state !== 'installed') commands.push({ bin: 'codex', args: ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL] });
-  return { kind: 'commands', commands, note: 'straddle-api reads STRADDLE_API_KEY from the environment Codex starts in. Other MCP servers stay as they are.' };
+  if (state.plugin.state === 'installed') return { kind: 'nothing', note: 'The Straddle plugin already declares straddle-api and straddle-docs in Codex. Nothing to add.' };
+  const commands: Command[] = [
+    { bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL] },
+    { bin: 'codex', args: ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL] },
+  ];
+  return { kind: 'commands', commands, note: 'straddle-api uses OAuth; Codex prompts you to sign in when it connects. Other MCP servers stay as they are.' };
 }
 
 function mcpRemoveCommand(client: 'claude' | 'codex', name: StraddleMcpName): Command {

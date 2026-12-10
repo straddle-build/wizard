@@ -1228,7 +1228,8 @@ test('mcp add registers only Straddle servers through native commands and skips 
   claude.setState({ installed: true });
   const withPlugin = await runWizard(['mcp', 'add', '--client', 'claude', '--yes'], { cwd: repo, claude });
 
-  assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-api https:\/\/mcp\.straddle\.com\/mcp -H 'Authorization: Bearer \$\{STRADDLE_API_KEY\}'/);
+  assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-api https:\/\/mcp\.straddle\.com\/mcp\b/);
+  assert.doesNotMatch(add.stdout, /Authorization: Bearer/);
   assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-docs https:\/\/mcp\.straddle\.com\/docs/);
   assert.match(again.stdout, /already\s+claude mcp add .* straddle-api/);
   assert.match(remove.stdout, /ok\s+claude mcp remove -s user straddle-api/);

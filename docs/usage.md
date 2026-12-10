@@ -57,18 +57,18 @@ The plugin connects your agent to the following services.
 
 | Service | Server name | Authentication |
 | --- | --- | --- |
-| API MCP | `straddle-api` | Bearer token from `STRADDLE_API_KEY` |
+| API MCP | `straddle-api` | OAuth sign-in (or Direct Bearer for header-auth clients) |
 | Docs MCP | `straddle-docs` | Public documentation |
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
 
-Claude Code receives both servers through the plugin. Codex needs a client-level API MCP registration that reads `STRADDLE_API_KEY`; `wizard install` includes that registration. To configure the servers separately:
+Claude Code and Codex receive both servers through the Straddle plugin and sign in to `straddle-api` via OAuth when prompted. To configure client-level servers separately:
 
 ```sh
 wizard mcp add --client codex
 ```
 
-Cursor setup prints JSON for you to merge into its configuration. `wizard mcp remove --client codex` removes the two named Straddle servers.
+Cursor setup prints JSON for you to merge into its configuration (Cursor prompts for OAuth sign-in when `straddle-api` connects). `wizard mcp remove --client codex` removes the two named client-level Straddle servers.
 
 ### Choose Auto or Manual
 
