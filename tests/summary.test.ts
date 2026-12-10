@@ -8,7 +8,7 @@ import { redact } from '../src/log.ts';
 import { approvalHash } from '../src/progress.ts';
 import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { PR_SUMMARY_FILE, buildPrSummary, generatePrSummary, writePrSummary } from '../src/summary.ts';
-import { nextRepo, tempDir, writeFiles } from './helpers.ts';
+import { BUNDLE_WITHOUT_REVIEW, fakeClients, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 function makePlan(opts?: { approved?: boolean; editAfterApproval?: boolean; extraDecision?: string }): { text: string; hash: string } {
   const base = [
@@ -213,7 +213,6 @@ test('complete run with migration, pipe-in-code Sandbox table, payment review, a
   assert.equal(summary.plans[1]!.state, 'approved');
   assert.equal(summary.plans[1]!.hash, `sha256:${migPlan.hash.slice(0, 16)}`);
 
-  // Pipe-inside-code-cell rows parsed accurately; older test run excluded; non-UUID row counted and omitted.
   assert.deepEqual(summary.sandboxIds.records, [
     { file: 'straddle-integration-report.md', label: 'create customer', id: custId, origin: 'created' },
     { file: 'straddle-test-evidence.md', label: 'charge', id: chargeId, origin: 'created' },
@@ -222,14 +221,12 @@ test('complete run with migration, pipe-in-code Sandbox table, payment review, a
   assert.ok(!summary.markdown.includes(oldRunChargeId));
   assert.ok(!summary.markdown.includes('not-a-uuid-token'));
 
-  // Payment review parsed and aligned with approved plan.
   assert.equal(summary.paymentReview.state, 'present');
   assert.equal(summary.paymentReview.verdict, 'findings');
   assert.equal(summary.paymentReview.planHashAlignment, 'matches');
   assert.equal(summary.paymentReview.counts.medium, 1);
   assert.equal(summary.paymentReview.codeHash, `sha256:${codeHash.slice(0, 16)}`);
 
-  // Written file matches returned markdown and survives redact() idempotently.
   const written = readFileSync(join(repo, PR_SUMMARY_FILE), 'utf8');
   assert.equal(written, summary.markdown);
   assert.equal(redact(written), written);
@@ -320,7 +317,6 @@ test('incomplete run with edited-after-approval plan, Go Live gaps, and missing 
   assert.match(built.summary.markdown, /NOT APPROVED \(edited after approval\)/);
   assert.match(built.summary.markdown, /No changed files recorded yet\. Planned file changes:/);
   assert.match(built.summary.markdown, /Set STRADDLE_WEBHOOK_SECRET in Production/);
-  // Contract-files-only repo never creates .straddle-wizard/.
   assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
 });
 
@@ -451,7 +447,6 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
   const target = join(outside, 'secret.txt');
   writeFileSync(target, 'ORIGINAL_CONTENT\n');
 
-  // 1) Symlink destination refused; target untouched.
   const dest = join(repo, PR_SUMMARY_FILE);
   symlinkSync(target, dest);
   const symRes = writePrSummary(repo, '# Summary\n');
@@ -460,21 +455,18 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
   assert.equal(lstatSync(dest).isSymbolicLink(), true);
   assert.equal(readFileSync(target, 'utf8'), 'ORIGINAL_CONTENT\n');
 
-  // 2) Directory destination refused.
   const dirRepo = nextRepo();
   mkdirSync(join(dirRepo, PR_SUMMARY_FILE));
   const dirRes = writePrSummary(dirRepo, '# Summary\n');
   assert.equal(dirRes.ok, false);
   assert.match(dirRes.reason, /isn't a regular file/);
 
-  // 3) --exclude match refused.
   const exclRepo = nextRepo();
   const exclRes = writePrSummary(exclRepo, '# Summary\n', [PR_SUMMARY_FILE]);
   assert.equal(exclRes.ok, false);
   assert.match(exclRes.reason, /--exclude/);
   assert.equal(existsSync(join(exclRepo, PR_SUMMARY_FILE)), false);
 
-  // 4) FIFO destination refused without blocking.
   const fifoRepo = nextRepo();
   const fifoPath = join(fifoRepo, PR_SUMMARY_FILE);
   execFileSync('mkfifo', [fifoPath]);
@@ -482,7 +474,6 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
   assert.equal(fifoRes.ok, false);
   assert.match(fifoRes.reason, /isn't a regular file/);
 
-  // 5) Excluded or symlinked contract files are never read into the summary.
   const secretRepo = nextRepo();
   const plan = makePlan();
   writeFiles(secretRepo, { 'straddle-integration-plan.md': plan.text });
@@ -496,4 +487,128 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
   assert.equal(builtWithPlan.ok, true);
   assert.equal(builtWithPlan.summary.paymentReview.state, 'skipped');
   assert.ok(!builtWithPlan.summary.markdown.includes('SYMLINK_SENTINEL_LEAK'));
+});
+
+test('wizard summary CLI prints redacted markdown, supports --dir/--exclude/--json, and exits 1 when missing or blocked', async () => {
+  const emptyRepo = nextRepo();
+  const missing = await runWizard(['summary', '--dir', emptyRepo], { cwd: tempDir('summary-cwd') });
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /No Straddle receipt or contract files found/);
+
+  const missingJson = await runWizard(['summary', '--dir', emptyRepo, '--json'], { cwd: tempDir('summary-cwd-json') });
+  assert.equal(missingJson.code, 1);
+  assert.equal(JSON.parse(missingJson.stdout).ok, false);
+
+  const repo = nextRepo();
+  const plan = makePlan();
+  const secretCanary = ['sk', 'live', 'CLICANARY11223344'].join('_');
+  writeFiles(repo, {
+    'straddle-setup.md': `# Straddle Setup report\n\nStatus: complete\n`,
+    'straddle-integration-plan.md': plan.text,
+    'straddle-integration-report.md': [
+      '# Straddle integration report',
+      '',
+      'Status: complete',
+      'Plan: straddle-integration-plan.md',
+      `Plan hash: ${plan.hash}`,
+      '',
+      '## Changed files',
+      '| File | Change, in one line | Plan row |',
+      '| --- | --- | --- |',
+      `| \`src/straddle.ts\` | client setup (${secretCanary}) | 1 |`,
+    ].join('\n'),
+  });
+
+  const mdRun = await runWizard(['summary', '--dir', repo], { cwd: tempDir('summary-caller') });
+  assert.equal(mdRun.code, 0, mdRun.stderr);
+  const onDisk = readFileSync(join(repo, PR_SUMMARY_FILE), 'utf8');
+  assert.equal(mdRun.stdout, onDisk);
+  assert.ok(!mdRun.stdout.includes(secretCanary));
+  assert.ok(!onDisk.includes(secretCanary));
+  assert.match(mdRun.stdout, /# Straddle PR & Compliance Summary/);
+  assert.match(mdRun.stdout, new RegExp(`sha256:${plan.hash.slice(0, 16)}`));
+
+  const jsonRun = await runWizard(['summary', '--dir', repo, '--json'], { cwd: tempDir('summary-caller-json') });
+  assert.equal(jsonRun.code, 0, jsonRun.stderr);
+  const parsed = JSON.parse(jsonRun.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.written, true);
+  assert.equal(parsed.summaryFile, PR_SUMMARY_FILE);
+  assert.ok(!jsonRun.stdout.includes(secretCanary));
+  assert.equal(parsed.plans[0].state, 'approved');
+
+  const exclRun = await runWizard(['summary', '--dir', repo, '--exclude', PR_SUMMARY_FILE], { cwd: tempDir('summary-caller-excl') });
+  assert.equal(exclRun.code, 1);
+  assert.match(exclRun.stderr, /--exclude/);
+
+  const symRepo = nextRepo();
+  writeFiles(symRepo, { 'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n' });
+  const outside = tempDir('summary-cli-sym');
+  const target = join(outside, 'target.txt');
+  writeFileSync(target, 'UNTOUCHED\n');
+  symlinkSync(target, join(symRepo, PR_SUMMARY_FILE));
+  const symRun = await runWizard(['summary', '--dir', symRepo], { cwd: symRepo });
+  assert.equal(symRun.code, 1);
+  assert.match(symRun.stderr, /isn't a regular file/);
+  assert.equal(readFileSync(target, 'utf8'), 'UNTOUCHED\n');
+});
+
+test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and degrade gracefully when blocked', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = {
+    STRADDLE_API_KEY: ['sk', 'sandbox', 'dummy000000'].join('_'),
+    STRADDLE_ENVIRONMENT: 'sandbox',
+    STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+    ...fake.env,
+  };
+  const plan = makePlan();
+  const chargeId = '0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e';
+
+  const setupRepo = nextRepo();
+  writeFiles(setupRepo, { 'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n' });
+  const setupRun = await runWizard(['setup', '--client', 'cursor', '--mode', 'manual'], {
+    cwd: setupRepo,
+    env,
+    input: ['1', '1', '1', '1', '1', '1'],
+  });
+  assert.equal(setupRun.code, 0, setupRun.stdout + setupRun.stderr);
+  assert.match(setupRun.stdout, /PR summary\s+straddle-pr-summary\.md \(run `wizard summary` to regenerate\)/);
+  assert.equal(existsSync(join(setupRepo, PR_SUMMARY_FILE)), true);
+  assert.match(readFileSync(join(setupRepo, PR_SUMMARY_FILE), 'utf8'), /# Straddle PR & Compliance Summary/);
+
+  const blockedRepo = nextRepo();
+  writeFiles(blockedRepo, { 'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n' });
+  const outside = tempDir('journey-summary-sym');
+  const target = join(outside, 'keep.txt');
+  writeFileSync(target, 'KEEP_ME\n');
+  symlinkSync(target, join(blockedRepo, PR_SUMMARY_FILE));
+  const blockedRun = await runWizard(['setup', '--client', 'cursor', '--mode', 'manual'], {
+    cwd: blockedRepo,
+    env,
+    input: ['1', '1', '1', '1', '1', '1'],
+  });
+  assert.equal(blockedRun.code, 0, blockedRun.stdout + blockedRun.stderr);
+  assert.match(blockedRun.stdout, /PR summary\s+not written \(straddle-pr-summary\.md in the repository isn't a regular file/);
+  assert.equal(readFileSync(target, 'utf8'), 'KEEP_ME\n');
+
+  const skipRepo = nextRepo();
+  writeFiles(skipRepo, {
+    'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n',
+    'straddle-integration-plan.md': plan.text,
+    'straddle-integration-report.md': `# Straddle integration report\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${plan.hash}\n`,
+    'straddle-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${plan.hash}\nLatest run: r1\nTest charge: ${chargeId}\n\n## Run r1, 2026-10-01\n\n- Target: Straddle Sandbox\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| charge | ${chargeId} | ch-1 | platform | paid | SDK | no | created |\n`,
+  });
+  const skipReceipt = newReceipt({ repo: skipRepo, program: 'integration', pid: process.pid });
+  skipReceipt.client = 'cursor';
+  skipReceipt.mode = 'manual';
+  skipReceipt.state = 'ready';
+  skipReceipt.stateReason = 'next: Go Live';
+  saveReceipt(skipReceipt);
+
+  const finishRun = await runWizard(['resume'], { cwd: skipRepo, env, input: ['2'] });
+  assert.equal(finishRun.code, 0, finishRun.stdout + finishRun.stderr);
+  assert.match(finishRun.stdout, /PR summary written to straddle-pr-summary\.md/);
+  const skipSummary = readFileSync(join(skipRepo, PR_SUMMARY_FILE), 'utf8');
+  assert.match(skipSummary, /Status: Complete \(Go Live skipped\)/);
+  assert.ok(skipSummary.includes(chargeId));
 });

@@ -21,6 +21,7 @@ import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaselin
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
@@ -823,9 +824,11 @@ function reviewApplies(receipt: Receipt, skills: readonly SkillName[], bundle: B
   return hasReview(bundle) && client && skills.includes('straddle-go-live') && (skills.includes('straddle-integrate') || skills.includes('straddle-migrate'));
 }
 
+const reviewExcludes = (exclude: readonly string[]) => exclude.includes(PR_SUMMARY_FILE) ? exclude : [...exclude, PR_SUMMARY_FILE];
+
 function recordBaseline(io: Prompter, receipt: Receipt, skills: readonly SkillName[], bundle: Bundle, env: NodeJS.ProcessEnv): void {
   if (!hasReview(bundle) || !skills.includes('straddle-go-live') || !(skills.includes('straddle-integrate') || skills.includes('straddle-migrate'))) return;
-  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, receipt.exclude, receipt.sessions.length === 0);
+  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), receipt.sessions.length === 0);
   if (result.ok && result.created) io.say(`  I recorded this repo's starting state (${runRef(receipt.runId)}) for ${reviewApplies(receipt, skills, bundle) ? 'the payment review after Test' : "Go Live's payment review row; no review runs in this client"}.`);
   else if (!result.ok) io.say(`  The payment review can't scope this repo: ${result.reason}. Go Live will list that as a warning.`);
 }
@@ -835,7 +838,7 @@ function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv)
   const report = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
   const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
   if (!baseline || report.kind !== 'read' || plan.kind !== 'read') return false;
-  const now = codeHash(receipt.repo, bundle, baseline.snapshot, env, receipt.exclude);
+  const now = codeHash(receipt.repo, bundle, baseline.snapshot, env, reviewExcludes(receipt.exclude));
   const status = header(report.text, 'Status');
   return now.ok && (status === 'clean' || status === 'findings') && header(report.text, 'Code hash') === now.hash && header(report.text, 'Plan hash') === approvalHash(plan.text);
 }
@@ -853,7 +856,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   mkdirSync(runDir, { recursive: true });
   const scope = `${WIZARD_DIR}/runs/${receipt.runId}/review-scope`;
   const planFile = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
-  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, receipt.exclude, join(repo, scope));
+  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
   if (!before.ok) return { ok: false, reason: before.reason };
   const eventsFile = eventsPath(repo);
   const settingsPath = join(runDir, `review-${receipt.sessions.length + 1}.settings.json`);
@@ -915,7 +918,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
   const report = parseReport(rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages));
   if (!report.ok) return { ok: false, reason: report.reason };
-  const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, receipt.exclude);
+  const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, reviewExcludes(receipt.exclude));
   if (!after.ok || after.hash !== before.hash) return { ok: false, reason: 'the code changed while the payment review ran' };
   if (report.codeHash !== null ? report.codeHash !== before.hash : report.status !== 'incomplete') return { ok: false, reason: "the report's Code hash isn't the code's" };
   // The same plan binding Go Live and a saved report need: a review of another plan never counts.
@@ -1201,8 +1204,15 @@ function printInStraddle(io: Prompter, receipt: Receipt): void {
 // `wizard status`, the status line and resume show the program finished until that plan changes.
 function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string): number {
   appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash }]);
+  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live');
   io.say('Finished, without Go Live. `wizard status` and `wizard resume` now show the program as finished; if the plan changes, Go Live is back on the list. Run `wizard go-live` whenever you want the Production readiness review.');
-  return finish(receipt, 'completed', 'you finished after Test and skipped Go Live');
+  const prSummary = generatePrSummary(receipt.repo, receipt.exclude);
+  if (prSummary.ok) {
+    io.say(prSummary.write.ok
+      ? `PR summary written to ${PR_SUMMARY_FILE} (run \`wizard summary\` to regenerate or print it).`
+      : `PR summary not written (${prSummary.write.reason}). Run \`wizard summary\` to print it.`);
+  }
+  return code;
 }
 
 const FINISH_HERE = 'Finish here (skip Go Live)';
@@ -1217,6 +1227,7 @@ function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number;
 }
 
 async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null): Promise<number> {
+  const prSummary = receipt.state === 'completed' ? generatePrSummary(receipt.repo, receipt.exclude) : null;
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
     ['Reason', receipt.stateReason],
@@ -1225,6 +1236,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
     ['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`],
     ...readObservedEvents(eventsPath(receipt.repo)).events.length ? [['Session log', 'wizard log'] as [string, string]] : [],
+    ...(prSummary?.ok
+      ? [[
+        'PR summary',
+        prSummary.write.ok
+          ? `${PR_SUMMARY_FILE} (run \`wizard summary\` to regenerate)`
+          : `not written (${prSummary.write.reason}); run \`wizard summary\` to print`,
+      ] as [string, string]]
+      : []),
   ];
   const look = io.look;
   if (look) io.say(card(look, title, rows));
