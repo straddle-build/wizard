@@ -243,7 +243,6 @@ test('section and tableRows ignore headings and pipes inside fenced code blocks 
     '| --- | --- |',
     '| Notification path | `webhook | fifo` |',
     '',
-    'Notes after first table.',
     '| Other | Table |',
     '| --- | --- |',
     '| x | y |',

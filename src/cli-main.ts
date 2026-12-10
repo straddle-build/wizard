@@ -367,10 +367,12 @@ function summary(): number {
   }
   if (!result.write.ok) {
     if (values.json) {
-      say(JSON.stringify({ ok: false, written: false, writeError: redact(sanitize(result.write.reason)), ...result.summary }, null, 2));
+      say(JSON.stringify({ ok: false, written: false, writeError: result.write.reason, ...result.summary }, null, 2));
       return 1;
     }
-    fail(result.write.reason, 1);
+    process.stderr.write(`${result.write.reason}\n`);
+    process.stdout.write(result.summary.markdown);
+    return 1;
   }
   if (values.json) {
     say(JSON.stringify({ ok: true, written: true, path: redact(sanitize(result.write.path)), ...result.summary }, null, 2));

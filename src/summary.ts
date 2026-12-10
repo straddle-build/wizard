@@ -200,7 +200,7 @@ function isPlaceholderValue(value: string): boolean {
     || trimmed.startsWith('<')
     || trimmed.includes(' / ')
     || trimmed.startsWith('open (')
-    || trimmed.toLowerCase() === 'unresolved'
+    || /^(?:unresolved|not decided)$/i.test(trimmed)
     || PLACEHOLDER_CELL.test(trimmed);
 }
 
@@ -635,7 +635,7 @@ function renderMarkdown(summary: Omit<PrSummary, 'markdown'>): string {
       ? `matches approved plan (${pr.planHash ? `\`${pr.planHash}\`` : 'verified'})`
       : pr.planHashAlignment === 'mismatch'
         ? `STALE: does not match approved plan${pr.planHash ? ` (report: \`${pr.planHash}\`)` : ''}`
-        : pr.planHash ? `\`${pr.planHash}\` (no approved plan to compare)` : 'unverified';
+        : pr.planHash ? `\`${pr.planHash}\` (no approved integration plan to compare)` : 'unverified';
     lines.push(`- Plan hash alignment: ${planAlignText}`);
     lines.push(`- Code hash: ${pr.codeHash ? `\`${pr.codeHash}\`` : 'none'}`);
     if (pr.filesReviewed !== null) lines.push(`- Session files reviewed: ${pr.filesReviewed}`);
@@ -746,9 +746,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
 
   const hasMigrationFile = files.get(MIGRATION_PLAN)?.kind !== 'absent' || files.get(MIGRATION_REPORT)?.kind !== 'absent';
   const program: ProgramName = receipt?.program ?? 'integration';
-  const providers = receipt
-    ? ((receipt.context.providers?.length ? receipt.context.providers : (hasMigrationFile && program === 'integration' ? ['migration'] : [])))
-    : (hasMigrationFile ? ['migration'] : []);
+  const providers = receipt?.context.providers ?? (hasMigrationFile ? ['migration'] : []);
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
   const events = readSafeObservedEvents(repo);
@@ -799,7 +797,6 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     if (inspected.approvedFullHash) approvedFullHashes.set(MIGRATION_PLAN, inspected.approvedFullHash);
   }
 
-  const activeApprovedHash = approvedFullHashes.get(INTEGRATION_PLAN) ?? approvedFullHashes.get(MIGRATION_PLAN) ?? null;
   const scope = {
     decisions: extractDecisions(files, receipt),
     ...extractFileChanges(files, receipt),
@@ -818,7 +815,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     staleFiles: staleSandboxFiles(files, approvedFullHashes, sandbox.records),
   };
 
-  const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, activeApprovedHash);
+  const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(INTEGRATION_PLAN) ?? null);
   const goLive = extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
   const verifyChecklist = extractVerifyChecklist(files, receipt);
 
@@ -858,7 +855,7 @@ function checkDestinationRegular(dest: string): string | null {
     return null;
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return null;
-    return error instanceof Error ? error.message : String(error);
+    return cleanOneLine(error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -884,7 +881,7 @@ export function writePrSummary(repo: string, markdown: string, exclude: readonly
     return { ok: true, path: dest };
   } catch (error) {
     rmSync(tmp, { force: true });
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    return { ok: false, reason: cleanOneLine(error instanceof Error ? error.message : String(error)) };
   }
 }
 

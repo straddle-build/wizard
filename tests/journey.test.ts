@@ -302,6 +302,28 @@ test('payment review: the program ends at Test, a fresh read-only review prints 
   assert.equal(receipt.state, 'completed');
 });
 
+test('generating a PR summary does not make Go Live repeat a current payment review', async () => {
+  const repo = nextRepo();
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const claude = fakeClaude();
+  claude.sessions({
+    ...REVIEWED,
+    'straddle-go-live': { ...REVIEWED['straddle-go-live'], writes: [], text: handoff('straddle-go-live', 'not_ready') },
+  });
+  const first = await runWizard([], { cwd: repo, claude, env: WITH_REVIEW, input: [...CHOOSE_CONTEXT, '1', '1', '1'] });
+  assert.match(first.stdout, /Payment review: clean\. I saved it/);
+  const summary = await runWizard(['summary'], { cwd: repo });
+  assert.equal(summary.code, 0, summary.stderr);
+  assert.equal(readFileSync(join(repo, 'straddle-pr-summary.md'), 'utf8'), summary.stdout);
+
+  claude.sessions(REVIEWED);
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: WITH_REVIEW, input: ['1', '1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  const receipt = readReceipt(repo);
+  assert.equal(receipt.state, 'completed');
+  assert.equal(receipt.sessions.filter((session) => session.role === 'review').length, 1);
+});
+
 test('payment review: one Ctrl-C ends the reviewer and its child, saves no report, keeps the original session and start state; resume reviews again and finishes', async () => {
   const repo = realpathSync(nextRepo());
   spawnSync('git', ['init', '-q'], { cwd: repo });

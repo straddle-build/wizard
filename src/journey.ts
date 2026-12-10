@@ -651,7 +651,7 @@ function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
   io.say(io.bold(`Plan: ${planFile} (Plan state: ${header(plan.text, 'Plan state') ?? 'not recorded'})`));
   for (const heading of ['File changes', 'Future Sandbox writes']) {
     io.say(`  ${heading}`);
-    const lines = section(plan.text, heading);
+    const lines = section(plan.text, heading).filter((line) => line.trim());
     for (const line of lines.length ? lines : ['(section not found)']) io.say(`    ${line}`);
   }
   io.say(`  ${route.title} runs only an approved plan: an approval recorded in the file that matches the current plan, or your`);

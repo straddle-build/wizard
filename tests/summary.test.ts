@@ -320,6 +320,34 @@ test('incomplete run with edited-after-approval plan, Go Live gaps, and missing 
   assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
 });
 
+test('an approved migration plan cannot verify the payment review when the integration plan changed', () => {
+  const repo = nextRepo();
+  const plan = makePlan({ editAfterApproval: true });
+  writeFiles(repo, {
+    'straddle-integration-plan.md': plan.text,
+    'straddle-migration-plan.md': makeMigrationPlan().text,
+    'straddle-payment-review.md': `Status: clean\nPlan hash: ${plan.hash}\n`,
+  });
+  const result = buildPrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.summary.paymentReview.state, 'present');
+  assert.equal(result.summary.paymentReview.planHashAlignment, 'unverified');
+  assert.match(result.summary.markdown, /no approved integration plan to compare/);
+});
+
+test('a saved greenfield run keeps its steps and lists only settled payment choices', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.providers = [];
+  receipt.context.choices = { products: 'not decided', integrationType: 'direct', sdk: 'Go', notificationPath: 'not decided' };
+  saveReceipt(receipt);
+  writeFiles(repo, { 'straddle-migration-report.md': 'Status: partial\n' });
+  const result = buildPrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.ok(!result.summary.openSteps.includes('Migrate'));
+  assert.deepEqual(result.summary.scope.decisions.map((d) => d.value), ['direct', 'Go']);
+});
+
 test('unapproved Draft plan is explicitly flagged as NOT APPROVED', () => {
   const repo = nextRepo();
   const draft = makePlan({ approved: false });
@@ -474,6 +502,13 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
   assert.equal(fifoRes.ok, false);
   assert.match(fifoRes.reason, /isn't a regular file/);
 
+  const notDirectory = join(repo, 'operator@example.org');
+  writeFileSync(notDirectory, '');
+  const failed = writePrSummary(notDirectory, '# Summary\n');
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason, /ENOTDIR/);
+  assert.ok(!failed.reason.includes('operator@example.org'));
+
   const secretRepo = nextRepo();
   const plan = makePlan();
   writeFiles(secretRepo, { 'straddle-integration-plan.md': plan.text });
@@ -540,6 +575,7 @@ test('wizard summary CLI prints redacted markdown, supports --dir/--exclude/--js
   const exclRun = await runWizard(['summary', '--dir', repo, '--exclude', PR_SUMMARY_FILE], { cwd: tempDir('summary-caller-excl') });
   assert.equal(exclRun.code, 1);
   assert.match(exclRun.stderr, /--exclude/);
+  assert.equal(exclRun.stdout, onDisk);
 
   const symRepo = nextRepo();
   writeFiles(symRepo, { 'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n' });

@@ -40,7 +40,7 @@ export function section(textContent: string, heading: string): string[] {
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i]!;
     if (outside(line) && closes.test(line.trim())) break;
-    if (line.trim()) body.push(line);
+    body.push(line);
   }
   return body;
 }
