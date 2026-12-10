@@ -7,9 +7,8 @@ import { CLIENT_NAMES, launchCommand, manualHandoff, reviewCommand } from '../sr
 import { isKnownSkill, isSkillId, skillRoute } from '../src/programs.ts';
 import { loadReceipt } from '../src/receipt.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, oneLineDescription, resolveBundleSkill } from '../src/skills.ts';
-import { ROOT, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles } from './helpers.ts';
 
-const BUILT_CLI = join(ROOT, 'dist', 'cli.js');
 const handoff = (skill: string, status: string) => `STRADDLE_HANDOFF {"skill":"${skill}","status":"${status}","report":"${skill} ${status}"}`;
 
 function bundleWithExtraSkill(name: string, description: string, opts: { withSteps?: boolean; version?: string } = {}): string {
@@ -177,12 +176,11 @@ test('client launch argument construction covers claude, codex, and cursor for f
   );
 });
 
-test('built CLI: wizard skill list prints all bundle skill names and one-line descriptions in plain and JSON modes', async () => {
-  assert.equal(existsSync(BUILT_CLI), true, 'run `npm run build` before testing built CLI');
+test('CLI: wizard skill list prints all bundle skill names and one-line descriptions in plain and JSON modes', async () => {
   const bundleDir = bundleWithExtraSkill('straddle-webhooks', 'Configure and verify Straddle webhooks. Second sentence omitted from one-line summary.');
   const repo = nextRepo();
 
-  const plain = await runWizard(['skill', 'list'], { cwd: repo, cli: BUILT_CLI, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
+  const plain = await runWizard(['skill', 'list'], { cwd: repo, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
   assert.equal(plain.code, 0, plain.stdout + plain.stderr);
   assert.match(plain.stdout, /Skills in the local bundle /);
   assert.match(plain.stdout, /straddle-payment-review\s+0\.1\.0\s+wizard skill straddle-payment-review/);
@@ -191,7 +189,7 @@ test('built CLI: wizard skill list prints all bundle skill names and one-line de
   assert.match(plain.stdout, /Configure and verify Straddle webhooks\./);
   assert.doesNotMatch(plain.stdout, /Second sentence omitted from one-line summary/);
 
-  const json = await runWizard(['skill', 'list', '--json'], { cwd: repo, cli: BUILT_CLI, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
+  const json = await runWizard(['skill', 'list', '--json'], { cwd: repo, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
   assert.equal(json.code, 0, json.stdout + json.stderr);
   const parsed = JSON.parse(json.stdout) as {
     bundle: string;
@@ -211,17 +209,16 @@ test('built CLI: wizard skill list prints all bundle skill names and one-line de
   assert.equal(parsed.skills.find((s) => s.name === 'straddle-best-practices')?.runnable, true);
 });
 
-test('built CLI: wizard skill list --json keeps stdout valid JSON when falling back to a cached release offline', async () => {
+test('CLI: wizard skill list --json keeps stdout valid JSON when falling back to a cached release offline', async () => {
   const cache = tempDir('cache');
   const server = await releaseServer([{ tag: 'v0.1.2' }]);
   const env = { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url };
-  const seed = await runWizard(['skill', 'list', '--yes'], { cwd: nextRepo(), cli: BUILT_CLI, env });
+  const seed = await runWizard(['skill', 'list', '--yes'], { cwd: nextRepo(), env });
   await server.close();
   assert.equal(seed.code, 0, seed.stdout + seed.stderr);
 
   const offline = await runWizard(['skill', 'list', '--json'], {
     cwd: nextRepo(),
-    cli: BUILT_CLI,
     env: { ...env, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' },
   });
   assert.equal(offline.code, 0, offline.stdout + offline.stderr);
@@ -231,12 +228,12 @@ test('built CLI: wizard skill list --json keeps stdout valid JSON when falling b
   assert.ok(parsed.skills.some((s) => s.name === 'straddle-payment-review' && s.runnable));
 });
 
-test('built CLI: unknown skill and bare skill exit non-zero and list available names without launching', async () => {
+test('CLI: unknown skill and bare skill exit non-zero and list available names without launching', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
 
   for (const args of [['skill', 'straddle-nope'], ['skill', 'run', 'straddle-nope'], ['skill', '../escape']]) {
-    const r = await runWizard(args, { cwd: repo, cli: BUILT_CLI, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
+    const r = await runWizard(args, { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
     assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}\n${r.stderr}`);
     assert.match(r.stderr, /Unknown skill /);
     assert.match(r.stderr, /Available skills in the local bundle/);
@@ -246,7 +243,7 @@ test('built CLI: unknown skill and bare skill exit non-zero and list available n
     assert.equal(r.stdout, '');
   }
 
-  const bare = await runWizard(['skill'], { cwd: repo, cli: BUILT_CLI, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
+  const bare = await runWizard(['skill'], { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
   assert.equal(bare.code, 2);
   assert.match(bare.stderr, /wizard skill <name>/);
 
@@ -254,7 +251,7 @@ test('built CLI: unknown skill and bare skill exit non-zero and list available n
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
-test('built CLI: wizard skill straddle-payment-review enforces read-only isolation even when a plan exists and refuses Cursor Auto', async () => {
+test('CLI: wizard skill straddle-payment-review enforces read-only isolation even when a plan exists and refuses Cursor Auto', async () => {
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': '# Straddle integration plan\n' });
   const claude = fakeClaude();
@@ -268,7 +265,6 @@ test('built CLI: wizard skill straddle-payment-review enforces read-only isolati
 
   const r = await runWizard(['skill', 'straddle-payment-review', '--client', 'claude', '--mode', 'auto'], {
     cwd: repo,
-    cli: BUILT_CLI,
     claude,
     env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE },
     input: ['1', '1'],
@@ -298,7 +294,6 @@ test('built CLI: wizard skill straddle-payment-review enforces read-only isolati
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const cursorRun = await runWizard(['skill', 'straddle-payment-review', '--client', 'cursor', '--mode', 'auto'], {
     cwd: cursorRepo,
-    cli: BUILT_CLI,
     env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE },
     input: ['1'],
   });
@@ -307,7 +302,7 @@ test('built CLI: wizard skill straddle-payment-review enforces read-only isolati
   assert.equal(fake.calls().some((line) => line.includes('--workspace')), false, fake.calls().join('\n'));
 });
 
-test('built CLI: wizard skill <name> launches straddle-best-practices and future bundle skills across clients with conservative edit gates', async () => {
+test('CLI: wizard skill <name> launches straddle-best-practices and future bundle skills across clients with conservative edit gates', async () => {
   const bundleDir = bundleWithExtraSkill('straddle-webhooks', 'Configure and verify Straddle webhooks.');
 
   // 1. Direct launch of straddle-best-practices in Claude Code; code edits denied before plan exists.
@@ -321,7 +316,6 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   });
   const bp = await runWizard(['skill', 'straddle-best-practices', '--client', 'claude', '--mode', 'auto'], {
     cwd: bpRepo,
-    cli: BUILT_CLI,
     claude: bpClaude,
     env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
     input: ['1', '1'],
@@ -342,7 +336,6 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   });
   const wh = await runWizard(['skill', 'straddle-webhooks', '--client', 'claude', '--mode', 'auto'], {
     cwd: whRepo,
-    cli: BUILT_CLI,
     claude: whClaude,
     env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
     input: ['1', '1'],
@@ -355,7 +348,7 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   assert.equal(whLaunch![whLaunch!.indexOf('--plugin-dir') + 1], bundleDir);
   assert.ok(whLaunch!.at(-1)!.startsWith('/straddle:straddle-webhooks\nStraddle Wizard program: straddle-webhooks. Start at straddle-webhooks.\n'));
 
-  const statusAfter = await runWizard(['status', '--json'], { cwd: whRepo, cli: BUILT_CLI, claude: whClaude, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
+  const statusAfter = await runWizard(['status', '--json'], { cwd: whRepo, claude: whClaude, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
   assert.equal(statusAfter.code, 0, statusAfter.stdout + statusAfter.stderr);
   assert.equal(JSON.parse(statusAfter.stdout).run.program, 'skill:straddle-webhooks');
 
@@ -364,7 +357,6 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const cursorRes = await runWizard(['skill', 'straddle-webhooks', '--client', 'cursor', '--mode', 'auto'], {
     cwd: cursorRepo,
-    cli: BUILT_CLI,
     env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
     input: ['1', '1'],
   });
@@ -378,7 +370,6 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   const codexRepo = nextRepo();
   const codexRes = await runWizard(['skill', 'straddle-webhooks', '--client', 'codex', '--mode', 'manual'], {
     cwd: codexRepo,
-    cli: BUILT_CLI,
     env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
     input: ['1', '2'],
   });
@@ -387,13 +378,12 @@ test('built CLI: wizard skill <name> launches straddle-best-practices and future
   assert.match(codexRes.stdout, /Straddle Wizard program: straddle-webhooks\. Start at straddle-webhooks\./);
 });
 
-test('built CLI: known sensitive skills preserve plan gates and configuration checks under direct wizard skill <name>', async () => {
+test('CLI: known sensitive skills preserve plan gates and configuration checks under direct wizard skill <name>', async () => {
   // Integrate requires straddle-integration-plan.md before launching.
   const noPlanRepo = nextRepo();
   const claude = fakeClaude();
   const noPlan = await runWizard(['skill', 'straddle-integrate', '--client', 'claude', '--mode', 'auto'], {
     cwd: noPlanRepo,
-    cli: BUILT_CLI,
     claude,
     env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, STRADDLE_API_KEY: 'sk_test_123', STRADDLE_ENVIRONMENT: 'sandbox' },
     input: ['1'],
@@ -407,7 +397,6 @@ test('built CLI: known sensitive skills preserve plan gates and configuration ch
   writeFiles(noKeyRepo, { 'straddle-integration-plan.md': '# Straddle integration plan\n' });
   const noKey = await runWizard(['skill', 'straddle-integrate', '--client', 'claude', '--mode', 'auto'], {
     cwd: noKeyRepo,
-    cli: BUILT_CLI,
     claude,
     env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE },
     input: ['1'],
@@ -417,13 +406,13 @@ test('built CLI: known sensitive skills preserve plan gates and configuration ch
   assert.deepEqual(claudeLaunches(claude), []);
 });
 
-test('built CLI: validation and launch reuse the exact same resolved bundle for cached releases (online and offline)', async () => {
+test('CLI: validation and launch reuse the exact same resolved bundle for cached releases (online and offline)', async () => {
   const cache = tempDir('cache');
   const server = await releaseServer([{ tag: 'v0.1.2' }]);
   const baseEnv = { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url };
 
   // Seed cache once.
-  const seed = await runWizard(['skill', 'list', '--yes'], { cwd: nextRepo(), cli: BUILT_CLI, env: baseEnv });
+  const seed = await runWizard(['skill', 'list', '--yes'], { cwd: nextRepo(), env: baseEnv });
   assert.equal(seed.code, 0, seed.stdout + seed.stderr);
   const requestsBefore = server.requests.length;
 
@@ -433,7 +422,6 @@ test('built CLI: validation and launch reuse the exact same resolved bundle for 
   claude.sessions({ 'straddle-payment-review': { steps: ['01-scope'], text: handoff('straddle-payment-review', 'clean') } });
   const online = await runWizard(['skill', 'straddle-payment-review', '--client', 'claude', '--mode', 'auto', '--yes'], {
     cwd: repo,
-    cli: BUILT_CLI,
     claude,
     env: baseEnv,
     input: ['1', '1'],
@@ -454,7 +442,6 @@ test('built CLI: validation and launch reuse the exact same resolved bundle for 
   offlineClaude.sessions({ 'straddle-payment-review': { steps: ['01-scope'], text: handoff('straddle-payment-review', 'clean') } });
   const offline = await runWizard(['skill', 'straddle-payment-review', '--client', 'claude', '--mode', 'auto'], {
     cwd: offlineRepo,
-    cli: BUILT_CLI,
     claude: offlineClaude,
     env: { ...baseEnv, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' },
     input: ['1', '1'],
