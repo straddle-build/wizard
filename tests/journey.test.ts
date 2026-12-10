@@ -211,7 +211,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   // The Wizard never changes the developer's settings: its settings file adds only the status line and the progress
   // hooks, no permission, default mode or sandbox key, and the developer's own sources load.
   const settings = JSON.parse(readFileSync(launch![launch!.indexOf('--settings') + 1]!, 'utf8'));
-  assert.deepEqual(Object.keys(settings), ['statusLine', 'hooks']);
+  assert.deepEqual(Object.keys(settings).sort(), ['hooks', 'statusLine']);
   assert.equal(settings.statusLine?.type, 'command');
   assert.deepEqual(Object.keys(settings.hooks), ['SessionStart', 'SessionEnd', 'Stop', 'PreToolUse', 'PostToolUse']);
   assert.ok(!launch!.includes('--setting-sources'), `the developer's settings load: ${launch}`);
