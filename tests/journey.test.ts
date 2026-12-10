@@ -3245,3 +3245,363 @@ test('after explicit approval matching approvalHash, wizard test, wizard go-live
   assert.equal(parsed.goLive.planHashAlignment, 'matches');
   assert.deepEqual(parsed.sandboxIds.staleFiles, []);
 });
+
+const SEVERITY_AUDIT_REPORT = [
+  '# Straddle audit',
+  '',
+  'Status: findings',
+  '',
+  '## Findings',
+  '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| 1 | Critical | src/webhooks.ts:12 | notifications | Missing signature check \x1b[31mspoof\x1b[0m | high | sdk | verify signature |',
+  '| 2 | High | src/charges.ts:24 | idempotency | Missing idempotency key | high | contract | pass idempotency_key |',
+  '| 3 | Medium | src/client.ts:8 | sdk | Deprecated helper | medium | sdk | update call |',
+  '',
+  '## Checked and dismissed',
+  '',
+].join('\n');
+
+const PARTIALLY_RESOLVED_AUDIT_REPORT = [
+  '# Straddle audit',
+  '',
+  'Status: findings',
+  '',
+  '## Findings',
+  '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery | Status |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| 1 | Critical | src/webhooks.ts:12 | notifications | Missing signature check | high | sdk | verify signature | resolved |',
+  '| 2 | High | src/charges.ts:24 | idempotency | Missing idempotency key | high | contract | pass idempotency_key | remaining |',
+  '| 3 | Medium | src/client.ts:8 | sdk | Deprecated helper | medium | sdk | update call | remaining |',
+  '',
+].join('\n');
+
+function auditReviewScript(planHashToken = '{{PLAN_HASH}}', status = 'clean') {
+  const body = `# Straddle payment review\n\nStatus: ${status}\nPlan hash: ${planHashToken}\nCode hash: {{SCOPE_HASH}}\nSnapshot: s, started t\nSession files reviewed: 2\n\n## Findings\n\nNone.`;
+  return {
+    steps: ['01-scope', '02-review', '03-report'],
+    text: `${REVIEW_BEGIN}\n${body}\n${REVIEW_END}\nSTRADDLE_HANDOFF {"skill":"straddle-payment-review","status":"${status}","report":"straddle-payment-review.md: ${status}"}`,
+  };
+}
+
+test('wizard audit keeps the audit session read-only by default (editGate: []) and stays read-only in non-interactive runs without --fix', async () => {
+  const repo = existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+  });
+  const originalWebhook = readFileSync(join(repo, 'src/webhooks.ts'), 'utf8');
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': {
+      steps: ['01-begin', '05-report'],
+      writes: [
+        { path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT },
+        { path: 'src/webhooks.ts', content: '// forbidden edit during read-only audit\n' },
+      ],
+      text: handoff('straddle-audit', 'findings'),
+    },
+  });
+
+  const r = await runWizard(['audit', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: WITH_REVIEW, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(launches(claude).length, 1);
+  assert.equal(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), originalWebhook);
+  assert.match(r.stdout, /Blocked an application code edit during read-only audit: src\/webhooks\.ts/);
+  assert.doesNotMatch(r.stdout, /Remediate findings from straddle-audit-report\.md/);
+
+  const [auditLaunch] = launches(claude);
+  assert.match(auditLaunch!.at(-1)!, /Read-only audit phase: run straddle-audit steps 1 to 5 only/);
+  const settingsPath = auditLaunch![auditLaunch!.indexOf('--settings') + 1]!;
+  const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+  assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /'--gate' ''/);
+});
+
+test('interactive wizard audit offers opt-in remediation on Critical/High findings and stays read-only when declined', async () => {
+  const repo = existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+  });
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': {
+      steps: ['01-begin', '05-report'],
+      writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }],
+      text: handoff('straddle-audit', 'findings'),
+    },
+  });
+  const env = {
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: repo,
+    NO_COLOR: '1',
+    STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+    FAKE_CLAUDE_STATE: claude.state,
+    ...WITH_REVIEW,
+  };
+  let stdout = '';
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, write: (chunk: string) => { stdout += chunk; return true; } });
+  const answers = Object.assign(new PassThrough(), { isTTY: true });
+  // Continue (1), Start (1), Press Enter at remediation prompt (default = Skip / stay read-only).
+  answers.end(['1', '1', ''].join('\n') + '\n');
+
+  const code = await start('audit', {
+    repo,
+    env,
+    io: new Prompter(answers, output),
+    bundlePath: SKILLS_SOURCE,
+    client: 'claude',
+    mode: 'auto',
+    exclude: [],
+    offerLog: false,
+  });
+  assert.equal(code, 0, stdout);
+  assert.equal(launches(claude).length, 1);
+  assert.match(stdout, /Actionable Critical and High findings \(straddle-audit-report\.md\)/);
+  assert.match(stdout, /Remediate findings from straddle-audit-report\.md\?/);
+  assert.match(stdout, /Keeping the audit read-only; no code changes were made\./);
+  assert.ok(!stdout.includes('\x1b[31mspoof'), 'repo-derived findings must be sanitized before printing');
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('wizard audit --fix runs opt-in remediation for selected finding numbers, opens editGate only for remediation, runs payment review with planHash none, and reports resolved vs remaining', async () => {
+  const repo = realpathSync(existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+  }));
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': [
+      {
+        steps: ['01-begin', '05-report'],
+        writes: [
+          { path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT },
+          { path: 'src/webhooks.ts', content: '// blocked during read-only audit\n' },
+        ],
+        text: handoff('straddle-audit', 'findings'),
+      },
+      {
+        steps: ['06-recover'],
+        writes: [
+          { path: 'src/webhooks.ts', content: 'export function onWebhook(sig: string) { return Boolean(sig); }\n' },
+          { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT },
+        ],
+        text: handoff('straddle-audit', 'findings'),
+      },
+    ],
+    'straddle-payment-review': auditReviewScript('none', 'clean'),
+  });
+
+  // Continue (1), Start audit (1), Select specific finding numbers (2), invalid "9" (re-prompts), valid "1".
+  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo,
+    claude,
+    env: WITH_REVIEW,
+    input: ['1', '1', '2', '9', '1'],
+  });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const allLaunches = launches(claude);
+  assert.equal(allLaunches.length, 3, `expected audit + remediation + review launches, got ${allLaunches.length}`);
+  const [auditLaunch, fixLaunch, reviewLaunch] = allLaunches;
+
+  // Session 1 used --gate '' and denied src/webhooks.ts; Session 2 opened --gate straddle-audit-report.md and allowed src/webhooks.ts.
+  const auditSettings = JSON.parse(readFileSync(auditLaunch![auditLaunch!.indexOf('--settings') + 1]!, 'utf8'));
+  assert.match(auditSettings.hooks.PreToolUse[0].hooks[0].command, /'--gate' ''/);
+  const fixSettings = JSON.parse(readFileSync(fixLaunch![fixLaunch!.indexOf('--settings') + 1]!, 'utf8'));
+  assert.match(fixSettings.hooks.PreToolUse[0].hooks[0].command, /'--gate' 'straddle-audit-report\.md'/);
+  assert.ok(!fixLaunch!.includes('--resume'));
+  assert.match(fixLaunch!.at(-1)!, /open `steps\/06-recover\.md` directly/);
+  assert.match(fixLaunch!.at(-1)!, /Developer-approved finding numbers to fix: #1\./);
+  assert.match(fixLaunch!.at(-1)!, /--dry-run/);
+
+  // Session 3 ran isolated read-only payment review and saved straddle-payment-review.md with Plan hash: none.
+  assert.deepEqual(reviewLaunch!.slice(0, 4), ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill']);
+  assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), true);
+  const savedReview = readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8');
+  assert.match(savedReview, /^Plan hash: none$/m);
+  assert.match(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), /Boolean\(sig\)/);
+
+  // Output clearly reports invalid-selection feedback, resolved vs remaining findings, and payment review outcome without raw ANSI codes.
+  assert.match(r.stdout, /Unknown finding number: 9/);
+  assert.match(r.stdout, /Audit remediation summary/);
+  assert.match(r.stdout, /Selected\s+#1/);
+  assert.match(r.stdout, /Resolved\s+1\n\s+#1 \[Critical\] src\/webhooks\.ts:12/);
+  assert.match(r.stdout, /Remaining\s+2\n\s+#2 \[High\] src\/charges\.ts:24/);
+  assert.match(r.stdout, /#3 \[Medium\] src\/client\.ts:8/);
+  assert.match(r.stdout, /Payment review\s+clean \(saved to straddle-payment-review\.md\)/);
+  assert.ok(!r.stdout.includes('\x1b['), 'all repo-derived output must be sanitized');
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
+test('wizard audit --fix with closed stdin fixes all open Critical/High findings and saves the payment review', async () => {
+  const repo = existingStraddleRepo();
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': [
+      { steps: ['05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: '// remediated\n' }, { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+    ],
+    'straddle-payment-review': auditReviewScript(),
+  });
+  const r = await runWizard(['audit', '--fix'], { cwd: repo, claude, env: WITH_REVIEW });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(launches(claude)[1]!.at(-1)!, /Developer-approved finding numbers to fix: #1, #2\./);
+  assert.equal(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), '// remediated\n');
+  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /^Status: clean$/m);
+});
+
+test('a failed audit remediation reports how to retry instead of suggesting a finished audit can resume', async () => {
+  const repo = existingStraddleRepo();
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': [
+      { steps: ['05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], exit: 3 },
+    ],
+  });
+  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, input: ['1', '1', '1'] });
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).state, 'blocked');
+  assert.match(r.stdout, /Payment review\s+skipped \(remediation Claude Code exited with code 3\)/);
+  assert.match(r.stdout, /^Next: .*`wizard audit --fix`/m);
+  assert.doesNotMatch(r.stdout, /^Next: .*`wizard resume`/m);
+});
+
+test('skipping the manual post-remediation payment review completes the audit without saving a review', async () => {
+  const repo = existingStraddleRepo({ 'straddle-audit-report.md': SEVERITY_AUDIT_REPORT });
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'manual'], {
+    cwd: repo, env: WITH_REVIEW, input: ['1', '1', '1', '1', '2'],
+  });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Payment review\s+skipped/);
+  assert.equal(readReceipt(repo).state, 'completed');
+  assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
+});
+
+test('a read-only Cursor audit warns about changed source files but not its own report', async () => {
+  const repo = existingStraddleRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const bin = join(fake.env.PATH.split(':')[0]!, 'cursor-agent');
+  writeFileSync(bin, readFileSync(bin, 'utf8') + `if [ "$1" = --workspace ]; then
+    echo '// unexpected' > "$2/src/webhooks.ts"
+    echo 'Status: clean' > "$2/straddle-audit-report.md"
+  fi\n`);
+  const r = await runWizard(['audit', '--client', 'cursor', '--mode', 'auto'], { cwd: repo, env: fake.env, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Warning: unexpected repository file changes detected during the read-only audit: src\/webhooks\.ts\.$/m);
+});
+
+test('wizard audit --fix verifies planHash when straddle-integration-plan.md exists and handles non-git repos gracefully', async () => {
+  // Case 1: Existing repo WITH straddle-integration-plan.md rejects planHash: none and accepts matching approvalHash.
+  const repoWithPlan = realpathSync(existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+    'straddle-integration-plan.md': APPROVED_PLAN,
+  }));
+  spawnSync('git', ['init', '-q'], { cwd: repoWithPlan });
+  const claudeReject = fakeClaude();
+  claudeReject.sessions({
+    'straddle-audit': [
+      { steps: ['01-begin', '05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: 'export const ok = true;\n' }, { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+    ],
+    'straddle-payment-review': auditReviewScript('none', 'clean'),
+  });
+  const rejected = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repoWithPlan,
+    claude: claudeReject,
+    env: WITH_REVIEW,
+    input: ['1', '1', '1'],
+  });
+  assert.equal(rejected.code, 0, rejected.stdout + rejected.stderr);
+  assert.equal(existsSync(join(repoWithPlan, 'straddle-payment-review.md')), false);
+  assert.match(rejected.stdout, /Payment review\s+incomplete \(the report's Plan hash isn't the current plan's\)/);
+
+  const repoWithPlanOk = realpathSync(existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+    'straddle-integration-plan.md': APPROVED_PLAN,
+  }));
+  spawnSync('git', ['init', '-q'], { cwd: repoWithPlanOk });
+  const claudeOk = fakeClaude();
+  claudeOk.sessions({
+    'straddle-audit': [
+      { steps: ['01-begin', '05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: 'export const ok = true;\n' }, { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+    ],
+    'straddle-payment-review': auditReviewScript('{{PLAN_HASH}}', 'clean'),
+  });
+  const accepted = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repoWithPlanOk,
+    claude: claudeOk,
+    env: WITH_REVIEW,
+    input: ['1', '1', '1'],
+  });
+  assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+  assert.equal(existsSync(join(repoWithPlanOk, 'straddle-payment-review.md')), true);
+  assert.match(readFileSync(join(repoWithPlanOk, 'straddle-payment-review.md'), 'utf8'), new RegExp(`^Plan hash: ${PLAN_HASH}$`, 'm'));
+
+  // Case 2: Non-git repo skips payment review cleanly without crashing while still running remediation.
+  const nonGitRepo = realpathSync(existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+  }));
+  const claudeNonGit = fakeClaude();
+  claudeNonGit.sessions({
+    'straddle-audit': [
+      { steps: ['01-begin', '05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: 'export const fixed = true;\n' }, { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+    ],
+  });
+  const nonGit = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: nonGitRepo,
+    claude: claudeNonGit,
+    env: WITH_REVIEW,
+    input: ['1', '1', '1'],
+  });
+  assert.equal(nonGit.code, 0, nonGit.stdout + nonGit.stderr);
+  assert.equal(launches(claudeNonGit).length, 2);
+  assert.match(readFileSync(join(nonGitRepo, 'src/webhooks.ts'), 'utf8'), /fixed = true/);
+  assert.match(nonGit.stdout, /The payment review can't scope this repo/);
+  assert.match(nonGit.stdout, /Payment review\s+skipped/);
+});
+
+test('wizard audit --fix handles Ctrl-C cleanly during post-remediation payment review without losing remediation edits', async () => {
+  const repo = realpathSync(existingStraddleRepo({
+    'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
+  }));
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  const claude = fakeClaude();
+  const marker = `zqauditreview${process.pid}`;
+  claude.sessions({
+    'straddle-audit': [
+      { steps: ['01-begin', '05-report'], writes: [{ path: 'straddle-audit-report.md', content: SEVERITY_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: 'export const remediated = true;\n' }, { path: 'straddle-audit-report.md', content: PARTIALLY_RESOLVED_AUDIT_REPORT }], text: handoff('straddle-audit', 'findings') },
+    ],
+    'straddle-payment-review': { ...auditReviewScript('none', 'clean'), hang: marker },
+  });
+  const env = {
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: repo,
+    NO_COLOR: '1',
+    STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+    FAKE_CLAUDE_STATE: claude.state,
+    ...WITH_REVIEW,
+  };
+  const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  const working = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => { stdout += d; if (stdout.includes('fake agent working')) working.resolve(); });
+  child.stdin.end(['1', '1', '1'].join('\n') + '\n');
+  const closed = Promise.withResolvers<number | null>();
+  child.on('close', (code) => { working.resolve(); closed.resolve(code); });
+  await working.promise;
+  assert.equal(spawnSync('pgrep', ['-f', marker]).status, 0, `payment review never started:\n${stdout}`);
+  child.kill('SIGINT');
+  assert.equal(await closed.promise, 130, stdout);
+  assert.notEqual(spawnSync('pgrep', ['-f', marker]).status, 0, "the reviewer's child is still running");
+  assert.match(stdout, /Stopping the payment review/);
+  assert.match(stdout, /Payment review\s+cancelled/);
+  assert.match(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), /remediated = true/);
+  assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
+  assert.equal(readReceipt(repo).state, 'aborted');
+});

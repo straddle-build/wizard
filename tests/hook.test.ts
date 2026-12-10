@@ -309,3 +309,29 @@ test('absent or empty --gate fails closed on repository edits and records step e
     [['webhooks-v2', '01-verify']],
   );
 });
+
+test('empty --gate denies repo source edits even after straddle-audit-report.md exists while allowing straddle-audit-report.md', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-audit-gate'), 'e.jsonl');
+  const pre = (file: string) => runHook(repo, events, '', { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(repo, file) } });
+
+  assert.equal(pre('straddle-audit-report.md').decision, undefined);
+  assert.equal(pre('src/app/page.tsx').decision, 'deny');
+
+  // Writing straddle-audit-report.md must NOT unlock source edits when --gate is empty.
+  writeFiles(repo, { 'straddle-audit-report.md': '# Straddle audit\n\nStatus: findings\n' });
+  assert.equal(pre('straddle-audit-report.md').decision, undefined);
+  assert.equal(pre('src/app/page.tsx').decision, 'deny');
+  assert.deepEqual(
+    recorded(events).filter((e) => e.kind === 'edit-denied').map((e) => e.path),
+    ['src/app/page.tsx', 'src/app/page.tsx'],
+  );
+
+  // When remediation explicitly gates on straddle-audit-report.md, source edits are allowed once the report exists.
+  const remediationEdit = runHook(repo, events, 'straddle-audit-report.md', {
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Edit',
+    tool_input: { file_path: join(repo, 'src/app/page.tsx') },
+  });
+  assert.equal(remediationEdit.decision, undefined);
+});
