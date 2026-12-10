@@ -95,12 +95,17 @@ Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before u
 
 The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice.
 
-`wizard status` reports the local cached bundle. To inspect the skills available in a selected release:
+`wizard status` reports the local cached bundle. To inspect all skills in the resolved plugin bundle or run any published skill directly without onboarding:
 
 ```sh
 wizard skill list
 wizard skill list --json
+wizard skill <name>
 ```
+
+`wizard skill <name>` validates the skill name against the same resolved bundle it passes to your client (including local `--bundle` directories and cached releases). Passing an unknown skill exits non-zero and prints the available skill names without starting an agent. `wizard skill run <name>` remains supported as an alias. Known workflow skills preserve their plan gates, configuration checks, confirmations, and resume behavior.
+
+`wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Use Claude Code or Codex in Auto mode. Cursor and Manual mode cannot enforce the read-only review.
 
 `--yes` accepts plugin downloads and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
 

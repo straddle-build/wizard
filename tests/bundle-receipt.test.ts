@@ -128,6 +128,7 @@ test('a receipt whose run id, program, client, session skill or session id is no
   const cases: Array<[string, Record<string, unknown>]> = [
     ['runId', { runId: '../../..' }],
     ['program', { program: 'constructor' }],
+    ['standalone payment review cannot resume as a journey', { program: 'skill:straddle-payment-review' }],
     ['client', { client: 'bash' }],
     ['session skill', { sessions: [{ client: 'claude', sessionId: null, skills: ['../x'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['session id', { sessions: [{ client: 'claude', sessionId: '--dangerously-skip-permissions', skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],

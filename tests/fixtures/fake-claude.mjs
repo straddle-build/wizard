@@ -85,7 +85,7 @@ if (args[0] === 'mcp' && args[1] === 'remove') {
 // Interactive session: `--settings <file>`, optionally `--resume <id>`, and a prompt that starts with /straddle:<skill>.
 const settingsPath = args[args.indexOf('--settings') + 1];
 const prompt = args[args.length - 1];
-const first = /^\/straddle:(straddle-[a-z-]+)/.exec(prompt)?.[1];
+const first = /^\/straddle:([a-z0-9][a-z0-9-]*)/.exec(prompt)?.[1];
 const program = /Straddle Wizard program: (.*?)\. Start at/.exec(prompt)?.[1].split(' → ') ?? [first];
 const sessions = JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8'));
 const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
@@ -155,7 +155,11 @@ for (const skill of program.slice(program.indexOf(first))) {
     const r = spawnSync('bash', [join(args[args.indexOf('--plugin-dir') + 1], 'skills', 'straddle-payment-review', 'scripts', 'session-state'), 'compare', baseline.snapshot], { encoding: 'utf8' });
     return /^code-hash ([0-9a-f]{64})/.exec(r.stdout)?.[1] ?? 'none';
   };
-  assistant([{ type: 'text', text: (script.text ?? '').replaceAll('{{CODE_HASH}}', codeHash) }]);
+  const scopeHash = () => {
+    const scope = /^Straddle Wizard review scope: (.+)$/m.exec(prompt)?.[1];
+    return /^code-hash ([0-9a-f]{64})/m.exec(readFileSync(join(scope, 'changes.txt'), 'utf8'))[1];
+  };
+  assistant([{ type: 'text', text: (script.text ?? '').replaceAll('{{CODE_HASH}}', codeHash).replaceAll('{{SCOPE_HASH}}', scopeHash) }]);
   // `hang`: the agent is still working when the developer presses Ctrl-C (and leaves a marked child running).
   if (script.hang) {
     // `; :` keeps the shell from exec-ing sleep, so the marked process is the agent's child with a child of its own.

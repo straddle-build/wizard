@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { readRepoFile } from './discovery.ts';
 import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
-import { INTEGRATION_PLAN, MIGRATION_PLAN, SKILLS, type SkillName } from './programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRoute, type SkillName } from './programs.ts';
 import { sanitize } from './tui.ts';
 
 // The first `Label: value` line, plain or as a list item, as the skills write their status headers.
@@ -168,7 +168,7 @@ function reportRecord(read: Read, file: string, complete: string, forPlan: boole
 
 // What the step's contract file says, read under discovery's boundary: never a symlink or an excluded path.
 export function stepRecord(repo: string, exclude: readonly string[], skill: SkillName): StepRecord | null {
-  const record = SKILLS[skill].record;
+  const record = skillRoute(skill).record;
   if (!record) return null;
   const read: Read = (name) => {
     const f = readRepoFile(repo, name, exclude);
@@ -203,10 +203,11 @@ export function progress(repo: string, exclude: readonly string[], steps: Readon
     const entered = stepEntries(events, skill).length;
     const reported = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
     const marker = reported?.kind === 'marker' ? reported.marker : undefined;
-    const agrees = marker?.kind === 'handoff' && SKILLS[skill].advanceOn.includes(marker.status ?? '');
-    const reportFile = !observed && !record ? SKILLS[skill].report : undefined;
+    const route = skillRoute(skill);
+    const agrees = marker?.kind === 'handoff' && route.advanceOn.includes(marker.status ?? '');
+    const reportFile = !observed && !record ? route.report : undefined;
     const reportPresent = reportFile ? readRepoFile(repo, reportFile, exclude).kind === 'read' : false;
-    const done = observed ? agrees && (record ? record.done : entered > 0) : record ? record.done : reportPresent;
+    const done = observed ? agrees && (record ? record.done : entered > 0 || !isKnownSkill(skill)) : record ? record.done : reportPresent;
     const finished = record ? record.done : done;
     return { skill, record, entered, total, reported: marker, done, finished, skipped: false };
   });
@@ -235,7 +236,7 @@ export function nextStep(items: readonly StepProgress[]): SkillName | null {
 export function statusLine(items: readonly StepProgress[], start?: SkillName): string {
   const from = Math.max(0, items.findIndex((p) => p.skill === start));
   const current = items.findIndex((p, i) => i >= from && !p.finished);
-  return items.map((p, i) => `${SKILLS[p.skill].title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
+  return items.map((p, i) => `${skillRoute(p.skill).title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
 }
 
 export const PLAN_LABELS = {
