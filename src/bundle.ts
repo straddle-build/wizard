@@ -12,8 +12,15 @@ import { WIZARD_VERSION } from './version.ts';
 export const PLUGIN_RELEASES = {
   repository: 'straddle-build/skills',
   url: 'https://api.github.com/repos/straddle-build/skills/releases?per_page=100',
+  webUrl: 'https://github.com/straddle-build/skills/releases',
   range: '0.1.x',
 } as const;
+
+export interface ReleaseEndpoints {
+  webUrl?: string;
+  apiUrl?: string;
+  timeoutMs?: number;
+}
 
 // What the clients load. Everything else in the repository (evals, tests, scripts) is not part of the plugin.
 export const RUNTIME_PATHS = ['plugin.json', 'mcp.json', '.claude-plugin', '.codex-plugin', '.cursor-plugin', 'assets', 'skills', 'references', 'third_party', 'LICENSE', 'README.md'];
@@ -270,38 +277,214 @@ function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   return check;
 }
 
-async function get(url: string): Promise<Buffer> {
-  const response = await fetch(url, { headers: { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` }, signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) {
-    if (response.status === 403 || response.status === 429) {
-      const remaining = response.headers.get('x-ratelimit-remaining');
-      const retryAfter = response.headers.get('retry-after');
-      const body = await response.text().catch(() => '');
-      const rateLimited = response.status === 429 || remaining === '0' || retryAfter !== null || /rate limit/i.test(body);
-      const detail = rateLimited
-        ? 'GitHub API rate limit: 60 unauthenticated requests/hour per IP. Wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES'
-        : 'forbidden; if GitHub API rate-limited you at 60 unauthenticated requests/hour per IP, wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES';
-      throw new Error(`GET ${url}: HTTP ${response.status} (${detail}).`);
+const DEFAULT_TIMEOUT_MS = 60_000;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const RELEASE_TAG = /^v(\d+\.\d+\.\d+)$/;
+const ATOM_MAX_ENTRIES = 10;
+
+async function httpError(url: string, response: Response, mode: 'releases' | 'compare'): Promise<Error> {
+  if (response.status === 403 || response.status === 429) {
+    const remaining = response.headers.get('x-ratelimit-remaining');
+    const retryAfter = response.headers.get('retry-after');
+    const body = await response.text().catch(() => '');
+    const rateLimited = response.status === 429 || remaining === '0' || retryAfter !== null || /rate limit/i.test(body);
+    if (mode === 'compare') {
+      const detail = rateLimited ? 'GitHub API rate limit exceeded' : 'forbidden';
+      return new Error(`GET ${url}: HTTP ${response.status} (${detail})`);
     }
-    throw new Error(`GET ${url}: HTTP ${response.status}`);
+    const detail = rateLimited
+      ? 'GitHub API rate limit: 60 unauthenticated requests/hour per IP. Wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES'
+      : 'forbidden; if GitHub API rate-limited you at 60 unauthenticated requests/hour per IP, wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES';
+    return new Error(`GET ${url}: HTTP ${response.status} (${detail}).`);
   }
+  await response.body?.cancel().catch(() => {});
+  return new Error(`GET ${url}: HTTP ${response.status}`);
+}
+
+async function get(url: string, opts: { timeoutMs?: number; mode?: 'releases' | 'compare'; accept?: string } = {}): Promise<Buffer> {
+  const headers: Record<string, string> = { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` };
+  if (opts.accept) headers.accept = opts.accept;
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
+  if (!response.ok) throw await httpError(url, response, opts.mode ?? 'releases');
   return Buffer.from(await response.arrayBuffer());
+}
+
+const webPath = (webBase: URL) => webBase.pathname.replace(/\/+$/, '');
+const webRoot = (webBase: URL) => `${webBase.origin}${webPath(webBase)}`;
+
+// Extracts a strict vX.Y.Z release tag only when rawUrl stays on webBase's origin and `<webBase>/tag/<tag>` path.
+function extractReleaseTag(rawUrl: string, requestUrl: string, webBase: URL): string | null {
+  let target: URL;
+  try { target = new URL(rawUrl, requestUrl); } catch { return null; }
+  if (target.origin !== webBase.origin || target.username || target.password || target.search || target.hash) return null;
+  const prefix = `${webPath(webBase)}/tag/`;
+  if (!target.pathname.startsWith(prefix)) return null;
+  const tag = target.pathname.slice(prefix.length);
+  return RELEASE_TAG.test(tag) ? tag : null;
+}
+
+function releaseRecord(webBase: URL, tag: string): Record<string, unknown> {
+  const version = tag.slice(1);
+  const base = webRoot(webBase);
+  const archive = `straddle-plugin-${version}.zip`;
+  return {
+    tag_name: tag,
+    draft: false,
+    prerelease: false,
+    html_url: `${base}/tag/${tag}`,
+    body: '',
+    assets: [
+      { name: archive, browser_download_url: `${base}/download/${tag}/${archive}` },
+      { name: 'SHA256SUMS', browser_download_url: `${base}/download/${tag}/SHA256SUMS` },
+    ],
+  };
+}
+
+async function resolveLatestTag(webBase: URL, timeoutMs: number): Promise<string> {
+  const url = `${webRoot(webBase)}/latest`;
+  const response = await fetch(url, {
+    headers: { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  await response.body?.cancel().catch(() => {});
+  if (!REDIRECT_STATUSES.has(response.status)) throw new Error(`GET ${url}: expected redirect, got HTTP ${response.status}`);
+  const location = response.headers.get('location');
+  if (!location) throw new Error(`GET ${url}: redirect missing Location header`);
+  const tag = extractReleaseTag(location, url, webBase);
+  if (!tag) throw new Error(`GET ${url}: unexpected redirect target ${location}`);
+  return tag;
+}
+
+function stripXmlComments(xml: string): string {
+  let out = '';
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const start = xml.indexOf('<!--', cursor);
+    if (start < 0) { out += xml.slice(cursor); break; }
+    out += xml.slice(cursor, start);
+    const end = xml.indexOf('-->', start + 4);
+    if (end < 0) break;
+    cursor = end + 3;
+  }
+  return out;
+}
+
+function stripElementBlocks(xml: string, name: string): string {
+  const open = `<${name}`;
+  const close = `</${name}>`;
+  let out = '';
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const start = xml.indexOf(open, cursor);
+    if (start < 0) { out += xml.slice(cursor); break; }
+    const next = xml[start + open.length];
+    if (next && !/[\s/>]/.test(next)) { out += xml.slice(cursor, start + open.length); cursor = start + open.length; continue; }
+    out += xml.slice(cursor, start);
+    const openEnd = xml.indexOf('>', start);
+    if (openEnd < 0) break;
+    if (xml[openEnd - 1] === '/') { cursor = openEnd + 1; continue; }
+    const end = xml.indexOf(close, openEnd + 1);
+    if (end < 0) break;
+    cursor = end + close.length;
+  }
+  return out;
+}
+
+function parseXmlAttributes(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const match of raw.matchAll(/([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    const value = (match[2] ?? match[3] ?? '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+    attrs[match[1]!] = value;
+  }
+  return attrs;
+}
+
+function parseReleasesAtom(xml: string, atomUrl: string, webBase: URL): { tags: string[]; entries: number } {
+  const clean = stripXmlComments(xml);
+  const feedMatch = /<feed(?:\s|>)/.exec(clean);
+  const feedEnd = clean.lastIndexOf('</feed>');
+  if (!feedMatch || feedEnd < feedMatch.index) throw new Error('releases Atom feed is malformed');
+  const body = clean.slice(feedMatch.index, feedEnd);
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  let entries = 0;
+  let cursor = 0;
+  while (cursor < body.length) {
+    const entryStart = body.indexOf('<entry', cursor);
+    if (entryStart < 0) break;
+    const next = body[entryStart + '<entry'.length];
+    if (next && !/[\s/>]/.test(next)) { cursor = entryStart + '<entry'.length; continue; }
+    const entryOpenEnd = body.indexOf('>', entryStart);
+    if (entryOpenEnd < 0) throw new Error('releases Atom feed has an unclosed entry');
+    entries++;
+    if (body[entryOpenEnd - 1] === '/') { cursor = entryOpenEnd + 1; continue; }
+    const entryEnd = body.indexOf('</entry>', entryOpenEnd + 1);
+    if (entryEnd < 0) throw new Error('releases Atom feed has an unclosed entry');
+    const entry = stripElementBlocks(stripElementBlocks(body.slice(entryOpenEnd + 1, entryEnd), 'content'), 'summary');
+    for (const match of entry.matchAll(/<link\b([^>]*)\/?>/g)) {
+      const attrs = parseXmlAttributes(match[1] ?? '');
+      if (attrs.rel && attrs.rel !== 'alternate') continue;
+      if (!attrs.href) continue;
+      const tag = extractReleaseTag(attrs.href, atomUrl, webBase);
+      if (tag && !seen.has(tag)) { seen.add(tag); tags.push(tag); }
+    }
+    cursor = entryEnd + '</entry>'.length;
+  }
+  return { tags, entries };
+}
+
+async function listReleasesFromApi(url: string, timeoutMs: number): Promise<unknown[]> {
+  const list = parseJson((await get(url, { timeoutMs })).toString('utf8'));
+  if (!Array.isArray(list)) throw new Error(`${url} did not return a list of releases`);
+  return list;
 }
 
 // Throws when the list cannot be read, so the caller can fall back to the release already on this machine.
 // STRADDLE_WIZARD_RELEASES points at another URL serving the same JSON as the GitHub releases API (mirrors, tests).
-export async function listReleases(env: NodeJS.ProcessEnv): Promise<unknown> {
-  const url = env.STRADDLE_WIZARD_RELEASES || PLUGIN_RELEASES.url;
-  const list = parseJson((await get(url)).toString('utf8'));
-  if (!Array.isArray(list)) throw new Error(`${url} did not return a list of releases`);
-  return list;
+// On the default GitHub path, resolve via github.com redirects/Atom first to avoid the 60 req/hr api.github.com limit.
+export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEndpoints = {}): Promise<unknown> {
+  const timeoutMs = endpoints.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (env.STRADDLE_WIZARD_RELEASES) return listReleasesFromApi(env.STRADDLE_WIZARD_RELEASES, timeoutMs);
+
+  const webBase = new URL(endpoints.webUrl ?? PLUGIN_RELEASES.webUrl);
+  const apiUrl = endpoints.apiUrl ?? PLUGIN_RELEASES.url;
+  let webError: Error | null = null;
+
+  try {
+    const latestTag = await resolveLatestTag(webBase, timeoutMs);
+    if (inRange(latestTag.slice(1))) return [releaseRecord(webBase, latestTag)];
+
+    // Latest is outside this Wizard's compatible range; read github.com's Atom feed to find the newest compatible release
+    // without spending api.github.com quota.
+    try {
+      const atomUrl = `${webRoot(webBase)}.atom`;
+      const xml = (await get(atomUrl, { timeoutMs, accept: 'application/atom+xml, application/xml, text/xml' })).toString('utf8');
+      const { tags, entries } = parseReleasesAtom(xml, atomUrl, webBase);
+      const merged = [latestTag, ...tags.filter((tag) => tag !== latestTag)];
+      if (merged.some((tag) => inRange(tag.slice(1)))) return merged.map((tag) => releaseRecord(webBase, tag));
+      if (entries > 0 && entries < ATOM_MAX_ENTRIES && tags.includes(latestTag)) return [releaseRecord(webBase, latestTag)];
+      webError = new Error(`no ${PLUGIN_RELEASES.range} release found in ${atomUrl}`);
+    } catch (error) {
+      webError = error instanceof Error ? error : new Error(String(error));
+    }
+  } catch (error) {
+    webError = error instanceof Error ? error : new Error(String(error));
+  }
+
+  try {
+    return await listReleasesFromApi(apiUrl, timeoutMs);
+  } catch (apiError) {
+    const apiWhy = apiError instanceof Error ? apiError.message : String(apiError);
+    throw new Error(`${apiWhy} (web release lookup also failed: ${webError.message})`);
+  }
 }
 
 // Every published vX.Y.Z release, newest first. Drafts and prereleases never count.
 function publishedReleases(list: unknown): Release[] {
   return (Array.isArray(list) ? list : []).flatMap((entry): Release[] => {
     const tag = text(field(entry, 'tag_name')) ?? '';
-    const version = /^v(\d+\.\d+\.\d+)$/.exec(tag)?.[1];
+    const version = RELEASE_TAG.exec(tag)?.[1];
     if (!version || field(entry, 'draft') === true || field(entry, 'prerelease') === true) return [];
     const assets = field(entry, 'assets');
     const asset = (name: string) => text(field((Array.isArray(assets) ? assets : []).find((a) => field(a, 'name') === name), 'browser_download_url')) ?? '';
@@ -362,9 +545,9 @@ export const compareUrl = (from: string, to: string) => `https://github.com/${PL
 
 // The subjects of the commits between two release tags that change the plugin for developers, oldest first.
 // Reads the GitHub compare API beside the releases list (STRADDLE_WIZARD_RELEASES included). Throws when it can't.
-export async function releaseCommits(env: NodeJS.ProcessEnv, from: string, to: string): Promise<string[]> {
-  const base = (env.STRADDLE_WIZARD_RELEASES || PLUGIN_RELEASES.url).replace(/\/releases\/?(?:\?.*)?$/, '');
-  const commits = field(parseJson((await get(`${base}/compare/${from}...${to}`)).toString('utf8')), 'commits');
+export async function releaseCommits(env: NodeJS.ProcessEnv, from: string, to: string, endpoints: ReleaseEndpoints = {}): Promise<string[]> {
+  const base = (env.STRADDLE_WIZARD_RELEASES || endpoints.apiUrl || PLUGIN_RELEASES.url).replace(/\/releases\/?(?:\?.*)?$/, '');
+  const commits = field(parseJson((await get(`${base}/compare/${from}...${to}`, { mode: 'compare', timeoutMs: endpoints.timeoutMs })).toString('utf8')), 'commits');
   if (!Array.isArray(commits)) throw new Error(`${base}/compare/${from}...${to} did not return a list of commits`);
   return commits.flatMap((commit) => {
     const parents = field(commit, 'parents');
