@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { MAX_PROVIDER_FILES, PROVIDER_LABEL, PROVIDER_NAMES, discover, discoverWorkspaceApps, snapshot, changedFiles } from '../src/discovery.ts';
+import { MAX_PROVIDER_FILES, MAX_STRADDLE_FILES, PROVIDER_LABEL, PROVIDER_NAMES, discover, discoverWorkspaceApps, snapshot, changedFiles } from '../src/discovery.ts';
 import { programSkills } from '../src/programs.ts';
 import { nextRepo, tempDir, writeFiles } from './helpers.ts';
 
@@ -1193,4 +1193,198 @@ test('omits non-app, standalone, malformed, symlinked, and excluded directories 
   assert.deepEqual(facts.workspaceApps, [
     { path: 'apps/valid', language: 'JavaScript', framework: 'Express' },
   ]);
+});
+
+test('inventories active Straddle SDK capabilities, notifications, and files across TypeScript, Python, Ruby, Go, and C#', () => {
+  const cases: Array<{
+    name: string;
+    files: Record<string, string>;
+    expected: {
+      capabilities: string[];
+      notifications: string[];
+      directApi: boolean;
+      files: string[];
+    };
+  }> = [
+    {
+      name: 'TypeScript',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+        'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
+        'src/billing.ts': "import { straddle } from './straddle';\nexport async function run() {\n  await straddle.charges.create({ amount: 1000 });\n  await straddle.bridge.initialize({ customer_id: 'c_1' });\n  await straddle.paykeys.get('pk_1');\n}\n",
+        'src/webhooks.ts': "app.post('/webhooks/straddle', (req, res) => {\n  const sig = req.headers['straddle-signature'];\n  verifyWebhook(req.body, sig, process.env.STRADDLE_WEBHOOK_SECRET);\n});\n",
+        'src/legacy-stripe.ts': "import Stripe from 'stripe';\nconst stripe = new Stripe('k');\nexport const old = () => stripe.payouts.create({ amount: 500, currency: 'usd' });\n",
+      },
+      expected: {
+        capabilities: ['charges', 'paykeys', 'bridge'],
+        notifications: ['webhook'],
+        directApi: false,
+        files: ['src/billing.ts', 'src/straddle.ts', 'src/webhooks.ts'],
+      },
+    },
+    {
+      name: 'Python',
+      files: {
+        'pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115.0", "straddle>=1.0.4"]\n',
+        'app/payouts.py': 'from straddle import Straddle\nclient = Straddle()\nclient.payouts.create(amount=2500)\nclient.embed.accounts.create(name="Acme")\n',
+        'app/sync.py': 'import straddle\nasync def poll_events(client):\n    return client.events.list()\n',
+      },
+      expected: {
+        capabilities: ['payouts', 'embed'],
+        notifications: ['polling'],
+        directApi: false,
+        files: ['app/payouts.py', 'app/sync.py'],
+      },
+    },
+    {
+      name: 'Ruby',
+      files: {
+        Gemfile: "source 'https://rubygems.org'\ngem 'straddle', '~> 1.0'\n",
+        'app/services/straddle_service.rb': "require 'straddle'\nclient = Straddle::Client.new\nclient.charges.create(amount: 100)\nclient.paykeys.review('pk_1')\n",
+      },
+      expected: {
+        capabilities: ['charges', 'paykeys'],
+        notifications: [],
+        directApi: false,
+        files: ['app/services/straddle_service.rb'],
+      },
+    },
+    {
+      name: 'Go',
+      files: {
+        'go.mod': 'module shop\n\nrequire github.com/straddle-build/straddle-go/v2 v2.1.0\n',
+        'payments/straddle.go': [
+          'package payments',
+          'import straddle "github.com/straddle-build/straddle-go/v2"',
+          'func run(ctx context.Context) {',
+          '  client := straddle.NewClient()',
+          '  client.Charges.New(ctx, straddle.ChargeNewParams{})',
+          '  client.Payouts.New(ctx, straddle.PayoutNewParams{})',
+          '  client.Events.List(ctx, straddle.EventListParams{})',
+          '}',
+        ].join('\n'),
+      },
+      expected: {
+        capabilities: ['charges', 'payouts'],
+        notifications: ['polling'],
+        directApi: false,
+        files: ['payments/straddle.go'],
+      },
+    },
+    {
+      name: 'C#',
+      files: {
+        'Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Straddle" Version="1.2.0" /></ItemGroup></Project>',
+        'Services/Payments.cs': [
+          'using Straddle;',
+          'public class Payments {',
+          '  public async Task Run() {',
+          '    var client = new StraddleClient();',
+          '    await client.Embed.Accounts.CreateAsync();',
+          '    await client.Bridge.InitializeAsync();',
+          '    await client.Webhooks.VerifyAsync();',
+          '  }',
+          '}',
+        ].join('\n'),
+      },
+      expected: {
+        capabilities: ['bridge', 'embed'],
+        notifications: ['webhook'],
+        directApi: false,
+        files: ['Services/Payments.cs'],
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    const repo = tempDir(`straddle-sdk-${c.name.toLowerCase().replace(/[^a-z]/g, '')}`);
+    writeFiles(repo, c.files);
+    const facts = discover(repo, []);
+    assert.ok(facts.straddleSdk !== null, `${c.name}: expected straddleSdk`);
+    assert.deepEqual(facts.straddleUsage, c.expected, c.name);
+  }
+});
+
+test('detects direct Straddle HTTP API usage without a declared SDK and leaves greenfield repos null', () => {
+  const directRepo = tempDir('straddle-direct-http');
+  writeFiles(directRepo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/charges.ts': [
+      "export async function createCharge(accountId: string) {",
+      "  return fetch('https://sandbox.straddle.com/v1/charges', {",
+      "    method: 'POST',",
+      "    headers: { 'Straddle-Account-Id': accountId },",
+      '  });',
+      '}',
+    ].join('\n'),
+    'src/events.ts': "export const poll = () => fetch('https://production.straddle.com/v1/events');\n",
+    'src/payouts.ts': "export const pay = () => fetch('https://api.straddle.com/v1/payouts');\n",
+    'src/unrelated.ts': "export const health = () => ({ ok: true });\n",
+  });
+  const directFacts = discover(directRepo, []);
+  assert.equal(directFacts.straddleSdk, null);
+  assert.deepEqual(directFacts.straddleUsage, {
+    capabilities: ['charges', 'payouts', 'embed'],
+    notifications: ['polling'],
+    directApi: true,
+    files: ['src/charges.ts', 'src/events.ts', 'src/payouts.ts'],
+  });
+
+  // Greenfield repo with generic non-Straddle payment terms reports both straddleSdk and straddleUsage as null.
+  const greenfield = tempDir('straddle-greenfield');
+  writeFiles(greenfield, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/app.ts': "app.post('/webhooks', handler);\nconst charges = db.charges.list();\nconst payouts = ledger.payouts.get();\n",
+  });
+  const greenFacts = discover(greenfield, []);
+  assert.equal(greenFacts.straddleSdk, null);
+  assert.equal(greenFacts.straddleUsage, null);
+});
+
+test('Straddle source inventory ignores comments, tests, mocks, fixtures, symlinks, excluded paths, oversized files, and unreadable files, and bounds file count', () => {
+  const outside = tempDir('straddle-symlink-outside');
+  writeFiles(outside, { 'leaked.ts': "import Straddle from '@straddlecom/straddle';\nconst s = new Straddle();\ns.charges.create({});\n" });
+
+  // Comments, tests, mocks, fixtures, excluded paths, symlinks, and >5MB files alone yield straddleUsage: null.
+  const noiseRepo = tempDir('straddle-noise');
+  const oversized = `import Straddle from '@straddlecom/straddle';\n// ${'x'.repeat(5 * 1024 * 1024 + 64)}\n`;
+  writeFiles(noiseRepo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/commented.ts': "// import Straddle from '@straddlecom/straddle';\n/* fetch('https://sandbox.straddle.com/v1/charges') */\nexport const ok = true;\n",
+    'app/commented.py': '# from straddle import Straddle\n"""\nhttps://api.straddle.com/v1/payouts\n"""\nx = 1\n',
+    'app/commented.rb': "=begin\nrequire 'straddle'\nStraddle::Client.new\n=end\n# https://sandbox.straddle.com/v1/paykeys\n",
+    'src/charges.test.ts': "import Straddle from '@straddlecom/straddle';\nnew Straddle().charges.create({});\n",
+    'tests/straddle.ts': "fetch('https://sandbox.straddle.com/v1/charges');\n",
+    'fixtures/straddle.ts': "fetch('https://sandbox.straddle.com/v1/payouts');\n",
+    '__mocks__/straddle.ts': "export default class Straddle {}\n",
+    'src/private/secret.ts': "fetch('https://sandbox.straddle.com/v1/charges');\n",
+    '.env': 'STRADDLE_API_KEY=sk_test_never\n',
+    'src/oversized.ts': oversized,
+    'src/locked.ts': "fetch('https://sandbox.straddle.com/v1/charges');\n",
+  });
+  symlinkSync(join(outside, 'leaked.ts'), join(noiseRepo, 'src/a-symlinked.ts'));
+  chmodSync(join(noiseRepo, 'src/locked.ts'), 0o000);
+  try {
+    const noiseFacts = discover(noiseRepo, ['src/private/**']);
+    assert.equal(noiseFacts.straddleSdk, null);
+    assert.equal(noiseFacts.straddleUsage, null);
+    assert.deepEqual(noiseFacts.errors, []);
+  } finally {
+    chmodSync(join(noiseRepo, 'src/locked.ts'), 0o644);
+  }
+
+  // File evidence list is sorted and capped at MAX_STRADDLE_FILES.
+  const manyRepo = tempDir('straddle-many-files');
+  const files: Record<string, string> = {
+    'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4' } }),
+  };
+  for (let i = 1; i <= MAX_STRADDLE_FILES + 5; i++) {
+    files[`src/straddle-${String(i).padStart(2, '0')}.ts`] = "import Straddle from '@straddlecom/straddle';\nnew Straddle().charges.create({});\n";
+  }
+  writeFiles(manyRepo, files);
+  const manyFacts = discover(manyRepo, []);
+  assert.ok(manyFacts.straddleUsage !== null);
+  assert.equal(manyFacts.straddleUsage.files.length, MAX_STRADDLE_FILES);
+  assert.equal(manyFacts.straddleUsage.files[0], 'src/straddle-01.ts');
+  assert.equal(manyFacts.straddleUsage.files.at(-1), `src/straddle-${String(MAX_STRADDLE_FILES).padStart(2, '0')}.ts`);
 });

@@ -187,6 +187,37 @@ export type ProviderName = (typeof PROVIDER_NAMES)[number];
 export const MAX_PROVIDER_MANIFESTS = 20;
 export const MAX_PROVIDER_PACKAGES = 20;
 export const MAX_PROVIDER_FILES = 20;
+export const MAX_STRADDLE_FILES = MAX_PROVIDER_FILES;
+export const STRADDLE_CAPABILITIES = ['charges', 'payouts', 'paykeys', 'bridge', 'embed'] as const;
+export type StraddleCapability = (typeof STRADDLE_CAPABILITIES)[number];
+export const STRADDLE_CAPABILITY_LABEL: Record<StraddleCapability, string> = {
+  charges: 'Charges',
+  payouts: 'Payouts',
+  paykeys: 'Paykeys',
+  bridge: 'Bridge',
+  embed: 'Embed',
+};
+export const STRADDLE_NOTIFICATIONS = ['webhook', 'polling'] as const;
+export type StraddleNotification = (typeof STRADDLE_NOTIFICATIONS)[number];
+export const STRADDLE_NOTIFICATION_LABEL: Record<StraddleNotification, string> = {
+  webhook: 'Webhooks',
+  polling: 'Polling',
+};
+
+export function isStraddleCapability(value: unknown): value is StraddleCapability {
+  return typeof value === 'string' && Object.hasOwn(STRADDLE_CAPABILITY_LABEL, value);
+}
+
+export function isStraddleNotification(value: unknown): value is StraddleNotification {
+  return typeof value === 'string' && Object.hasOwn(STRADDLE_NOTIFICATION_LABEL, value);
+}
+
+export interface StraddleUsage {
+  capabilities: StraddleCapability[];
+  notifications: StraddleNotification[];
+  directApi: boolean;
+  files: string[];
+}
 const MAX_PROVIDER_PATH_LENGTH = 260;
 const MAX_PROVIDER_PACKAGE_LENGTH = 160;
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
@@ -226,6 +257,8 @@ export interface RepoFacts {
   language: Detected;
   framework: Detected;
   straddleSdk: StraddleSdk | null;
+  // Active Straddle SDK and direct API usage found in non-test application source files. Null when none was found.
+  straddleUsage: StraddleUsage | null;
   // Providers to migrate from. A declared Plaid leaves only when the whole scan shows Link calls and no Transfer or
   // Identity Verification call.
   providers: ProviderName[];
@@ -484,16 +517,109 @@ function stripComments(code: string, rel: string): string {
   return copied === 0 ? code : out + code.slice(copied);
 }
 
-interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
-interface ProviderSourceScan { plaid: PlaidUsage; files: Map<ProviderName, Set<string>> }
+const STRADDLE_DIRECT_API_PATTERN = new RegExp([
+  String.raw`(?:sandbox|production|api|bridge|embed)\.straddle\.com\b`,
+  String.raw`\bStraddle-(?:Account-Id|Request-Id|Correlation-Id)\b`,
+].join('|'), 'i');
 
-// Inspects regular non-test app source files once for all declared providers under the same boundary as hashing:
-// walked files only, no symlinks, bounded by MAX_HASH_BYTES. Plaid Transfer and Identity Verification classification
-// counts comments conservatively, while Link classification and integration-point file discovery inspect live code.
-function scanProviderSource(root: string, scan: Walk, declared: ReadonlySet<ProviderName>): ProviderSourceScan {
+const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
+  String.raw`from\s+['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]`,
+  String.raw`require\s*\(\s*['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]\s*\)`,
+  String.raw`\bnew\s+Straddle(?:Client)?\s*\(`,
+  String.raw`\b(?:import|from)\s+straddle(?:\.[A-Za-z0-9_]+)?\b`,
+  String.raw`\bAsyncStraddle\s*\(`,
+  String.raw`\brequire\s+['"]straddle['"]`,
+  String.raw`\bStraddle::`,
+  String.raw`github\.com\/(?:straddle-build|straddleio)\/straddle-go\b`,
+  String.raw`\bstraddle\.New(?:Client)?\s*\(`,
+  String.raw`\busing\s+Straddle(?:\.[A-Za-z0-9_]+)?\s*;`,
+  String.raw`\bSTRADDLE_(?:API_KEY|WEBHOOK_SECRET|ENVIRONMENT|BASE_URL|ACCOUNT_ID)\b`,
+  String.raw`\bStraddle-(?:Webhook-)?Signature\b`,
+  String.raw`\b[A-Za-z0-9_]*straddle[A-Za-z0-9_]*\.(?:charges|payouts|paykeys|bridge|embed|customers|funding_?events|reports|webhooks|events)\b`,
+  String.raw`\/webhooks?\/straddle\b`,
+  String.raw`\/straddle\/webhooks?\b`,
+].join('|'), 'i');
+
+// Used only when a Straddle SDK is declared in a manifest, to catch sibling modules importing a local Straddle client.
+const STRADDLE_LOCAL_IMPORT_PATTERN = new RegExp([
+  String.raw`from\s+['"][^'"]*straddle[^'"]*['"]`,
+  String.raw`require\s*\(\s*['"][^'"]*straddle[^'"]*['"]\s*\)`,
+  String.raw`\bfrom\s+[A-Za-z0-9_.]*straddle[A-Za-z0-9_.]*\s+import\b`,
+  String.raw`\brequire_relative\s+['"][^'"]*straddle[^'"]*['"]`,
+].join('|'), 'i');
+
+const STRADDLE_CAPABILITY_PATTERNS: ReadonlyArray<readonly [StraddleCapability, RegExp]> = [
+  ['charges', new RegExp([
+    String.raw`\b(?!stripe\b)[A-Za-z0-9_$]+\.charges\b`,
+    String.raw`\/v1\/charges\b`,
+    String.raw`\bstraddle\.Charge(?:New|Get|Update|Cancel|Hold|Release|Unmask)Params\b`,
+    String.raw`['"]charge\.(?:created|paid|failed|returned|cancelled|reversed|on_hold)['"]`,
+  ].join('|'), 'i')],
+  ['payouts', new RegExp([
+    String.raw`\b(?!stripe\b)[A-Za-z0-9_$]+\.payouts\b`,
+    String.raw`\/v1\/payouts\b`,
+    String.raw`\bstraddle\.Payout(?:New|Get|Update|Cancel|Hold|Release|Unmask)Params\b`,
+    String.raw`['"]payout\.(?:created|paid|failed|returned|cancelled|reversed|on_hold)['"]`,
+  ].join('|'), 'i')],
+  ['paykeys', new RegExp([
+    String.raw`\.paykeys\b`,
+    String.raw`\/v1\/paykeys\b`,
+    String.raw`\bstraddle\.Paykey(?:Get|List|Cancel|Review|UpdateBalance|Reveal)Params\b`,
+    String.raw`['"]paykey\.(?:created|active|inactive|rejected|review|cancelled)['"]`,
+  ].join('|'), 'i')],
+  ['bridge', new RegExp([
+    String.raw`\.bridge\b`,
+    String.raw`\/v1\/bridge(?:\/|\b)`,
+    String.raw`bridge\.straddle\.com\b`,
+    String.raw`\bstraddle\.Bridge(?:Initialize|Link)`,
+    String.raw`\bbridge_token\b`,
+  ].join('|'), 'i')],
+  ['embed', new RegExp([
+    String.raw`\.embed\b`,
+    String.raw`\/v1\/embed(?:\/|\b)`,
+    String.raw`embed\.straddle\.com\b`,
+    String.raw`\bStraddle-Account-Id\b`,
+  ].join('|'), 'i')],
+];
+
+const STRADDLE_WEBHOOK_PATTERN = new RegExp([
+  String.raw`\bStraddle-(?:Webhook-)?Signature\b`,
+  String.raw`\bSTRADDLE_WEBHOOK_SECRET\b`,
+  String.raw`\.webhooks\b`,
+  String.raw`\b(?:svix|standardwebhooks|standard-webhooks|verify_?webhook|webhook_?signature)\b`,
+  String.raw`\b(?:svix|webhook)-(?:id|timestamp|signature)\b`,
+  String.raw`['"\x60](?:\/[A-Za-z0-9_.-]*)*\/webhooks?(?:\/[A-Za-z0-9_.:/-]*)?['"\x60]`,
+].join('|'), 'i');
+
+const STRADDLE_POLLING_PATTERN = new RegExp([
+  String.raw`\.events\.(?:list|get|poll)\b`,
+  String.raw`\/v1\/events\b`,
+  String.raw`\bpolling_?endpoint\b`,
+  String.raw`\bpoll(?:ing)?(?:Straddle|Charge|Payout|Paykey|Payment|Event|Status)[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll_(?:straddle|charge|payout|paykey|payment|event|status)[A-Za-z0-9_]*\b`,
+].join('|'), 'i');
+
+const STRADDLE_SCHEDULED_STATUS_CHECK = /\b(?:setInterval|cron|schedule|while\s*\(?\s*true|time\.sleep|asyncio\.sleep)\b/i;
+const STRADDLE_STATUS_GET = /\.(?:charges|payouts|paykeys|events)\.(?:get|retrieve|list)\b|\/v1\/(?:charges|payouts|paykeys)\//i;
+
+interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
+interface StraddleSourceScan {
+  matched: boolean;
+  capabilities: Set<StraddleCapability>;
+  notifications: Set<StraddleNotification>;
+  directApi: boolean;
+  files: Set<string>;
+}
+interface AppSourceScan { plaid: PlaidUsage; files: Map<ProviderName, Set<string>>; straddle: StraddleSourceScan }
+
+// Inspects regular non-test app source files once for Straddle usage and all declared providers under the same boundary
+// as hashing: walked files only, no symlinks, bounded by MAX_HASH_BYTES. Plaid Transfer and Identity Verification
+// classification counts comments conservatively, while Link, provider files, and Straddle usage inspect live code.
+function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderName>, hasStraddleSdk: boolean): AppSourceScan {
   const hasPlaid = declared.has('plaid');
   const plaid: PlaidUsage = { migrate: false, link: false, processorTokens: false, complete: !scan.truncated };
   const files = new Map<ProviderName, Set<string>>([...declared].map((name) => [name, new Set()]));
+  const straddle: StraddleSourceScan = { matched: false, capabilities: new Set(), notifications: new Set(), directApi: false, files: new Set() };
   if (hasPlaid && (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || (SOURCE.test(e.path) && !NOT_APP_CODE.test(e.path))))) {
     plaid.complete = false;
   }
@@ -520,11 +646,27 @@ function scanProviderSource(root: string, scan: Walk, declared: ReadonlySet<Prov
         if (name === 'plaid') continue;
         if (PROVIDER_BY_NAME[name].sourcePattern.test(live) && isProviderPath(rel)) files.get(name)!.add(rel);
       }
+      const isDirectApi = STRADDLE_DIRECT_API_PATTERN.test(live);
+      const isStraddleFile = isDirectApi
+        || STRADDLE_SDK_SOURCE_PATTERN.test(live)
+        || (hasStraddleSdk && STRADDLE_LOCAL_IMPORT_PATTERN.test(live));
+      if (isStraddleFile) {
+        straddle.matched = true;
+        if (isDirectApi) straddle.directApi = true;
+        if (isProviderPath(rel)) straddle.files.add(rel);
+        for (const [capability, pattern] of STRADDLE_CAPABILITY_PATTERNS) {
+          if (pattern.test(live)) straddle.capabilities.add(capability);
+        }
+        if (STRADDLE_WEBHOOK_PATTERN.test(live)) straddle.notifications.add('webhook');
+        if (STRADDLE_POLLING_PATTERN.test(live) || (STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live))) {
+          straddle.notifications.add('polling');
+        }
+      }
     } catch { if (hasPlaid) plaid.complete = false; } finally {
       closeSync(file.fd);
     }
   }
-  return { plaid, files };
+  return { plaid, files, straddle };
 }
 
 function stripTomlComment(line: string): string {
@@ -1060,18 +1202,24 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
       if (isProviderPackage(dep)) entry.packages.add(dep);
     }
   }
-  // Zero source files are opened when no payment provider is declared. Plaid leaves providers only on evidence:
-  // Link calls found, no Transfer or Identity Verification call, and a scan that read every source file.
+  // Non-test app source files are inspected once locally for Straddle SDK/API usage and any declared providers.
+  // Plaid leaves providers only on evidence: Link calls found, no Transfer or Identity Verification call, and a scan
+  // that read every source file.
   let bankLink: BankLink | null = null;
-  let sourceFiles = new Map<ProviderName, Set<string>>();
-  if (declared.size > 0) {
-    const sourceScan = scanProviderSource(root, scan, new Set(declared.keys()));
-    sourceFiles = sourceScan.files;
-    if (declared.has('plaid')) {
-      if (sourceScan.plaid.link) bankLink = { source: 'plaid', processorTokens: sourceScan.plaid.processorTokens };
-      if (sourceScan.plaid.link && !sourceScan.plaid.migrate && sourceScan.plaid.complete) declared.delete('plaid');
-    }
+  const sourceScan = scanAppSource(root, scan, new Set(declared.keys()), straddleSdk !== null);
+  const sourceFiles = sourceScan.files;
+  if (declared.has('plaid')) {
+    if (sourceScan.plaid.link) bankLink = { source: 'plaid', processorTokens: sourceScan.plaid.processorTokens };
+    if (sourceScan.plaid.link && !sourceScan.plaid.migrate && sourceScan.plaid.complete) declared.delete('plaid');
   }
+  const straddleUsage: StraddleUsage | null = sourceScan.straddle.matched
+    ? {
+      capabilities: STRADDLE_CAPABILITIES.filter((cap) => sourceScan.straddle.capabilities.has(cap)),
+      notifications: STRADDLE_NOTIFICATIONS.filter((n) => sourceScan.straddle.notifications.has(n)),
+      directApi: sourceScan.straddle.directApi,
+      files: [...sourceScan.straddle.files].sort().slice(0, MAX_STRADDLE_FILES),
+    }
+    : null;
   const providers = [...declared.keys()].sort();
   const providerDetails: ProviderDetection[] = providers.map((name) => {
     const entry = declared.get(name)!;
@@ -1088,6 +1236,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
     language: primary ? { value: primary.language, evidence: primary.evidence } : unknown,
     framework,
     straddleSdk,
+    straddleUsage,
     providers,
     providerDetails,
     bankLink,
