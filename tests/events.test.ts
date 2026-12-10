@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { followCodex } from '../src/codex.ts';
-import { STEP_FILES, appendEvents, newRollout, parseMarkers, readObservedEvents, rolloutEvents, stepEntries, transcriptMarkers, verifyChecklist, type ObservedEvent } from '../src/events.ts';
+import { STEP_FILES, appendEvents, newRollout, parseMarkers, readObservedEvents, rolloutEvents, stepEntries, sweepTranscriptMarkers, transcriptAssistantMessages, transcriptCursorPath, transcriptMarkers, verifyChecklist, type ObservedEvent } from '../src/events.ts';
 import { ROOT, tempDir } from './helpers.ts';
 
 test('parses standalone model-reported markers and ignores malformed or fenced ones', () => {
@@ -313,5 +313,145 @@ test('appendEvents enforces 0o600 permissions on new and existing files and refu
   symlinkSync(outside, link);
   assert.throws(() => appendEvents(link, [{ at: '2026-10-03T10:00:02.000Z', kind: 'turn-end' }]));
   assert.equal(readFileSync(outside, 'utf8'), 'untouched');
+});
+
+test('sweepTranscriptMarkers tails incrementally from byte offset without re-parsing earlier lines, enforces 0o600 cursor, and resets on truncation or replacement', () => {
+  const dir = tempDir('events-tail');
+  const events = join(dir, 'events.jsonl');
+  const transcript = join(dir, 't.jsonl');
+  const cursor = transcriptCursorPath(events);
+  const line = (uuid: string, text: string) =>
+    JSON.stringify({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text }] } }) + '\n';
+
+  const first = line('u1', 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}');
+  writeFileSync(transcript, first);
+  const m1 = sweepTranscriptMarkers(events, transcript, 't1');
+  assert.equal(m1.length, 1);
+  assert.equal(statSync(cursor).mode & 0o777, 0o600);
+
+  // Mutate bytes before the saved offset in place (same byte length, same inode) and append a new line.
+  // Incremental tailing must NOT re-parse the mutated prefix; only the newly appended line is read.
+  const mutatedFirst = line('u9', 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"99-mutated00"}');
+  assert.equal(Buffer.byteLength(mutatedFirst), Buffer.byteLength(first));
+  const fd = openSync(transcript, 'r+');
+  try {
+    writeSync(fd, Buffer.from(mutatedFirst, 'utf8'), 0, Buffer.byteLength(mutatedFirst), 0);
+  } finally {
+    closeSync(fd);
+  }
+  const second = line('u2', 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft"}');
+  appendFileSync(transcript, second);
+  // Also verify permissive cursor mode gets tightened back to 0o600.
+  chmodSync(cursor, 0o644);
+  const m2 = sweepTranscriptMarkers(events, transcript, 't2');
+  assert.equal(statSync(cursor).mode & 0o777, 0o600);
+  assert.deepEqual(m2.map((e) => (e.kind === 'marker' ? e.key : '')), ['u2:0']);
+  assert.deepEqual(
+    readObservedEvents(events).events.map((e) => (e.kind === 'marker' ? [e.key, e.marker.step ?? e.marker.status] : e.kind)),
+    [['u1:0', '01-decisions'], ['u2:0', 'draft']],
+  );
+
+  // Truncation (file smaller than saved offset) resets cursor to byte 0.
+  const afterTrunc = line('u3', 'STRADDLE_PROGRESS {"skill":"straddle-integrate","step":"01-begin"}');
+  truncateSync(transcript, 0);
+  writeFileSync(transcript, afterTrunc);
+  const m3 = sweepTranscriptMarkers(events, transcript, 't3');
+  assert.deepEqual(m3.map((e) => (e.kind === 'marker' ? e.key : '')), ['u3:0']);
+
+  // Replacement with a larger file on a new inode also resets cursor to byte 0.
+  const replacement = join(dir, 't-new.jsonl');
+  writeFileSync(replacement, first + second + line('u4', 'STRADDLE_HANDOFF {"skill":"straddle-integrate","status":"complete"}'));
+  renameSync(replacement, transcript);
+  const m4 = sweepTranscriptMarkers(events, transcript, 't4');
+  assert.deepEqual(m4.map((e) => (e.kind === 'marker' ? e.key : '')), ['u1:0', 'u2:0', 'u4:0']);
+  // Deduplication keeps u1:0 and u2:0 recorded once while adding u4:0.
+  assert.deepEqual(
+    readObservedEvents(events).events.map((e) => (e.kind === 'marker' ? e.key : '')),
+    ['u1:0', 'u2:0', 'u3:0', 'u4:0'],
+  );
+});
+
+test('sweepTranscriptMarkers holds partial trailing lines, preserves multibyte UTF-8 across chunk boundaries, skips malformed lines, and bounds oversize sweeps', () => {
+  const dir = tempDir('events-boundaries');
+  const events = join(dir, 'events.jsonl');
+  const transcript = join(dir, 't.jsonl');
+  const line = (uuid: string, text: string) =>
+    JSON.stringify({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+
+  // Multi-byte UTF-8 emojis and CJK characters placed across tiny 17-byte chunk boundaries.
+  const utf8Line = line('utf1', '猫😀🎉\nSTRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"猫😀🎉 verified"}');
+  const partialLine = line('part1', 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"02-sources"}');
+  const splitAt = Math.floor(partialLine.length / 2);
+  writeFileSync(transcript, `${utf8Line}\n{malformed json\n${partialLine.slice(0, splitAt)}`);
+
+  const first = sweepTranscriptMarkers(events, transcript, 't1', { chunkBytes: 17 });
+  assert.deepEqual(first.map((e) => (e.kind === 'marker' ? [e.key, e.marker.report] : [])), [['utf1:0', '猫😀🎉 verified']]);
+
+  // Complete the trailing line without newline first: still held back during non-flushing sweep.
+  appendFileSync(transcript, partialLine.slice(splitAt));
+  assert.deepEqual(sweepTranscriptMarkers(events, transcript, 't2', { chunkBytes: 17 }), []);
+
+  // Terminating newline flushes the previously partial line cleanly.
+  appendFileSync(transcript, '\n');
+  const flushed = sweepTranscriptMarkers(events, transcript, 't3', { chunkBytes: 17 });
+  assert.deepEqual(flushed.map((e) => (e.kind === 'marker' ? e.key : '')), ['part1:0']);
+
+  // Oversize sweep bound: reads in bounded slices and catches up on subsequent sweeps without losing markers.
+  const bigTranscript = join(dir, 'big.jsonl');
+  const bigEvents = join(dir, 'big-events.jsonl');
+  const rows = [
+    line('b1', 'STRADDLE_PROGRESS {"skill":"straddle-setup","step":"01-begin"}') + '\n',
+    JSON.stringify({ type: 'user', uuid: 'pad', message: { role: 'user', content: 'x'.repeat(2000) } }) + '\n',
+    line('b2', 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready"}') + '\n',
+  ];
+  writeFileSync(bigTranscript, rows.join(''));
+  // First bounded sweep stops before the giant line finishes; subsequent sweeps make forward progress and catch b2.
+  const s1 = sweepTranscriptMarkers(bigEvents, bigTranscript, 't1', { maxSweepBytes: 512, maxLineBytes: 512, chunkBytes: 64 });
+  assert.deepEqual(s1.map((e) => (e.kind === 'marker' ? e.key : '')), ['b1:0']);
+  for (let i = 0; i < 8; i++) {
+    sweepTranscriptMarkers(bigEvents, bigTranscript, `t${i + 2}`, { maxSweepBytes: 512, maxLineBytes: 512, chunkBytes: 64 });
+  }
+  assert.deepEqual(
+    readObservedEvents(bigEvents).events.map((e) => (e.kind === 'marker' ? e.key : '')),
+    ['b1:0', 'b2:0'],
+  );
+});
+
+test('transcript readers and sweepTranscriptMarkers refuse symlinked transcripts, FIFOs, and symlinked cursor files', () => {
+  const dir = tempDir('events-hostile');
+  const outside = tempDir('events-hostile-out');
+  const events = join(dir, 'events.jsonl');
+  const secret = join(outside, 'secret.jsonl');
+  writeFileSync(
+    secret,
+    JSON.stringify({ type: 'assistant', uuid: 's1', message: { role: 'assistant', content: [{ type: 'text', text: 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft"}' }] } }) + '\n',
+  );
+  const linkedTranscript = join(dir, 'linked-t.jsonl');
+  symlinkSync(secret, linkedTranscript);
+
+  assert.deepEqual(transcriptMarkers(linkedTranscript, 't1'), []);
+  assert.deepEqual(transcriptAssistantMessages(linkedTranscript), []);
+  assert.deepEqual(sweepTranscriptMarkers(events, linkedTranscript, 't1'), []);
+  assert.equal(existsSync(events), false);
+
+  // FIFO transcript must not block or record events.
+  const fifo = join(dir, 'transcript.fifo');
+  if (spawnSync('mkfifo', [fifo]).status === 0) {
+    assert.deepEqual(transcriptMarkers(fifo, 't1'), []);
+    assert.deepEqual(transcriptAssistantMessages(fifo), []);
+    assert.deepEqual(sweepTranscriptMarkers(events, fifo, 't1'), []);
+  }
+
+  // Symlinked cursor file must be refused without touching its target.
+  const target = join(outside, 'cursor-target.json');
+  writeFileSync(target, 'precious-target');
+  const realTranscript = join(dir, 'real.jsonl');
+  writeFileSync(
+    realTranscript,
+    JSON.stringify({ type: 'assistant', uuid: 'r1', message: { role: 'assistant', content: [{ type: 'text', text: 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}' }] } }) + '\n',
+  );
+  symlinkSync(target, transcriptCursorPath(events));
+  assert.throws(() => sweepTranscriptMarkers(events, realTranscript, 't1'));
+  assert.equal(readFileSync(target, 'utf8'), 'precious-target');
 });
 
