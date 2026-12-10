@@ -2881,7 +2881,7 @@ test('direct HTTP Straddle usage without SDK opens Existing Integration menu, ha
   const nonGit = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
   assert.equal(nonGit.code, 130);
   assert.match(nonGit.stdout, /Straddle SDK\s+none declared/);
-  assert.match(nonGit.stdout, /Straddle usage\s+Charges, Embed; direct HTTP API; notifications: Polling; files: src\/pay\.ts/);
+  assert.match(nonGit.stdout, /Straddle usage\s+Charges; direct HTTP API; notifications: Polling; files: src\/pay\.ts/);
   assert.match(nonGit.stdout, /not a Git repository.*wizard review --base <ref>/);
 
   // Manual mode & Cursor mode: Review local diff explains requirement and returns cleanly to menu.
@@ -2927,4 +2927,54 @@ test('direct HTTP Straddle usage without SDK opens Existing Integration menu, ha
   assert.equal(hostileRun.code, 0, hostileRun.stdout + hostileRun.stderr);
   assert.doesNotMatch(hostileRun.stdout, /\x1b|\x07/);
   assert.equal(readReceipt(hostile).context.straddleSdk?.version, '^1.0.4');
+});
+
+test('an SDK import opens the existing menu even when its path exceeds receipt limits', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { [`src/${'a'.repeat(200)}/${'b'.repeat(64)}.ts`]: "import Straddle from '@straddlecom/straddle'; export default new Straddle();" });
+  const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude(), input: ['4', '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).context.existingGoal, 'upgrade-sdk');
+  assert.doesNotMatch(r.stdout, /direct HTTP API detected/);
+});
+
+test('a dependency URL is not displayed, persisted or sent as the Straddle SDK version', async () => {
+  const repo = existingStraddleRepo({
+    'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': 'git+https://user:example-credential@example.invalid/sdk.git' } }),
+  });
+  const claude = fakeClaude();
+  const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).context.straddleSdk?.version, '');
+  assert.doesNotMatch(r.stdout + r.stderr, /example-credential/);
+  assert.doesNotMatch(launches(claude)[0]!.at(-1)!, /example-credential/);
+});
+
+test('Ctrl-C during a local diff review reports cancellation and removes the temporary scope', async () => {
+  const repo = existingStraddleRepo();
+  const git = (...args: string[]) => assert.equal(spawnSync('git', args, { cwd: repo }).status, 0);
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', 'commit', '-qm', 'base');
+  writeFiles(repo, { 'src/change.ts': 'export const changed = true;' });
+  git('add', '.');
+  git('-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', 'commit', '-qm', 'change');
+
+  const bin = tempDir('interrupt-review');
+  writeFiles(bin, { claude: `#!/bin/sh
+case "$1" in
+  --version) echo "2.1.283 (Claude Code)"; exit 0;;
+  auth) echo '{"loggedIn":true}'; exit 0;;
+  plugin) echo '[]'; exit 0;;
+esac
+kill -INT "$PPID"
+exec sleep 2
+` });
+  chmodSync(join(bin, 'claude'), 0o755);
+  const r = await runWizard(['--client', 'claude'], {
+    cwd: repo, env: { ...WITH_REVIEW, PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':') }, input: ['5', 'HEAD^'],
+  });
+  assert.equal(r.code, 130, r.stdout + r.stderr);
+  assert.match(r.stdout, /Status\s+cancelled/);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
 });

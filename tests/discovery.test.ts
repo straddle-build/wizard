@@ -1211,7 +1211,7 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
       files: {
         'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
         'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
-        'src/billing.ts': "import { straddle } from './straddle';\nexport async function run() {\n  await straddle.charges.create({ amount: 1000 });\n  await straddle.bridge.initialize({ customer_id: 'c_1' });\n  await straddle.paykeys.get('pk_1');\n}\n",
+        'src/billing.ts': "import { straddle } from './straddle';\nexport async function run(account: string) {\n  await straddle.charges.create({ amount: 1000, 'Straddle-Account-Id': account });\n  await straddle.bridge.initialize({ customer_id: 'c_1' });\n  await straddle.paykeys.get('pk_1');\n}\n",
         'src/webhooks.ts': "app.post('/webhooks/straddle', (req, res) => {\n  const sig = req.headers['straddle-signature'];\n  verifyWebhook(req.body, sig, process.env.STRADDLE_WEBHOOK_SECRET);\n});\n",
         'src/legacy-stripe.ts': "import Stripe from 'stripe';\nconst stripe = new Stripe('k');\nexport const old = () => stripe.payouts.create({ amount: 500, currency: 'usd' });\n",
       },
@@ -1305,6 +1305,20 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
   }
 });
 
+test('recognizes the versioned payment events a Straddle webhook consumes', () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'events.ts': `app.post('/webhooks/straddle', ({ body }) => {
+    switch (body.type) {
+      case 'charge.event.v1': return updateCharge(body.data);
+      case 'payout.event.v1': return updatePayout(body.data);
+      case 'paykey.created.v1': return storePaykey(body.data);
+    }
+  });` });
+  assert.deepEqual(discover(repo, []).straddleUsage, {
+    capabilities: ['charges', 'payouts', 'paykeys'], notifications: ['webhook'], directApi: false, files: ['events.ts'],
+  });
+});
+
 test('detects direct Straddle HTTP API usage without a declared SDK and leaves greenfield repos null', () => {
   const directRepo = tempDir('straddle-direct-http');
   writeFiles(directRepo, {
@@ -1324,7 +1338,7 @@ test('detects direct Straddle HTTP API usage without a declared SDK and leaves g
   const directFacts = discover(directRepo, []);
   assert.equal(directFacts.straddleSdk, null);
   assert.deepEqual(directFacts.straddleUsage, {
-    capabilities: ['charges', 'payouts', 'embed'],
+    capabilities: ['charges', 'payouts'],
     notifications: ['polling'],
     directApi: true,
     files: ['src/charges.ts', 'src/events.ts', 'src/payouts.ts'],

@@ -163,9 +163,7 @@ const EXISTING_GOAL_GUIDANCE: Partial<Record<ExistingIntegrationGoal, string>> =
 };
 
 function hasExistingStraddle(facts: RepoFacts): boolean {
-  if (facts.straddleSdk !== null) return true;
-  const usage = facts.straddleUsage;
-  return usage !== null && (usage.files.length > 0 || usage.capabilities.length > 0 || usage.notifications.length > 0 || usage.directApi);
+  return facts.straddleSdk !== null || facts.straddleUsage !== null;
 }
 
 function formatStraddleSdk(sdk: StraddleSdk | null): string {
@@ -191,8 +189,7 @@ function formatStraddleUsage(usage: StraddleUsage | null): string {
 }
 
 function persistableStraddleSdk(sdk: StraddleSdk | null): StraddleSdk | null {
-  if (!sdk || !isProviderPackage(sdk.package) || !isProviderPath(sdk.manifest)) return null;
-  return { package: sdk.package, version: sanitizeOneLine(sdk.version).slice(0, 64), manifest: sdk.manifest };
+  return sdk && isProviderPackage(sdk.package) && isProviderPath(sdk.manifest) ? sdk : null;
 }
 
 function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
@@ -1814,9 +1811,11 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
       if (chosenClient === 'codex' && !state.plugin.verified) {
         return { ok: false, reason: 'Codex must load the selected Straddle bundle. Run `wizard install --client codex` with the same bundle, then retry.', exitCode: 1 };
       }
+      // The standalone reviewer forwards Ctrl-C to its child and waits for cleanup.
+      active.clientRunning = true;
       return { ok: true, client: chosenClient, bundle };
     },
-  });
+  }).finally(() => { active.clientRunning = false; });
   io.say(formatReviewSummary(result));
   return result.exitCode;
 }
@@ -1906,7 +1905,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       if (pick === 'upgrade-sdk') {
         io.say(facts.straddleSdk
           ? `Detected Straddle SDK: ${formatStraddleSdk(facts.straddleSdk)}. The Wizard does not upgrade packages automatically; starting Audit to check SDK and API drift and report manual upgrade steps.`
-          : 'No Straddle SDK package is declared (direct HTTP API detected). The Wizard does not install or upgrade packages automatically; starting Audit to check API contract drift and report upgrade steps.');
+          : 'No Straddle SDK package is declared. The Wizard does not install or upgrade packages automatically; starting Audit to check API contract drift and report upgrade steps.');
         io.say();
         selectedProgram = 'audit';
         context.existingGoal = 'upgrade-sdk';

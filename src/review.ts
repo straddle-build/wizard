@@ -1157,10 +1157,14 @@ export async function runStandaloneReview(opts: StandaloneReviewOptions): Promis
       if (field(error, 'code') !== 'EEXIST') throw error;
     }
     mkdirSync(reviewDir, { mode: 0o700 });
+    // A journey can exit synchronously on Ctrl-C while prepare() is waiting for bundle consent.
+    const removeScope = () => rmSync(reviewDir, { recursive: true, force: true });
+    process.once('exit', removeScope);
     try {
       return await runScopedReview(opts, reviewDir, relativeScope);
     } finally {
-      rmSync(reviewDir, { recursive: true, force: true });
+      process.off('exit', removeScope);
+      removeScope();
     }
   } catch (error) {
     return errorResult(failure(error));

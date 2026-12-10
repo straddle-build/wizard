@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { field, parseJson } from './json.ts';
+import { sanitize } from './tui.ts';
 
 // Bounds keep discovery predictable in large repositories.
 const MAX_FILES = 5000;
@@ -180,6 +181,11 @@ export function readRepoFile(root: string, name: string, exclude: readonly strin
 
 export interface Detected { value: string; evidence: string[] }
 export interface StraddleSdk { package: string; version: string; manifest: string }
+
+// Dependency declarations can contain authenticated URLs or local paths instead of a version.
+export function isStraddleSdkVersion(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 64 && /^[A-Za-z0-9.*+~^<>=!|,()[\] _-]*$/.test(value);
+}
 
 export const PROVIDER_NAMES = ['stripe', 'plaid', 'moov', 'dwolla', 'modern-treasury'] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
@@ -517,10 +523,8 @@ function stripComments(code: string, rel: string): string {
   return copied === 0 ? code : out + code.slice(copied);
 }
 
-const STRADDLE_DIRECT_API_PATTERN = new RegExp([
-  String.raw`(?:sandbox|production|api|bridge|embed)\.straddle\.com\b`,
-  String.raw`\bStraddle-(?:Account-Id|Request-Id|Correlation-Id)\b`,
-].join('|'), 'i');
+const STRADDLE_API_HOST = /\b(?:sandbox|production|api|bridge|embed)\.straddle\.com\b/i;
+const STRADDLE_API_HEADER = /\bStraddle-(?:Account-Id|Request-Id|Correlation-Id)\b/i;
 
 const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
   String.raw`from\s+['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]`,
@@ -553,19 +557,19 @@ const STRADDLE_CAPABILITY_PATTERNS: ReadonlyArray<readonly [StraddleCapability, 
     String.raw`\b(?!stripe\b)[A-Za-z0-9_$]+\.charges\b`,
     String.raw`\/v1\/charges\b`,
     String.raw`\bstraddle\.Charge(?:New|Get|Update|Cancel|Hold|Release|Unmask)Params\b`,
-    String.raw`['"]charge\.(?:created|paid|failed|returned|cancelled|reversed|on_hold)['"]`,
+    String.raw`['"]charge\.(?:created|event)\.v1['"]`,
   ].join('|'), 'i')],
   ['payouts', new RegExp([
     String.raw`\b(?!stripe\b)[A-Za-z0-9_$]+\.payouts\b`,
     String.raw`\/v1\/payouts\b`,
     String.raw`\bstraddle\.Payout(?:New|Get|Update|Cancel|Hold|Release|Unmask)Params\b`,
-    String.raw`['"]payout\.(?:created|paid|failed|returned|cancelled|reversed|on_hold)['"]`,
+    String.raw`['"]payout\.(?:created|event)\.v1['"]`,
   ].join('|'), 'i')],
   ['paykeys', new RegExp([
     String.raw`\.paykeys\b`,
     String.raw`\/v1\/paykeys\b`,
     String.raw`\bstraddle\.Paykey(?:Get|List|Cancel|Review|UpdateBalance|Reveal)Params\b`,
-    String.raw`['"]paykey\.(?:created|active|inactive|rejected|review|cancelled)['"]`,
+    String.raw`['"]paykey\.(?:created|event)\.v1['"]`,
   ].join('|'), 'i')],
   ['bridge', new RegExp([
     String.raw`\.bridge\b`,
@@ -578,7 +582,6 @@ const STRADDLE_CAPABILITY_PATTERNS: ReadonlyArray<readonly [StraddleCapability, 
     String.raw`\.embed\b`,
     String.raw`\/v1\/embed(?:\/|\b)`,
     String.raw`embed\.straddle\.com\b`,
-    String.raw`\bStraddle-Account-Id\b`,
   ].join('|'), 'i')],
 ];
 
@@ -646,8 +649,9 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
         if (name === 'plaid') continue;
         if (PROVIDER_BY_NAME[name].sourcePattern.test(live) && isProviderPath(rel)) files.get(name)!.add(rel);
       }
-      const isDirectApi = STRADDLE_DIRECT_API_PATTERN.test(live);
-      const isStraddleFile = isDirectApi
+      const hasHeader = STRADDLE_API_HEADER.test(live);
+      const isDirectApi = STRADDLE_API_HOST.test(live) || (hasHeader && /\/v1\//.test(live));
+      const isStraddleFile = isDirectApi || hasHeader
         || STRADDLE_SDK_SOURCE_PATTERN.test(live)
         || (hasStraddleSdk && STRADDLE_LOCAL_IMPORT_PATTERN.test(live));
       if (isStraddleFile) {
@@ -1185,7 +1189,8 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
       for (const p of SDK_PACKAGES[m.ecosystem]) {
         const found = matchDep(m, p);
         if (found) {
-          straddleSdk = { package: found[0], version: found[1], manifest: m.file };
+          const version = sanitize(found[1]).trim();
+          straddleSdk = { package: found[0], version: isStraddleSdkVersion(version) ? version : '', manifest: m.file };
           break;
         }
       }

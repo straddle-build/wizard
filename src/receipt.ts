@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
-import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_STRADDLE_FILES, PROVIDER_NAMES, STRADDLE_CAPABILITIES, STRADDLE_NOTIFICATIONS, isProviderName, isProviderPackage, isProviderPath, isStraddleCapability, isStraddleNotification, type BankLink, type ProviderDetection, type StraddleSdk, type StraddleUsage } from './discovery.ts';
+import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_STRADDLE_FILES, PROVIDER_NAMES, STRADDLE_CAPABILITIES, STRADDLE_NOTIFICATIONS, isProviderName, isProviderPackage, isProviderPath, isStraddleCapability, isStraddleNotification, isStraddleSdkVersion, type BankLink, type ProviderDetection, type StraddleSdk, type StraddleUsage } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
 import { PROGRAMS, REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
@@ -185,8 +185,6 @@ function validProviderDetails(value: unknown, providers: unknown): boolean {
   return true;
 }
 
-const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
-
 function validStraddleSdk(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
@@ -195,9 +193,7 @@ function validStraddleSdk(value: unknown): boolean {
   const manifest = field(value, 'manifest');
   return isProviderPackage(pkg)
     && isProviderPath(manifest)
-    && typeof version === 'string'
-    && version.length <= 64
-    && !CONTROL_CHARS.test(version);
+    && isStraddleSdkVersion(version);
 }
 
 function validStraddleUsage(value: unknown): boolean {
