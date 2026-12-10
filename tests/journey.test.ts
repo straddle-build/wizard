@@ -2786,19 +2786,20 @@ test('Existing Integration menu routes Audit, Adopt baseline, Add a capability, 
     assert.match(prompt, /Existing Straddle integration detected in the repo: SDK @straddlecom\/straddle \^1\.0\.4 \(package\.json\); capabilities: Charges, Bridge; notifications: Webhooks; files: src\/charges\.ts, src\/straddle\.ts, src\/webhooks\.ts\./);
   }
 
-  // 2) Adopt baseline (routes to plan for now with baseline adoption context)
+  // 2) Adopt baseline (routes to adopt without upfront choices, with baseline adoption context)
   {
     const repo = existingStraddleRepo();
     const claude = fakeClaude();
     claude.sessions(DEFAULT_SESSIONS);
-    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1', '1', '', '1', '1'] });
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1'] });
     assert.equal(r.code, 0, r.stdout + r.stderr);
     const receipt = readReceipt(repo);
-    assert.equal(receipt.program, 'plan');
+    assert.equal(receipt.program, 'adopt');
     assert.equal(receipt.context.existingGoal, 'adopt');
     const prompt = launches(claude)[0]!.at(-1)!;
     assert.match(prompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
-    assert.match(prompt, /adopt a baseline straddle-integration-plan\.md/);
+    assert.match(prompt, /Adopt baseline mode \(`wizard adopt`\)/);
+    assert.match(prompt, /- Plan origin: adopted/);
   }
 
   // 3) Add a capability (routes to integration with existing Straddle inventory preserved)
@@ -2977,4 +2978,245 @@ exec sleep 2
   assert.equal(r.code, 130, r.stdout + r.stderr);
   assert.match(r.stdout, /Status\s+cancelled/);
   assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+});
+
+test('wizard adopt keeps app code read-only even after plan creation, generates a safe draft visual fallback, and preserves a skill-written visual', async () => {
+  const help = await runWizard(['--help'], { cwd: nextRepo() });
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /wizard adopt\s+Inspect an existing Straddle integration/);
+
+  const repo = existingStraddleRepo();
+  const originalCharges = readFileSync(join(repo, 'src/charges.ts'), 'utf8');
+  const secretCanary = ['sk', 'live', 'ADOPTFALLBACKCANARY99'].join('_');
+  const draftAdoptedPlan = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    `| 1 | Products | charges <script>alert(1)</script> | inferred from src/charges.ts:2 | observed ${secretCanary} |`,
+    '| 2 | Integration type | direct | assumption | single key env |',
+    '| 3 | Notification path | open (round 1) | open | verify webhook route |',
+    '',
+    '## Unresolved decisions',
+    '',
+    '- Confirm whether payouts are planned.',
+    '- Confirm webhook signature secret rotation policy.',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/charges.ts | existing charge route (read-only during adopt) |',
+    '',
+    '## Future Sandbox writes',
+    '',
+    '| Operation | Executing tool | Account |',
+    '| --- | --- | --- |',
+    '| create charge | SDK | platform |',
+    '',
+  ].join('\n');
+
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions', '03-write-plan', '05-handoff'],
+      writes: [
+        { path: 'straddle-integration-plan.md', content: draftAdoptedPlan },
+        { path: 'src/charges.ts', content: '// forbidden edit during adopt\n' },
+      ],
+      text: handoff('straddle-plan', 'draft'),
+    },
+  });
+
+  const r = await runWizard(['adopt', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).program, 'adopt');
+  assert.equal(readReceipt(repo).state, 'ready');
+  const prompt = launches(claude)[0]!.at(-1)!;
+  assert.match(prompt, /Adopt baseline mode \(`wizard adopt`\)/);
+  assert.match(prompt, /Existing Straddle integration detected in the repo: SDK @straddlecom\/straddle \^1\.0\.4/);
+  // Application code edit is blocked even after straddle-integration-plan.md exists (editGate: []).
+  assert.equal(readFileSync(join(repo, 'src/charges.ts'), 'utf8'), originalCharges);
+  assert.match(r.stdout, /Blocked an application code edit during adopt: src\/charges\.ts/);
+  // Static offline fallback draft visual was generated, escaped, redacted, and has zero scripts or external URLs.
+  assert.equal(existsSync(join(repo, 'straddle-plan-visual.html')), true);
+  const visual = readFileSync(join(repo, 'straddle-plan-visual.html'), 'utf8');
+  assert.match(visual, /DRAFT - UNAPPROVED ADOPTED BASELINE/);
+  assert.doesNotMatch(visual, /<script/i);
+  assert.doesNotMatch(visual, /https?:\/\//i);
+  assert.ok(visual.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!visual.includes(secretCanary));
+  assert.match(r.stdout, /Generated draft visual fallback: straddle-plan-visual\.html/);
+
+  // When the skill writes straddle-plan-visual.html itself, Wizard preserves it untouched.
+  const repoWithVisual = existingStraddleRepo();
+  const skillVisual = '<!DOCTYPE html><html><body><h1>SKILL DRAFT VISUAL</h1></body></html>\n';
+  const claude2 = fakeClaude();
+  claude2.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions', '03-write-plan', '05-handoff'],
+      writes: [
+        { path: 'straddle-integration-plan.md', content: draftAdoptedPlan },
+        { path: 'straddle-plan-visual.html', content: skillVisual },
+      ],
+      text: handoff('straddle-plan', 'draft'),
+    },
+  });
+  const r2 = await runWizard(['adopt', '--client', 'claude', '--mode', 'auto'], { cwd: repoWithVisual, claude: claude2, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r2.code, 0, r2.stdout + r2.stderr);
+  assert.equal(readFileSync(join(repoWithVisual, 'straddle-plan-visual.html'), 'utf8'), skillVisual);
+  assert.doesNotMatch(r2.stdout, /Generated draft visual fallback/);
+});
+
+test('unapproved or modified adopted baselines block wizard test and wizard integrate with zero agent launches, including older bundles without Plan origin', async () => {
+  const adoptedDraft = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/charges.ts | existing |',
+    '',
+  ].join('\n');
+  const approvedAdopted = adoptedDraft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-10, "approved", recorded by straddle-plan, sha256 ${approvalHash(adoptedDraft)}`);
+  const variants = [
+    ['draft', adoptedDraft],
+    ['missing-hash', adoptedDraft.replace('- Plan state: Draft', '- Plan state: Approved')],
+    ['modified-after-approval', approvedAdopted.replace('| src/charges.ts | existing |', '| src/charges.ts | edited after approval |')],
+  ] as const;
+
+  for (const [label, planText] of variants) {
+    for (const program of ['test', 'integrate'] as const) {
+      const repo = existingStraddleRepo({ 'straddle-integration-plan.md': planText });
+      const claude = fakeClaude();
+      const r = await runWizard([program, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1'] });
+      assert.equal(r.code, 1, `${program}/${label}: ${r.stdout + r.stderr}`);
+      assert.equal(launches(claude).length, 0, `${program}/${label} must launch zero agents`);
+      assert.equal(readReceipt(repo).state, 'blocked', `${program}/${label}`);
+      assert.match(r.stdout, /unapproved adopted baseline/, `${program}/${label}`);
+    }
+  }
+
+  // Compatibility with older skill bundles: wizard adopt writes a Draft plan WITHOUT `- Plan origin: adopted`.
+  // Running wizard test (Start fresh) afterwards must still refuse to launch against the unapproved adopted baseline.
+  const compatRepo = existingStraddleRepo();
+  const adoptClaude = fakeClaude();
+  adoptClaude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions', '03-write-plan', '05-handoff'],
+      writes: [{ path: 'straddle-integration-plan.md', content: PLAN }],
+      text: handoff('straddle-plan', 'draft'),
+    },
+  });
+  const adoptRun = await runWizard(['adopt', '--client', 'claude', '--mode', 'auto'], { cwd: compatRepo, claude: adoptClaude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(adoptRun.code, 0, adoptRun.stdout + adoptRun.stderr);
+  assert.equal(readReceipt(compatRepo).program, 'adopt');
+
+  const testClaude = fakeClaude();
+  // Menu: 2 (Start fresh) -> 1 (Continue).
+  const blockedTest = await runWizard(['test', '--client', 'claude', '--mode', 'auto'], { cwd: compatRepo, claude: testClaude, env: CONFIGURED, input: ['2', '1'] });
+  assert.equal(blockedTest.code, 1, blockedTest.stdout + blockedTest.stderr);
+  assert.equal(launches(testClaude).length, 0);
+  assert.equal(readReceipt(compatRepo).state, 'blocked');
+  assert.match(blockedTest.stdout, /unapproved adopted baseline/);
+});
+
+test('after explicit approval matching approvalHash, wizard test, wizard go-live, and wizard summary run cleanly against an adopted repo', async () => {
+  const repo = existingStraddleRepo();
+  const draftAdopted = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Integration type | direct | developer | confirmed in review |',
+    '| 2 | Products | charges | developer | confirmed in review |',
+    '| 3 | SDK | TypeScript | developer | confirmed in review |',
+    '| 4 | Notification path | webhook endpoint | developer | confirmed in review |',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/charges.ts | existing charge route |',
+    '',
+    '## Future Sandbox writes',
+    '',
+    '| Operation | Executing tool | Account |',
+    '| --- | --- | --- |',
+    '| create charge | SDK | platform |',
+    '',
+  ].join('\n');
+  const planHash = approvalHash(draftAdopted);
+  const approvedAdopted = draftAdopted
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-10, "approved", recorded by straddle-plan, sha256 ${planHash}`);
+  writeFiles(repo, { 'straddle-integration-plan.md': approvedAdopted });
+
+  const chargeId = '0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e';
+  const testClaude = fakeClaude();
+  testClaude.sessions({
+    'straddle-test': {
+      steps: ['01-begin', '06-evidence'],
+      writes: [{
+        path: 'straddle-test-evidence.md',
+        content: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r1\nTest charge: ${chargeId}\n\n## Run r1, 2026-12-10\n\n- Status: passed\n- Target: Straddle Sandbox\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| charge | ${chargeId} | ch-1 | platform | paid | SDK | no | created |\n`,
+      }],
+      text: handoff('straddle-test', 'passed'),
+    },
+  });
+  const testRun = await runWizard(['test', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: testClaude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(testRun.code, 0, testRun.stdout + testRun.stderr);
+  assert.equal(launches(testClaude).length, 1);
+  assert.equal(readReceipt(repo).state, 'completed');
+
+  const goLiveClaude = fakeClaude();
+  goLiveClaude.sessions({
+    'straddle-go-live': {
+      steps: ['01-checklist'],
+      writes: [{
+        path: 'straddle-go-live-report.md',
+        content: `# Straddle Go Live review\n\nStatus: ready\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nResult: ready\n`,
+      }],
+      text: handoff('straddle-go-live', 'ready'),
+    },
+  });
+  // Saved test receipt is completed, so Start fresh is option 1 -> Continue is option 1 -> Start is option 1.
+  const goLiveRun = await runWizard(['go-live', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: goLiveClaude, env: CONFIGURED, input: ['1', '1', '1'] });
+  assert.equal(goLiveRun.code, 0, goLiveRun.stdout + goLiveRun.stderr);
+  assert.equal(launches(goLiveClaude).length, 1);
+  assert.equal(readReceipt(repo).state, 'completed');
+
+  const summaryRun = await runWizard(['summary', '--json'], { cwd: repo, env: CONFIGURED });
+  assert.equal(summaryRun.code, 0, summaryRun.stdout + summaryRun.stderr);
+  const parsed = JSON.parse(summaryRun.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.plans[0].state, 'approved');
+  assert.equal(parsed.plans[0].hash, `sha256:${planHash.slice(0, 16)}`);
+  assert.equal(parsed.goLive.planHashAlignment, 'matches');
+  assert.deepEqual(parsed.sandboxIds.staleFiles, []);
 });
