@@ -781,9 +781,7 @@ const row = (at: string, who: string, body: string, kind = '', id?: string) =>
 // Lightweight zero-dependency syntax and diff highlighter styled with Ayu Mirage colors.
 // Renders synchronously one line at a time so `wizard log` needs no WASM/TextMate runtime and never holds
 // concurrent AST trees in memory across large transcripts.
-const escapeCode = (s: string): string =>
-  s.replace(/[&<>"]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;'));
-const tok = (cls: string, text: string): string => `<span class="tok-${cls}">${escapeCode(text)}</span>`;
+const tok = (cls: string, text: string): string => `<span class="tok-${cls}">${escape(text)}</span>`;
 
 const KEYWORDS = new Set([
   'and', 'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'create', 'def', 'default',
@@ -797,10 +795,11 @@ const KEYWORDS = new Set([
 const LITERALS = new Set(['true', 'false', 'null', 'undefined', 'nil', 'none', 'nan', 'infinity']);
 const HASH_COMMENT_LANGS = new Set(['py', 'python', 'rb', 'ruby', 'sh', 'bash', 'shell', 'zsh', 'yaml', 'yml', 'toml', 'env', 'ini']);
 const SLASH_COMMENT_LANGS = new Set(['ts', 'typescript', 'tsx', 'js', 'javascript', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'go', 'golang', 'rs', 'rust', 'java', 'cs', 'csharp', 'c#', 'jsonc']);
-const HIGHLIGHTED_LANGS = new Set([...HASH_COMMENT_LANGS, ...SLASH_COMMENT_LANGS, 'json', 'sql', 'css', 'scss', 'html', 'xml', 'md', 'markdown']);
+const HIGHLIGHTED_LANGS = new Set([...HASH_COMMENT_LANGS, ...SLASH_COMMENT_LANGS, 'json', 'sql', 'css', 'scss']);
 const NUM_RE = /(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
 const IDENT_RE = /[A-Za-z_$][A-Za-z0-9_$]*/y;
-const OP_RE = /[=<>!+\-*/%&|^~?:]+/y;
+// A slash or dash may start a comment even immediately after another operator.
+const OP_RE = /[=<>!+*%&|^~?:]+|[/-]/y;
 
 function scanStringEnd(line: string, start: number, quote: string): number {
   for (let i = start + 1; i < line.length; i++) {
@@ -819,7 +818,7 @@ interface ScanState { inBlockComment: boolean }
 
 function tokenizeLine(line: string, lang: string, state: ScanState): string {
   const normalized = lang.toLowerCase();
-  if (!HIGHLIGHTED_LANGS.has(normalized)) return escapeCode(line);
+  if (!HIGHLIGHTED_LANGS.has(normalized)) return escape(line);
   const allowSlash = SLASH_COMMENT_LANGS.has(normalized);
   const allowBlock = allowSlash || normalized === 'css' || normalized === 'scss' || normalized === 'sql';
   const allowHash = HASH_COMMENT_LANGS.has(normalized);
@@ -878,14 +877,14 @@ function tokenizeLine(line: string, lang: string, state: ScanState): string {
         else if (LITERALS.has(lower)) out += tok('num', word);
         else if (line[after] === '(') out += tok('fn', word);
         else if (word[0]! >= 'A' && word[0]! <= 'Z' && /[a-z]/.test(word)) out += tok('type', word);
-        else out += escapeCode(word);
+        else out += escape(word);
         i += word.length;
         continue;
       }
     }
     const op = matchSticky(OP_RE, line, i);
     if (op) { out += tok('op', op); i += op.length; continue; }
-    out += escapeCode(ch);
+    out += escape(ch);
     i++;
   }
   return out;
@@ -895,19 +894,25 @@ function renderCodeLines(block: CodeBlock): string {
   const lines = block.code.split(/\r?\n/);
   const lang = block.language.toLowerCase();
   const state: ScanState = { inBlockComment: false };
+  const delState: ScanState = { inBlockComment: false };
   const out: string[] = [];
   for (const line of lines) {
     if (lang === 'diff') {
-      if (line.startsWith('+++ ') || line.startsWith('--- ') || line.startsWith('@@ ') || line.startsWith('diff --git ')) {
+      const newHunk = line.startsWith('@@ ') || line.startsWith('diff --git ');
+      if (newHunk || line.startsWith('+++ ') || line.startsWith('--- ')) {
+        if (newHunk) {
+          state.inBlockComment = false;
+          delState.inBlockComment = false;
+        }
         out.push(`<span class="code-line diff-hunk">${tok('diff-hunk', line)}</span>`);
       } else if (line.startsWith('+')) {
-        const rest = block.diffLanguage ? tokenizeLine(line.slice(1), block.diffLanguage, state) : escapeCode(line.slice(1));
+        const rest = tokenizeLine(line.slice(1), block.diffLanguage ?? 'txt', state);
         out.push(`<span class="code-line diff-add">${tok('diff-add', '+')}${rest}</span>`);
       } else if (line.startsWith('-')) {
-        const rest = block.diffLanguage ? tokenizeLine(line.slice(1), block.diffLanguage, state) : escapeCode(line.slice(1));
+        const rest = tokenizeLine(line.slice(1), block.diffLanguage ?? 'txt', delState);
         out.push(`<span class="code-line diff-del">${tok('diff-del', '-')}${rest}</span>`);
       } else {
-        const rest = block.diffLanguage ? tokenizeLine(line, block.diffLanguage, state) : escapeCode(line);
+        const rest = tokenizeLine(line, block.diffLanguage ?? 'txt', state);
         out.push(`<span class="code-line">${rest}</span>`);
       }
       continue;
@@ -918,7 +923,7 @@ function renderCodeLines(block: CodeBlock): string {
       } else if (line === '$') {
         out.push(`<span class="code-line">${tok('prompt', '$')}</span>`);
       } else {
-        out.push(`<span class="code-line">${escapeCode(line)}</span>`);
+        out.push(`<span class="code-line">${escape(line)}</span>`);
       }
       continue;
     }
