@@ -12,9 +12,10 @@ import {
 import { straddleConfiguration } from './configuration.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { PROGRAMS, isRunnableSkill, type ProgramName } from './programs.ts';
-import { openFile, writeLog } from './log.ts';
+import { openFile, redact, writeLog } from './log.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
 import { REVIEW_SKILL, formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
+import { generatePrSummary } from './summary.ts';
 import { sanitize } from './tui.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
@@ -36,6 +37,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard mcp add | mcp remove [--client claude|codex|cursor|vscode|copilot|opencode] [--yes] [--dry-run]
   wizard status [--json]
   wizard log                   Open this repo's recorded sessions as a local page, grouped by step, secrets redacted
+  wizard summary [--json]      Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
 
 Options
   --dir <path>        Repo to work in (default: current directory)
@@ -47,7 +49,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, skill list, and review`;
+  --json              Machine-readable output for status, skill list, review, and summary`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -353,6 +355,32 @@ async function log(): Promise<number> {
   say(`Session log: ${path}`);
   return 0;
 }
+
+function summary(): number {
+  const result = generatePrSummary(repo, exclude);
+  if (!result.ok) {
+    if (values.json) {
+      say(JSON.stringify({ ok: false, error: result.reason }, null, 2));
+      return 1;
+    }
+    fail(result.reason, 1);
+  }
+  if (!result.write.ok) {
+    if (values.json) {
+      say(JSON.stringify({ ok: false, written: false, writeError: result.write.reason, ...result.summary }, null, 2));
+      return 1;
+    }
+    process.stderr.write(`${result.write.reason}\n`);
+    process.stdout.write(result.summary.markdown);
+    return 1;
+  }
+  if (values.json) {
+    say(JSON.stringify({ ok: true, written: true, path: redact(sanitize(result.write.path)), ...result.summary }, null, 2));
+    return 0;
+  }
+  process.stdout.write(result.summary.markdown);
+  return 0;
+}
 async function review(): Promise<number> {
   const ci = Boolean(values.ci);
   const json = Boolean(values.json);
@@ -433,8 +461,8 @@ async function main(): Promise<number> {
   if (values.base !== undefined && !isReview) fail('`--base` is only supported with `wizard review`.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
   if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
-  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || isReview;
-  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status`, `wizard skill list`, and `wizard review`.');
+  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || (command === 'summary' && sub === undefined) || isReview;
+  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status`, `wizard skill list`, `wizard review`, and `wizard summary`.');
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
@@ -443,6 +471,7 @@ async function main(): Promise<number> {
   if ((command === 'install' || command === 'remove') && sub === undefined) return configure(command);
   if (command === 'status' && sub === undefined) return status();
   if (command === 'log' && sub === undefined) return log();
+  if (command === 'summary' && sub === undefined) return summary();
   if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub);
   if (command === 'skill' && sub === 'list') return skillList();
   if (command === 'skill' && sub === 'run') {

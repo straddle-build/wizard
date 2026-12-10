@@ -19,8 +19,9 @@ import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { approvalHash, goLiveSkippable, header, nextStep, progress, statusLine, type StepProgress } from './progress.ts';
+import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
@@ -97,22 +98,11 @@ function answerText(answer: Answer, evidence: string[]): string {
 
 const CHOICE_LABELS: Record<keyof Choices, string> = { products: 'products', integrationType: 'integration type', sdk: 'SDK', notificationPath: 'notification path' };
 const CHOICE_KEYS = Object.keys(CHOICE_LABELS) as (keyof Choices)[];
-export const PLAN_LABELS = { ...CHOICE_LABELS, bankConnection: 'bank connection' };
-type PlanDecisions = Partial<Record<keyof typeof PLAN_LABELS, string>>;
+export { PLAN_LABELS, RECORDED_IDS };
 
-// What the integration plan's Decisions table settles, in any plan state. A choice settled there supersedes the one
-// the Wizard saved or detected; reading it approves nothing, and Integrate and Test still run only an approved plan.
-// Template placeholders (`a / b`), `open (round N)` and `Unresolved` settle nothing (plan-template.md, Decisions).
 function planDecisions(receipt: Receipt): PlanDecisions {
   const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
-  if (plan.kind !== 'read') return {};
-  const settled: PlanDecisions = {};
-  for (const row of tableRows(section(plan.text, 'Decisions'))) {
-    const key = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
-    const answer = sanitize(row.Answer ?? '');
-    if (key && answer && !answer.includes(' / ') && !answer.startsWith('open (') && answer !== 'Unresolved') settled[key] = answer;
-  }
-  return settled;
+  return plan.kind === 'read' ? extractPlanDecisions(plan.text) : {};
 }
 
 function choicesText(receipt: Receipt): string {
@@ -645,27 +635,6 @@ const FILE_LEGEND = "✓ means the file says the step is done. I read each file 
 
 // ---------- Session ----------
 
-// The first section whose heading starts with `heading`, at any level from `##`, so a revised plan's
-// `## Future Sandbox writes (revised)` or a run's `### Server-side resources` still matches. It ends at the next heading
-// of the same or a higher level.
-function section(textContent: string, heading: string): string[] {
-  const lines = textContent.split('\n');
-  const name = heading.toLowerCase();
-  const start = lines.findIndex((l) => /^#{2,6} /.test(l.trim()) && l.trim().replace(/^#+ +/, '').toLowerCase().startsWith(name));
-  if (start < 0) return [];
-  const closes = new RegExp(`^#{1,${/^#+/.exec(lines[start]!.trim())![0].length}} `);
-  const end = lines.findIndex((l, i) => i > start && closes.test(l));
-  return lines.slice(start + 1, end < 0 ? undefined : end).filter((l) => l.trim());
-}
-
-function tableRows(lines: readonly string[]): Record<string, string>[] {
-  const cells = (l: string) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
-  const table = lines.filter((l) => l.trim().startsWith('|'));
-  if (table.length < 2) return [];
-  const head = cells(table[0]!);
-  return table.slice(2).map((l) => Object.fromEntries(cells(l).map((c, i) => [head[i] ?? '', c])));
-}
-
 // Integrate and Test apply the same approval rule to the plan (skills straddle-integrate and straddle-test, step 01-begin).
 function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
   const route = SKILLS[skill];
@@ -682,7 +651,7 @@ function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
   io.say(io.bold(`Plan: ${planFile} (Plan state: ${header(plan.text, 'Plan state') ?? 'not recorded'})`));
   for (const heading of ['File changes', 'Future Sandbox writes']) {
     io.say(`  ${heading}`);
-    const lines = section(plan.text, heading);
+    const lines = section(plan.text, heading).filter((line) => line.trim());
     for (const line of lines.length ? lines : ['(section not found)']) io.say(`    ${line}`);
   }
   io.say(`  ${route.title} runs only an approved plan: an approval recorded in the file that matches the current plan, or your`);
@@ -855,9 +824,11 @@ function reviewApplies(receipt: Receipt, skills: readonly SkillName[], bundle: B
   return hasReview(bundle) && client && skills.includes('straddle-go-live') && (skills.includes('straddle-integrate') || skills.includes('straddle-migrate'));
 }
 
+const reviewExcludes = (exclude: readonly string[]) => exclude.includes(PR_SUMMARY_FILE) ? exclude : [...exclude, PR_SUMMARY_FILE];
+
 function recordBaseline(io: Prompter, receipt: Receipt, skills: readonly SkillName[], bundle: Bundle, env: NodeJS.ProcessEnv): void {
   if (!hasReview(bundle) || !skills.includes('straddle-go-live') || !(skills.includes('straddle-integrate') || skills.includes('straddle-migrate'))) return;
-  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, receipt.exclude, receipt.sessions.length === 0);
+  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), receipt.sessions.length === 0);
   if (result.ok && result.created) io.say(`  I recorded this repo's starting state (${runRef(receipt.runId)}) for ${reviewApplies(receipt, skills, bundle) ? 'the payment review after Test' : "Go Live's payment review row; no review runs in this client"}.`);
   else if (!result.ok) io.say(`  The payment review can't scope this repo: ${result.reason}. Go Live will list that as a warning.`);
 }
@@ -867,7 +838,7 @@ function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv)
   const report = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
   const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
   if (!baseline || report.kind !== 'read' || plan.kind !== 'read') return false;
-  const now = codeHash(receipt.repo, bundle, baseline.snapshot, env, receipt.exclude);
+  const now = codeHash(receipt.repo, bundle, baseline.snapshot, env, reviewExcludes(receipt.exclude));
   const status = header(report.text, 'Status');
   return now.ok && (status === 'clean' || status === 'findings') && header(report.text, 'Code hash') === now.hash && header(report.text, 'Plan hash') === approvalHash(plan.text);
 }
@@ -885,7 +856,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   mkdirSync(runDir, { recursive: true });
   const scope = `${WIZARD_DIR}/runs/${receipt.runId}/review-scope`;
   const planFile = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
-  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, receipt.exclude, join(repo, scope));
+  const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
   if (!before.ok) return { ok: false, reason: before.reason };
   const eventsFile = eventsPath(repo);
   const settingsPath = join(runDir, `review-${receipt.sessions.length + 1}.settings.json`);
@@ -947,7 +918,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
   const report = parseReport(rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages));
   if (!report.ok) return { ok: false, reason: report.reason };
-  const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, receipt.exclude);
+  const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, reviewExcludes(receipt.exclude));
   if (!after.ok || after.hash !== before.hash) return { ok: false, reason: 'the code changed while the payment review ran' };
   if (report.codeHash !== null ? report.codeHash !== before.hash : report.status !== 'incomplete') return { ok: false, reason: "the report's Code hash isn't the code's" };
   // The same plan binding Go Live and a saved report need: a review of another plan never counts.
@@ -1233,61 +1204,30 @@ function printInStraddle(io: Prompter, receipt: Receipt): void {
 // `wizard status`, the status line and resume show the program finished until that plan changes.
 function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string): number {
   appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash }]);
+  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live');
   io.say('Finished, without Go Live. `wizard status` and `wizard resume` now show the program as finished; if the plan changes, Go Live is back on the list. Run `wizard go-live` whenever you want the Production readiness review.');
-  return finish(receipt, 'completed', 'you finished after Test and skipped Go Live');
+  const prSummary = generatePrSummary(receipt.repo, receipt.exclude);
+  if (prSummary.ok) {
+    io.say(prSummary.write.ok
+      ? `PR summary written to ${PR_SUMMARY_FILE} (run \`wizard summary\` to regenerate or print it).`
+      : `PR summary not written (${prSummary.write.reason}). Run \`wizard summary\` to print it.`);
+  }
+  return code;
 }
 
 const FINISH_HERE = 'Finish here (skip Go Live)';
 
-// Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
-// row (skills straddle-integrate step 07-handoff and straddle-test step 06-evidence).
-export const RECORDED_IDS = [
-  ['straddle-integration-report.md', 'Sandbox writes run', 'Operation', 'Created or reused'],
-  ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
-] as const;
-
-// Straddle resource IDs are UUIDs. A row with any other ID cell (a key, a token, free text), or whose label isn't plain
-// words, is counted and never printed. Only a known origin is shown.
-const SANDBOX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ROW_LABEL = /^[a-z][a-z ]{0,40}$/i;
-const ORIGIN = /^(created|reused|observed)$/i;
-
-// The test evidence keeps every run, latest first. Only the run `Latest run:` names counts (else the first run
-// section; a file with no run sections is one run). When that run is missing, nothing counts: an older run's
-// resources are never shown as the latest.
-function latestRun(text: string): string {
-  const lines = text.split('\n');
-  const runs = lines.flatMap((l, i) => (l.startsWith('## Run ') ? [i] : []));
-  if (!runs.length) return text;
-  const latest = header(text, 'Latest run');
-  const start = latest ? runs.find((i) => lines[i]!.slice('## Run '.length).split(',')[0]!.trim() === latest) : runs[0];
-  if (start === undefined) return '';
-  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
-  return lines.slice(start, end < 0 ? undefined : end).join('\n');
-}
-
-// `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),
-// whose records are nothing Straddle holds, so none of them is listed as a Sandbox ID.
 function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number; synthetic: string[] } {
-  const ids: string[] = [];
-  const synthetic: string[] = [];
-  let leftOut = 0;
-  for (const [file, heading, name, origin] of RECORDED_IDS) {
-    const recorded = readRepoFile(receipt.repo, file, receipt.exclude);
-    if (recorded.kind !== 'read') continue;
-    const run = file === 'straddle-test-evidence.md' ? latestRun(recorded.text) : recorded.text;
-    if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
-    for (const row of tableRows(section(run, heading))) {
-      const id = row.ID ?? '';
-      if (!id || /^(none|-|n\/a)$/i.test(id)) continue;
-      if (!SANDBOX_ID.test(id) || !ROW_LABEL.test(row[name] ?? '')) { leftOut++; continue; }
-      ids.push(`${file}: ${row[name]} ${id}${ORIGIN.test(row[origin] ?? '') ? ` (${row[origin]!.toLowerCase()})` : ''}`);
-    }
-  }
-  return { ids, leftOut, synthetic };
+  const { records, leftOut, synthetic } = extractRecordedSandboxIds(receipt.repo, receipt.exclude);
+  return {
+    ids: records.map((r) => `${r.file}: ${r.label} ${r.id}${r.origin ? ` (${r.origin})` : ''}`),
+    leftOut,
+    synthetic,
+  };
 }
 
 async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null): Promise<number> {
+  const prSummary = receipt.state === 'completed' ? generatePrSummary(receipt.repo, receipt.exclude) : null;
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
     ['Reason', receipt.stateReason],
@@ -1296,6 +1236,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
     ['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`],
     ...readObservedEvents(eventsPath(receipt.repo)).events.length ? [['Session log', 'wizard log'] as [string, string]] : [],
+    ...(prSummary?.ok
+      ? [[
+        'PR summary',
+        prSummary.write.ok
+          ? `${PR_SUMMARY_FILE} (run \`wizard summary\` to regenerate)`
+          : `not written (${prSummary.write.reason}); run \`wizard summary\` to print`,
+      ] as [string, string]]
+      : []),
   ];
   const look = io.look;
   if (look) io.say(card(look, title, rows));

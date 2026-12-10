@@ -4,12 +4,120 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { readRepoFile } from './discovery.ts';
-import { stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
+import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, SKILLS, type SkillName } from './programs.ts';
+import { sanitize } from './tui.ts';
 
 // The first `Label: value` line, plain or as a list item, as the skills write their status headers.
 export function header(textContent: string, label: string): string | undefined {
   return new RegExp(`^[ \\t]*(?:- )?${label}:[ \\t]*(.*?)[ \\t]*$`, 'm').exec(textContent)?.[1];
+}
+
+const TABLE_SEPARATOR_CELL = /^:?-{1,}:?$/;
+
+// The first section whose heading starts with `heading`, at any level from `##`, so a revised plan's
+// `## Future Sandbox writes (revised)` or a run's `### Server-side resources` still matches. It ends at the next heading
+// of the same or a higher level outside fenced code blocks.
+export function section(textContent: string, heading: string): string[] {
+  const lines = textContent.split(/\r?\n/);
+  const name = heading.toLowerCase();
+  const outside = outsideFence();
+  let start = -1;
+  let level = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!outside(line)) continue;
+    const match = /^(#{2,6}) +(.*)$/.exec(line.trim());
+    if (match && match[2]!.toLowerCase().startsWith(name)) {
+      start = i;
+      level = match[1]!.length;
+      break;
+    }
+  }
+  if (start < 0) return [];
+  const closes = new RegExp(`^#{1,${level}} `);
+  const body: string[] = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (outside(line) && closes.test(line.trim())) break;
+    body.push(line);
+  }
+  return body;
+}
+
+// Splits one Markdown pipe-table row without breaking on pipes inside inline backtick code spans (single or
+// multi-backtick) or escaped `\|`.
+export function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === '`') {
+      let ticks = 1;
+      while (s[i + ticks] === '`') ticks++;
+      let close = -1;
+      for (let j = i + ticks; j < s.length; ) {
+        if (s[j] === '`') {
+          let run = 1;
+          while (s[j + run] === '`') run++;
+          if (run === ticks) { close = j; break; }
+          j += run;
+        } else {
+          j++;
+        }
+      }
+      if (close >= 0) {
+        current += s.slice(i, close + ticks);
+        i = close + ticks - 1;
+      } else {
+        current += s.slice(i, i + ticks);
+        i += ticks - 1;
+      }
+      continue;
+    }
+    if (ch === '\\' && s[i + 1] === '|') {
+      current += '|';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      if (i === s.length - 1) break;
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+export function tableRows(lines: readonly string[]): Record<string, string>[] {
+  const outside = outsideFence();
+  const table: string[] = [];
+  let inTable = false;
+  for (const line of lines) {
+    if (!outside(line)) {
+      if (inTable) break;
+      continue;
+    }
+    if (line.trim().startsWith('|')) {
+      inTable = true;
+      table.push(line);
+    } else if (inTable) {
+      break;
+    }
+  }
+  if (table.length < 2) return [];
+  const head = splitTableRow(table[0]!);
+  const sep = splitTableRow(table[1]!);
+  const startRow = sep.length > 0 && sep.every((c) => TABLE_SEPARATOR_CELL.test(c)) ? 2 : 1;
+  return table.slice(startRow).map((l) => {
+    const row = splitTableRow(l);
+    return Object.fromEntries(head.map((h, i) => [h, row[i] ?? '']));
+  });
 }
 
 // `not ready (2 gaps)` → `not ready`.
@@ -128,4 +236,93 @@ export function statusLine(items: readonly StepProgress[], start?: SkillName): s
   const from = Math.max(0, items.findIndex((p) => p.skill === start));
   const current = items.findIndex((p, i) => i >= from && !p.finished);
   return items.map((p, i) => `${SKILLS[p.skill].title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
+}
+
+export const PLAN_LABELS = {
+  products: 'products',
+  integrationType: 'integration type',
+  sdk: 'SDK',
+  notificationPath: 'notification path',
+  bankConnection: 'bank connection',
+} as const;
+
+export type PlanDecisionKey = keyof typeof PLAN_LABELS;
+export type PlanDecisions = Partial<Record<PlanDecisionKey, string>>;
+
+// What the integration plan's Decisions table settles, in any plan state. Template placeholders (`a / b`),
+// `open (round N)` and `Unresolved` settle nothing (plan-template.md, Decisions).
+export function extractPlanDecisions(planText: string): PlanDecisions {
+  const settled: PlanDecisions = {};
+  for (const row of tableRows(section(planText, 'Decisions'))) {
+    const key = (Object.keys(PLAN_LABELS) as PlanDecisionKey[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
+    const answer = sanitize(row.Answer ?? '');
+    if (key && answer && !answer.includes(' / ') && !answer.startsWith('open (') && answer !== 'Unresolved') settled[key] = answer;
+  }
+  return settled;
+}
+
+// Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
+// row (skills straddle-integrate step 07-handoff and straddle-test step 06-evidence).
+export const RECORDED_IDS = [
+  ['straddle-integration-report.md', 'Sandbox writes run', 'Operation', 'Created or reused'],
+  ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
+] as const;
+
+export type RecordedIdFile = (typeof RECORDED_IDS)[number][0];
+
+export interface SandboxIdRecord {
+  file: RecordedIdFile;
+  label: string;
+  id: string;
+  origin: string | null;
+}
+
+export interface RecordedSandboxIds {
+  records: SandboxIdRecord[];
+  leftOut: number;
+  synthetic: string[];
+}
+
+// Straddle resource IDs are UUIDs. A row with any other ID cell (a key, a token, free text), or whose label isn't plain
+// words, is counted and never printed. Only a known origin is shown.
+const SANDBOX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ROW_LABEL = /^[a-z][a-z ]{0,40}$/i;
+const ORIGIN = /^(created|reused|observed)$/i;
+
+// The test evidence keeps every run, latest first. Only the run `Latest run:` names counts (else the first run
+// section; a file with no run sections is one run). When that run is missing, nothing counts: an older run's
+// resources are never shown as the latest.
+export function latestTestRun(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const runs = lines.flatMap((l, i) => (l.startsWith('## Run ') ? [i] : []));
+  if (!runs.length) return text;
+  const latest = header(text, 'Latest run');
+  const start = latest ? runs.find((i) => lines[i]!.slice('## Run '.length).split(',')[0]!.trim() === latest) : runs[0];
+  if (start === undefined) return '';
+  const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
+  return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+
+// `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),
+// whose records are nothing Straddle holds, so none of them is listed as a Sandbox ID.
+export function extractRecordedSandboxIds(repo: string, exclude: readonly string[]): RecordedSandboxIds {
+  const records: SandboxIdRecord[] = [];
+  const synthetic: string[] = [];
+  let leftOut = 0;
+  for (const [file, heading, name, originCol] of RECORDED_IDS) {
+    const recorded = readRepoFile(repo, file, exclude);
+    if (recorded.kind !== 'read') continue;
+    const run = file === 'straddle-test-evidence.md' ? latestTestRun(recorded.text) : recorded.text;
+    if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
+    for (const row of tableRows(section(run, heading))) {
+      const rawId = row.ID ?? '';
+      const id = /^`[^`]+`$/.test(rawId) ? rawId.slice(1, -1).trim() : rawId;
+      if (!id || /^(none|-|n\/a)$/i.test(id)) continue;
+      const label = row[name] ?? '';
+      if (!SANDBOX_ID.test(id) || !ROW_LABEL.test(label)) { leftOut++; continue; }
+      const rawOrigin = row[originCol] ?? '';
+      records.push({ file, label, id, origin: ORIGIN.test(rawOrigin) ? rawOrigin.toLowerCase() : null });
+    }
+  }
+  return { records, leftOut, synthetic };
 }
