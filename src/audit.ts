@@ -179,6 +179,7 @@ function findCell(normalizedRow: Map<string, string>, candidates: readonly strin
 export function parseAuditReport(reportText: string): ParsedAuditReport {
   const rawStatus = header(reportText, 'Status');
   const status = rawStatus ? rawStatus.trim() : null;
+  const clean = status?.toLowerCase() === 'clean';
   const hasFindingsSection = hasHeading(reportText, 'Findings');
   const rows = tableRows(section(reportText, 'Findings'));
   const findings: AuditFinding[] = [];
@@ -217,7 +218,7 @@ export function parseAuditReport(reportText: string): ParsedAuditReport {
     const confidence = normalized.get('confidence') ?? '';
     const recovery = findCell(normalized, ['recovery', 'fix', 'remediation steps']) ?? '';
     const statusCell = findCell(normalized, ['status', 'state', 'remediation', 'remediation status']);
-    const findingStatus = parseFindingStatus(statusCell, finding, recovery);
+    const findingStatus = clean ? 'resolved' : parseFindingStatus(statusCell, finding, recovery);
 
     findings.push({
       number: findingNumber,
@@ -297,21 +298,14 @@ export function compareAuditReports(
   const beforeNumbers = new Set(before.findings.map((f) => f.number));
 
   for (const prior of before.findings) {
-    if (prior.status === 'resolved') {
-      previouslyResolved.push(prior);
-      continue;
-    }
-    if (!afterValid || !reportChanged) {
-      remaining.push(prior);
-      continue;
-    }
-    const updated = afterByNumber.get(prior.number);
-    if (!updated) {
-      resolved.push({ ...prior, status: 'resolved' });
-    } else if (updated.status === 'resolved' || afterClean) {
-      resolved.push({ ...updated, severity: updated.severity ?? prior.severity, status: 'resolved' });
+    const updated = afterValid && reportChanged ? afterByNumber.get(prior.number) : undefined;
+    const current = updated ? { ...updated, severity: updated.severity ?? prior.severity } : prior;
+    if (prior.status === 'resolved' && current.status === 'resolved') {
+      previouslyResolved.push(current);
+    } else if (current.status === 'resolved' || (afterClean && reportChanged)) {
+      resolved.push({ ...current, status: 'resolved' });
     } else {
-      remaining.push({ ...updated, severity: updated.severity ?? prior.severity, status: 'open' });
+      remaining.push(current);
     }
   }
 

@@ -54,7 +54,7 @@ Options
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
   --base <ref>        Git base for payment review (required for wizard review; skill defaults to HEAD^)
   --ci                Run wizard review non-interactively without prompts
-  --fix               Offer opt-in remediation and payment review for Critical/High findings after wizard audit
+  --fix               Remediate selected Critical/High audit findings, then run payment review. With closed piped input, select all.
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking

@@ -778,11 +778,21 @@ test('compareAuditReports distinguishes resolved, remaining, untouched, and clea
   assert.deepEqual(partial.remaining.map((f) => f.number), [2, 3]);
   assert.deepEqual(partial.selectedStillOpen.map((f) => f.number), [2]);
 
+  // Removing a row from a report that still says "findings" is not evidence of a fix.
+  const truncated = compareAuditReports(before, parseAuditReport('Status: findings\n\n## Findings\n'), [1], true);
+  assert.deepEqual(truncated.resolved, []);
+  assert.deepEqual(truncated.remaining.map((f) => f.number), [1, 2, 3]);
+
   // Top-level Status: clean resolves remaining rows when rows stay intact.
   const afterClean = parseAuditReport(beforeText.replace('Status: findings', 'Status: clean'));
   const allClean = compareAuditReports(before, afterClean, [1, 2], true);
   assert.deepEqual(allClean.resolved.map((f) => f.number), [1, 2, 3]);
   assert.deepEqual(allClean.remaining, []);
+  assert.deepEqual(actionableAuditFindings(afterClean.findings), []);
+
+  const reopened = compareAuditReports(afterStatusCol, before, [2], true);
+  assert.deepEqual(reopened.previouslyResolved, []);
+  assert.deepEqual(reopened.remaining.map((f) => f.number), [1, 2, 3]);
 
   // Unchanged report never falsely reports findings as resolved.
   const unchanged = compareAuditReports(before, before, [1], false);

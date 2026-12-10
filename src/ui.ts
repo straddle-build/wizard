@@ -101,14 +101,14 @@ export class Prompter {
     return line?.trim() ?? null;
   }
 
-  // Resolves null when input ends: callers treat that as the developer stopping.
-  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number): Promise<T | null> {
+  // EOF stops the prompt unless this choice explicitly supports a default for piped input.
+  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T): Promise<T | null> {
     this.say(this.bold(question));
     const width = Math.max(...options.map((o) => o.label.length));
     options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? o.label.padEnd(width) + '  ' + this.dim(o.hint) : o.label}`));
     for (;;) {
       const answer = await this.ask(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
-      if (answer === null) return null;
+      if (answer === null) return this.isInteractive ? null : pipedEofValue ?? null;
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;
       if (picked) return picked.value;

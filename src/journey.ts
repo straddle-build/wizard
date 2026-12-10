@@ -62,6 +62,9 @@ const DASHBOARD = 'https://dashboard.straddle.com';
 // While the payment review runs, the first Ctrl-C ends the reviewer and its processes and nothing else (`reviewing`).
 const active: { receipt: Receipt | null; clientRunning: boolean; settled: number | null; reviewing: boolean; reviewer: ChildProcess | null; reviewCancelled: boolean } = { receipt: null, clientRunning: false, settled: null, reviewing: false, reviewer: null, reviewCancelled: false };
 
+const RETRY_AUDIT = 'Run `wizard audit --fix` and choose Start fresh to audit the current files and retry remediation.';
+let auditFollowUp = false;
+
 export function handleInterrupt(io: Prompter): void {
   if (active.reviewing) {
     if (active.reviewCancelled) {
@@ -81,7 +84,7 @@ export function handleInterrupt(io: Prompter): void {
   }
   if (active.receipt) {
     finish(active.receipt, 'aborted', 'you cancelled at a Wizard prompt');
-    io.say('\nStopped. Everything done so far stays in place. Run `wizard resume` to pick up where you left off.');
+    io.say(`\nStopped. Everything done so far stays in place. ${auditFollowUp ? RETRY_AUDIT : 'Run `wizard resume` to pick up where you left off.'}`);
   } else {
     io.say("\nStopped. I haven't saved or changed anything.");
   }
@@ -354,24 +357,25 @@ function createClientInspector(env: NodeJS.ProcessEnv, bundle: Bundle): ClientIn
 
 // Every supported agent, installed here or not: Manual needs none of them on PATH, and Auto's readiness check stops
 // at one that isn't installed. The default is the first one installed.
-async function chooseClient(io: Prompter, inspect: ClientInspector): Promise<ClientName | null> {
+async function chooseClient(io: Prompter, inspect: ClientInspector, fix = false): Promise<ClientName | null> {
   const states = CLIENT_NAMES.map((name) => inspect(name));
   const options: Array<{ label: string; value: ClientName | null; hint?: string }> = states.map((state) => ({ label: state.version ? `${state.label} ${state.version}` : `${state.label} (not installed here)`, value: state.name, hint: EVENT_SURFACE_NOTE[state.name] }));
   options.push({ label: 'Cancel', value: null });
-  const picked = await io.choose('Which coding agent should do the work?', options, Math.max(0, states.findIndex((s) => s.version)));
+  const installed = states.findIndex((s) => s.version);
+  const picked = await io.choose('Which coding agent should do the work?', options, Math.max(0, installed), fix ? states[installed]?.name : undefined);
   io.say();
   return picked;
 }
 
 // Auto is the default when the chosen agent is installed here and logged in, else Manual.
-async function chooseMode(io: Prompter, client: ClientName, inspect: ClientInspector): Promise<Mode | null> {
+async function chooseMode(io: Prompter, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
   const state = inspect(client);
   const ready = state.version !== null && state.loggedIn === true;
   const picked = await io.choose('How do you want to run the setup?', [
     { label: 'Auto', value: 'auto' as const, hint: `I start ${state.label} here and it works through the steps` },
     { label: 'Manual', value: 'manual' as const, hint: 'I set everything up and tell you what to paste into your own agent' },
     { label: 'Cancel', value: null },
-  ], ready ? 0 : 1);
+  ], ready ? 0 : 1, fix && ready ? 'auto' : undefined);
   io.say();
   return picked;
 }
@@ -1083,7 +1087,7 @@ interface RunReviewOptions {
 
 type RunReviewResult =
   | { ok: true; status: ReviewStatus; statusLine: string }
-  | { ok: false; reason: string; stopped?: true };
+  | { ok: false; reason: string; stopped?: 'skipped' | 'stopped' };
 
 // The fresh, read-only review session after Test (or after opt-in audit remediation). It writes nothing; the Wizard
 // saves the report it prints, only when the printed block passes the contract's checks and the code hash before the
@@ -1132,14 +1136,15 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     saveReceipt(receipt);
     const back = await io.choose('Next', [{ label: "I'm back: read the review", value: true }, { label: stopLabel, value: false }], 0);
     io.say();
-    if (!back) return { ok: false, reason: 'you stopped before the payment review', stopped: true };
+    if (back === false) return { ok: false, reason: 'you skipped the payment review', stopped: 'skipped' };
+    if (!back) return { ok: false, reason: 'you stopped before the payment review', stopped: 'stopped' };
   } else {
     io.say(`  ${intro} ${label} opens once more, in a fresh read-only session, to review the code this run changed. It can't edit files, reach the network or change your settings; I save the report it prints to ${REVIEW_REPORT}.`);
     io.say("  Press Ctrl-C once to cancel it. Your original session and the run's starting state stay as they are.");
     if (!reviewOpts.autoStart) {
       const go = await io.choose('Next', [{ label: 'Start the payment review', value: true }, { label: stopLabel, value: false }], 0);
       io.say();
-      if (!go) return { ok: false, reason: 'you stopped before the payment review', stopped: true };
+      if (!go) return { ok: false, reason: 'you stopped before the payment review', stopped: 'stopped' };
     }
     writeSettings();
     session.startedAt = new Date().toISOString();
@@ -1163,7 +1168,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   session.sessionId = rollout?.session ?? (started?.kind === 'session-start' ? started.session ?? null : null);
   saveReceipt(receipt);
   if (manual && !started) return { ok: false, reason: 'no review session started from the printed command' };
-  if (cancelled) return { ok: false, reason: 'you cancelled the payment review', stopped: true };
+  if (cancelled) return { ok: false, reason: 'you cancelled the payment review', stopped: 'stopped' };
   if (exit.error) return { ok: false, reason: `${label} couldn't start: ${exit.error}` };
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
   const report = parseReport(rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path)));
@@ -1261,11 +1266,12 @@ async function maybeOfferAuditRemediation(
   io.say();
 
   const allLabel = actionable.map((f) => `#${f.number}`).join(', ');
+  auditFollowUp = true;
   const pick = await io.choose(`Remediate findings from ${AUDIT_REPORT}?`, [
     { label: `Fix all Critical/High findings (${allLabel})`, value: 'all' as const },
     { label: 'Select specific finding numbers', value: 'select' as const },
     { label: 'Skip (stay read-only)', value: 'skip' as const },
-  ], opts.fix ? 0 : 2);
+  ], opts.fix ? 0 : 2, opts.fix ? 'all' : undefined);
   io.say();
   if (!pick || pick === 'skip') {
     io.say('  Keeping the audit read-only; no code changes were made.');
@@ -1449,7 +1455,10 @@ async function maybeOfferAuditRemediation(
       stopLabel: 'Skip payment review',
       autoStart: true,
     });
-    if (!review.ok && review.stopped) {
+    if (!review.ok && review.stopped === 'skipped') {
+      finish(receipt, 'completed', 'audit remediation completed; payment review skipped', { env: opts.env });
+      reviewOutcome = `skipped (${review.reason})`;
+    } else if (!review.ok && review.stopped) {
       finish(receipt, 'aborted', review.reason, { env: opts.env });
       reviewOutcome = `cancelled (${review.reason}; remediation edits stay in place)`;
     } else if (!review.ok) {
@@ -1466,6 +1475,15 @@ async function maybeOfferAuditRemediation(
   }
 
   printAuditRemediationSummary(io, selectedNumbers, diff, reviewOutcome);
+}
+
+async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, now: Progress, ready: Ready, opts: JourneyOptions): Promise<number> {
+  try {
+    await maybeOfferAuditRemediation(io, receipt, steps, ready, opts);
+    return await printReport(io, receipt, auditFollowUp ? currentProgress(receipt, steps) : now, ready.bundle, opts.env);
+  } finally {
+    auditFollowUp = false;
+  }
 }
 
 async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions): Promise<number> {
@@ -1544,7 +1562,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say('  Answer its questions there, and approve or deny each change and each Sandbox request. Starting isn\'t approval of anything.');
     if (previous) io.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
     io.say(`  To stop, exit ${label} (${client === 'codex' ? 'Ctrl-C twice' : '/exit'}). Run \`wizard resume\` later and I'll reopen the session at the next unfinished step.`);
-    const go = await io.choose('Next', [{ label: 'Start', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
+    const go = await io.choose('Next', [{ label: 'Start', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0, opts.fix && receipt.program === 'audit' ? true : undefined);
     io.say();
     if (!go) return finish(receipt, 'ready', `stopped before ${first.title}`);
     recordBaseline(io, receipt, skills, ready.bundle, opts.env);
@@ -1657,8 +1675,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   }
   io.say();
   if (skills.includes('straddle-audit')) showAuditFindings(io, receipt);
-  await maybeOfferAuditRemediation(io, receipt, steps, ready, opts);
-  const code = await printReport(io, receipt, currentProgress(receipt, steps), ready.bundle, opts.env);
+  const code = await printSessionReport(io, receipt, steps, atEnd, ready, opts);
   if (opts.offerLog && readObservedEvents(eventsFile).events.length) {
     active.settled = code;
     await offerLog(io, repo);
@@ -1669,7 +1686,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
 function interrupted(io: Prompter, receipt: Receipt, session: SessionRun, reason: string): void {
   io.say(`  ${reason[0]!.toUpperCase()}${reason.slice(1)}.`);
   io.say(`  Nothing is rolled back. The work already done stays in place: ${session.changedFiles.length ? session.changedFiles.join(', ') : 'no file changes'}.`);
-  io.say("  Run `wizard resume` and I'll reopen the session at the next unfinished step, telling your agent that approvals from before don't count.");
+  io.say(auditFollowUp ? `  ${RETRY_AUDIT}` : "  Run `wizard resume` and I'll reopen the session at the next unfinished step, telling your agent that approvals from before don't count.");
   finish(receipt, 'aborted', reason);
 }
 
@@ -1740,8 +1757,7 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   } else {
     finish(receipt, next ? 'ready' : 'completed', next ? `next: ${skillRoute(next).title}` : 'every step is done and on file', { env });
   }
-  await maybeOfferAuditRemediation(io, receipt, steps, ready, opts);
-  return printReport(io, receipt, currentProgress(receipt, steps), bundle, env);
+  return printSessionReport(io, receipt, steps, now, ready, opts);
 }
 
 // ---------- Report ----------
@@ -1913,6 +1929,8 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     if (!contradicted.length) io.say(receipt.program !== 'integration' ? 'Next: review the changed files and the checklist before you merge.'
       : now.items.some((p) => p.skipped) ? "That's the program, finished without Go Live: your integration is built and tested in Sandbox. Review the changed files and the checklist before you merge, and run `wizard go-live` when you want the Production readiness review."
         : "That's the whole program: your integration is built, tested in Sandbox, and reviewed for Go Live. Review the changed files and the checklist before you merge.");
+  } else if (auditFollowUp) {
+    io.say(`Next: ${RETRY_AUDIT}`);
   } else {
     const where = next ? ` at ${skillRoute(next).title}` : '';
     const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
@@ -2202,7 +2220,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
       { label: 'Start fresh (I keep your current files beside the new ones)', value: 'fresh' as const },
       { label: 'Cancel', value: 'cancel' as const },
-    ], 0);
+    ], 0, opts.fix && program === 'audit' && loaded.kind === 'found' && loaded.receipt.program === 'audit' ? 'fresh' : undefined);
     io.say();
     if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!, opts.env);
     if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun('integration', opts, loaded, false);
@@ -2467,7 +2485,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
         { label: 'Cancel', value: 'cancel' as const },
-      ], 0);
+      ], 0, opts.fix && selectedProgram === 'audit' ? 'continue' : undefined);
     io.say();
     if (pick === 'continue') break;
     if (pick === 'migrate') {
@@ -2519,9 +2537,9 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);
   if (typeof bundle === 'number') return bundle;
   const inspect = createClientInspector(opts.env, bundle);
-  receipt.client = opts.client ?? await chooseClient(io, inspect);
+  receipt.client = opts.client ?? await chooseClient(io, inspect, opts.fix && selectedProgram === 'audit');
   if (!receipt.client) return cancel('you cancelled at agent choice');
-  receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, inspect);
+  receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, inspect, opts.fix && selectedProgram === 'audit');
   if (!receipt.mode) return cancel('you cancelled at the Auto or Manual choice');
   const stamp = Date.now();
   const suffix = `${loaded.kind === 'found' ? loaded.receipt.state : loaded.kind === 'invalid' ? 'invalid' : 'previous'}-${stamp}`;
