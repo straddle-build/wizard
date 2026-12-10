@@ -29,7 +29,7 @@ export function bundleSkillCatalog(bundle: Bundle): SkillCatalogEntry[] {
       name,
       version: info.version,
       runnable,
-      command: runnable ? `wizard skill ${name}` : null,
+      command: runnable ? `wizard skill ${name === 'list' || name === 'run' ? 'run ' : ''}${name}` : null,
       summary: oneLineDescription(info.description),
       description: info.description,
     };

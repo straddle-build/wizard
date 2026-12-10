@@ -3,6 +3,7 @@
 export const INTEGRATION_PLAN = 'straddle-integration-plan.md';
 export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
+export const REVIEW_SKILL = 'straddle-payment-review';
 
 // The files the integration program's skills write, each opening with a status header. Resume reads them, never session state.
 export const CONTRACT_FILES = [
@@ -33,8 +34,6 @@ export interface SkillRoute {
   editGate: readonly string[];
   // The skill can send Straddle requests, so missing key or environment is shown as a configuration error first.
   sendsStraddleRequests: boolean;
-  // Advisory read-only skills run in a fresh, isolated read-only session without write, network, or MCP tools.
-  readOnly?: boolean;
   // The contract file whose header says whether this step is finished (wizard-program.md), and for a report the
   // `Status:` word that means finished. A plan has no status word: it's finished when approved at its current hash.
   // Skills without a file finish on their handoff.
@@ -58,15 +57,6 @@ const ROUTES = {
 // Strict slug for published plugin skill directory names: never path separators, dots, whitespace, flags, or prototype keys.
 const SKILL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const GENERIC_ADVANCE_ON = ['complete', 'completed', 'clean', 'findings', 'passed', 'ready', 'ready_with_warnings', 'routed', 'migrated', 'done', 'ok'] as const;
-const PAYMENT_REVIEW_ROUTE: SkillRoute = {
-  title: 'Payment Review',
-  advanceOn: ['clean', 'findings'],
-  requiresAnyOf: [],
-  editGate: [],
-  sendsStraddleRequests: false,
-  readOnly: true,
-  report: 'straddle-payment-review.md',
-};
 
 export type KnownSkillName = keyof typeof ROUTES;
 export type SkillName = KnownSkillName | (string & {});
@@ -82,7 +72,6 @@ export function isSkillId(name: string): boolean {
 
 export function skillRoute(skill: SkillName): SkillRoute {
   if (isKnownSkill(skill)) return SKILLS[skill];
-  if (skill === 'straddle-payment-review') return PAYMENT_REVIEW_ROUTE;
   return {
     title: skill,
     advanceOn: GENERIC_ADVANCE_ON,

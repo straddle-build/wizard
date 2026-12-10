@@ -11,10 +11,10 @@ import {
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
-import { PROGRAMS, type ProgramName } from './programs.ts';
+import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
-import { REVIEW_SKILL, formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
+import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
 import { sanitize } from './tui.ts';
@@ -45,7 +45,7 @@ Options
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
-  --base <ref>        Git base ref for wizard review (required with wizard review)
+  --base <ref>        Git base for payment review (required for wizard review; skill defaults to HEAD^)
   --ci                Run wizard review non-interactively without prompts
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
@@ -353,6 +353,7 @@ async function runSkill(target: string, commandArgs: readonly string[]): Promise
   if (!prepared.ok) return prepared.exitCode;
   const resolved = resolveBundleSkill(prepared.bundle, target);
   if (!resolved.ok) fail(formatSkillError(resolved, prepared.bundle), 2);
+  if (resolved.skill === REVIEW_SKILL) return review(values.base ?? 'HEAD^', prepared.bundle);
   return journey((opts) => start(`skill:${resolved.skill}`, opts), { resolvedBundle: prepared.bundle, commandArgs });
 }
 
@@ -411,10 +412,10 @@ function summary(): number {
   process.stdout.write(result.summary.markdown);
   return 0;
 }
-async function review(): Promise<number> {
+async function review(base = values.base, resolvedBundle?: Bundle): Promise<number> {
   const ci = Boolean(values.ci);
   const json = Boolean(values.json);
-  const baseRef = values.base ?? '';
+  const baseRef = base ?? '';
   const emit = (result: StandaloneReviewResult): number => {
     say(json ? JSON.stringify(result, null, 2) : formatReviewSummary(result));
     return result.exitCode;
@@ -424,8 +425,9 @@ async function review(): Promise<number> {
     fail(reason, 2);
   };
 
-  if (values.base === undefined) return usageError('`wizard review` requires `--base <ref>`.');
-  const baseErr = validateBaseRef(values.base);
+  if (base === undefined) return usageError('`wizard review` requires `--base <ref>`.');
+  if (values.mode === 'manual') return usageError('Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.');
+  const baseErr = validateBaseRef(base);
   if (baseErr) return usageError(baseErr);
 
   let explicitClient: ReviewClientName | undefined;
@@ -444,29 +446,30 @@ async function review(): Promise<number> {
 
   const result = await runStandaloneReview({
     repo,
-    baseRef: values.base,
+    baseRef,
     exclude,
     env,
     ci,
     json,
     client: explicitClient,
     prepare: async () => {
-      let client: ReviewClientName;
-      if (explicitClient) {
-        const state = inspectClient(explicitClient, env);
-        if (state.version === null) {
-          return { ok: false, reason: `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      const names = explicitClient ? [explicitClient] : (['claude', 'codex'] as const);
+      const installed = names.flatMap(client => {
+        const state = inspectClient(client, env, resolvedBundle);
+        return state.version === null ? [] : [{ client, state }];
+      });
+      if (!installed.length) {
+        const reason = explicitClient ? `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`
+          : 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
+        return { ok: false, reason, exitCode: 1 };
+      }
+      if (installed.length > 1 && !ci) return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
+      const { client, state } = installed[0]!;
+      if (resolvedBundle) {
+        if (client === 'codex' && !state.plugin.verified) {
+          return { ok: false, reason: 'Codex must load the selected Straddle bundle. Run `wizard install --client codex` with the same bundle, then retry.', exitCode: 1 };
         }
-        client = explicitClient;
-      } else {
-        const found = (['claude', 'codex'] as const).filter((name) => inspectClient(name, env).version !== null);
-        if (found.length === 0) {
-          return { ok: false, reason: 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.', exitCode: 1 };
-        }
-        if (found.length > 1 && !ci) {
-          return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
-        }
-        client = found[0]!;
+        return { ok: true, client, bundle: resolvedBundle };
       }
       const bundleIo = json ? new Prompter(process.stdin, process.stderr) : io();
       const check = await prepareBundle(bundleIo, { override: bundlePath, env }, Boolean(values.yes || ci));
@@ -488,7 +491,8 @@ async function main(): Promise<number> {
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
   const isReview = command === 'review' && sub === undefined;
   const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
-  if (values.base !== undefined && !isReview) fail('`--base` is only supported with `wizard review`.');
+  const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
+  if (values.base !== undefined && !isReview && !isReviewSkill) fail('`--base` is only supported with payment review.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
   if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
   const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || (command === 'summary' && sub === undefined) || isReview;
