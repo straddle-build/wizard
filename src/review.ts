@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
+import { constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, readlinkSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Bundle } from './bundle.ts';
@@ -87,7 +87,8 @@ function sessionState(repo: string, bundle: Bundle, args: string[], env: NodeJS.
 export interface Baseline { head: string | null; snapshot: string; startedAt: string }
 export type BaselineResult = { ok: true; baseline: Baseline; created: boolean } | { ok: false; reason: string };
 
-export const runRef = (runId: string) => `refs/straddle-wizard/${runId}`;
+const RUN_REF_PREFIX = 'refs/straddle-wizard/';
+export const runRef = (runId: string) => `${RUN_REF_PREFIX}${runId}`;
 
 function readBaseline(repo: string): Baseline | null {
   const path = join(repo, WIZARD_DIR, BASELINE);
@@ -135,6 +136,103 @@ export function currentBaseline(repo: string, runId: string, env: NodeJS.Process
   const existing = readBaseline(repo);
   if (!existing) return null;
   try { return git(repo, ['rev-parse', '--verify', '--quiet', `${runRef(runId)}^{commit}`], env) === existing.snapshot ? existing : null; } catch { return null; }
+}
+
+export interface PruneReviewArtifactsResult {
+  removedRefs: string[];
+  removedScopes: string[];
+  removedBaseline: boolean;
+}
+
+function isRealDirectory(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return !info.isSymbolicLink() && info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return !info.isSymbolicLink() && info.isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Best-effort cleanup of obsolete payment-review git snapshot refs, per-run review-scope directories, and stale
+// session-baseline.json. Never deletes refs outside `refs/straddle-wizard/`, never follows symlinks, and never fails
+// run completion or Start fresh if the directory is not a Git repository or an artifact is already absent.
+export function pruneReviewArtifacts(
+  repo: string,
+  options: { keepRunId?: string | null; env?: NodeJS.ProcessEnv } = {},
+): PruneReviewArtifactsResult {
+  const env = options.env ?? process.env;
+  const keepRunId = options.keepRunId ?? null;
+  const keepRef = keepRunId ? runRef(keepRunId) : null;
+  const removedRefs: string[] = [];
+  const removedScopes: string[] = [];
+  let removedBaseline = false;
+
+  try {
+    const listed = git(repo, ['for-each-ref', '--format=%(refname)', RUN_REF_PREFIX], env);
+    for (const ref of listed.split('\n').map((line) => line.trim()).filter(Boolean)) {
+      if (!ref.startsWith(RUN_REF_PREFIX) || ref.length <= RUN_REF_PREFIX.length) continue;
+      if (keepRef && ref === keepRef) continue;
+      try {
+        git(repo, ['update-ref', '-d', ref], env);
+        removedRefs.push(ref);
+      } catch {
+        // Best-effort: ref may already be deleted or concurrently pruned.
+      }
+    }
+  } catch {
+    // Not a Git repository or git unavailable.
+  }
+
+  const wizardDir = join(repo, WIZARD_DIR);
+  if (!isRealDirectory(wizardDir)) return { removedRefs, removedScopes, removedBaseline };
+
+  const runsDir = join(wizardDir, 'runs');
+  if (isRealDirectory(runsDir)) {
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(runsDir);
+    } catch {
+      entries = [];
+    }
+    for (const name of entries) {
+      if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\')) continue;
+      if (keepRunId && name === keepRunId) continue;
+      const runDir = join(runsDir, name);
+      if (!isRealDirectory(runDir)) continue;
+      const scopeDir = join(runDir, 'review-scope');
+      if (!isRealDirectory(scopeDir)) continue;
+      try {
+        rmSync(scopeDir, { recursive: true, force: true });
+        removedScopes.push(name);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  const baselinePath = join(wizardDir, BASELINE);
+  if (isRealFile(baselinePath)) {
+    const keepBaseline = keepRunId !== null && currentBaseline(repo, keepRunId, env) !== null;
+    if (!keepBaseline) {
+      try {
+        rmSync(baselinePath, { force: true });
+        removedBaseline = true;
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  return { removedRefs, removedScopes, removedBaseline };
 }
 
 // The code hash of the files on disk against the run's snapshot, by the skill's own script, or the reason it can't be
