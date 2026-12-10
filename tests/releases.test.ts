@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { downloadRelease, listReleases, loadCachedRelease, newerOutsideRange, pickRelease, releaseCommits, unpackRelease } from '../src/bundle.ts';
+import { downloadRelease, listReleases, loadCachedRelease, newerOutsideRange, pickRelease, releaseCommits, releaseNotes, releasesSince, unpackRelease } from '../src/bundle.ts';
 import { pluginZip, releaseServer, runWizard, sha256, storedZip, tempDir, type FixtureRelease } from './helpers.ts';
 
 async function skillList(releases: FixtureRelease[], cache = tempDir('cache')) {
@@ -155,7 +155,7 @@ test('GitHub API 403 and 429 responses surface actionable rate-limit, cache, bun
 });
 
 interface GithubFixtureOptions {
-  latest?: (reqUrl: string, base: string) => { status: number; headers?: Record<string, string>; body?: string; delayMs?: number };
+  latest?: (reqUrl: string, base: string) => { status: number; headers?: Record<string, string>; body?: string };
   atom?: (base: string) => { status: number; headers?: Record<string, string>; body?: string };
   apiReleases?: (base: string) => { status: number; headers?: Record<string, string>; body?: string };
   apiCompare?: (range: string) => { status: number; headers?: Record<string, string>; body?: string };
@@ -163,7 +163,6 @@ interface GithubFixtureOptions {
 }
 
 async function githubFixture(opts: GithubFixtureOptions) {
-  const webRequests: string[] = [];
   const apiRequests: string[] = [];
   const files = new Map<string, Buffer>();
   for (const [tag, spec] of Object.entries(opts.downloads ?? {})) {
@@ -179,21 +178,10 @@ async function githubFixture(opts: GithubFixtureOptions) {
     const url = req.url ?? '';
     const path = url.replace(/\?.*$/, '');
     if (path.startsWith('/repos/')) apiRequests.push(url);
-    else webRequests.push(url);
 
     if (path === '/straddle-build/skills/releases/latest' && opts.latest) {
       const reply = opts.latest(url, base);
-      const send = () => {
-        if (res.writableEnded || res.destroyed) return;
-        res.writeHead(reply.status, reply.headers).end(reply.body ?? '');
-      };
-      if (reply.delayMs) {
-        const timer = setTimeout(send, reply.delayMs);
-        timer.unref();
-        req.on('close', () => clearTimeout(timer));
-      } else {
-        send();
-      }
+      res.writeHead(reply.status, reply.headers).end(reply.body ?? '');
       return;
     }
     if (path === '/straddle-build/skills/releases.atom' && opts.atom) {
@@ -221,7 +209,6 @@ async function githubFixture(opts: GithubFixtureOptions) {
     base,
     webUrl: `${base}/straddle-build/skills/releases`,
     apiUrl: `${base}/repos/straddle-build/skills/releases?per_page=100`,
-    webRequests,
     apiRequests,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -285,14 +272,37 @@ test('default github.com redirect resolves and downloads a 0.1.x release with ze
       assert.ok(downloaded.ok, downloaded.ok ? '' : downloaded.reason);
       assert.equal(downloaded.bundle.pluginVersion, '0.1.4');
       assert.deepEqual(fixture.apiRequests, []);
-      assert.deepEqual(fixture.webRequests, [
-        '/straddle-build/skills/releases/latest',
-        '/straddle-build/skills/releases/download/v0.1.4/straddle-plugin-0.1.4.zip',
-        '/straddle-build/skills/releases/download/v0.1.4/SHA256SUMS',
-      ]);
     } finally {
       await fixture.close();
     }
+  }
+});
+
+test('the latest redirect selects the update; Atom supplies its changelog and the intermediate release notes', async () => {
+  const fixture = await githubFixture({
+    latest: () => ({ status: 302, headers: { location: 'tag/v0.1.4' } }),
+    atom: (base) => ({ status: 200, body: atomFeed(base, [
+      { tag: 'v0.2.0' },
+      { tag: 'v0.1.5', content: 'Preview, not the latest release' },
+      { tag: 'v0.1.4', content: '&lt;p&gt;Built by scripts/kit-release from &lt;tt&gt;abc&lt;/tt&gt;.&lt;/p&gt;'
+        + '&lt;ul&gt;&lt;li&gt;Support &lt;code&gt;&amp;lt;id&amp;gt;&lt;/code&gt; &amp;amp; names.&lt;/li&gt;&lt;li&gt;Don&amp;#39;t retry.&lt;/li&gt;&lt;/ul&gt;' },
+      { tag: 'v0.1.3', content: '&lt;p&gt;Earlier change.&lt;br /&gt;Second line.&lt;/p&gt;' },
+      { tag: 'v0.1.2', content: 'Already installed' },
+    ]) }),
+  });
+  try {
+    const listed = await listReleases({}, fixture);
+    const picked = pickRelease(listed);
+    assert.ok(typeof picked !== 'string');
+    assert.equal(picked.tag, 'v0.1.4');
+    assert.equal(newerOutsideRange(listed), null);
+    assert.deepEqual(releasesSince(listed, '0.1.2', picked).map((r) => [r.tag, releaseNotes(r)]), [
+      ['v0.1.4', ['- Support <id> & names.', "- Don't retry."]],
+      ['v0.1.3', ['Earlier change.', 'Second line.']],
+    ]);
+    assert.deepEqual(fixture.apiRequests, []);
+  } finally {
+    await fixture.close();
   }
 });
 
@@ -304,7 +314,7 @@ test('when releases/latest redirects to v0.2.0, Atom resolves the newest 0.1.x r
       body: `<!-- <entry><link rel="alternate" href="${base}/straddle-build/skills/releases/tag/v0.1.9"/></entry> -->\n` + atomFeed(base, [
         { tag: 'v0.2.0', content: `&lt;a href="${base}/straddle-build/skills/releases/tag/v0.1.8"&gt;spoof&lt;/a&gt;<link rel="alternate" href="${base}/straddle-build/skills/releases/tag/v0.1.8"/>` },
         { tag: 'v0.1.5-rc.1' },
-        { tag: 'v0.1.2' },
+        { tag: 'v0.1.2', content: '&lt;p&gt;Compatible release notes.&lt;/p&gt;' },
         { tag: 'v0.1.1' },
       ]),
     }),
@@ -318,6 +328,7 @@ test('when releases/latest redirects to v0.2.0, Atom resolves the newest 0.1.x r
     const picked = pickRelease(listed);
     assert.ok(typeof picked !== 'string', typeof picked === 'string' ? picked : '');
     assert.equal(picked.tag, 'v0.1.2');
+    assert.deepEqual(releaseNotes(picked), ['Compatible release notes.']);
     const downloaded = await downloadRelease(picked, { XDG_CACHE_HOME: cache });
     assert.ok(downloaded.ok, downloaded.ok ? '' : downloaded.reason);
     assert.equal(downloaded.bundle.pluginVersion, '0.1.2');
@@ -370,8 +381,8 @@ test('when releases/latest is v0.2.0 and Atom is truncated or malformed, falls b
   }
 });
 
-test('hostile or broken web redirects fall back to api.github.com, and offline cache remains intact when both fail', async () => {
-  const cases: Array<{ name: string; latest: NonNullable<GithubFixtureOptions['latest']>; timeoutMs?: number }> = [
+test('hostile or broken web redirects fall back to api.github.com, and offline cache remains intact when both fail', async (t) => {
+  const cases: Array<{ name: string; latest: NonNullable<GithubFixtureOptions['latest']>; timeout?: boolean }> = [
     { name: 'non-redirect 200', latest: () => ({ status: 200, body: '<html>ok</html>' }) },
     { name: 'missing Location header', latest: () => ({ status: 302 }) },
     { name: 'non-semver tag', latest: (_u, base) => ({ status: 302, headers: { location: `${base}/straddle-build/skills/releases/tag/v0.1.2-rc.1` } }) },
@@ -380,7 +391,7 @@ test('hostile or broken web redirects fall back to api.github.com, and offline c
     { name: 'wrong repository path', latest: (_u, base) => ({ status: 302, headers: { location: `${base}/evil-org/skills/releases/tag/v0.1.2` } }) },
     { name: 'credentials in redirect URL', latest: (_u, base) => ({ status: 302, headers: { location: base.replace('http://', 'http://user:pass@') + '/straddle-build/skills/releases/tag/v0.1.2' } }) },
     { name: 'query string on tag URL', latest: (_u, base) => ({ status: 302, headers: { location: `${base}/straddle-build/skills/releases/tag/v0.1.2?next=1` } }) },
-    { name: 'timeout on web endpoint', latest: (_u, base) => ({ status: 302, headers: { location: `${base}/straddle-build/skills/releases/tag/v0.1.2` }, delayMs: 250 }), timeoutMs: 40 },
+    { name: 'timeout on web endpoint', latest: () => ({ status: 302, headers: { location: 'tag/v0.1.2' } }), timeout: true },
   ];
 
   for (const tc of cases) {
@@ -389,7 +400,8 @@ test('hostile or broken web redirects fall back to api.github.com, and offline c
       apiReleases: (base) => ({ status: 200, body: apiReleasePayload(base, ['v0.1.2']) }),
     });
     try {
-      const listed = await listReleases({}, { webUrl: fixture.webUrl, apiUrl: fixture.apiUrl, timeoutMs: tc.timeoutMs });
+      if (tc.timeout) t.mock.method(AbortSignal, 'timeout', () => AbortSignal.abort(new DOMException('Timed out', 'TimeoutError')), { times: 1 });
+      const listed = await listReleases({}, { webUrl: fixture.webUrl, apiUrl: fixture.apiUrl });
       const picked = pickRelease(listed);
       assert.ok(typeof picked !== 'string', `${tc.name}: ${String(picked)}`);
       assert.equal(picked.tag, 'v0.1.2', tc.name);

@@ -323,7 +323,7 @@ function extractReleaseTag(rawUrl: string, requestUrl: string, webBase: URL): st
   return RELEASE_TAG.test(tag) ? tag : null;
 }
 
-function releaseRecord(webBase: URL, tag: string): Record<string, unknown> {
+function releaseRecord(webBase: URL, tag: string, notes = ''): Record<string, unknown> {
   const version = tag.slice(1);
   const base = webRoot(webBase);
   const archive = `straddle-plugin-${version}.zip`;
@@ -332,7 +332,7 @@ function releaseRecord(webBase: URL, tag: string): Record<string, unknown> {
     draft: false,
     prerelease: false,
     html_url: `${base}/tag/${tag}`,
-    body: '',
+    body: notes,
     assets: [
       { name: archive, browser_download_url: `${base}/download/${tag}/${archive}` },
       { name: 'SHA256SUMS', browser_download_url: `${base}/download/${tag}/SHA256SUMS` },
@@ -370,7 +370,7 @@ function stripXmlComments(xml: string): string {
   return out;
 }
 
-function stripElementBlocks(xml: string, name: string): string {
+function stripElementBlocks(xml: string, name: string, onBlock?: (attributes: string, content: string) => void): string {
   const open = `<${name}`;
   const close = `</${name}>`;
   let out = '';
@@ -386,28 +386,47 @@ function stripElementBlocks(xml: string, name: string): string {
     if (xml[openEnd - 1] === '/') { cursor = openEnd + 1; continue; }
     const end = xml.indexOf(close, openEnd + 1);
     if (end < 0) break;
+    onBlock?.(xml.slice(start + open.length, openEnd), xml.slice(openEnd + 1, end));
     cursor = end + close.length;
   }
   return out;
 }
 
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(amp|lt|gt|quot|apos|nbsp|#\d+|#x[\da-fA-F]+);/g, (raw, entity: string) => {
+    if (entity[0] !== '#') return ENTITIES[entity]!;
+    const code = entity[1] === 'x' ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+    return code <= 0x10ffff ? String.fromCodePoint(code) : raw;
+  });
+}
+
+function atomReleaseNotes(content: string): string {
+  // Atom escapes the HTML; the HTML in turn escapes literal changelog text such as `<id>`.
+  const html = stripXmlComments(decodeEntities(content));
+  const notes = html.replace(/<(\/?[\w:-]+)(?:[^>'"]|"[^"]*"|'[^']*')*>/g, (_tag, name: string) => {
+    if (name === 'li') return '\n- ';
+    return /^(?:br|hr|\/(?:p|li|h[1-6]|pre|div|blockquote|tr))$/.test(name) ? '\n' : '';
+  });
+  return decodeEntities(notes).trim();
+}
+
 function parseXmlAttributes(raw: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   for (const match of raw.matchAll(/([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-    const value = (match[2] ?? match[3] ?? '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'");
-    attrs[match[1]!] = value;
+    attrs[match[1]!] = decodeEntities(match[2] ?? match[3] ?? '');
   }
   return attrs;
 }
 
-function parseReleasesAtom(xml: string, atomUrl: string, webBase: URL): { tags: string[]; entries: number } {
+function parseReleasesAtom(xml: string, atomUrl: string, webBase: URL): { notesByTag: Map<string, string>; entries: number } {
   const clean = stripXmlComments(xml);
   const feedMatch = /<feed(?:\s|>)/.exec(clean);
   const feedEnd = clean.lastIndexOf('</feed>');
   if (!feedMatch || feedEnd < feedMatch.index) throw new Error('releases Atom feed is malformed');
   const body = clean.slice(feedMatch.index, feedEnd);
-  const tags: string[] = [];
-  const seen = new Set<string>();
+  const notesByTag = new Map<string, string>();
   let entries = 0;
   let cursor = 0;
   while (cursor < body.length) {
@@ -421,17 +440,20 @@ function parseReleasesAtom(xml: string, atomUrl: string, webBase: URL): { tags: 
     if (body[entryOpenEnd - 1] === '/') { cursor = entryOpenEnd + 1; continue; }
     const entryEnd = body.indexOf('</entry>', entryOpenEnd + 1);
     if (entryEnd < 0) throw new Error('releases Atom feed has an unclosed entry');
-    const entry = stripElementBlocks(stripElementBlocks(body.slice(entryOpenEnd + 1, entryEnd), 'content'), 'summary');
+    let notes = '';
+    const entry = stripElementBlocks(stripElementBlocks(body.slice(entryOpenEnd + 1, entryEnd), 'summary'), 'content', (attributes, content) => {
+      if (parseXmlAttributes(attributes).type === 'html') notes = atomReleaseNotes(content);
+    });
     for (const match of entry.matchAll(/<link\b([^>]*)\/?>/g)) {
       const attrs = parseXmlAttributes(match[1] ?? '');
       if (attrs.rel && attrs.rel !== 'alternate') continue;
       if (!attrs.href) continue;
       const tag = extractReleaseTag(attrs.href, atomUrl, webBase);
-      if (tag && !seen.has(tag)) { seen.add(tag); tags.push(tag); }
+      if (tag && !notesByTag.has(tag)) notesByTag.set(tag, notes);
     }
     cursor = entryEnd + '</entry>'.length;
   }
-  return { tags, entries };
+  return { notesByTag, entries };
 }
 
 async function listReleasesFromApi(url: string, timeoutMs: number): Promise<unknown[]> {
@@ -449,34 +471,30 @@ export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEnd
 
   const webBase = new URL(endpoints.webUrl ?? PLUGIN_RELEASES.webUrl);
   const apiUrl = endpoints.apiUrl ?? PLUGIN_RELEASES.url;
-  let webError: Error | null = null;
+  let latestTag: string | undefined;
 
   try {
-    const latestTag = await resolveLatestTag(webBase, timeoutMs);
-    if (inRange(latestTag.slice(1))) return [releaseRecord(webBase, latestTag)];
-
-    // Latest is outside this Wizard's compatible range; read github.com's Atom feed to find the newest compatible release
-    // without spending api.github.com quota.
-    try {
-      const atomUrl = `${webRoot(webBase)}.atom`;
-      const xml = (await get(atomUrl, { timeoutMs, accept: 'application/atom+xml, application/xml, text/xml' })).toString('utf8');
-      const { tags, entries } = parseReleasesAtom(xml, atomUrl, webBase);
-      const merged = [latestTag, ...tags.filter((tag) => tag !== latestTag)];
-      if (merged.some((tag) => inRange(tag.slice(1)))) return merged.map((tag) => releaseRecord(webBase, tag));
-      if (entries > 0 && entries < ATOM_MAX_ENTRIES && tags.includes(latestTag)) return [releaseRecord(webBase, latestTag)];
-      webError = new Error(`no ${PLUGIN_RELEASES.range} release found in ${atomUrl}`);
-    } catch (error) {
-      webError = error instanceof Error ? error : new Error(String(error));
+    latestTag = await resolveLatestTag(webBase, timeoutMs);
+    const atomUrl = `${webRoot(webBase)}.atom`;
+    const xml = (await get(atomUrl, { timeoutMs, accept: 'application/atom+xml, application/xml, text/xml' })).toString('utf8');
+    const { notesByTag, entries } = parseReleasesAtom(xml, atomUrl, webBase);
+    const latest = { version: latestTag.slice(1) };
+    const records = [releaseRecord(webBase, latestTag, notesByTag.get(latestTag))];
+    // Atom includes previews. Only use compatible history below the authoritative latest redirect.
+    for (const [tag, notes] of notesByTag) {
+      const version = tag.slice(1);
+      if (inRange(version) && newestFirst({ version }, latest) > 0) records.push(releaseRecord(webBase, tag, notes));
     }
-  } catch (error) {
-    webError = error instanceof Error ? error : new Error(String(error));
-  }
-
-  try {
-    return await listReleasesFromApi(apiUrl, timeoutMs);
-  } catch (apiError) {
-    const apiWhy = apiError instanceof Error ? apiError.message : String(apiError);
-    throw new Error(`${apiWhy} (web release lookup also failed: ${webError.message})`);
+    if (inRange(latest.version) || records.length > 1 || (entries < ATOM_MAX_ENTRIES && notesByTag.has(latestTag))) return records;
+    throw new Error(`no ${PLUGIN_RELEASES.range} release found in ${atomUrl}`);
+  } catch (webError) {
+    if (latestTag && inRange(latestTag.slice(1))) return [releaseRecord(webBase, latestTag)];
+    try {
+      return await listReleasesFromApi(apiUrl, timeoutMs);
+    } catch (apiError) {
+      const why = (e: unknown) => e instanceof Error ? e.message : String(e);
+      throw new Error(`${why(apiError)} (web release lookup also failed: ${why(webError)})`);
+    }
   }
 }
 
