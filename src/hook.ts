@@ -105,10 +105,13 @@ if (hookEvent === 'SessionStart') {
     const target = classifyTarget(path);
     if (target.kind === 'symlink-escape') {
       deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`, target.rel);
-    } else if (target.kind === 'outside' || gate.length === 0 || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
+    } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
       // Allowed by the gate. Outside the repository, or once the plan exists, the client's own permission settings or managed policy decide.
     } else {
-      deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`, target.rel);
+      const reason = gate.length
+        ? `No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`
+        : 'No code edit is allowed in this session: no plan gate file is configured.';
+      deny(reason, target.rel);
     }
   }
 }

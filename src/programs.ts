@@ -33,6 +33,8 @@ export interface SkillRoute {
   editGate: readonly string[];
   // The skill can send Straddle requests, so missing key or environment is shown as a configuration error first.
   sendsStraddleRequests: boolean;
+  // Advisory read-only skills run in a fresh, isolated read-only session without write, network, or MCP tools.
+  readOnly?: boolean;
   // The contract file whose header says whether this step is finished (wizard-program.md), and for a report the
   // `Status:` word that means finished. A plan has no status word: it's finished when approved at its current hash.
   // Skills without a file finish on their handoff.
@@ -53,11 +55,18 @@ const ROUTES = {
   'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: ['straddle-audit-report.md'], sendsStraddleRequests: false, report: 'straddle-audit-report.md' },
 } as const satisfies Record<string, SkillRoute>;
 
-export const SHARED_RULES_SKILL = 'straddle-best-practices';
-
 // Strict slug for published plugin skill directory names: never path separators, dots, whitespace, flags, or prototype keys.
 const SKILL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const GENERIC_ADVANCE_ON = ['complete', 'completed', 'clean', 'findings', 'passed', 'ready', 'ready_with_warnings', 'routed', 'migrated', 'done', 'ok'] as const;
+const PAYMENT_REVIEW_ROUTE: SkillRoute = {
+  title: 'Payment Review',
+  advanceOn: ['clean', 'findings'],
+  requiresAnyOf: [],
+  editGate: [],
+  sendsStraddleRequests: false,
+  readOnly: true,
+  report: 'straddle-payment-review.md',
+};
 
 export type KnownSkillName = keyof typeof ROUTES;
 export type SkillName = KnownSkillName | (string & {});
@@ -71,17 +80,14 @@ export function isSkillId(name: string): boolean {
   return SKILL_ID.test(name) && name !== 'constructor' && name !== 'prototype' && name !== '__proto__';
 }
 
-export function isDirectSkill(name: string): boolean {
-  return isSkillId(name) && name !== SHARED_RULES_SKILL;
-}
-
 export function skillRoute(skill: SkillName): SkillRoute {
   if (isKnownSkill(skill)) return SKILLS[skill];
+  if (skill === 'straddle-payment-review') return PAYMENT_REVIEW_ROUTE;
   return {
     title: skill,
     advanceOn: GENERIC_ADVANCE_ON,
     requiresAnyOf: [],
-    editGate: [],
+    editGate: [INTEGRATION_PLAN, MIGRATION_PLAN],
     sendsStraddleRequests: false,
   };
 }

@@ -85,7 +85,7 @@ if (args[0] === 'mcp' && args[1] === 'remove') {
 // Interactive session: `--settings <file>`, optionally `--resume <id>`, and a prompt that starts with /straddle:<skill>.
 const settingsPath = args[args.indexOf('--settings') + 1];
 const prompt = args[args.length - 1];
-const first = /^\/straddle:(straddle-[a-z-]+)/.exec(prompt)?.[1];
+const first = /^\/straddle:([a-z0-9][a-z0-9-]*)/.exec(prompt)?.[1];
 const program = /Straddle Wizard program: (.*?)\. Start at/.exec(prompt)?.[1].split(' → ') ?? [first];
 const sessions = JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8'));
 const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));

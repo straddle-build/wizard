@@ -1,5 +1,5 @@
 import { bundleLabel, type Bundle } from './bundle.ts';
-import { SHARED_RULES_SKILL, isDirectSkill, type SkillName } from './programs.ts';
+import { isSkillId, type SkillName } from './programs.ts';
 import { sanitize } from './tui.ts';
 
 export interface SkillCatalogEntry {
@@ -24,7 +24,7 @@ export function oneLineDescription(description: string): string {
 
 export function bundleSkillCatalog(bundle: Bundle): SkillCatalogEntry[] {
   return Object.entries(bundle.skills).map(([name, info]) => {
-    const runnable = isDirectSkill(name);
+    const runnable = isSkillId(name);
     return {
       name,
       version: info.version,
@@ -48,11 +48,7 @@ export function formatSkillList(bundle: Bundle, entries: readonly SkillCatalogEn
   for (const entry of entries) {
     const name = sanitize(entry.name);
     const version = sanitize(entry.version);
-    const note = entry.command
-      ? sanitize(entry.command)
-      : entry.name === SHARED_RULES_SKILL
-        ? 'shared rules the other skills read'
-        : 'not directly runnable';
+    const note = entry.command ? sanitize(entry.command) : 'not directly runnable';
     lines.push(`  ${name.padEnd(nameWidth)}${version.padEnd(versionWidth)}${note}`);
     if (entry.summary) lines.push(`  ${indent}${entry.summary}`);
   }
@@ -60,15 +56,8 @@ export function formatSkillList(bundle: Bundle, entries: readonly SkillCatalogEn
 }
 
 export function resolveBundleSkill(bundle: Bundle, name: string): SkillResolution {
-  const available = Object.keys(bundle.skills).filter(isDirectSkill);
-  if (name === SHARED_RULES_SKILL) {
-    return {
-      ok: false,
-      reason: `${SHARED_RULES_SKILL} holds the shared rules every other skill reads; it does not run on its own.`,
-      available,
-    };
-  }
-  if (!isDirectSkill(name) || !Object.hasOwn(bundle.skills, name)) {
+  const available = Object.keys(bundle.skills).filter(isSkillId);
+  if (!isSkillId(name) || !Object.hasOwn(bundle.skills, name)) {
     return {
       ok: false,
       reason: `Unknown skill "${sanitize(name)}".`,

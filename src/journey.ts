@@ -977,7 +977,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const split = reviewed && run.includes('straddle-go-live') && begin !== 'straddle-go-live';
   const leg = split ? run.filter((s) => s !== 'straddle-go-live') : run;
 
-  const previous = receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
+  const isReadOnly = leg.every((s) => skillRoute(s).readOnly === true);
+  const previous = isReadOnly ? undefined : receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
   const done = atStart.filter((p) => p.finished).map((p) => skillRoute(p.skill).title);
   const render = () => {
     const now = currentProgress(receipt, steps);
@@ -996,6 +997,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
     if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live', opts.env); }
+    if (isReadOnly && client === 'cursor') {
+      io.say(`${first.title} requires a read-only session, which Cursor does not support. Use --client claude or --client codex, or run \`wizard review --base <ref>\`.`);
+      return finish(receipt, 'blocked', `${first.title} requires a read-only session (not supported in Cursor)`);
+    }
     const watch = page
       ? `Follow the checklist at ${page.url}`
       : client === 'claude'
@@ -1010,6 +1015,11 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const go = await io.choose('Next', [{ label: 'Start', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
     io.say();
     if (!go) return finish(receipt, 'ready', `stopped before ${first.title}`);
+    const mcp = isReadOnly && client === 'codex' ? codexMcpOff(repo, opts.env) : { ok: true as const, config: [] };
+    if (!mcp.ok) {
+      io.say(sanitize(`${first.title} requires MCP servers to be disabled in Codex: ${mcp.reason}.`));
+      return finish(receipt, 'blocked', mcp.reason);
+    }
     recordBaseline(io, receipt, skills, ready.bundle, opts.env);
 
     const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
@@ -1020,18 +1030,20 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const gate = [...new Set(leg.flatMap((s) => skillRoute(s).editGate))];
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(',')].map(quote).join(' ') }];
     const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
+    const hooks = {
+      SessionStart: [{ hooks: hook }],
+      SessionEnd: [{ hooks: hook }],
+      Stop: [{ hooks: hook }],
+      PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
+      // Every tool, so a turn's markers are swept after each call (MCP and Skill calls included).
+      PostToolUse: [{ hooks: hook }],
+    };
     // The status line, progress hooks and the pre-plan edit hook; nothing else. Claude Code merges this file with the
     // developer's own settings and keeps their permissions, default mode and env, which the Wizard never sets.
+    // Read-only advisory skills additionally apply reviewSettings to deny edits, shell, network, and MCP tools.
     if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
+      ...(isReadOnly ? reviewSettings(hooks) : { hooks }),
       statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
-      hooks: {
-        SessionStart: [{ hooks: hook }],
-        SessionEnd: [{ hooks: hook }],
-        Stop: [{ hooks: hook }],
-        PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
-        // Every tool, so a turn's markers are swept after each call (MCP and Skill calls included).
-        PostToolUse: [{ hooks: hook }],
-      },
     }, null, 2));
 
     session = { client, sessionId: null, skills: leg, startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
@@ -1045,7 +1057,12 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
     if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
-    const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
+    const sessionPrompt = isReadOnly
+      ? `${programPrompt(leg, receipt, false)}\nAdvisory read-only review: inspect the repository without editing files or sending network requests. For an isolated git-diff review with a saved report, run \`wizard review --base <ref>\`.`
+      : programPrompt(leg, receipt, previous !== undefined);
+    const command = isReadOnly
+      ? reviewCommand({ client, repo, settingsPath, pluginDir: ready.bundle.path, line: sessionPrompt, codexConfig: mcp.config })!
+      : launchCommand({ client, skill: begin, repo, context: sessionPrompt, settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
     exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
     rollout = follower?.stop();
   } finally {
