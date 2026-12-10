@@ -109,6 +109,8 @@ npx @straddlecom/wizard@latest plan
 
 Use `wizard skill list` (or `wizard skill list --json`) to inspect every skill in the resolved bundle, and `wizard skill <name>` to launch any published skill directly (for example `wizard skill straddle-setup` or `wizard skill straddle-payment-review`; `wizard skill run <name>` remains supported as an alias). The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
 
+To check local setup health without starting a coding agent, run `wizard doctor` (or `wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`).
+
 ## Contribute
 
 See [Develop and test Wizard](docs/usage.md#develop-and-test-wizard) for the build commands and required skills fixture.

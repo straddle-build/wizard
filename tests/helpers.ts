@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -55,7 +55,13 @@ export interface FakeClaude {
 export function fakeClaude(): FakeClaude {
   const bin = tempDir('bin');
   const state = tempDir('claude-state');
-  symlinkSync(join(ROOT, 'tests', 'fixtures', 'fake-claude.mjs'), join(bin, 'claude'));
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const claudeBin = join(bin, 'claude');
+  writeFileSync(
+    claudeBin,
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(ROOT, 'tests', 'fixtures', 'fake-claude.mjs'))} "$@"\n`,
+  );
+  chmodSync(claudeBin, 0o755);
   writeFileSync(join(state, 'sessions.json'), '{}');
   const lines = (name: string) => {
     const path = join(state, name);
