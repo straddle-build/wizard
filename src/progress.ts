@@ -133,6 +133,51 @@ export function approvalHash(plan: string): string {
   return createHash('sha256').update(kept.map((l) => `${l}\n`).join('')).digest('hex');
 }
 
+export type PlanApprovalState =
+  | 'approved'
+  | 'unapproved'
+  | 'modified-after-approval'
+  | 'missing-hash'
+  | 'skipped'
+  | 'missing';
+
+export interface PlanApprovalStatus {
+  file: string;
+  state: PlanApprovalState;
+  adopted: boolean;
+  planState: string | null;
+  hash: string | null;
+  detail: string;
+}
+
+export function isAdoptedBaseline(planText: string): boolean {
+  return statusWord(header(planText, 'Plan origin')) === 'adopted';
+}
+
+export function planApprovalFromText(file: string, text: string): PlanApprovalStatus {
+  const adopted = isAdoptedBaseline(text);
+  const planState = header(text, 'Plan state') ?? 'not recorded';
+  if (statusWord(planState) !== 'approved') {
+    return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Plan state: ${planState}` };
+  }
+  const recorded = /sha256 ([0-9a-f]{64})\b/i.exec(header(text, 'Approval') ?? '')?.[1]?.toLowerCase() ?? null;
+  const hash = approvalHash(text);
+  if (!recorded) {
+    return { file, state: 'missing-hash', adopted, planState, hash: null, detail: 'Approved, but no approval hash is recorded' };
+  }
+  if (recorded !== hash) {
+    return { file, state: 'modified-after-approval', adopted, planState, hash: null, detail: 'the plan changed after you approved it' };
+  }
+  return { file, state: 'approved', adopted, planState, hash, detail: 'Plan state: Approved, and the plan is unchanged since' };
+}
+
+export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN): PlanApprovalStatus {
+  const plan = readRepoFile(repo, file, exclude);
+  if (plan.kind === 'absent') return { file, state: 'missing', adopted: false, planState: null, hash: null, detail: 'not written yet' };
+  if (plan.kind === 'skipped') return { file, state: 'skipped', adopted: false, planState: null, hash: null, detail: `not opened: ${plan.reason}` };
+  return planApprovalFromText(file, plan.text);
+}
+
 // `hash`: the plan hash the file is for: a finished plan's approved hash, or the `Plan hash:` a report names.
 export interface StepRecord { done: boolean; detail: string; hash?: string }
 type Read = (name: string) => { text: string } | { missing: string };
@@ -141,12 +186,10 @@ type Read = (name: string) => { text: string } | { missing: string };
 function planRecord(read: Read, file: string): StepRecord {
   const plan = read(file);
   if ('missing' in plan) return { done: false, detail: plan.missing };
-  const state = header(plan.text, 'Plan state') ?? 'not recorded';
-  if (statusWord(state) !== 'approved') return { done: false, detail: `Plan state: ${state}` };
-  const recorded = /sha256 ([0-9a-f]{64})\b/.exec(header(plan.text, 'Approval') ?? '')?.[1];
-  const hash = approvalHash(plan.text);
-  if (recorded !== hash) return { done: false, detail: recorded ? 'the plan changed after you approved it' : 'Approved, but no approval hash is recorded' };
-  return { done: true, detail: 'Plan state: Approved, and the plan is unchanged since', hash };
+  const status = planApprovalFromText(file, plan.text);
+  return status.state === 'approved'
+    ? { done: true, detail: status.detail, hash: status.hash! }
+    : { done: false, detail: status.detail };
 }
 
 // A report is done when its Status says so and, where it names a plan, it was made for the current approved plan: the
@@ -250,14 +293,22 @@ export const PLAN_LABELS = {
 export type PlanDecisionKey = keyof typeof PLAN_LABELS;
 export type PlanDecisions = Partial<Record<PlanDecisionKey, string>>;
 
+const UNSETTLED_ANSWER = /^(?:open(?:\s|\(|$)|unresolved\b|unverified\b|inferred\b|assumption\b|not decided\b|unknown\b|tbd\b|none$|n\/a$|-+$)/i;
+const UNSETTLED_QUALIFIER = /\((?:inferred|unverified|assumption|open|unresolved)\b/i;
+const UNSETTLED_SOURCE = /^(?:inferred\b|assumption\b|unverified\b|open(?:\s|\(|$)|unresolved\b)/i;
+
 // What the integration plan's Decisions table settles, in any plan state. Template placeholders (`a / b`),
-// `open (round N)` and `Unresolved` settle nothing (plan-template.md, Decisions).
+// `open (round N)`, `Unresolved`, and unverified/inferred/assumed entries settle nothing (plan-template.md, Decisions).
 export function extractPlanDecisions(planText: string): PlanDecisions {
   const settled: PlanDecisions = {};
   for (const row of tableRows(section(planText, 'Decisions'))) {
     const key = (Object.keys(PLAN_LABELS) as PlanDecisionKey[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
-    const answer = sanitize(row.Answer ?? '');
-    if (key && answer && !answer.includes(' / ') && !answer.startsWith('open (') && answer !== 'Unresolved') settled[key] = answer;
+    const answer = sanitize(row.Answer ?? '').trim();
+    const source = sanitize(row.Source ?? '').trim();
+    if (!key || !answer) continue;
+    if (answer.includes(' / ') || answer.startsWith('<') || UNSETTLED_ANSWER.test(answer) || UNSETTLED_QUALIFIER.test(answer)) continue;
+    if (source && UNSETTLED_SOURCE.test(source)) continue;
+    settled[key] = answer;
   }
   return settled;
 }
