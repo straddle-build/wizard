@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { offerLog, openFile, redact } from '../src/log.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
@@ -64,7 +65,7 @@ test('no session recorded: wizard log says so and exits 1 instead of opening an 
 
 // Each step's heading and its rows as `who: text`, read the way a reader scans the page: a tool call's one-line summary
 // (or its fields) and a reply's prose, without the highlighted blocks.
-const sections = (html: string) => [...html.matchAll(/<section><h2>(.*?)<\/h2>([\s\S]*?)<\/section>/g)].map((m) => [m[1], [...m[2]!.matchAll(/<span class="who">(.*?)<\/span>([\s\S]*?)<\/div>(?=<div class="row|$)/g)].map((r) => `${r[1]}: ${r[2]!.replace(/<div class="expressive-code">[\s\S]*?<\/figure><\/div>/g, '').replace(/<[^>]+>/g, '')}`)]);
+const sections = (html: string) => [...html.matchAll(/<section><h2>(.*?)<\/h2>([\s\S]*?)<\/section>/g)].map((m) => [m[1], [...m[2]!.matchAll(/<span class="who">(.*?)<\/span>([\s\S]*?)<\/div>(?=<div class="row|$)/g)].map((r) => `${r[1]}: ${r[2]!.replace(/<div class="code-block"[^>]*>[\s\S]*?<\/figure><\/div>/g, '').replace(/<[^>]+>/g, '')}`)]);
 // What the page shows once every row is open: its text without markup, highlighted spans joined back up.
 const shown = (html: string) => html.replace(/<style>[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/g, '').replace(/ data-code="[^"]*"/g, '').replace(/<[^>]+>/g, '');
 const result = (id: string, content: unknown) => JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:03.500Z', message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } });
@@ -72,7 +73,7 @@ const result = (id: string, content: unknown) => JSON.stringify({ type: 'user', 
 test('normal session: each step in order, each tool call under the step it ran in, opening to its highlighted result; a reply\'s fenced code highlighted too', async () => {
   const repo = recorded([
     assistant('2026-10-03T10:00:01.000Z', { type: 'tool_use', name: 'Read', input: { file_path: '/b/skills/straddle-setup/steps/01-begin.md' } }),
-    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', name: 'Write', input: { file_path: 'straddle-setup.md', content: '# Setup\nStatus: complete\n' } }),
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', name: 'Write', input: { file_path: 'straddle-setup.md', content: "# Setup\nIt's ready for new users.\n" } }),
     assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test' } }),
     result('b1', [{ type: 'text', text: '12 passing' }]),
     assistant('2026-10-03T10:00:07.000Z', { type: 'text', text: 'Plan drafted.\n```ts\nconst total = 1000; // cents\n```\nNext: Integrate.' }),
@@ -84,13 +85,15 @@ test('normal session: each step in order, each tool call under the step it ran i
     ['straddle-plan · 01-begin', ['agent: Plan drafted.Next: Integrate.']],
   ]);
   // Write, Bash and the reply's fence; Read has no recorded result here, so it opens to nothing rather than an invented one.
-  assert.equal(html.match(/<div class="expressive-code"/g)?.length, 3);
+  assert.equal(html.match(/<div class="code-block"/g)?.length, 3);
   assert.ok(shown(html).includes('$ npm test12 passing'), 'the Bash result is paired with its call');
-  assert.ok(shown(html).includes('# SetupStatus: complete'), 'the written file is shown');
+  const written = /<pre data-language="md"[\s\S]*?<\/pre>/.exec(html)?.[0] ?? '';
+  assert.ok(shown(written).includes('# SetupIt&#39;s ready for new users.'));
+  assert.doesNotMatch(written, /class="tok-(?:str|kw)"/);
   assert.ok(shown(html).includes('const total = 1000; // cents'), 'the fenced code is shown');
-  // Highlighted, not plain or dimmed: the fence reads as TypeScript, in several Ayu Mirage token colors.
+  // Highlighted, not plain or dimmed: the fence reads as TypeScript, in several Ayu Mirage token classes.
   const fence = /<pre data-language="ts"[\s\S]*?<\/pre>/.exec(html)?.[0] ?? '';
-  assert.ok(new Set(fence.match(/--0:#[0-9A-F]{6,8}/gi)).size >= 3, fence);
+  assert.ok(new Set(fence.match(/class="tok-[a-z-]+"/g)).size >= 3, fence);
 });
 
 // Northwind's planted secrets (tests/recorded-session.test.ts), in every place a transcript carries text, plus an
@@ -277,22 +280,22 @@ test('planted secrets never reach the page, in commands, results, diffs, written
   ]) assert.ok(rows.includes(expected), `${expected.slice(0, 60)} missing from\n${rows.join('\n---\n')}`);
   const text = shown(html);
   for (const expected of [
-    '{&quot;paykey&quot;: &quot;[redacted]&quot;, &quot;token&quot;: &quot;[redacted]&quot;}Straddle-Signature: [redacted]',
-    'const key = &quot;[redacted]&quot;',
+    '{&#34;paykey&#34;: &#34;[redacted]&#34;, &#34;token&#34;: &#34;[redacted]&#34;}Straddle-Signature: [redacted]',
+    'const key = &#34;[redacted]&#34;',
     'Approve the charge with paykey [redacted]?',
-    '=&quot;Yes, use [redacted]&quot;',
+    '=&#34;Yes, use [redacted]&#34;',
     '01a0f80f-e858-4c1e-9d3b-2f5a6b7c8d9e',
     '~/straddle-demo/bin/straddle~/.npm/_logs/debug-0.log',
     'STRADDLE_WEBHOOK_SECRET=[redacted][redacted]',
     'api_key: [redacted]',
     'API key: [redacted]',
-    '&quot;password&quot;:&quot;[redacted]&quot;,&quot;token&quot;:&quot;[redacted]&quot;',
+    '&#34;password&#34;:&#34;[redacted]&#34;,&#34;token&#34;:&#34;[redacted]&#34;',
     'secret: [redacted]',
     'Secret: [redacted]',
     '*API key:* [redacted]',
-  ]) assert.ok(text.includes(expected) || text.includes(expected.replaceAll('&quot;', '"')), `${expected} missing`);
+  ]) assert.ok(text.includes(expected), `${expected} missing`);
   for (const [, expected] of [...DELIMITED, ...LONG]) assert.ok(text.includes(`${expected}\n`) || text.includes(`${expected}┌`), `${expected} missing`);
-  for (const kept of ['&quot;id&quot;:&quot;keepme01&quot;', '&quot;id&quot;:&quot;keepme02&quot;', '&quot;id&quot;: &quot;keepme25&quot;', 'keepme26', '&quot;id&quot;: &quot;keepme27&quot;', 'keepme30', 'keepme31', 'keepme32 stays in the fence as code']) assert.ok(text.includes(kept) || text.includes(kept.replaceAll('&quot;', '"')), `${kept} missing`);
+  for (const kept of ['&#34;id&#34;:&#34;keepme01&#34;', '&#34;id&#34;:&#34;keepme02&#34;', '&#34;id&#34;: &#34;keepme25&#34;', 'keepme26', '&#34;id&#34;: &#34;keepme27&#34;', 'keepme30', 'keepme31', 'keepme32 stays in the fence as code']) assert.ok(text.includes(kept), `${kept} missing`);
   for (const l of [0, 1, 2]) for (const n of [0, 1]) for (const kept of [`[redacted] keepFIN${l}${n}`, `keepFENCE${l}${n} code`, `keepBARE${l}${n} code`]) assert.ok(text.includes(kept), `${kept} missing`);
   assert.ok(rows.some((r) => r.startsWith('Bash: $ curl -d ') && r.includes('keepme03') && r.includes('[redacted]')), rows.join('\n---\n'));
   for (const [, expected] of WORDS) assert.ok(rows.includes(expected), `${expected} missing from\n${rows.join('\n---\n')}`);
@@ -571,7 +574,7 @@ test('Codex exec_command renders as a terminal block, single-line fences keep la
   }
 });
 
-test('offerLog exits cleanly when events vanish before writeLog, and highlight falls back to plain pre/code when expressive-code throws', async () => {
+test('offerLog exits cleanly when events vanish before writeLog, and unrecognized languages render cleanly as escaped plain code', async () => {
   const repo = recorded('');
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -588,21 +591,17 @@ test('offerLog exits cleanly when events vanish before writeLog, and highlight f
 
   const fallbackSecret = ['sk', 'test', 'fallbackSecret9909'].join('_');
   const fallbackRepo = recorded([
-    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'f1', name: 'Bash', input: { command: `echo "<ok>" && STRADDLE_API_KEY=${fallbackSecret}` } }),
-    result('f1', 'done'),
+    assistant('2026-10-03T10:00:03.000Z', {
+      type: 'text',
+      text: `\`\`\`unknownlang\necho "<ok>" && STRADDLE_API_KEY=${fallbackSecret}\n\`\`\``,
+    }),
   ].join('\n'));
-  const hookDir = tempDir('log-ec-fail');
-  const registerHook = join(hookDir, 'fail-ec.mjs');
-  writeFileSync(
-    registerHook,
-    `import { registerHooks } from 'node:module';\nregisterHooks({ resolve(specifier, ctx, next) { if (specifier === 'expressive-code') throw new Error('highlighter unavailable'); return next(specifier, ctx); } });\n`,
-  );
-  const r = await runWizard(['log'], { cwd: fallbackRepo, env: { NODE_OPTIONS: `--import=${registerHook}` } });
-  assert.equal(r.code, 0, r.stderr);
-  const html = readFileSync(join(fallbackRepo, '.straddle-wizard', 'session-log.html'), 'utf8');
-  assert.ok(html.includes('<pre class="code-fallback"><code>'), 'expected plain <pre><code> fallback');
-  assert.ok(!html.includes(fallbackSecret), 'secret must stay redacted in fallback');
-  assert.ok(html.includes('&#60;ok&#62;'), 'HTML characters must be escaped in fallback');
+  const html = await page(fallbackRepo);
+  const block = /<pre data-language="unknownlang"[\s\S]*?<\/pre>/.exec(html)?.[0] ?? '';
+  assert.ok(block.length > 0, 'expected code block for unrecognized language');
+  assert.ok(!block.includes('class="tok-'), 'unrecognized language should render as plain escaped lines');
+  assert.ok(!html.includes(fallbackSecret), 'secret must stay redacted in unrecognized language block');
+  assert.ok(block.includes('&#60;ok&#62;'), 'HTML characters must be escaped in unrecognized language block');
 });
 
 test('redacts URL credentials, emails, phone numbers, bare EINs, and URL-safe base64 tokens while keeping Straddle IDs, UUIDs, git SHAs, and code intact', async () => {
@@ -639,7 +638,7 @@ test('redacts URL credentials, emails, phone numbers, bare EINs, and URL-safe ba
     gitSha: '852db4c98cfd0b136dfc7839cb0a29167cd727e2',
     kebab: 'straddle-integrate-v2-payment-handler',
     pkg: '@straddlecom/wizard',
-    versioned: 'expressive-code@0.44.2',
+    versioned: 'strip-ansi@7.2.0',
     pluginRef: 'straddle@straddle',
     safeUrl: 'https://sandbox.straddle.com/v1/charges',
     ipPort: 'http://127.0.0.1:8080/health',
@@ -1106,7 +1105,7 @@ test('run-summary header: falls back cleanly when receipt is absent or invalid a
   assert.match(invalidHeader, /<span class="badge ok">0 failures<\/span>/);
 });
 
-test('print styling and self-containment: @media print overrides dark surfaces and Expressive Code blocks with zero external URLs', async () => {
+test('print styling and self-containment: @media print overrides dark surfaces and code frames with zero external URLs', async () => {
   const repo = recorded([
     assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test' } }),
     result('b1', [{ type: 'text', text: 'all passing' }]),
@@ -1117,8 +1116,10 @@ test('print styling and self-containment: @media print overrides dark surfaces a
   assert.match(printStyle, /background:#ffffff/);
   assert.match(printStyle, /color:#111111/);
   assert.match(printStyle, /\.run-summary\{[^}]*break-inside:avoid/);
-  assert.match(printStyle, /\.expressive-code pre code span\{color:#111111!important\}/);
-  assert.match(printStyle, /\.expressive-code \.copy\{display:none!important\}/);
+  assert.match(printStyle, /\.code-block pre code span\{color:#111111!important\}/);
+  assert.match(printStyle, /\.code-line\.diff-add\{[^}]*background:#dcfce7!important/);
+  assert.match(printStyle, /\.code-line\.diff-del\{[^}]*background:#fee2e2!important/);
+  assert.match(printStyle, /\.code-block \.copy-btn\{display:none!important\}/);
   assert.match(printStyle, /white-space:pre-wrap/);
 
   assert.doesNotMatch(html, /https?:\/\//i, 'generated session-log.html must not embed external URLs');
@@ -1138,4 +1139,139 @@ test('redact strips ANSI escape sequences before matching secrets, paykeys, auth
   assert.equal(redact(`\x1b[1m${jwt}\x1b[0m`), '[redacted]');
   assert.equal(redact('\x1b[1mAPI_KEY\x1b[0m=\x1b[36mansiNamedSecret99\x1b[0m'), 'API_KEY=[redacted]');
   assert.equal(redact('\x1b[31m123-45-6789\x1b[0m'), '[redacted]');
+});
+
+test('code renderer: terminal frames, titled code frames, diff lines, copy script, and omission of script without code blocks', async () => {
+  const noBlocksRepo = recorded(assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: 'Plain reply without code.' }));
+  const noBlocksHtml = await page(noBlocksRepo);
+  assert.ok(!noBlocksHtml.includes('<script>'), 'copy script should not be emitted when page has no code blocks');
+
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test -- --watch' } }),
+    result('b1', 'ok 1'),
+    assistant('2026-10-03T10:00:03.100Z', { type: 'tool_use', name: 'Write', input: { file_path: 'src/charge.ts', content: 'export const amount=/* multi\nline */42;\n' } }),
+    assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', name: 'Edit', input: { file_path: 'src/charge.ts', old_string: 'const amount = 42;\n/* obsolete', new_string: 'const amount = 100;' } }),
+    assistant('2026-10-03T10:00:03.300Z', { type: 'text', text: '```diff\n@@ -1,2 +1,2 @@\n-old line\n+new line\n context\n```' }),
+  ].join('\n'));
+  const html = await page(repo);
+
+  assert.match(html, /<div class="code-block" data-frame="terminal"><figure class="code-frame frame-terminal">[\s\S]*?<span class="code-dots" aria-hidden="true">[\s\S]*?<pre data-language="shellsession"><code><span class="code-line"><span class="tok-prompt">\$<\/span>/);
+  assert.match(html, /<div class="code-block" data-frame="code"><figure class="code-frame frame-code"><figcaption class="code-header"><span class="frame-title">src\/charge\.ts<\/span><button type="button" class="copy-btn"/);
+  assert.match(html, /<div class="code-block" data-frame="none"><figure class="code-frame frame-none"><button type="button" class="copy-btn"/);
+  assert.ok(html.includes('<span class="tok-cmt">line */</span>'), 'a comment after an operator continues onto the next line');
+
+  // Edit diff highlights both diff markers and underlying TypeScript tokens.
+  const editDiff = /<figcaption class="code-header"><span class="frame-title">src\/charge\.ts<\/span>[\s\S]*?<pre data-language="diff"><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1] ?? '';
+  assert.ok(editDiff.includes('<span class="code-line diff-del"><span class="tok-diff-del">-</span> <span class="tok-kw">const</span>'), editDiff);
+  assert.ok(editDiff.includes('<span class="code-line diff-add"><span class="tok-diff-add">+</span> <span class="tok-kw">const</span>'), editDiff);
+
+  // Unified diff fence styles hunk headers, removals, and additions distinctly.
+  assert.ok(html.includes('<span class="code-line diff-hunk"><span class="tok-diff-hunk">@@ -1,2 +1,2 @@</span></span>'));
+  assert.ok(html.includes('<span class="code-line diff-del"><span class="tok-diff-del">-</span>old line</span>'));
+  assert.ok(html.includes('<span class="code-line diff-add"><span class="tok-diff-add">+</span>new line</span>'));
+
+  // Each code frame offers a copy button.
+  assert.equal(html.match(/class="copy-btn"/g)?.length, 4);
+});
+
+test('copy button copies all lines and restores its label with either clipboard API', async () => {
+  const code = 'first line\n\n  last line';
+  const html = await page(recorded(assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: `\`\`\`txt\n${code}\n\`\`\`` })));
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+  assert.ok(script);
+  const lines = [...html.matchAll(/<span class="code-line">([^<]*)<\/span>/g)].map((m) => ({ textContent: m[1] }));
+  const pre = { querySelectorAll: (s: string) => s === '.code-line' ? lines : [] };
+  const frame = { querySelector: (s: string) => s === 'pre' ? pre : null };
+
+  for (const api of ['clipboard', 'execCommand']) {
+    let copied: string | undefined;
+    let selection: string | undefined;
+    let click!: (event: { target: unknown }) => void;
+    let reset!: () => void;
+    const button = { textContent: 'Copy', dataset: {}, closest: (s: string) => s === '.code-frame' ? frame : null };
+    const target = { closest: (s: string) => s === '.copy-btn' ? button : null };
+    const document = {
+      addEventListener: (type: string, listener: typeof click) => { if (type === 'click') click = listener; },
+      body: { appendChild() {}, removeChild() {} },
+      createElement: (tag: string) => {
+        assert.equal(tag, 'textarea');
+        return { value: '', style: {}, setAttribute() {}, select() { selection = this.value; } };
+      },
+      execCommand: (cmd: string) => {
+        if (api !== 'execCommand' || cmd !== 'copy') return false;
+        copied = selection;
+        return true;
+      },
+    };
+    const clipboard = api === 'clipboard' ? { writeText: async (text: string) => { copied = text; } } : undefined;
+    runInNewContext(script, {
+      document, navigator: { clipboard },
+      setTimeout: (callback: () => void) => { reset = callback; }, clearTimeout() {},
+    });
+    click({ target });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(copied, code, api);
+    assert.equal(button.textContent, 'Copied', api);
+    reset();
+    assert.equal(button.textContent, 'Copy', api);
+  }
+});
+
+test('code renderer: hostile HTML in code, titles, and languages is escaped and secrets inside blocks stay redacted', async () => {
+  const secret = ['sk', 'live', '51HostileCodeSecret0099'].join('_');
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', {
+      type: 'tool_use',
+      name: 'Write',
+      input: {
+        file_path: 'src/" onclick="alert(1)`<img onerror=alert(1)>.html',
+        content: `</script><script>alert(1)</script>\n</pre><img src=x onerror=alert(1)>\nconst k = "${secret}";\n`,
+      },
+    }),
+    assistant('2026-10-03T10:00:03.100Z', {
+      type: 'tool_use',
+      name: 'Edit',
+      input: {
+        file_path: 'src/<b>evil</b>.ts',
+        old_string: '</pre><script>bad()</script>',
+        new_string: `const key = "${secret}"; // </script>`,
+      },
+    }),
+    assistant('2026-10-03T10:00:03.200Z', {
+      type: 'text',
+      text: '```ts"onload="x\nconst x = "</script><img src=x onerror=alert(1)>";\n```',
+    }),
+  ].join('\n'));
+  const html = await page(repo);
+  assert.ok(!html.includes(secret), 'secret leaked inside hostile code block');
+  assert.ok(!html.includes('<script>alert(1)</script>'), 'unescaped script tag injected');
+  assert.ok(!html.includes('<script>bad()</script>'), 'unescaped script tag injected in diff');
+  assert.ok(!html.includes('<img src=x onerror=alert(1)>'), 'unescaped img tag injected');
+  assert.ok(!html.includes('<img onerror=alert(1)>'), 'unescaped img tag injected in title');
+  assert.ok(!html.includes('onclick="alert(1)'), 'unescaped attribute breakout in title');
+  assert.ok(!html.includes('<b>evil</b>'), 'unescaped HTML tag in title');
+  assert.equal(html.match(/<script>/g)?.length, 1, 'only the single inline copy script tag may exist');
+  assert.equal(html.match(/<\/script>/g)?.length, 1, 'only the single closing script tag may exist');
+});
+
+test('code renderer: large session log with hundreds of blocks renders cleanly and rapidly', async () => {
+  const entries: string[] = [];
+  for (let i = 0; i < 250; i++) {
+    const ts = `2026-10-03T10:00:${String(Math.floor(i / 10)).padStart(2, '0')}.${String((i % 10) * 100).padStart(3, '0')}Z`;
+    const id = `call-${i}`;
+    if (i % 3 === 0) {
+      entries.push(assistant(ts, { type: 'tool_use', id, name: 'Bash', input: { command: `echo "step ${i}" && node -e "console.log(${i})"` } }));
+      entries.push(result(id, `step ${i}\n${'x'.repeat(250)}`));
+    } else if (i % 3 === 1) {
+      entries.push(assistant(ts, { type: 'tool_use', name: 'Edit', input: { file_path: `src/mod-${i}.ts`, old_string: `export const v = ${i};`, new_string: `export const v = ${i + 1}; // updated` } }));
+    } else {
+      entries.push(assistant(ts, { type: 'tool_use', name: 'Write', input: { file_path: `src/data-${i}.json`, content: JSON.stringify({ id: i, items: Array.from({ length: 15 }, (_, j) => ({ idx: j, ok: true })) }, null, 2) } }));
+    }
+  }
+  const repo = recorded(entries.join('\n'));
+  const started = performance.now();
+  const html = await page(repo);
+  const elapsed = performance.now() - started;
+  assert.equal(html.match(/<div class="code-block"/g)?.length, 250);
+  assert.ok(elapsed < 5000, `rendering 250 blocks took ${Math.round(elapsed)} ms`);
 });
