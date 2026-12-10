@@ -1,12 +1,12 @@
 // Client inspection reads a client's stdout only: a harmless warning on stderr (Codex prints one when CODEX_HOME is
 // under a temporary directory) must not change what the Wizard reports.
 import assert from 'node:assert/strict';
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { inspectClient, mcpAddPlan } from '../src/clients.ts';
+import { API_MCP_URL, inspectClient, installPlan, mcpAddPlan } from '../src/clients.ts';
 import { loadLocalBundle } from '../src/bundle.ts';
-import { SKILLS_SOURCE, tempDir } from './helpers.ts';
+import { SKILLS_SOURCE, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const WARNING = 'WARNING: Refusing to create helper binaries under temporary dir "/tmp/x" (codex_home: /tmp/x/codex-home)';
 
@@ -25,13 +25,106 @@ test('Codex: a stderr warning does not hide the installed plugin or the API MCP'
     'login status': 'Logged in using ChatGPT',
     'plugin list --json': JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: '0.1.0' }] }),
     'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: '/m' }] }),
-    'mcp list --json': JSON.stringify([{ name: 'straddle-api', transport: { bearer_token_env_var: 'STRADDLE_API_KEY' } }]),
+    'mcp list --json': JSON.stringify([{ name: 'straddle-api', transport: { url: API_MCP_URL, bearer_token_env_var: 'STRADDLE_API_KEY' } }]),
   });
   const state = inspectClient('codex', env);
   assert.equal(state.version, '0.156.1');
   assert.deepEqual(state.plugin, { state: 'installed', version: '0.1.0', verified: false });
   assert.equal(state.marketplacePath, '/m');
   assert.equal(state.apiMcp, 'straddle-api reads STRADDLE_API_KEY (codex mcp)');
+});
+
+for (const legacy of [false, true]) {
+  const mode = legacy ? 'STRADDLE_API_KEY' : 'OAuth';
+  test(`Claude and Cursor report ${mode} from the installed copy, not the selected bundle`, () => {
+    const dir = tempDir('installed-plugin');
+    writeFiles(dir, {
+      'mcp.json': JSON.stringify({ mcpServers: { 'straddle-api': { url: API_MCP_URL, ...(legacy ? { headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' } } : {}) } } }),
+      '.cursor-plugin/plugin.json': JSON.stringify({ name: 'straddle', mcpServers: './mcp.json' }),
+    });
+    const selected = loadLocalBundle(SKILLS_SOURCE);
+    assert.ok(selected.ok);
+    const claude = fakeClient('claude', {
+      '--version': '2.1.0',
+      'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', installPath: dir }]),
+    });
+    const cursor = fakeClient('cursor-agent', { '--version': '1.0.0' });
+    const plugins = join(cursor.HOME, '.cursor', 'plugins', 'local');
+    mkdirSync(plugins, { recursive: true });
+    symlinkSync(dir, join(plugins, 'straddle'));
+    for (const [name, env] of [['claude', claude], ['cursor', cursor]] as const) {
+      const status = inspectClient(name, env, selected.bundle).apiMcp;
+      assert.ok(status.includes(mode), status);
+      assert.ok(!status.includes(legacy ? 'OAuth' : 'STRADDLE_API_KEY'), status);
+    }
+  });
+}
+
+test('Codex does not report OAuth for a foreign target, disabled server, or Authorization header', () => {
+  for (const [transport, enabled, expected] of [
+    [{ url: 'https://example.invalid/mcp' }, true, /non-Straddle|example\.invalid/],
+    [{ url: API_MCP_URL }, false, /disabled/],
+    [{ url: API_MCP_URL, http_headers: { authorization: 'private-header-value' } }, true, /header/i],
+  ] as const) {
+    const env = fakeClient('codex', {
+      '--version': '0.156.1',
+      'mcp list --json': JSON.stringify([{ name: 'straddle-api', enabled, transport }]),
+    });
+    const status = inspectClient('codex', env).apiMcp;
+    assert.match(status, expected);
+    assert.doesNotMatch(status, /OAuth|private-header-value/);
+  }
+});
+
+test('standalone Codex registration shows the native OAuth sign-in prompt', async () => {
+  const env = fakeClient('codex', {
+    '--version': '0.156.1',
+    'mcp add straddle-api --url https://mcp.straddle.com/mcp': 'Open the authorization URL printed by Codex',
+    'mcp add straddle-docs --url https://mcp.straddle.com/docs': 'Registered docs',
+  });
+  const result = await runWizard(['mcp', 'add', '--client', 'codex', '--yes'], { cwd: nextRepo(), env });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Open the authorization URL printed by Codex/);
+});
+
+test('Codex: keyless OAuth registration is recognized without requiring bearer_token_env_var, and plans omit bearer flags', () => {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+  const envWithPlugin = fakeClient('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in using ChatGPT',
+    'plugin list --json': JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: '0.1.0' }] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: '/m' }] }),
+    'mcp list --json': JSON.stringify([{ name: 'straddle-api', transport: { url: 'https://mcp.straddle.com/mcp', bearer_token_env_var: null } }]),
+  });
+  const withPlugin = inspectClient('codex', envWithPlugin);
+  assert.equal(withPlugin.apiMcp, 'straddle-api uses OAuth (codex mcp)');
+  assert.equal(mcpAddPlan(withPlugin).kind, 'nothing');
+
+  const envNoPlugin = fakeClient('codex', {
+    '--version': 'codex-cli 0.156.1',
+    'login status': 'Logged in using ChatGPT',
+    'plugin list --json': JSON.stringify({ installed: [] }),
+    'plugin marketplace list --json': JSON.stringify({ marketplaces: [] }),
+    'mcp list --json': JSON.stringify([]),
+  });
+  const noPlugin = inspectClient('codex', envNoPlugin);
+  const install = installPlan(noPlugin, check.bundle);
+  assert.equal(install.kind, 'commands');
+  if (install.kind === 'commands') {
+    assert.deepEqual(install.commands.map((c) => [c.bin, ...c.args]), [
+      ['codex', 'plugin', 'marketplace', 'add', check.bundle.path],
+      ['codex', 'plugin', 'add', 'straddle@straddle'],
+    ]);
+  }
+  const add = mcpAddPlan(noPlugin);
+  assert.equal(add.kind, 'commands');
+  if (add.kind === 'commands') {
+    assert.deepEqual(add.commands.map((c) => [c.bin, ...c.args]), [
+      ['codex', 'mcp', 'add', 'straddle-api', '--url', 'https://mcp.straddle.com/mcp'],
+      ['codex', 'mcp', 'add', 'straddle-docs', '--url', 'https://mcp.straddle.com/docs'],
+    ]);
+  }
 });
 
 test('Claude Code: a stderr warning does not hide login, the installed plugin or its marketplace', () => {

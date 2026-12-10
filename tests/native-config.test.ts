@@ -22,20 +22,28 @@ function scratchEnv(dir: string | null) {
   return { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'claude'), CODEX_HOME: join(home, 'codex'), PATH: [dir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') };
 }
 
-test('Codex: install, MCP credential route and removal keep unrelated servers', { skip: !codexDir }, async () => {
+test('Codex: install, plugin MCP registration, client-level MCP removal, and plugin removal keep unrelated servers', { skip: !codexDir }, async () => {
   const env = scratchEnv(codexDir);
   const repo = nextRepo();
+  const codexManifest = JSON.parse(readFileSync(join(SKILLS_SOURCE, '.codex-plugin', 'plugin.json'), 'utf8'));
+  const expectedBearer = codexManifest.mcpServers['straddle-api'].bearer_token_env_var ?? null;
   execFileSync('codex', ['mcp', 'add', 'unrelated', '--url', 'https://example.invalid/mcp'], { env: { ...process.env, ...env } });
 
   const install = await runWizard(['install', '--client', 'codex', '--yes'], { cwd: repo, env });
   const listed = JSON.parse(execFileSync('codex', ['mcp', 'list', '--json'], { env: { ...process.env, ...env }, encoding: 'utf8' }));
   const remove = await runWizard(['remove', '--client', 'codex', '--yes'], { cwd: repo, env });
+  // Seed a legacy client-level straddle-api server to verify `wizard mcp remove` cleans it up while preserving unrelated.
+  execFileSync('codex', ['mcp', 'add', 'straddle-api', '--url', 'https://mcp.straddle.com/mcp', '--bearer-token-env-var', 'STRADDLE_API_KEY'], { env: { ...process.env, ...env } });
   const mcpRemove = await runWizard(['mcp', 'remove', '--client', 'codex', '--yes'], { cwd: repo, env });
   const config = readFileSync(join(env.CODEX_HOME, 'config.toml'), 'utf8');
 
   assert.equal(install.code, 0, install.stdout + install.stderr);
+  assert.match(install.stdout, expectedBearer ? /straddle-api reads STRADDLE_API_KEY/ : /straddle-api uses OAuth/);
   const api = listed.find((s: { name: string }) => s.name === 'straddle-api');
-  assert.equal(api.transport.bearer_token_env_var, 'STRADDLE_API_KEY');
+  const docs = listed.find((s: { name: string }) => s.name === 'straddle-docs');
+  assert.equal(api?.transport?.url, 'https://mcp.straddle.com/mcp');
+  assert.equal(api?.transport?.bearer_token_env_var ?? null, expectedBearer);
+  assert.equal(docs?.transport?.url, 'https://mcp.straddle.com/docs');
   assert.equal(remove.code, 0, remove.stdout);
   assert.equal(mcpRemove.code, 0, mcpRemove.stdout);
   assert.match(config, /\[mcp_servers\.unrelated\]/);

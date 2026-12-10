@@ -8,7 +8,7 @@ import {
   releaseCommits, releaseDir, releaseNotes, releasesSince, type Bundle, type BundleCheck, type EditedCopy, type KeptEdits, type Release,
 } from './bundle.ts';
 import {
-  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, EVENT_SURFACE_NOTE, codexMcpOff, displayCommand, inspectClient, installPlan, launchCommand, manualHandoff, reviewCommand, reviewSettings, runCommands, updatePlan,
+  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, EVENT_SURFACE_NOTE, codexMcpOff, displayCommand, inspectClient, installPlan, launchCommand, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
@@ -475,11 +475,11 @@ function printReadiness(io: Prompter, receipt: Receipt, bundle: Bundle, client: 
       : pluginState === 'missing' ? 'not installed' : "unverified (I can't inspect this client)";
   if (receipt.pluginLoad === 'session' && client.name === 'cursor') {
     row(io, 'Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Cursor install: ${installed})`);
-    row(io, 'API MCP', 'declared by that plugin, which Cursor names plugin-<bundle folder>-straddle-api; cursor-agent sends STRADDLE_API_KEY from your shell');
+    row(io, 'API MCP', `declared by that plugin, which Cursor names plugin-<bundle folder>-straddle-api; ${pluginApiAuth(bundle.path, 'cursor')}`);
     row(io, 'Session settings', "yours: I start cursor-agent with your own approval mode, sandbox and workspace trust, and don't change them.");
   } else if (receipt.pluginLoad === 'session') {
     row(io, 'Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Claude Code install: ${installed})`);
-    row(io, 'API MCP', 'declared by that plugin; Claude Code sends STRADDLE_API_KEY from its session environment: your shell, or your Claude Code settings `env` if it sets the key');
+    row(io, 'API MCP', `declared by that plugin; ${pluginApiAuth(bundle.path, 'claude')}`);
     row(io, 'Session settings', "yours: I start Claude Code with your own settings, including your permission mode and any `env` values, and don't change them. My session settings add the checklist status line, which replaces yours for this session, progress hooks and the pre-plan edit hook.");
   } else {
     row(io, 'Straddle plugin', installed);
