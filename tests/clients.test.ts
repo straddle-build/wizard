@@ -73,7 +73,7 @@ test('Cursor: login from `cursor-agent status`, a local plugin copy checked agai
   mkdirSync(join(cursor, 'plugins', 'local'), { recursive: true });
   symlinkSync(SKILLS_SOURCE, join(cursor, 'plugins', 'local', 'straddle'));
   const userConfig = join(fake.env.HOME!, 'cursor-mcp.json');
-  writeFileSync(userConfig, JSON.stringify({ mcpServers: { 'straddle-api-old': {}, 'plugin-straddle-straddle-api': {} } }));
+  writeFileSync(userConfig, JSON.stringify({ mcpServers: { 'straddle-api-old': {}, 'plugin-straddle-straddle-api': { url: 'https://mcp.straddle.com/mcp' } } }));
   symlinkSync(userConfig, join(cursor, 'mcp.json'));
   const state = inspectClient('cursor', fake.env, check.bundle);
   assert.equal(state.version, '2026.09.28-64d2043');

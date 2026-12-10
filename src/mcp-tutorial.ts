@@ -121,14 +121,14 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
   const trimmedKey = rawKey.trim();
   const authMode: McpAuthMode = trimmedKey.length > 0 ? 'bearer' : 'oauth';
 
-  if (rawKey.length > 0 && (trimmedKey.length === 0 || rawKey !== trimmedKey || /[\r\n\0]/.test(rawKey))) {
+  if (/[^\x21-\x7E]/.test(rawKey)) {
     return {
       ok: false,
       failure: fail(
         'unverified',
         authMode,
-        'STRADDLE_API_KEY contains empty, leading/trailing whitespace, or control characters.',
-        ['Re-export a clean Sandbox STRADDLE_API_KEY without extra whitespace or newlines, or unset it for keyless OAuth.'],
+        'STRADDLE_API_KEY contains whitespace, a control character, or a non-ASCII character.',
+        ['Re-export a clean Sandbox STRADDLE_API_KEY, or unset it for keyless OAuth.'],
       ),
     };
   }
@@ -459,11 +459,13 @@ function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpA
   if (structured && fromContent) {
     const sEnv = text(structured.environment)?.trim().toLowerCase() ?? '';
     const cEnv = text(fromContent.environment)?.trim().toLowerCase() ?? '';
-    if (sEnv !== cEnv) {
+    const sPolicy = text(structured.policy)?.trim().toLowerCase();
+    const cPolicy = text(fromContent.policy)?.trim().toLowerCase();
+    if (sEnv !== cEnv || sPolicy !== cPolicy) {
       return fail(
         'unverified',
         authMode,
-        'straddle_get_account_context returned conflicting environment values.',
+        'straddle_get_account_context returned conflicting environment or policy values.',
         ['Refusing unverified MCP response; retry `wizard mcp tutorial`.'],
       );
     }

@@ -132,6 +132,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     const missingKey = JSON.parse(missingKeyRes.stdout) as DoctorReport;
     assert.equal(missingKey.cli.auth, 'missing_credentials');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
+    assert.match(missingKey.hints.join('\n'), /`straddle auth setup`/);
 
     const plainMissing = await runWizard(['doctor'], {
       cwd: repo,
@@ -189,6 +190,7 @@ test('wizard doctor and wizard mcp tutorial enforce exact options and positional
     { args: ['doctor', '--client', 'claude'], pattern: /--client.*not supported.*wizard doctor/ },
     { args: ['doctor', '--mode', 'auto'], pattern: /--mode.*not supported.*wizard doctor/ },
     { args: ['doctor', '--dir', repo], pattern: /--dir.*not supported.*wizard doctor/ },
+    { args: ['doctor', '--bundle', repo], pattern: /--bundle.*not supported.*wizard doctor/ },
     { args: ['doctor', '--yes'], pattern: /--yes.*not supported.*wizard doctor/ },
     { args: ['doctor', '--exclude', 'secret/**'], pattern: /--exclude.*not supported.*wizard doctor/ },
     { args: ['doctor', '--dry-run'], pattern: /--dry-run.*only supported/ },

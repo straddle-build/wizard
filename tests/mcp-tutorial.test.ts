@@ -347,6 +347,8 @@ test('refuses production credentials and invalid config before sending any netwo
     { name: 'whitespace-padded key', env: { STRADDLE_API_KEY: ' sk_test_padded_1234 ' }, expectedCode: 'unverified' },
     { name: 'newline key', env: { STRADDLE_API_KEY: 'sk_test_newline_1234\n' }, expectedCode: 'unverified' },
     { name: 'whitespace-only key', env: { STRADDLE_API_KEY: '   ' }, expectedCode: 'unverified' },
+    { name: 'internal control character', env: { STRADDLE_API_KEY: 'sk_test_part\tpart' }, expectedCode: 'unverified' },
+    { name: 'non-ASCII character', env: { STRADDLE_API_KEY: 'sk_test_part\u2603' }, expectedCode: 'unverified' },
   ];
 
   for (const tc of cases) {
@@ -405,6 +407,14 @@ test('refuses production and unverified straddle_get_account_context responses e
       },
       expectedCode: 'unverified',
     },
+    ...['text', 'structured'].map((source) => ({
+      name: `Production policy only in ${source} content`,
+      toolResult: {
+        structuredContent: { ...SANDBOX_CONTEXT, policy: source === 'structured' ? 'production-read-only' : 'sandbox-read-write' },
+        content: [{ type: 'text', text: JSON.stringify({ ...SANDBOX_CONTEXT, policy: source === 'text' ? 'production-read-only' : 'sandbox-read-write' }) }],
+      },
+      expectedCode: 'unverified',
+    })),
     {
       name: 'tool isError true even with sandbox JSON in text',
       toolResult: {

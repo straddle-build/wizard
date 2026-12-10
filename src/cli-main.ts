@@ -522,10 +522,11 @@ async function main(): Promise<number> {
       ['--dir', values.dir !== undefined],
       ['--client', values.client !== undefined],
       ['--mode', values.mode !== undefined],
+      ['--bundle', values.bundle !== undefined],
       ['--exclude', (values.exclude?.length ?? 0) > 0],
       ['--yes', Boolean(values.yes)],
     ]);
-    return runDoctorCommand({ env, bundlePath, json: Boolean(values.json) });
+    return runDoctorCommand({ env, json: Boolean(values.json) });
   }
   if (isMcpTutorial) {
     rejectOptions('wizard mcp tutorial', [

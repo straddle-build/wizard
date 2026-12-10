@@ -421,6 +421,20 @@ test('client installation vs MCP registration stay distinct across installed-unr
   assert.equal(misconfigured.clients.items.find((item) => item.name === 'vscode')?.mcp, 'foreign');
   assert.equal(misconfigured.clients.items.find((item) => item.name === 'opencode')?.mcp, 'unverified');
   assert.ok(!out.text().includes('foreign-mcp.example'), 'JSON leaked foreign URL');
+
+  const cursorEnv = isolatedEnv();
+  const cursorHome = join(cursorEnv.HOME!, '.cursor');
+  for (const [config, expected] of [
+    [JSON.stringify({ mcpServers: { 'straddle-api': { url: 'https://mcp.straddle.com/mcp' } } }), 'registered'],
+    [JSON.stringify({ mcpServers: { 'straddle-api': { url: 'https://foreign-mcp.example/mcp' } } }), 'foreign'],
+    ['{', 'unverified'],
+  ] as const) {
+    writeFiles(cursorHome, { 'mcp.json': config });
+    const cursor = runDoctor({ cli: okCli, env: cursorEnv }).clients;
+    assert.equal(cursor.items.find((item) => item.name === 'cursor')?.mcp, expected);
+    assert.equal(cursor.mcpRegistered.includes('cursor'), expected === 'registered');
+    if (expected !== 'registered') assert.equal(cursor.status, 'fail');
+  }
 });
 
 test('runDoctorCommand output is deterministic in both JSON and plain formats', () => {

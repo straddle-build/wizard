@@ -263,11 +263,11 @@ function readRegularUtf8NoFollow(path: string): { kind: 'missing' } | { kind: 'o
   }
 }
 
-function readMcpJson(path: string): unknown {
+function readMcpJson(path: string, missing?: unknown): unknown {
   try {
     return statSync(path).isFile() ? parseJson(readFileSync(path, 'utf8')) : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? missing : undefined;
   }
 }
 
@@ -521,20 +521,37 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
   const loggedIn = version === null ? null : cursorLoggedIn(env);
   const home = join(env.HOME || homedir(), '.cursor');
   const manifest = (dir: string) => readMcpJson(join(dir, '.cursor-plugin', 'plugin.json'));
-  const apiEntry = (servers: unknown, dir: string) => {
-    const map = typeof servers === 'string' ? field(readMcpJson(join(dir, servers)), 'mcpServers') : servers;
-    return isPlainObject(map) ? Object.entries(map).find(([name]) => isStraddleServer(name, 'straddle-api')) : undefined;
+  const servers: Record<StraddleMcpName, McpServerOwnership> = {
+    'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' },
   };
+  const config = readMcpJson(join(home, 'mcp.json'), {});
+  let unreadable = !isPlainObject(config);
+  let apiMcp: string | undefined;
+  const inspectServers = (entries: unknown, pluginDir?: string) => {
+    if (entries === undefined) return;
+    const map = typeof entries === 'string'
+      ? field(readMcpJson(join(pluginDir ?? home, entries)), 'mcpServers')
+      : entries;
+    if (!isPlainObject(map)) {
+      unreadable = true;
+      return;
+    }
+    for (const [name, entry] of Object.entries(map)) {
+      const server = STRADDLE_MCP_NAMES.find((candidate) => isStraddleServer(name, candidate));
+      if (!server || servers[server].state === 'foreign') continue;
+      const ownership = classifyMcpEntry(server, entry);
+      servers[server] = ownership;
+      if (server !== 'straddle-api') continue;
+      if (ownership.state === 'foreign') apiMcp = 'straddle-api is not configured with the Straddle URL';
+      else apiMcp ??= pluginDir
+        ? `declared by the Straddle plugin in ${pluginDir}, which Cursor names plugin-${basename(pluginDir)}-${name}; ${apiAuthDescription(entry)}`
+        : `${name} in ~/.cursor/mcp.json`;
+    }
+  };
+  inspectServers(field(config, 'mcpServers'));
   const local = join(home, 'plugins', 'local');
   const copies = (existsSync(local) ? readdirSync(local) : []).map((d) => join(local, d)).filter((d) => field(manifest(d), 'name') === 'straddle');
-  const configured = apiEntry(field(readMcpJson(join(home, 'mcp.json')), 'mcpServers'), home);
-  let declaration: string | undefined;
-  for (const dir of copies) {
-    const api = apiEntry(field(manifest(dir), 'mcpServers'), dir);
-    if (!api) continue;
-    declaration = `declared by the Straddle plugin in ${dir}, which Cursor names plugin-${basename(dir)}-${api[0]}; ${apiAuthDescription(api[1])}`;
-    break;
-  }
+  for (const dir of copies) inspectServers(field(manifest(dir), 'mcpServers'), dir);
   return {
     name: 'cursor',
     label: CLIENT_LABEL.cursor,
@@ -545,10 +562,9 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
       : { state: 'unverified', version: null, verified: false },
     marketplacePath: null,
     marketplace: { state: 'unverified' },
-    mcpServers: { state: 'unverified', reason: 'Cursor MCP servers are managed manually' },
-    apiMcp: configured
-      ? `${configured[0]} in ~/.cursor/mcp.json`
-      : declaration ?? 'not detected: no straddle-api in ~/.cursor/mcp.json or a local Straddle plugin (I can\'t see team-marketplace installs)',
+    mcpServers: unreadable ? { state: 'unverified', reason: 'could not read Cursor MCP configuration' } : { state: 'known', servers },
+    apiMcp: unreadable ? 'unverified: could not read Cursor MCP configuration'
+      : apiMcp ?? 'not detected: no straddle-api in ~/.cursor/mcp.json or a local Straddle plugin (I can\'t see team-marketplace installs)',
   };
 }
 

@@ -13,7 +13,6 @@ import {
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { safeSubprocessEnv } from './exec-path.ts';
-import { findBundle } from './journey.ts';
 import { field, parseJson, text } from './json.ts';
 import { bundledCli, type StraddleCli } from './straddle-cli.ts';
 import { WIZARD_VERSION } from './version.ts';
@@ -23,6 +22,7 @@ const MIN_NODE_MINOR = 18;
 const MIN_NODE_REQUIREMENT = '>=22.18';
 const CLI_DOCTOR_TIMEOUT_MS = 20_000;
 const MAX_CLI_OUTPUT_BYTES = 1_048_576;
+const MISSING_KEY_HINT = 'Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell. For instructions on obtaining a key, run `straddle auth setup`.';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
@@ -82,7 +82,6 @@ export interface DoctorReport {
 
 export interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
-  bundlePath?: string;
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   cli?: StraddleCli;
@@ -157,7 +156,7 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
       'Reinstall @straddlecom/wizard with `--include=optional` (and without `--omit=optional`) to restore the bundled Straddle CLI.',
     ];
     if (shellConfig.key === 'missing') {
-      hints.push('Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell, or run `straddle auth login`.');
+      hints.push(MISSING_KEY_HINT);
     }
     return {
       cli: { status: 'fail', bundled: false, version: null, auth: 'unavailable', environmentConflict: false, capabilities: null },
@@ -241,14 +240,14 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
     auth = 'offline';
     hints.push('Straddle API is unreachable (offline). Check network connectivity, DNS, proxy settings, and `STRADDLE_BASE_URL`.');
     if (!authConfigured) {
-      hints.push('Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell, or run `straddle auth login`.');
+      hints.push(MISSING_KEY_HINT);
     }
   } else if (apiLower.startsWith('blocked by')) {
     auth = 'blocked';
     hints.push('A network interstitial blocked the Straddle API probe. Try another network or wait for IP rate limits to clear.');
   } else if (!authConfigured) {
     auth = 'missing_credentials';
-    hints.push('Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell, or run `straddle auth login`.');
+    hints.push(MISSING_KEY_HINT);
   } else if (verificationStatus === 'valid') {
     auth = 'verified';
   } else if (verificationStatus === 'wrong_environment') {
@@ -289,17 +288,12 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
 }
 
 function classifyAgentMcp(state: ClientState): DoctorMcpState {
-  if (state.name === 'cursor') {
-    if (state.apiMcp.endsWith(' in ~/.cursor/mcp.json') || state.apiMcp.startsWith('declared by the Straddle plugin')) {
-      return 'registered';
-    }
-    return 'missing';
-  }
-  if (state.version === null) return 'missing';
+  if (state.name !== 'cursor' && state.version === null) return 'missing';
   if (state.mcpServers.state === 'unverified') return 'unverified';
   const api = state.mcpServers.servers['straddle-api'];
   const docs = state.mcpServers.servers['straddle-docs'];
   if (api.state === 'foreign' || docs.state === 'foreign') return 'foreign';
+  if (state.name === 'cursor') return api.state === 'owned' ? 'registered' : 'missing';
   if (state.name === 'codex' && api.state === 'owned') {
     return state.apiMcp.includes('is disabled') ? 'disabled' : 'registered';
   }
@@ -319,15 +313,11 @@ function classifyExtraMcp(state: ExtraMcpClientState): DoctorMcpState {
 
 function checkClients(
   env: NodeJS.ProcessEnv,
-  bundlePath: string | undefined,
   platform: NodeJS.Platform,
 ): { clients: DoctorReport['clients']; hints: string[] } {
-  const localBundle = findBundle({ override: bundlePath, env });
-  const bundle = localBundle.ok ? localBundle.bundle : null;
-
   const items: DoctorClient[] = [
     ...CLIENT_NAMES.map((name): DoctorClient => {
-      const state = inspectClient(name, env, bundle);
+      const state = inspectClient(name, env);
       return {
         name: state.name,
         label: state.label,
@@ -420,7 +410,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const platform = options.platform ?? process.platform;
   const nodeResult = checkNode(options.nodeVersion ?? process.versions.node);
   const cliResult = checkCli(options.cli ?? bundledCli(), env);
-  const clientsResult = checkClients(env, options.bundlePath, platform);
+  const clientsResult = checkClients(env, platform);
   const status = worstStatus([nodeResult.node.status, cliResult.cli.status, clientsResult.clients.status]);
   return {
     wizard: WIZARD_VERSION,
