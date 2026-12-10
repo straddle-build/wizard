@@ -343,8 +343,9 @@ function detectToolFailure(toolName: string, raw: RawToolResult): ToolFailure | 
   const envelopeFailed = raw.isError === true || raw.status === 'failed' || raw.status === 'error';
   if (!envelopeFailed && raw.isError === false) return null;
 
-  const isShell = SHELL_TOOLS.has(toolName);
-  if (isShell && raw.source === 'codex') {
+  const reportsExitCode = SHELL_TOOLS.has(toolName)
+    || (raw.source === 'codex' && (toolName === 'apply_patch' || toolName === 'write_stdin'));
+  if (reportsExitCode && raw.source === 'codex') {
     const parsed = parsedJsonObject(raw);
     const code = field(field(parsed, 'metadata'), 'exit_code') ?? field(parsed, 'exit_code');
     if (typeof code === 'number' && Number.isInteger(code)) {
@@ -368,7 +369,7 @@ function detectToolFailure(toolName: string, raw: RawToolResult): ToolFailure | 
     if (/^MCP error\b/i.test(raw.text.trimStart())) return {};
   }
 
-  if (isShell) {
+  if (reportsExitCode) {
     const headerCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart());
     if (headerCode !== null && headerCode !== 0) return { exitCode: headerCode };
   }

@@ -953,6 +953,12 @@ test('failure badges: Codex non-zero exit_code, Exit code header, Process exited
     { timestamp: '2026-10-03T10:00:06.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-status', status: 'failed', output: 'connection refused' } },
     { timestamp: '2026-10-03T10:00:07.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__get-charge', arguments: '{}', call_id: 'c-charge' } },
     { timestamp: '2026-10-03T10:00:07.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-charge', output: '{"id":"chg_example","status":"failed"}' } },
+    { timestamp: '2026-10-03T10:00:08.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Delete File: missing.ts\n*** End Patch', call_id: 'patch-missing' } },
+    { timestamp: '2026-10-03T10:00:08.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'patch-missing', output: JSON.stringify({ output: 'File not found', metadata: { exit_code: 1 } }) } },
+    { timestamp: '2026-10-03T10:00:09.000Z', type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', arguments: '{"session_id":42,"chars":""}', call_id: 'poll' } },
+    { timestamp: '2026-10-03T10:00:09.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'poll', output: 'Process exited with code 1\nOutput:\nTests failed' } },
+    { timestamp: '2026-10-03T10:00:10.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Delete File: existing.ts\n*** End Patch', call_id: 'patch-ok' } },
+    { timestamp: '2026-10-03T10:00:10.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'patch-ok', output: JSON.stringify({ output: 'Success', metadata: { exit_code: 0 } }) } },
   ];
   saveSessions(repo, [{ client: 'codex', sessionId: id }]);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
@@ -966,7 +972,18 @@ test('failure badges: Codex non-zero exit_code, Exit code header, Process exited
   assert.match(html, /id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 127\)<\/span> \$ pytest<\/summary>/);
   assert.match(html, /id="failure-3"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 3\)<\/span> result<\/summary>/);
   assert.match(html, /id="failure-4"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
-  assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
+  const jumps = [...html.matchAll(/href="#(failure-\d+)">(.+?)<\/a>/g)].map(([, id, label]) => [id, shown(label!)]);
+  assert.deepEqual(jumps.slice(4), [
+    ['failure-5', 'FAILED (exit 1) apply_patch: *** Begin Patch *** Delete File: missing.ts *** End Patch'],
+    ['failure-6', 'FAILED (exit 1) write_stdin: session_id: 42 chars:'],
+  ]);
+  const rows = html.split('<div class="row tool').slice(1).filter((row) => /class="who">(apply_patch|write_stdin)</.test(row));
+  assert.deepEqual(rows.map((row) => [row.match(/^[^>]*id="([^"]+)"/)?.[1], shown(row.match(/<summary>(.*?)<\/summary>/)![1]!)]), [
+    ['failure-5', 'FAILED (exit 1) result'],
+    ['failure-6', 'FAILED (exit 1) result'],
+    [undefined, 'result'],
+  ]);
+  assert.equal(html.match(/id="failure-\d+"/g)?.length, 6);
 });
 
 test('MCP error results link to failed rows without exposing raw inputs in the jump labels', async () => {
