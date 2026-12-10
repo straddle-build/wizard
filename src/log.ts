@@ -16,8 +16,7 @@ import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
 // A tool call's highlighted view, as Northwind's integration log draws it (app/integration-log/code.ts).
-interface CodeBlock { code: string; language: string; meta?: string; props: { frame: 'terminal' | 'code' | 'none'; title?: string } }
-
+interface CodeBlock { code: string; language: string; diffLanguage?: string; props: { frame: 'terminal' | 'code' | 'none'; title?: string } }
 interface ToolFailure { exitCode?: number }
 
 // One line of the session, from events.jsonl or the client transcript, in time order.
@@ -269,7 +268,7 @@ function toolInput(input: unknown): string {
   return Object.entries(input).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : Array.isArray(v) && v.every((w) => typeof w === 'string') ? v.join(' ') : JSON.stringify(v)}`).join('\n');
 }
 
-// Shiki ids for the files the Wizard writes and edits; anything else renders as plain text.
+// Language ids for the files the Wizard writes and edits; anything else renders as plain text.
 const LANG: Record<string, string> = {
   ts: 'ts', tsx: 'tsx', mts: 'ts', cts: 'ts',
   js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js',
@@ -294,7 +293,7 @@ function toolBlock(name: string, input: unknown, result: string): CodeBlock | nu
   const lang = (Object.hasOwn(LANG, ext) ? LANG[ext] : undefined) ?? 'txt';
   const block: CodeBlock | null =
     name === 'Bash' || ((name === 'shell' || name === 'exec_command') && shellCommand) ? { code: `$ ${shellCommand}\n${result}`, language: 'shellsession', props: { frame: 'terminal' } }
-    : name === 'Edit' ? { code: `${s('old_string').replace(/^/gm, '- ')}\n${s('new_string').replace(/^/gm, '+ ')}`, language: 'diff', meta: `lang="${lang}"`, props: { frame: 'code', title: target } }
+    : name === 'Edit' ? { code: `${s('old_string').replace(/^/gm, '- ')}\n${s('new_string').replace(/^/gm, '+ ')}`, language: 'diff', diffLanguage: lang, props: { frame: 'code', title: target } }
     : name === 'Write' ? { code: s('content'), language: lang, props: { frame: 'code', title: target } }
     : result ? { code: result, language: /^\s*[[{]/.test(result) ? 'json' : 'txt', props: { frame: 'none' } }
     : null;
@@ -779,47 +778,177 @@ function renderRunSummary(summary: RunSummary): string {
 const row = (at: string, who: string, body: string, kind = '', id?: string) =>
   `<div class="row${kind}"${id ? ` id="${escape(id)}"` : ''}><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
 
-// Highlights every tool block with Expressive Code and Shiki's Ayu Mirage. Imported here, not at the top: every Wizard
-// command loads this module, and only `wizard log` should pay for the highlighter. Everything comes from installed
-// packages; the page carries its HTML, CSS and copy-button script inline.
-const plainBlock = (b: CodeBlock): string => `<pre class="code-fallback"><code>${escape(b.code)}</code></pre>`;
+// Lightweight zero-dependency syntax and diff highlighter styled with Ayu Mirage colors.
+// Renders synchronously one line at a time so `wizard log` needs no WASM/TextMate runtime and never holds
+// concurrent AST trees in memory across large transcripts.
+const escapeCode = (s: string): string =>
+  s.replace(/[&<>"]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&quot;'));
+const tok = (cls: string, text: string): string => `<span class="tok-${cls}">${escapeCode(text)}</span>`;
 
-async function highlight(blocks: readonly CodeBlock[]): Promise<{ html: string[]; styles: string; script: string }> {
-  if (!blocks.length) return { html: [], styles: '', script: '' };
-  try {
-    const { ExpressiveCode, loadShikiTheme } = await import('expressive-code');
-    const { toHtml } = await import('expressive-code/hast');
-    const ec = new ExpressiveCode({
-      themes: [await loadShikiTheme('ayu-mirage')],
-      frames: { extractFileNameFromCode: false },
-      defaultProps: { wrap: true },
-      styleOverrides: { codeFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', uiFontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', codeFontSize: '0.8rem', uiFontSize: '0.8rem' },
-      logger: { warn: () => {}, error: () => {} },
-    });
-    const done = await Promise.all(blocks.map(async (b) => {
-      try {
-        const rendered = await ec.render(b);
-        return { html: toHtml(rendered.renderedGroupAst), styles: [...rendered.styles] };
-      } catch {
-        return { html: plainBlock(b), styles: [] };
-      }
-    }));
-    const styles = new Set([await ec.getBaseStyles(), await ec.getThemeStyles(), ...done.flatMap((d) => d.styles)]);
-    return { html: done.map((d) => d.html), styles: [...styles].join(''), script: (await ec.getJsModules()).join('\n') };
-  } catch {
-    return { html: blocks.map(plainBlock), styles: '', script: '' };
+const KEYWORDS = new Set([
+  'and', 'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'create', 'def', 'default',
+  'defer', 'delete', 'do', 'drop', 'elif', 'else', 'end', 'enum', 'except', 'export', 'extends', 'fn', 'for', 'from',
+  'func', 'function', 'go', 'if', 'impl', 'implements', 'import', 'in', 'insert', 'interface', 'into', 'is', 'join',
+  'let', 'loop', 'match', 'mod', 'module', 'mut', 'namespace', 'new', 'not', 'of', 'on', 'or', 'order', 'package',
+  'pass', 'private', 'protected', 'pub', 'public', 'raise', 'readonly', 'record', 'require', 'return', 'select',
+  'set', 'static', 'struct', 'super', 'switch', 'table', 'then', 'this', 'throw', 'trait', 'try', 'type', 'typeof',
+  'update', 'use', 'using', 'values', 'var', 'void', 'where', 'while', 'with', 'yield',
+]);
+const LITERALS = new Set(['true', 'false', 'null', 'undefined', 'nil', 'none', 'nan', 'infinity']);
+const HASH_COMMENT_LANGS = new Set(['py', 'python', 'rb', 'ruby', 'sh', 'bash', 'shell', 'zsh', 'yaml', 'yml', 'toml', 'env', 'ini']);
+const SLASH_COMMENT_LANGS = new Set(['ts', 'typescript', 'tsx', 'js', 'javascript', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'go', 'golang', 'rs', 'rust', 'java', 'cs', 'csharp', 'c#', 'jsonc']);
+const HIGHLIGHTED_LANGS = new Set([...HASH_COMMENT_LANGS, ...SLASH_COMMENT_LANGS, 'json', 'sql', 'css', 'scss', 'html', 'xml', 'md', 'markdown']);
+const NUM_RE = /(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
+const IDENT_RE = /[A-Za-z_$][A-Za-z0-9_$]*/y;
+const OP_RE = /[=<>!+\-*/%&|^~?:]+/y;
+
+function scanStringEnd(line: string, start: number, quote: string): number {
+  for (let i = start + 1; i < line.length; i++) {
+    if (line[i] === '\\') { i++; continue; }
+    if (line[i] === quote) return i + 1;
   }
+  return line.length;
 }
 
-async function renderLog(log: SessionLog, repo: string): Promise<string> {
+function matchSticky(re: RegExp, line: string, index: number): string | null {
+  re.lastIndex = index;
+  return re.exec(line)?.[0] ?? null;
+}
+
+interface ScanState { inBlockComment: boolean }
+
+function tokenizeLine(line: string, lang: string, state: ScanState): string {
+  const normalized = lang.toLowerCase();
+  if (!HIGHLIGHTED_LANGS.has(normalized)) return escapeCode(line);
+  const allowSlash = SLASH_COMMENT_LANGS.has(normalized);
+  const allowBlock = allowSlash || normalized === 'css' || normalized === 'scss' || normalized === 'sql';
+  const allowHash = HASH_COMMENT_LANGS.has(normalized);
+  const isShell = normalized === 'sh' || normalized === 'bash' || normalized === 'shell' || normalized === 'zsh';
+  const isRust = normalized === 'rs' || normalized === 'rust';
+  const isJson = normalized === 'json' || normalized === 'jsonc';
+
+  let out = '';
+  let i = 0;
+  const n = line.length;
+  if (state.inBlockComment) {
+    const end = line.indexOf('*/');
+    if (end < 0) return tok('cmt', line);
+    out += tok('cmt', line.slice(0, end + 2));
+    state.inBlockComment = false;
+    i = end + 2;
+  }
+  while (i < n) {
+    const ch = line[i]!;
+    if (allowBlock && ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end < 0) { out += tok('cmt', line.slice(i)); state.inBlockComment = true; break; }
+      out += tok('cmt', line.slice(i, end + 2));
+      i = end + 2;
+      continue;
+    }
+    if ((allowSlash && ch === '/' && line[i + 1] === '/')
+      || (normalized === 'sql' && ch === '-' && line[i + 1] === '-')
+      || (allowHash && ch === '#' && (!isShell || i === 0 || /\s|[;|&(]/.test(line[i - 1]!)))) {
+      out += tok('cmt', line.slice(i));
+      break;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const isRustLifetime = isRust && ch === "'" && line[i + 1] !== '\\' && line[i + 2] !== "'";
+      if (!isRustLifetime) {
+        const end = scanStringEnd(line, i, ch);
+        let j = end;
+        while (isJson && j < n && (line[j] === ' ' || line[j] === '\t')) j++;
+        out += tok(isJson && line[j] === ':' ? 'prop' : 'str', line.slice(i, end));
+        i = end;
+        continue;
+      }
+    }
+    if (ch >= '0' && ch <= '9') {
+      const num = matchSticky(NUM_RE, line, i);
+      if (num) { out += tok('num', num); i += num.length; continue; }
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || ch === '$') {
+      const word = matchSticky(IDENT_RE, line, i);
+      if (word) {
+        const lower = word.toLowerCase();
+        let after = i + word.length;
+        while (after < n && (line[after] === ' ' || line[after] === '\t')) after++;
+        if (isShell && ch === '$') out += tok('prop', word);
+        else if (KEYWORDS.has(normalized === 'sql' ? lower : word)) out += tok('kw', word);
+        else if (LITERALS.has(lower)) out += tok('num', word);
+        else if (line[after] === '(') out += tok('fn', word);
+        else if (word[0]! >= 'A' && word[0]! <= 'Z' && /[a-z]/.test(word)) out += tok('type', word);
+        else out += escapeCode(word);
+        i += word.length;
+        continue;
+      }
+    }
+    const op = matchSticky(OP_RE, line, i);
+    if (op) { out += tok('op', op); i += op.length; continue; }
+    out += escapeCode(ch);
+    i++;
+  }
+  return out;
+}
+
+function renderCodeLines(block: CodeBlock): string {
+  const lines = block.code.split(/\r?\n/);
+  const lang = block.language.toLowerCase();
+  const state: ScanState = { inBlockComment: false };
+  const out: string[] = [];
+  for (const line of lines) {
+    if (lang === 'diff') {
+      if (line.startsWith('+++ ') || line.startsWith('--- ') || line.startsWith('@@ ') || line.startsWith('diff --git ')) {
+        out.push(`<span class="code-line diff-hunk">${tok('diff-hunk', line)}</span>`);
+      } else if (line.startsWith('+')) {
+        const rest = block.diffLanguage ? tokenizeLine(line.slice(1), block.diffLanguage, state) : escapeCode(line.slice(1));
+        out.push(`<span class="code-line diff-add">${tok('diff-add', '+')}${rest}</span>`);
+      } else if (line.startsWith('-')) {
+        const rest = block.diffLanguage ? tokenizeLine(line.slice(1), block.diffLanguage, state) : escapeCode(line.slice(1));
+        out.push(`<span class="code-line diff-del">${tok('diff-del', '-')}${rest}</span>`);
+      } else {
+        const rest = block.diffLanguage ? tokenizeLine(line, block.diffLanguage, state) : escapeCode(line);
+        out.push(`<span class="code-line">${rest}</span>`);
+      }
+      continue;
+    }
+    if (lang === 'shellsession') {
+      if (line.startsWith('$ ')) {
+        out.push(`<span class="code-line">${tok('prompt', '$')} ${tokenizeLine(line.slice(2), 'bash', state)}</span>`);
+      } else if (line === '$') {
+        out.push(`<span class="code-line">${tok('prompt', '$')}</span>`);
+      } else {
+        out.push(`<span class="code-line">${escapeCode(line)}</span>`);
+      }
+      continue;
+    }
+    out.push(`<span class="code-line">${tokenizeLine(line, lang, state)}</span>`);
+  }
+  return out.join('');
+}
+
+const COPY_BUTTON_HTML = '<button type="button" class="copy-btn" aria-label="Copy code">Copy</button>';
+const COPY_SCRIPT = `(function(){document.addEventListener('click',function(e){var btn=e.target&&e.target.closest?e.target.closest('.copy-btn'):null;if(!btn)return;var frame=btn.closest('.code-frame');var pre=frame&&frame.querySelector('pre');if(!pre)return;var lines=pre.querySelectorAll('.code-line');var text=lines.length?Array.prototype.map.call(lines,function(el){return el.textContent||'';}).join('\\n'):(pre.textContent||'');var done=function(){btn.textContent='Copied';btn.dataset.copied='true';clearTimeout(btn._t);btn._t=setTimeout(function(){btn.textContent='Copy';delete btn.dataset.copied;},1800);};var fallback=function(){var ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{if(document.execCommand('copy'))done();}catch(_){}document.body.removeChild(ta);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,fallback);}else{fallback();}});})();`;
+
+function renderCodeBlock(block: CodeBlock): string {
+  const { frame, title } = block.props;
+  const header = frame === 'terminal'
+    ? `<figcaption class="code-header"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>${title ? `<span class="frame-title">${escape(title)}</span>` : '<span class="frame-label">Terminal</span>'}${COPY_BUTTON_HTML}</figcaption>`
+    : frame === 'code'
+      ? `<figcaption class="code-header"><span class="frame-title">${escape(title ?? '')}</span>${COPY_BUTTON_HTML}</figcaption>`
+      : '';
+  const floatingCopy = frame === 'none' ? COPY_BUTTON_HTML : '';
+  return `<div class="code-block" data-frame="${frame}"><figure class="code-frame frame-${frame}">${header}${floatingCopy}<pre data-language="${escape(block.language)}"><code>${renderCodeLines(block)}</code></pre></figure></div>`;
+}
+
+function renderLog(log: SessionLog, repo: string): string {
   const entries = log.steps.flatMap((s) => s.entries);
   const replies = new Map(entries.flatMap((e) => (e.kind === 'text' ? [[e, replyParts(e.text)] as const] : [])));
-  const blocks = [
-    ...entries.flatMap((e) => (e.kind === 'tool' && e.block ? [e.block] : [])),
-    ...[...replies.values()].flat().flatMap((p) => ('block' in p ? [p.block] : [])),
-  ];
-  const code = await highlight(blocks);
-  const highlighted = new Map(blocks.map((b, i) => [b, code.html[i]!]));
+  let hasCodeBlocks = false;
+  const blockHtml = (b: CodeBlock): string => {
+    hasCodeBlocks = true;
+    return renderCodeBlock(b);
+  };
   const missing = log.unavailable.map((t) => `<p class="warn">The client transcript ${t.problem}: ${clean(t.path)}. Showing the Wizard's events only.</p>`);
   const steps = log.steps.map((s) => {
     const rows = s.entries.map((e) => {
@@ -832,7 +961,7 @@ async function renderLog(log: SessionLog, repo: string): Promise<string> {
         const name = formatToolName(e.name);
         const badge = e.failure ? failureBadgeHtml('failed', e.failure.exitCode) : '';
         const details = e.block
-          ? `<details><summary>${badge}${badge && summary ? ' ' : ''}${escape(summary)}</summary>${highlighted.get(e.block)}</details>`
+          ? `<details><summary>${badge}${badge && summary ? ' ' : ''}${escape(summary)}</summary>${blockHtml(e.block)}</details>`
           : '';
         const statusLine = !e.block && badge ? `<p class="failure-status">${badge}</p>` : '';
         return row(e.at, clean(name), `<div class="body">${statusLine}${fields}${details}</div>`, e.failure ? ' tool is-failed' : ' tool', e.anchorId);
@@ -840,7 +969,7 @@ async function renderLog(log: SessionLog, repo: string): Promise<string> {
       // A reply's prose and tables keep the terminal's 96 columns, so they scroll sideways on a narrow screen and take
       // keyboard focus for that.
       if (e.kind === 'text') {
-        const parts = replies.get(e)!.map((p) => ('block' in p ? highlighted.get(p.block)! : 'table' in p ? tableHtml(p.table) : `<pre class="md" tabindex="0">${terminalHtml(p.prose)}</pre>`));
+        const parts = replies.get(e)!.map((p) => ('block' in p ? blockHtml(p.block) : 'table' in p ? tableHtml(p.table) : `<pre class="md" tabindex="0">${terminalHtml(p.prose)}</pre>`));
         return row(e.at, 'agent', `<div class="body">${parts.join('')}</div>`);
       }
       if (e.kind === 'event' && e.denied) {
@@ -866,8 +995,25 @@ p{max-width:75ch;margin:0 0 .75rem;overflow-wrap:anywhere}
 .wizard .body{color:var(--muted)}
 .body{margin:0;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 .fields{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
-.body .expressive-code,.body .code-fallback{margin-top:.5rem;white-space:normal}
-.code-fallback{background:var(--panel);border:1px solid var(--line);padding:.75rem 1rem;overflow-x:auto;white-space:pre}
+.body .code-block{margin-top:.5rem;white-space:normal}
+.code-frame{margin:0;position:relative;background:#1b202b;border:1px solid var(--line);border-radius:.35rem;overflow:hidden}
+.code-header{display:flex;align-items:center;gap:.5rem;justify-content:space-between;background:var(--panel);border-bottom:1px solid var(--line);padding:.35rem .65rem;min-height:2rem;font-size:.78rem;color:var(--muted)}
+.code-dots{display:inline-flex;gap:.35rem;align-items:center;flex-shrink:0}
+.code-dots i{width:.55rem;height:.55rem;border-radius:50%;background:var(--line);display:inline-block}
+.frame-title{color:var(--fg);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:auto}
+.frame-label{color:var(--muted);margin-right:auto}
+.copy-btn{background:var(--bg);color:var(--muted);border:1px solid var(--line);border-radius:.25rem;padding:.12rem .45rem;font:inherit;font-size:.72rem;cursor:pointer;flex-shrink:0}
+.copy-btn:hover,.copy-btn:focus-visible{color:var(--fg);border-color:var(--accent);outline:2px solid var(--accent);outline-offset:2px}
+.copy-btn[data-copied="true"]{color:#bae67e;border-color:#7fb069}
+.frame-none .copy-btn{position:absolute;top:.4rem;right:.45rem;z-index:1;background:rgba(31,36,48,.9)}
+.code-frame pre{margin:0;padding:.65rem 0;overflow-x:auto;font:.8rem/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:transparent;color:var(--fg)}
+.frame-none pre{padding-right:3.5rem}
+.code-frame code{display:block;font:inherit}
+.code-line{display:block;padding:0 .85rem;min-height:1.5em;white-space:pre-wrap;overflow-wrap:anywhere}
+.code-line.diff-add{background:rgba(186,230,126,.14);border-left:3px solid #87d96c;padding-left:calc(.85rem - 3px)}
+.code-line.diff-del{background:rgba(242,135,121,.15);border-left:3px solid #f28779;padding-left:calc(.85rem - 3px)}
+.code-line.diff-hunk{background:rgba(92,207,230,.1);color:#5ccfe6}
+.tok-kw{color:#ffa759}.tok-str{color:#bae67e}.tok-num{color:#dfbfff}.tok-cmt{color:#8a94a6;font-style:italic}.tok-fn{color:#ffd580}.tok-type{color:#73d0ff}.tok-prop{color:#5ccfe6}.tok-op{color:#f29e74}.tok-prompt{color:#5ccfe6;font-weight:700}.tok-diff-add{color:#bae67e;font-weight:700}.tok-diff-del{color:#f28779;font-weight:700}.tok-diff-hunk{color:#5ccfe6;font-weight:700}
 summary{cursor:pointer;white-space:pre-wrap;overflow-wrap:anywhere}
 summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .md{white-space:pre;overflow-x:auto;overflow-wrap:normal;padding-bottom:.25rem}
@@ -898,10 +1044,9 @@ summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-
 @media (max-width:640px){body{padding:1rem}h1{font-size:1.2rem}.row{display:flex;flex-wrap:wrap;gap:0 1rem}.row .body{flex:0 0 100%;margin-top:.25rem}}
 .md{line-height:1.2}
 </style>
-<style>${code.styles}</style>
 <style>
 @media print{
-:root,.expressive-code{color-scheme:light;--bg:#ffffff;--panel:#f8f9fb;--fg:#111111;--muted:#475569;--line:#cbd5e1;--accent:#0b5cab;--heading:#1f2430;--ec-codeBg:#f8f9fb;--ec-codeFg:#111111;--ec-brdCol:#cbd5e1;--ec-gtrFg:#475569;--ec-gtrBrdCol:#cbd5e1;--ec-frm-edBg:#f8f9fb;--ec-frm-edTabBarBg:#f1f5f9;--ec-frm-edTabBarBrdCol:#cbd5e1;--ec-frm-edTabBarBrdBtmCol:#cbd5e1;--ec-frm-edActTabBg:#ffffff;--ec-frm-edActTabFg:#111111;--ec-frm-edActTabBrdCol:#cbd5e1;--ec-frm-trmBg:#f8f9fb;--ec-frm-trmTtbBg:#f1f5f9;--ec-frm-trmTtbFg:#111111;--ec-frm-trmTtbBrdBtmCol:#cbd5e1;--ec-frm-frameBoxShdCssVal:none;--ec-tm-insBg:#dcfce7;--ec-tm-delBg:#fee2e2;--ec-tm-insDiffIndCol:#166534;--ec-tm-delDiffIndCol:#991b1b}
+:root,.code-block{color-scheme:light;--bg:#ffffff;--panel:#f8f9fb;--fg:#111111;--muted:#475569;--line:#cbd5e1;--accent:#0b5cab;--heading:#1f2430}
 html,body{background:#ffffff;color:#111111;max-width:none;padding:0;margin:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}
 h1,h2,.who,.summary-grid dd{color:#111111}
 h2{border-bottom:1px solid #cbd5e1;padding-bottom:.2rem;break-after:avoid;page-break-after:avoid}
@@ -918,18 +1063,22 @@ h2{border-bottom:1px solid #cbd5e1;padding-bottom:.2rem;break-after:avoid;page-b
 .row.is-failed{background:#fff5f5;border-top-color:#dc2626}
 .row.is-denied{background:#fffbeb;border-top-color:#d97706}
 .row:target{outline:none}
-.md,.md pre,.fields,.code-fallback,pre,code{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}
-.code-fallback{background:#f8f9fb;color:#111111;border:1px solid #cbd5e1}
-.expressive-code,.expressive-code .frame,.expressive-code pre,.expressive-code code,.expressive-code .header,.expressive-code .title{background:#f8f9fb!important;color:#111111!important;border-color:#cbd5e1!important;box-shadow:none!important}
-.expressive-code .header{background:#f1f5f9!important}
-.expressive-code pre,.expressive-code code,.expressive-code .ec-line,.expressive-code .ec-line .code{white-space:pre-wrap!important;overflow:visible!important;overflow-wrap:anywhere!important}
-.expressive-code pre code span{color:#111111!important}
-.expressive-code .ec-line.ins{background:#dcfce7!important}
-.expressive-code .ec-line.del{background:#fee2e2!important}
-.expressive-code .copy{display:none!important}
+.md,.md pre,.fields,pre,code{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}
+.code-frame{background:#f8f9fb!important;color:#111111!important;border-color:#cbd5e1!important;box-shadow:none!important}
+.code-header{background:#f1f5f9!important;color:#111111!important;border-bottom-color:#cbd5e1!important}
+.frame-title,.frame-label{color:#111111!important}
+.code-frame pre,.code-frame code,.code-line{background:transparent!important;color:#111111!important;white-space:pre-wrap!important;overflow:visible!important;overflow-wrap:anywhere!important}
+.code-block pre code span{color:#111111!important}
+.code-line.diff-add{background:#dcfce7!important;border-left-color:#166534!important}
+.code-line.diff-del{background:#fee2e2!important;border-left-color:#991b1b!important}
+.code-line.diff-hunk{background:#e0f2fe!important;color:#0b5cab!important}
+.code-block .tok-diff-add{color:#166534!important}
+.code-block .tok-diff-del{color:#991b1b!important}
+.code-block .tok-diff-hunk{color:#0b5cab!important}
+.code-block .copy-btn{display:none!important}
 }
 </style>
-<script type="module">${code.script}</script>
+${hasCodeBlocks ? `<script>${COPY_SCRIPT}</script>` : ''}
 <main><h1>Straddle Wizard session log</h1><p>${clean(repo)}. Built on this machine from ${WIZARD_DIR}/events.jsonl and your agent's transcript; nothing was uploaded.</p>
 ${renderRunSummary(log.summary)}
 ${missing.join('\n')}
@@ -945,7 +1094,7 @@ ${steps.join('\n')}
 export async function writeLog(repo: string): Promise<string | null> {
   const log = sessionLog(repo);
   if (!log) return null;
-  const html = await renderLog(log, repo);
+  const html = renderLog(log, repo);
   const path = join(repo, WIZARD_DIR, 'session-log.html');
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync(tmp, { force: true });
