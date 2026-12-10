@@ -13,14 +13,14 @@ import {
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
 import { straddleConfiguration } from './configuration.ts';
-import { PROVIDER_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type WorkspaceApp } from './discovery.ts';
+import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
-import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, pruneReviewArtifacts, runRef, saveReport, writeReviewScope } from './review.ts';
+import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -153,6 +153,48 @@ function formatProviderEvidence(facts: RepoFacts): string {
   }).join(' · ');
 }
 
+// Hook point for ME-2186: switch to 'adopt' once wizard adopt ships.
+const EXISTING_INTEGRATION_ADOPT_PROGRAM: ProgramName = 'plan';
+
+const EXISTING_GOAL_GUIDANCE: Partial<Record<ExistingIntegrationGoal, string>> = {
+  adopt: 'Existing-integration task: adopt a baseline straddle-integration-plan.md documenting the current Straddle integration before making code changes.',
+  'add-capability': 'Existing-integration task: add a new Straddle capability while preserving the existing Straddle integration.',
+  'upgrade-sdk': 'Existing-integration task: inspect the detected Straddle SDK version (or direct API usage) against the current Straddle API contract and changelog, and report concrete manual upgrade steps without claiming the SDK was upgraded automatically.',
+};
+
+function hasExistingStraddle(facts: RepoFacts): boolean {
+  if (facts.straddleSdk !== null) return true;
+  const usage = facts.straddleUsage;
+  return usage !== null && (usage.files.length > 0 || usage.capabilities.length > 0 || usage.notifications.length > 0 || usage.directApi);
+}
+
+function formatStraddleSdk(sdk: StraddleSdk | null): string {
+  if (!sdk) return 'none declared';
+  const pkg = sanitizeOneLine(sdk.package);
+  const version = sanitizeOneLine(sdk.version);
+  const manifest = sanitizeOneLine(sdk.manifest);
+  return `${pkg}${version ? ` ${version}` : ''} (declared in ${manifest})`;
+}
+
+function formatStraddleUsage(usage: StraddleUsage | null): string {
+  if (!usage) return 'no active SDK or API calls found in non-test source files';
+  const parts: string[] = [];
+  if (usage.capabilities.length) parts.push(usage.capabilities.map((c) => STRADDLE_CAPABILITY_LABEL[c]).join(', '));
+  if (usage.directApi) parts.push('direct HTTP API');
+  if (usage.notifications.length) parts.push(`notifications: ${usage.notifications.map((n) => STRADDLE_NOTIFICATION_LABEL[n]).join(', ')}`);
+  if (usage.files.length) {
+    const shown = usage.files.slice(0, MAX_WELCOME_FILES).map(sanitizeOneLine).join(', ');
+    const extra = usage.files.length > MAX_WELCOME_FILES ? `, +${usage.files.length - MAX_WELCOME_FILES} more` : '';
+    parts.push(`files: ${shown}${extra}`);
+  }
+  return parts.length ? parts.join('; ') : 'active usage detected';
+}
+
+function persistableStraddleSdk(sdk: StraddleSdk | null): StraddleSdk | null {
+  if (!sdk || !isProviderPackage(sdk.package) || !isProviderPath(sdk.manifest)) return null;
+  return { package: sdk.package, version: sanitizeOneLine(sdk.version).slice(0, 64), manifest: sdk.manifest };
+}
+
 function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
   return bankLink && !providers.includes(bankLink.source) ? [...providers, bankLink.source].sort() : providers;
 }
@@ -165,26 +207,32 @@ function privacySourceNote(facts: RepoFacts): string[] {
   return [`${names} ${searched.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points${plaidCalls}.`];
 }
 
-function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName): void {
+function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName, existingMenu = false): void {
   const skills = programSkills(program, facts.providers);
+  const existing = hasExistingStraddle(facts);
   const rows: [string, string][] = [
     ['Directory', sanitizeOneLine(facts.root)],
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
-    ['Straddle SDK', facts.straddleSdk ? `${facts.straddleSdk.package} ${facts.straddleSdk.version} (declared in ${facts.straddleSdk.manifest})`.trim() : 'none declared'],
+    ['Straddle SDK', formatStraddleSdk(facts.straddleSdk)],
+    ...existing ? [['Straddle usage', formatStraddleUsage(facts.straddleUsage)] as [string, string]] : [],
     ['Provider code', formatProviderEvidence(facts)],
     ...facts.bankLink ? [['Bank connection', 'Plaid Link found: Plan will ask whether to keep Plaid tokens or move to Straddle Bridge'] as [string, string]] : [],
-    ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')],
-    ['Purpose', programFor(program).purpose],
+    ...existingMenu ? [] : [
+      ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')] as [string, string],
+      ['Purpose', programFor(program).purpose] as [string, string],
+    ],
   ];
   const errors = facts.errors.map((err) => `Detection error: ${err}`);
   const privacy = [
-    'Your coding agent reads and edits this repo on your machine. I read dependency manifests and file names, and hash',
-    `other files locally so I can tell you what changed. I never open .env files, keys or credential files (${facts.excluded.length} skipped),`,
+    'Your coding agent reads and edits this repo on your machine. I read dependency manifests and file names, scan',
+    `non-test source files locally for Straddle usage, and hash other files locally so I can tell you what changed. I never open .env files, keys or credential files (${facts.excluded.length} skipped),`,
     'and I send nothing to Straddle.',
     ...privacySourceNote(facts),
   ];
-  const intro = "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
+  const intro = existingMenu
+    ? "This repo already has a Straddle integration. Here's what I found; pick what you want to do next or correct anything that's off."
+    : "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
   const look = io.look;
   if (look) {
     io.say(intro);
@@ -221,6 +269,7 @@ function printEarlyConfigurationNotice(io: Prompter, env: NodeJS.ProcessEnv): vo
 function printPrivacy(io: Prompter, facts: RepoFacts): void {
   io.say(io.bold('Privacy and data'));
   io.say('  I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.');
+  io.say('  I scan non-test source files locally for existing Straddle SDK and API usage.');
   io.say('  When a manifest declares a payment provider, I search non-test source files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).');
   io.say('  I hash other non-sensitive files locally so I can tell you which files changed. Nothing leaves this machine.');
   const skipped = facts.excluded.slice(0, 20).map((e) => `${e.path} (${e.reason})`);
@@ -703,6 +752,30 @@ function migrationContext(receipt: Receipt): string | null {
   return `Detected payment provider migration context: ${entries.join('; ')}. Use these provider guides and discovered integration points when building straddle-migration-plan.md.`;
 }
 
+function existingStraddleContext(receipt: Receipt): string | null {
+  const sdk = receipt.context.straddleSdk ?? null;
+  const usage = receipt.context.straddleUsage ?? null;
+  const goal = receipt.context.existingGoal;
+  const parts: string[] = [];
+  if (sdk) {
+    const pkg = sanitizeOneLine(sdk.package);
+    const version = sanitizeOneLine(sdk.version);
+    const manifest = sanitizeOneLine(sdk.manifest);
+    parts.push(`SDK ${pkg}${version ? ` ${version}` : ''} (${manifest})`);
+  }
+  if (usage) {
+    if (usage.directApi) parts.push('direct HTTP API');
+    if (usage.capabilities.length) parts.push(`capabilities: ${usage.capabilities.map((c) => STRADDLE_CAPABILITY_LABEL[c]).join(', ')}`);
+    if (usage.notifications.length) parts.push(`notifications: ${usage.notifications.map((n) => STRADDLE_NOTIFICATION_LABEL[n]).join(', ')}`);
+    if (usage.files.length) parts.push(`files: ${usage.files.map(sanitizeOneLine).join(', ')}`);
+  }
+  const lines: string[] = [];
+  if (parts.length) lines.push(`Existing Straddle integration detected in the repo: ${parts.join('; ')}.`);
+  const guidance = goal ? EXISTING_GOAL_GUIDANCE[goal] : undefined;
+  if (guidance) lines.push(guidance);
+  return lines.length ? lines.join(' ') : null;
+}
+
 // Everything the developer confirmed in the Wizard, with where each value came from. Skill instructions stay in the skill.
 function contextForAgent(receipt: Receipt): string {
   const { language, framework, choices: c } = receipt.context;
@@ -713,10 +786,12 @@ function contextForAgent(receipt: Receipt): string {
   const bank = link && !plan.bankConnection ? ` Bank connection already in the repo: Plaid Link${link.processorTokens ? ' with processor tokens' : ''} (detected; a Plan decision, not part of a migration).` : '';
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
   const migrate = migrationContext(receipt);
+  const existing = existingStraddleContext(receipt);
   const saved = c ? CHOICE_KEYS.filter((k) => !plan[k]).map((k) => `${CHOICE_LABELS[k]} ${c[k]}`) : [];
   const decided = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).filter((k) => plan[k] && (c || k === 'bankConnection')).map((k) => `${PLAN_LABELS[k]} ${plan[k]}`);
   return [
     context,
+    ...existing ? [existing] : [],
     ...migrate ? [migrate] : [],
     ...saved.length ? [`Developer choices from the Straddle Wizard: ${saved.join('; ')}.`] : [],
     ...decided.length ? [`Decided in ${INTEGRATION_PLAN}, which supersedes the Wizard's saved choices: ${decided.join('; ')}.`] : [],
@@ -1658,6 +1733,94 @@ function keepAside(io: Prompter, dir: string, names: readonly string[], suffix: 
   if (kept.length) io.say(`I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.`);
 }
 
+function isGitWorkTree(repo: string, env: NodeJS.ProcessEnv): boolean {
+  const safe = safeSubprocessEnv(env, { cwd: repo });
+  const git = resolveExecutable('git', safe, { cwd: repo });
+  if (!git) return false;
+  try {
+    return execFileSync(git, ['rev-parse', '--is-inside-work-tree'], { cwd: repo, env: safe, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 }).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude: readonly string[]): Promise<number | null> {
+  if (opts.mode === 'manual') {
+    io.say('Local diff payment review requires an isolated read-only Auto session (Manual mode cannot enforce it). Run `wizard review --base <ref> --client claude` or `--client codex`.');
+    io.say();
+    return null;
+  }
+  if (opts.client === 'cursor') {
+    io.say('Local diff payment review runs in Claude Code or Codex, not Cursor (Cursor has no read-only isolated review sandbox). Run `wizard review --base <ref> --client claude` or `--client codex`.');
+    io.say();
+    return null;
+  }
+  if (!isGitWorkTree(opts.repo, opts.env)) {
+    io.say("This directory is not a Git repository, so local diff review isn't available here. Inside a Git repo, run `wizard review --base <ref>`.");
+    io.say();
+    return null;
+  }
+  const rawBase = await io.ask('Base Git ref for payment review (e.g. main, HEAD^; leave blank to go back): ');
+  if (!rawBase) {
+    io.say();
+    return null;
+  }
+  const baseErr = validateBaseRef(rawBase);
+  if (baseErr) {
+    io.say(sanitize(baseErr));
+    io.say();
+    return null;
+  }
+  let chosenClient: ReviewClientName | undefined = opts.client === 'claude' || opts.client === 'codex' ? opts.client : undefined;
+  if (!chosenClient) {
+    const installed = (['claude', 'codex'] as const).filter((name) => inspectClient(name, opts.env).version !== null);
+    if (!installed.length) {
+      io.say('Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex, then run `wizard review --base <ref>`.');
+      io.say();
+      return null;
+    }
+    if (installed.length === 1) {
+      chosenClient = installed[0]!;
+    } else {
+      const picked = await io.choose('Which agent should run the read-only payment review?', [
+        ...installed.map((name) => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
+        { label: 'Back', value: null },
+      ], 0);
+      io.say();
+      if (!picked) return null;
+      chosenClient = picked;
+    }
+  }
+  const result = await runStandaloneReview({
+    repo: opts.repo,
+    baseRef: rawBase,
+    exclude,
+    env: opts.env,
+    ci: false,
+    json: false,
+    client: chosenClient,
+    prepare: async () => {
+      const bundle = await journeyBundle(opts, null);
+      if (typeof bundle === 'number') {
+        return { ok: false, reason: bundle === 130 ? "Cancelled. I didn't download anything." : "I couldn't load the Straddle skills bundle.", exitCode: bundle };
+      }
+      if (!hasReview(bundle)) {
+        return { ok: false, reason: 'the selected Straddle skills bundle does not include straddle-payment-review', exitCode: 1 };
+      }
+      const state = inspectClient(chosenClient, opts.env, bundle);
+      if (state.version === null) {
+        return { ok: false, reason: `${CLIENT_LABEL[chosenClient]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
+      if (chosenClient === 'codex' && !state.plugin.verified) {
+        return { ok: false, reason: 'Codex must load the selected Straddle bundle. Run `wizard install --client codex` with the same bundle, then retry.', exitCode: 1 };
+      }
+      return { ok: true, client: chosenClient, bundle };
+    },
+  });
+  io.say(formatReviewSummary(result));
+  return result.exitCode;
+}
+
 // A new receipt after the context screen, choices and agent. `fresh` also sets the earlier run's files aside, once you've
 // confirmed the new run by choosing an agent; a resume from files keeps them and starts at the first unfinished step.
 async function newRun(program: ProgramName, opts: JourneyOptions, loaded: LoadedReceipt, fresh: boolean): Promise<number> {
@@ -1672,10 +1835,130 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     providers: [...facts.providers],
     providerDetails: facts.providerDetails,
     bankLink: facts.bankLink,
+    ...(hasExistingStraddle(facts) ? { straddleSdk: persistableStraddleSdk(facts.straddleSdk), straddleUsage: facts.straddleUsage } : {}),
   };
-  const hasProviderChoice = program === 'integration' && facts.providers.length > 0;
+  const hasExistingIntegration = program === 'integration' && loaded.kind === 'none' && fresh && hasExistingStraddle(facts);
+  const hasProviderChoice = !hasExistingIntegration && program === 'integration' && facts.providers.length > 0;
+  let selectedProgram: ProgramName = program;
   for (;;) {
-    printWelcome(io, facts, context, program);
+    printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
+    if (hasExistingIntegration) {
+      const pick = await io.choose('What would you like to do?', [
+        {
+          label: 'Audit and harden',
+          value: 'audit' as const,
+          hint: 'Review your existing Straddle integration for bugs and gaps (Audit)',
+        },
+        {
+          label: 'Adopt baseline',
+          value: 'adopt' as const,
+          hint: 'Draft straddle-integration-plan.md with Plan (baseline adoption)',
+        },
+        {
+          label: 'Add a capability',
+          value: 'add-capability' as const,
+          hint: `Add another Straddle product or flow (${stepTitles(programSkills('integration', []))})`,
+        },
+        {
+          label: 'Upgrade SDK and check changelog',
+          value: 'upgrade-sdk' as const,
+          hint: 'Check SDK drift against the API contract with Audit; manual SDK upgrade',
+        },
+        {
+          label: 'Review local diff',
+          value: 'review-diff' as const,
+          hint: 'Run read-only payment review against a Git base ref (wizard review --base <ref>)',
+        },
+        {
+          label: 'Check Go Live',
+          value: 'go-live' as const,
+          hint: 'Review Production readiness with no Production writes (Go Live)',
+        },
+        {
+          label: 'Start fresh',
+          value: 'start-fresh' as const,
+          hint: facts.providers.length > 0
+            ? `Full onboarding or migrate from ${titleList(facts.providers.map((p) => PROVIDER_LABEL[p]))}`
+            : `Full onboarding (${stepTitles(programSkills('integration', []))})`,
+        },
+        { label: 'Change detected context', value: 'change' as const },
+        { label: 'Privacy and data', value: 'privacy' as const },
+        { label: 'Cancel', value: 'cancel' as const },
+      ], 0);
+      io.say();
+      if (pick === 'audit') {
+        selectedProgram = 'audit';
+        context.existingGoal = 'audit';
+        break;
+      }
+      if (pick === 'adopt') {
+        selectedProgram = EXISTING_INTEGRATION_ADOPT_PROGRAM;
+        context.existingGoal = 'adopt';
+        break;
+      }
+      if (pick === 'add-capability') {
+        selectedProgram = 'integration';
+        context.providers = [];
+        context.providerDetails = [];
+        context.existingGoal = 'add-capability';
+        break;
+      }
+      if (pick === 'upgrade-sdk') {
+        io.say(facts.straddleSdk
+          ? `Detected Straddle SDK: ${formatStraddleSdk(facts.straddleSdk)}. The Wizard does not upgrade packages automatically; starting Audit to check SDK and API drift and report manual upgrade steps.`
+          : 'No Straddle SDK package is declared (direct HTTP API detected). The Wizard does not install or upgrade packages automatically; starting Audit to check API contract drift and report upgrade steps.');
+        io.say();
+        selectedProgram = 'audit';
+        context.existingGoal = 'upgrade-sdk';
+        break;
+      }
+      if (pick === 'review-diff') {
+        const reviewExit = await runExistingDiffReview(io, opts, exclude);
+        if (reviewExit !== null) return reviewExit;
+        continue;
+      }
+      if (pick === 'go-live') {
+        selectedProgram = 'go-live';
+        context.existingGoal = 'go-live';
+        break;
+      }
+      if (pick === 'start-fresh') {
+        if (facts.providers.length > 0) {
+          const flow = await io.choose('How should the fresh integration start?', [
+            {
+              label: `Migrate from ${titleList(facts.providers.map((p) => PROVIDER_LABEL[p]))}`,
+              value: 'migrate' as const,
+              hint: `Tailored migration plan (${stepTitles(programSkills('integration', facts.providers))})`,
+            },
+            {
+              label: 'Greenfield Straddle integration',
+              value: 'greenfield' as const,
+              hint: `Skip migration (${stepTitles(programSkills('integration', []))})`,
+            },
+            { label: 'Back', value: 'back' as const },
+          ], 0);
+          io.say();
+          if (!flow || flow === 'back') continue;
+          if (flow === 'migrate') {
+            context.providers = [...facts.providers];
+            context.providerDetails = facts.providerDetails;
+          } else {
+            context.providers = [];
+            context.providerDetails = [];
+          }
+        } else {
+          context.providers = [];
+          context.providerDetails = [];
+        }
+        selectedProgram = 'integration';
+        delete context.existingGoal;
+        break;
+      }
+      if (pick === 'change') await correctContext(io, context);
+      else if (pick === 'privacy') printPrivacy(io, facts);
+      else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
+      continue;
+    }
     const pick = hasProviderChoice
       ? await io.choose('Ready?', [
         {
@@ -1716,7 +1999,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   }
   printEarlyConfigurationNotice(io, opts.env);
 
-  const receipt = newReceipt({ repo, program, pid: process.pid });
+  const receipt = newReceipt({ repo, program: selectedProgram, pid: process.pid });
   receipt.context = context;
   receipt.exclude = exclude;
   // When a prior receipt is on disk (e.g. Start fresh), keep it untouched until choices, agent, and mode are confirmed
@@ -1728,14 +2011,14 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   }
   const cancel = (reason: string) => {
     if (deferReceipt) {
-      io.say(fresh && program === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier run and Straddle files stay where they were.' : 'Cancelled. Your earlier run stays where it was.');
+      io.say(fresh && selectedProgram === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier run and Straddle files stay where they were.' : 'Cancelled. Your earlier run stays where it was.');
       return 130;
     }
-    io.say(fresh && program === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier Straddle files stay where they were.' : 'Cancelled.');
+    io.say(fresh && selectedProgram === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier Straddle files stay where they were.' : 'Cancelled.');
     return finish(receipt, 'aborted', reason);
   };
 
-  if (programFor(program).asksChoices) {
+  if (programFor(selectedProgram).asksChoices) {
     const choices = await askChoices(io, context.language.value);
     if (!choices) return cancel('you cancelled while choosing');
     receipt.context.choices = choices;
@@ -1753,7 +2036,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   if (deferReceipt) keepAside(io, join(repo, WIZARD_DIR), ['receipt.json'], suffix);
   if (fresh) {
     keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
-    if (program === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
+    if (selectedProgram === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
     pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
   }
   saveReceipt(receipt);

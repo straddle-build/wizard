@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
-import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, PROVIDER_NAMES, isProviderName, isProviderPackage, isProviderPath, type BankLink, type ProviderDetection } from './discovery.ts';
+import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_STRADDLE_FILES, PROVIDER_NAMES, STRADDLE_CAPABILITIES, STRADDLE_NOTIFICATIONS, isProviderName, isProviderPackage, isProviderPath, isStraddleCapability, isStraddleNotification, type BankLink, type ProviderDetection, type StraddleSdk, type StraddleUsage } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
 import { PROGRAMS, REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
@@ -26,6 +26,9 @@ export const CHOICE_VALUES = {
 } as const;
 
 export type Choices = { [K in keyof typeof CHOICE_VALUES]: (typeof CHOICE_VALUES)[K][number] };
+export const EXISTING_INTEGRATION_GOALS = ['audit', 'adopt', 'add-capability', 'upgrade-sdk', 'go-live'] as const;
+export type ExistingIntegrationGoal = (typeof EXISTING_INTEGRATION_GOALS)[number];
+
 
 // One agent session the Wizard opened. Progress lives in the contract files and events.jsonl, not here.
 export interface SessionRun {
@@ -63,7 +66,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null };
+  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -182,6 +185,30 @@ function validProviderDetails(value: unknown, providers: unknown): boolean {
   return true;
 }
 
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+
+function validStraddleSdk(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const pkg = field(value, 'package');
+  const version = field(value, 'version');
+  const manifest = field(value, 'manifest');
+  return isProviderPackage(pkg)
+    && isProviderPath(manifest)
+    && typeof version === 'string'
+    && version.length <= 64
+    && !CONTROL_CHARS.test(version);
+}
+
+function validStraddleUsage(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  return isBoundedUniqueList(field(value, 'capabilities'), STRADDLE_CAPABILITIES.length, isStraddleCapability)
+    && isBoundedUniqueList(field(value, 'notifications'), STRADDLE_NOTIFICATIONS.length, isStraddleNotification)
+    && typeof field(value, 'directApi') === 'boolean'
+    && isBoundedUniqueList(field(value, 'files'), MAX_STRADDLE_FILES, isProviderPath);
+}
+
 // The receipt sits in the repository, so it is untrusted input: every value that names a path, a program, a skill, a
 // client or a session is checked before the Wizard uses it. The first problem found, or null.
 function receiptProblem(r: unknown): string | null {
@@ -215,6 +242,10 @@ function receiptProblem(r: unknown): string | null {
   if (!validProviderDetails(field(context, 'providerDetails'), providers)) return 'invalid provider details';
   const bankLink = field(context, 'bankLink');
   if (bankLink !== undefined && bankLink !== null && !(field(bankLink, 'source') === 'plaid' && typeof field(bankLink, 'processorTokens') === 'boolean')) return 'invalid bank link';
+  if (!validStraddleSdk(field(context, 'straddleSdk'))) return 'invalid Straddle SDK';
+  if (!validStraddleUsage(field(context, 'straddleUsage'))) return 'invalid Straddle usage';
+  const existingGoal = field(context, 'existingGoal');
+  if (existingGoal !== undefined && !(EXISTING_INTEGRATION_GOALS as readonly unknown[]).includes(existingGoal)) return 'invalid existing integration goal';
   const bundlePath = field(field(r, 'bundle'), 'path');
   if (field(r, 'bundle') !== null && typeof bundlePath !== 'string') return 'invalid bundle';
   const sessions = field(r, 'sessions');
