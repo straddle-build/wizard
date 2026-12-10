@@ -7,7 +7,7 @@ import { CLIENT_NAMES, type ClientName } from './clients.ts';
 import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, PROVIDER_NAMES, isProviderName, isProviderPackage, isProviderPath, type BankLink, type ProviderDetection } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
-import { PROGRAMS, isRunnableSkill, type ProgramName, type SkillName } from './programs.ts';
+import { PROGRAMS, isDirectSkill, type ProgramName, type SkillName } from './programs.ts';
 
 export const RECEIPT_SCHEMA = 'straddle-wizard/receipt@2';
 export const WIZARD_DIR = '.straddle-wizard';
@@ -189,7 +189,7 @@ function receiptProblem(r: unknown): string | null {
   const runId = field(r, 'runId');
   if (typeof runId !== 'string' || !UUID.test(runId)) return 'runId is not a Wizard run id';
   const program = field(r, 'program');
-  if (typeof program !== 'string' || !(Object.hasOwn(PROGRAMS, program) || (program.startsWith('skill:') && isRunnableSkill(program.slice(6))))) return 'unknown program';
+  if (typeof program !== 'string' || !(Object.hasOwn(PROGRAMS, program) || (program.startsWith('skill:') && isDirectSkill(program.slice(6))))) return 'unknown program';
   const client = field(r, 'client');
   if (client !== null && !(CLIENT_NAMES as readonly unknown[]).includes(client)) return 'unknown client';
   const pluginLoad = field(r, 'pluginLoad');
@@ -223,7 +223,7 @@ function receiptProblem(r: unknown): string | null {
     const id = field(session, 'sessionId');
     if (id !== null && !(typeof id === 'string' && SESSION_ID.test(id))) return 'invalid session id';
     const skills = field(session, 'skills');
-    if (!Array.isArray(skills) || !skills.every((s) => typeof s === 'string' && isRunnableSkill(s))) return 'unknown session skill';
+    if (!Array.isArray(skills) || !skills.every((s) => typeof s === 'string' && isDirectSkill(s))) return 'unknown session skill';
     const role = field(session, 'role');
     if (role !== undefined && role !== 'review') return 'unknown session role';
     for (const key of ['changedFiles', 'evidenceLimits', 'checklist']) {

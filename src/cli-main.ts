@@ -11,10 +11,11 @@ import {
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
-import { PROGRAMS, isRunnableSkill, type ProgramName } from './programs.ts';
+import { PROGRAMS, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
 import { REVIEW_SKILL, formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
+import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
 import { sanitize } from './tui.ts';
 import { Prompter } from './ui.ts';
@@ -31,7 +32,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard get-started | migrate | go-live | audit
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
                                Run isolated read-only payment review on git diff from <ref> to HEAD
-  wizard skill list | skill run <name>
+  wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
+  wizard skill <name>          Run any published skill directly in your coding agent (alias: skill run <name>)
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
   wizard install | update | remove [--client claude|codex|cursor] [--yes]
   wizard mcp add | mcp remove [--client claude|codex|cursor|vscode|copilot|opencode] [--yes] [--dry-run]
@@ -153,11 +155,17 @@ function pickMcpClient(): McpClientName {
 let prompter: Prompter | null = null;
 const io = () => (prompter ??= new Prompter(process.stdin, process.stdout));
 
-async function preparedBundle() {
-  const check = await prepareBundle(io(), { override: bundlePath, env }, Boolean(values.yes));
-  if (check === null) say("Cancelled. I didn't download anything.");
-  else if (!check.ok) say(sanitize(check.reason));
-  return check?.ok ? { bundle: check.bundle, releaseListed: check.releaseListed } : null;
+async function preparedBundle(targetIo = io()): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
+  const check = await prepareBundle(targetIo, { override: bundlePath, env }, Boolean(values.yes));
+  if (check === null) {
+    targetIo.say("Cancelled. I didn't download anything.");
+    return { ok: false, exitCode: 130 };
+  }
+  if (!check.ok) {
+    targetIo.say(sanitize(check.reason));
+    return { ok: false, exitCode: 1 };
+  }
+  return { ok: true, bundle: check.bundle, releaseListed: check.releaseListed };
 }
 
 async function confirmAndRun(plan: McpConfigPlan, heading: string, dryRun = false): Promise<number> {
@@ -200,7 +208,7 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }
   if (kind === 'remove') return confirmAndRun(removePlan(state, bundle), `Remove the Straddle plugin from ${state.label}:`);
   const prepared = await preparedBundle();
-  if (!prepared) return 1;
+  if (!prepared.ok) return prepared.exitCode;
   const pluginState: string = state.plugin.state;
   return configurePlugin(pluginState === 'installed' || pluginState === 'disabled' ? 'update' : 'install', state, prepared.bundle);
 }
@@ -237,7 +245,7 @@ async function update(): Promise<number> {
   if (namedState && named !== 'cursor' && namedState.version === null) { say(`${CLIENT_LABEL[namedState.name]} isn't installed or isn't on your PATH.`); return 1; }
   const before = findBundle({ override: bundlePath, env });
   const prepared = await preparedBundle();
-  if (!prepared) return 1;
+  if (!prepared.ok) return prepared.exitCode;
   const { bundle } = prepared;
   if (prepared.releaseListed && bundle.kind === 'release' && before.ok && before.bundle.pluginVersion === bundle.pluginVersion) {
     say(`The Straddle skills on this machine are already the newest ${PLUGIN_RELEASES.range} plugin release, v${bundle.pluginVersion}.`);
@@ -324,24 +332,46 @@ function status(): number {
 }
 
 async function skillList(): Promise<number> {
-  const prepared = await preparedBundle();
-  if (!prepared) return 1;
+  const bundleIo = values.json ? new Prompter(process.stdin, process.stderr) : io();
+  const prepared = await preparedBundle(bundleIo);
+  if (!prepared.ok) return prepared.exitCode;
   const { bundle } = prepared;
-  const skills = Object.entries(bundle.skills).map(([name, info]) => ({ name, version: info.version, runnable: isRunnableSkill(name), description: info.description }));
-  if (values.json) { say(JSON.stringify({ bundle: bundleLabel(bundle), path: bundle.path, skills }, null, 2)); return 0; }
-  say(`Skills in the ${bundleLabel(bundle)}:`);
-  for (const s of skills) {
-    const summary = s.description.split('. ')[0] ?? '';
-    say(`  ${s.name.padEnd(26)}${s.version.padEnd(8)}${s.runnable ? `wizard skill run ${s.name}` : s.name === REVIEW_SKILL ? 'the Wizard starts it after Test' : 'shared rules the other skills read'}`);
-    say(`  ${''.padEnd(34)}${summary}`);
+  const skills = bundleSkillCatalog(bundle);
+  if (values.json) {
+    say(JSON.stringify({ bundle: bundleLabel(bundle), path: bundle.path, skills }, null, 2));
+    return 0;
   }
+  say(formatSkillList(bundle, skills));
   return 0;
 }
 
-async function journey(run: (opts: JourneyOptions) => Promise<number>): Promise<number> {
+async function runSkill(target: string, commandArgs: readonly string[]): Promise<number> {
+  // Validate options before resolving or downloading a bundle.
+  clientOption();
+  modeOption();
+  const prepared = await preparedBundle();
+  if (!prepared.ok) return prepared.exitCode;
+  const resolved = resolveBundleSkill(prepared.bundle, target);
+  if (!resolved.ok) fail(formatSkillError(resolved, prepared.bundle), 2);
+  return journey((opts) => start(`skill:${resolved.skill}`, opts), { resolvedBundle: prepared.bundle, commandArgs });
+}
+
+async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs'>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
-  const opts: JourneyOptions = { repo, explicitDir: values.dir !== undefined, env, io: io(), bundlePath, client: clientOption(), mode: modeOption(), exclude, yes: Boolean(values.yes), offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY) };
+  const opts: JourneyOptions = {
+    repo,
+    explicitDir: values.dir !== undefined,
+    env,
+    io: io(),
+    bundlePath,
+    client: clientOption(),
+    mode: modeOption(),
+    exclude,
+    yes: Boolean(values.yes),
+    offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    ...extra,
+  };
   process.on('SIGINT', () => handleInterrupt(io()));
   await io().splash();
   return run(opts);
@@ -473,12 +503,14 @@ async function main(): Promise<number> {
   if (command === 'log' && sub === undefined) return log();
   if (command === 'summary' && sub === undefined) return summary();
   if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub);
-  if (command === 'skill' && sub === 'list') return skillList();
-  if (command === 'skill' && sub === 'run') {
-    if (!name) fail('Name the skill: wizard skill run <name>. See `wizard skill list`.');
-    if (name === 'straddle-best-practices') fail('straddle-best-practices holds the shared rules every other skill reads; it does not run on its own.');
-    if (!isRunnableSkill(name)) fail(`Unknown skill "${name}". See \`wizard skill list\`.`);
-    return journey((opts) => start(`skill:${name}`, opts));
+  if (command === 'skill') {
+    if (sub === undefined) fail('Name a skill: wizard skill <name>, or run `wizard skill list`.');
+    if (sub === 'list') return skillList();
+    if (sub === 'run') {
+      if (!name) fail('Name the skill: wizard skill <name> (or wizard skill run <name>). See `wizard skill list`.');
+      return runSkill(name, ['skill', 'run', name]);
+    }
+    return runSkill(sub, ['skill', sub]);
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
 }

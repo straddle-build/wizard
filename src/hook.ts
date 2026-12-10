@@ -13,7 +13,7 @@ import { STEP_FILES, appendEvents, sweepTranscriptMarkers, type ObservedEvent } 
 import { field, parseJson, text } from './json.ts';
 import { SKILL_ARTIFACTS } from './programs.ts';
 
-const STEP_FILE = /[\\/]skills[\\/](straddle-[a-z-]+)[\\/]steps[\\/](\d{2}-[a-z0-9-]+)\.md$/;
+const STEP_FILE = /[\\/]skills[\\/]([a-z0-9][a-z0-9-]*)[\\/]steps[\\/](\d{2}-[a-z0-9-]+)\.md$/;
 const EDIT_TOOLS: Record<string, true> = { Edit: true, Write: true, MultiEdit: true, NotebookEdit: true };
 
 const { values } = parseArgs({ options: { events: { type: 'string' }, repo: { type: 'string' }, gate: { type: 'string' } } });
@@ -105,7 +105,7 @@ if (hookEvent === 'SessionStart') {
     const target = classifyTarget(path);
     if (target.kind === 'symlink-escape') {
       deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`, target.rel);
-    } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
+    } else if (target.kind === 'outside' || gate.length === 0 || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {
       // Allowed by the gate. Outside the repository, or once the plan exists, the client's own permission settings or managed policy decide.
     } else {
       deny(`No code edit before the durable plan exists: ${gate.join(' or ')} is not in the repository yet. Run the plan step first.`, target.rel);

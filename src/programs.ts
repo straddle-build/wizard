@@ -53,11 +53,37 @@ const ROUTES = {
   'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: ['straddle-audit-report.md'], sendsStraddleRequests: false, report: 'straddle-audit-report.md' },
 } as const satisfies Record<string, SkillRoute>;
 
-export type SkillName = keyof typeof ROUTES;
-export const SKILLS: Record<SkillName, SkillRoute> = ROUTES;
+export const SHARED_RULES_SKILL = 'straddle-best-practices';
 
-export function isRunnableSkill(name: string): name is SkillName {
+// Strict slug for published plugin skill directory names: never path separators, dots, whitespace, flags, or prototype keys.
+const SKILL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const GENERIC_ADVANCE_ON = ['complete', 'completed', 'clean', 'findings', 'passed', 'ready', 'ready_with_warnings', 'routed', 'migrated', 'done', 'ok'] as const;
+
+export type KnownSkillName = keyof typeof ROUTES;
+export type SkillName = KnownSkillName | (string & {});
+export const SKILLS: Record<KnownSkillName, SkillRoute> = ROUTES;
+
+export function isKnownSkill(name: string): name is KnownSkillName {
   return Object.hasOwn(SKILLS, name);
+}
+
+export function isSkillId(name: string): boolean {
+  return SKILL_ID.test(name) && name !== 'constructor' && name !== 'prototype' && name !== '__proto__';
+}
+
+export function isDirectSkill(name: string): boolean {
+  return isSkillId(name) && name !== SHARED_RULES_SKILL;
+}
+
+export function skillRoute(skill: SkillName): SkillRoute {
+  if (isKnownSkill(skill)) return SKILLS[skill];
+  return {
+    title: skill,
+    advanceOn: GENERIC_ADVANCE_ON,
+    requiresAnyOf: [],
+    editGate: [],
+    sendsStraddleRequests: false,
+  };
 }
 
 export interface Program {
@@ -96,5 +122,5 @@ export function programSkills(name: ProgramName, providers: readonly string[]): 
 }
 
 export function stepTitles(skills: readonly SkillName[]): string {
-  return skills.map((s) => SKILLS[s].title).join(' → ');
+  return skills.map((s) => skillRoute(s).title).join(' → ');
 }

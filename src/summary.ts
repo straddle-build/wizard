@@ -6,8 +6,8 @@ import { globPattern, openRegular, readRepoFile, type RepoFile } from './discove
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { redact } from './log.ts';
 import {
-  CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, MIGRATION_REPORT, SKILLS,
-  programSkills, type ProgramName, type SkillName,
+  CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, MIGRATION_REPORT,
+  programSkills, skillRoute, type ProgramName, type SkillName,
 } from './programs.ts';
 import {
   PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds,
@@ -753,7 +753,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed);
   if (!observed && receipt?.state === 'completed') {
     for (const item of items) {
-      if (!item.finished && !SKILLS[item.skill].record && !SKILLS[item.skill].report) {
+      if (!item.finished && !skillRoute(item.skill).record && !skillRoute(item.skill).report) {
         Object.assign(item, { done: true, finished: true });
       }
     }
@@ -772,7 +772,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     } else {
       detail = p.finished ? 'completed' : 'not recorded';
     }
-    return { skill: p.skill, title: SKILLS[p.skill].title, status, detail };
+    return { skill: p.skill, title: skillRoute(p.skill).title, status, detail };
   });
 
   const passedSteps = steps.filter((s) => s.status === 'passed').map((s) => s.title);
