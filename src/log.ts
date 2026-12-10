@@ -2,31 +2,45 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import stripAnsi from 'strip-ansi';
 import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
-import { openRegular } from './discovery.ts';
+import { globPattern, openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt } from './receipt.ts';
+import { CONTRACT_FILES } from './programs.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, type LoadedReceipt } from './receipt.ts';
+import { REVIEW_REPORT } from './review.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
 // A tool call's highlighted view, as Northwind's integration log draws it (app/integration-log/code.ts).
 interface CodeBlock { code: string; language: string; meta?: string; props: { frame: 'terminal' | 'code' | 'none'; title?: string } }
 
+interface ToolFailure { exitCode?: number }
+
 // One line of the session, from events.jsonl or the client transcript, in time order.
 type Entry =
   | { at: string; kind: 'step'; title: string; file: string }
-  | { at: string; kind: 'tool'; name: string; input: string; block: CodeBlock | null }
+  | { at: string; kind: 'tool'; name: string; input: string; block: CodeBlock | null; failure?: ToolFailure; anchorId?: string }
   | { at: string; kind: 'text'; text: string }
-  | { at: string; kind: 'event'; text: string };
-
+  | { at: string; kind: 'event'; text: string; denied?: boolean; anchorId?: string };
 interface Step { title: string; entries: Entry[] }
 // A transcript the session named but the page can't show, and why.
 interface Unavailable { path: string; problem: string }
-interface SessionLog { steps: Step[]; unavailable: Unavailable[] }
-
+interface FailureJump { id: string; kind: 'failed' | 'denied'; exitCode?: number; label: string }
+interface RunSummary {
+  program: string | null;
+  outcome: string;
+  stateReason: string | null;
+  client: string | null;
+  mode: string | null;
+  bundle: string | null;
+  contractFiles: string[];
+  failures: FailureJump[];
+}
+interface SessionLog { summary: RunSummary; steps: Step[]; unavailable: Unavailable[] }
 // Northwind's integration log rules (lib/recorded-session.ts): sk_/pk_/rk_/whsec_ keys, Bearer and Basic credentials,
 // `KEY=value` and `"secret": "value"` pairs, JWTs, long base64/hex runs, and home directories as `~`. Order matters:
 // Bearer before `Authorization:`. Added here: account and routing numbers, named or standing alone as 8 to 17 digits
@@ -229,7 +243,7 @@ const AFTER_NAMED: RedactRule[] = [
 
 export function redact(raw: string): string {
   const apply = (s: string, rules: readonly RedactRule[]) => rules.reduce((t, [pattern, to]) => (typeof to === 'string' ? t.replace(pattern, to) : t.replace(pattern, to)), s);
-  return apply(redactNamed(redactAuthSchemes(apply(raw, SECRETS))), AFTER_NAMED);
+  return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS))), AFTER_NAMED);
 }
 
 // Long outputs and inputs stop at 2000 characters, always after redaction, so a clip never splits a secret past its rule.
@@ -295,18 +309,108 @@ function resultText(value: unknown): string {
   return text(field(parseJson(raw), 'output')) ?? raw;
 }
 
+interface RawToolResult {
+  source: 'claude' | 'codex';
+  text: string;
+  isError?: boolean;
+  status?: string;
+  rawOutput: unknown;
+}
+
+const SHELL_TOOLS = new Set(['Bash', 'shell', 'exec', 'exec_command', 'shell_command']);
+const EXIT_CODE_HEADER = /^(?:(?:Chunk ID|Wall time|Total output lines|Original token count):[^\n]*\n)*(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
+const EXIT_CODE_IN_ERROR = /\b(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
+
+function parseExitCode(pattern: RegExp, output: string): number | null {
+  const match = pattern.exec(output);
+  if (!match) return null;
+  const code = Number(match[1]);
+  return Number.isInteger(code) ? code : null;
+}
+
+function parsedJsonObject(raw: RawToolResult): Record<string, unknown> | null {
+  const candidate = raw.rawOutput !== null && typeof raw.rawOutput === 'object' && !Array.isArray(raw.rawOutput)
+    ? raw.rawOutput
+    : typeof raw.rawOutput === 'string'
+      ? parseJson(raw.rawOutput)
+      : raw.text.trimStart().startsWith('{')
+        ? parseJson(raw.text)
+        : null;
+  return candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate) ? (candidate as Record<string, unknown>) : null;
+}
+
+function detectToolFailure(toolName: string, raw: RawToolResult): ToolFailure | null {
+  const envelopeFailed = raw.isError === true || raw.status === 'failed' || raw.status === 'error';
+  if (!envelopeFailed && raw.isError === false) return null;
+
+  const reportsExitCode = SHELL_TOOLS.has(toolName)
+    || (raw.source === 'codex' && (toolName === 'apply_patch' || toolName === 'write_stdin'));
+  if (reportsExitCode && raw.source === 'codex') {
+    const parsed = parsedJsonObject(raw);
+    const code = field(field(parsed, 'metadata'), 'exit_code') ?? field(parsed, 'exit_code');
+    if (typeof code === 'number' && Number.isInteger(code)) {
+      if (code !== 0) return { exitCode: code };
+      if (!envelopeFailed) return null;
+    }
+  }
+
+  if (envelopeFailed) {
+    const exitCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart()) ?? parseExitCode(EXIT_CODE_IN_ERROR, raw.text);
+    return exitCode !== null && exitCode !== 0 ? { exitCode } : {};
+  }
+
+  const isMcp = toolName.startsWith('mcp__') || toolName.includes('__');
+  if (isMcp) {
+    const parsed = parsedJsonObject(raw);
+    const isError = field(parsed, 'isError') ?? field(parsed, 'is_error');
+    if (typeof isError === 'boolean') return isError ? {} : null;
+    const err = field(parsed, 'error');
+    if ((typeof err === 'string' && err.trim().length > 0) || (err !== null && typeof err === 'object')) return {};
+    if (/^MCP error\b/i.test(raw.text.trimStart())) return {};
+  }
+
+  if (reportsExitCode) {
+    const headerCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart());
+    if (headerCode !== null && headerCode !== 0) return { exitCode: headerCode };
+  }
+
+  return null;
+}
+
 // Claude Code transcripts and Codex rollouts: assistant text and tool calls, timestamped, each call with the result
 // recorded for it (paired by id, so a resumed session appending to the same file keeps its pairs).
 function transcriptEntries(content: string): Entry[] {
   const rows = content.split('\n').map(parseJson);
-  const results = new Map<string, string>();
+  const results = new Map<string, RawToolResult>();
   for (const row of rows) {
     const payload = field(row, 'payload');
     const call = text(field(payload, 'call_id'));
-    if (call && (text(field(payload, 'type')) ?? '').endsWith('_output')) results.set(call, resultText(field(payload, 'output')));
+    if (call && (text(field(payload, 'type')) ?? '').endsWith('_output')) {
+      const rawOutput = field(payload, 'output');
+      const isErrorField = field(payload, 'is_error') ?? field(payload, 'isError');
+      results.set(call, {
+        source: 'codex',
+        text: resultText(rawOutput),
+        isError: typeof isErrorField === 'boolean' ? isErrorField : undefined,
+        status: text(field(payload, 'status')),
+        rawOutput,
+      });
+    }
     const content = field(field(row, 'message'), 'content');
     if (field(row, 'type') === 'user' && Array.isArray(content)) {
-      for (const block of content) if (field(block, 'type') === 'tool_result') results.set(text(field(block, 'tool_use_id')) ?? '', resultText(field(block, 'content')));
+      for (const block of content) {
+        if (field(block, 'type') !== 'tool_result') continue;
+        const id = text(field(block, 'tool_use_id'));
+        if (!id) continue;
+        const rawOutput = field(block, 'content');
+        const isErrorField = field(block, 'is_error') ?? field(block, 'isError');
+        results.set(id, {
+          source: 'claude',
+          text: resultText(rawOutput),
+          isError: typeof isErrorField === 'boolean' ? isErrorField : undefined,
+          rawOutput,
+        });
+      }
     }
   }
   return rows.flatMap((entry): Entry[] => {
@@ -319,7 +423,10 @@ function transcriptEntries(content: string): Entry[] {
         const args = text(field(payload, 'arguments'));
         const input = args === undefined ? field(payload, 'input') : parseJson(args) ?? args;
         const name = text(field(payload, 'name')) ?? type;
-        return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, results.get(text(field(payload, 'call_id')) ?? '') ?? '') }];
+        const callId = text(field(payload, 'call_id'));
+        const res = callId ? results.get(callId) : undefined;
+        const failure = res ? detectToolFailure(name, res) : null;
+        return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, res?.text ?? ''), ...(failure ? { failure } : {}) }];
       }
       const content = field(payload, 'content');
       if (type !== 'message' || field(payload, 'role') !== 'assistant' || !Array.isArray(content)) return [];
@@ -333,7 +440,10 @@ function transcriptEntries(content: string): Entry[] {
       if (type !== 'tool_use') return [];
       const name = text(field(block, 'name')) ?? 'tool';
       const input = field(block, 'input');
-      return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, results.get(text(field(block, 'id')) ?? '') ?? '') }];
+      const id = text(field(block, 'id'));
+      const res = id ? results.get(id) : undefined;
+      const failure = res ? detectToolFailure(name, res) : null;
+      return [{ at, kind: 'tool', name, input: toolInput(input), block: toolBlock(name, input, res?.text ?? ''), ...(failure ? { failure } : {}) }];
     });
   });
 }
@@ -426,8 +536,7 @@ function transcriptBindingProblem(content: string, sessionId: string, repo: stri
   return window && !verified ? "isn't bound to a recorded session run" : null;
 }
 
-function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[]): ({ text: string } | Unavailable)[] {
-  const loaded = loadReceipt(repo);
+function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[], loaded: LoadedReceipt): ({ text: string } | Unavailable)[] {
   const recordedSessions = new Map<string, Set<ClientName>>();
   const claudeWindows: RunWindow[] = [];
   if (loaded.kind === 'found') {
@@ -495,16 +604,79 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[])
   return results;
 }
 
+const formatToolName = (name: string) => name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
+
+function existingContractFiles(repo: string, exclude: readonly string[]): string[] {
+  const matchers = exclude.map((glob) => new RegExp(globPattern(glob)));
+  const found: string[] = [];
+  for (const name of [...CONTRACT_FILES, REVIEW_REPORT]) {
+    if (matchers.some((re) => re.test(name))) continue;
+    const file = openRegular(join(repo, name));
+    if (!file) continue;
+    closeSync(file.fd);
+    found.push(name);
+  }
+  return found;
+}
+
+function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly Step[]): RunSummary {
+  const failures: FailureJump[] = [];
+  let failureIndex = 0;
+  for (const step of steps) {
+    for (const entry of step.entries) {
+      if (entry.kind === 'tool' && entry.failure) {
+        const id = `failure-${++failureIndex}`;
+        entry.anchorId = id;
+        const displayName = redact(formatToolName(entry.name));
+        const detail = entry.block?.props.frame === 'terminal'
+          ? entry.block.code.split('\n')[0]!
+          : entry.block?.props.title || redact(entry.input);
+        const label = detail.trim() ? `${displayName}: ${detail}` : displayName;
+        failures.push({ id, kind: 'failed', exitCode: entry.failure.exitCode, label });
+      } else if (entry.kind === 'event' && entry.denied) {
+        const id = `failure-${++failureIndex}`;
+        entry.anchorId = id;
+        failures.push({ id, kind: 'denied', label: redact(entry.text) });
+      }
+    }
+  }
+  if (loaded.kind === 'found') {
+    const { receipt } = loaded;
+    const client = receipt.client ?? ([...new Set(receipt.sessions.map((s) => s.client))].join(', ') || null);
+    return {
+      program: receipt.program,
+      outcome: receipt.state,
+      stateReason: receipt.stateReason.trim() || null,
+      client,
+      mode: receipt.mode,
+      bundle: receipt.bundle ? `${receipt.bundle.pluginVersion} (${receipt.bundle.kind})` : null,
+      contractFiles: existingContractFiles(repo, receipt.exclude),
+      failures,
+    };
+  }
+  return {
+    program: null,
+    outcome: loaded.kind === 'invalid' ? 'invalid receipt' : 'no receipt',
+    stateReason: loaded.kind === 'invalid' ? loaded.reason : null,
+    client: null,
+    mode: null,
+    bundle: null,
+    contractFiles: existingContractFiles(repo, []),
+    failures,
+  };
+}
+
 // Null when the Wizard recorded no session here.
 function sessionLog(repo: string): SessionLog | null {
   const { events } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
   if (!events.length) return null;
-  const transcripts = resolveBoundTranscripts(repo, events);
+  const loaded = loadReceipt(repo);
+  const transcripts = resolveBoundTranscripts(repo, events, loaded);
   const entries: Entry[] = [
     ...events.flatMap((e): Entry[] => {
       if (e.kind === 'step-entered') return [{ at: e.at, kind: 'step', title: `${e.skill} · ${e.step}`, file: `/skills/${e.skill}/steps/${e.step}.md` }];
       const line = eventText(e);
-      return line ? [{ at: e.at, kind: 'event', text: line }] : [];
+      return line ? [{ at: e.at, kind: 'event', text: line, ...(e.kind === 'edit-denied' ? { denied: true } : {}) }] : [];
     }),
     ...transcripts.flatMap((t) => ('text' in t ? transcriptEntries(t.text) : [])),
   ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
@@ -516,9 +688,10 @@ function sessionLog(repo: string): SessionLog | null {
     const opener = last?.kind === 'tool' && last.input.includes(e.file) ? steps.at(-1)!.entries.pop()! : null;
     steps.push({ title: e.title, entries: opener ? [opener] : [] });
   }
-  return { steps: steps.filter((s, i) => i > 0 || s.entries.length), unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
+  const keptSteps = steps.filter((s, i) => i > 0 || s.entries.length);
+  const summary = buildRunSummary(repo, loaded, keptSteps);
+  return { summary, steps: keptSteps, unavailable: transcripts.flatMap((t) => ('problem' in t ? [t] : [])) };
 }
-
 const escape = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 // Redaction first, then HTML escaping, for every recorded string the page shows.
 const clean = (s: string) => escape(redact(s));
@@ -580,7 +753,31 @@ function tableHtml(lines: readonly string[]): string {
   return `<div class="md" tabindex="0"><pre aria-hidden="true">${terminalHtml(lines.join('\n'))}</pre><div class="visually-hidden"><table><thead><tr>${head.map((c) => cell('th', c)).join('')}</tr></thead><tbody>${body.map((r) => `<tr>${r.map((c) => cell('td', c)).join('')}</tr>`).join('')}</tbody></table></div></div>`;
 }
 
-const row = (at: string, who: string, body: string, kind = '') => `<div class="row${kind}"><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
+const failureBadgeText = (kind: 'failed' | 'denied', exitCode?: number): string =>
+  kind === 'denied' ? 'DENIED' : exitCode !== undefined ? `FAILED (exit ${exitCode})` : 'FAILED';
+const failureBadgeHtml = (kind: 'failed' | 'denied', exitCode?: number): string =>
+  `<span class="badge ${kind === 'denied' ? 'denied' : 'fail'}">${escape(failureBadgeText(kind, exitCode))}</span>`;
+const summaryLabel = (label: string, max = 96): string => {
+  const singleLine = label.replace(/\s+/g, ' ').trim();
+  return escape(singleLine.length > max ? `${singleLine.slice(0, max - 1)}…` : singleLine);
+};
+function renderRunSummary(summary: RunSummary): string {
+  const outcome = summary.stateReason
+    ? `${clean(summary.outcome)} <span class="summary-reason">(${clean(summary.stateReason)})</span>`
+    : clean(summary.outcome);
+  const client = summary.client
+    ? clean(summary.mode ? `${summary.client} (${summary.mode})` : summary.client)
+    : 'Not recorded';
+  const contracts = summary.contractFiles.length
+    ? `<span class="contract-list">${summary.contractFiles.map((f) => `<code class="contract-file">${clean(f)}</code>`).join(' ')}</span>`
+    : 'None';
+  const failures = summary.failures.length
+    ? `<span>${summary.failures.length} ${summary.failures.length === 1 ? 'failure' : 'failures'}</span><ul class="failure-jumps">${summary.failures.map((f) => `<li><a class="jump-link" href="#${escape(f.id)}">${failureBadgeHtml(f.kind, f.exitCode)} <span>${summaryLabel(f.label)}</span></a></li>`).join('')}</ul>`
+    : '<span class="badge ok">0 failures</span>';
+  return `<header class="run-summary" aria-label="Run summary"><dl class="summary-grid"><div><dt>Program</dt><dd>${summary.program ? clean(summary.program) : 'Not recorded'}</dd></div><div><dt>Outcome</dt><dd>${outcome}</dd></div><div><dt>Client</dt><dd>${client}</dd></div><div><dt>Bundle</dt><dd>${summary.bundle ? clean(summary.bundle) : 'Not recorded'}</dd></div><div class="summary-wide"><dt>Contract files</dt><dd>${contracts}</dd></div><div class="summary-wide"><dt>Failures</dt><dd>${failures}</dd></div></dl></header>`;
+}
+const row = (at: string, who: string, body: string, kind = '', id?: string) =>
+  `<div class="row${kind}"${id ? ` id="${escape(id)}"` : ''}><span class="at">${clean(at)}</span><span class="who">${who}</span>${body}</div>`;
 
 // Highlights every tool block with Expressive Code and Shiki's Ayu Mirage. Imported here, not at the top: every Wizard
 // command loads this module, and only `wizard log` should pay for the highlighter. Everything comes from installed
@@ -632,14 +829,22 @@ async function renderLog(log: SessionLog, repo: string): Promise<string> {
       if (e.kind === 'tool') {
         const summary = !e.block ? '' : e.block.props.frame === 'terminal' ? e.block.code.split('\n')[0]! : e.block.props.title || 'result';
         const fields = e.block && e.block.props.frame !== 'none' ? '' : `<pre class="fields">${escape(clip(redact(e.input)))}</pre>`;
-        const name = e.name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
-        return row(e.at, clean(name), `<div class="body">${fields}${e.block ? `<details><summary>${escape(summary)}</summary>${highlighted.get(e.block)}</details>` : ''}</div>`, ' tool');
+        const name = formatToolName(e.name);
+        const badge = e.failure ? failureBadgeHtml('failed', e.failure.exitCode) : '';
+        const details = e.block
+          ? `<details><summary>${badge}${badge && summary ? ' ' : ''}${escape(summary)}</summary>${highlighted.get(e.block)}</details>`
+          : '';
+        const statusLine = !e.block && badge ? `<p class="failure-status">${badge}</p>` : '';
+        return row(e.at, clean(name), `<div class="body">${statusLine}${fields}${details}</div>`, e.failure ? ' tool is-failed' : ' tool', e.anchorId);
       }
       // A reply's prose and tables keep the terminal's 96 columns, so they scroll sideways on a narrow screen and take
       // keyboard focus for that.
       if (e.kind === 'text') {
         const parts = replies.get(e)!.map((p) => ('block' in p ? highlighted.get(p.block)! : 'table' in p ? tableHtml(p.table) : `<pre class="md" tabindex="0">${terminalHtml(p.prose)}</pre>`));
         return row(e.at, 'agent', `<div class="body">${parts.join('')}</div>`);
+      }
+      if (e.kind === 'event' && e.denied) {
+        return row(e.at, 'wizard', `<div class="body">${failureBadgeHtml('denied')} ${clean(e.text)}</div>`, ' wizard is-denied', e.anchorId);
       }
       return row(e.at, 'wizard', `<div class="body">${clean(e.kind === 'event' ? e.text : e.title)}</div>`, ' wizard');
     });
@@ -670,12 +875,63 @@ summary:focus-visible,.md:focus-visible{outline:2px solid var(--accent);outline-
 .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
 .t1{font-weight:bold}.t2{color:var(--muted)}.t36{color:var(--accent)}.t1-36{color:var(--heading);font-weight:bold}.t32{color:#bae67e}.t33{color:var(--heading)}.t31{color:#f28779}
 .warn{color:#f28779}
+.badge{display:inline-block;font-size:.75rem;font-weight:700;line-height:1.2;padding:.1rem .4rem;border-radius:.25rem;vertical-align:baseline;margin-right:.35rem;letter-spacing:.02em}
+.badge.fail{background:#4a2328;color:#ffb4a8;border:1px solid #f28779}
+.badge.denied{background:#42331c;color:#ffd580;border:1px solid #ffcc66}
+.badge.ok{background:#20352a;color:#bae67e;border:1px solid #7fb069}
+.failure-status{margin:0 0 .25rem}
+.row.is-failed{background:rgba(242,135,121,.06);border-top-color:#6b353c}
+.row.is-denied{background:rgba(255,204,102,.06);border-top-color:#6b5530}
+.row:target{outline:2px solid var(--accent);outline-offset:-2px}
+.run-summary{background:var(--panel);border:1px solid var(--line);border-radius:.35rem;padding:.85rem 1rem;margin:1rem 0 1.25rem}
+.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.65rem 1.25rem;margin:0}
+.summary-grid>div{min-width:0}
+.summary-wide{grid-column:1/-1;border-top:1px solid var(--line);padding-top:.65rem}
+.summary-grid dt{color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;margin:0 0 .15rem}
+.summary-grid dd{margin:0;color:var(--fg);overflow-wrap:anywhere}
+.summary-reason{color:var(--muted)}
+.contract-list{display:flex;flex-wrap:wrap;gap:.35rem}
+.contract-file{background:var(--bg);border:1px solid var(--line);border-radius:.2rem;padding:.05rem .35rem;font-size:.82rem}
+.failure-jumps{list-style:none;margin:.35rem 0 0;padding:0;display:flex;flex-direction:column;gap:.3rem}
+.jump-link{color:var(--accent);text-decoration:none;display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.2rem}
+.jump-link:hover,.jump-link:focus-visible{text-decoration:underline;outline-offset:2px}
 @media (max-width:640px){body{padding:1rem}h1{font-size:1.2rem}.row{display:flex;flex-wrap:wrap;gap:0 1rem}.row .body{flex:0 0 100%;margin-top:.25rem}}
 .md{line-height:1.2}
 </style>
 <style>${code.styles}</style>
+<style>
+@media print{
+:root,.expressive-code{color-scheme:light;--bg:#ffffff;--panel:#f8f9fb;--fg:#111111;--muted:#475569;--line:#cbd5e1;--accent:#0b5cab;--heading:#1f2430;--ec-codeBg:#f8f9fb;--ec-codeFg:#111111;--ec-brdCol:#cbd5e1;--ec-gtrFg:#475569;--ec-gtrBrdCol:#cbd5e1;--ec-frm-edBg:#f8f9fb;--ec-frm-edTabBarBg:#f1f5f9;--ec-frm-edTabBarBrdCol:#cbd5e1;--ec-frm-edTabBarBrdBtmCol:#cbd5e1;--ec-frm-edActTabBg:#ffffff;--ec-frm-edActTabFg:#111111;--ec-frm-edActTabBrdCol:#cbd5e1;--ec-frm-trmBg:#f8f9fb;--ec-frm-trmTtbBg:#f1f5f9;--ec-frm-trmTtbFg:#111111;--ec-frm-trmTtbBrdBtmCol:#cbd5e1;--ec-frm-frameBoxShdCssVal:none;--ec-tm-insBg:#dcfce7;--ec-tm-delBg:#fee2e2;--ec-tm-insDiffIndCol:#166534;--ec-tm-delDiffIndCol:#991b1b}
+html,body{background:#ffffff;color:#111111;max-width:none;padding:0;margin:0;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+h1,h2,.who,.summary-grid dd{color:#111111}
+h2{border-bottom:1px solid #cbd5e1;padding-bottom:.2rem;break-after:avoid;page-break-after:avoid}
+.tool .who,.jump-link{color:#0b5cab}
+.at,.wizard .body,.summary-grid dt,.summary-reason,.t2{color:#475569}
+.t36{color:#0b5cab}.t1-36{color:#111111;font-weight:bold}.t32{color:#166534}.t33{color:#854d0e}.t31,.warn{color:#991b1b}
+.run-summary{background:#fdfdfd;color:#111111;border:1px solid #cbd5e1;break-inside:avoid;page-break-inside:avoid}
+.contract-file{background:#f1f5f9;color:#111111;border-color:#cbd5e1}
+.jump-link{text-decoration:underline}
+.badge.fail{background:#fee2e2;color:#991b1b;border-color:#dc2626}
+.badge.denied{background:#fef3c7;color:#92400e;border-color:#d97706}
+.badge.ok{background:#dcfce7;color:#166534;border-color:#16a34a}
+.row{border-top-color:#cbd5e1}
+.row.is-failed{background:#fff5f5;border-top-color:#dc2626}
+.row.is-denied{background:#fffbeb;border-top-color:#d97706}
+.row:target{outline:none}
+.md,.md pre,.fields,.code-fallback,pre,code{white-space:pre-wrap;overflow:visible;overflow-wrap:anywhere}
+.code-fallback{background:#f8f9fb;color:#111111;border:1px solid #cbd5e1}
+.expressive-code,.expressive-code .frame,.expressive-code pre,.expressive-code code,.expressive-code .header,.expressive-code .title{background:#f8f9fb!important;color:#111111!important;border-color:#cbd5e1!important;box-shadow:none!important}
+.expressive-code .header{background:#f1f5f9!important}
+.expressive-code pre,.expressive-code code,.expressive-code .ec-line,.expressive-code .ec-line .code{white-space:pre-wrap!important;overflow:visible!important;overflow-wrap:anywhere!important}
+.expressive-code pre code span{color:#111111!important}
+.expressive-code .ec-line.ins{background:#dcfce7!important}
+.expressive-code .ec-line.del{background:#fee2e2!important}
+.expressive-code .copy{display:none!important}
+}
+</style>
 <script type="module">${code.script}</script>
 <main><h1>Straddle Wizard session log</h1><p>${clean(repo)}. Built on this machine from ${WIZARD_DIR}/events.jsonl and your agent's transcript; nothing was uploaded.</p>
+${renderRunSummary(log.summary)}
 ${missing.join('\n')}
 ${steps.join('\n')}
 </main>

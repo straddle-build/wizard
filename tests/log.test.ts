@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { offerLog, openFile } from '../src/log.ts';
+import { offerLog, openFile, redact } from '../src/log.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { runWizard, tempDir, writeFiles } from './helpers.ts';
@@ -888,4 +888,254 @@ test('wizard log refuses mismatched Codex metadata and never crosses client tran
   }
   assert.match(html, /belongs to a different session/);
   assert.match(html, /isn't bound to a recorded Claude Code session/);
+});
+
+test('failure badges: Claude Code tool_result errors, MCP errors, empty-result failures, and edit-denied events render visible badges without false positives', async () => {
+  const repo = realpathSync(tempDir('log-failures-claude'));
+  const dir = tempDir('log-failures-claude-transcript');
+  const session = 'fail1234-0000';
+  const transcriptPath = join(dir, `${session}.jsonl`);
+  const events = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session, transcript: transcriptPath },
+    { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+    { at: '2026-10-03T10:00:08.000Z', kind: 'edit-denied', path: 'src/payments.ts' },
+  ];
+  const transcript = [
+    assistant('2026-10-03T10:00:02.000Z', { type: 'tool_use', id: 'pass-bash', name: 'Bash', input: { command: 'npm test' } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:02.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'pass-bash', is_error: false, content: 'Exit code: 0\nError: expected validation error handled\n12 passing' }] } }),
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'pass-read', name: 'Read', input: { file_path: 'fixtures/error.json' } }),
+    result('pass-read', '{"status":"failed","error":"insufficient_funds"}'),
+    assistant('2026-10-03T10:00:03.100Z', { type: 'tool_use', id: 'pass-charge', name: 'Bash', input: { command: 'cat charge.json' } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'pass-charge', is_error: false, content: '{"status":"failed","error":"insufficient_funds"}' }] } }),
+    assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'pass-fixture', name: 'Bash', input: { command: 'cat process.json' } }),
+    result('pass-fixture', '{"exit_code":1,"status":"failed"}'),
+    assistant('2026-10-03T10:00:04.000Z', { type: 'tool_use', id: 'fail-bash', name: 'Bash', input: { command: 'npm run build' } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:04.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'fail-bash', is_error: true, content: 'Exit code 2\nTS2322: Type error' }] } }),
+    assistant('2026-10-03T10:00:05.000Z', { type: 'tool_use', id: 'fail-mcp', name: 'mcp__plugin_straddle_straddle-api__execute-request', input: { path: '/v1/charges' } }),
+    result('fail-mcp', JSON.stringify({ isError: true, content: [{ type: 'text', text: '401 Unauthorized' }] })),
+    assistant('2026-10-03T10:00:06.000Z', { type: 'tool_use', id: 'fail-empty', name: 'mcp__plugin_straddle_straddle-api__ping', input: { probe: true } }),
+    JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:06.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'fail-empty', is_error: true, content: '' }] } }),
+  ].join('\n');
+  saveSessions(repo, [{ client: 'claude', sessionId: session }]);
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  writeFiles(dir, { [`${session}.jsonl`]: transcript });
+
+  const html = await page(repo);
+  assert.match(html, /<summary>\$ npm test<\/summary>/, 'passing Bash call should not have a failure badge');
+  assert.ok(html.includes('<summary>$ cat charge.json</summary>'), 'the charge failed, not cat');
+  assert.ok(html.includes('<summary>$ cat process.json</summary>'), 'stdout is not process metadata');
+  assert.doesNotMatch(html, /id="failure-\d+"[^>]*>[\s\S]*?fixtures\/error\.json/, 'Read of JSON fixture with error text must not trigger failure');
+  assert.match(html, /class="row tool is-failed" id="failure-1"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 2\)<\/span> \$ npm run build<\/summary>/);
+  assert.match(html, /class="row tool is-failed" id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
+  assert.match(html, /class="row tool is-failed" id="failure-3"[\s\S]*?<p class="failure-status"><span class="badge fail">FAILED<\/span><\/p>/);
+  assert.match(html, /class="row wizard is-denied" id="failure-4"[\s\S]*?<span class="badge denied">DENIED<\/span> Blocked an edit before the plan existed: src\/payments\.ts/);
+  assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
+});
+
+test('failure badges: Codex non-zero exit_code, Exit code header, Process exited header, and status failed get badges while exit_code 0 stays clean', async () => {
+  const repo = realpathSync(tempDir('log-failures-codex'));
+  const codexHome = tempDir('log-failures-codex-home');
+  const id = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a70';
+  const events = [
+    { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session: id },
+    { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-test', step: '01-begin' },
+  ];
+  const rollout = [
+    { timestamp: '2026-10-03T10:00:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: '{"command":["npm","test"]}', call_id: 'c-ok' } },
+    { timestamp: '2026-10-03T10:00:02.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-ok', output: JSON.stringify({ output: 'Error: expected test case passed', metadata: { exit_code: 0 } }) } },
+    { timestamp: '2026-10-03T10:00:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: '{"command":["npm","run","lint"]}', call_id: 'c-meta' } },
+    { timestamp: '2026-10-03T10:00:03.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-meta', output: JSON.stringify({ output: 'lint failed', metadata: { exit_code: 1 } }) } },
+    { timestamp: '2026-10-03T10:00:04.000Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"pytest"}', call_id: 'c-header' } },
+    { timestamp: '2026-10-03T10:00:04.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-header', output: 'Chunk ID: 1\nWall time: 0.4 seconds\nProcess exited with code 127\nOutput:\npytest: not found' } },
+    { timestamp: '2026-10-03T10:00:05.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec', input: { command: 'make check' }, call_id: 'c-custom' } },
+    { timestamp: '2026-10-03T10:00:05.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-custom', output: 'Exit code: 3\nmissing target' } },
+    { timestamp: '2026-10-03T10:00:06.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__charge', arguments: '{"amount":100}', call_id: 'c-status' } },
+    { timestamp: '2026-10-03T10:00:06.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-status', status: 'failed', output: 'connection refused' } },
+    { timestamp: '2026-10-03T10:00:07.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__get-charge', arguments: '{}', call_id: 'c-charge' } },
+    { timestamp: '2026-10-03T10:00:07.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-charge', output: '{"id":"chg_example","status":"failed"}' } },
+    { timestamp: '2026-10-03T10:00:08.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Delete File: missing.ts\n*** End Patch', call_id: 'patch-missing' } },
+    { timestamp: '2026-10-03T10:00:08.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'patch-missing', output: JSON.stringify({ output: 'File not found', metadata: { exit_code: 1 } }) } },
+    { timestamp: '2026-10-03T10:00:09.000Z', type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', arguments: '{"session_id":42,"chars":""}', call_id: 'poll' } },
+    { timestamp: '2026-10-03T10:00:09.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'poll', output: 'Process exited with code 1\nOutput:\nTests failed' } },
+    { timestamp: '2026-10-03T10:00:10.000Z', type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Delete File: existing.ts\n*** End Patch', call_id: 'patch-ok' } },
+    { timestamp: '2026-10-03T10:00:10.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'patch-ok', output: JSON.stringify({ output: 'Success', metadata: { exit_code: 0 } }) } },
+  ];
+  saveSessions(repo, [{ client: 'codex', sessionId: id }]);
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+  writeFiles(codexHome, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: rollout.map((e) => JSON.stringify(e)).join('\n') + '\n' });
+
+  const r = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: codexHome } });
+  assert.equal(r.code, 0, r.stderr);
+  const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
+  assert.match(html, /<summary>\$ npm test<\/summary>/, 'exit_code 0 must not render a failure badge');
+  assert.match(html, /id="failure-1"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 1\)<\/span> \$ npm run lint<\/summary>/);
+  assert.match(html, /id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 127\)<\/span> \$ pytest<\/summary>/);
+  assert.match(html, /id="failure-3"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 3\)<\/span> result<\/summary>/);
+  assert.match(html, /id="failure-4"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
+  const jumps = [...html.matchAll(/href="#(failure-\d+)">(.+?)<\/a>/g)].map(([, id, label]) => [id, shown(label!)]);
+  assert.deepEqual(jumps.slice(4), [
+    ['failure-5', 'FAILED (exit 1) apply_patch: *** Begin Patch *** Delete File: missing.ts *** End Patch'],
+    ['failure-6', 'FAILED (exit 1) write_stdin: session_id: 42 chars:'],
+  ]);
+  const rows = html.split('<div class="row tool').slice(1).filter((row) => /class="who">(apply_patch|write_stdin)</.test(row));
+  assert.deepEqual(rows.map((row) => [row.match(/^[^>]*id="([^"]+)"/)?.[1], shown(row.match(/<summary>(.*?)<\/summary>/)![1]!)]), [
+    ['failure-5', 'FAILED (exit 1) result'],
+    ['failure-6', 'FAILED (exit 1) result'],
+    [undefined, 'result'],
+  ]);
+  assert.equal(html.match(/id="failure-\d+"/g)?.length, 6);
+});
+
+test('MCP error results link to failed rows without exposing raw inputs in the jump labels', async () => {
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'invalid', name: 'mcp__straddle__create_paykey', input: { api_key: 'labelProbeCanary' } }),
+    result('invalid', '{"error":"Invalid params"}'),
+    assistant('2026-10-03T10:00:04.000Z', { type: 'tool_use', id: 'offline', name: 'mcp__straddle__request', input: { path: '/v1/charges' } }),
+    result('offline', 'MCP error -32603: Service unavailable'),
+  ].join('\n'));
+  const html = await page(repo);
+  assert.ok(!html.includes('labelProbeCanary'), 'the raw MCP input must not appear anywhere in the shareable log');
+  const jumps = [...html.matchAll(/<a class="jump-link" href="#([^"]+)">([^]*?)<\/a>/g)].map(([, id, label]) => [id, shown(label!)]);
+  assert.deepEqual(jumps, [
+    ['failure-1', 'FAILED straddle create_paykey: api_key: [redacted]'],
+    ['failure-2', 'FAILED straddle request: path: /v1/charges'],
+  ]);
+  const rows = [...html.matchAll(/<div class="row tool is-failed" id="([^"]+)">[^]*?<summary>(.*?)<\/summary>/g)].map(([, id, summary]) => [id, shown(summary!)]);
+  assert.deepEqual(rows, [['failure-1', 'FAILED result'], ['failure-2', 'FAILED result']]);
+});
+
+test('run-summary header: renders metadata, on-disk contract files respecting exclusions and symlinks, jump links, and redacts secrets', async () => {
+  const repo = realpathSync(tempDir('log-summary'));
+  const dir = tempDir('log-summary-transcript');
+  const outside = tempDir('log-summary-outside');
+  const session = 'sum12345-0000';
+  const transcriptPath = join(dir, `${session}.jsonl`);
+
+  const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
+  receipt.client = 'claude';
+  receipt.mode = 'auto';
+  const stateKey = ['sk', 'live', '51SummarySecretCanary01'].join('_');
+  receipt.state = 'blocked';
+  receipt.stateReason = `Auth failed with ${stateKey}`;
+  receipt.exclude = ['straddle-go-live-report.md'];
+  receipt.bundle = { kind: 'release', pluginVersion: '0.1.5', contentSha256: 'a'.repeat(64), path: '/bundle' };
+  receipt.sessions = [{
+    client: 'claude',
+    sessionId: session,
+    skills: ['straddle-setup', 'straddle-plan'],
+    startedAt: '2026-10-03T09:59:59.000Z',
+    endedAt: '2026-10-03T10:00:10.000Z',
+    exit: { code: 1, signal: null },
+    changedFiles: [],
+    evidenceLimits: [],
+    checklist: [],
+  }];
+  saveReceipt(receipt);
+
+  writeFiles(outside, { 'secret-target.md': 'NEVER_READ_SYMLINK_CONTENT' });
+  writeFiles(repo, {
+    'straddle-setup.md': '# Setup\nNEVER_READ_CONTRACT_CONTENT',
+    'straddle-payment-review.md': '# Review\n',
+    'straddle-go-live-report.md': '# Excluded\n',
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start', session, transcript: transcriptPath },
+      { at: '2026-10-03T10:00:01.000Z', kind: 'step-entered', skill: 'straddle-setup', step: '01-begin' },
+      { at: '2026-10-03T10:00:05.000Z', kind: 'edit-denied', path: 'src/index.ts' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  symlinkSync(join(outside, 'secret-target.md'), join(repo, 'straddle-integration-plan.md'));
+  writeFiles(dir, {
+    [`${session}.jsonl`]: [
+      assistant('2026-10-03T10:00:02.000Z', { type: 'tool_use', id: 'cmd1', name: 'Bash', input: { command: 'API_KEY=zqSummaryCmdSecret123 npm test' } }),
+      JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:02.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd1', is_error: true, content: 'Exit code 1\nfailed' }] } }),
+    ].join('\n'),
+  });
+
+  const html = await page(repo);
+  const header = /<header class="run-summary"[\s\S]*?<\/header>/.exec(html)?.[0] ?? '';
+  assert.ok(header.length > 0, 'missing run-summary header');
+  assert.match(header, /<dt>Program<\/dt><dd>integrate<\/dd>/);
+  assert.match(header, /<dt>Outcome<\/dt><dd>blocked <span class="summary-reason">\(Auth failed with \[redacted\]\)<\/span><\/dd>/);
+  assert.match(header, /<dt>Client<\/dt><dd>claude \(auto\)<\/dd>/);
+  assert.match(header, /<dt>Bundle<\/dt><dd>0\.1\.5 \(release\)<\/dd>/);
+  assert.ok(header.includes('straddle-setup.md'), 'on-disk contract file should be listed');
+  assert.ok(header.includes('straddle-payment-review.md'), 'on-disk review report should be listed');
+  assert.ok(!header.includes('straddle-go-live-report.md'), 'excluded contract file must not be revealed');
+  assert.ok(!header.includes('straddle-integration-plan.md'), 'symlinked contract file must not be listed');
+  assert.ok(!html.includes('NEVER_READ_SYMLINK_CONTENT'));
+  assert.ok(!html.includes('NEVER_READ_CONTRACT_CONTENT'));
+  assert.ok(!html.includes(stateKey), 'stateReason secret must be redacted');
+  assert.ok(!html.includes('zqSummaryCmdSecret123'), 'failure jump label secret must be redacted');
+
+  const jumpIds = [...header.matchAll(/href="#(failure-\d+)"/g)].map((m) => m[1]);
+  const rowIds = [...html.matchAll(/id="(failure-\d+)"/g)].map((m) => m[1]);
+  assert.deepEqual(jumpIds, ['failure-1', 'failure-2']);
+  assert.deepEqual(rowIds, jumpIds);
+  assert.match(header, /href="#failure-1"[\s\S]*?FAILED \(exit 1\)[\s\S]*?Bash: \$ API_KEY=\[redacted\] npm test/);
+  assert.match(header, /href="#failure-2"[\s\S]*?DENIED[\s\S]*?Blocked an edit before the plan existed: src\/index\.ts/);
+});
+
+test('run-summary header: falls back cleanly when receipt is absent or invalid and shows 0 failures on clean runs', async () => {
+  const cleanRepo = recorded(assistant('2026-10-03T10:00:03.000Z', { type: 'text', text: 'All good.' }));
+  const cleanHtml = await page(cleanRepo);
+  const cleanHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(cleanHtml)?.[0] ?? '';
+  assert.match(cleanHeader, /<span class="badge ok">0 failures<\/span>/);
+
+  const noReceiptRepo = realpathSync(tempDir('log-no-receipt'));
+  writeFiles(noReceiptRepo, {
+    'straddle-setup.md': '# Setup\n',
+    '.straddle-wizard/events.jsonl': [
+      { at: '2026-10-03T10:00:00.000Z', kind: 'session-start' },
+      { at: '2026-10-03T10:00:02.000Z', kind: 'edit-denied', path: 'app.ts' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  });
+  const noReceiptHtml = await page(noReceiptRepo);
+  const noReceiptHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(noReceiptHtml)?.[0] ?? '';
+  assert.match(noReceiptHeader, /<dt>Outcome<\/dt><dd>no receipt<\/dd>/);
+  assert.ok(noReceiptHeader.includes('straddle-setup.md'));
+  assert.match(noReceiptHeader, /href="#failure-1"[\s\S]*?DENIED/);
+
+  const invalidReceiptRepo = realpathSync(tempDir('log-invalid-receipt'));
+  writeFiles(invalidReceiptRepo, {
+    '.straddle-wizard/receipt.json': '{not valid json',
+    '.straddle-wizard/events.jsonl': JSON.stringify({ at: '2026-10-03T10:00:00.000Z', kind: 'session-start' }) + '\n',
+  });
+  const invalidHtml = await page(invalidReceiptRepo);
+  const invalidHeader = /<header class="run-summary"[\s\S]*?<\/header>/.exec(invalidHtml)?.[0] ?? '';
+  assert.match(invalidHeader, /<dt>Outcome<\/dt><dd>invalid receipt/);
+  assert.match(invalidHeader, /<span class="badge ok">0 failures<\/span>/);
+});
+
+test('print styling and self-containment: @media print overrides dark surfaces and Expressive Code blocks with zero external URLs', async () => {
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test' } }),
+    result('b1', [{ type: 'text', text: 'all passing' }]),
+  ].join('\n'));
+  const html = await page(repo);
+  const printStyle = /<style>\s*@media print\{([\s\S]*?)\}\s*<\/style>/.exec(html)?.[1] ?? '';
+  assert.ok(printStyle.length > 0, 'missing @media print stylesheet');
+  assert.match(printStyle, /background:#ffffff/);
+  assert.match(printStyle, /color:#111111/);
+  assert.match(printStyle, /\.run-summary\{[^}]*break-inside:avoid/);
+  assert.match(printStyle, /\.expressive-code pre code span\{color:#111111!important\}/);
+  assert.match(printStyle, /\.expressive-code \.copy\{display:none!important\}/);
+  assert.match(printStyle, /white-space:pre-wrap/);
+
+  assert.doesNotMatch(html, /https?:\/\//i, 'generated session-log.html must not embed external URLs');
+  assert.doesNotMatch(html, /<link\b/i, 'generated session-log.html must not use external <link> tags');
+  assert.doesNotMatch(html, /<script[^>]+src=/i, 'generated session-log.html must not load external scripts');
+  assert.doesNotMatch(html, /@import\b/i, 'generated session-log.html must not use CSS @import');
+  assert.doesNotMatch(printStyle, /url\(/i, 'print stylesheet must not use url()');
+});
+
+test('redact strips ANSI escape sequences before matching secrets, paykeys, auth tokens, JWTs, and PII', () => {
+  const apiKey = ['sk', 'live', 'CANARY998877665544'].join('_');
+  const paykey = 'pk7.ansi.canary.token.0099';
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJhbnNpIn0', 'c2lnbmF0dXJlYW5zaQ'].join('.');
+  assert.equal(redact(`\x1b[31m${apiKey}\x1b[0m`), '[redacted]');
+  assert.equal(redact(`\x1b[32m${paykey}\x1b[0m`), '[redacted]');
+  assert.equal(redact('\x1b[33mBearer ansiBearerSecretToken123\x1b[0m'), 'Bearer [redacted]');
+  assert.equal(redact(`\x1b[1m${jwt}\x1b[0m`), '[redacted]');
+  assert.equal(redact('\x1b[1mAPI_KEY\x1b[0m=\x1b[36mansiNamedSecret99\x1b[0m'), 'API_KEY=[redacted]');
+  assert.equal(redact('\x1b[31m123-45-6789\x1b[0m'), '[redacted]');
 });
