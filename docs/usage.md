@@ -256,3 +256,44 @@ The review process receives read-only permissions: Claude Code has no shell, and
 Open Critical or High findings appear as warnings in Go Live. The readiness review can still report ready, so read the findings before proceeding. Fixes return to Integrate after approval. An incomplete review also produces a warning. Ctrl-C stops review without saving a report, and resume tries again. A saved report is reused only when its plan and code hashes still match.
 
 Claude Code Manual receives a command for a separate review session. Codex Manual and Cursor continue with the standard program. The full review contract lives in the selected skills bundle's `wizard-program.md` reference.
+
+## Added in 0.2.0
+
+### Review a branch before merging
+
+Run `wizard review` outside a guided integration to review committed payment code. Specify the target branch or commit with `--base <ref>`. For example, to review your branch against `origin/main` with Codex:
+
+```sh
+wizard review --base origin/main --client codex
+```
+
+The review compares committed changes through `HEAD`. Commit the edits you want reviewed and stash unrelated edits first; there is no `--staged` mode. Choose `--client claude` or `--client codex` for the read-only review. Repeat `--exclude <glob>` to leave paths out of the comparison.
+
+Use `--ci` to run without prompts and `--json` for machine-readable results. Wizard saves the review report as `straddle-payment-review.md`. The exit codes apply both locally and in CI:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Review completed with no Critical or High findings. |
+| `1` | The review found a Critical or High issue, could not finish, or encountered an error. |
+| `2` | Invalid command usage, such as omitting `--base`. |
+| `130` | Review cancelled. |
+
+### Summarize a run for a pull request
+
+A completed guided run writes `straddle-pr-summary.md` in the selected project, including when you finish after Test and skip Go Live. The summary brings together step outcomes, payment review findings, and Go Live evidence from the saved run. Wizard redacts the Markdown before writing it.
+
+Run `wizard summary` to regenerate the file and print its contents. Use `--dir <path>` to select the project and repeat `--exclude <glob>` to omit additional files. `--json` prints structured results and still writes the Markdown file.
+
+### Configure MCP for more clients
+
+`wizard mcp add` and `wizard mcp remove` accept `--client vscode` (VS Code), `--client copilot` (GitHub Copilot CLI), and `--client opencode` (OpenCode). For example, use `wizard mcp add --client vscode` to configure the Straddle servers, then `wizard status` to check their registration. These clients support MCP only; Wizard doesn't start guided sessions in them.
+
+### Choose the app and migration path
+
+Discovery recognizes Java projects using Maven or Gradle, PHP projects using Composer, and Rust projects using Cargo. On a fresh run from a monorepo root, Wizard asks which app to use when it finds multiple candidates under `apps/`, `services/`, or `packages/`. Pass `--dir <path>` to select the app directly; `--yes` won't choose one for you.
+
+When Wizard detects a payment provider to migrate from, choose its migration path to plan around the provider's guide and the integration points Wizard found. Choose **Greenfield Straddle integration** to skip migration.
+
+### Find failures in the session log
+
+Use `wizard log` to open `.straddle-wizard/session-log.html`. The header summarizes the run outcome and links to failed or denied actions. Each link leads to the corresponding badge in the log. Print the page from your browser for a light-background copy.
