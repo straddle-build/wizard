@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,10 +17,10 @@ import { straddleConfiguration } from './configuration.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
-import { offerLog } from './log.ts';
+import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName } from './review.ts';
-import { CONTRACT_FILES, INTEGRATION_PLAN, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
+import { CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
@@ -153,11 +154,11 @@ function formatProviderEvidence(facts: RepoFacts): string {
   }).join(' · ');
 }
 
-// Hook point for ME-2186: switch to 'adopt' once wizard adopt ships.
-const EXISTING_INTEGRATION_ADOPT_PROGRAM: ProgramName = 'plan';
+const EXISTING_INTEGRATION_ADOPT_PROGRAM: ProgramName = 'adopt';
+
+const ADOPT_PROMPT_GUIDANCE = 'Adopt baseline mode (`wizard adopt`): inspect the existing Straddle integration without modifying application code or sending Straddle requests. Draft or resume `straddle-integration-plan.md` with `- Plan origin: adopted`. Keep `- Plan state: Draft` and `- Approval: none` until review. Record inferred choices in `## Decisions` with Source `inferred from <file:line>` or `assumption`, list open questions and unverified assumptions under `## Unresolved decisions`, and mark the draft `straddle-plan-visual.html` Draft / Unapproved. Only after blockers are resolved and the developer explicitly approves the current plan, follow straddle-plan step 6 to record approval and refresh the visual.';
 
 const EXISTING_GOAL_GUIDANCE: Partial<Record<ExistingIntegrationGoal, string>> = {
-  adopt: 'Existing-integration task: adopt a baseline straddle-integration-plan.md documenting the current Straddle integration before making code changes.',
   'add-capability': 'Existing-integration task: add a new Straddle capability while preserving the existing Straddle integration.',
   'upgrade-sdk': 'Existing-integration task: inspect the detected Straddle SDK version (or direct API usage) against the current Straddle API contract and changelog, and report concrete manual upgrade steps without claiming the SDK was upgraded automatically.',
 };
@@ -768,9 +769,131 @@ function existingStraddleContext(receipt: Receipt): string | null {
   }
   const lines: string[] = [];
   if (parts.length) lines.push(`Existing Straddle integration detected in the repo: ${parts.join('; ')}.`);
-  const guidance = goal ? EXISTING_GOAL_GUIDANCE[goal] : undefined;
-  if (guidance) lines.push(guidance);
+  if (receipt.program === 'adopt') {
+    lines.push(ADOPT_PROMPT_GUIDANCE);
+  } else if (goal && goal !== 'adopt') {
+    const guidance = EXISTING_GOAL_GUIDANCE[goal];
+    if (guidance) lines.push(guidance);
+  }
   return lines.length ? lines.join(' ') : null;
+}
+
+function escapeHtml(value: string): string {
+  return redact(sanitize(value))
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderAdoptDraftVisual(planText: string): string {
+  const planState = header(planText, 'Plan state') ?? 'Draft';
+  const planOrigin = header(planText, 'Plan origin') ?? 'adopted';
+  const approval = header(planText, 'Approval') ?? 'none';
+  const decisions = tableRows(section(planText, 'Decisions'));
+  const unresolved = section(planText, 'Unresolved decisions')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const fileChanges = tableRows(section(planText, 'File changes'));
+  const sandboxWrites = tableRows(section(planText, 'Future Sandbox writes'));
+
+  const decisionRows = decisions.length
+    ? decisions.map((row) => `<tr><td>${escapeHtml(row.Decision ?? '')}</td><td>${escapeHtml(row.Answer ?? '')}</td><td>${escapeHtml(row.Source ?? '')}</td><td>${escapeHtml(row.Why ?? '')}</td></tr>`).join('')
+    : '<tr><td colspan="4">No decisions recorded yet.</td></tr>';
+  const unresolvedItems = unresolved.length
+    ? unresolved.map((line) => `<li>${escapeHtml(line.replace(/^- +/, ''))}</li>`).join('')
+    : '<li>Review all inferred choices and open questions in straddle-integration-plan.md before approval.</li>';
+  const fileRows = fileChanges.length
+    ? fileChanges.map((row) => `<tr><td>${escapeHtml(row.File ?? '')}</td><td>${escapeHtml(row.Change ?? '')}</td></tr>`).join('')
+    : '<tr><td colspan="2">Baseline adoption is read-only; no application code changes authorized.</td></tr>';
+  const writeRows = sandboxWrites.length
+    ? sandboxWrites.map((row) => `<tr><td>${escapeHtml(row.Operation ?? '')}</td><td>${escapeHtml(row['Executing tool'] ?? row.Tool ?? '')}</td><td>${escapeHtml(row.Account ?? '')}</td></tr>`).join('')
+    : '<tr><td colspan="3">None authorized while Draft.</td></tr>';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Straddle Integration Plan - Draft Baseline (Unapproved)</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.5; }
+    .banner { border: 2px solid #b45309; background: #fef3c7; color: #78350f; padding: 1rem 1.25rem; border-radius: 8px; margin-bottom: 1.5rem; }
+    .banner strong { display: block; font-size: 1.05rem; margin-bottom: 0.25rem; }
+    .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; margin-bottom: 1.5rem; }
+    .meta div { border: 1px solid #d1d5db; border-radius: 6px; padding: 0.75rem; }
+    .label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; }
+    table { width: 100%; border-collapse: collapse; margin: 0.75rem 0 1.5rem; }
+    th, td { border: 1px solid #d1d5db; text-align: left; padding: 0.5rem 0.65rem; vertical-align: top; }
+    h2 { margin-top: 1.75rem; }
+    ul { padding-left: 1.25rem; }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <strong>DRAFT - UNAPPROVED ADOPTED BASELINE</strong>
+    Generated by Straddle Wizard as a static offline review artifact from straddle-integration-plan.md. Review inferred choices, open questions, and assumptions, then record explicit approval before running wizard test or wizard integrate. This draft does not authorize Sandbox writes.
+  </div>
+  <h1>Straddle integration plan (Draft baseline)</h1>
+  <section class="meta">
+    <div><div class="label">Plan state</div><div>${escapeHtml(planState)}</div></div>
+    <div><div class="label">Plan origin</div><div>${escapeHtml(planOrigin)}</div></div>
+    <div><div class="label">Approval</div><div>${escapeHtml(approval)}</div></div>
+  </section>
+  <h2>Decisions</h2>
+  <table>
+    <thead><tr><th>Decision</th><th>Answer</th><th>Source</th><th>Why</th></tr></thead>
+    <tbody>${decisionRows}</tbody>
+  </table>
+  <h2>Unresolved decisions and assumptions</h2>
+  <ul>${unresolvedItems}</ul>
+  <h2>File changes</h2>
+  <table>
+    <thead><tr><th>File</th><th>Change</th></tr></thead>
+    <tbody>${fileRows}</tbody>
+  </table>
+  <h2>Future Sandbox writes</h2>
+  <table>
+    <thead><tr><th>Operation</th><th>Executing tool</th><th>Account</th></tr></thead>
+    <tbody>${writeRows}</tbody>
+  </table>
+</body>
+</html>
+`;
+}
+
+function ensureAdoptDraftVisual(repo: string, exclude: readonly string[]): boolean {
+  if (exclude.map((g) => new RegExp(globPattern(g))).some((re) => re.test(PLAN_VISUAL))) return false;
+  const dest = join(repo, PLAN_VISUAL);
+  if (lstatSync(dest, { throwIfNoEntry: false })) return false;
+  const plan = readRepoFile(repo, INTEGRATION_PLAN, exclude);
+  if (plan.kind !== 'read' || planApprovalFromText(INTEGRATION_PLAN, plan.text).state === 'approved') return false;
+  const html = renderAdoptDraftVisual(plan.text);
+  const tmp = join(repo, `.${PLAN_VISUAL}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    try { writeFileSync(fd, html, 'utf8'); } finally { closeSync(fd); }
+    if (lstatSync(dest, { throwIfNoEntry: false })) {
+      rmSync(tmp, { force: true });
+      return false;
+    }
+    renameSync(tmp, dest);
+    return true;
+  } catch {
+    rmSync(tmp, { force: true });
+    return false;
+  }
+}
+
+function planBlockForRequests(receipt: Receipt, skill: SkillName): PlanApprovalStatus | null {
+  const planFile = skillRoute(skill).requiresAnyOf.find((f) => existsSync(join(receipt.repo, f)));
+  if (!planFile) return null;
+  const status = planApprovalStatus(receipt.repo, receipt.exclude, planFile);
+  if (status.state === 'skipped') return status;
+  const adopted = status.adopted || (planFile === INTEGRATION_PLAN && receipt.context.existingGoal === 'adopt');
+  return adopted && status.state !== 'approved' ? status : null;
 }
 
 // Everything the developer confirmed in the Wizard, with where each value came from. Skill instructions stay in the skill.
@@ -884,16 +1007,19 @@ const titleList = (titles: readonly string[]) => titles.length > 1 ? `${titles.s
 // The steps one session runs from `start`: `start` and every unfinished step after it, never a finished one. When the
 // configuration isn't ready, Setup waits (it stops at the error) and the session ends before the first step that can
 // send Straddle requests (`sends`; 0 means the session can't start). `wizard`, `wizard resume` and `wizard status` share it.
-function sessionSteps(repo: string, items: readonly StepProgress[], start: SkillName, env: NodeJS.ProcessEnv) {
+function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, env: NodeJS.ProcessEnv) {
   const skills = items.map((p) => p.skill);
   let run = skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
   const config = straddleConfiguration(env);
   const setupLeft = config.errors.length > 0 && run[0] === 'straddle-setup' && run.length > 1;
   if (setupLeft) run = run.slice(1);
-  const sends = config.errors.length ? run.findIndex((s) => skillRoute(s).sendsStraddleRequests) : -1;
+  const firstRequest = run.findIndex((s) => skillRoute(s).sendsStraddleRequests);
+  const sends = config.errors.length ? firstRequest : -1;
+  const planBlock = firstRequest < 0 ? null : planBlockForRequests(receipt, run[firstRequest]!);
   const first = skillRoute(run[0]!);
-  const missing = first.requiresAnyOf.length && !first.requiresAnyOf.some((f) => existsSync(join(repo, f))) ? first.requiresAnyOf : null;
-  return { run, config, setupLeft, sends, missing, runnable: sends > 0 ? run.slice(0, sends) : run };
+  const missing = first.requiresAnyOf.length && !first.requiresAnyOf.some((f) => existsSync(join(receipt.repo, f))) ? first.requiresAnyOf : null;
+  const runnable = firstRequest > 0 && (planBlock || sends > 0) ? run.slice(0, firstRequest) : run;
+  return { run, config, setupLeft, sends, missing, runnable, blockedPlan: firstRequest === 0 ? planBlock : null };
 }
 
 // The payment review (skills wizard-program.md, Payment review) applies to a program that writes code (Integrate or
@@ -1018,7 +1144,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const label = CLIENT_LABEL[client];
   const skills = steps.map((s) => s.skill);
   const atStart = currentProgress(receipt, steps).items;
-  const { run: planned, config, setupLeft, sends, missing, runnable: run } = sessionSteps(repo, atStart, start, opts.env);
+  const { run: planned, config, setupLeft, sends, missing, runnable: run, blockedPlan } = sessionSteps(receipt, atStart, start, opts.env);
   const begin = run[0]!;
   const first = skillRoute(begin);
 
@@ -1026,8 +1152,17 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say(`${first.title} needs ${missing.join(' or ')}. Run \`wizard plan\` first: no code changes happen before there's a plan.`);
     return finish(receipt, 'blocked', `${first.title} needs ${missing.join(' or ')}`);
   }
+  if (blockedPlan) {
+    const detail = sanitizeOneLine(blockedPlan.detail);
+    if (blockedPlan.state === 'skipped') {
+      io.say(`${first.title} cannot start: I could not verify approval for ${blockedPlan.file} (${detail}). Use a readable, non-excluded plan before running this step.`);
+    } else {
+      io.say(`${first.title} cannot start: ${blockedPlan.file} is an unapproved adopted baseline (${detail}).`);
+      io.say(`  Run \`wizard adopt\` to review ${blockedPlan.file}${existsSync(join(repo, PLAN_VISUAL)) ? ` and ${PLAN_VISUAL}` : ''}. Choose Start fresh if offered the blocked run. Resolve open decisions and explicitly approve the current plan in the agent, then run \`${['wizard', ...programCommandArgs(receipt.program)].join(' ')}\` again. Each Sandbox write still needs its own approval.`);
+    }
+    return finish(receipt, 'blocked', `${first.title} blocked: ${blockedPlan.file} (${detail})`);
+  }
   if (begin === 'straddle-integrate' || begin === 'straddle-test') showPlan(io, receipt, begin);
-
   if (sends >= 0 || setupLeft) {
     printConfigurationError(io, config.errors, opts.env, sends < 0 ? planned : planned.slice(0, sends), sends < 0 ? undefined : planned[sends], setupLeft);
     if (sends === 0) return finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
@@ -1089,7 +1224,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
     const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const gate = [...new Set(leg.flatMap((s) => skillRoute(s).editGate))];
+    const gate = receipt.program === 'adopt' ? [] : [...new Set(leg.flatMap((s) => skillRoute(s).editGate))];
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(',')].map(quote).join(' ') }];
     const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
     const hooks = {
@@ -1134,6 +1269,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
   const messages = rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path, { startOffset: priorCursorBytes }));
   session.checklist = verifyChecklist(messages.join('\n'));
+  const generatedVisual = receipt.program === 'adopt' && !exit.error ? ensureAdoptDraftVisual(repo, receipt.exclude) : false;
   const after = snapshot(repo, receipt.exclude);
   session.changedFiles = changedFiles(before, after);
   session.evidenceLimits = [...new Set([...before.limits, ...after.limits])];
@@ -1142,7 +1278,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const next = nextStep(atEnd.items);
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
-  for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit before the plan existed: ${e.path}`);
+  if (generatedVisual) io.say(`  Generated draft visual fallback: ${PLAN_VISUAL} (Draft / Unapproved; review and approve ${INTEGRATION_PLAN} before running \`wizard test\` or \`wizard integrate\`).`);
+  for (const e of events) if (e.kind === 'edit-denied') io.say(receipt.program === 'adopt' ? `  Blocked an application code edit during adopt: ${e.path}` : `  Blocked an edit before the plan existed: ${e.path}`);
   const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
     .map((skill) => {
@@ -1243,6 +1380,10 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   io.say();
   receipt.sessions.push({ client: receipt.client!, sessionId: null, skills: [...run], startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), exit: null, changedFiles: [], evidenceLimits: ['I compared no files for a Manual session'], checklist: [] });
   if (!back) return finish(receipt, 'ready', `handed off to ${label} at ${skillRoute(run[0]!).title}`);
+  if (receipt.program === 'adopt' && ensureAdoptDraftVisual(receipt.repo, receipt.exclude)) {
+    io.say(`Generated draft visual fallback: ${PLAN_VISUAL} (Draft / Unapproved; review and approve ${INTEGRATION_PLAN} before running \`wizard test\` or \`wizard integrate\`).`);
+    io.say();
+  }
   const now = currentProgress(receipt, steps);
   const next = nextStep(now.items);
   const cleanNoFileFinish = next !== null
@@ -1851,7 +1992,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         {
           label: 'Adopt baseline',
           value: 'adopt' as const,
-          hint: 'Draft straddle-integration-plan.md with Plan (baseline adoption)',
+          hint: 'Inspect existing Straddle code and draft a reviewable baseline plan + visual (Adopt; no code edits)',
         },
         {
           label: 'Add a capability',
@@ -1999,6 +2140,11 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   printEarlyConfigurationNotice(io, opts.env);
 
   const receipt = newReceipt({ repo, program: selectedProgram, pid: process.pid });
+  const priorAdopted = loaded.kind === 'found'
+    && (loaded.receipt.program === 'adopt' || loaded.receipt.context.existingGoal === 'adopt');
+  if (priorAdopted && selectedProgram !== 'integration' && !context.existingGoal) {
+    context.existingGoal = 'adopt';
+  }
   receipt.context = context;
   receipt.exclude = exclude;
   // When a prior receipt is on disk (e.g. Start fresh), keep it untouched until choices, agent, and mode are confirmed
@@ -2058,6 +2204,6 @@ export function savedHandoff(saved: Receipt, env: NodeJS.ProcessEnv): Handoff | 
   const now = savedProgress(receipt, receipt.context.providers!);
   const next = nextStep(now.items);
   if (!next) return null;
-  const { sends, missing, runnable } = sessionSteps(receipt.repo, now.items, next, env);
-  return sends === 0 || missing ? null : handoffFor(receipt, runnable);
+  const { sends, missing, runnable, blockedPlan } = sessionSteps(receipt, now.items, next, env);
+  return sends === 0 || missing || blockedPlan ? null : handoffFor(receipt, runnable);
 }

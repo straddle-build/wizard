@@ -10,8 +10,9 @@ import {
   programSkills, skillRoute, type ProgramName, type SkillName,
 } from './programs.ts';
 import {
-  PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds,
-  header, progress, section, tableRows, type PlanDecisionKey, type SandboxIdRecord,
+  PLAN_LABELS, RECORDED_IDS, extractPlanDecisions, extractRecordedSandboxIds,
+  header, planApprovalFromText, progress, section, tableRows,
+  type PlanApprovalState, type PlanDecisionKey, type SandboxIdRecord,
 } from './progress.ts';
 import { WIZARD_DIR, loadReceipt, type Choices, type Receipt, type RunState } from './receipt.ts';
 import { REVIEW_REPORT, parseReviewFindings, type FindingCounts, type ReviewFinding } from './review.ts';
@@ -19,13 +20,7 @@ import { sanitize } from './tui.ts';
 
 export const PR_SUMMARY_FILE = 'straddle-pr-summary.md';
 
-export type PlanApprovalState =
-  | 'approved'
-  | 'unapproved'
-  | 'modified-after-approval'
-  | 'missing-hash'
-  | 'skipped'
-  | 'missing';
+export type { PlanApprovalState };
 
 export interface PlanApprovalSummary {
   file: string;
@@ -228,22 +223,23 @@ function inspectPlanApproval(
       approvedFullHash: null,
     };
   }
-  const planState = header(entry.text, 'Plan state') ?? 'not recorded';
-  if (statusWord(planState) !== 'approved') {
+  const status = planApprovalFromText(file, entry.text);
+  if (status.state === 'unapproved') {
+    const detail = status.adopted
+      ? `${status.detail} (adopted baseline; requires review and approval)`
+      : status.detail;
     return {
-      summary: { file, state: 'unapproved', hash: null, detail: cleanOneLine(`Plan state: ${planState}`) },
+      summary: { file, state: 'unapproved', hash: null, detail: cleanOneLine(detail) },
       approvedFullHash: null,
     };
   }
-  const recorded = /sha256 ([0-9a-f]{64})\b/i.exec(header(entry.text, 'Approval') ?? '')?.[1]?.toLowerCase() ?? null;
-  const computed = approvalHash(entry.text);
-  if (!recorded) {
+  if (status.state === 'missing-hash') {
     return {
-      summary: { file, state: 'missing-hash', hash: null, detail: 'Approved, but no approval hash is recorded' },
+      summary: { file, state: 'missing-hash', hash: null, detail: status.detail },
       approvedFullHash: null,
     };
   }
-  if (recorded !== computed) {
+  if (status.state === 'modified-after-approval') {
     return {
       summary: {
         file,
@@ -255,8 +251,13 @@ function inspectPlanApproval(
     };
   }
   return {
-    summary: { file, state: 'approved', hash: shortHash(computed), detail: 'Approved and unchanged since approval' },
-    approvedFullHash: computed,
+    summary: {
+      file,
+      state: 'approved',
+      hash: shortHash(status.hash!),
+      detail: status.adopted ? 'Approved and unchanged since approval (adopted baseline)' : 'Approved and unchanged since approval',
+    },
+    approvedFullHash: status.hash!,
   };
 }
 

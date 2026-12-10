@@ -648,3 +648,73 @@ test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and
   assert.match(skipSummary, /Status: Complete \(Go Live skipped\)/);
   assert.ok(skipSummary.includes(chargeId));
 });
+
+test('summary reports unapproved and modified adopted baselines as NOT APPROVED without promoting inferred decisions, and verifies approved adopted baselines cleanly', () => {
+  const adoptedDraft = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Integration type | direct | assumption | single key |',
+    '| 2 | Products | charges | inferred from src/charges.ts:2 | SDK call |',
+    '| 3 | Notification path | open (round 1) | open | pending |',
+    '',
+  ].join('\n');
+
+  const draftRepo = nextRepo();
+  const adoptReceipt = newReceipt({ repo: draftRepo, program: 'adopt', pid: process.pid });
+  adoptReceipt.state = 'ready';
+  adoptReceipt.stateReason = 'next: Plan';
+  saveReceipt(adoptReceipt);
+  writeFiles(draftRepo, { 'straddle-integration-plan.md': adoptedDraft });
+
+  const draftSummary = buildPrSummary(draftRepo);
+  assert.equal(draftSummary.ok, true);
+  assert.equal(draftSummary.summary.complete, false);
+  assert.equal(draftSummary.summary.plans[0]!.state, 'unapproved');
+  assert.equal(draftSummary.summary.plans[0]!.hash, null);
+  assert.deepEqual(draftSummary.summary.scope.decisions, []);
+  assert.match(draftSummary.summary.markdown, /NOT APPROVED - Plan state: Draft \(adopted baseline; requires review and approval\)/);
+
+  const confirmedPlan = adoptedDraft
+    .replace('| 1 | Integration type | direct | assumption | single key |', '| 1 | Integration type | direct | developer | confirmed |')
+    .replace('| 2 | Products | charges | inferred from src/charges.ts:2 | SDK call |', '| 2 | Products | charges | developer | confirmed |')
+    .replace('| 3 | Notification path | open (round 1) | open | pending |', '| 3 | Notification path | webhook endpoint | developer | confirmed |');
+  const hash = approvalHash(confirmedPlan);
+  const approvedAdopted = confirmedPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-10, "approved", recorded by straddle-plan, sha256 ${hash}`);
+
+  const modifiedRepo = nextRepo();
+  writeFiles(modifiedRepo, { 'straddle-integration-plan.md': approvedAdopted.replace('confirmed', 'edited') });
+  const modifiedSummary = buildPrSummary(modifiedRepo);
+  assert.equal(modifiedSummary.ok, true);
+  assert.equal(modifiedSummary.summary.plans[0]!.state, 'modified-after-approval');
+  assert.equal(modifiedSummary.summary.plans[0]!.hash, null);
+  assert.match(modifiedSummary.summary.markdown, /NOT APPROVED \(edited after approval\)/);
+
+  const approvedRepo = nextRepo();
+  writeFiles(approvedRepo, {
+    'straddle-integration-plan.md': approvedAdopted,
+    'straddle-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${hash}\nLatest run: r1\n\n## Run r1, 2026-12-10\n\n- Target: Straddle Sandbox\n`,
+    'straddle-go-live-report.md': `# Straddle Go Live review\n\nStatus: ready\nPlan: straddle-integration-plan.md\nPlan hash: ${hash}\nResult: ready\n`,
+  });
+  const approvedSummary = buildPrSummary(approvedRepo);
+  assert.equal(approvedSummary.ok, true);
+  assert.equal(approvedSummary.summary.plans[0]!.state, 'approved');
+  assert.equal(approvedSummary.summary.plans[0]!.hash, `sha256:${hash.slice(0, 16)}`);
+  assert.equal(approvedSummary.summary.goLive.state, 'present');
+  assert.equal(approvedSummary.summary.goLive.planHashAlignment, 'matches');
+  assert.deepEqual(
+    approvedSummary.summary.scope.decisions.map((d) => [d.label, d.value]),
+    [['Products', 'charges'], ['Integration type', 'direct'], ['Notification path', 'webhook endpoint']],
+  );
+});

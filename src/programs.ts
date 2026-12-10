@@ -1,6 +1,7 @@
 // Routing data only. What each skill does lives in the versioned skill bundle, never here.
 
 export const INTEGRATION_PLAN = 'straddle-integration-plan.md';
+export const PLAN_VISUAL = 'straddle-plan-visual.html';
 export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
@@ -19,7 +20,7 @@ export const CONTRACT_FILES = [
 // Files the skills themselves write as durable artifacts. The edit gate never blocks these.
 export const SKILL_ARTIFACTS = [
   ...CONTRACT_FILES,
-  'straddle-plan-visual.html',
+  PLAN_VISUAL,
   'straddle-audit-report.md',
 ] as const;
 
@@ -92,6 +93,7 @@ export const PROGRAMS = {
   integration: { skills: ['straddle-setup', 'straddle-plan', 'straddle-integrate', 'straddle-test', 'straddle-go-live'], asksChoices: true, purpose: 'Add Straddle Pay by Bank to this app in one agent session: set up, plan, build, test in Sandbox, and check Go Live readiness.' },
   setup: { skills: ['straddle-setup'], asksChoices: true, purpose: 'Check that this repo, your agent, the Straddle plugin, the CLI and your Sandbox configuration are ready.' },
   plan: { skills: ['straddle-plan'], asksChoices: true, purpose: 'Write or refresh straddle-integration-plan.md. No code changes and no Straddle writes.' },
+  adopt: { skills: ['straddle-plan'], asksChoices: false, purpose: 'Inspect your existing Straddle integration and draft a reviewable baseline plan (straddle-integration-plan.md + straddle-plan-visual.html). No app code changes and no Straddle writes.' },
   integrate: { skills: ['straddle-integrate'], asksChoices: false, purpose: 'Build the approved plan, then preview and run its approved Sandbox writes.' },
   test: { skills: ['straddle-test'], asksChoices: false, purpose: 'Test the finished integration against its approved plan in Sandbox and write sanitized evidence.' },
   audit: { skills: ['straddle-audit'], asksChoices: false, purpose: 'Review your existing Straddle integration and report findings with file:line and confidence.' },

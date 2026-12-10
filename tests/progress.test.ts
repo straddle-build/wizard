@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ObservedEvent } from '../src/events.ts';
-import type { SkillName } from '../src/programs.ts';
-import { approvalHash, nextStep, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
+import { PROGRAMS, skillRoute, type SkillName } from '../src/programs.ts';
+import { approvalHash, extractPlanDecisions, isAdoptedBaseline, nextStep, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
 import { nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
@@ -253,4 +253,111 @@ test('section and tableRows ignore headings and pipes inside fenced code blocks 
   assert.deepEqual(tableRows(section(md, 'Decisions')), [
     { Decision: 'Notification path', Answer: '`webhook | fifo`' },
   ]);
+});
+
+test('adopt program uses straddle-plan without upfront choices or Straddle writes', () => {
+  assert.deepEqual(PROGRAMS.adopt.skills, ['straddle-plan']);
+  assert.equal(PROGRAMS.adopt.asksChoices, false);
+  assert.equal(skillRoute('straddle-plan').sendsStraddleRequests, false);
+  assert.equal(skillRoute('straddle-integrate').sendsStraddleRequests, true);
+  assert.equal(skillRoute('straddle-test').sendsStraddleRequests, true);
+});
+
+test('isAdoptedBaseline and planApprovalStatus distinguish draft, missing-hash, modified, excluded, and approved adopted baselines', () => {
+  const adoptedDraft = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '- Last reviewed: 2026-12-10',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/straddle.ts | existing client |',
+    '',
+  ].join('\n');
+
+  assert.equal(isAdoptedBaseline(adoptedDraft), true);
+  assert.equal(isAdoptedBaseline(draftPlan), false);
+  assert.equal(isAdoptedBaseline('- Plan origin: greenfield\n'), false);
+  assert.equal(isAdoptedBaseline('- Plan origin: Adopted (existing repo)\n'), true);
+
+  const missingRepo = nextRepo();
+  assert.equal(planApprovalStatus(missingRepo, []).state, 'missing');
+
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': adoptedDraft });
+  const draftStatus = planApprovalStatus(repo, []);
+  assert.equal(draftStatus.state, 'unapproved');
+  assert.equal(draftStatus.adopted, true);
+  assert.equal(draftStatus.hash, null);
+
+  const excludedStatus = planApprovalStatus(repo, ['straddle-integration-plan.md']);
+  assert.equal(excludedStatus.state, 'skipped');
+  assert.equal(excludedStatus.hash, null);
+
+  const missingHash = adoptedDraft.replace('- Plan state: Draft', '- Plan state: Approved');
+  writeFiles(repo, { 'straddle-integration-plan.md': missingHash });
+  const missingHashStatus = planApprovalStatus(repo, []);
+  assert.equal(missingHashStatus.state, 'missing-hash');
+  assert.equal(missingHashStatus.adopted, true);
+
+  const expectedHash = approvalHash(adoptedDraft);
+  const approvedAdopted = approve(adoptedDraft);
+  writeFiles(repo, { 'straddle-integration-plan.md': approvedAdopted });
+  const approvedStatus = planApprovalStatus(repo, []);
+  assert.equal(approvedStatus.state, 'approved');
+  assert.equal(approvedStatus.adopted, true);
+  assert.equal(approvedStatus.hash, expectedHash);
+
+  // Editing any hashed line (including Plan origin) voids approval.
+  writeFiles(repo, { 'straddle-integration-plan.md': approvedAdopted.replace('existing client', 'modified after approval') });
+  const modifiedStatus = planApprovalStatus(repo, []);
+  assert.equal(modifiedStatus.state, 'modified-after-approval');
+  assert.equal(modifiedStatus.adopted, true);
+  assert.equal(modifiedStatus.hash, null);
+
+  writeFiles(repo, { 'straddle-integration-plan.md': approvedAdopted.replace('- Plan origin: adopted', '- Plan origin: greenfield') });
+  const originTampered = planApprovalStatus(repo, []);
+  assert.equal(originTampered.state, 'modified-after-approval');
+  assert.equal(originTampered.adopted, false);
+});
+
+test('extractPlanDecisions never treats inferred, assumed, unverified, open, or unresolved rows as settled developer decisions', () => {
+  const plan = [
+    '# Straddle integration plan',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | `inferred from src/charges.ts:4` | existing SDK call |',
+    '| 2 | Integration type | direct | `assumption` | single API key found |',
+    '| 3 | SDK | `TypeScript` | developer, accepted recommendation | confirmed in review |',
+    '| 4 | Notification path | webhook endpoint (unverified) | src/webhooks.ts:1 | route found |',
+    '| 5 | Bank connection | open (round 1) | developer | awaiting answer |',
+    '',
+  ].join('\n');
+
+  assert.deepEqual(extractPlanDecisions(plan), { sdk: '`TypeScript`' });
+
+  const unresolved = [
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | `Unresolved` | developer | |',
+    '| 2 | Integration type | TBD | developer | |',
+    '| 3 | SDK | unknown | developer | |',
+    '| 4 | Notification path | webhook endpoint | unverified | |',
+    '| 5 | Bank connection | Bridge widget | developer | confirmed |',
+    '',
+  ].join('\n');
+
+  assert.deepEqual(extractPlanDecisions(unresolved), { bankConnection: 'Bridge widget' });
 });

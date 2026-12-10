@@ -32,6 +32,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard                       Guided integration in one agent session: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
+  wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
   wizard get-started | migrate | go-live
   wizard audit [area]          Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
