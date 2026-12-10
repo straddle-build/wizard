@@ -279,12 +279,6 @@ test('payment review: the program ends at Test, a fresh read-only review prints 
   const r = await runWizard([], { cwd: repo, claude, env: WITH_REVIEW, input: [...CHOOSE_CONTEXT, '1', '1', '1'] });
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const receipt = readReceipt(repo);
-  const ref = `refs/straddle-wizard/${receipt.runId}`;
-  const baseline = JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8'));
-  assert.equal(spawnSync('git', ['rev-parse', ref], { cwd: repo, encoding: 'utf8' }).stdout.trim(), baseline.snapshot);
-  // The snapshot holds the repo as it was before Plan and Integrate wrote their files.
-  assert.deepEqual(spawnSync('git', ['ls-tree', '-r', '--name-only', baseline.snapshot], { cwd: repo, encoding: 'utf8' }).stdout.trim().split('\n'), ['package.json', 'src/app/page.tsx', 'tsconfig.json']);
-
   const [program, review, goLive, ...more] = launches(claude);
   assert.equal(more.length, 0);
   assert.match(program!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test\. Start at straddle-setup\./);
@@ -292,16 +286,21 @@ test('payment review: the program ends at Test, a fresh read-only review prints 
   const scope = `.straddle-wizard/runs/${receipt.runId}/review-scope`;
   assert.equal(review!.at(-1), `/straddle:straddle-payment-review\nStraddle Wizard review: print the report; don't write files.\nStraddle Wizard review scope: ${scope}`);
   assert.deepEqual(review!.slice(0, 6), ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', review![review!.indexOf('--plugin-dir') + 1]]);
-  assert.equal(readFileSync(join(repo, scope, 'plan-hash.txt'), 'utf8'), `${PLAN_HASH}\n`);
   const settings = JSON.parse(readFileSync(review![review!.indexOf('--settings') + 1]!, 'utf8'));
   assert.deepEqual(['Bash', 'Write', 'Edit', 'WebFetch'].filter((t) => settings.permissions.deny.includes(t)), ['Bash', 'Write', 'Edit', 'WebFetch']);
   assert.equal(goLive![goLive!.indexOf('--resume') + 1], receipt.sessions[0]!.sessionId);
   assert.match(goLive!.at(-1)!, /Straddle Wizard program: straddle-go-live\. Start at straddle-go-live\./);
 
-  const code = spawnSync('bash', [join(SKILLS_SOURCE, 'skills', 'straddle-payment-review', 'scripts', 'session-state'), 'compare', baseline.snapshot], { cwd: repo, encoding: 'utf8' }).stdout.split('\n')[0]!.slice('code-hash '.length);
-  assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), `${REVIEW_REPORT.replace('{{CODE_HASH}}', code)}\n`);
+  const savedReport = readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8');
+  const code = /^Code hash: ([0-9a-f]{64})$/m.exec(savedReport)?.[1];
+  assert.ok(code, savedReport);
+  assert.equal(savedReport, `${REVIEW_REPORT.replace('{{CODE_HASH}}', code)}\n`);
   assert.deepEqual(receipt.sessions.map((s) => [s.role ?? 'program', s.skills.at(-1) ?? null]), [['program', 'straddle-test'], ['review', null], ['program', 'straddle-go-live']]);
   assert.equal(receipt.state, 'completed');
+  // Completion prunes the run's snapshot ref, review-scope directory, and session-baseline.json.
+  assert.equal(spawnSync('git', ['for-each-ref', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).stdout.trim(), '');
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(existsSync(join(repo, scope)), false);
 });
 
 test('generating a PR summary does not make Go Live repeat a current payment review', async () => {
@@ -363,7 +362,9 @@ test('payment review: one Ctrl-C ends the reviewer and its child, saves no repor
   assert.equal(all.length, 4);
   assert.ok(!all[2]!.includes('--resume'));
   assert.equal(all[3]![all[3]!.indexOf('--resume') + 1], cancelled.sessions[0]!.sessionId);
-  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8'), baseline);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(spawnSync('git', ['for-each-ref', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).stdout.trim(), '');
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'runs', cancelled.runId, 'review-scope')), false);
   assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /^# Straddle payment review\n\nStatus: clean\n/);
   assert.equal(readReceipt(repo).state, 'completed');
 });

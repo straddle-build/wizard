@@ -7,9 +7,10 @@ import { test } from 'node:test';
 import { reviewCommand } from '../src/clients.ts';
 import { discover } from '../src/discovery.ts';
 import { findBundle } from '../src/journey.ts';
-import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, formatReviewSummary, parseReport, parseReviewFindings, runRef, runStandaloneReview, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
+import { approvalHash } from '../src/progress.ts';
+import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, formatReviewSummary, parseReport, parseReviewFindings, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
 import { followCodex } from '../src/codex.ts';
-import { SKILLS_SOURCE, tempDir } from './helpers.ts';
+import { SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
 
 const HASH = 'a'.repeat(64);
 const REPORT = ['# Straddle payment review', '', 'Status: findings', `Plan hash: ${HASH}`, `Code hash: ${'b'.repeat(64)}`, '', '| Severity | File:line | Risk | Fix |', '| --- | --- | --- | --- |', '| High | src/refund.ts:9 | any user can refund any order | check the order owner |'];
@@ -919,4 +920,195 @@ test('standalone review permits an ignored copy of a committed deletion, not a s
   writeFileSync(ignore, 'data\n');
   execFileSync('git', ['rm', '--cached', 'src/app.ts'], { cwd: repo, env });
   assert.match((await run()).reason ?? '', /src\/app.ts differs from HEAD/);
+});
+
+test('pruneReviewArtifacts deletes obsolete refs/straddle-wizard/* refs, review-scope dirs, and baseline without touching other refs or hooks', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-prune-all');
+  gitCommitAll(repo, env, 'initial');
+  execFileSync('git', ['tag', 'v1.0.0'], { cwd: repo, env });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, env, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'refs/straddle-wizard-other/keep', head], { cwd: repo, env });
+
+  const run1 = '6f1c2a3b-0000-4000-8000-000000000101';
+  const run2 = '6f1c2a3b-0000-4000-8000-000000000102';
+  const first = ensureBaseline(repo, run1, check.bundle, env, [], true);
+  assert.ok(first.ok);
+  const scope1 = join(repo, '.straddle-wizard', 'runs', run1, 'review-scope');
+  assert.ok(writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', env, [], scope1).ok);
+  const second = ensureBaseline(repo, run2, check.bundle, env, [], true);
+  assert.ok(second.ok);
+  const scope2 = join(repo, '.straddle-wizard', 'runs', run2, 'review-scope');
+  assert.ok(writeReviewScope(repo, check.bundle, second.baseline.snapshot, 'none', env, [], scope2).ok);
+  // Keep settings files beside review-scope untouched.
+  writeFileSync(join(repo, '.straddle-wizard', 'runs', run2, 'session-1.settings.json'), '{}\n');
+
+  // Repo hook and node_modules/.bin/git shim must never execute during pruning.
+  const hookHit = join(repo, 'prune-hook-ran');
+  writeFileSync(join(repo, '.git', 'hooks', 'reference-transaction'), `#!/bin/sh\ntouch '${hookHit}'\n`);
+  chmodSync(join(repo, '.git', 'hooks', 'reference-transaction'), 0o755);
+  const repoBin = join(repo, 'node_modules', '.bin');
+  mkdirSync(repoBin, { recursive: true });
+  const shimHit = join(repo, 'prune-shim-ran');
+  writeFileSync(join(repoBin, 'git'), `#!/bin/sh\ntouch '${shimHit}'\nexit 42\n`);
+  chmodSync(join(repoBin, 'git'), 0o755);
+  const poisonedEnv = { ...env, PATH: `${repoBin}:${env.PATH ?? ''}` };
+
+  const pruned = pruneReviewArtifacts(repo, { env: poisonedEnv });
+  assert.deepEqual(pruned.removedRefs.sort(), [runRef(run1), runRef(run2)].sort());
+  assert.deepEqual(pruned.removedScopes.sort(), [run1, run2].sort());
+  assert.equal(pruned.removedBaseline, true);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), '');
+  assert.equal(execFileSync('git', ['rev-parse', 'refs/straddle-wizard-other/keep'], { cwd: repo, env, encoding: 'utf8' }).trim(), head);
+  assert.equal(execFileSync('git', ['rev-parse', 'refs/tags/v1.0.0'], { cwd: repo, env, encoding: 'utf8' }).trim(), head);
+  assert.equal(existsSync(scope1), false);
+  assert.equal(existsSync(scope2), false);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'runs', run2, 'session-1.settings.json')), true);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(existsSync(hookHit), false);
+  assert.equal(existsSync(shimHit), false);
+});
+
+test('pruneReviewArtifacts with keepRunId preserves the active baseline and scope while pruning older runs, and removes stale baseline', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo('review-prune-keep');
+  const oldRun = '6f1c2a3b-0000-4000-8000-000000000201';
+  const activeRun = '6f1c2a3b-0000-4000-8000-000000000202';
+  const freshRun = '6f1c2a3b-0000-4000-8000-000000000203';
+
+  const b1 = ensureBaseline(repo, oldRun, check.bundle, env, [], true);
+  assert.ok(b1.ok);
+  const oldScope = join(repo, '.straddle-wizard', 'runs', oldRun, 'review-scope');
+  assert.ok(writeReviewScope(repo, check.bundle, b1.baseline.snapshot, 'none', env, [], oldScope).ok);
+
+  const b2 = ensureBaseline(repo, activeRun, check.bundle, env, [], true);
+  assert.ok(b2.ok);
+  const activeScope = join(repo, '.straddle-wizard', 'runs', activeRun, 'review-scope');
+  assert.ok(writeReviewScope(repo, check.bundle, b2.baseline.snapshot, 'none', env, [], activeScope).ok);
+
+  const kept = pruneReviewArtifacts(repo, { keepRunId: activeRun, env });
+  assert.deepEqual(kept, { removedRefs: [runRef(oldRun)], removedScopes: [oldRun], removedBaseline: false });
+  assert.equal(existsSync(oldScope), false);
+  assert.equal(existsSync(activeScope), true);
+  assert.ok(currentBaseline(repo, activeRun, env) !== null);
+
+  // Keeping a brand-new runId that has no ref yet removes the older run's ref, scope, and stale baseline file.
+  const fresh = pruneReviewArtifacts(repo, { keepRunId: freshRun, env });
+  assert.deepEqual(fresh, { removedRefs: [runRef(activeRun)], removedScopes: [activeRun], removedBaseline: true });
+  assert.equal(existsSync(activeScope), false);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), '');
+});
+
+test('pruneReviewArtifacts refuses symlinks at every directory level and succeeds cleanly in non-git directories', () => {
+  // 1. Symlinked review-scope, symlinked run dir, and symlinked session-baseline.json.
+  const nonGit = tempDir('review-prune-nongit');
+  const outside = tempDir('review-prune-outside');
+  const outsideScope = join(outside, 'target-scope');
+  const outsideRun = join(outside, 'target-run');
+  const outsideBaseline = join(outside, 'baseline.json');
+  mkdirSync(join(outsideScope, 'start'), { recursive: true });
+  writeFileSync(join(outsideScope, 'keep.txt'), 'precious\n');
+  mkdirSync(join(outsideRun, 'review-scope'), { recursive: true });
+  writeFileSync(join(outsideRun, 'review-scope', 'keep.txt'), 'precious-run\n');
+  writeFileSync(outsideBaseline, '{"snapshot":"keep"}\n');
+
+  mkdirSync(join(nonGit, '.straddle-wizard', 'runs', 'linked-scope'), { recursive: true });
+  symlinkSync(outsideScope, join(nonGit, '.straddle-wizard', 'runs', 'linked-scope', 'review-scope'));
+  symlinkSync(outsideRun, join(nonGit, '.straddle-wizard', 'runs', 'linked-run'));
+  symlinkSync(outsideBaseline, join(nonGit, '.straddle-wizard', 'session-baseline.json'));
+  // Also include one real review-scope to confirm real entries are still cleaned in a non-git dir.
+  const realScope = join(nonGit, '.straddle-wizard', 'runs', 'real-run', 'review-scope');
+  mkdirSync(realScope, { recursive: true });
+  writeFileSync(join(realScope, 'changes.txt'), 'code-hash 0\n');
+
+  const res1 = pruneReviewArtifacts(nonGit);
+  assert.deepEqual(res1, { removedRefs: [], removedScopes: ['real-run'], removedBaseline: false });
+  assert.equal(existsSync(realScope), false);
+  assert.equal(readFileSync(join(outsideScope, 'keep.txt'), 'utf8'), 'precious\n');
+  assert.equal(readFileSync(join(outsideRun, 'review-scope', 'keep.txt'), 'utf8'), 'precious-run\n');
+  assert.equal(readFileSync(outsideBaseline, 'utf8'), '{"snapshot":"keep"}\n');
+
+  // 2. Symlinked .straddle-wizard/runs directory must not be traversed.
+  const linkedRunsRepo = tempDir('review-prune-linked-runs');
+  const outsideRuns = tempDir('review-prune-outside-runs');
+  mkdirSync(join(outsideRuns, 'r1', 'review-scope'), { recursive: true });
+  writeFileSync(join(outsideRuns, 'r1', 'review-scope', 'keep.txt'), 'untouched\n');
+  mkdirSync(join(linkedRunsRepo, '.straddle-wizard'), { recursive: true });
+  symlinkSync(outsideRuns, join(linkedRunsRepo, '.straddle-wizard', 'runs'));
+  const res2 = pruneReviewArtifacts(linkedRunsRepo);
+  assert.deepEqual(res2, { removedRefs: [], removedScopes: [], removedBaseline: false });
+  assert.equal(readFileSync(join(outsideRuns, 'r1', 'review-scope', 'keep.txt'), 'utf8'), 'untouched\n');
+
+  // 3. Symlinked .straddle-wizard directory must not be traversed.
+  const linkedWizardRepo = tempDir('review-prune-linked-wizard');
+  const outsideWizard = tempDir('review-prune-outside-wizard');
+  mkdirSync(join(outsideWizard, 'runs', 'r1', 'review-scope'), { recursive: true });
+  writeFileSync(join(outsideWizard, 'runs', 'r1', 'review-scope', 'keep.txt'), 'untouched\n');
+  writeFileSync(join(outsideWizard, 'session-baseline.json'), '{"snapshot":"keep"}\n');
+  symlinkSync(outsideWizard, join(linkedWizardRepo, '.straddle-wizard'));
+  const res3 = pruneReviewArtifacts(linkedWizardRepo);
+  assert.deepEqual(res3, { removedRefs: [], removedScopes: [], removedBaseline: false });
+  assert.equal(readFileSync(join(outsideWizard, 'runs', 'r1', 'review-scope', 'keep.txt'), 'utf8'), 'untouched\n');
+  assert.equal(readFileSync(join(outsideWizard, 'session-baseline.json'), 'utf8'), '{"snapshot":"keep"}\n');
+});
+
+test('finishWithoutGoLive preserves active run baseline while pruning stale runs, and Start fresh prunes only after confirmation', async () => {
+  const draftPlan = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/pay.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-09-30, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  const planHash = approvalHash(approvedPlan);
+  const repo = realpathSync(nextRepo());
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  const claude = fakeClaude();
+  const handoff = (skill: string, status: string) => `STRADDLE_HANDOFF {"skill":"${skill}","status":"${status}"}`;
+  claude.sessions({
+    'straddle-setup': { steps: ['01-begin'], writes: [{ path: 'straddle-setup.md', content: '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n' }], text: handoff('straddle-setup', 'ready') },
+    'straddle-plan': { steps: ['01-decisions'], writes: [{ path: 'straddle-integration-plan.md', content: approvedPlan }], text: handoff('straddle-plan', 'draft') },
+    'straddle-integrate': { steps: ['01-begin'], writes: [{ path: 'src/pay.ts', content: 'export const pay = 1;\n' }, { path: 'straddle-integration-report.md', content: `# Straddle integration report\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\n` }], text: handoff('straddle-integrate', 'complete') },
+    'straddle-test': { steps: ['01-begin'], writes: [{ path: 'straddle-test-evidence.md', content: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r1\n` }], text: handoff('straddle-test', 'passed') },
+  });
+  const env = { STRADDLE_API_KEY: 'sk_sandbox_test', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
+
+  // Plant a stale ref and review-scope from an older run before starting.
+  const staleRun = '6f1c2a3b-0000-4000-8000-000000000301';
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok);
+  const staleBase = ensureBaseline(repo, staleRun, check.bundle, process.env, [], true);
+  assert.ok(staleBase.ok);
+  const staleScope = join(repo, '.straddle-wizard', 'runs', staleRun, 'review-scope');
+  mkdirSync(staleScope, { recursive: true });
+  writeFileSync(join(staleScope, 'changes.txt'), 'code-hash 0\n');
+
+  // Run through Test, stop before payment review (2), then choose Finish here (skip Go Live) (2).
+  const skipped = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '1', '2', '2'] });
+  assert.equal(skipped.code, 0, skipped.stdout + skipped.stderr);
+  const firstReceipt = readReceipt(repo);
+  assert.equal(firstReceipt.state, 'completed');
+  // Active run's baseline ref and session-baseline.json are preserved so Go Live / payment review can still run later;
+  // the stale run's ref and review-scope were pruned.
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), runRef(firstReceipt.runId));
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), true);
+  assert.equal(existsSync(staleScope), false);
+  const activeScope = join(repo, '.straddle-wizard', 'runs', firstReceipt.runId, 'review-scope');
+  assert.equal(existsSync(activeScope), true);
+  const savedBaseline = readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8');
+
+  // Start fresh, walk through choices, then Cancel at agent choice (4): earlier run's ref, scope, and baseline stay untouched!
+  const cancelled = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '4'] });
+  assert.equal(cancelled.code, 130, cancelled.stdout + cancelled.stderr);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), runRef(firstReceipt.runId));
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8'), savedBaseline);
+  assert.equal(existsSync(activeScope), true);
+
+  // Start fresh and confirm through agent + mode, then stop before starting the session (2): old ref, scope, and baseline are pruned.
+  const confirmed = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '1', '2'] });
+  assert.equal(confirmed.code, 0, confirmed.stdout + confirmed.stderr);
+  assert.notEqual(readReceipt(repo).runId, firstReceipt.runId);
+  assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), '');
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+  assert.equal(existsSync(activeScope), false);
 });
