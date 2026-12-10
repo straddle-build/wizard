@@ -2727,3 +2727,254 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   assert.match(printed, /no longer a directory inside this repository/);
   assert.equal(existsSync(join(swapOutside, '.straddle-wizard')), false);
 });
+
+function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
+  const repo = tempDir('existing-straddle');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({
+      name: 'shop',
+      dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' },
+      devDependencies: { typescript: '5.6.0' },
+    }),
+    'tsconfig.json': '{}',
+    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
+    'src/charges.ts': "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000 });\nexport const link = () => straddle.bridge.initialize({ customer_id: 'c_1' });\n",
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    ...extraFiles,
+  });
+  return repo;
+}
+
+test('existing Straddle repo with no prior receipt opens the Existing Integration start menu with capability summary and local scan disclosure', async () => {
+  const repo = existingStraddleRepo();
+
+  // Pick 9 (Privacy and data), then 10 (Cancel).
+  const r = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['9', '10'] });
+
+  assert.equal(r.code, 130);
+  assert.match(r.stdout, /This repo already has a Straddle integration\./);
+  assert.match(r.stdout, /Straddle SDK\s+@straddlecom\/straddle \^1\.0\.4 \(declared in package\.json\)/);
+  assert.match(r.stdout, /Straddle usage\s+Charges, Bridge; notifications: Webhooks; files: src\/charges\.ts, src\/straddle\.ts, src\/webhooks\.ts/);
+  assert.match(r.stdout, /non-test source files locally for Straddle usage/);
+  assert.match(r.stdout, /I scan non-test source files locally for existing Straddle SDK and API usage\./);
+  assert.ok(r.stdout.includes('1) Audit and harden'), r.stdout);
+  assert.ok(r.stdout.includes('2) Adopt baseline'), r.stdout);
+  assert.ok(r.stdout.includes('3) Add a capability'), r.stdout);
+  assert.ok(r.stdout.includes('4) Upgrade SDK and check changelog'), r.stdout);
+  assert.ok(r.stdout.includes('5) Review local diff'), r.stdout);
+  assert.ok(r.stdout.includes('6) Check Go Live'), r.stdout);
+  assert.ok(r.stdout.includes('7) Start fresh'), r.stdout);
+  assert.ok(r.stdout.includes('8) Change detected context'), r.stdout);
+  assert.ok(r.stdout.includes('9) Privacy and data'), r.stdout);
+  assert.ok(r.stdout.includes('10) Cancel'), r.stdout);
+  assert.doesNotMatch(r.stdout, /Program\s+Setup → Plan → Integrate/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('Existing Integration menu routes Audit, Adopt baseline, Add a capability, Upgrade SDK, Check Go Live, and Start fresh cleanly with inventory context', async () => {
+  // 1) Audit and harden (no upfront choices)
+  {
+    const repo = existingStraddleRepo();
+    const claude = fakeClaude();
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'audit');
+    assert.equal(receipt.context.existingGoal, 'audit');
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Straddle Wizard program: straddle-audit\. Start at straddle-audit\./);
+    assert.match(prompt, /Existing Straddle integration detected in the repo: SDK @straddlecom\/straddle \^1\.0\.4 \(package\.json\); capabilities: Charges, Bridge; notifications: Webhooks; files: src\/charges\.ts, src\/straddle\.ts, src\/webhooks\.ts\./);
+  }
+
+  // 2) Adopt baseline (routes to plan for now with baseline adoption context)
+  {
+    const repo = existingStraddleRepo();
+    const claude = fakeClaude();
+    claude.sessions(DEFAULT_SESSIONS);
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1', '1', '', '1', '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'plan');
+    assert.equal(receipt.context.existingGoal, 'adopt');
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+    assert.match(prompt, /adopt a baseline straddle-integration-plan\.md/);
+  }
+
+  // 3) Add a capability (routes to integration with existing Straddle inventory preserved)
+  {
+    const repo = existingStraddleRepo();
+    const claude = fakeClaude();
+    claude.sessions(DEFAULT_SESSIONS);
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['3', '1', '1', '', '1', '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'integration');
+    assert.equal(receipt.context.existingGoal, 'add-capability');
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test → straddle-go-live\./);
+    assert.match(prompt, /add a new Straddle capability while preserving the existing Straddle integration/);
+    assert.match(prompt, /Existing Straddle integration detected in the repo:/);
+  }
+
+  // 4) Upgrade SDK and check changelog (honest disclosure + routes to audit with upgrade-sdk prompt note)
+  {
+    const repo = existingStraddleRepo();
+    const claude = fakeClaude();
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['4', '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /does not upgrade packages automatically; starting Audit/);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'audit');
+    assert.equal(receipt.context.existingGoal, 'upgrade-sdk');
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Straddle Wizard program: straddle-audit\. Start at straddle-audit\./);
+    assert.match(prompt, /report concrete manual upgrade steps without claiming the SDK was upgraded automatically/);
+  }
+
+  // 6) Check Go Live (routes to go-live with existing Straddle inventory)
+  {
+    const repo = existingStraddleRepo();
+    const claude = fakeClaude();
+    claude.sessions(DEFAULT_SESSIONS);
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['6', '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'go-live');
+    assert.equal(receipt.context.existingGoal, 'go-live');
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Straddle Wizard program: straddle-go-live\. Start at straddle-go-live\./);
+    assert.match(prompt, /Existing Straddle integration detected in the repo:/);
+  }
+
+  // 7) Start fresh with another payment provider declared offers Migrate vs Greenfield choice
+  {
+    const repo = existingStraddleRepo({
+      'package.json': JSON.stringify({
+        name: 'shop',
+        dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4', stripe: '17.0.0' },
+        devDependencies: { typescript: '5.6.0' },
+      }),
+      'src/stripe.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+    });
+    const claude = fakeClaude();
+    // 7 (Start fresh) -> 1 (Migrate from Stripe) -> choices -> 1 (Start)
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['7', '1', '1', '1', '', '1', '1'] });
+    assert.match(r.stdout, /1\) Migrate from Stripe/);
+    assert.match(r.stdout, /2\) Greenfield Straddle integration/);
+    assert.match(r.stdout, /Your session in Claude Code: Setup → Plan → Migrate → Integrate → Test → Go Live/);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.program, 'integration');
+    assert.equal(receipt.context.existingGoal, undefined);
+    assert.deepEqual(receipt.context.providers, ['stripe']);
+  }
+});
+
+test('direct HTTP Straddle usage without SDK opens Existing Integration menu, handles Review local diff safely across modes, and keeps prior receipts on resume flow', async () => {
+  const directRepo = tempDir('existing-direct-http');
+  writeFiles(directRepo, {
+    'package.json': JSON.stringify({ name: 'shop', dependencies: { express: '4.21.0' } }),
+    'src/pay.ts': "export const run = () => fetch('https://sandbox.straddle.com/v1/charges', { headers: { 'Straddle-Account-Id': 'acct_1' } });\nexport const poll = () => fetch('https://sandbox.straddle.com/v1/events');\n",
+  });
+
+  // Non-git repo: Review local diff explains `wizard review --base <ref>` and returns to menu cleanly.
+  const nonGit = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
+  assert.equal(nonGit.code, 130);
+  assert.match(nonGit.stdout, /Straddle SDK\s+none declared/);
+  assert.match(nonGit.stdout, /Straddle usage\s+Charges; direct HTTP API; notifications: Polling; files: src\/pay\.ts/);
+  assert.match(nonGit.stdout, /not a Git repository.*wizard review --base <ref>/);
+
+  // Manual mode & Cursor mode: Review local diff explains requirement and returns cleanly to menu.
+  const manualRes = await runWizard(['--client', 'claude', '--mode', 'manual'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
+  assert.equal(manualRes.code, 130);
+  assert.match(manualRes.stdout, /Manual mode cannot enforce it.*wizard review --base <ref>/);
+
+  const cursorRes = await runWizard(['--client', 'cursor', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
+  assert.equal(cursorRes.code, 130);
+  assert.match(cursorRes.stdout, /not Cursor.*wizard review --base <ref>/);
+
+  // Git repo with clean diff against HEAD: Review local diff runs standalone review cleanly.
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: directRepo }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: directRepo }).status, 0);
+  assert.equal(spawnSync('git', ['config', 'user.name', 'Dev'], { cwd: directRepo }).status, 0);
+  assert.equal(spawnSync('git', ['add', '.'], { cwd: directRepo }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'init'], { cwd: directRepo }).status, 0);
+  const gitReview = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), env: WITH_REVIEW, input: ['5', 'HEAD'] });
+  assert.equal(gitReview.code, 0, gitReview.stdout + gitReview.stderr);
+  assert.match(gitReview.stdout, /Straddle payment review[\s\S]*Status\s+clean/);
+
+  // Prior Wizard receipt keeps the existing resume/start-fresh flow unchanged even on a Straddle repo.
+  const withReceipt = existingStraddleRepo();
+  const claude = fakeClaude();
+  // First run: Audit and harden, stop before agent start (creates saved receipt).
+  const first = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: withReceipt, claude, env: CONFIGURED, input: ['1', '2'] });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  // Second run: shows Start fresh or resume? instead of Existing Integration menu; Cancel exits 130.
+  const second = await runWizard([], { cwd: withReceipt, claude, env: CONFIGURED, input: ['3'] });
+  assert.equal(second.code, 130);
+  assert.match(second.stdout, /Start fresh or resume\?/);
+  assert.doesNotMatch(second.stdout, /What would you like to do\?/);
+
+  // Hostile ANSI characters in repo-declared Straddle SDK version are sanitized on screen and in saved receipts.
+  const hostile = existingStraddleRepo({
+    'package.json': JSON.stringify({
+      name: 'shop',
+      dependencies: { next: '15.0.0', '@straddlecom/straddle': '\x1b[31m^1.0.4\x07' },
+      devDependencies: { typescript: '5.6.0' },
+    }),
+  });
+  const hostileRun = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: hostile, claude: fakeClaude(), env: CONFIGURED, input: ['1', '2'] });
+  assert.equal(hostileRun.code, 0, hostileRun.stdout + hostileRun.stderr);
+  assert.doesNotMatch(hostileRun.stdout, /\x1b|\x07/);
+  assert.equal(readReceipt(hostile).context.straddleSdk?.version, '^1.0.4');
+});
+
+test('an SDK import opens the existing menu even when its path exceeds receipt limits', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { [`src/${'a'.repeat(200)}/${'b'.repeat(64)}.ts`]: "import Straddle from '@straddlecom/straddle'; export default new Straddle();" });
+  const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude(), input: ['4', '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).context.existingGoal, 'upgrade-sdk');
+  assert.doesNotMatch(r.stdout, /direct HTTP API detected/);
+});
+
+test('a dependency URL is not displayed, persisted or sent as the Straddle SDK version', async () => {
+  const repo = existingStraddleRepo({
+    'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': 'git+https://user:example-credential@example.invalid/sdk.git' } }),
+  });
+  const claude = fakeClaude();
+  const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readReceipt(repo).context.straddleSdk?.version, '');
+  assert.doesNotMatch(r.stdout + r.stderr, /example-credential/);
+  assert.doesNotMatch(launches(claude)[0]!.at(-1)!, /example-credential/);
+});
+
+test('Ctrl-C during a local diff review reports cancellation and removes the temporary scope', async () => {
+  const repo = existingStraddleRepo();
+  const git = (...args: string[]) => assert.equal(spawnSync('git', args, { cwd: repo }).status, 0);
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', 'commit', '-qm', 'base');
+  writeFiles(repo, { 'src/change.ts': 'export const changed = true;' });
+  git('add', '.');
+  git('-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', 'commit', '-qm', 'change');
+
+  const bin = tempDir('interrupt-review');
+  writeFiles(bin, { claude: `#!/bin/sh
+case "$1" in
+  --version) echo "2.1.283 (Claude Code)"; exit 0;;
+  auth) echo '{"loggedIn":true}'; exit 0;;
+  plugin) echo '[]'; exit 0;;
+esac
+kill -INT "$PPID"
+exec sleep 2
+` });
+  chmodSync(join(bin, 'claude'), 0o755);
+  const r = await runWizard(['--client', 'claude'], {
+    cwd: repo, env: { ...WITH_REVIEW, PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':') }, input: ['5', 'HEAD^'],
+  });
+  assert.equal(r.code, 130, r.stdout + r.stderr);
+  assert.match(r.stdout, /Status\s+cancelled/);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+});

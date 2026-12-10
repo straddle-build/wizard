@@ -134,6 +134,9 @@ test('a receipt whose run id, program, client, session skill or session id is no
     ['session id', { sessions: [{ client: 'claude', sessionId: '--dangerously-skip-permissions', skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['session client', { sessions: [{ client: 'bash', sessionId: null, skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['choices', { context: { ...good.context, choices: { products: 'x', integrationType: 'direct', sdk: 'Go', notificationPath: 'FIFO endpoint' } } }],
+    ['unknown existing integration goal', { context: { ...good.context, existingGoal: 'unknown' } }],
+    ['Straddle usage traversal', { context: { ...good.context, straddleUsage: { capabilities: [], notifications: [], directApi: false, files: ['../.env'] } } }],
+    ['control character in SDK version', { context: { ...good.context, straddleSdk: { package: 'straddle', version: '\x071', manifest: 'Gemfile' } } }],
   ];
   saveReceipt(good);
   assert.equal(loadReceipt(repo).kind, 'found');
