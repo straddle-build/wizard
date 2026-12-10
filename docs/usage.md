@@ -109,6 +109,8 @@ wizard skill <name>
 
 `wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Use Claude Code or Codex in Auto mode. Cursor and Manual mode cannot enforce the read-only review.
 
+`wizard audit` runs the default full integration audit declared by `metadata.audit-area: full` in the resolved plugin bundle, falling back to `straddle-audit` when reading older bundles without that metadata. Skills that declare another `metadata.audit-area` slug are exposed automatically as `wizard audit <area>` from the same resolved bundle without updating Wizard. Unknown audit areas exit non-zero and list declared areas without starting an agent.
+
 `--yes` accepts plugin downloads and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
 
 For a mirror, `STRADDLE_WIZARD_RELEASES` can point to a URL that serves the GitHub releases JSON format. A local `--bundle` takes precedence over release discovery; see [Develop and test Wizard](#develop-and-test-wizard).

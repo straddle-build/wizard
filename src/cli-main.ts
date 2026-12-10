@@ -1,6 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
   CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
@@ -31,7 +32,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard                       Guided integration in one agent session: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
-  wizard get-started | migrate | go-live | audit
+  wizard get-started | migrate | go-live
+  wizard audit [area]          Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
                                Run isolated read-only payment review on git diff from <ref> to HEAD
   wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
@@ -361,6 +363,20 @@ async function runSkill(target: string, commandArgs: readonly string[]): Promise
   return journey((opts) => start(`skill:${resolved.skill}`, opts), { resolvedBundle: prepared.bundle, commandArgs });
 }
 
+async function runAudit(area?: string): Promise<number> {
+  // Validate options before resolving or downloading a bundle.
+  clientOption();
+  modeOption();
+  const prepared = await preparedBundle();
+  if (!prepared.ok) return prepared.exitCode;
+  const resolved = resolveAuditTarget(prepared.bundle, area);
+  if (!resolved.ok) fail(formatAuditError(resolved, prepared.bundle), 2);
+  if (resolved.kind === 'review') return review(values.base ?? 'HEAD^', prepared.bundle);
+  if (values.base !== undefined) fail('`--base` is only supported with payment review.');
+  const commandArgs = area === undefined ? ['audit'] : ['audit', area];
+  return journey((opts) => start(resolved.program, opts), { resolvedBundle: prepared.bundle, commandArgs });
+}
+
 async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs'>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
@@ -505,7 +521,7 @@ async function main(): Promise<number> {
   const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
   const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
-  if (values.base !== undefined && !isReview && !isReviewSkill) fail('`--base` is only supported with payment review.');
+  if (values.base !== undefined && !isReview && !isReviewSkill && command !== 'audit') fail('`--base` is only supported with payment review.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
   if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
   const supportsJson = (command === 'status' && sub === undefined)
@@ -540,6 +556,7 @@ async function main(): Promise<number> {
     return runMcpTutorial({ env, json: Boolean(values.json) });
   }
   if (command === undefined) return journey((opts) => start('integration', opts));
+  if (command === 'audit') return runAudit(sub);
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
   if (command === 'review' && sub === undefined) return review();

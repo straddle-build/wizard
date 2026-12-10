@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
+import { isSkillId, type SkillName } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 // The plugin releases this Wizard runs: GitHub releases of straddle-build/skills tagged v<plugin version>, each with
@@ -43,6 +44,7 @@ export interface Bundle {
   pluginVersion: string;
   contentSha256: string;
   skills: Record<string, SkillInfo>;
+  auditAreas: ReadonlyMap<string, SkillName>;
 }
 
 export type BundleCheck = { ok: true; bundle: Bundle } | { ok: false; reason: string };
@@ -77,8 +79,77 @@ function unquoteYamlScalar(raw: string): string {
   return value;
 }
 
-// Reads the frontmatter subset the skills use: top-level scalars and one nested `metadata.version`.
-function frontmatter(text: string): { name?: string; description?: string; version?: string } {
+export const AUDIT_AREA_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const MAX_AUDIT_AREA_LENGTH = 64;
+const YAML_NULL_AND_BOOL_WORDS = new Set(['null', 'true', 'false', 'y', 'n', 'yes', 'no', 'on', 'off']);
+
+export function isAuditArea(value: string): boolean {
+  return value.length >= 1 && value.length <= MAX_AUDIT_AREA_LENGTH && AUDIT_AREA_SLUG.test(value);
+}
+
+function parseAuditAreaScalar(raw: string): { ok: true; value: string } | { ok: false; reason: string } {
+  if (raw.startsWith('"') || raw.startsWith("'")) {
+    const quoted = /^"(?:[^"\\]|\\.)*"$/.test(raw) || /^'(?:[^']|'')*'$/.test(raw);
+    if (!quoted) return { ok: false, reason: `has malformed quoted metadata.audit-area ${raw}.` };
+    const value = unquoteYamlScalar(raw);
+    if (!isAuditArea(value)) {
+      return { ok: false, reason: `has invalid metadata.audit-area "${value}" (expected 1-64 lowercase ASCII letters, digits, and single hyphens).` };
+    }
+    return { ok: true, value };
+  }
+  if (/^\d/.test(raw) || YAML_NULL_AND_BOOL_WORDS.has(raw)) {
+    return { ok: false, reason: `metadata.audit-area: quote "${raw}" to declare a string.` };
+  }
+  if (!isAuditArea(raw)) {
+    return { ok: false, reason: `has invalid metadata.audit-area "${raw}" (expected 1-64 lowercase ASCII letters, digits, and single hyphens).` };
+  }
+  return { ok: true, value: raw };
+}
+
+function parseAuditArea(block: string): { auditArea?: string; auditAreaError?: string } {
+  const lines = block.split('\n');
+  let inMetadata = false;
+  let metadataIndent: number | null = null;
+  let auditArea: string | undefined;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = /^[ \t]*/.exec(line)![0].length;
+    if (indent === 0) {
+      if (/^audit-area[ \t]*:/.test(line)) {
+        return { auditAreaError: 'must declare audit-area under metadata, not at top level.' };
+      }
+      inMetadata = /^metadata:[ \t]*(?:#.*)?$/.test(line);
+      metadataIndent = null;
+      continue;
+    }
+    if (!inMetadata) continue;
+    if (metadataIndent === null) metadataIndent = indent;
+    else if (indent > metadataIndent) continue;
+    else if (indent < metadataIndent) { inMetadata = false; continue; }
+
+    const keyMatch = /^([A-Za-z0-9_.-]+):(.*)$/.exec(trimmed);
+    if (!keyMatch || keyMatch[1] !== 'audit-area') continue;
+    if (auditArea !== undefined) return { auditAreaError: 'declares metadata.audit-area more than once.' };
+    const raw = keyMatch[2]!.trim();
+    if (!raw) return { auditAreaError: 'declares an empty or non-scalar metadata.audit-area.' };
+    for (let j = i + 1; j < lines.length; j++) {
+      const nextTrimmed = lines[j]!.trim();
+      if (!nextTrimmed || nextTrimmed.startsWith('#')) continue;
+      const nextIndent = /^[ \t]*/.exec(lines[j]!)![0].length;
+      if (nextIndent > metadataIndent) return { auditAreaError: 'declares a non-scalar metadata.audit-area.' };
+      break;
+    }
+    const parsed = parseAuditAreaScalar(raw);
+    if (!parsed.ok) return { auditAreaError: parsed.reason };
+    auditArea = parsed.value;
+  }
+  return { auditArea };
+}
+
+// Reads the frontmatter subset the skills use: top-level scalars and nested `metadata.version` / `metadata.audit-area`.
+function frontmatter(text: string): { name?: string; description?: string; version?: string; auditArea?: string; auditAreaError?: string } {
   const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const block = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(normalized)?.[1] ?? '';
   const scalar = (key: string) => {
@@ -86,7 +157,12 @@ function frontmatter(text: string): { name?: string; description?: string; versi
     return match ? unquoteYamlScalar(match) : undefined;
   };
   const rawVersion = /^\s+version:\s*(.+)$/m.exec(block)?.[1];
-  return { name: scalar('name'), description: scalar('description'), version: rawVersion ? unquoteYamlScalar(rawVersion) : undefined };
+  return {
+    name: scalar('name'),
+    description: scalar('description'),
+    version: rawVersion ? unquoteYamlScalar(rawVersion) : undefined,
+    ...parseAuditArea(block),
+  };
 }
 
 // The sha256 of every regular file under the top-level entries `tops` of root, by path; a symlink or anything but
@@ -140,13 +216,26 @@ function readPlugin(root: string, kind: Bundle['kind']): BundleCheck {
   const pluginVersion = text(field(parseJson(readFileSync(join(root, 'plugin.json'), 'utf8')), 'version')) ?? 'unknown';
   if (!inRange(pluginVersion)) return { ok: false, reason: `${root} is plugin ${pluginVersion}; this Wizard runs plugin ${PLUGIN_RELEASES.range} only.` };
   const skills: Record<string, SkillInfo> = {};
+  const seenAuditAreas = new Map<string, SkillName>();
   for (const dir of existsSync(join(root, 'skills')) ? readdirSync(join(root, 'skills')).sort() : []) {
     const file = join(root, 'skills', dir, 'SKILL.md');
     if (!existsSync(file)) continue;
     const fm = frontmatter(readFileSync(file, 'utf8'));
+    if (fm.auditAreaError) return { ok: false, reason: `${root}: skills/${dir}/SKILL.md ${fm.auditAreaError}` };
+    if (fm.auditArea !== undefined) {
+      if (!isSkillId(dir)) {
+        return { ok: false, reason: `${root}: skills/${dir}/SKILL.md declares metadata.audit-area "${fm.auditArea}" on a skill directory with an invalid skill id.` };
+      }
+      const existing = seenAuditAreas.get(fm.auditArea);
+      if (existing) {
+        return { ok: false, reason: `${root}: duplicate metadata.audit-area "${fm.auditArea}" declared by skills/${existing}/SKILL.md and skills/${dir}/SKILL.md.` };
+      }
+      seenAuditAreas.set(fm.auditArea, dir);
+    }
     skills[dir] = { version: fm.version ?? 'unknown', description: fm.description ?? '' };
   }
-  return { ok: true, bundle: { kind, path: root, pluginVersion, contentSha256: digest, skills } };
+  const auditAreas = new Map([...seenAuditAreas.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  return { ok: true, bundle: { kind, path: root, pluginVersion, contentSha256: digest, skills, auditAreas } };
 }
 
 // A directory the developer chose with --bundle, for local testing. Checked for shape and range, not against a release.
