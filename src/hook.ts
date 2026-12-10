@@ -9,7 +9,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { STEP_FILES, appendEvents, transcriptMarkers, type ObservedEvent } from './events.ts';
+import { STEP_FILES, appendEvents, sweepTranscriptMarkers, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
 import { SKILL_ARTIFACTS } from './programs.ts';
 
@@ -86,7 +86,7 @@ if (hookEvent === 'SessionStart') {
 } else if (hookEvent === 'SessionEnd' || hookEvent === 'Stop') {
   const reason = text(field(payload, 'reason'));
   record(hookEvent === 'Stop' ? { at, kind: 'turn-end' } : reason ? { at, kind: 'session-end', reason } : { at, kind: 'session-end' });
-  appendEvents(eventsFile, transcriptMarkers(text(field(payload, 'transcript_path')) ?? '', at));
+  sweepTranscriptMarkers(eventsFile, text(field(payload, 'transcript_path')) ?? '', at, { flushTrailing: hookEvent === 'SessionEnd' });
 } else if (hookEvent === 'PostToolUse' && tool === 'Read') {
   const step = STEP_FILE.exec(text(field(input, 'file_path')) ?? '');
   if (step) record({ at, kind: 'step-entered', skill: step[1]!, step: step[2]! });
@@ -114,4 +114,4 @@ if (hookEvent === 'SessionStart') {
 }
 // A turn can run several steps between two turn ends, so every completed tool call also sweeps the transcript for the
 // markers printed so far, and the checklist ticks without waiting for the turn to end.
-if (hookEvent === 'PostToolUse') appendEvents(eventsFile, transcriptMarkers(text(field(payload, 'transcript_path')) ?? '', at));
+if (hookEvent === 'PostToolUse') sweepTranscriptMarkers(eventsFile, text(field(payload, 'transcript_path')) ?? '', at);
