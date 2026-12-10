@@ -102,7 +102,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
       cwd: repo,
       claude,
       env: isolatedHomeEnv({
-        PATH: `${claude.bin}:/usr/bin:/bin`,
+        PATH: claude.bin,
         STRADDLE_API_KEY: secret,
         STRADDLE_BASE_URL: healthyApi.baseUrl,
       }),

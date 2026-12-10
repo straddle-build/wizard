@@ -155,7 +155,7 @@ test('real bundled @straddlecom/cli 1.2.0: healthy embed account with installed 
     claude.setState({ loggedIn: true, installed: true, marketplace: '/tmp/straddle-bundle', mcp: {} });
     const secret = 'sk_test_doctor_healthy_secret_987654';
     const env = isolatedEnv({
-      PATH: `${claude.bin}:/usr/bin:/bin`,
+      PATH: claude.bin,
       FAKE_CLAUDE_STATE: claude.state,
       STRADDLE_API_KEY: secret,
       STRADDLE_BASE_URL: api.baseUrl,
@@ -200,7 +200,7 @@ test('real bundled @straddlecom/cli 1.2.0: healthy direct account reports verifi
     const claude = fakeClaude();
     claude.setState({ loggedIn: true, installed: true, marketplace: '/tmp/straddle-bundle', mcp: {} });
     const env = isolatedEnv({
-      PATH: `${claude.bin}:/usr/bin:/bin`,
+      PATH: claude.bin,
       FAKE_CLAUDE_STATE: claude.state,
       STRADDLE_API_KEY: 'sk_test_direct_account_001122',
       STRADDLE_BASE_URL: api.baseUrl,
@@ -363,7 +363,7 @@ test('client installation vs MCP registration stay distinct across installed-unr
   claude.setState({ loggedIn: true, installed: false, marketplace: null, mcp: {} });
   const installedOnly = runDoctor({
     cli: okCli,
-    env: isolatedEnv({ PATH: `${claude.bin}:/usr/bin:/bin`, FAKE_CLAUDE_STATE: claude.state, STRADDLE_API_KEY: 'sk_test_case1_000000' }),
+    env: isolatedEnv({ PATH: claude.bin, FAKE_CLAUDE_STATE: claude.state, STRADDLE_API_KEY: 'sk_test_case1_000000' }),
   });
   assert.equal(installedOnly.status, 'warn');
   assert.equal(installedOnly.clients.status, 'warn');
