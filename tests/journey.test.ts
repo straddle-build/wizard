@@ -16,6 +16,8 @@ import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
+const sessionApiAuth = JSON.parse(readFileSync(join(BUNDLE_WITHOUT_REVIEW, 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
+  ? /API MCP[^\n]*STRADDLE_API_KEY/ : /API MCP[^\n]*OAuth/;
 const PLAN = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
 const APPROVED_PLAN = PLAN.replace('- Plan state: Draft', '- Plan state: Approved')
   .replace('- Approval: none', `- Approval: 2026-09-30, "approved", recorded by straddle-plan, sha256 ${approvalHash(PLAN)}`);
@@ -826,6 +828,7 @@ test('readiness says the session runs with the developer\'s own settings and pro
   const r = await runWizard(['integrate', '--client', 'claude'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '2'] });
 
   assert.match(r.stdout, /Session settings\s+yours: I start Claude Code with your own settings, including your permission mode and any `env` values/);
+  assert.match(r.stdout, sessionApiAuth);
   // A Claude Code settings `env` block overrides the shell in the session, so the shell values the Wizard checked are labelled as such.
   assert.match(r.stdout, /Straddle key\s+STRADDLE_API_KEY is set in your shell/);
   assert.match(r.stdout, /Environment\s+sandbox \(STRADDLE_ENVIRONMENT\) in your shell; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there/);
@@ -1228,7 +1231,8 @@ test('mcp add registers only Straddle servers through native commands and skips 
   claude.setState({ installed: true });
   const withPlugin = await runWizard(['mcp', 'add', '--client', 'claude', '--yes'], { cwd: repo, claude });
 
-  assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-api https:\/\/mcp\.straddle\.com\/mcp -H 'Authorization: Bearer \$\{STRADDLE_API_KEY\}'/);
+  assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-api https:\/\/mcp\.straddle\.com\/mcp\b/);
+  assert.doesNotMatch(add.stdout, /Authorization: Bearer/);
   assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-docs https:\/\/mcp\.straddle\.com\/docs/);
   assert.match(again.stdout, /already\s+claude mcp add .* straddle-api/);
   assert.match(remove.stdout, /ok\s+claude mcp remove -s user straddle-api/);
@@ -1354,6 +1358,7 @@ test('Cursor Auto starts cursor-agent with no permission flag, writes no Claude 
   const resumed = await runWizard(['resume', '--dir', link], { cwd: repo, env, input: ['1', '1'] });
 
   assert.equal(first.code, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, sessionApiAuth);
   assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
   const receipt = readReceipt(repo);
   assert.equal(receipt.mode, 'auto');

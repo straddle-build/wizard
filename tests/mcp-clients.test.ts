@@ -24,7 +24,6 @@ function statusClients(raw: string): Record<string, unknown>[] {
 interface ClientSpec {
   name: McpOnlyClientName;
   label: string;
-  placeholder: string;
   previewPrefix: string;
   configPath: (home: string) => string;
   readServers: (doc: Record<string, unknown>) => Record<string, unknown>;
@@ -35,7 +34,6 @@ const CLIENTS: readonly ClientSpec[] = [
   {
     name: 'vscode',
     label: 'VS Code',
-    placeholder: '${env:STRADDLE_API_KEY}',
     previewPrefix: 'servers',
     configPath: (home) => join(home, 'vscode-data', 'User', 'mcp.json'),
     readServers: (doc) => asRecord(doc.servers),
@@ -44,7 +42,6 @@ const CLIENTS: readonly ClientSpec[] = [
   {
     name: 'copilot',
     label: 'GitHub Copilot CLI',
-    placeholder: '${STRADDLE_API_KEY}',
     previewPrefix: 'mcpServers',
     configPath: (home) => join(home, 'copilot-home', 'mcp-config.json'),
     readServers: (doc) => asRecord(doc.mcpServers),
@@ -53,7 +50,6 @@ const CLIENTS: readonly ClientSpec[] = [
   {
     name: 'opencode',
     label: 'OpenCode',
-    placeholder: '{env:STRADDLE_API_KEY}',
     previewPrefix: 'mcp.servers',
     configPath: (home) => join(home, 'opencode', 'opencode.json'),
     readServers: (doc) => asRecord(asRecord(doc.mcp).servers),
@@ -105,7 +101,8 @@ test('wizard mcp add supports dry-run, cancel, confirm, --yes merge, idempotency
       assert.ok(dry.stdout.includes(`File: ${configPath}`), dry.stdout);
       assert.ok(dry.stdout.includes('Add straddle-api'), dry.stdout);
       assert.ok(dry.stdout.includes('Add straddle-docs'), dry.stdout);
-      assert.ok(dry.stdout.includes(spec.placeholder), dry.stdout);
+      assert.ok(dry.stdout.includes('OAuth'), dry.stdout);
+      assert.equal(dry.stdout.includes('Authorization'), false, dry.stdout);
       assert.ok(dry.stdout.includes("Dry run: I didn't change anything."), dry.stdout);
       assert.equal(existsSync(configPath), false, `${spec.name} dry-run must not write disk`);
       assert.equal(dry.stdout.includes(FAKE_SECRET), false, `${spec.name} dry-run leaked API key to stdout`);
@@ -130,7 +127,8 @@ test('wizard mcp add supports dry-run, cancel, confirm, --yes merge, idempotency
     const api = asRecord(servers['straddle-api']);
     const docs = asRecord(servers['straddle-docs']);
     assert.equal(api.url, API_MCP_URL);
-    assert.deepEqual(api.headers, { Authorization: `Bearer ${spec.placeholder}` });
+    assert.equal('headers' in api, false, `${spec.name} should use keyless OAuth without headers`);
+    assert.equal('oauth' in api, false, `${spec.name} should not disable oauth`);
     assert.equal(docs.url, DOCS_MCP_URL);
 
     const rerun = await runWizard(['mcp', 'add', '--client', spec.name, '--yes'], { cwd: repo, env });
