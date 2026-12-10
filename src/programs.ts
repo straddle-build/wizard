@@ -5,6 +5,7 @@ export const PLAN_VISUAL = 'straddle-plan-visual.html';
 export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
+export const AUDIT_REPORT = 'straddle-audit-report.md';
 
 // The files the integration program's skills write, each opening with a status header. Resume reads them, never session state.
 export const CONTRACT_FILES = [
@@ -21,7 +22,7 @@ export const CONTRACT_FILES = [
 export const SKILL_ARTIFACTS = [
   ...CONTRACT_FILES,
   PLAN_VISUAL,
-  'straddle-audit-report.md',
+  AUDIT_REPORT,
 ] as const;
 
 export interface SkillRoute {
@@ -52,7 +53,7 @@ const ROUTES = {
   'straddle-get-started': { title: 'Get Started', advanceOn: ['routed', 'needs_input'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false },
   'straddle-migrate': { title: 'Migrate', advanceOn: ['migrated'], requiresAnyOf: [], editGate: [MIGRATION_PLAN], sendsStraddleRequests: false, record: { file: MIGRATION_REPORT, finished: 'migrated' }, report: MIGRATION_REPORT },
   'straddle-go-live': { title: 'Go Live', advanceOn: ['ready'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false, record: { file: 'straddle-go-live-report.md', finished: 'ready' }, report: 'straddle-go-live-report.md' },
-  'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: ['straddle-audit-report.md'], sendsStraddleRequests: false, report: 'straddle-audit-report.md' },
+  'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: false, report: AUDIT_REPORT },
 } as const satisfies Record<string, SkillRoute>;
 
 // Strict slug for published plugin skill directory names: never path separators, dots, whitespace, flags, or prototype keys.

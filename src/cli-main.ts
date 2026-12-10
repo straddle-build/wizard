@@ -34,7 +34,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard setup | plan | integrate | test
   wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
   wizard get-started | migrate | go-live
-  wizard audit [area]          Run the full integration audit, or a targeted audit area declared in the plugin bundle
+  wizard audit [area] [--fix]  Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
                                Run isolated read-only payment review on git diff from <ref> to HEAD
   wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
@@ -54,6 +54,7 @@ Options
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
   --base <ref>        Git base for payment review (required for wizard review; skill defaults to HEAD^)
   --ci                Run wizard review non-interactively without prompts
+  --fix               Offer opt-in remediation and payment review for Critical/High findings after wizard audit
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
@@ -78,6 +79,7 @@ function readArgs() {
         mode: { type: 'string' },
         base: { type: 'string' },
         ci: { type: 'boolean' },
+        fix: { type: 'boolean' },
         bundle: { type: 'string' },
         exclude: { type: 'string', multiple: true },
         yes: { type: 'boolean' },
@@ -372,13 +374,17 @@ async function runAudit(area?: string): Promise<number> {
   if (!prepared.ok) return prepared.exitCode;
   const resolved = resolveAuditTarget(prepared.bundle, area);
   if (!resolved.ok) fail(formatAuditError(resolved, prepared.bundle), 2);
-  if (resolved.kind === 'review') return review(values.base ?? 'HEAD^', prepared.bundle);
+  if (resolved.kind === 'review') {
+    if (values.fix) fail('`--fix` is only supported with `wizard audit` (not payment review).');
+    return review(values.base ?? 'HEAD^', prepared.bundle);
+  }
   if (values.base !== undefined) fail('`--base` is only supported with payment review.');
+  if (values.fix && resolved.program !== 'audit') fail('`--fix` is only supported with the full `straddle-audit` workflow.');
   const commandArgs = area === undefined ? ['audit'] : ['audit', area];
-  return journey((opts) => start(resolved.program, opts), { resolvedBundle: prepared.bundle, commandArgs });
+  return journey((opts) => start(resolved.program, opts), { resolvedBundle: prepared.bundle, commandArgs, fix: Boolean(values.fix) });
 }
 
-async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs'>): Promise<number> {
+async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix'>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
   const opts: JourneyOptions = {
@@ -524,6 +530,7 @@ async function main(): Promise<number> {
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
   if (values.base !== undefined && !isReview && !isReviewSkill && command !== 'audit') fail('`--base` is only supported with payment review.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
+  if (values.fix && command !== 'audit') failOrReviewJson('`--fix` is only supported with `wizard audit`.');
   if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
   const supportsJson = (command === 'status' && sub === undefined)
     || isDoctor

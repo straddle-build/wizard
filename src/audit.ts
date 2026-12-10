@@ -1,5 +1,7 @@
 import { bundleLabel, type Bundle } from './bundle.ts';
+import { outsideFence } from './events.ts';
 import { REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
+import { header, section, tableRows } from './progress.ts';
 import { sanitize } from './tui.ts';
 
 export const DEFAULT_AUDIT_AREA = 'full';
@@ -79,4 +81,255 @@ export function formatAuditError(error: Extract<AuditTarget, { ok: false }>, bun
       : 'Run `wizard skill list` for all skills.',
   );
   return lines.join('\n');
+}
+
+export const AUDIT_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const;
+export type AuditSeverity = (typeof AUDIT_SEVERITIES)[number];
+export type AuditFindingStatus = 'open' | 'resolved';
+
+export interface AuditFinding {
+  number: number;
+  severity: AuditSeverity | null;
+  fileLine: string;
+  category: string;
+  finding: string;
+  confidence: string;
+  status: AuditFindingStatus;
+}
+
+export interface ParsedAuditReport {
+  status: string | null;
+  hasFindingsSection: boolean;
+  findings: AuditFinding[];
+}
+
+export type FindingSelectionResult =
+  | { ok: true; numbers: number[] }
+  | { ok: false; reason: string };
+
+export interface AuditRemediationDiff {
+  resolved: AuditFinding[];
+  previouslyResolved: AuditFinding[];
+  remaining: AuditFinding[];
+  selectedStillOpen: AuditFinding[];
+  reportStatus: string | null;
+  reportChanged: boolean;
+}
+
+const SEVERITY_LABEL: Record<AuditSeverity, string> = {
+  critical: 'Critical',
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low',
+};
+
+export function formatSeverityLabel(severity: AuditSeverity | null): string {
+  return severity ? SEVERITY_LABEL[severity] : 'Unspecified';
+}
+
+function stripCellFormatting(raw: string): string {
+  return raw.replace(/[*_`~]/g, '').trim();
+}
+
+function normalizeColumnHeader(raw: string): string {
+  return stripCellFormatting(raw).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function hasHeading(reportText: string, heading: string): boolean {
+  const name = heading.toLowerCase();
+  const outside = outsideFence();
+  for (const line of reportText.split(/\r?\n/)) {
+    if (!outside(line)) continue;
+    const match = /^#{2,6} +(.*)$/.exec(line.trim());
+    if (match && match[1]!.toLowerCase().startsWith(name)) return true;
+  }
+  return false;
+}
+
+function parseSeverityCell(raw: string | undefined): AuditSeverity | null {
+  if (!raw) return null;
+  const cleaned = stripCellFormatting(raw).toLowerCase();
+  const match = /^(critical|high|medium|low)(?:$|\s|\()/.exec(cleaned);
+  return match ? (match[1] as AuditSeverity) : null;
+}
+
+function parseFindingStatus(statusCell: string | undefined, findingCell: string, recoveryCell: string): AuditFindingStatus {
+  if (statusCell !== undefined && statusCell.trim() !== '') {
+    const cleaned = stripCellFormatting(statusCell).toLowerCase();
+    if (/^(?:✓\s*|✅\s*)?(?:resolved|fixed|closed|verified)\b/.test(cleaned)) return 'resolved';
+    if (/^(?:remaining|open|unresolved|not\s+resolved|pending|deferred|failed)\b/.test(cleaned)) return 'open';
+  }
+  const findingTrimmed = findingCell.trim();
+  if (/^~~.+~~$/.test(findingTrimmed)) return 'resolved';
+  for (const cell of [findingTrimmed, recoveryCell.trim()]) {
+    if (/^(?:\[resolved\]|\(resolved\)|resolved\s*:)/i.test(cell) || /\[resolved\]$/i.test(cell)) {
+      return 'resolved';
+    }
+  }
+  return 'open';
+}
+
+function findCell(normalizedRow: Map<string, string>, candidates: readonly string[]): string | undefined {
+  for (const key of candidates) {
+    if (normalizedRow.has(key)) return normalizedRow.get(key);
+  }
+  return undefined;
+}
+
+export function parseAuditReport(reportText: string): ParsedAuditReport {
+  const rawStatus = header(reportText, 'Status');
+  const status = rawStatus ? rawStatus.trim() : null;
+  const hasFindingsSection = hasHeading(reportText, 'Findings');
+  const rows = tableRows(section(reportText, 'Findings'));
+  const findings: AuditFinding[] = [];
+  const seenNumbers = new Set<number>();
+
+  for (let index = 0; index < rows.length; index++) {
+    const rawRow = rows[index]!;
+    const normalized = new Map<string, string>();
+    for (const [col, val] of Object.entries(rawRow)) {
+      const key = normalizeColumnHeader(col);
+      if (!normalized.has(key)) normalized.set(key, val.trim());
+    }
+
+    const numberCell = findCell(normalized, ['#', 'no', 'no.', 'number', 'id']);
+    let findingNumber: number;
+    if (numberCell !== undefined) {
+      const match = /^#?([1-9]\d*)$/.exec(stripCellFormatting(numberCell));
+      if (!match) continue;
+      findingNumber = Number(match[1]);
+    } else {
+      const hasContent = [...normalized.values()].some((v) => {
+        const clean = stripCellFormatting(v);
+        return clean.length > 0 && !/^[-—–]+$/.test(clean);
+      });
+      if (!hasContent) continue;
+      findingNumber = index + 1;
+    }
+    if (seenNumbers.has(findingNumber)) continue;
+    seenNumbers.add(findingNumber);
+
+    // Read severity exclusively from a dedicated Severity column so legacy reports with Confidence: high are never misclassified.
+    const severity = parseSeverityCell(normalized.get('severity'));
+    const fileLine = findCell(normalized, ['file:line', 'file', 'location']) ?? '';
+    const category = normalized.get('category') ?? '';
+    const finding = findCell(normalized, ['finding', 'issue', 'description']) ?? '';
+    const confidence = normalized.get('confidence') ?? '';
+    const recovery = findCell(normalized, ['recovery', 'fix', 'remediation steps']) ?? '';
+    const statusCell = findCell(normalized, ['status', 'state', 'remediation', 'remediation status']);
+    const findingStatus = parseFindingStatus(statusCell, finding, recovery);
+
+    findings.push({
+      number: findingNumber,
+      severity,
+      fileLine,
+      category,
+      finding,
+      confidence,
+      status: findingStatus,
+    });
+  }
+
+  return { status, hasFindingsSection, findings };
+}
+
+export function actionableAuditFindings(findings: readonly AuditFinding[]): AuditFinding[] {
+  return findings.filter((f) => f.status === 'open' && (f.severity === 'critical' || f.severity === 'high'));
+}
+
+export function parseFindingSelection(input: string, availableNumbers: readonly number[]): FindingSelectionResult {
+  const available = [...new Set(availableNumbers)].filter((n) => Number.isInteger(n) && n > 0);
+  if (!available.length) {
+    return { ok: false, reason: 'No selectable findings are available.' };
+  }
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { ok: false, reason: `Enter finding numbers from ${available.join(', ')} (for example: ${available.slice(0, 2).join(', ')}) or "all".` };
+  }
+  if (trimmed.toLowerCase() === 'all') {
+    return { ok: true, numbers: available };
+  }
+  const availableSet = new Set(available);
+  const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  const selected = new Set<number>();
+  const invalid: string[] = [];
+  const unknown: number[] = [];
+  for (const token of tokens) {
+    const match = /^#?([1-9]\d*)$/.exec(token);
+    if (!match) {
+      invalid.push(token);
+      continue;
+    }
+    const num = Number(match[1]);
+    if (!availableSet.has(num)) {
+      if (!unknown.includes(num)) unknown.push(num);
+      continue;
+    }
+    selected.add(num);
+  }
+  if (invalid.length) {
+    return { ok: false, reason: `Invalid finding selection "${sanitize(invalid.join(', '))}". Enter numbers from ${available.join(', ')} or "all".` };
+  }
+  if (unknown.length) {
+    return { ok: false, reason: `Unknown finding number${unknown.length === 1 ? '' : 's'}: ${unknown.join(', ')}. Available: ${available.join(', ')}.` };
+  }
+  const ordered = available.filter((n) => selected.has(n));
+  if (!ordered.length) {
+    return { ok: false, reason: `Enter finding numbers from ${available.join(', ')} or "all".` };
+  }
+  return { ok: true, numbers: ordered };
+}
+
+export function compareAuditReports(
+  before: ParsedAuditReport,
+  after: ParsedAuditReport | null,
+  selectedNumbers: readonly number[],
+  reportChanged = true,
+): AuditRemediationDiff {
+  const selectedSet = new Set(selectedNumbers);
+  const previouslyResolved: AuditFinding[] = [];
+  const resolved: AuditFinding[] = [];
+  const remaining: AuditFinding[] = [];
+
+  const afterClean = after?.status?.toLowerCase() === 'clean';
+  const afterValid = after !== null && (after.hasFindingsSection || afterClean);
+  const afterByNumber = new Map((after?.findings ?? []).map((f) => [f.number, f]));
+  const beforeNumbers = new Set(before.findings.map((f) => f.number));
+
+  for (const prior of before.findings) {
+    if (prior.status === 'resolved') {
+      previouslyResolved.push(prior);
+      continue;
+    }
+    if (!afterValid || !reportChanged) {
+      remaining.push(prior);
+      continue;
+    }
+    const updated = afterByNumber.get(prior.number);
+    if (!updated) {
+      resolved.push({ ...prior, status: 'resolved' });
+    } else if (updated.status === 'resolved' || afterClean) {
+      resolved.push({ ...updated, severity: updated.severity ?? prior.severity, status: 'resolved' });
+    } else {
+      remaining.push({ ...updated, severity: updated.severity ?? prior.severity, status: 'open' });
+    }
+  }
+
+  if (afterValid && reportChanged && !afterClean) {
+    for (const current of after.findings) {
+      if (!beforeNumbers.has(current.number) && current.status === 'open') {
+        remaining.push(current);
+      }
+    }
+  }
+
+  const selectedStillOpen = remaining.filter((f) => selectedSet.has(f.number));
+  return {
+    resolved,
+    previouslyResolved,
+    remaining,
+    selectedStillOpen,
+    reportStatus: after?.status ?? null,
+    reportChanged,
+  };
 }

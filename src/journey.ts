@@ -40,6 +40,7 @@ export interface JourneyOptions {
   mode: Mode | undefined;
   exclude: string[];
   yes?: boolean;
+  fix?: boolean;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
   offerLog: boolean;
 }

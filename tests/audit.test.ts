@@ -3,9 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DEFAULT_AUDIT_AREA, DEFAULT_AUDIT_SKILL, bundleAuditAreas, formatAuditError, resolveAuditTarget } from '../src/audit.ts';
+import {
+  DEFAULT_AUDIT_AREA, DEFAULT_AUDIT_SKILL, actionableAuditFindings, bundleAuditAreas, compareAuditReports,
+  formatAuditError, parseAuditReport, parseFindingSelection, resolveAuditTarget,
+} from '../src/audit.ts';
 import { RUNTIME_PATHS, isAuditArea, loadLocalBundle, unpackRelease } from '../src/bundle.ts';
-import { REVIEW_SKILL } from '../src/programs.ts';
+import { REVIEW_SKILL, skillRoute } from '../src/programs.ts';
 import { SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, sha256, storedZip, tempDir } from './helpers.ts';
 function copyBundle(source = SKILLS_SOURCE): string {
   const dir = tempDir('audit-bundle');
@@ -664,4 +667,154 @@ test('CLI: old fetched release without metadata falls back on bare audit, reject
   assert.equal(server.requests.length, reqsBeforeOverride);
   assert.equal(readReceipt(overrideRepo).program, 'skill:webhook-verifier');
   assert.equal(readReceipt(overrideRepo).bundle?.path, overrideDir);
+});
+
+test('straddle-audit route enforces an empty editGate so read-only audit sessions cannot unlock source edits', () => {
+  assert.deepEqual(skillRoute('straddle-audit').editGate, []);
+});
+
+test('parseAuditReport normalizes Severity values and never misclassifies Confidence: high in legacy reports', () => {
+  const withSeverity = [
+    '# Straddle audit',
+    '',
+    'Status: findings',
+    '',
+    '## Findings',
+    '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 1 | **Critical** | src/webhooks.ts:12 | notifications | Missing signature check | high | sdk | verify signature |',
+    '| 2 | high | src/charges.ts:44 | idempotency | Missing idempotency key | medium | contract | add key |',
+    '| 3 | `Medium` | src/client.ts:8 | sdk | Deprecated helper | high | sdk | update call |',
+    '| 4 | Low | src/util.ts:3 | config | Minor drift | low | sdk | tighten |',
+    '',
+  ].join('\n');
+
+  const parsed = parseAuditReport(withSeverity);
+  assert.equal(parsed.status, 'findings');
+  assert.equal(parsed.hasFindingsSection, true);
+  assert.deepEqual(
+    parsed.findings.map((f) => ({ number: f.number, severity: f.severity, fileLine: f.fileLine, status: f.status })),
+    [
+      { number: 1, severity: 'critical', fileLine: 'src/webhooks.ts:12', status: 'open' },
+      { number: 2, severity: 'high', fileLine: 'src/charges.ts:44', status: 'open' },
+      { number: 3, severity: 'medium', fileLine: 'src/client.ts:8', status: 'open' },
+      { number: 4, severity: 'low', fileLine: 'src/util.ts:3', status: 'open' },
+    ],
+  );
+  assert.deepEqual(actionableAuditFindings(parsed.findings).map((f) => f.number), [1, 2]);
+
+  // Legacy report without Severity column: Confidence: high must remain severity === null.
+  const legacy = [
+    '# Straddle audit',
+    '',
+    'Status: findings',
+    '',
+    '## Findings',
+    '| # | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| 1 | src/pay.ts:12 | idempotency | create without key | high | sdk | add key |',
+    '| 2 | src/webhooks.ts:5 | notifications | unverified webhook | high | contract | verify |',
+    '',
+  ].join('\n');
+
+  const parsedLegacy = parseAuditReport(legacy);
+  assert.equal(parsedLegacy.findings.length, 2);
+  assert.deepEqual(parsedLegacy.findings.map((f) => f.severity), [null, null]);
+  assert.deepEqual(actionableAuditFindings(parsedLegacy.findings), []);
+});
+
+test('parseFindingSelection validates explicit finding numbers, "all", duplicates, and invalid inputs', () => {
+  assert.deepEqual(parseFindingSelection('1, 3', [1, 2, 3]), { ok: true, numbers: [1, 3] });
+  assert.deepEqual(parseFindingSelection('#3 #1 3', [1, 2, 3]), { ok: true, numbers: [1, 3] });
+  assert.deepEqual(parseFindingSelection('ALL', [1, 2, 3]), { ok: true, numbers: [1, 2, 3] });
+
+  const unknown = parseFindingSelection('1, 9', [1, 2, 3]);
+  assert.equal(unknown.ok, false);
+  if (!unknown.ok) assert.match(unknown.reason, /Unknown finding number: 9/);
+
+  const malformed = parseFindingSelection('1, two', [1, 2, 3]);
+  assert.equal(malformed.ok, false);
+  if (!malformed.ok) assert.match(malformed.reason, /Invalid finding selection/);
+
+  const empty = parseFindingSelection('   ', [1, 2]);
+  assert.equal(empty.ok, false);
+
+  const noneAvailable = parseFindingSelection('all', []);
+  assert.equal(noneAvailable.ok, false);
+});
+
+test('compareAuditReports distinguishes resolved, remaining, untouched, and clean-status updates', () => {
+  const beforeText = [
+    '# Straddle audit',
+    '',
+    'Status: findings',
+    '',
+    '## Findings',
+    '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 1 | Critical | src/webhooks.ts:12 | notifications | Missing signature check | high | sdk | verify signature |',
+    '| 2 | High | src/charges.ts:44 | idempotency | Missing key | high | sdk | add key |',
+    '| 3 | Medium | src/client.ts:8 | sdk | Deprecated helper | medium | sdk | update call |',
+    '',
+  ].join('\n');
+  const before = parseAuditReport(beforeText);
+
+  // Status column marks #1 resolved and #2/#3 remaining.
+  const afterStatusCol = parseAuditReport([
+    '# Straddle audit',
+    '',
+    'Status: findings',
+    '',
+    '## Findings',
+    '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery | Status |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 1 | Critical | src/webhooks.ts:12 | notifications | Missing signature check | high | sdk | verify signature | resolved |',
+    '| 2 | High | src/charges.ts:44 | idempotency | Missing key | high | sdk | add key | remaining |',
+    '| 3 | Medium | src/client.ts:8 | sdk | Deprecated helper | medium | sdk | update call | remaining |',
+    '',
+  ].join('\n'));
+  const partial = compareAuditReports(before, afterStatusCol, [1, 2], true);
+  assert.deepEqual(partial.resolved.map((f) => f.number), [1]);
+  assert.deepEqual(partial.remaining.map((f) => f.number), [2, 3]);
+  assert.deepEqual(partial.selectedStillOpen.map((f) => f.number), [2]);
+
+  // Top-level Status: clean resolves remaining rows when rows stay intact.
+  const afterClean = parseAuditReport(beforeText.replace('Status: findings', 'Status: clean'));
+  const allClean = compareAuditReports(before, afterClean, [1, 2], true);
+  assert.deepEqual(allClean.resolved.map((f) => f.number), [1, 2, 3]);
+  assert.deepEqual(allClean.remaining, []);
+
+  // Unchanged report never falsely reports findings as resolved.
+  const unchanged = compareAuditReports(before, before, [1], false);
+  assert.deepEqual(unchanged.resolved, []);
+  assert.deepEqual(unchanged.remaining.map((f) => f.number), [1, 2, 3]);
+  assert.deepEqual(unchanged.selectedStillOpen.map((f) => f.number), [1]);
+
+  // Unreadable post-remediation report conservatively keeps all findings open.
+  const unreadable = compareAuditReports(before, null, [1], true);
+  assert.deepEqual(unreadable.resolved, []);
+  assert.deepEqual(unreadable.remaining.map((f) => f.number), [1, 2, 3]);
+});
+
+test('CLI: --fix is accepted only for full wizard audit and rejected on other commands or review areas', async () => {
+  const repo = nextRepo();
+  const planFix = await runWizard(['plan', '--fix'], { cwd: repo, claude: fakeClaude() });
+  assert.equal(planFix.code, 2, planFix.stdout + planFix.stderr);
+  assert.match(planFix.stderr, /`--fix` is only supported with `wizard audit`/);
+
+  const reviewFix = await runWizard(['review', '--base', 'HEAD^', '--fix'], { cwd: repo, claude: fakeClaude() });
+  assert.equal(reviewFix.code, 2, reviewFix.stdout + reviewFix.stderr);
+  assert.match(reviewFix.stderr, /`--fix` is only supported with `wizard audit`/);
+
+  const dir = copyBundle();
+  setAuditArea(dir, 'straddle-payment-review', 'audit-area: review');
+  addSkill(dir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Verify webhooks.\nmetadata:\n  version: 0.1.0\n  audit-area: webhooks\n---');
+
+  const auditReviewFix = await runWizard(['audit', 'review', '--fix', '--bundle', dir, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude() });
+  assert.equal(auditReviewFix.code, 2, auditReviewFix.stdout + auditReviewFix.stderr);
+  assert.match(auditReviewFix.stderr, /`--fix` is only supported with `wizard audit`/);
+
+  const auditAreaFix = await runWizard(['audit', 'webhooks', '--fix', '--bundle', dir, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude() });
+  assert.equal(auditAreaFix.code, 2, auditAreaFix.stdout + auditAreaFix.stderr);
+  assert.match(auditAreaFix.stderr, /`--fix` is only supported with the full `straddle-audit` workflow/);
 });
