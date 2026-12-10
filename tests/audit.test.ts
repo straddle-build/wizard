@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { DEFAULT_AUDIT_AREA, DEFAULT_AUDIT_SKILL, bundleAuditAreas, formatAuditError, resolveAuditTarget } from '../src/audit.ts';
 import { RUNTIME_PATHS, isAuditArea, loadLocalBundle, unpackRelease } from '../src/bundle.ts';
 import { REVIEW_SKILL } from '../src/programs.ts';
-import { SKILLS_SOURCE, sha256, storedZip, tempDir } from './helpers.ts';
-
+import { SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, sha256, storedZip, tempDir } from './helpers.ts';
 function copyBundle(source = SKILLS_SOURCE): string {
   const dir = tempDir('audit-bundle');
   cpSync(source, dir, { recursive: true, filter: (src) => !src.includes('/.git') && !src.includes('/node_modules') });
@@ -138,7 +138,6 @@ test('bundle boundary rejects malformed, unquoted numeric/bool, top-level, dupli
 });
 
 test('resolveAuditTarget routes bare audit, legacy fallback, alternative full skill, targeted areas, payment review, and unknown areas', () => {
-  // 1. Legacy bundle without metadata falls back on bare audit and rejects targeted areas.
   const legacyDir = copyBundle();
   setAuditArea(legacyDir, 'straddle-audit', null);
   const legacy = loadLocalBundle(legacyDir);
@@ -228,7 +227,6 @@ test('resolveAuditTarget routes bare audit, legacy fallback, alternative full sk
     assert.match(formatted, /webhooks\s+webhook-verifier/);
   }
 
-  // 3. Alternative full skill replaces default bare wizard audit target.
   const altDir = copyBundle();
   setAuditArea(altDir, 'straddle-audit', null);
   addSkill(altDir, 'payment-health-check', '---\nname: payment-health-check\ndescription: Full check.\nmetadata:\n  version: 0.3.0\n  audit-area: full\n---');
@@ -243,7 +241,6 @@ test('resolveAuditTarget routes bare audit, legacy fallback, alternative full sk
     fallback: false,
   });
 
-  // 4. Bundle with neither full metadata nor straddle-audit fails bare audit cleanly.
   const noDefaultDir = copyBundle();
   rmSync(join(noDefaultDir, 'skills', 'straddle-audit'), { recursive: true, force: true });
   addSkill(noDefaultDir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Verify webhooks.\nmetadata:\n  version: 0.2.0\n  audit-area: webhooks\n---');
@@ -305,4 +302,366 @@ test('unpackRelease parses production-format plugin archives with and without me
   const unpackedDup = unpackRelease({ version: '0.1.7', archive: dupZip, sums: dupSums }, join(tempDir('unpack-dup'), 'plugin'));
   assert.equal(unpackedDup.ok, false);
   assert.match(unpackedDup.ok ? '' : unpackedDup.reason, /duplicate metadata\.audit-area "full"/);
+});
+
+const handoff = (skill: string, status: string) => `STRADDLE_HANDOFF {"skill":"${skill}","status":"${status}","report":"${skill} ${status}"}`;
+
+function claudeLaunches(claude: ReturnType<typeof fakeClaude>): string[][] {
+  return claude.calls().filter((line) => line.startsWith('[')).map((line) => JSON.parse(line) as string[]).filter((args) => args.includes('--settings'));
+}
+
+function reviewReport(codeHash: string, status = 'clean'): string {
+  return [
+    'Review complete.',
+    'STRADDLE_REPORT_BEGIN {"skill":"straddle-payment-review","file":"straddle-payment-review.md"}',
+    '# Straddle payment review',
+    '',
+    `Status: ${status}`,
+    'Plan hash: none',
+    `Code hash: ${codeHash}`,
+    'Session files reviewed: 1',
+    '',
+    '## Findings',
+    '',
+    '| Severity | File:line | Impact | Fix |',
+    '| --- | --- | --- | --- |',
+    'STRADDLE_REPORT_END {"skill":"straddle-payment-review"}',
+    handoff('straddle-payment-review', status),
+  ].join('\n');
+}
+
+function initReviewRepo(label: string): { repo: string; baseSha: string; env: Record<string, string> } {
+  const repo = realpathSync(tempDir(label));
+  const home = tempDir(`${label}-home`);
+  const xdg = tempDir(`${label}-xdg`);
+  const gitEnv: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_CONFIG_HOME: xdg, GIT_CONFIG_NOSYSTEM: '1' };
+  delete gitEnv.GIT_AUTHOR_NAME;
+  delete gitEnv.GIT_AUTHOR_EMAIL;
+  delete gitEnv.GIT_COMMITTER_NAME;
+  delete gitEnv.GIT_COMMITTER_EMAIL;
+  execFileSync('git', ['init', '-q'], { cwd: repo, env: gitEnv });
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 1;\n');
+  execFileSync('git', ['add', '-A'], { cwd: repo, env: gitEnv });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base'], { cwd: repo, env: gitEnv });
+  const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, env: gitEnv, encoding: 'utf8' }).trim();
+  writeFileSync(join(repo, 'src', 'checkout.ts'), 'export const checkout = 1;\n');
+  execFileSync('git', ['add', '-A'], { cwd: repo, env: gitEnv });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'add checkout'], { cwd: repo, env: gitEnv });
+  return { repo, baseSha, env: { HOME: home, XDG_CONFIG_HOME: xdg, GIT_CONFIG_NOSYSTEM: '1' } };
+}
+
+test('CLI: bare wizard audit preserves default straddle-audit journey on bundles with and without metadata.audit-area', async () => {
+  const auditReport = '# Straddle audit\n\nStatus: findings\n\n## Findings\n| # | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |\n| --- | --- | --- | --- | --- | --- | --- |\n| 1 | src/pay.ts:12 | idempotency | create without key | high | sdk | add key |\n\n## Checked and dismissed\n';
+
+  for (const [label, auditAreaLine] of [['with metadata full', 'audit-area: full'], ['without metadata (legacy fallback)', null]] as const) {
+    const bundleDir = copyBundle();
+    setAuditArea(bundleDir, 'straddle-audit', auditAreaLine);
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-audit': {
+        steps: ['01-begin', '05-report'],
+        writes: [{ path: 'straddle-audit-report.md', content: auditReport }],
+        text: handoff('straddle-audit', 'findings'),
+      },
+    });
+
+    const run = await runWizard(['audit', '--client', 'claude', '--mode', 'auto'], {
+      cwd: repo,
+      claude,
+      env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
+      input: ['1', '1'],
+    });
+    assert.equal(run.code, 0, `${label}: ${run.stdout}${run.stderr}`);
+    assert.equal(readReceipt(repo).program, 'audit', label);
+    assert.equal(readReceipt(repo).state, 'completed', label);
+    assert.match(run.stdout, /Findings \(straddle-audit-report\.md\)/, label);
+    const [launch] = claudeLaunches(claude);
+    assert.equal(launch![launch!.indexOf('--plugin-dir') + 1], bundleDir, label);
+    assert.ok(launch!.at(-1)!.startsWith('/straddle:straddle-audit\n'), label);
+  }
+});
+
+test('CLI: wizard audit <area> dispatches custom skills, quoted numeric slugs, and constructor area across clients without prefix assumptions', async () => {
+  const bundleDir = copyBundle();
+  setAuditArea(bundleDir, 'straddle-audit', 'audit-area: full');
+  addSkill(bundleDir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Verify Straddle webhook signatures and retries.\nmetadata:\n  version: 0.2.0\n  audit-area: webhooks\n---');
+  addSkill(bundleDir, 'auth-401-check', '---\nname: auth-401-check\ndescription: Diagnose 401 responses.\nmetadata:\n  version: 0.2.0\n  audit-area: "401"\n---');
+  addSkill(bundleDir, 'ctor-audit', '---\nname: ctor-audit\ndescription: Audit constructor patterns.\nmetadata:\n  version: 0.2.0\n  audit-area: constructor\n---');
+
+  const whRepo = nextRepo();
+  const whClaude = fakeClaude();
+  whClaude.sessions({ 'webhook-verifier': { text: handoff('webhook-verifier', 'findings') } });
+  const wh = await runWizard(['audit', 'webhooks', '--client', 'claude', '--mode', 'auto'], {
+    cwd: whRepo,
+    claude: whClaude,
+    env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
+    input: ['1', '1'],
+  });
+  assert.equal(wh.code, 0, wh.stdout + wh.stderr);
+  assert.equal(readReceipt(whRepo).program, 'skill:webhook-verifier');
+  assert.equal(readReceipt(whRepo).state, 'completed');
+  const [whLaunch] = claudeLaunches(whClaude);
+  assert.equal(whLaunch![whLaunch!.indexOf('--plugin-dir') + 1], bundleDir);
+  assert.ok(whLaunch!.at(-1)!.startsWith('/straddle:webhook-verifier\nStraddle Wizard program: webhook-verifier. Start at webhook-verifier.\n'));
+
+  const numRepo = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const numRes = await runWizard(['audit', '401', '--client', 'cursor', '--mode', 'auto'], {
+    cwd: numRepo,
+    env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
+    input: ['1', '1'],
+  });
+  assert.equal(numRes.code, 0, numRes.stdout + numRes.stderr);
+  assert.equal(readReceipt(numRepo).program, 'skill:auth-401-check');
+  assert.ok(
+    fake.calls().some((line) => line.startsWith(`cursor-agent --workspace ${numRepo} --plugin-dir ${bundleDir} Use the auth-401-check skill.`)),
+    fake.calls().join('\n'),
+  );
+
+  const ctorRepo = nextRepo();
+  const ctorRes = await runWizard(['audit', 'constructor', '--client', 'codex', '--mode', 'manual'], {
+    cwd: ctorRepo,
+    env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
+    input: ['1', '2'],
+  });
+  assert.equal(ctorRes.code, 0, ctorRes.stdout + ctorRes.stderr);
+  assert.equal(readReceipt(ctorRepo).program, 'skill:ctor-audit');
+  assert.match(ctorRes.stdout, /Use the ctor-audit skill\./);
+});
+
+test('CLI: alternative full skill routes bare wizard audit and supports wizard resume', async () => {
+  const bundleDir = copyBundle();
+  setAuditArea(bundleDir, 'straddle-audit', null);
+  addSkill(bundleDir, 'payment-health-check', '---\nname: payment-health-check\ndescription: Custom full payment audit.\nmetadata:\n  version: 0.3.0\n  audit-area: full\n---');
+
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ 'payment-health-check': { exit: 1, text: 'transient failure' } });
+
+  const first = await runWizard(['audit', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo,
+    claude,
+    env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
+    input: ['1', '1'],
+  });
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(readReceipt(repo).program, 'skill:payment-health-check');
+  assert.equal(readReceipt(repo).state, 'blocked');
+  const [firstLaunch] = claudeLaunches(claude);
+  assert.ok(firstLaunch!.at(-1)!.startsWith('/straddle:payment-health-check\n'));
+  assert.doesNotMatch(firstLaunch!.at(-1)!, /straddle-audit/);
+
+  // Resume runs the same alternative full skill.
+  claude.sessions({ 'payment-health-check': { text: handoff('payment-health-check', 'clean') } });
+  const resumed = await runWizard(['resume', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo,
+    claude,
+    env: { STRADDLE_WIZARD_BUNDLE: bundleDir },
+    input: ['1', '1'],
+  });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.equal(readReceipt(repo).program, 'skill:payment-health-check');
+  assert.equal(readReceipt(repo).state, 'completed');
+  const launches = claudeLaunches(claude);
+  assert.equal(launches.length, 2);
+  assert.ok(launches[1]!.at(-1)!.startsWith('/straddle:payment-health-check\n'));
+});
+
+test('CLI: unknown areas on old and new bundles and duplicate-area bundles exit non-zero without launching', async () => {
+  const legacyDir = copyBundle();
+  setAuditArea(legacyDir, 'straddle-audit', null);
+  const repo = nextRepo();
+  const claude = fakeClaude();
+
+  for (const area of ['webhooks', 'full', '', '../escape']) {
+    const res = await runWizard(['audit', area], { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: legacyDir } });
+    assert.equal(res.code, 2, `${area}: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, /Unknown audit area /);
+    assert.match(res.stderr, /No targeted audit areas are declared/);
+    assert.equal(res.stdout, '');
+  }
+
+  // Duplicate area bundle is rejected at bundle load without picking a skill.
+  const dupDir = copyBundle();
+  addSkill(dupDir, 'first-wh', '---\nname: first-wh\ndescription: First.\nmetadata:\n  version: 0.1.0\n  audit-area: webhooks\n---');
+  addSkill(dupDir, 'second-wh', '---\nname: second-wh\ndescription: Second.\nmetadata:\n  version: 0.1.0\n  audit-area: webhooks\n---');
+  const dupRes = await runWizard(['audit', 'webhooks'], { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: dupDir } });
+  assert.equal(dupRes.code, 1, dupRes.stdout + dupRes.stderr);
+  assert.match(dupRes.stdout + dupRes.stderr, /duplicate metadata\.audit-area "webhooks"/);
+
+  assert.deepEqual(claude.calls(), []);
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('CLI: audit area resolving to straddle-payment-review uses scoped read-only review dispatch and never starts a journey', async () => {
+  const bundleDir = copyBundle();
+  setAuditArea(bundleDir, 'straddle-audit', 'audit-area: full');
+  setAuditArea(bundleDir, REVIEW_SKILL, 'audit-area: payment-review');
+  addSkill(bundleDir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Webhooks.\nmetadata:\n  version: 0.1.0\n  audit-area: webhooks\n---');
+
+  const { repo, baseSha, env } = initReviewRepo('audit-review-dispatch');
+  const fake = fakeClients('not logged in');
+
+  // Cursor and Manual mode must be refused without launching.
+  for (const args of [['--client', 'cursor', '--mode', 'auto'], ['--client', 'claude', '--mode', 'manual'], ['--client', 'codex', '--mode', 'manual']]) {
+    const refused = await runWizard(['audit', 'payment-review', ...args], {
+      cwd: repo,
+      env: { ...env, ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
+    });
+    assert.equal(refused.code, 2, `${args.join(' ')}: ${refused.stdout}${refused.stderr}`);
+    assert.match(refused.stderr, /read-only/);
+  }
+  assert.deepEqual(fake.calls(), []);
+
+  // Non-review audit areas still reject --base cleanly without launching.
+  const badBase = await runWizard(['audit', 'webhooks', '--base', baseSha], {
+    cwd: repo,
+    env: { ...env, ...fake.env, STRADDLE_WIZARD_BUNDLE: bundleDir },
+  });
+  assert.equal(badBase.code, 2, badBase.stdout + badBase.stderr);
+  assert.match(badBase.stderr, /`--base` is only supported with payment review/);
+
+  // Claude Auto dispatches through scoped read-only review with --base and creates no journey receipt.
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-payment-review': { text: reviewReport('{{SCOPE_HASH}}', 'clean') } });
+  const reviewed = await runWizard(['audit', 'payment-review', '--client', 'claude', '--mode', 'auto', '--base', baseSha], {
+    cwd: repo,
+    claude,
+    env: { ...env, STRADDLE_WIZARD_BUNDLE: bundleDir },
+  });
+  assert.equal(reviewed.code, 0, reviewed.stdout + reviewed.stderr);
+  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /Status: clean/);
+  const restricted = claude.calls().filter((line) => line.startsWith('[')).map((line) => JSON.parse(line) as string[]).find((a) => a.includes('--restricted'));
+  assert.ok(restricted, 'expected isolated read-only --restricted Claude invocation');
+  assert.ok(restricted.includes('--strict-mcp-config'));
+  assert.equal(restricted[restricted.indexOf('--tools') + 1], 'Read,Glob,Grep,Skill');
+  assert.equal(restricted[restricted.indexOf('--plugin-dir') + 1], bundleDir);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'receipt.json')), false);
+});
+
+test('CLI: audit resolves release once across dispatch and resume (online/offline) and non-bundle commands never fetch', async (t) => {
+  const bundleDir = copyBundle();
+  setAuditArea(bundleDir, 'straddle-audit', 'audit-area: full');
+  addSkill(bundleDir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Verify webhooks.\nmetadata:\n  version: 0.2.0\n  audit-area: webhooks\n---');
+  const zip = packPluginZip(bundleDir, '0.1.6');
+  const server = await releaseServer([{ tag: 'v0.1.6', zip, sums: `${sha256(zip)}  straddle-plugin-0.1.6.zip\n` }]);
+  t.after(() => server.close());
+
+  const cache = tempDir('audit-cache');
+  const baseEnv = { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url };
+  const expectedPluginDir = join(cache, 'straddle-wizard', 'plugin');
+
+  // Non-bundle commands and invalid audit options must not trigger any release fetch.
+  const noFetchRepo = nextRepo();
+  for (const args of [['--version'], ['--help'], ['audit', '--client', 'bogus'], ['audit', 'webhooks', '--mode', 'bogus'], ['audit', 'a', 'b'], ['audit', '--json']]) {
+    const r = await runWizard(args, { cwd: noFetchRepo, env: baseEnv });
+    assert.notEqual(r.code, null, args.join(' '));
+  }
+  assert.deepEqual(server.requests, []);
+
+  // Online dispatch + interrupted session -> /releases fetched only once.
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ 'webhook-verifier': { exit: 1, text: 'interrupted' } });
+  const first = await runWizard(['audit', 'webhooks', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: repo,
+    claude,
+    env: baseEnv,
+    input: ['1', '1'],
+  });
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(server.requests.filter((p) => p === '/releases').length, 1);
+  assert.equal(readReceipt(repo).program, 'skill:webhook-verifier');
+  assert.equal(readReceipt(repo).bundle?.path, expectedPluginDir);
+
+  // Re-running wizard audit webhooks and choosing 1) Resume reuses the same single resolved bundle.
+  const reqsBeforeResume = server.requests.length;
+  claude.sessions({ 'webhook-verifier': { text: handoff('webhook-verifier', 'clean') } });
+  const resumed = await runWizard(['audit', 'webhooks', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: repo,
+    claude,
+    env: baseEnv,
+    input: ['1', '1'],
+  });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.equal(server.requests.slice(reqsBeforeResume).filter((p) => p === '/releases').length, 1);
+  assert.equal(readReceipt(repo).state, 'completed');
+  const launches = claudeLaunches(claude);
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1]![launches[1]!.indexOf('--plugin-dir') + 1], expectedPluginDir);
+
+  // Offline dispatch uses cached release and prints offline notice only once.
+  const offlineRepo = nextRepo();
+  const offlineClaude = fakeClaude();
+  offlineClaude.sessions({ 'webhook-verifier': { text: handoff('webhook-verifier', 'clean') } });
+  const offline = await runWizard(['audit', 'webhooks', '--client', 'claude', '--mode', 'auto'], {
+    cwd: offlineRepo,
+    claude: offlineClaude,
+    env: { ...baseEnv, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' },
+    input: ['1', '1'],
+  });
+  assert.equal(offline.code, 0, offline.stdout + offline.stderr);
+  assert.equal((offline.stdout.match(/I couldn't check for a newer Straddle plugin release/g) ?? []).length, 1);
+  const [offlineLaunch] = claudeLaunches(offlineClaude);
+  assert.equal(offlineLaunch![offlineLaunch!.indexOf('--plugin-dir') + 1], expectedPluginDir);
+  assert.ok(offlineLaunch!.at(-1)!.startsWith('/straddle:webhook-verifier\n'));
+});
+
+test('CLI: old fetched release without metadata falls back on bare audit, rejects targeted areas, and yields to --bundle override', async (t) => {
+  const legacyDir = copyBundle();
+  setAuditArea(legacyDir, 'straddle-audit', null);
+  const legacyZip = packPluginZip(legacyDir, '0.1.5');
+  const server = await releaseServer([{ tag: 'v0.1.5', zip: legacyZip, sums: `${sha256(legacyZip)}  straddle-plugin-0.1.5.zip\n` }]);
+  t.after(() => server.close());
+
+  const cache = tempDir('audit-legacy-cache');
+  const baseEnv = { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url };
+  const expectedPluginDir = join(cache, 'straddle-wizard', 'plugin');
+
+  const bareRepo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-audit': { steps: ['01-begin'], text: handoff('straddle-audit', 'clean') } });
+  const bare = await runWizard(['audit', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: bareRepo,
+    claude,
+    env: baseEnv,
+    input: ['1', '1'],
+  });
+  assert.equal(bare.code, 0, bare.stdout + bare.stderr);
+  assert.equal(server.requests.filter((p) => p === '/releases').length, 1);
+  assert.equal(readReceipt(bareRepo).program, 'audit');
+  assert.equal(readReceipt(bareRepo).bundle?.path, expectedPluginDir);
+  const [bareLaunch] = claudeLaunches(claude);
+  assert.equal(bareLaunch![bareLaunch!.indexOf('--plugin-dir') + 1], expectedPluginDir);
+  assert.ok(bareLaunch!.at(-1)!.startsWith('/straddle:straddle-audit\n'));
+
+  const unknownRepo = nextRepo();
+  const unknownClaude = fakeClaude();
+  const unknown = await runWizard(['audit', 'webhooks', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: unknownRepo,
+    claude: unknownClaude,
+    env: baseEnv,
+  });
+  assert.equal(unknown.code, 2, unknown.stdout + unknown.stderr);
+  assert.match(unknown.stderr, /Unknown audit area "webhooks"\./);
+  assert.deepEqual(unknownClaude.calls(), []);
+
+  const overrideDir = copyBundle();
+  addSkill(overrideDir, 'webhook-verifier', '---\nname: webhook-verifier\ndescription: Verify webhooks.\nmetadata:\n  version: 0.2.0\n  audit-area: webhooks\n---');
+  const reqsBeforeOverride = server.requests.length;
+  const overrideRepo = nextRepo();
+  const overrideClaude = fakeClaude();
+  overrideClaude.sessions({ 'webhook-verifier': { text: handoff('webhook-verifier', 'clean') } });
+  const overridden = await runWizard(['audit', 'webhooks', '--bundle', overrideDir, '--client', 'claude', '--mode', 'auto'], {
+    cwd: overrideRepo,
+    claude: overrideClaude,
+    env: baseEnv,
+    input: ['1', '1'],
+  });
+  assert.equal(overridden.code, 0, overridden.stdout + overridden.stderr);
+  assert.equal(server.requests.length, reqsBeforeOverride);
+  assert.equal(readReceipt(overrideRepo).program, 'skill:webhook-verifier');
+  assert.equal(readReceipt(overrideRepo).bundle?.path, overrideDir);
 });

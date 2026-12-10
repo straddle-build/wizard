@@ -99,7 +99,7 @@ Use a focused command when you already know the next step.
 | Implement the approved plan | `wizard integrate` |
 | Test the integration in sandbox | `wizard test` |
 | Review production readiness | `wizard go-live` |
-| Review an existing integration | `wizard audit` |
+| Review an existing integration | `wizard audit` (or `wizard audit <area>` for plugin-declared audit areas) |
 
 The table assumes a global installation. With npx, replace `wizard` with `npx @straddlecom/wizard@latest`. For example:
 
