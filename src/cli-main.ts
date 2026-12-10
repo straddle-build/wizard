@@ -10,9 +10,11 @@ import {
   type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
+import { runDoctorCommand } from './doctor.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
+import { runMcpTutorial } from './mcp-tutorial.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
 import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
@@ -37,6 +39,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
   wizard install | update | remove [--client claude|codex|cursor] [--yes]
   wizard mcp add | mcp remove [--client claude|codex|cursor|vscode|copilot|opencode] [--yes] [--dry-run]
+  wizard mcp tutorial [--json] Verify hosted Sandbox MCP connectivity in read-only mode without editing repo files
+  wizard doctor [--json]       Run local zero-agent setup diagnostics (Node, Straddle CLI auth/capabilities, clients, MCP)
   wizard status [--json]
   wizard log                   Open this repo's recorded sessions as a local page, grouped by step, secrets redacted
   wizard summary [--json]      Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
@@ -51,7 +55,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, skill list, review, and summary`;
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, review, and summary`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -484,19 +488,56 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
   return emit(result);
 }
 
+function rejectOptions(commandLabel: string, checks: ReadonlyArray<readonly [string, boolean]>): void {
+  for (const [flag, present] of checks) {
+    if (present) fail(`\`${flag}\` is not supported with \`${commandLabel}\`.`);
+  }
+}
+
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
+  if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
   const isReview = command === 'review' && sub === undefined;
+  const isDoctor = command === 'doctor' && sub === undefined;
   const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
+  const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
   if (values.base !== undefined && !isReview && !isReviewSkill) fail('`--base` is only supported with payment review.');
   if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
   if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
-  const supportsJson = (command === 'status' && sub === undefined) || (command === 'skill' && sub === 'list') || (command === 'summary' && sub === undefined) || isReview;
-  if (values.json && !supportsJson) fail('`--json` is only supported with `wizard status`, `wizard skill list`, `wizard review`, and `wizard summary`.');
+  const supportsJson = (command === 'status' && sub === undefined)
+    || isDoctor
+    || isMcpTutorial
+    || (command === 'skill' && sub === 'list')
+    || (command === 'summary' && sub === undefined)
+    || isReview;
+  if (values.json && !supportsJson) {
+    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard review`, and `wizard summary`.');
+  }
+  if (isDoctor) {
+    rejectOptions('wizard doctor', [
+      ['--dir', values.dir !== undefined],
+      ['--client', values.client !== undefined],
+      ['--mode', values.mode !== undefined],
+      ['--exclude', (values.exclude?.length ?? 0) > 0],
+      ['--yes', Boolean(values.yes)],
+    ]);
+    return runDoctorCommand({ env, bundlePath, json: Boolean(values.json) });
+  }
+  if (isMcpTutorial) {
+    rejectOptions('wizard mcp tutorial', [
+      ['--dir', values.dir !== undefined],
+      ['--client', values.client !== undefined],
+      ['--mode', values.mode !== undefined],
+      ['--bundle', values.bundle !== undefined],
+      ['--exclude', (values.exclude?.length ?? 0) > 0],
+      ['--yes', Boolean(values.yes)],
+    ]);
+    return runMcpTutorial({ env, json: Boolean(values.json) });
+  }
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);

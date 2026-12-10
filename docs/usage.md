@@ -72,6 +72,8 @@ wizard mcp add --client codex
 
 Cursor setup prints JSON for you to merge into its configuration (Cursor prompts for OAuth sign-in when `straddle-api` connects). `wizard mcp remove --client codex` removes the two named client-level Straddle servers.
 
+To verify live read-only Sandbox connectivity to `https://mcp.straddle.com/mcp` without editing repository files or launching a coding agent, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`).
+
 ### Choose Auto or Manual
 
 Set the mode when starting or resuming a run:
@@ -120,6 +122,21 @@ For Auto, Wizard puts its bundled CLI directory first on the agent session's `PA
 If npm omits optional packages, Wizard reports the missing binary and a recovery step. This can happen with `--omit=optional`, an incomplete cross-platform lockfile, or an unsupported system. Reinstall with optional dependencies enabled, or use a [standalone CLI installation](https://github.com/straddle-build/straddle-cli#install). For an npx cache problem, Wizard identifies the specific cached installation to replace.
 
 Wizard's binary check runs `straddle --version` on the installed platform package. It does not download a replacement during the check. If the bundled binary is unavailable, the skills use an existing `straddle` on `PATH` or the Straddle SDK.
+
+## Diagnose setup without an agent
+
+Run fast, deterministic diagnostics with zero LLM calls and no repository edits:
+
+```sh
+wizard doctor
+wizard doctor --json
+wizard mcp tutorial
+wizard mcp tutorial --json
+```
+
+`wizard doctor` checks Node.js (`>=22.18`), runs the bundled Straddle CLI (`@straddlecom/cli >=1.2.0`) with `straddle doctor --verify-auth --json` to verify live API reachability, credentials, environment alignment, and account capabilities, and reports installed coding clients separately from MCP registration status. It never prints credential values and exits `1` when any check fails.
+
+`wizard mcp tutorial` performs one fixed read-only `straddle_get_account_context` call against `https://mcp.straddle.com/mcp` using Streamable HTTP, confirms the active environment is Sandbox, refuses Production or unverified responses, and prints actionable remediation when OAuth sign-in, bearer credentials, or network access is missing. It never modifies repository files or client configuration.
 
 ## Resume and inspect a run
 
