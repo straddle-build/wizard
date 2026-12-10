@@ -317,8 +317,7 @@ interface RawToolResult {
   rawOutput: unknown;
 }
 
-const SHELL_TOOLS = new Set(['Bash', 'shell', 'exec_command', 'shell_command']);
-const READ_ONLY_FILE_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'read_file', 'list_dir', 'grep_search']);
+const SHELL_TOOLS = new Set(['Bash', 'shell', 'exec', 'exec_command', 'shell_command']);
 const EXIT_CODE_HEADER = /^(?:(?:Chunk ID|Wall time|Total output lines|Original token count):[^\n]*\n)*(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
 const EXIT_CODE_IN_ERROR = /\b(?:Exit code:?|Process exited with code|Command exited with (?:non-zero )?(?:status(?: code)?|code))\s+(-?\d+)\b/i;
 
@@ -341,41 +340,35 @@ function parsedJsonObject(raw: RawToolResult): Record<string, unknown> | null {
 }
 
 function detectToolFailure(toolName: string, raw: RawToolResult): ToolFailure | null {
-  const parsed = READ_ONLY_FILE_TOOLS.has(toolName) ? null : parsedJsonObject(raw);
-  const metaExit = field(field(parsed, 'metadata'), 'exit_code');
-  const directExit = field(parsed, 'exit_code');
-  const structuredExit = typeof metaExit === 'number' && Number.isInteger(metaExit)
-    ? metaExit
-    : typeof directExit === 'number' && Number.isInteger(directExit)
-      ? directExit
-      : null;
-
-  if (structuredExit !== null && structuredExit !== 0) return { exitCode: structuredExit };
-
   const envelopeFailed = raw.isError === true || raw.status === 'failed' || raw.status === 'error';
+  if (!envelopeFailed && raw.isError === false) return null;
+
+  const isShell = SHELL_TOOLS.has(toolName);
+  if (isShell && raw.source === 'codex') {
+    const parsed = parsedJsonObject(raw);
+    const code = field(field(parsed, 'metadata'), 'exit_code') ?? field(parsed, 'exit_code');
+    if (typeof code === 'number' && Number.isInteger(code)) {
+      if (code !== 0) return { exitCode: code };
+      if (!envelopeFailed) return null;
+    }
+  }
+
   if (envelopeFailed) {
     const exitCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart()) ?? parseExitCode(EXIT_CODE_IN_ERROR, raw.text);
     return exitCode !== null && exitCode !== 0 ? { exitCode } : {};
   }
 
-  if (structuredExit === 0 || READ_ONLY_FILE_TOOLS.has(toolName)) return null;
-
-  if (parsed) {
-    if (field(parsed, 'is_error') === true || field(parsed, 'isError') === true) return {};
-    const parsedStatus = text(field(parsed, 'status'));
-    if (parsedStatus === 'failed' || parsedStatus === 'error') return {};
-  }
-
   const isMcp = toolName.startsWith('mcp__') || toolName.includes('__');
   if (isMcp) {
-    const err = parsed ? field(parsed, 'error') : undefined;
+    const parsed = parsedJsonObject(raw);
+    const isError = field(parsed, 'isError') ?? field(parsed, 'is_error');
+    if (typeof isError === 'boolean') return isError ? {} : null;
+    const err = field(parsed, 'error');
     if ((typeof err === 'string' && err.trim().length > 0) || (err !== null && typeof err === 'object')) return {};
     if (/^MCP error\b/i.test(raw.text.trimStart())) return {};
   }
 
-  if (raw.isError === false) return null;
-
-  if (SHELL_TOOLS.has(toolName) || raw.source === 'codex') {
+  if (isShell) {
     const headerCode = parseExitCode(EXIT_CODE_HEADER, raw.text.trimStart());
     if (headerCode !== null && headerCode !== 0) return { exitCode: headerCode };
   }
@@ -633,16 +626,16 @@ function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly St
       if (entry.kind === 'tool' && entry.failure) {
         const id = `failure-${++failureIndex}`;
         entry.anchorId = id;
-        const displayName = formatToolName(entry.name);
+        const displayName = redact(formatToolName(entry.name));
         const detail = entry.block?.props.frame === 'terminal'
           ? entry.block.code.split('\n')[0]!
-          : entry.block?.props.title || entry.input;
+          : entry.block?.props.title || redact(entry.input);
         const label = detail.trim() ? `${displayName}: ${detail}` : displayName;
         failures.push({ id, kind: 'failed', exitCode: entry.failure.exitCode, label });
       } else if (entry.kind === 'event' && entry.denied) {
         const id = `failure-${++failureIndex}`;
         entry.anchorId = id;
-        failures.push({ id, kind: 'denied', label: entry.text });
+        failures.push({ id, kind: 'denied', label: redact(entry.text) });
       }
     }
   }
@@ -763,8 +756,8 @@ const failureBadgeText = (kind: 'failed' | 'denied', exitCode?: number): string 
   kind === 'denied' ? 'DENIED' : exitCode !== undefined ? `FAILED (exit ${exitCode})` : 'FAILED';
 const failureBadgeHtml = (kind: 'failed' | 'denied', exitCode?: number): string =>
   `<span class="badge ${kind === 'denied' ? 'denied' : 'fail'}">${escape(failureBadgeText(kind, exitCode))}</span>`;
-const summaryLabel = (raw: string, max = 96): string => {
-  const singleLine = redact(raw).replace(/\s+/g, ' ').trim();
+const summaryLabel = (label: string, max = 96): string => {
+  const singleLine = label.replace(/\s+/g, ' ').trim();
   return escape(singleLine.length > max ? `${singleLine.slice(0, max - 1)}…` : singleLine);
 };
 function renderRunSummary(summary: RunSummary): string {

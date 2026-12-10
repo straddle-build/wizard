@@ -905,6 +905,10 @@ test('failure badges: Claude Code tool_result errors, MCP errors, empty-result f
     JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:02.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'pass-bash', is_error: false, content: 'Exit code: 0\nError: expected validation error handled\n12 passing' }] } }),
     assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'pass-read', name: 'Read', input: { file_path: 'fixtures/error.json' } }),
     result('pass-read', '{"status":"failed","error":"insufficient_funds"}'),
+    assistant('2026-10-03T10:00:03.100Z', { type: 'tool_use', id: 'pass-charge', name: 'Bash', input: { command: 'cat charge.json' } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'pass-charge', is_error: false, content: '{"status":"failed","error":"insufficient_funds"}' }] } }),
+    assistant('2026-10-03T10:00:03.200Z', { type: 'tool_use', id: 'pass-fixture', name: 'Bash', input: { command: 'cat process.json' } }),
+    result('pass-fixture', '{"exit_code":1,"status":"failed"}'),
     assistant('2026-10-03T10:00:04.000Z', { type: 'tool_use', id: 'fail-bash', name: 'Bash', input: { command: 'npm run build' } }),
     JSON.stringify({ type: 'user', timestamp: '2026-10-03T10:00:04.500Z', message: { content: [{ type: 'tool_result', tool_use_id: 'fail-bash', is_error: true, content: 'Exit code 2\nTS2322: Type error' }] } }),
     assistant('2026-10-03T10:00:05.000Z', { type: 'tool_use', id: 'fail-mcp', name: 'mcp__plugin_straddle_straddle-api__execute-request', input: { path: '/v1/charges' } }),
@@ -918,6 +922,8 @@ test('failure badges: Claude Code tool_result errors, MCP errors, empty-result f
 
   const html = await page(repo);
   assert.match(html, /<summary>\$ npm test<\/summary>/, 'passing Bash call should not have a failure badge');
+  assert.ok(html.includes('<summary>$ cat charge.json</summary>'), 'the charge failed, not cat');
+  assert.ok(html.includes('<summary>$ cat process.json</summary>'), 'stdout is not process metadata');
   assert.doesNotMatch(html, /id="failure-\d+"[^>]*>[\s\S]*?fixtures\/error\.json/, 'Read of JSON fixture with error text must not trigger failure');
   assert.match(html, /class="row tool is-failed" id="failure-1"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 2\)<\/span> \$ npm run build<\/summary>/);
   assert.match(html, /class="row tool is-failed" id="failure-2"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
@@ -945,6 +951,8 @@ test('failure badges: Codex non-zero exit_code, Exit code header, Process exited
     { timestamp: '2026-10-03T10:00:05.500Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-custom', output: 'Exit code: 3\nmissing target' } },
     { timestamp: '2026-10-03T10:00:06.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__charge', arguments: '{"amount":100}', call_id: 'c-status' } },
     { timestamp: '2026-10-03T10:00:06.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-status', status: 'failed', output: 'connection refused' } },
+    { timestamp: '2026-10-03T10:00:07.000Z', type: 'response_item', payload: { type: 'function_call', name: 'mcp__straddle__get-charge', arguments: '{}', call_id: 'c-charge' } },
+    { timestamp: '2026-10-03T10:00:07.500Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-charge', output: '{"id":"chg_example","status":"failed"}' } },
   ];
   saveSessions(repo, [{ client: 'codex', sessionId: id }]);
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
@@ -959,6 +967,24 @@ test('failure badges: Codex non-zero exit_code, Exit code header, Process exited
   assert.match(html, /id="failure-3"[\s\S]*?<summary><span class="badge fail">FAILED \(exit 3\)<\/span> result<\/summary>/);
   assert.match(html, /id="failure-4"[\s\S]*?<summary><span class="badge fail">FAILED<\/span> result<\/summary>/);
   assert.equal(html.match(/id="failure-\d+"/g)?.length, 4);
+});
+
+test('MCP error results link to failed rows without exposing raw inputs in the jump labels', async () => {
+  const repo = recorded([
+    assistant('2026-10-03T10:00:03.000Z', { type: 'tool_use', id: 'invalid', name: 'mcp__straddle__create_paykey', input: { api_key: 'labelProbeCanary' } }),
+    result('invalid', '{"error":"Invalid params"}'),
+    assistant('2026-10-03T10:00:04.000Z', { type: 'tool_use', id: 'offline', name: 'mcp__straddle__request', input: { path: '/v1/charges' } }),
+    result('offline', 'MCP error -32603: Service unavailable'),
+  ].join('\n'));
+  const html = await page(repo);
+  assert.ok(!html.includes('labelProbeCanary'), 'the raw MCP input must not appear anywhere in the shareable log');
+  const jumps = [...html.matchAll(/<a class="jump-link" href="#([^"]+)">([^]*?)<\/a>/g)].map(([, id, label]) => [id, shown(label!)]);
+  assert.deepEqual(jumps, [
+    ['failure-1', 'FAILED straddle create_paykey: api_key: [redacted]'],
+    ['failure-2', 'FAILED straddle request: path: /v1/charges'],
+  ]);
+  const rows = [...html.matchAll(/<div class="row tool is-failed" id="([^"]+)">[^]*?<summary>(.*?)<\/summary>/g)].map(([, id, summary]) => [id, shown(summary!)]);
+  assert.deepEqual(rows, [['failure-1', 'FAILED result'], ['failure-2', 'FAILED result']]);
 });
 
 test('run-summary header: renders metadata, on-disk contract files respecting exclusions and symlinks, jump links, and redacts secrets', async () => {
