@@ -610,14 +610,12 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[],
   return results;
 }
 
-const SUMMARY_CONTRACT_FILES: readonly string[] = [...CONTRACT_FILES, REVIEW_REPORT];
-
 const formatToolName = (name: string) => name.replace(/^mcp__plugin_[^_]+_/, '').replace(/^mcp__/, '').replace('__', ' ');
 
 function existingContractFiles(repo: string, exclude: readonly string[]): string[] {
   const matchers = exclude.map((glob) => new RegExp(globPattern(glob)));
   const found: string[] = [];
-  for (const name of SUMMARY_CONTRACT_FILES) {
+  for (const name of [...CONTRACT_FILES, REVIEW_REPORT]) {
     if (matchers.some((re) => re.test(name))) continue;
     const file = openRegular(join(repo, name));
     if (!file) continue;
