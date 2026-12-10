@@ -2,9 +2,11 @@
 // local fixture server that answers like the GitHub releases and compare APIs. No real tag or release is used.
 import assert from 'node:assert/strict';
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fakeClaude, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type FixtureCommit, type FixtureRelease } from './helpers.ts';
+import { fakeClaude, pluginZip, releaseServer, runWizard, sha256, tempDir, writeFiles, type FakeClaude, type FixtureCommit, type FixtureRelease } from './helpers.ts';
 
 const STAMP = 'Built by scripts/kit-release from 0123456789abcdef. Verify straddle-plugin-*.zip against SHA256SUMS.';
 const COMMITS: FixtureCommit[] = [
@@ -295,4 +297,56 @@ test('update validates edited.version before moving edited copies aside so trave
   assert.match(kept[0]!, /^plugin-unknown-\d{4}-\d\d-\d\dT/);
   assert.equal(existsSync(join(cache, 'escaped')), false);
   assert.equal(recorded(cache).version, '0.1.2');
+});
+
+test('update succeeds and prints the GitHub compare URL cleanly when the compare API is rate-limited (403 and 429)', async () => {
+  for (const [status, headers] of [
+    [403, { 'x-ratelimit-remaining': '0' }],
+    [429, { 'retry-after': '60' }],
+  ] as const) {
+    const cache = tempDir(`cache-compare-${status}`);
+    await wizard(['skill', 'list', '--yes'], OLD, cache);
+
+    const zip = pluginZip('0.1.2');
+    const archive = 'straddle-plugin-0.1.2.zip';
+    const sums = Buffer.from(`${sha256(zip)}  ${archive}\n`);
+    let base = '';
+    const server = createServer((req, res) => {
+      const path = (req.url ?? '').replace(/\?.*$/, '');
+      if (path === '/releases') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([
+          {
+            tag_name: 'v0.1.2',
+            draft: false,
+            prerelease: false,
+            html_url: `${base}/v0.1.2`,
+            body: `${STAMP}\n\n- Compare fallback check.`,
+            assets: [archive, 'SHA256SUMS'].map((name) => ({ name, browser_download_url: `${base}/v0.1.2/${name}` })),
+          },
+        ]));
+        return;
+      }
+      if (path === '/compare/v0.1.1...v0.1.2') {
+        res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify({ message: 'API rate limit exceeded' }));
+        return;
+      }
+      if (path === `/v0.1.2/${archive}`) { res.writeHead(200).end(zip); return; }
+      if (path === '/v0.1.2/SHA256SUMS') { res.writeHead(200).end(sums); return; }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const r = await runWizard(['update', '--yes'], {
+        cwd: tempDir('repo'),
+        env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: `${base}/releases` },
+      });
+      assert.equal(r.code, 0, r.stdout + r.stderr);
+      assert.match(r.stdout, new RegExp(`I couldn't list the commits \\(GET http://127\\.0\\.0\\.1:\\d+/compare/v0\\.1\\.1\\.\\.\\.v0\\.1\\.2: HTTP ${status} \\(GitHub API rate limit exceeded\\)\\); see https://github\\.com/straddle-build/skills/compare/v0\\.1\\.1\\.\\.\\.v0\\.1\\.2`));
+      assert.doesNotMatch(r.stdout, /STRADDLE_WIZARD_RELEASES|--bundle/);
+      assert.equal(recorded(cache).version, '0.1.2');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
 });
