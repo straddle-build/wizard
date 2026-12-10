@@ -107,7 +107,7 @@ The table assumes a global installation. With npx, replace `wizard` with `npx @s
 npx @straddlecom/wizard@latest plan
 ```
 
-Use `wizard skill list` to inspect the selected bundle, or `wizard skill run straddle-setup` to invoke a skill by name. The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
+Use `wizard skill list` (or `wizard skill list --json`) to inspect every skill in the resolved bundle, and `wizard skill <name>` to launch any published skill directly (for example `wizard skill straddle-setup` or `wizard skill straddle-payment-review`; `wizard skill run <name>` remains supported as an alias). The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
 
 ## Contribute
 

@@ -283,3 +283,29 @@ test('hook tails Claude transcripts incrementally across PostToolUse, Stop, and 
   }).status, 0);
   assert.equal(existsSync(events2), false);
 });
+
+test('absent or empty --gate fails closed on repository edits and records step entries for future skill slugs', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-empty-gate'), 'e.jsonl');
+  writeFiles(repo, { 'straddle-integration-plan.md': '# Plan\n' });
+  const edit = { hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: join(repo, 'src/pay.ts') } };
+
+  // Empty --gate must deny repository code edits even when a plan file exists on disk.
+  assert.equal(runHook(repo, events, '', edit).decision, 'deny');
+
+  // Absent --gate must also fail closed.
+  const absent = spawnSync(process.execPath, [HOOK, '--events', events, '--repo', repo], { input: JSON.stringify(edit), encoding: 'utf8' });
+  assert.equal(absent.status, 0);
+  assert.equal(JSON.parse(absent.stdout).hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Future published skill slugs with digits or non-straddle prefixes record step-entered events.
+  runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: '/bundle/skills/webhooks-v2/steps/01-verify.md' },
+  });
+  assert.deepEqual(
+    recorded(events).filter((e) => e.kind === 'step-entered').map((e) => [e.skill, e.step]),
+    [['webhooks-v2', '01-verify']],
+  );
+});

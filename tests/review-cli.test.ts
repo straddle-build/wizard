@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { diffHeadTreeHash } from '../src/review.ts';
@@ -66,6 +66,74 @@ function makeReportText(codeHash: string | null, statusLine: string, rows: strin
     handoff(statusWord),
   ].join('\n');
 }
+
+test('direct payment review uses the latest commit by default and reads the selected release only once', async (t) => {
+  const { repo, baseSha, env } = reviewGitRepo('direct-review');
+  commitChange(repo, env, 'src/checkout.ts', 'export const checkout = 1;\n', 'add checkout');
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-payment-review': { text: makeReportText('{{SCOPE_HASH}}', 'clean', []) } });
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  t.after(() => server.close());
+  const cache = tempDir('direct-review-cache');
+  const result = await runWizard(['skill', 'straddle-payment-review', '--yes'], {
+    cwd: repo, claude, env: { ...env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url, XDG_CACHE_HOME: cache },
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`HEAD\\^ \\(${baseSha.slice(0, 12)}\\)`));
+  assert.match(result.stdout, /Files reviewed\s+1/);
+  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /Status: clean/);
+  assert.equal(server.requests.filter(p => p === '/releases').length, 1);
+  const launch = claude.calls().map(s => JSON.parse(s) as string[]).find(a => a.includes('--restricted'))!;
+  assert.ok(launch.includes('--strict-mcp-config'));
+  assert.equal(launch[launch.indexOf('--tools') + 1], 'Read,Glob,Grep,Skill');
+  assert.equal(launch[launch.indexOf('--plugin-dir') + 1], join(cache, 'straddle-wizard', 'plugin'));
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'receipt.json')), false);
+});
+
+test('direct Codex review refuses a mismatched bundle or enabled MCP server and completes a scoped review when isolated', async () => {
+  const { repo, baseSha, env } = reviewGitRepo('direct-review-codex');
+  commitChange(repo, env, 'src/checkout.ts', 'export const checkout = 1;\n', 'add checkout');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '--allow-empty', '-qm', 'no changes'], { cwd: repo, env });
+  const bin = tempDir('codex-bin');
+  const codexHome = tempDir('codex-home');
+  const launchPath = join(codexHome, 'launch.json');
+  mkdirSync(join(codexHome, 'sessions'));
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), cmd = args.join(' '), home = process.env.CODEX_HOME;
+if (cmd === '--version') console.log('codex-cli 0.130.0');
+else if (cmd === 'plugin list --json') console.log(JSON.stringify({installed:[{pluginId:'straddle@straddle',version:${JSON.stringify(SKILLS_PLUGIN_VERSION)},enabled:true}]}));
+else if (cmd.endsWith('mcp list --json')) console.log(JSON.stringify([{name:'sentinel',transport:{command:'false'},enabled:!(cmd.includes('enabled=false') && !process.env.KEEP_ENABLED)}]));
+else if (args[0] === '--sandbox') {
+  fs.writeFileSync(path.join(home, 'launch.json'), JSON.stringify(args));
+  const scope = args.at(-1).split('\\n').find(s => s.startsWith('Straddle Wizard review scope: ')).slice('Straddle Wizard review scope: '.length);
+  const changes = fs.readFileSync(path.join(scope, 'changes.txt'), 'utf8');
+  if (!changes.includes('added src/checkout.ts') || fs.readFileSync(path.join(scope, 'plan-hash.txt'), 'utf8').trim() !== 'none') process.exit(3);
+  const text = ${JSON.stringify(makeReportText('{{SCOPE_HASH}}', 'clean', []))}.replace('{{SCOPE_HASH}}', changes.split('\\n')[0].split(' ')[1]);
+  const timestamp = new Date().toISOString();
+  const meta = {type:'session_meta',timestamp,payload:{id:'fixture',cwd:process.cwd(),timestamp}};
+  const reply = {type:'response_item',timestamp,payload:{type:'message',role:'assistant',content:[{type:'output_text',text}]}};
+  fs.writeFileSync(path.join(home, 'sessions', 'rollout-fixture.jsonl'), [meta, reply].map(x => JSON.stringify(x)).join('\\n')+'\\n');
+}`);
+  chmodSync(join(bin, 'codex'), 0o755);
+  const args = ['skill', 'run', 'straddle-payment-review', '--client', 'codex', '--mode', 'auto', '--base', baseSha];
+  const opts = { cwd: repo, env: { ...env, CODEX_HOME: codexHome, PATH: `${bin}:/usr/bin:/bin` } };
+  const mismatch = await runWizard(args, opts);
+  assert.equal(mismatch.code, 1);
+  assert.match(mismatch.stdout, /selected Straddle bundle/);
+  assert.equal(existsSync(launchPath), false);
+  cpSync(SKILLS_SOURCE, join(codexHome, 'plugins/cache/straddle/straddle', SKILLS_PLUGIN_VERSION), { recursive: true, filter: p => !p.includes('/.git') });
+  const blocked = await runWizard(args, { ...opts, env: { ...opts.env, KEEP_ENABLED: '1' } });
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stdout, /would still start MCP server sentinel/);
+  assert.equal(existsSync(launchPath), false);
+  const result = await runWizard(args, opts);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Status\s+clean/);
+  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /Status: clean/);
+  const argsUsed: string[] = JSON.parse(readFileSync(launchPath, 'utf8'));
+  assert.deepEqual(argsUsed.slice(0, -1), ['--sandbox', 'read-only', '--ask-for-approval', 'never', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers={"sentinel"={command="false",enabled=false}}', '-C', repo]);
+});
 
 test('wizard review --base <ref> runs isolated MCP-disabled review with clean, advisory, and blocking findings outcomes', async () => {
   const { repo, baseSha, env } = reviewGitRepo('cli-review-flow');

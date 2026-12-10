@@ -2,7 +2,7 @@
 
 Configure an agent, manage the Straddle plugin, and continue an integration from its saved plans and reports. For installation and a first run, start with the [README](../README.md).
 
-Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.2.0`.
+Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.2.1`.
 
 ## Configure sandbox requests
 
@@ -89,18 +89,23 @@ Cursor Auto uses `cursor-agent` with the workspace and plugin directory. Resume 
 
 ## Select a plugin release
 
-Wizard `0.2.0` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
+Wizard `0.2.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
 Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
 The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice.
 
-`wizard status` reports the local cached bundle. To inspect the skills available in a selected release:
+`wizard status` reports the local cached bundle. To inspect all skills in the resolved plugin bundle or run any published skill directly without onboarding:
 
 ```sh
 wizard skill list
 wizard skill list --json
+wizard skill <name>
 ```
+
+`wizard skill <name>` validates the skill name against the same resolved bundle it passes to your client (including local `--bundle` directories and cached releases). Passing an unknown skill exits non-zero and prints the available skill names without starting an agent. `wizard skill run <name>` remains supported as an alias. Known workflow skills preserve their plan gates, configuration checks, confirmations, and resume behavior.
+
+`wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Use Claude Code or Codex in Auto mode. Cursor and Manual mode cannot enforce the read-only review.
 
 `--yes` accepts plugin downloads and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
 
@@ -299,3 +304,27 @@ When Wizard detects a payment provider to migrate from, choose its migration pat
 ### Find failures in the session log
 
 Use `wizard log` to open `.straddle-wizard/session-log.html`. The header summarizes the run outcome and links to failed or denied actions. Each link leads to the corresponding badge in the log. Print the page from your browser for a light-background copy.
+
+## Added in 0.2.1
+
+### Connect to hosted MCP with OAuth
+
+`wizard mcp add` configures `straddle-api` for OAuth sign-in without `STRADDLE_API_KEY` headers or bearer-token flags in Claude Code, Codex, VS Code, GitHub Copilot CLI, and OpenCode, and prints OAuth-only JSON instructions for Cursor. Your client prompts you to sign in when `straddle-api` connects.
+
+`wizard install --client codex` relies on the Straddle plugin to declare both MCP servers instead of adding a separate client-level `straddle-api` entry. When the plugin is already installed in Codex, `wizard mcp add --client codex` makes no changes; standalone Codex registration displays the client's sign-in output.
+
+`wizard status` and session readiness inspect the installed plugin or client MCP configuration and report the authentication mode `straddle-api` uses, including OAuth, `STRADDLE_API_KEY` from older plugin bundles, configured headers, or a disabled Codex server.
+
+### Resolve plugin releases through GitHub web endpoints
+
+When discovering plugin releases without `STRADDLE_WIZARD_RELEASES`, Wizard checks the `github.com/straddle-build/skills/releases` latest redirect and Atom feed before falling back to `api.github.com`. This avoids the unauthenticated GitHub API rate limit of 60 requests per hour during routine release lookups while keeping release notes for `wizard update`. Setting `STRADDLE_WIZARD_RELEASES` continues to read the GitHub releases JSON format directly from that URL.
+
+### Render session logs without external highlighter packages
+
+`wizard log` uses a built-in syntax and diff highlighter instead of `expressive-code`. The generated `.straddle-wizard/session-log.html` keeps syntax highlighting, diff framing, copy buttons, and single-file output without installing the external highlighter dependency tree.
+
+### Clean up payment-review artifacts and tail Claude Code transcripts
+
+When an integration completes or you start fresh, Wizard removes obsolete payment-review snapshot refs under `refs/straddle-wizard/`, per-run `review-scope` directories, and stale baseline files owned by that app. Choosing **Finish here (skip Go Live)** keeps the current run's baseline so `wizard go-live` can still use it later.
+
+Claude Code progress hooks now read session transcripts incrementally from a saved byte offset instead of rereading the full transcript on each tool call.

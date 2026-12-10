@@ -18,7 +18,7 @@ import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMess
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, pruneReviewArtifacts, runRef, saveReport, writeReviewScope } from './review.ts';
-import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { CONTRACT_FILES, INTEGRATION_PLAN, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
@@ -33,6 +33,8 @@ export interface JourneyOptions {
   env: NodeJS.ProcessEnv;
   io: Prompter;
   bundlePath: string | undefined;
+  resolvedBundle?: Bundle;
+  commandArgs?: readonly string[];
   client: ClientName | undefined;
   mode: Mode | undefined;
   exclude: string[];
@@ -496,6 +498,7 @@ function printReadiness(io: Prompter, receipt: Receipt, bundle: Bundle, client: 
 }
 
 async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null): Promise<Bundle | number> {
+  if (opts.resolvedBundle) return opts.resolvedBundle;
   const check = await prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env }, Boolean(opts.yes));
   if (check?.ok) return check.bundle;
   if (!check) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
@@ -597,7 +600,7 @@ function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const items = progress(receipt.repo, receipt.exclude, steps, events, observed);
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
-    for (const item of items) if (!SKILLS[item.skill].record && !SKILLS[item.skill].report) Object.assign(item, { done: true, finished: true });
+    for (const item of items) if (!skillRoute(item.skill).record && !skillRoute(item.skill).report) Object.assign(item, { done: true, finished: true });
   }
   return { items, skipped };
 }
@@ -609,7 +612,7 @@ const skippedNote = (skipped: number) =>
 // showed of the step files the agent opened.
 function stepCells(items: readonly StepProgress[], observed: boolean): ['✓' | '▶' | ' ', string, string, string, string][] {
   return items.map((p) => {
-    const route = SKILLS[p.skill];
+    const route = skillRoute(p.skill);
     const file = p.skipped ? 'skipped: you finished after Test' : p.record && route.record ? `${route.record.file}: ${p.record.detail}` : 'writes no status file';
     const said = !p.reported ? 'no handoff reported'
       : p.reported.kind === 'abort' ? `reported STRADDLE_ABORT${p.reported.reason ? ` (${p.reported.reason})` : ''}`
@@ -620,7 +623,7 @@ function stepCells(items: readonly StepProgress[], observed: boolean): ['✓' | 
 }
 
 function stepRows(items: readonly StepProgress[], observed: boolean): string[] {
-  const width = Math.max(...items.map((p) => SKILLS[p.skill].title.length)) + 2;
+  const width = Math.max(...items.map((p) => skillRoute(p.skill).title.length)) + 2;
   return stepCells(items, observed).map(([mark, title, ...rest]) => `${mark} ${title.padEnd(width)}${rest.join(' · ')}`);
 }
 
@@ -644,7 +647,7 @@ const FILE_LEGEND = "✓ means the file says the step is done. I read each file 
 
 // Integrate and Test apply the same approval rule to the plan (skills straddle-integrate and straddle-test, step 01-begin).
 function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
-  const route = SKILLS[skill];
+  const route = skillRoute(skill);
   const planFile = route.requiresAnyOf.find((f) => existsSync(join(receipt.repo, f))) ?? route.requiresAnyOf[0];
   if (!planFile) return;
   const plan = readRepoFile(receipt.repo, planFile, receipt.exclude);
@@ -738,11 +741,11 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: bo
 function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.ProcessEnv, canRun: readonly SkillName[], stopsAt: SkillName | undefined, setupLeft: boolean): void {
   io.say(`Configuration error: ${errors.join('; ')}.`);
   if (setupLeft) io.say("  Setup stops at this error, so I'll leave it until you've fixed it.");
-  const titles = canRun.map((s) => SKILLS[s].title).join(' and ');
+  const titles = canRun.map((s) => skillRoute(s).title).join(' and ');
   if (titles) io.say(`  ${titles} ${canRun.length === 1 ? 'sends' : 'send'} no Straddle request, so I'll start the session there and list only ${titles}.`);
   if (stopsAt) {
-    io.say(`  ${SKILLS[stopsAt].title} can send Straddle requests, and the skill refuses every one until this is fixed, so ${titles ? 'it won\'t start' : 'I won\'t start it'}: zero Straddle requests are sent.`);
-    io.say(`  ${SKILLS[stopsAt].title} won't start until you fix this in your own shell and run \`wizard resume\`:`);
+    io.say(`  ${skillRoute(stopsAt).title} can send Straddle requests, and the skill refuses every one until this is fixed, so ${titles ? 'it won\'t start' : 'I won\'t start it'}: zero Straddle requests are sent.`);
+    io.say(`  ${skillRoute(stopsAt).title} won't start until you fix this in your own shell and run \`wizard resume\`:`);
   } else {
     io.say('  Fix this in your own shell, then run `wizard resume`:');
   }
@@ -815,8 +818,8 @@ function sessionSteps(repo: string, items: readonly StepProgress[], start: Skill
   const config = straddleConfiguration(env);
   const setupLeft = config.errors.length > 0 && run[0] === 'straddle-setup' && run.length > 1;
   if (setupLeft) run = run.slice(1);
-  const sends = config.errors.length ? run.findIndex((s) => SKILLS[s].sendsStraddleRequests) : -1;
-  const first = SKILLS[run[0]!];
+  const sends = config.errors.length ? run.findIndex((s) => skillRoute(s).sendsStraddleRequests) : -1;
+  const first = skillRoute(run[0]!);
   const missing = first.requiresAnyOf.length && !first.requiresAnyOf.some((f) => existsSync(join(repo, f))) ? first.requiresAnyOf : null;
   return { run, config, setupLeft, sends, missing, runnable: sends > 0 ? run.slice(0, sends) : run };
 }
@@ -945,7 +948,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const atStart = currentProgress(receipt, steps).items;
   const { run: planned, config, setupLeft, sends, missing, runnable: run } = sessionSteps(repo, atStart, start, opts.env);
   const begin = run[0]!;
-  const first = SKILLS[begin];
+  const first = skillRoute(begin);
 
   if (missing) {
     io.say(`${first.title} needs ${missing.join(' or ')}. Run \`wizard plan\` first: no code changes happen before there's a plan.`);
@@ -975,7 +978,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const leg = split ? run.filter((s) => s !== 'straddle-go-live') : run;
 
   const previous = receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
-  const done = atStart.filter((p) => p.finished).map((p) => SKILLS[p.skill].title);
+  const done = atStart.filter((p) => p.finished).map((p) => skillRoute(p.skill).title);
   const render = () => {
     const now = currentProgress(receipt, steps);
     return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true), ...(now.skipped ? [skippedNote(now.skipped)] : []), '', LEGEND].join('\n');
@@ -1014,21 +1017,22 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
     const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const gate = [...new Set(leg.flatMap((s) => SKILLS[s].editGate))];
+    const gate = [...new Set(leg.flatMap((s) => skillRoute(s).editGate))];
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(',')].map(quote).join(' ') }];
     const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
+    const hooks = {
+      SessionStart: [{ hooks: hook }],
+      SessionEnd: [{ hooks: hook }],
+      Stop: [{ hooks: hook }],
+      PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
+      // Every tool, so a turn's markers are swept after each call (MCP and Skill calls included).
+      PostToolUse: [{ hooks: hook }],
+    };
     // The status line, progress hooks and the pre-plan edit hook; nothing else. Claude Code merges this file with the
     // developer's own settings and keeps their permissions, default mode and env, which the Wizard never sets.
     if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
+      hooks,
       statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
-      hooks: {
-        SessionStart: [{ hooks: hook }],
-        SessionEnd: [{ hooks: hook }],
-        Stop: [{ hooks: hook }],
-        PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
-        // Every tool, so a turn's markers are swept after each call (MCP and Skill calls included).
-        PostToolUse: [{ hooks: hook }],
-      },
     }, null, 2));
 
     session = { client, sessionId: null, skills: leg, startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
@@ -1077,12 +1081,12 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const activeSkill = next ?? leg.at(-1) ?? begin;
   const cleanNoFileFinish = !observedRun(receipt)
     && next !== null
-    && atEnd.items.every((p) => p.finished || (!SKILLS[p.skill].record && !SKILLS[p.skill].report && leg.includes(p.skill)));
+    && atEnd.items.every((p) => p.finished || (!skillRoute(p.skill).record && !skillRoute(p.skill).report && leg.includes(p.skill)));
   let advanced = false;
   if (exit.error) finish(receipt, 'blocked', ended);
-  else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${SKILLS[activeSkill].title}`);
-  else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${SKILLS[activeSkill].title}; I don't advance past a failed session`);
-  else if (sessionAbort) interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${SKILLS[sessionAbort.skill].title}: ${sessionAbort.reason ?? 'no reason given'}`);
+  else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${skillRoute(activeSkill).title}`);
+  else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${skillRoute(activeSkill).title}; I don't advance past a failed session`);
+  else if (sessionAbort) interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${skillRoute(sessionAbort.skill).title}: ${sessionAbort.reason ?? 'no reason given'}`);
   else if (next === null) finish(receipt, 'completed', 'every step is done and on file', { env: opts.env });
   else if (cleanNoFileFinish) {
     for (const item of atEnd.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
@@ -1091,9 +1095,9 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   else {
     const at = atEnd.items.find((p) => p.skill === next)!;
     const said = at.reported;
-    if (said?.kind === 'abort') interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${SKILLS[next].title}: ${said.reason ?? 'no reason given'}`);
-    else if (said?.kind === 'handoff' && !SKILLS[next].advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${SKILLS[next].title} stopped at ${said.status ?? 'no status'}${at.record ? `; ${SKILLS[next].record!.file}: ${at.record.detail}` : ''}`);
-    else { finish(receipt, 'ready', `next: ${SKILLS[next].title}`); advanced = true; }
+    if (said?.kind === 'abort') interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${skillRoute(next).title}: ${said.reason ?? 'no reason given'}`);
+    else if (said?.kind === 'handoff' && !skillRoute(next).advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${skillRoute(next).title} stopped at ${said.status ?? 'no status'}${at.record ? `; ${skillRoute(next).record!.file}: ${at.record.detail}` : ''}`);
+    else { finish(receipt, 'ready', `next: ${skillRoute(next).title}`); advanced = true; }
   }
   if (split && next === 'straddle-go-live' && advanced) {
     io.say();
@@ -1166,16 +1170,16 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   const back = await io.choose('Next', [{ label: "I'm back: read the files", value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
   io.say();
   receipt.sessions.push({ client: receipt.client!, sessionId: null, skills: [...run], startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), exit: null, changedFiles: [], evidenceLimits: ['I compared no files for a Manual session'], checklist: [] });
-  if (!back) return finish(receipt, 'ready', `handed off to ${label} at ${SKILLS[run[0]!].title}`);
+  if (!back) return finish(receipt, 'ready', `handed off to ${label} at ${skillRoute(run[0]!).title}`);
   const now = currentProgress(receipt, steps);
   const next = nextStep(now.items);
   const cleanNoFileFinish = next !== null
-    && now.items.every((p) => p.finished || (!SKILLS[p.skill].record && !SKILLS[p.skill].report && run.includes(p.skill)));
+    && now.items.every((p) => p.finished || (!skillRoute(p.skill).record && !skillRoute(p.skill).report && run.includes(p.skill)));
   if (cleanNoFileFinish) {
     for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
     finish(receipt, 'completed', 'every step is done', { env });
   } else {
-    finish(receipt, next ? 'ready' : 'completed', next ? `next: ${SKILLS[next].title}` : 'every step is done and on file', { env });
+    finish(receipt, next ? 'ready' : 'completed', next ? `next: ${skillRoute(next).title}` : 'every step is done and on file', { env });
   }
   return printReport(io, receipt, now, bundle, env);
 }
@@ -1184,6 +1188,7 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
 
 function checklistFromBundle(bundle: Bundle, skill: SkillName): string[] {
   const dir = join(bundle.path, 'skills', skill, 'steps');
+  if (!existsSync(dir)) return [];
   for (const file of readdirSync(dir).sort().reverse()) {
     const items = verifyChecklist(readFileSync(join(dir, file), 'utf8'));
     if (items.length) return items;
@@ -1292,11 +1297,13 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     else for (const item of printed.checklist) io.say(`  ${item}`);
     io.say();
   } else if (bundle && ran) {
-    io.say(io.bold(`Verify before merging (from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"})`));
     const items = checklistFromBundle(bundle, ran);
-    if (look && items.length) io.say(markdown({ ...look, width: look.width - 2 }, items.join('\n')).replace(/^(?=.)/gm, '  '));
-    else for (const item of items) io.say(`  ${item}`);
-    io.say();
+    if (items.length) {
+      io.say(io.bold(`Verify before merging (from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"})`));
+      if (look) io.say(markdown({ ...look, width: look.width - 2 }, items.join('\n')).replace(/^(?=.)/gm, '  '));
+      else for (const item of items) io.say(`  ${item}`);
+      io.say();
+    }
   }
   printInStraddle(io, receipt);
   const evidence = [...CONTRACT_FILES, REVIEW_REPORT].filter((f) => existsSync(join(receipt.repo, f)));
@@ -1310,11 +1317,11 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const shown = new Set<string>();
   if (look) {
     for (const skill of new Set(receipt.sessions.flatMap((s) => s.skills))) {
-      const file = SKILLS[skill].report;
+      const file = skillRoute(skill).report;
       const report = file ? readRepoFile(receipt.repo, file, receipt.exclude) : null;
       if (!file || report?.kind !== 'read') continue;
       shown.add(file);
-      io.say(io.bold(`${SKILLS[skill].title} report (${file})`));
+      io.say(io.bold(`${skillRoute(skill).title} report (${file})`));
       io.say(markdown({ ...look, width: look.width - 2 }, report.text).replace(/^(?=.)/gm, '  '));
       io.say();
     }
@@ -1340,15 +1347,15 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const contradicted = now.items.filter((p) => p.finished && !p.done && !p.skipped && p.reported);
   if (receipt.state === 'completed') {
     for (const p of contradicted) {
-      const file = SKILLS[p.skill].record!.file;
+      const file = skillRoute(p.skill).record!.file;
       io.say(`${file} says done, but your agent reported ${p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status'}; check that ${file} was rewritten.`);
     }
     if (!contradicted.length) io.say(receipt.program !== 'integration' ? 'Next: review the changed files and the checklist before you merge.'
       : now.items.some((p) => p.skipped) ? "That's the program, finished without Go Live: your integration is built and tested in Sandbox. Review the changed files and the checklist before you merge, and run `wizard go-live` when you want the Production readiness review."
         : "That's the whole program: your integration is built, tested in Sandbox, and reviewed for Go Live. Review the changed files and the checklist before you merge.");
   } else {
-    const where = next ? ` at ${SKILLS[next].title}` : '';
-    const asksWrites = now.items.some((p) => !p.finished && SKILLS[p.skill].sendsStraddleRequests);
+    const where = next ? ` at ${skillRoute(next).title}` : '';
+    const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
     const reopen = receipt.mode === 'manual' ? `I'll read the files and tell you what to paste${where}` : `I'll reopen the session${where}`;
     const nextLine = receipt.state === 'ready'
       ? `Next: run \`wizard resume\` and ${reopen}.`
@@ -1541,7 +1548,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
     const skippable = goLiveSkippable(now.items);
     const go = await io.choose('Next', [
-      { label: `Resume at ${SKILLS[start].title}`, value: 'resume' as const },
+      { label: `Resume at ${skillRoute(start).title}`, value: 'resume' as const },
       ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
       { label: 'Cancel', value: 'cancel' as const },
     ], 0);
@@ -1559,6 +1566,14 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   }
   const bundle = await journeyBundle(opts, receipt);
   if (typeof bundle === 'number') return bundle;
+  if (receipt.program.startsWith('skill:')) {
+    const target = receipt.program.slice('skill:'.length);
+    if (!Object.hasOwn(bundle.skills, target)) {
+      const reason = `skill "${target}" is not in the ${bundleLabel(bundle)}`;
+      io.say(sanitize(`I can't resume this run: ${reason}.`));
+      return finish(receipt, 'blocked', reason);
+    }
+  }
   const inspect = createClientInspector(opts.env, bundle);
   if (opts.client && opts.client !== receipt.client) { receipt.client = opts.client; receipt.pluginLoad = null; }
   if (!receipt.client) {
@@ -1597,7 +1612,7 @@ export async function resume(opts: JourneyOptions): Promise<number> {
 
 export async function start(program: ProgramName, opts: JourneyOptions): Promise<number> {
   active.settled = null;
-  const target = await resolveWorkspaceTarget(opts, programCommandArgs(program));
+  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs(program));
   if (typeof target === 'number') return target;
   opts = target;
   const { io, repo } = opts;
@@ -1612,7 +1627,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       const now = savedProgress(saved, withRunFacts(saved).context.providers!);
       printSaved(io, saved, now);
       const at = nextStep(now.items);
-      label = at ? `Resume the ${saved.program} run at ${SKILLS[at].title}` : null;
+      label = at ? `Resume the ${saved.program} run at ${skillRoute(at).title}` : null;
       skippable = goLiveSkippable(now.items);
     } else {
       const now = currentProgress({ ...newReceipt({ repo, program, pid: process.pid }), exclude: opts.exclude }, programSkills(program, discover(repo, opts.exclude).providers).map((skill) => ({ skill, total: 0 })));
@@ -1620,7 +1635,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       printSteps(io, now, false);
       io.say();
       const at = nextStep(now.items);
-      label = at ? `Resume at ${SKILLS[at].title}` : null;
+      label = at ? `Resume at ${skillRoute(at).title}` : null;
     }
     const next = await io.choose('Start fresh or resume?', [
       ...(label ? [{ label, value: 'resume' as const }] : []),

@@ -11,11 +11,11 @@ import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rol
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
+import { REVIEW_SKILL } from './programs.ts';
 import { WIZARD_DIR } from './receipt.ts';
 import { sanitize } from './tui.ts';
 // The payment review (skills wizard-program.md, "Payment review"). The skill and its session-state script come from
 // the plugin bundle; a bundle without the skill keeps the program as it was.
-export const REVIEW_SKILL = 'straddle-payment-review';
 export const REVIEW_REPORT = 'straddle-payment-review.md';
 export const REVIEW_LINE = "Straddle Wizard review: print the report; don't write files.";
 export const REVIEW_SCOPE_LINE = 'Straddle Wizard review scope: ';

@@ -32,7 +32,7 @@ export interface ReportedMarker {
 
 const MARKER = /^STRADDLE_(PROGRESS|ABORT|HANDOFF) (\{.*\})\s*$/;
 // A skill step file named in a tool call, such as `cat <bundle>/skills/straddle-integrate/steps/06-review.md`.
-export const STEP_FILES = /[\\/]+skills[\\/]+(straddle-[a-z-]+)[\\/]+steps[\\/]+(\d{2}-[a-z0-9-]+)\.md\b/g;
+export const STEP_FILES = /[\\/]+skills[\\/]+([a-z0-9][a-z0-9-]*)[\\/]+steps[\\/]+(\d{2}-[a-z0-9-]+)\.md\b/g;
 
 // Create one scanner per assistant message: a fence never continues into a later reply.
 export function outsideFence(): (line: string) => boolean {
