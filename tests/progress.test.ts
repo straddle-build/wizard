@@ -336,22 +336,22 @@ test('extractPlanDecisions never treats inferred, assumed, unverified, open, or 
     '',
     '| # | Decision | Answer | Source | Why |',
     '| --- | --- | --- | --- | --- |',
-    '| 1 | Products | charges | inferred from src/charges.ts:4 | existing SDK call |',
-    '| 2 | Integration type | direct | assumption | single API key found |',
-    '| 3 | SDK | TypeScript | developer, accepted recommendation | confirmed in review |',
+    '| 1 | Products | charges | `inferred from src/charges.ts:4` | existing SDK call |',
+    '| 2 | Integration type | direct | `assumption` | single API key found |',
+    '| 3 | SDK | `TypeScript` | developer, accepted recommendation | confirmed in review |',
     '| 4 | Notification path | webhook endpoint (unverified) | src/webhooks.ts:1 | route found |',
     '| 5 | Bank connection | open (round 1) | developer | awaiting answer |',
     '',
   ].join('\n');
 
-  assert.deepEqual(extractPlanDecisions(plan), { sdk: 'TypeScript' });
+  assert.deepEqual(extractPlanDecisions(plan), { sdk: '`TypeScript`' });
 
   const unresolved = [
     '## Decisions',
     '',
     '| # | Decision | Answer | Source | Why |',
     '| --- | --- | --- | --- | --- |',
-    '| 1 | Products | Unresolved | developer | |',
+    '| 1 | Products | `Unresolved` | developer | |',
     '| 2 | Integration type | TBD | developer | |',
     '| 3 | SDK | unknown | developer | |',
     '| 4 | Notification path | webhook endpoint | unverified | |',

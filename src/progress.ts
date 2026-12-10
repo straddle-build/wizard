@@ -304,10 +304,9 @@ export function extractPlanDecisions(planText: string): PlanDecisions {
   for (const row of tableRows(section(planText, 'Decisions'))) {
     const key = (Object.keys(PLAN_LABELS) as PlanDecisionKey[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
     const answer = sanitize(row.Answer ?? '').trim();
-    const source = sanitize(row.Source ?? '').trim();
-    if (!key || !answer) continue;
-    if (answer.includes(' / ') || answer.startsWith('<') || UNSETTLED_ANSWER.test(answer) || UNSETTLED_QUALIFIER.test(answer)) continue;
-    if (source && UNSETTLED_SOURCE.test(source)) continue;
+    const bareAnswer = answer.replace(/`/g, '').trim();
+    if (!key || !bareAnswer || bareAnswer.includes(' / ') || bareAnswer.startsWith('<') || UNSETTLED_ANSWER.test(bareAnswer) || UNSETTLED_QUALIFIER.test(bareAnswer)) continue;
+    if (UNSETTLED_SOURCE.test(sanitize(row.Source ?? '').replace(/`/g, '').trim())) continue;
     settled[key] = answer;
   }
   return settled;

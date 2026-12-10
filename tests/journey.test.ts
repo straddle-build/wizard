@@ -12,6 +12,7 @@ import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { cursorProjectSlug, start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
 
@@ -969,9 +970,9 @@ test('a plan that is a symlink, or an excluded plan, is never opened or printed'
   const b = await runWizard(['integrate', '--client', 'claude', '--exclude', 'straddle-integration-plan.md'], { cwd: excluded, claude, input: ['1', '1'] });
 
   assert.doesNotMatch(a.stdout, /SYNTHETIC_SECRET_SENTINEL/);
-  assert.match(a.stdout, /Not shown: I don't open it because it's a symlink/);
+  assert.match(a.stdout, /cannot start: I could not verify approval.*not opened: it's a symlink/);
   assert.doesNotMatch(b.stdout, /SYNTHETIC_PRIVATE_PLAN_ROW/);
-  assert.match(b.stdout, /Not shown: I don't open it because it's a configured sensitive path/);
+  assert.match(b.stdout, /cannot start: I could not verify approval.*not opened: it's a configured sensitive path/);
 });
 
 test('client login loss blocks the handoff with a repair, and resume rechecks it without reusing any approval', async () => {
@@ -3043,6 +3044,7 @@ test('wizard adopt keeps app code read-only even after plan creation, generates 
   const prompt = launches(claude)[0]!.at(-1)!;
   assert.match(prompt, /Adopt baseline mode \(`wizard adopt`\)/);
   assert.match(prompt, /Existing Straddle integration detected in the repo: SDK @straddlecom\/straddle \^1\.0\.4/);
+  assert.match(prompt, /Only after blockers are resolved and the developer explicitly approves the current plan, follow straddle-plan step 6 to record approval/);
   // Application code edit is blocked even after straddle-integration-plan.md exists (editGate: []).
   assert.equal(readFileSync(join(repo, 'src/charges.ts'), 'utf8'), originalCharges);
   assert.match(r.stdout, /Blocked an application code edit during adopt: src\/charges\.ts/);
@@ -3113,6 +3115,29 @@ test('unapproved or modified adopted baselines block wizard test and wizard inte
       assert.match(r.stdout, /unapproved adopted baseline/, `${program}/${label}`);
     }
   }
+
+  const skillRepo = existingStraddleRepo({ 'straddle-integration-plan.md': adoptedDraft });
+  const skill = await runWizard(['skill', 'run', 'straddle-test', '--client', 'claude', '--mode', 'manual'], { cwd: skillRepo, env: CONFIGURED, input: ['1'] });
+  assert.equal(skill.code, 1, skill.stdout + skill.stderr);
+  assert.match(skill.stdout, /then run `wizard skill run straddle-test` again/);
+
+  const status = async () => JSON.parse((await runWizard(['status', '--json'], { cwd: skillRepo, env: CONFIGURED })).stdout).run;
+  assert.equal((await status()).paste, null);
+  writeFiles(skillRepo, { 'straddle-integration-plan.md': approvedAdopted });
+  assert.match((await status()).paste, /Straddle Wizard program: straddle-test\./);
+
+  // A combined handoff may review the draft, but it must stop before the first step that sends requests.
+  writeFiles(skillRepo, { 'straddle-integration-plan.md': adoptedDraft });
+  const combined = newReceipt({ repo: skillRepo, program: 'integration', pid: process.pid });
+  combined.client = 'claude';
+  combined.mode = 'manual';
+  saveReceipt(combined);
+  assert.match((await status()).paste, /Straddle Wizard program: straddle-setup → straddle-plan\./);
+
+  const approvedRepo = existingStraddleRepo({ 'straddle-integration-plan.md': approvedAdopted });
+  const manual = await runWizard(['adopt', '--client', 'claude', '--mode', 'manual'], { cwd: approvedRepo, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(manual.code, 0, manual.stdout + manual.stderr);
+  assert.equal(existsSync(join(approvedRepo, 'straddle-plan-visual.html')), false);
 
   // Compatibility with older skill bundles: wizard adopt writes a Draft plan WITHOUT `- Plan origin: adopted`.
   // Running wizard test (Start fresh) afterwards must still refuse to launch against the unapproved adopted baseline.
