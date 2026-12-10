@@ -1,4 +1,7 @@
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { openRegular } from './discovery.ts';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
 
@@ -125,36 +128,39 @@ export function readObservedEvents(path: string): { events: ObservedEvent[]; ski
 // Appends the events not recorded yet under a cross-process lock: a keyed event already in the file is skipped.
 // A writer cut off mid-line leaves no final newline, so one goes first and the new events aren't glued onto the broken
 // line and dropped with it.
+function appendEventsLocked(path: string, events: readonly ObservedEvent[]): void {
+  if (!events.length) return;
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`Refusing to write events through symlink: ${path}`);
+  }
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`Refusing to write events to non-regular file: ${path}`);
+    if (process.platform !== 'win32' && (info.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    const recorded = readFileSync(fd, 'utf8');
+    const seen = new Set(parseEvents(recorded).events.flatMap((e) => { const k = text(field(e, 'key')); return k !== undefined ? [k] : []; }));
+    const fresh: ObservedEvent[] = [];
+    for (const e of events) {
+      const key = text(field(e, 'key'));
+      if (key !== undefined) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      fresh.push(e);
+    }
+    if (fresh.length) {
+      const buf = Buffer.from((recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''), 'utf8');
+      for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function appendEvents(path: string, events: readonly ObservedEvent[]): void {
   if (!events.length) return;
-  withFileLock(path, () => {
-    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw new Error(`Refusing to write events through symlink: ${path}`);
-    }
-    const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0), 0o600);
-    try {
-      const info = fstatSync(fd);
-      if (!info.isFile()) throw new Error(`Refusing to write events to non-regular file: ${path}`);
-      if (process.platform !== 'win32' && (info.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
-      const recorded = readFileSync(fd, 'utf8');
-      const seen = new Set(parseEvents(recorded).events.flatMap((e) => { const k = text(field(e, 'key')); return k !== undefined ? [k] : []; }));
-      const fresh: ObservedEvent[] = [];
-      for (const e of events) {
-        const key = text(field(e, 'key'));
-        if (key !== undefined) {
-          if (seen.has(key)) continue;
-          seen.add(key);
-        }
-        fresh.push(e);
-      }
-      if (fresh.length) {
-        const buf = Buffer.from((recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''), 'utf8');
-        for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
-      }
-    } finally {
-      closeSync(fd);
-    }
-  });
+  withFileLock(path, () => appendEventsLocked(path, events));
 }
 
 export function stepEntries(events: readonly ObservedEvent[], skill: string): string[] {
@@ -171,20 +177,278 @@ function assistantText(entry: unknown): string {
   return content.flatMap((block) => (field(block, 'type') === 'text' ? [text(field(block, 'text')) ?? ''] : [])).join('\n');
 }
 
-function transcriptEntries(path: string): unknown[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8').split('\n').map((line) => parseJson(line)).filter((entry) => field(entry, 'type') === 'assistant');
+const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
+const MAX_TRANSCRIPT_SWEEP_BYTES = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_CURSOR_FILE_BYTES = 64 * 1024;
+const MAX_CURSOR_ENTRIES = 64;
+
+interface TranscriptCursor {
+  offset: number;
+  dev: string;
+  ino: string;
 }
 
-export function transcriptAssistantMessages(path: string): string[] {
-  return transcriptEntries(path).map(assistantText);
+interface CursorStore {
+  version: 1;
+  transcripts: Record<string, TranscriptCursor>;
+}
+
+export interface SweepOptions {
+  flushTrailing?: boolean;
+  maxSweepBytes?: number;
+  maxLineBytes?: number;
+  chunkBytes?: number;
+}
+
+export const transcriptCursorPath = (eventsFile: string): string => `${eventsFile}.cursors.json`;
+
+function assertCursorTargetSafe(cursorPath: string): void {
+  const info = lstatSync(cursorPath, { throwIfNoEntry: false });
+  if (info && !info.isFile()) {
+    throw new Error(`Refusing to use non-regular transcript cursor file: ${cursorPath}`);
+  }
+}
+
+function readCursorStore(cursorPath: string): { store: CursorStore; needsPermissionFix: boolean } {
+  assertCursorTargetSafe(cursorPath);
+  if (!lstatSync(cursorPath, { throwIfNoEntry: false })) {
+    return { store: { version: 1, transcripts: {} }, needsPermissionFix: false };
+  }
+  const file = openRegular(cursorPath);
+  if (!file) {
+    throw new Error(`Refusing to read non-regular transcript cursor file: ${cursorPath}`);
+  }
+  try {
+    const info = fstatSync(file.fd);
+    const needsPermissionFix = process.platform !== 'win32' && (info.mode & 0o777) !== 0o600;
+    if (file.size === 0 || file.size > MAX_CURSOR_FILE_BYTES) {
+      return { store: { version: 1, transcripts: {} }, needsPermissionFix };
+    }
+    const buf = Buffer.allocUnsafe(file.size);
+    let readTotal = 0;
+    while (readTotal < file.size) {
+      const n = readSync(file.fd, buf, readTotal, file.size - readTotal, readTotal);
+      if (n === 0) break;
+      readTotal += n;
+    }
+    const parsed = parseJson(buf.toString('utf8', 0, readTotal));
+    if (field(parsed, 'version') !== 1) return { store: { version: 1, transcripts: {} }, needsPermissionFix };
+    const rawMap = field(parsed, 'transcripts');
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+      return { store: { version: 1, transcripts: {} }, needsPermissionFix };
+    }
+    const transcripts: Record<string, TranscriptCursor> = {};
+    for (const [key, value] of Object.entries(rawMap as Record<string, unknown>)) {
+      const offset = field(value, 'offset');
+      const dev = field(value, 'dev');
+      const ino = field(value, 'ino');
+      if (typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 && typeof dev === 'string' && typeof ino === 'string') {
+        transcripts[key] = { offset, dev, ino };
+      }
+    }
+    return { store: { version: 1, transcripts }, needsPermissionFix };
+  } finally {
+    closeSync(file.fd);
+  }
+}
+
+function writeCursorStore(cursorPath: string, store: CursorStore): void {
+  assertCursorTargetSafe(cursorPath);
+  const entries = Object.entries(store.transcripts);
+  const bounded: Record<string, TranscriptCursor> = Object.fromEntries(
+    entries.length > MAX_CURSOR_ENTRIES ? entries.slice(-MAX_CURSOR_ENTRIES) : entries,
+  );
+  const payload = JSON.stringify({ version: 1, transcripts: bounded }) + '\n';
+  const tmp = `${cursorPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      if (process.platform !== 'win32') fchmodSync(fd, 0o600);
+      writeFileSync(fd, payload);
+    } finally {
+      closeSync(fd);
+    }
+    assertCursorTargetSafe(cursorPath);
+    renameSync(tmp, cursorPath);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+// Reads JSONL lines from `startOffset` in raw-byte chunks so multi-byte UTF-8 sequences are never split at chunk
+// boundaries, incomplete trailing lines are held back until terminated by `\n` (unless `flushTrailing` sees valid
+// JSON at EOF), and both per-sweep I/O and single-line memory stay strictly bounded.
+function readTranscriptChunked(
+  fd: number,
+  startOffset: number,
+  fileSize: number,
+  opts: { maxReadBytes: number; maxLineBytes: number; chunkBytes: number; flushTrailing: boolean; skipFirstLine?: boolean },
+): { entries: unknown[]; nextOffset: number } {
+  const maxReadBytes = Math.min(fileSize - startOffset, Math.max(1, opts.maxReadBytes));
+  const chunkBytes = Math.max(1, Math.min(opts.chunkBytes, maxReadBytes));
+  const maxLineBytes = Math.max(1, Math.min(opts.maxLineBytes, maxReadBytes));
+  const readBuf = Buffer.allocUnsafe(chunkBytes);
+  const entries: unknown[] = [];
+  let pos = startOffset;
+  let totalRead = 0;
+  let consumedOffset = startOffset;
+  let lineChunks: Buffer[] = [];
+  let lineLen = 0;
+  let lineOversize = opts.skipFirstLine ?? false;
+
+  const parseLine = (raw: string): boolean => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.trim()) return true;
+    const entry = parseJson(line);
+    if (entry === undefined) return false;
+    if (field(entry, 'type') === 'assistant') entries.push(entry);
+    return true;
+  };
+
+  while (totalRead < maxReadBytes) {
+    const toRead = Math.min(chunkBytes, maxReadBytes - totalRead);
+    const n = readSync(fd, readBuf, 0, toRead, pos);
+    if (n === 0) break;
+    const chunkStart = pos;
+    pos += n;
+    totalRead += n;
+    const slice = readBuf.subarray(0, n);
+    let scan = 0;
+    while (scan < n) {
+      const nl = slice.indexOf(0x0a, scan);
+      if (nl === -1) {
+        const rem = slice.subarray(scan);
+        if (!lineOversize) {
+          if (lineLen + rem.length > maxLineBytes) {
+            lineOversize = true;
+            lineChunks = [];
+          } else {
+            lineChunks.push(Buffer.from(rem));
+          }
+        }
+        lineLen += rem.length;
+        break;
+      }
+      const seg = slice.subarray(scan, nl);
+      if (!lineOversize && lineLen + seg.length <= maxLineBytes) {
+        const raw = lineChunks.length === 0 ? seg.toString('utf8') : Buffer.concat([...lineChunks, seg]).toString('utf8');
+        parseLine(raw);
+      }
+      lineChunks = [];
+      lineLen = 0;
+      lineOversize = false;
+      consumedOffset = chunkStart + nl + 1;
+      scan = nl + 1;
+    }
+  }
+
+  const reachedEof = pos === fileSize || totalRead < maxReadBytes;
+  if (reachedEof && opts.flushTrailing && !lineOversize && lineLen > 0) {
+    const raw = (lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks)).toString('utf8');
+    if (parseLine(raw)) consumedOffset = pos;
+  } else if (consumedOffset === startOffset && (lineOversize || (totalRead === maxReadBytes && !reachedEof))) {
+    // Guarantee forward progress across an oversize newline-free line without stalling subsequent sweeps.
+    consumedOffset = pos;
+  }
+
+  return { entries, nextOffset: consumedOffset };
+}
+
+function markersFromEntries(entries: readonly unknown[], at: string): ObservedEvent[] {
+  return entries.flatMap((entry) => {
+    const id = text(field(entry, 'uuid'));
+    return id ? parseMarkers(assistantText(entry)).map((marker, i): ObservedEvent => ({ at, kind: 'marker', marker, key: `${id}:${i}` })) : [];
+  });
+}
+
+function transcriptEntries(path: string, { maxBytes = MAX_TRANSCRIPT_BYTES, startOffset = 0 }: { maxBytes?: number; startOffset?: number } = {}): unknown[] {
+  if (!path) return [];
+  const file = openRegular(path);
+  if (!file) return [];
+  try {
+    const limit = Math.min(MAX_TRANSCRIPT_BYTES, maxBytes);
+    if (limit <= 0) return [];
+    const windowStart = file.size - limit;
+    const sessionStart = startOffset <= file.size ? startOffset : 0;
+    return readTranscriptChunked(file.fd, Math.max(sessionStart, windowStart), file.size, {
+      maxReadBytes: limit,
+      skipFirstLine: windowStart > sessionStart,
+      maxLineBytes: MAX_TRANSCRIPT_LINE_BYTES,
+      chunkBytes: TRANSCRIPT_CHUNK_BYTES,
+      flushTrailing: true,
+    }).entries;
+  } finally {
+    closeSync(file.fd);
+  }
+}
+
+export function transcriptAssistantMessages(path: string, options?: { maxBytes?: number; startOffset?: number }): string[] {
+  return transcriptEntries(path, options).map(assistantText);
 }
 
 // The markers in a Claude Code transcript, keyed by transcript entry.
 export function transcriptMarkers(path: string, at: string): ObservedEvent[] {
-  return transcriptEntries(path).flatMap((entry) => {
-    const id = text(field(entry, 'uuid'));
-    return id ? parseMarkers(assistantText(entry)).map((marker, i): ObservedEvent => ({ at, kind: 'marker', marker, key: `${id}:${i}` })) : [];
+  return markersFromEntries(transcriptEntries(path), at);
+}
+
+// Incrementally tails a Claude Code transcript from the last parsed byte offset stored in the locked 0o600 sidecar
+// next to `eventsFile`, appends newly discovered markers, and advances the cursor only after events are persisted.
+export function sweepTranscriptMarkers(
+  eventsFile: string,
+  transcriptPath: string,
+  at: string,
+  options: SweepOptions = {},
+): ObservedEvent[] {
+  if (!eventsFile || !transcriptPath) return [];
+  const cursorPath = transcriptCursorPath(eventsFile);
+  const transcriptKey = resolve(transcriptPath);
+  return withFileLock(eventsFile, () => {
+    const { store, needsPermissionFix } = readCursorStore(cursorPath);
+    const file = openRegular(transcriptPath);
+    if (!file) {
+      if (needsPermissionFix) writeCursorStore(cursorPath, store);
+      return [];
+    }
+    let markers: ObservedEvent[] = [];
+    let nextOffset = 0;
+    let dev = '';
+    let ino = '';
+    let changed = false;
+    try {
+      const stat = fstatSync(file.fd, { bigint: true });
+      const fileSize = Number(stat.size);
+      dev = String(stat.dev);
+      ino = String(stat.ino);
+      const prev = store.transcripts[transcriptKey];
+      const validCursor = prev !== undefined && prev.dev === dev && prev.ino === ino && prev.offset <= fileSize;
+      const startOffset = validCursor ? prev.offset : 0;
+      if (startOffset === fileSize) {
+        nextOffset = startOffset;
+        changed = !validCursor || needsPermissionFix;
+      } else {
+        const slice = readTranscriptChunked(file.fd, startOffset, fileSize, {
+          maxReadBytes: options.maxSweepBytes ?? MAX_TRANSCRIPT_SWEEP_BYTES,
+          maxLineBytes: options.maxLineBytes ?? MAX_TRANSCRIPT_LINE_BYTES,
+          chunkBytes: options.chunkBytes ?? TRANSCRIPT_CHUNK_BYTES,
+          flushTrailing: Boolean(options.flushTrailing),
+        });
+        markers = markersFromEntries(slice.entries, at);
+        nextOffset = slice.nextOffset;
+        changed = !validCursor || nextOffset !== prev.offset || needsPermissionFix;
+      }
+    } finally {
+      closeSync(file.fd);
+    }
+    if (markers.length) appendEventsLocked(eventsFile, markers);
+    if (changed) {
+      delete store.transcripts[transcriptKey];
+      store.transcripts[transcriptKey] = { offset: nextOffset, dev, ino };
+      writeCursorStore(cursorPath, store);
+    }
+    return markers;
   });
 }
 

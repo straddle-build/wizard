@@ -17,7 +17,7 @@ import { PROVIDER_LABEL, changedFiles, discover, discoverWorkspaceApps, globPatt
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog } from './log.ts';
-import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, runRef, saveReport, writeReviewScope } from './review.ts';
+import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, pruneReviewArtifacts, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
@@ -80,10 +80,17 @@ export function handleInterrupt(io: Prompter): void {
   process.exit(130);
 }
 
-function finish(receipt: Receipt, state: RunState, reason: string): number {
+function finish(receipt: Receipt, state: RunState, reason: string, options?: { keepReviewBaseline?: boolean; env?: NodeJS.ProcessEnv }): number {
   receipt.state = state;
   receipt.stateReason = reason;
   saveReceipt(receipt);
+  if (state === 'completed') {
+    pruneReviewArtifacts(receipt.repo, {
+      pruneRunIds: options?.keepReviewBaseline ? [] : [receipt.runId],
+      keepRunId: options?.keepReviewBaseline ? receipt.runId : null,
+      env: options?.env,
+    });
+  }
   return EXIT_CODE[state];
 }
 
@@ -916,7 +923,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   if (cancelled) return { ok: false, reason: 'you cancelled the payment review', stopped: true };
   if (exit.error) return { ok: false, reason: `${label} couldn't start: ${exit.error}` };
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const report = parseReport(rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages));
+  const report = parseReport(rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path)));
   if (!report.ok) return { ok: false, reason: report.reason };
   const after = codeHash(repo, ready.bundle, baseline.snapshot, opts.env, reviewExcludes(receipt.exclude));
   if (!after.ok || after.hash !== before.hash) return { ok: false, reason: 'the code changed while the payment review ran' };
@@ -960,7 +967,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       io.say(`  ${review.reason[0]!.toUpperCase()}${review.reason.slice(1)}. I didn't start Go Live. Run \`wizard resume\` to review again.`);
       finish(receipt, 'blocked', `payment review not run: ${review.reason}`);
       io.say();
-      return printReport(io, receipt, currentProgress(receipt, steps), ready.bundle);
+      return printReport(io, receipt, currentProgress(receipt, steps), ready.bundle, opts.env);
     }
     if (!review.ok) io.say(`  The payment review is incomplete: ${review.reason}. It's advisory, so Go Live runs and lists it as a warning.`);
   }
@@ -979,13 +986,13 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let before!: Snapshot;
   let eventsFile!: string;
   let chatsBefore: Map<string, string> | null = null;
-  let priorCursorMessages = 0;
+  let priorCursorBytes = 0;
   let exit!: ClientExit;
   let rollout: Rollout | undefined;
   try {
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
-    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live'); }
+    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live', opts.env); }
     const watch = page
       ? `Follow the checklist at ${page.url}`
       : client === 'claude'
@@ -1034,7 +1041,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, previous?.sessionId ?? null) : null;
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
-    if (priorChat) priorCursorMessages = transcriptAssistantMessages(priorChat).length;
+    if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
     const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
     exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
     rollout = follower?.stop();
@@ -1049,7 +1056,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const chat = chatsBefore ? cursorChat(opts.env, repo, previous?.sessionId ?? null, chatsBefore) : null;
   session.sessionId = rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
   const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const messages = rollout?.text ?? transcripts.flatMap(transcriptAssistantMessages);
+  const messages = rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path, { startOffset: priorCursorBytes }));
   session.checklist = verifyChecklist(messages.join('\n'));
   const after = snapshot(repo, receipt.exclude);
   session.changedFiles = changedFiles(before, after);
@@ -1060,7 +1067,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
   for (const e of events) if (e.kind === 'edit-denied') io.say(`  Blocked an edit before the plan existed: ${e.path}`);
-  const markers = chat?.transcript ? messages.slice(priorCursorMessages).flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
+  const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
     .map((skill) => {
       const last = markers.findLast((m) => m.skill === skill && m.kind !== 'progress');
@@ -1076,10 +1083,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${SKILLS[activeSkill].title}`);
   else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${SKILLS[activeSkill].title}; I don't advance past a failed session`);
   else if (sessionAbort) interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${SKILLS[sessionAbort.skill].title}: ${sessionAbort.reason ?? 'no reason given'}`);
-  else if (next === null) finish(receipt, 'completed', 'every step is done and on file');
+  else if (next === null) finish(receipt, 'completed', 'every step is done and on file', { env: opts.env });
   else if (cleanNoFileFinish) {
     for (const item of atEnd.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
-    finish(receipt, 'completed', 'every step is done');
+    finish(receipt, 'completed', 'every step is done', { env: opts.env });
   } else if (!run.includes(next) && (sends > 0 || setupLeft)) finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
   else {
     const at = atEnd.items.find((p) => p.skill === next)!;
@@ -1094,7 +1101,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   }
   io.say();
   if (skills.includes('straddle-audit')) showAuditFindings(io, receipt);
-  const code = await printReport(io, receipt, atEnd, ready.bundle);
+  const code = await printReport(io, receipt, atEnd, ready.bundle, opts.env);
   if (opts.offerLog && events.length) {
     active.settled = code;
     await offerLog(io, repo);
@@ -1146,7 +1153,7 @@ function handoffFor(receipt: Receipt, run: readonly SkillName[]): Handoff {
 }
 
 // Manual: the developer runs the program in their own agent and the files decide. I start no process.
-async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: readonly SkillName[], bundle: Bundle, afterReview = false): Promise<number> {
+async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: readonly SkillName[], bundle: Bundle, afterReview = false, env?: NodeJS.ProcessEnv): Promise<number> {
   const label = CLIENT_LABEL[receipt.client!];
   const { prompt, steps: todo } = handoffFor(receipt, run);
   io.say("  Manual: I start no agent. Here's the handoff:");
@@ -1166,11 +1173,11 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
     && now.items.every((p) => p.finished || (!SKILLS[p.skill].record && !SKILLS[p.skill].report && run.includes(p.skill)));
   if (cleanNoFileFinish) {
     for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
-    finish(receipt, 'completed', 'every step is done');
+    finish(receipt, 'completed', 'every step is done', { env });
   } else {
-    finish(receipt, next ? 'ready' : 'completed', next ? `next: ${SKILLS[next].title}` : 'every step is done and on file');
+    finish(receipt, next ? 'ready' : 'completed', next ? `next: ${SKILLS[next].title}` : 'every step is done and on file', { env });
   }
-  return printReport(io, receipt, now, bundle);
+  return printReport(io, receipt, now, bundle, env);
 }
 
 // ---------- Report ----------
@@ -1202,9 +1209,9 @@ function printInStraddle(io: Prompter, receipt: Receipt): void {
 
 // You end the program after Test without Go Live. The choice goes in events.jsonl for the plan Test is complete at, so
 // `wizard status`, the status line and resume show the program finished until that plan changes.
-function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string): number {
+function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string, env?: NodeJS.ProcessEnv): number {
   appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash }]);
-  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live');
+  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live', { keepReviewBaseline: true, env });
   io.say('Finished, without Go Live. `wizard status` and `wizard resume` now show the program as finished; if the plan changes, Go Live is back on the list. Run `wizard go-live` whenever you want the Production readiness review.');
   const prSummary = generatePrSummary(receipt.repo, receipt.exclude);
   if (prSummary.ok) {
@@ -1226,7 +1233,7 @@ function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number;
   };
 }
 
-async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null): Promise<number> {
+async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null, env?: NodeJS.ProcessEnv): Promise<number> {
   const prSummary = receipt.state === 'completed' ? generatePrSummary(receipt.repo, receipt.exclude) : null;
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
@@ -1352,7 +1359,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       active.settled = EXIT_CODE[receipt.state];
       const finishHere = await io.choose('Next', [{ label: 'Resume at Go Live later (run `wizard resume`)', value: false }, { label: FINISH_HERE, value: true }], 0);
       io.say();
-      if (finishHere) return finishWithoutGoLive(io, receipt, skippable);
+      if (finishHere) return finishWithoutGoLive(io, receipt, skippable, env);
     }
     io.say(nextLine);
   }
@@ -1375,8 +1382,8 @@ async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, 
   // A single-skill program always runs its skill; the integration program starts at its first unfinished step.
   const start = steps.length === 1 ? steps[0]!.skill : nextStep(now.items);
   if (!start) {
-    finish(receipt, 'completed', 'every step is done and on file');
-    return printReport(io, receipt, now, ready.bundle);
+    finish(receipt, 'completed', 'every step is done and on file', { keepReviewBaseline: now.items.some((p) => p.skipped), env: opts.env });
+    return printReport(io, receipt, now, ready.bundle, opts.env);
   }
   return runSession(io, receipt, steps, start, ready, opts);
 }
@@ -1539,7 +1546,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       { label: 'Cancel', value: 'cancel' as const },
     ], 0);
     io.say();
-    if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!);
+    if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
     if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
   }
   active.receipt = receipt;
@@ -1622,7 +1629,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       { label: 'Cancel', value: 'cancel' as const },
     ], 0);
     io.say();
-    if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!);
+    if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!, opts.env);
     if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun('integration', opts, loaded, false);
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
@@ -1732,6 +1739,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   if (fresh) {
     keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
     if (program === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
+    pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
   }
   saveReceipt(receipt);
   active.receipt = receipt;

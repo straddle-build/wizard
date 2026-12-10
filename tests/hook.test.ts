@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, nextRepo, tempDir, writeFiles } from './helpers.ts';
@@ -211,4 +211,75 @@ test('parallel PostToolUse hook invocations sweeping the same transcript never d
     ['u1:0', 'progress'],
     ['u2:0', 'handoff'],
   ]);
+});
+
+test('hook tails Claude transcripts incrementally across PostToolUse, Stop, and SessionEnd without re-parsing earlier bytes, and refuses symlinked transcripts', () => {
+  const repo = nextRepo();
+  const dir = tempDir('hook-incremental');
+  const events = join(dir, 'e.jsonl');
+  const transcript = join(dir, 't.jsonl');
+  const line = (uuid: string, text: string) =>
+    JSON.stringify({ type: 'assistant', uuid, message: { content: [{ type: 'text', text }] } }) + '\n';
+
+  const first = line('m1', 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"01-decisions"}');
+  writeFileSync(transcript, first);
+  assert.equal(runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: join(repo, 'README.md') },
+    transcript_path: transcript,
+  }).status, 0);
+
+  // Overwrite bytes 0..first.length in place (same size, same inode) and append a partial line.
+  const mutated = line('m9', 'STRADDLE_PROGRESS {"skill":"straddle-plan","step":"99-reparsed0"}');
+  assert.equal(Buffer.byteLength(mutated), Buffer.byteLength(first));
+  const fd = openSync(transcript, 'r+');
+  try {
+    writeSync(fd, Buffer.from(mutated, 'utf8'), 0, Buffer.byteLength(mutated), 0);
+  } finally {
+    closeSync(fd);
+  }
+  const second = line('m2', 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft"}');
+  const partialWithoutNl = second.slice(0, -1);
+  appendFileSync(transcript, partialWithoutNl.slice(0, 40));
+
+  // Stop sees neither the mutated prefix nor the incomplete trailing line.
+  assert.equal(runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'Stop',
+    transcript_path: transcript,
+  }).status, 0);
+
+  // Finish the JSON object without trailing newline; SessionEnd flushes valid trailing JSON.
+  appendFileSync(transcript, partialWithoutNl.slice(40));
+  assert.equal(runHook(repo, events, 'straddle-integration-plan.md', {
+    hook_event_name: 'SessionEnd',
+    reason: 'prompt_input_exit',
+    transcript_path: transcript,
+  }).status, 0);
+
+  assert.deepEqual(
+    recorded(events).map((e) => (e.kind === 'marker' ? [e.kind, e.key, e.marker.step ?? e.marker.status] : [e.kind])),
+    [
+      ['marker', 'm1:0', '01-decisions'],
+      ['turn-end'],
+      ['session-end'],
+      ['marker', 'm2:0', 'draft'],
+    ],
+  );
+  assert.equal(statSync(`${events}.cursors.json`).mode & 0o777, 0o600);
+
+  // Symlinked transcript is refused cleanly without failing the hook or recording markers.
+  const outside = tempDir('hook-symlink-t');
+  const target = join(outside, 'secret.jsonl');
+  writeFileSync(target, line('s1', 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready"}'));
+  const link = join(dir, 'linked.jsonl');
+  symlinkSync(target, link);
+  const events2 = join(dir, 'e2.jsonl');
+  assert.equal(runHook(repo, events2, 'straddle-integration-plan.md', {
+    hook_event_name: 'PostToolUse',
+    tool_name: 'Read',
+    tool_input: { file_path: join(repo, 'README.md') },
+    transcript_path: link,
+  }).status, 0);
+  assert.equal(existsSync(events2), false);
 });

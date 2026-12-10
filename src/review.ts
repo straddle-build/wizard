@@ -1,12 +1,12 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
+import { constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, readlinkSync, renameSync, rmSync, writeFileSync, closeSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Bundle } from './bundle.ts';
 import { CLIENT_LABEL, codexMcpOff, reviewCommand, reviewSettings, type Command } from './clients.ts';
 import { followCodex } from './codex.ts';
-import { globPattern } from './discovery.ts';
+import { globPattern, openRegular } from './discovery.ts';
 import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
@@ -87,7 +87,8 @@ function sessionState(repo: string, bundle: Bundle, args: string[], env: NodeJS.
 export interface Baseline { head: string | null; snapshot: string; startedAt: string }
 export type BaselineResult = { ok: true; baseline: Baseline; created: boolean } | { ok: false; reason: string };
 
-export const runRef = (runId: string) => `refs/straddle-wizard/${runId}`;
+const RUN_REF_PREFIX = 'refs/straddle-wizard/';
+export const runRef = (runId: string) => `${RUN_REF_PREFIX}${runId}`;
 
 function readBaseline(repo: string): Baseline | null {
   const path = join(repo, WIZARD_DIR, BASELINE);
@@ -135,6 +136,124 @@ export function currentBaseline(repo: string, runId: string, env: NodeJS.Process
   const existing = readBaseline(repo);
   if (!existing) return null;
   try { return git(repo, ['rev-parse', '--verify', '--quiet', `${runRef(runId)}^{commit}`], env) === existing.snapshot ? existing : null; } catch { return null; }
+}
+
+export interface PruneReviewArtifactsResult {
+  removedRefs: string[];
+  removedScopes: string[];
+  removedBaseline: boolean;
+}
+
+function isRealDirectory(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return !info.isSymbolicLink() && info.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return !info.isSymbolicLink() && info.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function directoryNames(dir: string): string[] {
+  try { return readdirSync(dir); } catch { return []; }
+}
+
+const MAX_ARCHIVED_RECEIPT_BYTES = 1024 * 1024;
+function archivedRunId(path: string): string | undefined {
+  const file = openRegular(path);
+  if (!file) return undefined;
+  try {
+    if (file.size > MAX_ARCHIVED_RECEIPT_BYTES) return undefined;
+    const buf = Buffer.allocUnsafe(file.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(file.fd, buf, offset, buf.length - offset, offset);
+      if (!n) return undefined;
+      offset += n;
+    }
+    return text(field(parseJson(buf.toString('utf8')), 'runId'));
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(file.fd);
+  }
+}
+
+// Best-effort cleanup of obsolete payment-review git snapshot refs, per-run review-scope directories, and stale
+// session-baseline.json. Never deletes refs outside `refs/straddle-wizard/`, never follows symlinks, and never fails
+// run completion or Start fresh if the directory is not a Git repository or an artifact is already absent.
+export function pruneReviewArtifacts(
+  repo: string,
+  options: { pruneRunIds?: readonly string[]; keepRunId?: string | null; env?: NodeJS.ProcessEnv } = {},
+): PruneReviewArtifactsResult {
+  const env = options.env ?? process.env;
+  const keepRunId = options.keepRunId ?? null;
+  const ownedRuns = new Set(options.pruneRunIds);
+  const removedRefs: string[] = [];
+  const removedScopes: string[] = [];
+  let removedBaseline = false;
+
+  const wizardDir = join(repo, WIZARD_DIR);
+  if (!isRealDirectory(wizardDir)) return { removedRefs, removedScopes, removedBaseline };
+
+  for (const name of directoryNames(wizardDir)) {
+    if (!name.startsWith('receipt.json.')) continue;
+    const id = archivedRunId(join(wizardDir, name));
+    if (id) ownedRuns.add(id);
+  }
+  const runsDir = join(wizardDir, 'runs');
+  if (isRealDirectory(runsDir)) {
+    for (const name of directoryNames(runsDir)) {
+      if (name === keepRunId) continue;
+      const runDir = join(runsDir, name);
+      if (!isRealDirectory(runDir)) continue;
+      ownedRuns.add(name);
+      const scopeDir = join(runDir, 'review-scope');
+      if (!isRealDirectory(scopeDir)) continue;
+      try {
+        rmSync(scopeDir, { recursive: true, force: true });
+        removedScopes.push(name);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  // Refs are shared by all workspace apps; only local run records establish ownership.
+  for (const runId of ownedRuns) {
+    if (runId === keepRunId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(runId)) continue;
+    const ref = runRef(runId);
+    try {
+      const old = git(repo, ['show-ref', '--verify', '--hash', ref], env);
+      git(repo, ['update-ref', '--no-deref', '-d', ref, old], env);
+      removedRefs.push(ref);
+    } catch {
+      // Not a Git repository, or this ref is absent or changed.
+    }
+  }
+
+  const baselinePath = join(wizardDir, BASELINE);
+  if (isRealFile(baselinePath)) {
+    const keepBaseline = keepRunId !== null && currentBaseline(repo, keepRunId, env) !== null;
+    if (!keepBaseline) {
+      try {
+        rmSync(baselinePath, { force: true });
+        removedBaseline = true;
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  return { removedRefs, removedScopes, removedBaseline };
 }
 
 // The code hash of the files on disk against the run's snapshot, by the skill's own script, or the reason it can't be
@@ -1167,7 +1286,7 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
 
   const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= startedAt);
   const transcripts = [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
-  const primaryMessages = client === 'codex' ? (rollout?.text ?? []) : transcripts.flatMap(transcriptAssistantMessages);
+  const primaryMessages = client === 'codex' ? (rollout?.text ?? []) : transcripts.flatMap((path) => transcriptAssistantMessages(path));
   let report = parseReport(primaryMessages);
   if (!report.ok && (ci || json) && exit.stdout.trim()) {
     const fallback = parseReport(exit.stdout);
