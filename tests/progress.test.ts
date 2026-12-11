@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ObservedEvent } from '../src/events.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, PROGRAMS, SKILL_ARTIFACTS, skillEditGateFor, skillRecordFor, skillRequiresFor, skillRoute, type SkillName } from '../src/programs.ts';
-import { approvalHash, extractPlanDecisions, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
+import { approvalHash, extractPlanDecisions, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalFromText, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
 import { ROOT, nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
@@ -362,6 +362,21 @@ test('extractPlanDecisions never treats inferred, assumed, unverified, open, or 
   ].join('\n');
 
   assert.deepEqual(extractPlanDecisions(unresolved), { bankConnection: 'Bridge widget' });
+});
+
+test('additive approval normalizes the plan origin and target without relaxing the capability gate', () => {
+  const plan = (origin: string, target: string) => approve(draftPlan.replace('## Status',
+    `## Status\n\n- Plan origin: ${origin}\n- Target capability: ${target}`));
+
+  for (const [origin, target] of [['Additive', 'Payouts'], ['additive (wizard add)', 'disbursements']] as const) {
+    const text = plan(origin, target);
+    assert.equal(planApprovalFromText(ADD_PLAN, text, 'payouts').state, 'approved');
+    assert.equal(planApprovalFromText(ADD_PLAN, text, 'charges').state, 'unapproved');
+  }
+  for (const target of ['', 'unknown', '__proto__', 'constructor', 'payouts\x1b']) {
+    assert.equal(planApprovalFromText(ADD_PLAN, plan('additive', target)).state, 'unapproved');
+  }
+  assert.equal(planApprovalFromText(ADD_PLAN, plan('adopted', 'Payouts'), 'payouts').state, 'unapproved');
 });
 
 test('add program tracks dedicated additive artifacts independently from existing greenfield CONTRACT_FILES', () => {

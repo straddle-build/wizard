@@ -3,7 +3,7 @@
 // the Wizard's own record of a choice to finish without Go Live.
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { isAddCapability, type AddCapability } from './add.ts';
+import { resolveAddCapability, type AddCapability } from './add.ts';
 import { readRepoFile } from './discovery.ts';
 import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName } from './programs.ts';
@@ -162,8 +162,9 @@ export function planApprovalFromText(file: string, text: string, capability?: Ad
     return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Plan state: ${planState}` };
   }
   if (file === ADD_PLAN) {
-    const target = header(text, 'Target capability');
-    if (header(text, 'Plan origin') !== 'additive' || !isAddCapability(target) || (capability && target !== capability)) {
+    const rawTarget = header(text, 'Target capability');
+    const target = rawTarget ? resolveAddCapability(rawTarget) : null;
+    if (statusWord(header(text, 'Plan origin')) !== 'additive' || !target?.ok || (capability && target.capability !== capability)) {
       return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Expected an additive plan for ${capability ?? 'a supported target capability'}` };
     }
   }
