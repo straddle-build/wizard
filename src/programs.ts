@@ -6,6 +6,16 @@ export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
 export const AUDIT_REPORT = 'straddle-audit-report.md';
+export const ADD_PLAN = 'straddle-add-plan.md';
+export const ADD_INTEGRATION_REPORT = 'straddle-add-report.md';
+export const ADD_TEST_EVIDENCE = 'straddle-add-test-evidence.md';
+
+// Additive capability run artifacts stay separate from greenfield CONTRACT_FILES so prior reports are never overwritten.
+export const ADD_CONTRACT_FILES = [
+  ADD_PLAN,
+  ADD_INTEGRATION_REPORT,
+  ADD_TEST_EVIDENCE,
+] as const;
 
 // The files the integration program's skills write, each opening with a status header. Resume reads them, never session state.
 export const CONTRACT_FILES = [
@@ -21,9 +31,18 @@ export const CONTRACT_FILES = [
 // Files the skills themselves write as durable artifacts. The edit gate never blocks these.
 export const SKILL_ARTIFACTS = [
   ...CONTRACT_FILES,
+  ...ADD_CONTRACT_FILES,
   PLAN_VISUAL,
   AUDIT_REPORT,
 ] as const;
+
+export type ContractFile = (typeof CONTRACT_FILES)[number] | (typeof ADD_CONTRACT_FILES)[number];
+
+export interface StepRecordSpec {
+  file: ContractFile;
+  finished?: string;
+  planFile?: typeof INTEGRATION_PLAN | typeof MIGRATION_PLAN | typeof ADD_PLAN;
+}
 
 export interface SkillRoute {
   title: string;
@@ -39,7 +58,7 @@ export interface SkillRoute {
   // The contract file whose header says whether this step is finished (wizard-program.md), and for a report the
   // `Status:` word that means finished. A plan has no status word: it's finished when approved at its current hash.
   // Skills without a file finish on their handoff.
-  record?: { file: (typeof CONTRACT_FILES)[number]; finished?: string };
+  record?: StepRecordSpec;
   // The report the skill writes for the developer, shown at the end of a session in a terminal. Independent of
   // `record`: Audit writes one but finishes on its handoff, and a plan is shown on its own screen.
   report?: string;
@@ -95,6 +114,7 @@ export const PROGRAMS = {
   setup: { skills: ['straddle-setup'], asksChoices: true, purpose: 'Check that this repo, your agent, the Straddle plugin, the CLI and your Sandbox configuration are ready.' },
   plan: { skills: ['straddle-plan'], asksChoices: true, purpose: 'Write or refresh straddle-integration-plan.md. No code changes and no Straddle writes.' },
   adopt: { skills: ['straddle-plan'], asksChoices: false, purpose: 'Inspect your existing Straddle integration and draft a reviewable baseline plan (straddle-integration-plan.md + straddle-plan-visual.html). No app code changes and no Straddle writes.' },
+  add: { skills: ['straddle-plan', 'straddle-integrate', 'straddle-test'], asksChoices: false, purpose: 'Add one Straddle capability to your existing integration: draft and approve an additive plan, build it, test it in Sandbox, and run payment review.' },
   integrate: { skills: ['straddle-integrate'], asksChoices: false, purpose: 'Build the approved plan, then preview and run its approved Sandbox writes.' },
   test: { skills: ['straddle-test'], asksChoices: false, purpose: 'Test the finished integration against its approved plan in Sandbox and write sanitized evidence.' },
   audit: { skills: ['straddle-audit'], asksChoices: false, purpose: 'Review your existing Straddle integration and report findings with file:line and confidence.' },
@@ -121,4 +141,34 @@ export function programSkills(name: ProgramName, providers: readonly string[]): 
 
 export function stepTitles(skills: readonly SkillName[]): string {
   return skills.map((s) => skillRoute(s).title).join(' → ');
+}
+
+const ADD_RECORDS: Partial<Record<KnownSkillName, StepRecordSpec>> = {
+  'straddle-plan': { file: ADD_PLAN },
+  'straddle-integrate': { file: ADD_INTEGRATION_REPORT, finished: 'complete', planFile: ADD_PLAN },
+  'straddle-test': { file: ADD_TEST_EVIDENCE, finished: 'complete', planFile: ADD_PLAN },
+};
+
+export function skillRecordFor(skill: SkillName, program?: ProgramName): StepRecordSpec | undefined {
+  if (program === 'add' && isKnownSkill(skill)) return ADD_RECORDS[skill];
+  return skillRoute(skill).record;
+}
+
+export function skillReportFor(skill: SkillName, program?: ProgramName): string | undefined {
+  if (program === 'add' && isKnownSkill(skill)) {
+    const record = ADD_RECORDS[skill];
+    return record?.finished ? record.file : undefined;
+  }
+  return skillRoute(skill).report;
+}
+
+export function skillRequiresFor(skill: SkillName, program?: ProgramName): readonly string[] {
+  if (program === 'add' && (skill === 'straddle-integrate' || skill === 'straddle-test')) return [ADD_PLAN];
+  return skillRoute(skill).requiresAnyOf;
+}
+
+export function skillEditGateFor(skill: SkillName, program?: ProgramName): readonly string[] {
+  if (program === 'adopt') return [];
+  if (program === 'add') return skill === 'straddle-plan' ? [] : [ADD_PLAN];
+  return skillRoute(skill).editGate;
 }

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ObservedEvent } from '../src/events.ts';
-import { PROGRAMS, skillRoute, type SkillName } from '../src/programs.ts';
-import { approvalHash, extractPlanDecisions, isAdoptedBaseline, nextStep, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
-import { nextRepo, writeFiles } from './helpers.ts';
+import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, PROGRAMS, SKILL_ARTIFACTS, skillEditGateFor, skillRecordFor, skillRequiresFor, skillRoute, type SkillName } from '../src/programs.ts';
+import { approvalHash, extractPlanDecisions, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
+import { ROOT, nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
 const draftPlan = PLAN_BODY.replace('{state}', 'Draft').replace('{approval}', 'none');
@@ -360,4 +362,91 @@ test('extractPlanDecisions never treats inferred, assumed, unverified, open, or 
   ].join('\n');
 
   assert.deepEqual(extractPlanDecisions(unresolved), { bankConnection: 'Bridge widget' });
+});
+
+test('add program tracks dedicated additive artifacts independently from existing greenfield CONTRACT_FILES', () => {
+  assert.deepEqual(PROGRAMS.add.skills, ['straddle-plan', 'straddle-integrate', 'straddle-test']);
+  assert.equal(PROGRAMS.add.asksChoices, false);
+  for (const file of ADD_CONTRACT_FILES) {
+    assert.equal((CONTRACT_FILES as readonly string[]).includes(file), false, `${file} must not be in CONTRACT_FILES`);
+    assert.equal((SKILL_ARTIFACTS as readonly string[]).includes(file), true, `${file} must be in SKILL_ARTIFACTS`);
+  }
+  assert.deepEqual(skillEditGateFor('straddle-plan', 'add'), []);
+  assert.deepEqual(skillEditGateFor('straddle-integrate', 'add'), [ADD_PLAN]);
+  assert.deepEqual(skillEditGateFor('straddle-test', 'add'), [ADD_PLAN]);
+  assert.deepEqual(skillRequiresFor('straddle-integrate', 'add'), [ADD_PLAN]);
+  assert.equal(skillRecordFor('straddle-plan', 'add')?.file, ADD_PLAN);
+  assert.equal(skillRecordFor('straddle-integrate', 'add')?.file, ADD_INTEGRATION_REPORT);
+  assert.equal(skillRecordFor('straddle-test', 'add')?.file, ADD_TEST_EVIDENCE);
+
+  const addSteps = PROGRAMS.add.skills.map((skill) => ({ skill, total: 5 }));
+  const addDraft = [
+    '# Straddle additive plan',
+    '',
+    '## Status',
+    '',
+    '- Plan origin: additive',
+    '- Target capability: payouts',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/payouts.ts | add payout creation |',
+    '',
+  ].join('\n');
+  const addHash = approvalHash(addDraft);
+  const addApproved = addDraft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-11, "approved", recorded by straddle-plan, sha256 ${addHash}`);
+  const addReport = (plan = ADD_PLAN, planHash = addHash) =>
+    `# Straddle integration report\n\nStatus: complete\nPlan: ${plan}\nPlan hash: ${planHash}\n\n## Sandbox writes run\n\n| Operation | Tool | ID | Created or reused |\n| --- | --- | --- | --- |\n| create payout | SDK | 11111111-2222-4333-8444-555555555555 | created |\n`;
+  const addEvidence = (plan = ADD_PLAN, planHash = addHash) =>
+    `# Straddle test evidence\n\nStatus: complete\nPlan: ${plan}\nPlan hash: ${planHash}\nLatest run: r1\n\n## Run r1, 2026-12-11\n\n### Server-side resources\n\n| Resource | ID | Created, reused, or observed |\n| --- | --- | --- |\n| payout | 22222222-3333-4444-8555-666666666666 | created |\n`;
+
+  // Pre-existing completed greenfield files must NOT mark additive steps complete.
+  const repo = nextRepo();
+  writeFiles(repo, done);
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-plan');
+  assert.equal(nextStep(progress(repo, [], steps, [], false, 'integration')), null);
+
+  // Draft additive plan keeps nextStep at straddle-plan.
+  writeFiles(repo, { [ADD_PLAN]: addDraft });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-plan');
+
+  // Approved additive plan advances to straddle-integrate.
+  writeFiles(repo, { [ADD_PLAN]: addApproved });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
+
+  // An additive report naming straddle-integration-plan.md or using the greenfield plan hash must not finish Integrate.
+  writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport('straddle-integration-plan.md', addHash) });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
+  writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport(ADD_PLAN, hash) });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
+
+  // Valid additive report and test evidence complete the add program while greenfield files remain valid.
+  writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport(`./${ADD_PLAN}`, addHash) });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-test');
+  writeFiles(repo, { [ADD_TEST_EVIDENCE]: addEvidence(ADD_PLAN, addHash) });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), null);
+  assert.equal(nextStep(progress(repo, [], steps, [], false, 'integration')), null);
+
+  // extractRecordedSandboxIds scopes to additive reports for program === 'add'.
+  const addIds = extractRecordedSandboxIds(repo, [], 'add');
+  assert.deepEqual(addIds.records.map((r) => [r.file, r.id]), [
+    [ADD_INTEGRATION_REPORT, '11111111-2222-4333-8444-555555555555'],
+    [ADD_TEST_EVIDENCE, '22222222-3333-4444-8555-666666666666'],
+  ]);
+
+  // statusline.ts respects --program add without leaking greenfield completion.
+  writeFiles(repo, { [ADD_PLAN]: addDraft });
+  const line = spawnSync(
+    process.execPath,
+    [join(ROOT, 'src', 'statusline.ts'), '--repo', repo, '--steps', 'straddle-plan:5,straddle-integrate:5,straddle-test:5', '--start', 'straddle-plan', '--program', 'add'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(line.status, 0, line.stderr);
+  assert.equal(line.stdout.trim(), 'Straddle: Plan ▶ 0/5 · Integrate · Test');
 });

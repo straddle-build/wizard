@@ -194,7 +194,7 @@ export const MAX_PROVIDER_MANIFESTS = 20;
 export const MAX_PROVIDER_PACKAGES = 20;
 export const MAX_PROVIDER_FILES = 20;
 export const MAX_STRADDLE_FILES = MAX_PROVIDER_FILES;
-export const STRADDLE_CAPABILITIES = ['charges', 'payouts', 'paykeys', 'bridge', 'embed'] as const;
+export const STRADDLE_CAPABILITIES = ['charges', 'payouts', 'paykeys', 'bridge', 'embed', 'returns'] as const;
 export type StraddleCapability = (typeof STRADDLE_CAPABILITIES)[number];
 export const STRADDLE_CAPABILITY_LABEL: Record<StraddleCapability, string> = {
   charges: 'Charges',
@@ -202,6 +202,7 @@ export const STRADDLE_CAPABILITY_LABEL: Record<StraddleCapability, string> = {
   paykeys: 'Paykeys',
   bridge: 'Bridge',
   embed: 'Embed',
+  returns: 'Returns & reversals',
 };
 export const STRADDLE_NOTIFICATIONS = ['webhook', 'polling'] as const;
 export type StraddleNotification = (typeof STRADDLE_NOTIFICATIONS)[number];
@@ -582,6 +583,24 @@ const STRADDLE_CAPABILITY_PATTERNS: ReadonlyArray<readonly [StraddleCapability, 
     String.raw`\.embed\b`,
     String.raw`\/v1\/embed(?:\/|\b)`,
     String.raw`embed\.straddle\.com\b`,
+  ].join('|'), 'i')],
+  ['returns', new RegExp([
+    String.raw`\.(?:refund|resubmit|unblock)(?:Async)?\s*\(`,
+    String.raw`\b(?:refund|resubmit)(?:Charge|Payout|Payment)\b`,
+    String.raw`\b(?:refund|resubmit)_(?:charge|payout|payment)\b`,
+    String.raw`\bupload(?:Charge|Payout)AuthorizationProof\b`,
+    String.raw`\bupload_(?:charge|payout)_authorization_proof\b`,
+    String.raw`\bunblock(?:Paykey|_paykey)\b`,
+    String.raw`\bstraddle\.(?:(?:Charge|Payout)(?:Refund|Resubmit)|PaykeyUnblock)Params\b`,
+    String.raw`\/v1\/(?:charges|payouts)\/[^'"\s\x60]+\/(?:refund|resubmit|authorization_proof)\b`,
+    String.raw`\/v1\/paykeys\/[^'"\s\x60]+\/unblock\b`,
+    String.raw`\b(?:charge_reversal|payout_reversal|bank_decline|customer_dispute|other_network_return)\b`,
+    String.raw`\b(?:insufficient_funds|closed_bank_account|invalid_bank_account|frozen_bank_account|payout_refused|payment_stopped)\b`,
+    String.raw`\b(?:unblock_eligible|is_resubmit|has_resubmit|is_refund|has_refund)\b`,
+    String.raw`\b(?:failed|reversed)_(?:insufficient_funds|closed_bank_account|customer_dispute|not_authorized)\b`,
+    String.raw`['"](?:reversed|disputed)['"]`,
+    String.raw`['"]R(?:0[1-9]|1[0-7]|2[0-9]|3[0-9]|5[0-3])['"]`,
+    String.raw`\b(?:ach_?return|return_?code|returnCode|(?:handle|process)_?(?:ach_?)?(?:return|reversal)s?)\b`,
   ].join('|'), 'i')],
 ];
 

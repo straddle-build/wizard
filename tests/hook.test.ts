@@ -335,3 +335,31 @@ test('empty --gate denies repo source edits even after straddle-audit-report.md 
   });
   assert.equal(remediationEdit.decision, undefined);
 });
+
+test('additive artifacts are writable with empty --gate while pre-existing straddle-integration-plan.md never unlocks app edits', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-add-gate'), 'e.jsonl');
+  writeFiles(repo, { 'straddle-integration-plan.md': '# Approved prior plan\n' });
+
+  const pre = (gate: string, file: string) =>
+    runHook(repo, events, gate, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(repo, file), content: 'x' } });
+
+  // Phase 1 (--gate ''): straddle-add-plan.md is allowed, app source is denied even with prior straddle-integration-plan.md.
+  assert.equal(pre('', 'straddle-add-plan.md').decision, undefined);
+  assert.equal(pre('', 'straddle-add-report.md').decision, undefined);
+  assert.equal(pre('', 'straddle-add-test-evidence.md').decision, undefined);
+  assert.equal(pre('', 'src/payouts.ts').decision, 'deny');
+
+  // Phase 2 (--gate straddle-add-plan.md): denied until straddle-add-plan.md is a regular file (symlink does not unlock).
+  const outside = join(tempDir('hook-add-outside'), 'plan.md');
+  writeFileSync(outside, '# Fake\n');
+  symlinkSync(outside, join(repo, 'straddle-add-plan.md'));
+  assert.equal(pre('straddle-add-plan.md', 'src/payouts.ts').decision, 'deny');
+
+  const repo2 = nextRepo();
+  writeFiles(repo2, { 'straddle-add-plan.md': '# Additive plan\n' });
+  assert.equal(
+    runHook(repo2, events, 'straddle-add-plan.md', { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(repo2, 'src/payouts.ts'), content: 'x' } }).decision,
+    undefined,
+  );
+});

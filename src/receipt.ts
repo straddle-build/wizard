@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isAddCapability, type AddCapability } from './add.ts';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
@@ -66,7 +67,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal };
+  context: { language: Answer; framework: Answer; choices: Choices | null; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -242,6 +243,9 @@ function receiptProblem(r: unknown): string | null {
   if (!validStraddleUsage(field(context, 'straddleUsage'))) return 'invalid Straddle usage';
   const existingGoal = field(context, 'existingGoal');
   if (existingGoal !== undefined && !(EXISTING_INTEGRATION_GOALS as readonly unknown[]).includes(existingGoal)) return 'invalid existing integration goal';
+  const addCapability = field(context, 'addCapability');
+  if (addCapability !== undefined && !isAddCapability(addCapability)) return 'invalid add capability';
+  if (program === 'add' && !isAddCapability(addCapability)) return 'missing add capability';
   const bundlePath = field(field(r, 'bundle'), 'path');
   if (field(r, 'bundle') !== null && typeof bundlePath !== 'string') return 'invalid bundle';
   const sessions = field(r, 'sessions');
