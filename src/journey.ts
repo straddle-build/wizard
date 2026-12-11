@@ -27,13 +27,14 @@ import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMess
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
-import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
+import { buildUpgradePrompt, formatUpgradeReportText, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 export interface JourneyOptions {
@@ -170,10 +171,6 @@ function formatProviderEvidence(facts: RepoFacts): string {
 const EXISTING_INTEGRATION_ADOPT_PROGRAM: ProgramName = 'adopt';
 
 const ADOPT_PROMPT_GUIDANCE = 'Adopt baseline mode (`wizard adopt`): inspect the existing Straddle integration without modifying application code or sending Straddle requests. Draft or resume `straddle-integration-plan.md` with `- Plan origin: adopted`. Keep `- Plan state: Draft` and `- Approval: none` until review. Record inferred choices in `## Decisions` with Source `inferred from <file:line>` or `assumption`, list open questions and unverified assumptions under `## Unresolved decisions`, and mark the draft `straddle-plan-visual.html` Draft / Unapproved. Only after blockers are resolved and the developer explicitly approves the current plan, follow straddle-plan step 6 to record approval and refresh the visual.';
-
-const EXISTING_GOAL_GUIDANCE: Partial<Record<ExistingIntegrationGoal, string>> = {
-  'upgrade-sdk': 'Existing-integration task: inspect the detected Straddle SDK version (or direct API usage) against the current Straddle API contract and changelog, and report concrete manual upgrade steps without claiming the SDK was upgraded automatically.',
-};
 
 function hasExistingStraddle(facts: RepoFacts): boolean {
   return facts.straddleSdk !== null || facts.straddleUsage !== null;
@@ -805,7 +802,6 @@ function migrationContext(receipt: Receipt): string | null {
 function existingStraddleContext(receipt: Receipt): string | null {
   const sdk = receipt.context.straddleSdk ?? null;
   const usage = receipt.context.straddleUsage ?? null;
-  const goal = receipt.context.existingGoal;
   const parts: string[] = [];
   if (sdk) {
     const pkg = sanitizeOneLine(sdk.package);
@@ -821,12 +817,7 @@ function existingStraddleContext(receipt: Receipt): string | null {
   }
   const lines: string[] = [];
   if (parts.length) lines.push(`Existing Straddle integration detected in the repo: ${parts.join('; ')}.`);
-  if (receipt.program === 'adopt') {
-    lines.push(ADOPT_PROMPT_GUIDANCE);
-  } else if (receipt.program !== 'add' && goal && goal !== 'adopt') {
-    const guidance = EXISTING_GOAL_GUIDANCE[goal];
-    if (guidance) lines.push(guidance);
-  }
+  if (receipt.program === 'adopt') lines.push(ADOPT_PROMPT_GUIDANCE);
   return lines.length ? lines.join(' ') : null;
 }
 
@@ -1136,7 +1127,7 @@ function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv,
   return now.ok && (status === 'clean' || status === 'findings') && header(report.text, 'Code hash') === now.hash && header(report.text, 'Plan hash') === approvalHash(plan.text);
 }
 
-function addReviewSupport(receipt: Receipt, bundle: Bundle): { supported: true } | { supported: false; reason: string } {
+function postReviewSupport(receipt: Receipt, bundle: Bundle): { supported: true } | { supported: false; reason: string } {
   if (!hasReview(bundle)) {
     return { supported: false, reason: `the selected Straddle skills bundle does not include ${REVIEW_SKILL}` };
   }
@@ -1156,7 +1147,7 @@ function addReviewSupport(receipt: Receipt, bundle: Bundle): { supported: true }
 }
 
 function recordAddBaseline(io: Prompter, receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv, start: SkillName): { ready: boolean; skipReason: string | null } {
-  const support = addReviewSupport(receipt, bundle);
+  const support = postReviewSupport(receipt, bundle);
   if (!support.supported) return { ready: false, skipReason: support.reason };
   const firstBuildSession = start === 'straddle-integrate' && !receipt.sessions.some((s) => s.skills.includes('straddle-integrate') || s.skills.includes('straddle-test'));
   const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), firstBuildSession);
@@ -1177,7 +1168,7 @@ async function finalizeAddPhase2(
 ): Promise<void> {
   const cap = receipt.context.addCapability!;
   const spec = ADD_CAPABILITY_SPECS[cap];
-  const support = addReviewSupport(receipt, ready.bundle);
+  const support = postReviewSupport(receipt, ready.bundle);
   const hasBase = currentBaseline(receipt.repo, receipt.runId, opts.env) !== null;
   if (!support.supported || !hasBase) {
     const why = !support.supported ? support.reason : (baselineSkipReason ?? 'no Git baseline was recorded for this run');
@@ -1630,9 +1621,9 @@ async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, 
 }
 
 // Only metadata for the fixed contract paths: no file opened, symlink followed, or repository scan limit involved.
-function priorContractSnapshot(repo: string): Record<string, string> {
+function priorContractSnapshot(repo: string, files: readonly string[] = CONTRACT_FILES): Record<string, string> {
   const stamps: Record<string, string> = {};
-  for (const file of CONTRACT_FILES) {
+  for (const file of files) {
     const s = lstatSync(join(repo, file), { bigint: true, throwIfNoEntry: false });
     if (s) stamps[file] = `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
   }
@@ -2654,7 +2645,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         {
           label: 'Upgrade SDK and check changelog',
           value: 'upgrade-sdk' as const,
-          hint: 'Check SDK drift against the API contract with Audit; manual SDK upgrade',
+          hint: 'Compare installed SDK and usage against latest releases and changelog; apply guided upgrade or add missing features',
         },
         {
           label: 'Review local diff',
@@ -2700,13 +2691,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         break;
       }
       if (pick === 'upgrade-sdk') {
-        io.say(facts.straddleSdk
-          ? `Detected Straddle SDK: ${formatStraddleSdk(facts.straddleSdk)}. The Wizard does not upgrade packages automatically; starting Audit to check SDK and API drift and report manual upgrade steps.`
-          : 'No Straddle SDK package is declared. The Wizard does not install or upgrade packages automatically; starting Audit to check API contract drift and report upgrade steps.');
-        io.say();
-        selectedProgram = 'audit';
-        context.existingGoal = 'upgrade-sdk';
-        break;
+        return runUpgradeFlow({ ...opts, exclude, explicitDir: true }, { facts, exclude, context });
       }
       if (pick === 'review-diff') {
         const reviewExit = await runExistingDiffReview(io, opts, exclude);
@@ -2866,6 +2851,457 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   saveReceipt(receipt);
   active.receipt = receipt;
   return runProgram(io, receipt, opts, receipt.context.providers ?? [], inspect, bundle);
+}
+
+const UPGRADE_SKILL: SkillName = 'straddle-best-practices';
+const UPGRADE_PROTECTED_FILES = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES] as const;
+
+function formatSdkBefore(report: UpgradeReport): string {
+  const { sdk } = report;
+  if (sdk.packageName) {
+    const version = sdk.installedVersion ?? sdk.declaredVersion;
+    return sanitizeOneLine(version ? `${sdk.packageName} ${version}` : sdk.packageName);
+  }
+  return report.directApi ? 'none (direct HTTP API)' : 'none';
+}
+
+function formatSdkAfter(facts: RepoFacts): string {
+  if (facts.straddleSdk) {
+    const pkg = sanitizeOneLine(facts.straddleSdk.package);
+    const version = sanitizeOneLine(facts.straddleSdk.version);
+    return version ? `${pkg} ${version}` : pkg;
+  }
+  return facts.straddleUsage?.directApi ? 'none (direct HTTP API)' : 'none';
+}
+
+function warnUpgradeProtectedChanges(
+  io: Prompter,
+  session: SessionRun,
+  before: Readonly<Record<string, string>>,
+  after: Readonly<Record<string, string>>,
+): void {
+  const changed = UPGRADE_PROTECTED_FILES.filter((file) => before[file] !== after[file]);
+  if (!changed.length) return;
+  io.say(`  Warning: prior contract files changed during this upgrade session: ${changed.join(', ')}. Review the diff before continuing; I did not restore or remove any files.`);
+  session.changedFiles = [...new Set([...session.changedFiles, ...changed])].sort();
+}
+
+function printUpgradeSummary(
+  io: Prompter,
+  report: UpgradeReport,
+  afterFacts: RepoFacts,
+  session: SessionRun,
+  reviewOutcome: string,
+): void {
+  io.say(io.bold('Upgrade summary'));
+  row(io, 'SDK', `${formatSdkBefore(report)} -> ${formatSdkAfter(afterFacts)}`);
+  row(io, 'Upgrade report', UPGRADE_REPORT);
+  const changed = session.changedFiles.length ? session.changedFiles.map(sanitizeOneLine).join(', ') : 'none';
+  row(io, 'Changed files', changed);
+  for (const limit of new Set(session.evidenceLimits)) io.say(`  Not a complete list: ${sanitizeOneLine(limit)}`);
+  row(io, 'Payment review', sanitizeOneLine(reviewOutcome));
+  io.say();
+}
+
+async function applyGuidedUpgrade(
+  opts: JourneyOptions,
+  facts: RepoFacts,
+  exclude: string[],
+  report: UpgradeReport,
+  preContext?: Receipt['context'],
+): Promise<number> {
+  const { io, repo } = opts;
+  const loaded = loadReceipt(repo);
+  const deferReceipt = loaded.kind !== 'none';
+  const bundle = await journeyBundle(opts, null);
+  if (typeof bundle === 'number') return bundle;
+  if (!Object.hasOwn(bundle.skills, UPGRADE_SKILL)) {
+    io.say(sanitize(`I can't run guided SDK upgrade: skill "${UPGRADE_SKILL}" is not in the ${bundleLabel(bundle)}.`));
+    return 1;
+  }
+
+  const inspect = createClientInspector(opts.env, bundle);
+  const client = opts.client ?? await chooseClient(io, inspect);
+  if (!client) {
+    io.say("Cancelled. I haven't saved or changed anything.");
+    return 130;
+  }
+  const mode = opts.mode ?? await chooseMode(io, client, inspect);
+  if (!mode) {
+    io.say("Cancelled. I haven't saved or changed anything.");
+    return 130;
+  }
+
+  const receipt = newReceipt({ repo, program: `skill:${UPGRADE_SKILL}`, pid: process.pid });
+  receipt.context = {
+    language: preContext?.language ?? { value: facts.language.value, source: 'detected' },
+    framework: preContext?.framework ?? { value: facts.framework.value, source: 'detected' },
+    choices: null,
+    providers: [],
+    providerDetails: [],
+    bankLink: facts.bankLink,
+    straddleSdk: persistableStraddleSdk(facts.straddleSdk),
+    straddleUsage: facts.straddleUsage,
+    existingGoal: 'upgrade-sdk',
+  };
+  receipt.exclude = exclude;
+  receipt.client = client;
+  receipt.mode = mode;
+
+  const stamp = Date.now();
+  const suffix = `${loaded.kind === 'found' ? loaded.receipt.state : loaded.kind === 'invalid' ? 'invalid' : 'previous'}-${stamp}`;
+  if (deferReceipt) keepAside(io, join(repo, WIZARD_DIR), ['receipt.json'], suffix);
+  keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
+  pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
+
+  active.receipt = receipt;
+  active.settled = null;
+  const ready = await ensureReady(io, receipt, opts, inspect, bundle);
+  if (typeof ready === 'number') {
+    io.say('Fix that, then run `wizard upgrade` again.');
+    return ready;
+  }
+  saveReceipt(receipt);
+
+  const written = writeUpgradeReport(repo, report, exclude);
+  if (!written.ok) {
+    io.say(`Cannot write ${UPGRADE_REPORT}: ${sanitizeOneLine(written.reason)}.`);
+    return finish(receipt, 'blocked', written.reason);
+  }
+  io.say(`  Wrote ${UPGRADE_REPORT}.`);
+
+  const label = CLIENT_LABEL[client];
+  const manual = mode === 'manual';
+  const support = postReviewSupport(receipt, ready.bundle);
+  let baselineReady = false;
+  let baselineSkipReason: string | null = null;
+  if (support.supported) {
+    const baseline = ensureBaseline(repo, receipt.runId, ready.bundle, opts.env, reviewExcludes(receipt.exclude), true);
+    if (baseline.ok) {
+      baselineReady = true;
+      io.say(`  Recorded pre-upgrade baseline (${runRef(receipt.runId)}) so payment review scopes only the upgrade diff.`);
+    } else {
+      baselineSkipReason = baseline.reason;
+      io.say(`  The payment review can't scope this repo (${sanitizeOneLine(baseline.reason)}); the upgrade will still run, and payment review will be skipped.`);
+    }
+  } else {
+    baselineSkipReason = support.reason;
+  }
+
+  const upgradePrompt = [
+    `Straddle Wizard program: ${UPGRADE_SKILL}. Start at ${UPGRADE_SKILL}.`,
+    buildUpgradePrompt(report, baselineReady),
+    contextForAgent(receipt),
+  ].join('\n');
+
+  let upgradeOk = false;
+  let upgradeOutcome = 'failed';
+  let session: SessionRun;
+
+  if (manual) {
+    const cli = bundledCli();
+    const { prompt, steps: todo } = manualHandoff({
+      client,
+      skill: UPGRADE_SKILL,
+      repo,
+      context: upgradePrompt,
+      cliDir: cli.kind === 'bundled' ? cli.dir : null,
+      platform: process.platform,
+    });
+    io.say(io.bold(`Guided SDK upgrade in ${label}`));
+    io.say("  Manual: I start no agent. Here's the upgrade handoff:");
+    todo.slice(0, 2).forEach((s, i) => io.say(`    ${i + 1}. ${s}`));
+    for (const line of prompt.split('\n')) io.say(`         ${line}`);
+    todo.slice(2).forEach((s, i) => io.say(`    ${i + 3}. ${s}`));
+    io.say();
+    const before = snapshot(repo, receipt.exclude);
+    const beforeProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
+    const startedAt = new Date().toISOString();
+    const back = await io.choose('Next', [
+      { label: "I'm back: verify upgrade and run payment review", value: true },
+      { label: 'Stop here', value: false },
+    ], 0);
+    io.say();
+    const after = snapshot(repo, receipt.exclude);
+    const afterProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
+    session = {
+      client,
+      sessionId: null,
+      skills: [UPGRADE_SKILL],
+      startedAt,
+      endedAt: new Date().toISOString(),
+      exit: null,
+      changedFiles: changedFiles(before, after),
+      evidenceLimits: [...new Set([...before.limits, ...after.limits])],
+      checklist: [],
+    };
+    receipt.sessions.push(session);
+    warnUpgradeProtectedChanges(io, session, beforeProtected, afterProtected);
+    if (!back) {
+      const code = finish(receipt, 'ready', 'stopped during guided SDK upgrade');
+      printUpgradeSummary(io, report, discover(repo, exclude), session, 'skipped (stopped before payment review)');
+      return code;
+    }
+    upgradeOk = true;
+    upgradeOutcome = 'completed';
+  } else {
+    const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
+    mkdirSync(runDir, { recursive: true });
+    const eventsFile = eventsPath(repo);
+    const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
+    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const hook = [{
+      type: 'command',
+      command: [
+        process.execPath,
+        HOOK_SCRIPT,
+        '--events', eventsFile,
+        '--repo', repo,
+        '--gate', UPGRADE_REPORT,
+        '--protect', UPGRADE_PROTECTED_FILES.join(','),
+      ].map(quote).join(' '),
+    }];
+    const steps = stepCounts(ready.bundle, [UPGRADE_SKILL]);
+    const statusCommand = [
+      process.execPath,
+      STATUSLINE_SCRIPT,
+      '--repo', repo,
+      '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','),
+      '--start', UPGRADE_SKILL,
+      '--program', receipt.program,
+      ...receipt.exclude.flatMap((e) => ['--exclude', e]),
+    ];
+    const hooks = {
+      SessionStart: [{ hooks: hook }],
+      SessionEnd: [{ hooks: hook }],
+      Stop: [{ hooks: hook }],
+      PreToolUse: [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit', hooks: hook }],
+      PostToolUse: [{ hooks: hook }],
+    };
+    if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
+      hooks,
+      statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
+    }, null, 2));
+
+    io.say(io.bold(`Guided SDK upgrade in ${label}`));
+    io.say(`  ${label} opens here to apply the SDK upgrade from ${UPGRADE_REPORT}, update affected call sites, and run local tests.`);
+    io.say('  Approve or deny each code change and any Sandbox preview in your agent.');
+    io.say();
+
+    session = { client, sessionId: null, skills: [UPGRADE_SKILL], startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
+    const before = snapshot(repo, receipt.exclude);
+    const beforeProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
+    receipt.sessions.push(session);
+    receipt.state = 'running';
+    receipt.stateReason = `Guided SDK upgrade running in ${label}`;
+    saveReceipt(receipt);
+
+    const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, null) : null;
+    const chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
+    const command = launchCommand({ client, skill: UPGRADE_SKILL, repo, context: upgradePrompt, settingsPath, pluginDir: ready.bundle.path, resume: null });
+    const exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
+    const rollout = follower?.stop();
+
+    session.endedAt = new Date().toISOString();
+    session.exit = { code: exit.code, signal: exit.signal };
+    const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= session.startedAt);
+    const claudeSession = events.findLast((e) => e.kind === 'session-start' && e.session);
+    const chat = chatsBefore ? cursorChat(opts.env, repo, null, chatsBefore) : null;
+    session.sessionId = rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
+    const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
+    const messages = rollout?.text ?? transcripts.flatMap((path) => transcriptAssistantMessages(path));
+    session.checklist = verifyChecklist(messages.join('\n'));
+    const after = snapshot(repo, receipt.exclude);
+    const afterProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
+    session.changedFiles = changedFiles(before, after);
+    session.evidenceLimits = [...new Set([...before.limits, ...after.limits])];
+
+    const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
+    io.say(io.bold(`Upgrade session ended (${ended})`));
+    warnUpgradeProtectedChanges(io, session, beforeProtected, afterProtected);
+    for (const e of events) if (e.kind === 'edit-denied') {
+      const safePath = sanitizeOneLine(e.path);
+      if ((UPGRADE_PROTECTED_FILES as readonly string[]).includes(e.path)) {
+        io.say(`  Blocked an edit to a prior contract file during wizard upgrade: ${safePath}. Write upgrade notes to ${UPGRADE_REPORT} instead.`);
+      } else {
+        io.say(`  Blocked an edit during SDK upgrade: ${safePath}`);
+      }
+    }
+    const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
+    const upgradeAbort = markers.findLast((m) => m.skill === UPGRADE_SKILL && m.kind !== 'progress');
+    if (exit.error) {
+      finish(receipt, 'blocked', ended);
+      upgradeOutcome = ended;
+    } else if (exit.signal) {
+      finish(receipt, 'aborted', `${ended} during SDK upgrade`);
+      io.say(`  ${ended} during SDK upgrade. Nothing is rolled back; the work already done stays in place: ${session.changedFiles.length ? session.changedFiles.map(sanitizeOneLine).join(', ') : 'no file changes'}.`);
+      upgradeOutcome = `interrupted (${ended})`;
+    } else if (exit.code !== 0) {
+      finish(receipt, 'blocked', `${ended} during SDK upgrade`);
+      upgradeOutcome = ended;
+    } else if (upgradeAbort?.kind === 'abort') {
+      const reason = upgradeAbort.reason ?? 'no reason given';
+      finish(receipt, 'aborted', `your agent reported STRADDLE_ABORT for SDK upgrade: ${reason}`);
+      io.say(`  Your agent reported STRADDLE_ABORT for SDK upgrade: ${sanitizeOneLine(reason)}. Nothing is rolled back; the work already done stays in place.`);
+      upgradeOutcome = `aborted (${reason})`;
+    } else {
+      upgradeOk = true;
+      upgradeOutcome = 'completed';
+    }
+    io.say();
+  }
+
+  let reviewOutcome: string;
+  if (!upgradeOk) {
+    reviewOutcome = `skipped (upgrade ${upgradeOutcome})`;
+  } else if (baselineReady) {
+    const review = await runReview(io, receipt, ready, opts, {
+      allowNoPlan: true,
+      intro: 'Guided SDK upgrade is done.',
+      stopLabel: 'Skip payment review',
+      autoStart: true,
+    });
+    if (!review.ok && review.stopped === 'skipped') {
+      finish(receipt, 'completed', 'guided SDK upgrade completed; payment review skipped', { env: opts.env });
+      reviewOutcome = `skipped (${review.reason}; run \`wizard review --base <ref>\` after committing)`;
+    } else if (!review.ok && review.stopped) {
+      finish(receipt, 'aborted', review.reason, { keepReviewBaseline: true, env: opts.env });
+      reviewOutcome = `cancelled (${review.reason}; upgrade edits stay in place; run \`wizard review --base <ref>\` after committing)`;
+    } else if (!review.ok) {
+      finish(receipt, 'completed', 'guided SDK upgrade completed; payment review incomplete', { env: opts.env });
+      reviewOutcome = `incomplete (${review.reason}; run \`wizard review --base <ref>\` after committing)`;
+    } else {
+      finish(receipt, 'completed', `guided SDK upgrade completed; payment review: ${review.statusLine}`, { env: opts.env });
+      reviewOutcome = `${review.statusLine} (saved to ${REVIEW_REPORT})`;
+    }
+    io.say();
+  } else {
+    finish(receipt, 'completed', 'guided SDK upgrade completed', { env: opts.env });
+    reviewOutcome = `skipped (${baselineSkipReason ?? 'unavailable'}; run \`wizard review --base <ref>\` after committing)`;
+    io.say(`  Payment review skipped (${sanitizeOneLine(baselineSkipReason ?? 'unavailable')}). Commit your changes and run \`wizard review --base <ref>\` to review the upgrade diff.`);
+    io.say();
+  }
+
+  printUpgradeSummary(io, report, discover(repo, exclude), session, reviewOutcome);
+  const code = EXIT_CODE[receipt.state];
+  if (opts.offerLog && readObservedEvents(eventsPath(repo)).events.length) {
+    active.settled = code;
+    await offerLog(io, repo);
+  }
+  return code;
+}
+
+async function runUpgradeFlow(
+  opts: JourneyOptions,
+  pre: { facts: RepoFacts; exclude: string[]; context?: Receipt['context'] },
+): Promise<number> {
+  const { io, repo } = opts;
+  const { facts, exclude } = pre;
+  const localBundleCheck = opts.resolvedBundle
+    ? { ok: true as const, bundle: opts.resolvedBundle }
+    : findBundle({ override: opts.bundlePath, env: opts.env });
+  const report = await runUpgradeAudit({
+    repo,
+    exclude,
+    env: opts.env,
+    bundlePath: opts.bundlePath,
+    facts,
+    bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
+  });
+
+  io.say(formatUpgradeReportText(report, { look: io.look }));
+  io.say();
+
+  const missingFeatureItems: Array<{ capability: AddCapability; title: string; relevance: string }> = [];
+  const seenCaps = new Set<AddCapability>();
+  for (const item of report.optionalFeatures) {
+    if (item.addCapability !== null && !seenCaps.has(item.addCapability)) {
+      seenCaps.add(item.addCapability);
+      missingFeatureItems.push({ capability: item.addCapability, title: item.title, relevance: item.relevance });
+    }
+  }
+
+  type UpgradeAction = 'apply' | 'add-feature' | 'done';
+  const actions: Array<{ label: string; value: UpgradeAction; hint: string }> = [];
+  if (report.canApplyUpgrade) {
+    const targetPkg = sanitizeOneLine(report.sdk.recommendedPackage ?? report.sdk.packageName ?? 'Straddle SDK');
+    const targetVer = report.sdk.latestVersion ? ` ${sanitizeOneLine(report.sdk.latestVersion)}` : '';
+    actions.push({
+      label: 'Apply guided SDK upgrade',
+      value: 'apply',
+      hint: report.sdk.status === 'no-sdk'
+        ? `Install ${targetPkg}${targetVer}, migrate call sites, run local tests, and run payment review`
+        : `Upgrade ${targetPkg} to${targetVer || ' latest'}, update affected call sites, run local tests, and run payment review`,
+    });
+  }
+  if (missingFeatureItems.length > 0) {
+    const sample = missingFeatureItems.slice(0, 3).map((item) => item.capability).join(', ');
+    actions.push({
+      label: 'Add a missing feature (`wizard add`)',
+      value: 'add-feature',
+      hint: `Hand off directly to wizard add (${sample}${missingFeatureItems.length > 3 ? ', …' : ''})`,
+    });
+  }
+  actions.push({
+    label: 'Done (leave repository unchanged)',
+    value: 'done',
+    hint: 'Exit without creating or modifying any files',
+  });
+
+  for (;;) {
+    const action = await io.choose<UpgradeAction>('What would you like to do next?', actions, 0);
+    io.say();
+    if (action === 'done') {
+      io.say('Done. No files were created or modified.');
+      return 0;
+    }
+    if (!action) {
+      io.say("Cancelled. I haven't saved or changed anything.");
+      return 130;
+    }
+    if (action === 'add-feature') {
+      const picked = await io.choose<AddCapability | 'back'>(
+        'Which missing feature do you want to add with `wizard add`?',
+        [
+          ...missingFeatureItems.map((item) => ({
+            label: `${ADD_CAPABILITY_SPECS[item.capability].label} (${item.capability})`,
+            value: item.capability as AddCapability | 'back',
+            hint: sanitizeOneLine(item.relevance),
+          })),
+          { label: 'Back', value: 'back' as const },
+        ],
+        0,
+      );
+      io.say();
+      if (picked === 'back') continue;
+      if (!picked) {
+        io.say("Cancelled. I haven't saved or changed anything.");
+        return 130;
+      }
+      return start('add', {
+        ...opts,
+        explicitDir: true,
+        exclude,
+        addCapability: picked,
+        commandArgs: ['add', picked],
+      });
+    }
+    return applyGuidedUpgrade(opts, facts, exclude, report, pre.context);
+  }
+}
+
+export async function upgrade(opts: JourneyOptions): Promise<number> {
+  active.settled = null;
+  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? ['upgrade']);
+  if (typeof target === 'number') return target;
+  opts = target;
+  const facts = discover(opts.repo, opts.exclude);
+  if (!hasExistingStraddle(facts)) {
+    opts.io.say('No existing Straddle integration was detected in this repository (no Straddle SDK declared in manifests and no active Straddle SDK or HTTP API usage found in non-test source files).');
+    opts.io.say('Run `wizard` for greenfield onboarding, or run `wizard upgrade` inside a repository that already uses Straddle.');
+    return 1;
+  }
+  return runUpgradeFlow(opts, { facts, exclude: opts.exclude });
 }
 
 // For `wizard status`: the saved program as the status line shows it, from the files and recorded events, and the

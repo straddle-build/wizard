@@ -11,7 +11,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { parseArgs } from 'node:util';
 import { STEP_FILES, appendEvents, sweepTranscriptMarkers, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
-import { ADD_CONTRACT_FILES, SKILL_ARTIFACTS } from './programs.ts';
+import { ADD_CONTRACT_FILES, SKILL_ARTIFACTS, UPGRADE_REPORT } from './programs.ts';
 
 const STEP_FILE = /[\\/]skills[\\/]([a-z0-9][a-z0-9-]*)[\\/]steps[\\/](\d{2}-[a-z0-9-]+)\.md$/;
 const EDIT_TOOLS: Record<string, true> = { Edit: true, Write: true, MultiEdit: true, NotebookEdit: true };
@@ -107,7 +107,11 @@ if (hookEvent === 'SessionStart') {
     const protectedFile = target.kind !== 'outside' && protectedFiles.find((file) =>
       relative(file, target.rel) === '' || (target.kind === 'inside' && target.lexicalRel !== null && relative(file, target.lexicalRel) === ''));
     if (protectedFile) {
-      deny(`Keep ${protectedFile} unchanged during wizard add. Write additive work to ${ADD_CONTRACT_FILES.join(', ')} instead.`, protectedFile);
+      const protectsAdditive = ADD_CONTRACT_FILES.some((file) => protectedFiles.includes(file));
+      const reason = protectsAdditive || gate.includes(UPGRADE_REPORT)
+        ? `Keep ${protectedFile} unchanged during wizard upgrade. Write upgrade notes to ${UPGRADE_REPORT} instead.`
+        : `Keep ${protectedFile} unchanged during wizard add. Write additive work to ${ADD_CONTRACT_FILES.join(', ')} instead.`;
+      deny(reason, protectedFile);
     } else if (target.kind === 'symlink-escape') {
       deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`, target.rel);
     } else if (target.kind === 'outside' || (SKILL_ARTIFACTS as readonly string[]).includes(target.rel) || gate.some((file) => lstatSync(join(repo, file), { throwIfNoEntry: false })?.isFile())) {

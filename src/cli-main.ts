@@ -13,7 +13,7 @@ import {
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
-import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
@@ -24,6 +24,7 @@ import { generatePrSummary } from './summary.ts';
 import { sanitize } from './tui.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
+import { runUpgradeAudit } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 const USAGE = `Straddle Wizard ${WIZARD_VERSION}
@@ -35,6 +36,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard setup | plan | integrate | test
   wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
   wizard add [capability]      Add one Straddle capability to an existing integration (plan approval, Sandbox test, payment review)
+  wizard upgrade [--json]      Check installed SDK and changelog gaps, apply a guided SDK upgrade, or add missing features
   wizard get-started | migrate | go-live
   wizard audit [area] [--fix]  Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
@@ -61,7 +63,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, review, and summary`;
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, review, summary, and upgrade`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -397,6 +399,12 @@ async function runAdd(capability?: string): Promise<number> {
   return journey((opts) => start('add', opts), { commandArgs: ['add'] });
 }
 
+async function runUpgradeJson(): Promise<number> {
+  const report = await runUpgradeAudit({ repo, exclude, env, bundlePath });
+  say(JSON.stringify(report, null, 2));
+  return 0;
+}
+
 async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
@@ -534,10 +542,12 @@ async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
   if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
+  if (command === 'upgrade' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
   const isReview = command === 'review' && sub === undefined;
   const isDoctor = command === 'doctor' && sub === undefined;
+  const isUpgrade = command === 'upgrade' && sub === undefined;
   const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
   const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
@@ -550,9 +560,10 @@ async function main(): Promise<number> {
     || isMcpTutorial
     || (command === 'skill' && sub === 'list')
     || (command === 'summary' && sub === undefined)
-    || isReview;
+    || isReview
+    || isUpgrade;
   if (values.json && !supportsJson) {
-    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard review`, and `wizard summary`.');
+    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard review`, `wizard summary`, and `wizard upgrade`.');
   }
   if (isDoctor) {
     rejectOptions('wizard doctor', [
@@ -579,6 +590,17 @@ async function main(): Promise<number> {
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (command === 'audit') return runAudit(sub);
   if (command === 'add') return runAdd(sub);
+  if (isUpgrade) {
+    if (values.json) {
+      rejectOptions('wizard upgrade --json', [
+        ['--client', values.client !== undefined],
+        ['--mode', values.mode !== undefined],
+        ['--yes', Boolean(values.yes)],
+      ]);
+      return runUpgradeJson();
+    }
+    return journey(upgrade, { commandArgs: ['upgrade'] });
+  }
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
   if (command === 'review' && sub === undefined) return review();

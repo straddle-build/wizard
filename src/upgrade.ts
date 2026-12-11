@@ -4,21 +4,18 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { ADD_CAPABILITIES, detectedAddCapabilities, isAddCapability, type AddCapability } from './add.ts';
 import { loadCachedRelease, loadLocalBundle, type Bundle } from './bundle.ts';
 import { discover, globPattern, isStraddleSdkVersion, openRegular, type RepoFacts, type StraddleNotification } from './discovery.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
+import { ADD_CONTRACT_FILES, CONTRACT_FILES, UPGRADE_REPORT } from './programs.ts';
 import { card, paint, sanitize, type Look } from './tui.ts';
 import { WIZARD_VERSION } from './version.ts';
 
-export const UPGRADE_REPORT_FILE = 'straddle-upgrade-report.md';
-
-export const UPGRADE_ADD_CAPABILITIES = [
-  'charges', 'payouts', 'bridge', 'paykeys', 'embed', 'webhooks', 'returns',
-] as const;
-
-// Type-compatible with AddCapability in src/add.ts (replaced with an import in Wave 2).
-export type UpgradeAddCapability = (typeof UPGRADE_ADD_CAPABILITIES)[number];
+export const UPGRADE_REPORT_FILE = UPGRADE_REPORT;
+export const UPGRADE_ADD_CAPABILITIES = ADD_CAPABILITIES;
+export type UpgradeAddCapability = AddCapability;
 export type UpgradeDataSource = 'live' | 'cache' | 'bundle' | 'bundled-fallback';
 export type UpgradeSdkStatus =
   | 'up-to-date' | 'patch-available' | 'minor-available' | 'major-available' | 'unknown-installed' | 'no-sdk';
@@ -284,10 +281,6 @@ function isValidHttpUrl(raw: string): boolean {
     const u = new URL(raw);
     return u.protocol === 'https:' || u.protocol === 'http:';
   } catch { return false; }
-}
-
-function isUpgradeAddCapability(value: unknown): value is UpgradeAddCapability {
-  return typeof value === 'string' && (UPGRADE_ADD_CAPABILITIES as readonly string[]).includes(value);
 }
 
 export function upgradeCachePath(env: NodeJS.ProcessEnv): string {
@@ -836,7 +829,7 @@ function validateChangelogItem(raw: unknown): UpgradeChangelogItem | null {
     title: cleanText(title, 160),
     summary: cleanText(summary, 320),
     kind,
-    capabilities: Array.isArray(caps) ? caps.filter(isUpgradeAddCapability) : [],
+    capabilities: Array.isArray(caps) ? caps.filter(isAddCapability) : [],
     url: url && isValidHttpUrl(url) ? url : null,
   };
 }
@@ -1065,15 +1058,6 @@ const BUNDLED_SDK_RELEASE_FALLBACK: UpgradeSdkReleaseNote = {
   features: [],
 };
 
-function detectCapabilities(facts: RepoFacts): UpgradeAddCapability[] {
-  const detected = new Set<UpgradeAddCapability>();
-  for (const cap of (facts.straddleUsage?.capabilities ?? []) as readonly string[]) {
-    if (isUpgradeAddCapability(cap)) detected.add(cap);
-  }
-  if (facts.straddleUsage?.notifications.includes('webhook')) detected.add('webhooks');
-  return UPGRADE_ADD_CAPABILITIES.filter((cap) => detected.has(cap));
-}
-
 export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<UpgradeReport> {
   const repo = resolve(opts.repo);
   const exclude = opts.exclude ?? [];
@@ -1086,7 +1070,7 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   const { entry: sdkEntry, legacyPackage } = resolveSdkForFacts(facts);
   const hasSdk = facts.straddleSdk !== null;
   const installed = resolveInstalledSdkVersion(repo, facts.straddleSdk, sdkEntry, exclude);
-  const detectedCapabilities = detectCapabilities(facts);
+  const detectedCapabilities = detectedAddCapabilities(facts.straddleUsage);
   const detectedNotifications = [...(facts.straddleUsage?.notifications ?? [])];
   const directApi = facts.straddleUsage?.directApi ?? false;
 
@@ -2027,14 +2011,7 @@ export function writeUpgradeReport(
   }
 }
 
-const PRESERVED_REPORTS = [
-  'straddle-integration-plan.md',
-  'straddle-integration-report.md',
-  'straddle-test-evidence.md',
-  'straddle-add-plan.md',
-  'straddle-add-report.md',
-  'straddle-add-test-evidence.md',
-] as const;
+const PRESERVED_REPORTS = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES] as const;
 
 export function buildUpgradePrompt(report: UpgradeReport, hasPostReview: boolean): string {
   const sdk = report.sdk;
