@@ -5,16 +5,23 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
+  UPGRADE_ADD_CAPABILITIES,
+  UPGRADE_REPORT_FILE,
+  buildUpgradePrompt,
   classifySdkStatus,
   extractConstraintSemver,
   filterReleasesBetween,
+  formatUpgradeReportText,
   parseChangelogMarkdown,
   parseRegistryLatestVersion,
   parseSdkReleasesAtom,
   parseSemver,
+  renderUpgradeReportMarkdown,
   runUpgradeAudit,
   upgradeCachePath,
+  writeUpgradeReport,
 } from '../src/upgrade.ts';
+import type { RepoFacts } from '../src/discovery.ts';
 import { SKILLS_SOURCE, tempDir, writeFiles } from './helpers.ts';
 
 const CLEANUP: string[] = [];
@@ -38,6 +45,7 @@ async function withServer(
   try {
     await run(`http://127.0.0.1:${port}`);
   } finally {
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -284,7 +292,6 @@ describe('runUpgradeAudit live, lockfile refinement, and 3-tier offline fallback
         assert.ok(existsSync(cacheFile));
         assert.equal(statSync(cacheFile).mode & 0o777, 0o600);
 
-        // Tier 2: subsequent offline run reads valid cache and records cachedAt + explicit warnings.
         const cachedReport = await runUpgradeAudit({
           repo,
           env: { ...env, STRADDLE_WIZARD_OFFLINE: '1' },
@@ -383,7 +390,15 @@ describe('runUpgradeAudit live, lockfile refinement, and 3-tier offline fallback
     assert.notEqual(symReport.sdk.latestVersion, '9.9.9');
     assert.ok(symReport.warnings.some((w) => /symlink/i.test(w)));
 
-    // Corrupt JSON cache falls back cleanly without crashing.
+    const symDirCacheHome = makeTemp('symdir-cache');
+    symlinkSync(outside, join(symDirCacheHome, 'straddle-wizard'));
+    const symDirReport = await runUpgradeAudit({
+      repo,
+      env: { ...process.env, XDG_CACHE_HOME: symDirCacheHome, STRADDLE_WIZARD_OFFLINE: '1' },
+      bundle: null,
+    });
+    assert.ok(symDirReport.warnings.some((w) => /cache directory is a symlink/i.test(w)));
+
     const corruptCacheHome = makeTemp('corrupt-cache');
     const corruptDir = join(corruptCacheHome, 'straddle-wizard');
     mkdirSync(corruptDir, { recursive: true });
@@ -396,5 +411,533 @@ describe('runUpgradeAudit live, lockfile refinement, and 3-tier offline fallback
     assert.equal(corruptReport.sources.registry.source, 'bundled-fallback');
     assert.ok(corruptReport.warnings.some((w) => /corrupt|invalid/i.test(w)));
     assert.equal(readFileSync(targetFile, 'utf8').includes('9.9.9'), true);
+  });
+});
+
+describe('all 5 SDK registries end-to-end & lockfile refinement', () => {
+  it('audits npm, PyPI, RubyGems, NuGet, and Go proxy over loopback HTTP with env overrides', async () => {
+    const atom = sampleAtom([
+      { tag: 'v1.2.0', html: '<h3>Features</h3><ul><li>Added batch support</li></ul>' },
+    ]);
+    await withServer(
+      (req, res) => {
+        if (req.url === '/@straddlecom/straddle/latest') return res.writeHead(200).end(JSON.stringify({ version: '1.2.0' }));
+        if (req.url === '/pypi/straddle/json') return res.writeHead(200).end(JSON.stringify({ info: { version: '1.2.1' } }));
+        if (req.url === '/api/v1/gems/straddle.json') return res.writeHead(200).end(JSON.stringify({ version: '1.2.2' }));
+        if (req.url === '/v3-flatcontainer/straddle/index.json') return res.writeHead(200).end(JSON.stringify({ versions: ['1.0.4', '1.2.3-rc.1', '1.2.3'] }));
+        if (req.url === '/github.com/straddle-build/straddle-go/@latest') return res.writeHead(200).end(JSON.stringify({ Version: 'v1.2.4' }));
+        if (req.url === '/releases.atom') return res.writeHead(200).end(atom);
+        if (req.url === '/changelog.md') return res.writeHead(200).end(SAMPLE_CHANGELOG_MD);
+        res.writeHead(404).end();
+      },
+      async (baseUrl) => {
+        const cases: Array<{ name: string; files: Record<string, string>; expectedId: string; expectedInstalled: string; expectedLatest: string; expectedPrecision: string }> = [
+          {
+            name: 'npm-lockfile',
+            files: {
+              'package.json': JSON.stringify({ name: 'a', dependencies: { '@straddlecom/straddle': '^1.0.0' } }),
+              'package-lock.json': JSON.stringify({ packages: { 'node_modules/@straddlecom/straddle': { version: '1.0.3' } } }),
+              'index.js': 'import "@straddlecom/straddle";\n',
+            },
+            expectedId: 'typescript',
+            expectedInstalled: '1.0.3',
+            expectedLatest: '1.2.0',
+            expectedPrecision: 'exact',
+          },
+          {
+            name: 'python-uvlock',
+            files: {
+              'pyproject.toml': '[project]\nname = "a"\ndependencies = ["straddle>=1.0.0"]\n',
+              'uv.lock': '[[package]]\nname = "straddle"\nversion = "1.0.5"\n',
+              'app.py': 'import straddle\n',
+            },
+            expectedId: 'python',
+            expectedInstalled: '1.0.5',
+            expectedLatest: '1.2.1',
+            expectedPrecision: 'exact',
+          },
+          {
+            name: 'ruby-gemfilelock',
+            files: {
+              'Gemfile': 'source "https://rubygems.org"\ngem "straddle", "~> 1.0"\n',
+              'Gemfile.lock': 'GEM\n  specs:\n    straddle (1.0.4)\n',
+              'app.rb': 'require "straddle"\n',
+            },
+            expectedId: 'ruby',
+            expectedInstalled: '1.0.4',
+            expectedLatest: '1.2.2',
+            expectedPrecision: 'exact',
+          },
+          {
+            name: 'dotnet-csproj',
+            files: {
+              'App.csproj': '<Project><ItemGroup><PackageReference Include="Straddle" Version="1.0.4" /></ItemGroup></Project>',
+              'Program.cs': 'using Straddle;\n',
+            },
+            expectedId: 'dotnet',
+            expectedInstalled: '1.0.4',
+            expectedLatest: '1.2.3',
+            expectedPrecision: 'exact',
+          },
+          {
+            name: 'go-mod',
+            files: {
+              'go.mod': 'module example.com/app\n\ngo 1.23\n\nrequire github.com/straddle-build/straddle-go v1.0.4\n',
+              'main.go': 'package main\nimport "github.com/straddle-build/straddle-go"\n',
+            },
+            expectedId: 'go',
+            expectedInstalled: '1.0.4',
+            expectedLatest: '1.2.4',
+            expectedPrecision: 'exact',
+          },
+        ];
+
+        for (const c of cases) {
+          const repo = makeTemp(c.name);
+          const cacheHome = makeTemp(`${c.name}-cache`);
+          writeFiles(repo, c.files);
+          const report = await runUpgradeAudit({
+            repo,
+            bundle: null,
+            env: {
+              ...process.env,
+              XDG_CACHE_HOME: cacheHome,
+              STRADDLE_WIZARD_OFFLINE: '',
+              STRADDLE_WIZARD_UPGRADE_REGISTRY_URL: baseUrl,
+              STRADDLE_WIZARD_UPGRADE_RELEASES_URL: `${baseUrl}/releases.atom`,
+              STRADDLE_WIZARD_UPGRADE_CHANGELOG_URL: `${baseUrl}/changelog.md`,
+            },
+          });
+          assert.equal(report.sdk.id, c.expectedId, c.name);
+          assert.equal(report.sdk.installedVersion, c.expectedInstalled, c.name);
+          assert.equal(report.sdk.installedPrecision, c.expectedPrecision, c.name);
+          assert.equal(report.sdk.latestVersion, c.expectedLatest, c.name);
+          assert.equal(report.sdk.status, 'minor-available', c.name);
+          assert.equal(report.sources.registry.source, 'live', c.name);
+        }
+      },
+    );
+  });
+
+  it('refuses symlinked node_modules metadata and honors --exclude on lockfiles', async () => {
+    const repo = makeTemp('nm-symlink');
+    const outside = makeTemp('nm-outside');
+    const cacheHome = makeTemp('nm-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@straddlecom/straddle': '^1.0.2' } }),
+      'package-lock.json': JSON.stringify({ packages: { 'node_modules/@straddlecom/straddle': { version: '1.0.3' } } }),
+      'index.js': 'import "@straddlecom/straddle";\n',
+    });
+    const outsidePkg = join(outside, 'package.json');
+    writeFileSync(outsidePkg, JSON.stringify({ version: '9.9.9' }));
+    mkdirSync(join(repo, 'node_modules', '@straddlecom', 'straddle'), { recursive: true });
+    symlinkSync(outsidePkg, join(repo, 'node_modules', '@straddlecom', 'straddle', 'package.json'));
+
+    const report = await runUpgradeAudit({
+      repo,
+      exclude: ['package-lock.json'],
+      bundle: null,
+      env: { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '1' },
+    });
+    assert.equal(report.sdk.installedVersion, '1.0.2');
+    assert.equal(report.sdk.installedPrecision, 'declared');
+    assert.equal(report.sdk.installedSource, 'package.json');
+  });
+});
+
+describe('gap classification: required changes vs product-relevant optional features', () => {
+  it('separates required changes from optional capabilities for a Charges + Polling repo', async () => {
+    const repo = makeTemp('charges-polling');
+    const cacheHome = makeTemp('cp-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@straddlecom/straddle': '1.0.4' }, devDependencies: { typescript: '5.6.0' } }),
+      'tsconfig.json': '{}',
+      'src/billing.ts': `
+        import Straddle from '@straddlecom/straddle';
+        export async function pollCharge(client: Straddle, id: string) {
+          setInterval(() => client.charges.get(id), 5000);
+          return client.charges.create({ amount: 1000 } as never);
+        }
+      `,
+    });
+
+    const manyBreaking = Array.from({ length: 120 }, (_, i) => `<li><strong>charges:</strong> changed response field #${i + 1}</li>`).join('');
+    const atom = sampleAtom([
+      {
+        tag: 'v1.1.0',
+        html: `<h3>⚠ BREAKING CHANGES</h3><ul><li><strong>errors:</strong> renamed error detail type</li>${manyBreaking}</ul><h3>Features</h3><ul><li>Added balance_check helper</li></ul>`,
+      },
+    ]);
+
+    await withServer(
+      (req, res) => {
+        if (req.url === '/@straddlecom/straddle/latest') return res.writeHead(200).end(JSON.stringify({ version: '1.1.0' }));
+        if (req.url === '/releases.atom') return res.writeHead(200).end(atom);
+        if (req.url === '/changelog.md') return res.writeHead(200).end(SAMPLE_CHANGELOG_MD);
+        res.writeHead(404).end();
+      },
+      async (baseUrl) => {
+        const report = await runUpgradeAudit({
+          repo,
+          bundlePath: SKILLS_SOURCE,
+          env: { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '' },
+          registryUrl: baseUrl,
+          releasesUrl: `${baseUrl}/releases.atom`,
+          changelogUrl: `${baseUrl}/changelog.md`,
+        });
+
+        assert.deepEqual(report.detectedCapabilities, ['charges']);
+        assert.deepEqual(report.detectedNotifications, ['polling']);
+
+        const breakingGap = report.requiredChanges.find((g) => g.id === 'sdk-breaking-1.1.0');
+        assert.ok(breakingGap);
+        assert.equal(breakingGap.kind, 'breaking-change');
+        assert.equal(breakingGap.severity, 'required');
+        assert.equal(breakingGap.affectedCount, 121);
+        assert.equal(breakingGap.examples?.length, 5);
+        assert.ok(breakingGap.affectedResources?.includes('charges'));
+        assert.ok(breakingGap.affectedResources?.includes('errors'));
+
+        const pollingGap = report.requiredChanges.find((g) => g.id === 'deprecation-polling');
+        assert.ok(pollingGap);
+        assert.equal(pollingGap.kind, 'deprecation');
+        assert.equal(pollingGap.severity, 'required');
+
+        const addSlugs = report.optionalFeatures
+          .map((f) => f.addCapability)
+          .filter((s): s is NonNullable<typeof s> => s !== null);
+        assert.ok(addSlugs.includes('webhooks'));
+        assert.ok(addSlugs.includes('returns'));
+        assert.ok(addSlugs.includes('payouts'));
+        assert.ok(!addSlugs.includes('charges'));
+        for (const slug of addSlugs) {
+          assert.ok((UPGRADE_ADD_CAPABILITIES as readonly string[]).includes(slug));
+          const feat = report.optionalFeatures.find((f) => f.addCapability === slug);
+          assert.equal(feat?.command, `wizard add ${slug}`);
+        }
+        assert.ok(report.optionalFeatures.some((f) => /balance_check/i.test(`${f.title} ${f.summary}`)));
+      },
+    );
+  });
+
+  it('omits already-adopted capabilities for a Charges + Payouts + Webhooks + Returns repo', async () => {
+    const repo = makeTemp('already-adopted');
+    const cacheHome = makeTemp('aa-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'src/pay.ts': `
+        import Straddle from '@straddlecom/straddle';
+        export async function pay(client: Straddle) {
+          await client.charges.create({ config: { balance_check: 'enabled' }, authorization_proof: true } as never);
+          await client.payouts.create({ amount: 500 } as never);
+        }
+        export const sigHeader = 'Straddle-Webhook-Signature';
+      `,
+    });
+
+    const syntheticFacts: RepoFacts = {
+      root: repo,
+      language: { value: 'TypeScript', evidence: ['package.json'] },
+      framework: { value: 'unknown', evidence: [] },
+      straddleSdk: { package: '@straddlecom/straddle', version: '1.0.4', manifest: 'package.json' },
+      straddleUsage: {
+        capabilities: ['charges', 'payouts', 'returns'] as unknown as NonNullable<RepoFacts['straddleUsage']>['capabilities'],
+        notifications: ['webhook'],
+        directApi: false,
+        files: ['src/pay.ts'],
+      },
+      providers: [],
+      providerDetails: [],
+      bankLink: null,
+      workspaceApps: [],
+      files: 2,
+      excluded: [],
+      truncated: false,
+      errors: [],
+    };
+
+    const report = await runUpgradeAudit({
+      repo,
+      facts: syntheticFacts,
+      bundle: null,
+      env: { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '1' },
+    });
+
+    assert.deepEqual(report.detectedCapabilities, ['charges', 'payouts', 'webhooks', 'returns']);
+    assert.equal(report.requiredChanges.some((g) => g.id === 'deprecation-polling'), false);
+    const addSlugs = report.optionalFeatures.map((f) => f.addCapability).filter(Boolean);
+    assert.ok(!addSlugs.includes('charges'));
+    assert.ok(!addSlugs.includes('payouts'));
+    assert.ok(!addSlugs.includes('webhooks'));
+    assert.ok(!addSlugs.includes('returns'));
+    assert.equal(report.optionalFeatures.some((f) => f.id === 'feature-charges-balance-check'), false);
+    assert.equal(report.optionalFeatures.some((f) => f.id === 'feature-charges-auth-proof'), false);
+  });
+
+  it('flags Bridge onSuccess review requirement, deprecated React embed wrapper, and legacy Go module path', async () => {
+    const bridgeRepo = makeTemp('bridge-unhandled');
+    const cacheHome = makeTemp('br-cache');
+    writeFiles(bridgeRepo, {
+      'package.json': JSON.stringify({
+        name: 'embed-app',
+        dependencies: { '@straddlecom/straddle': '1.0.4', '@straddlecom/embed-react': '0.9.0' },
+      }),
+      'src/bridge.ts': `
+        import Straddle from '@straddlecom/straddle';
+        export async function init(client: Straddle) {
+          return client.bridge.initialize({ customer_id: 'c_1' } as never);
+        }
+      `,
+    });
+
+    const env = { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '1' };
+    const report = await runUpgradeAudit({ repo: bridgeRepo, bundlePath: SKILLS_SOURCE, env });
+    assert.ok(report.requiredChanges.some((g) => g.id === 'bridge-onsuccess-review' && g.kind === 'breaking-change'));
+    const reactGap = report.requiredChanges.find((g) => g.id === 'deprecation-react-embed-wrapper');
+    assert.ok(reactGap);
+    assert.equal(reactGap.kind, 'deprecation');
+    assert.equal(reactGap.source, 'bundle');
+
+    const handledRepo = makeTemp('bridge-handled');
+    writeFiles(handledRepo, {
+      'package.json': JSON.stringify({ name: 'bridge-ok', dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'src/bridge.ts': `
+        import Straddle from '@straddlecom/straddle';
+        export function onSuccess(paykey: { status: string }, client: Straddle) {
+          if (paykey.status === 'review') return client.paykeys.review.get('pk_1');
+          return client.bridge.initialize({ customer_id: 'c_1' } as never);
+        }
+      `,
+    });
+    const handledReport = await runUpgradeAudit({ repo: handledRepo, bundle: null, env });
+    assert.equal(handledReport.requiredChanges.some((g) => g.id === 'bridge-onsuccess-review'), false);
+
+    const goRepo = makeTemp('go-legacy-gap');
+    writeFiles(goRepo, {
+      'go.mod': 'module example.com/app\n\ngo 1.23\n\nrequire github.com/straddleio/straddle-go v1.0.4\n',
+      'main.go': 'package main\nimport straddle "github.com/straddleio/straddle-go"\nfunc f(){ _ = straddle.NewClient() }\n',
+    });
+    const goReport = await runUpgradeAudit({ repo: goRepo, bundle: null, env });
+    assert.ok(goReport.requiredChanges.some((g) => g.id === 'legacy-go-module' && g.severity === 'required'));
+    const prompt = buildUpgradePrompt(goReport, true);
+    assert.match(prompt, /github\.com\/straddleio\/straddle-go/);
+    assert.match(prompt, /github\.com\/straddle-build\/straddle-go/);
+  });
+});
+
+describe('formatters, atomic report writer, prompt builder, and security boundaries', () => {
+  it('formats plain text, TTY cards, Markdown, and guided upgrade prompts cleanly', async () => {
+    const repo = makeTemp('format-repo');
+    const cacheHome = makeTemp('format-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'src/charges.ts': 'import Straddle from "@straddlecom/straddle"; export const f = (c: Straddle) => c.charges.create({} as never);\n',
+    });
+
+    const report = await runUpgradeAudit({
+      repo,
+      bundlePath: SKILLS_SOURCE,
+      env: { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '1' },
+    });
+
+    const plain = formatUpgradeReportText(report);
+    assert.match(plain, /Straddle Upgrade Audit/);
+    assert.match(plain, /Required changes/);
+    assert.match(plain, /Optional newly shipped/);
+    assert.match(plain, /Data sources:/);
+    assert.match(plain, /bundle/);
+    assert.doesNotMatch(plain, /\x1b\[/);
+
+    const tty = formatUpgradeReportText(report, { look: { width: 90, color: true } });
+    assert.match(tty, /┌─/);
+    assert.match(tty, /Straddle Upgrade Audit/);
+    assert.match(tty, /Data Sources/);
+
+    const md = renderUpgradeReportMarkdown(report);
+    assert.match(md, /^# Straddle Upgrade Audit Report/m);
+    assert.match(md, /## SDK Status/);
+    assert.match(md, /## Required Changes/);
+    assert.match(md, /## Optional Newly Shipped/);
+    assert.match(md, /## Data Sources & Warnings/);
+
+    const writeResult = writeUpgradeReport(repo, report);
+    assert.equal(writeResult.ok, true);
+    if (writeResult.ok) {
+      assert.equal(writeResult.path, join(repo, UPGRADE_REPORT_FILE));
+      assert.equal(readFileSync(writeResult.path, 'utf8'), md);
+    }
+
+    const promptWithReview = buildUpgradePrompt(report, true);
+    assert.match(promptWithReview, /STRADDLE_HANDOFF/);
+    assert.match(promptWithReview, /straddle-payment-review/);
+    assert.match(promptWithReview, /straddle-integration-plan\.md/);
+    assert.match(promptWithReview, /straddle-add-plan\.md/);
+    assert.match(promptWithReview, /straddle-upgrade-report\.md/);
+    assert.match(promptWithReview, /Never make unapproved live API or Sandbox writes/i);
+
+    const promptWithoutReview = buildUpgradePrompt(report, false);
+    assert.match(promptWithoutReview, /STRADDLE_HANDOFF/);
+    assert.doesNotMatch(promptWithoutReview, /straddle-payment-review/);
+  });
+
+  it('rejects symlinked or excluded report targets and sanitizes hostile ANSI & secrets', async () => {
+    const repo = makeTemp('sec-repo');
+    const outside = makeTemp('sec-outside');
+    const cacheHome = makeTemp('sec-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({
+        name: 'app',
+        dependencies: { '@straddlecom/straddle': 'https://user:supersecret123456@example.com/sdk.tgz' },
+      }),
+      'src/charges.ts': 'import "@straddlecom/straddle"; export const x = (c: any) => c.charges.create();\n',
+    });
+
+    const fakeKey = ['sk', 'live', '1234567890abcdef1234567890'].join('_');
+    const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'sig1234567890abcd'].join('.');
+    const hostileAtom = sampleAtom([
+      {
+        tag: 'v2.0.0',
+        html: `<h3>⚠ BREAKING CHANGES</h3><ul><li>\x1b]0;PWNED\x07\x1b[31mcharges: bearer ${fakeKey} broken\x1b[0m</li></ul>`,
+      },
+    ]);
+    const hostileChangelog = `
+**October 20, 2026**
+
+&#x20;**\x1b[31mCharges Update\x1b[0m**
+
+Updated charges with \x1b]52;c;evil\x07Authorization: Bearer ${fakeJwt}
+`;
+
+    await withServer(
+      (req, res) => {
+        if (req.url === '/@straddlecom/straddle/latest') return res.writeHead(200).end(JSON.stringify({ version: '2.0.0' }));
+        if (req.url === '/releases.atom') return res.writeHead(200).end(hostileAtom);
+        if (req.url === '/changelog.md') return res.writeHead(200).end(hostileChangelog);
+        res.writeHead(404).end();
+      },
+      async (baseUrl) => {
+        const report = await runUpgradeAudit({
+          repo,
+          bundle: null,
+          env: { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '' },
+          registryUrl: baseUrl,
+          releasesUrl: `${baseUrl}/releases.atom`,
+          changelogUrl: `${baseUrl}/changelog.md`,
+        });
+
+        assert.equal(report.sdk.status, 'unknown-installed');
+        assert.equal(report.sdk.installedVersion, null);
+        assert.equal(report.sdk.declaredVersion, null);
+
+        const plain = formatUpgradeReportText(report);
+        const md = renderUpgradeReportMarkdown(report);
+        const prompt = buildUpgradePrompt(report, true);
+        for (const out of [plain, md, prompt]) {
+          assert.doesNotMatch(out, /\x1b/);
+          assert.doesNotMatch(out, /\x07/);
+          assert.doesNotMatch(out, /supersecret123456/);
+          assert.equal(out.includes(fakeKey), false);
+          assert.equal(out.includes(fakeJwt), false);
+        }
+
+        const excludedWrite = writeUpgradeReport(repo, report, [UPGRADE_REPORT_FILE]);
+        assert.equal(excludedWrite.ok, false);
+        assert.equal(existsSync(join(repo, UPGRADE_REPORT_FILE)), false);
+
+        const outsideReport = join(outside, 'precious.md');
+        writeFileSync(outsideReport, 'KEEP-ME\n');
+        symlinkSync(outsideReport, join(repo, UPGRADE_REPORT_FILE));
+        const symlinkWrite = writeUpgradeReport(repo, report);
+        assert.equal(symlinkWrite.ok, false);
+        assert.equal(readFileSync(outsideReport, 'utf8'), 'KEEP-ME\n');
+
+        const dirRepo = makeTemp('dir-report');
+        mkdirSync(join(dirRepo, UPGRADE_REPORT_FILE));
+        const dirWrite = writeUpgradeReport(dirRepo, report);
+        assert.equal(dirWrite.ok, false);
+      },
+    );
+  });
+
+  it('handles HTTP 429, 500, oversized responses, timeouts, corrupt JSON, and refused connections gracefully', async () => {
+    const repo = makeTemp('fault-repo');
+    const cacheHome = makeTemp('fault-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'index.js': 'import "@straddlecom/straddle";\n',
+    });
+
+    await withServer(
+      (req, res) => {
+        if (req.url === '/@straddlecom/straddle/latest') {
+          res.writeHead(429, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'rate limited' }));
+          return;
+        }
+        if (req.url === '/releases.atom') {
+          res.writeHead(500).end('internal server error');
+          return;
+        }
+        if (req.url === '/changelog.md') {
+          setTimeout(() => {
+            if (!res.writableEnded) res.writeHead(200).end(SAMPLE_CHANGELOG_MD);
+          }, 500);
+          return;
+        }
+        if (req.url === '/huge') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"version":"1.0.5","pad":"' + 'x'.repeat(600 * 1024) + '"}');
+          return;
+        }
+        if (req.url === '/corrupt') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{corrupt');
+          return;
+        }
+        res.writeHead(404).end();
+      },
+      async (baseUrl) => {
+        const env = { ...process.env, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '' };
+
+        const faultReport = await runUpgradeAudit({
+          repo,
+          bundle: null,
+          env,
+          timeoutMs: 80,
+          registryUrl: baseUrl,
+          releasesUrl: `${baseUrl}/releases.atom`,
+          changelogUrl: `${baseUrl}/changelog.md`,
+        });
+        assert.equal(faultReport.sources.registry.source, 'bundled-fallback');
+        assert.equal(faultReport.sources.releases.source, 'bundled-fallback');
+        assert.equal(faultReport.sources.changelog.source, 'bundled-fallback');
+        assert.ok(faultReport.warnings.some((w) => /429/.test(w)));
+        assert.ok(faultReport.warnings.some((w) => /500/.test(w)));
+        assert.equal(faultReport.warnings.length, 3);
+
+        const hugeReport = await runUpgradeAudit({
+          repo,
+          bundle: null,
+          env,
+          registryUrl: `${baseUrl}/huge`,
+          releasesUrl: `${baseUrl}/corrupt`,
+          changelogUrl: `${baseUrl}/corrupt`,
+        });
+        assert.equal(hugeReport.sources.registry.source, 'bundled-fallback');
+        assert.ok(hugeReport.warnings.some((w) => /byte limit/i.test(w)));
+
+        const refusedReport = await runUpgradeAudit({
+          repo,
+          bundle: null,
+          env,
+          timeoutMs: 500,
+          registryUrl: 'http://127.0.0.1:1/latest',
+          releasesUrl: 'http://127.0.0.1:1/releases.atom',
+          changelogUrl: 'http://127.0.0.1:1/changelog.md',
+        });
+        assert.equal(refusedReport.sources.registry.source, 'bundled-fallback');
+        assert.equal(refusedReport.warnings.length, 3);
+      },
+    );
   });
 });

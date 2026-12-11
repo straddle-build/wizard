@@ -8,7 +8,7 @@ import { loadCachedRelease, loadLocalBundle, type Bundle } from './bundle.ts';
 import { discover, globPattern, isStraddleSdkVersion, openRegular, type RepoFacts, type StraddleNotification } from './discovery.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
-import { sanitize } from './tui.ts';
+import { card, paint, sanitize, type Look } from './tui.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 export const UPGRADE_REPORT_FILE = 'straddle-upgrade-report.md';
@@ -1218,8 +1218,51 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
     ? filterReleasesBetween(allReleases, installed.installedVersion, latestVersion)
     : allReleases.slice(0, 3);
 
-  // Slice 2 consumes changelogEntries and bundleMeta.deprecatedPaths for gap/feature classification.
-  void changelogEntries;
+  const sdkReport: UpgradeSdkReport = {
+    id: sdkEntry?.id ?? null,
+    language: sdkEntry?.language ?? facts.language.value,
+    packageName: facts.straddleSdk?.package ?? null,
+    recommendedPackage: sdkEntry?.packageName ?? null,
+    legacyPackage,
+    manifest: facts.straddleSdk?.manifest ?? null,
+    registry: sdkEntry?.registry ?? null,
+    installedVersion: installed.installedVersion,
+    declaredVersion: installed.declaredVersion,
+    installedPrecision: installed.precision,
+    installedSource: installed.source,
+    latestVersion,
+    status,
+    upgradeCommand: sdkEntry ? sdkEntry.upgradeCommand(latestVersion) : null,
+    releasesUrl: sdkEntry?.releasesPageUrl ?? null,
+    releasesBetween,
+  };
+
+  const sources: UpgradeSourcesReport = {
+    registry: registrySource,
+    releases: releasesSource,
+    changelog: changelogSource,
+  };
+
+  const signals = scanRepoUpgradeSignals(repo, facts, exclude);
+  const requiredChanges = buildRequiredChanges({
+    sdk: sdkReport,
+    detectedCapabilities,
+    detectedNotifications,
+    signals,
+    changelogEntries,
+    bundleMeta,
+    sources,
+  });
+  const optionalFeatures = buildOptionalFeatures({
+    sdk: sdkReport,
+    facts,
+    directApi,
+    detectedCapabilities,
+    detectedNotifications,
+    signals,
+    changelogEntries,
+    sources,
+  });
 
   const canApplyUpgrade =
     (hasSdk && (status === 'patch-available' || status === 'minor-available' || status === 'major-available' || legacyPackage))
@@ -1228,32 +1271,807 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   return {
     repo,
     checkedAt,
-    sdk: {
-      id: sdkEntry?.id ?? null,
-      language: sdkEntry?.language ?? facts.language.value,
-      packageName: facts.straddleSdk?.package ?? null,
-      recommendedPackage: sdkEntry?.packageName ?? null,
-      legacyPackage,
-      manifest: facts.straddleSdk?.manifest ?? null,
-      registry: sdkEntry?.registry ?? null,
-      installedVersion: installed.installedVersion,
-      declaredVersion: installed.declaredVersion,
-      installedPrecision: installed.precision,
-      installedSource: installed.source,
-      latestVersion,
-      status,
-      upgradeCommand: sdkEntry ? sdkEntry.upgradeCommand(latestVersion) : null,
-      releasesUrl: sdkEntry?.releasesPageUrl ?? null,
-      releasesBetween,
-    },
+    sdk: sdkReport,
     directApi,
     detectedCapabilities,
     detectedNotifications,
-    requiredChanges: [],
-    optionalFeatures: [],
-    sources: { registry: registrySource, releases: releasesSource, changelog: changelogSource },
+    requiredChanges,
+    optionalFeatures,
+    sources,
     warnings,
     canApplyUpgrade,
     recommendedTargetVersion: latestVersion,
   };
+}
+
+interface RepoUpgradeSignals {
+  deprecatedReactEmbed: boolean;
+  deprecatedWellKnownSkills: boolean;
+  bridgeHandlesReview: boolean;
+  usesBalanceCheck: boolean;
+  usesAuthProofUpload: boolean;
+  usesBridgeV2Element: boolean;
+  usesSelfServiceCapabilities: boolean;
+}
+
+const REACT_EMBED_PATTERN = /@straddle(?:com|io)\/(?:embed-react|straddle-react|react-embed)\b|\bStraddleEmbed\b|\bstraddle-embed-react\b/i;
+const WELL_KNOWN_SKILLS_PATTERN = /docs\.straddle\.com\/\.well-known\/skills\b/i;
+const BRIDGE_REVIEW_HANDLED_PATTERN = /\b(?:getPaykeyReview|setPaykeyVerificationDecision)\b|\bstatus\s*(?:===?|==|in)\s*[^;\n]{0,80}['"]review['"]|\bcase\s+['"]review['"]\s*:/i;
+const BALANCE_CHECK_PATTERN = /\bbalance_check\b/i;
+const AUTH_PROOF_PATTERN = /\b(?:authorization_proof|proof_of_authorization|uploadAuthorization)\b/i;
+const BRIDGE_V2_ELEMENT_PATTERN = /<straddle-bridge\b/i;
+const SELF_SERVICE_CAPABILITIES_PATTERN = /\/embed\/accounts\/[^'"`\s]+\/capabilities\b|\.embed\.accounts\.capabilities\b/i;
+
+function scanRepoUpgradeSignals(repo: string, facts: RepoFacts, exclude: readonly string[]): RepoUpgradeSignals {
+  const signals: RepoUpgradeSignals = {
+    deprecatedReactEmbed: false,
+    deprecatedWellKnownSkills: false,
+    bridgeHandlesReview: false,
+    usesBalanceCheck: false,
+    usesAuthProofUpload: false,
+    usesBridgeV2Element: false,
+    usesSelfServiceCapabilities: false,
+  };
+
+  const manifestFiles = new Set<string>(['package.json']);
+  if (facts.straddleSdk?.manifest) manifestFiles.add(facts.straddleSdk.manifest);
+  for (const rel of manifestFiles) {
+    const content = readRegularFileBounded(repo, rel, exclude, MAX_LOCAL_METADATA_BYTES);
+    if (!content) continue;
+    if (REACT_EMBED_PATTERN.test(content)) signals.deprecatedReactEmbed = true;
+    if (WELL_KNOWN_SKILLS_PATTERN.test(content)) signals.deprecatedWellKnownSkills = true;
+  }
+
+  const sourceFiles = facts.straddleUsage?.files ?? [];
+  for (const rel of sourceFiles) {
+    const content = readRegularFileBounded(repo, rel, exclude, MAX_LOCAL_METADATA_BYTES);
+    if (!content) continue;
+    if (REACT_EMBED_PATTERN.test(content)) signals.deprecatedReactEmbed = true;
+    if (WELL_KNOWN_SKILLS_PATTERN.test(content)) signals.deprecatedWellKnownSkills = true;
+    if (BRIDGE_REVIEW_HANDLED_PATTERN.test(content)) signals.bridgeHandlesReview = true;
+    if (BALANCE_CHECK_PATTERN.test(content)) signals.usesBalanceCheck = true;
+    if (AUTH_PROOF_PATTERN.test(content)) signals.usesAuthProofUpload = true;
+    if (BRIDGE_V2_ELEMENT_PATTERN.test(content)) signals.usesBridgeV2Element = true;
+    if (SELF_SERVICE_CAPABILITIES_PATTERN.test(content)) signals.usesSelfServiceCapabilities = true;
+  }
+
+  return signals;
+}
+
+function slugify(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'item';
+}
+
+function buildRequiredChanges(ctx: {
+  sdk: UpgradeSdkReport;
+  detectedCapabilities: readonly UpgradeAddCapability[];
+  detectedNotifications: readonly StraddleNotification[];
+  signals: RepoUpgradeSignals;
+  changelogEntries: readonly UpgradeChangelogItem[];
+  bundleMeta: BundleUpgradeMetadata | null;
+  sources: UpgradeSourcesReport;
+}): UpgradeGapItem[] {
+  const { sdk, detectedCapabilities, detectedNotifications, signals, changelogEntries, bundleMeta, sources } = ctx;
+  const items: UpgradeGapItem[] = [];
+  const capSet = new Set(detectedCapabilities);
+  let sawSdkBreaking = false;
+
+  for (const release of sdk.releasesBetween) {
+    if (release.breakingCount > 0) {
+      sawSdkBreaking = true;
+      const resourcePhrase = release.breakingResources.length
+        ? ` across ${release.breakingResources.join(', ')}`
+        : '';
+      const countWord = release.breakingCount === 1 ? 'breaking change' : 'breaking changes';
+      items.push({
+        id: `sdk-breaking-${release.version}`,
+        kind: 'breaking-change',
+        severity: 'required',
+        version: release.version,
+        title: `SDK v${release.version} breaking changes (${release.breakingCount} ${countWord})`,
+        summary: `Release v${release.version} introduces ${release.breakingCount} ${countWord}${resourcePhrase}. Review affected call sites and installed SDK types before upgrading.`,
+        action: `Upgrade ${sdk.recommendedPackage ?? sdk.packageName ?? 'the Straddle SDK'} to ${sdk.latestVersion ?? release.version}, inspect the installed SDK types and api.md, and update affected call sites.`,
+        source: sources.releases.source,
+        ...(release.url ?? sdk.releasesUrl ? { url: release.url ?? sdk.releasesUrl ?? undefined } : {}),
+        affectedCount: release.breakingCount,
+        affectedResources: release.breakingResources,
+        examples: release.breakingHighlights,
+      });
+    }
+
+    if (release.deprecations.length > 0) {
+      items.push({
+        id: `sdk-deprecation-${release.version}`,
+        kind: 'deprecation',
+        severity: 'recommended',
+        version: release.version,
+        title: `SDK v${release.version} deprecations (${release.deprecations.length})`,
+        summary: `Release v${release.version} deprecates ${release.deprecations.length} API or SDK surface item${release.deprecations.length === 1 ? '' : 's'}.`,
+        action: `Replace deprecated calls while upgrading to ${sdk.latestVersion ?? release.version}.`,
+        source: sources.releases.source,
+        ...(release.url ?? sdk.releasesUrl ? { url: release.url ?? sdk.releasesUrl ?? undefined } : {}),
+        examples: release.deprecations,
+      });
+    }
+  }
+
+  if (sdk.status === 'major-available' && !sawSdkBreaking && sdk.latestVersion) {
+    items.push({
+      id: `sdk-major-${sdk.latestVersion}`,
+      kind: 'breaking-change',
+      severity: 'required',
+      version: sdk.latestVersion,
+      title: `Major SDK upgrade available (${sdk.installedVersion ?? 'unknown'} -> ${sdk.latestVersion})`,
+      summary: 'Upgrading across a major SDK version may include breaking API or type changes not enumerated in the cached feed.',
+      action: `Review ${sdk.releasesUrl ?? 'the SDK release notes'} and installed SDK types when upgrading to ${sdk.latestVersion}.`,
+      source: sources.registry.source,
+      ...(sdk.releasesUrl ? { url: sdk.releasesUrl } : {}),
+    });
+  }
+
+  if (sdk.legacyPackage && sdk.recommendedPackage) {
+    items.push({
+      id: 'legacy-go-module',
+      kind: 'deprecation',
+      severity: 'required',
+      title: `Legacy Go module path (${sdk.packageName ?? 'github.com/straddleio/straddle-go'})`,
+      summary: `This repository imports the legacy module path ${sdk.packageName ?? 'github.com/straddleio/straddle-go'} instead of ${sdk.recommendedPackage}.`,
+      action: `Replace ${sdk.packageName ?? 'github.com/straddleio/straddle-go'} with ${sdk.recommendedPackage} in go.mod and Go imports, then run \`${sdk.upgradeCommand ?? 'go get github.com/straddle-build/straddle-go@latest && go mod tidy'}\`.`,
+      source: sources.registry.source,
+      ...(sdk.releasesUrl ? { url: sdk.releasesUrl } : {}),
+    });
+  }
+
+  if (detectedNotifications.includes('polling')) {
+    const hasWebhooks = capSet.has('webhooks');
+    items.push({
+      id: 'deprecation-polling',
+      kind: 'deprecation',
+      severity: hasWebhooks ? 'recommended' : 'required',
+      title: 'Replace status polling with signed webhooks',
+      summary: 'Polling charge, payout, or event endpoints for routine status updates is deprecated in favor of signed webhook notifications.',
+      action: 'Run `wizard add webhooks` to consume signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and remove status polling loops.',
+      source: bundleMeta ? 'bundle' : sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (signals.deprecatedReactEmbed) {
+    const inBundle = bundleMeta?.deprecatedPaths.some((p) => /react embed/i.test(p)) ?? false;
+    items.push({
+      id: 'deprecation-react-embed-wrapper',
+      kind: 'deprecation',
+      severity: 'required',
+      title: 'Deprecated React embed wrapper detected',
+      summary: 'The React embed wrapper is deprecated. Hosted iframe onboarding is the supported Embed onboarding path.',
+      action: 'Migrate Embed onboarding to the hosted iframe flow and remove the deprecated React embed wrapper dependency.',
+      source: inBundle ? 'bundle' : sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (signals.deprecatedWellKnownSkills) {
+    items.push({
+      id: 'deprecation-well-known-skills',
+      kind: 'deprecation',
+      severity: 'recommended',
+      title: 'Retiring docs.straddle.com/.well-known/skills index referenced',
+      summary: 'The docs.straddle.com/.well-known/skills index is retiring and recommended deprecated polling patterns.',
+      action: 'Switch to the versioned Straddle Wizard plugin and hosted Docs MCP.',
+      source: bundleMeta ? 'bundle' : 'bundled-fallback',
+    });
+  }
+
+  if (capSet.has('bridge') && !signals.bridgeHandlesReview) {
+    items.push({
+      id: 'bridge-onsuccess-review',
+      kind: 'breaking-change',
+      severity: 'required',
+      title: 'Bridge onSuccess must handle paykey review status',
+      summary: 'Bridge fires onSuccess for paykeys in both active and review statuses. Only active paykeys can initiate payments.',
+      action: 'Inspect paykey status in the Bridge onSuccess handler: hold payments for review paykeys and resolve via getPaykeyReview / setPaykeyVerificationDecision or paykey.event.v1 webhooks.',
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (sources.changelog.source === 'live' || sources.changelog.source === 'cache') {
+    let addedFromChangelog = 0;
+    for (const entry of changelogEntries) {
+      if (addedFromChangelog >= 6) break;
+      if (entry.kind !== 'breaking-change' && entry.kind !== 'deprecation') continue;
+      const combined = `${entry.title} ${entry.summary}`;
+      if (/react embed/i.test(combined) || /polling/i.test(combined)) continue;
+
+      const relevant = entry.capabilities.length === 0 || entry.capabilities.some((c) => capSet.has(c));
+      if (!relevant) continue;
+      items.push({
+        id: `changelog-${slugify(entry.title)}`,
+        kind: entry.kind,
+        severity: entry.kind === 'breaking-change' ? 'required' : 'recommended',
+        title: entry.title,
+        summary: entry.summary,
+        action: `Review the ${entry.date} Straddle changelog entry and update affected integration paths.`,
+        source: sources.changelog.source,
+        ...(entry.url ? { url: entry.url } : {}),
+      });
+      addedFromChangelog++;
+    }
+  }
+
+  return items;
+}
+
+interface CapabilityRecommendationSpec {
+  readonly slug: UpgradeAddCapability;
+  readonly title: string;
+  readonly summary: string;
+  readonly relevance: (detected: ReadonlySet<UpgradeAddCapability>, notifications: readonly StraddleNotification[], directApi: boolean) => string | null;
+}
+
+const CAPABILITY_RECOMMENDATIONS: readonly CapabilityRecommendationSpec[] = [
+  {
+    slug: 'webhooks',
+    title: 'Signed webhook notifications',
+    summary: 'Receive real-time signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) with signature verification instead of polling.',
+    relevance: (detected, notifications, directApi) => {
+      if (notifications.includes('polling')) return 'Recommended to replace detected status polling with event-driven webhooks.';
+      if (detected.size > 0 || directApi) return 'Recommended for reliable async payment and paykey status tracking.';
+      return null;
+    },
+  },
+  {
+    slug: 'returns',
+    title: 'ACH returns, reversals, refunds, and resubmits',
+    summary: 'Handle ACH return codes (R01/R09 retries via resubmitCharge/resubmitPayout, R29 one-time unblock via unblockPaykey, and refunds via refundCharge).',
+    relevance: (detected, _n, directApi) =>
+      detected.has('charges') || detected.has('payouts') || detected.has('paykeys') || directApi
+        ? 'Complements your existing payment flow with structured return recovery and refunds.'
+        : null,
+  },
+  {
+    slug: 'payouts',
+    title: 'ACH Payouts (disbursements)',
+    summary: 'Send ACH disbursements to verified customer paykeys using the same customer and paykey chain.',
+    relevance: (detected, _n, directApi) =>
+      detected.has('charges') || detected.has('paykeys') || detected.has('bridge') || detected.has('embed') || directApi
+        ? 'Expands your existing Straddle integration to support outbound ACH payouts.'
+        : null,
+  },
+  {
+    slug: 'bridge',
+    title: 'Bridge v2 bank linking widget (<straddle-bridge>)',
+    summary: 'Embed the <straddle-bridge> bank-account linking widget to issue verified paykeys without handling raw routing and account numbers.',
+    relevance: (detected, _n, directApi) =>
+      detected.has('charges') || detected.has('payouts') || detected.has('paykeys') || directApi
+        ? 'Streamlines customer bank account verification and paykey onboarding.'
+        : null,
+  },
+  {
+    slug: 'paykeys',
+    title: 'Paykey lifecycle management',
+    summary: 'Manage paykey review decisions, balance refreshes (refreshPaykeyBalance), R29 unblocks, and cancellation.',
+    relevance: (detected) =>
+      detected.has('charges') || detected.has('payouts') || detected.has('bridge')
+        ? 'Adds direct paykey inspection, balance checks, and lifecycle controls.'
+        : null,
+  },
+  {
+    slug: 'charges',
+    title: 'Pay by Bank ACH Charges',
+    summary: 'Accept bank-to-bank ACH payments with real-time balance checks and idempotent charge creation.',
+    relevance: (detected, _n, directApi) =>
+      detected.has('payouts') || detected.has('bridge') || detected.has('paykeys') || detected.has('embed') || directApi
+        ? 'Adds inbound Pay by Bank ACH collection to your existing Straddle setup.'
+        : null,
+  },
+  {
+    slug: 'embed',
+    title: 'Embed accounts (SaaS & marketplace onboarding)',
+    summary: 'Onboard sub-accounts via hosted iframe onboarding and manage account capabilities with Straddle-Account-Id scoping.',
+    relevance: (detected) =>
+      detected.has('charges') || detected.has('payouts')
+        ? 'Optional expansion if you onboard merchant or platform sub-accounts.'
+        : null,
+  },
+];
+
+function buildOptionalFeatures(ctx: {
+  sdk: UpgradeSdkReport;
+  facts: RepoFacts;
+  directApi: boolean;
+  detectedCapabilities: readonly UpgradeAddCapability[];
+  detectedNotifications: readonly StraddleNotification[];
+  signals: RepoUpgradeSignals;
+  changelogEntries: readonly UpgradeChangelogItem[];
+  sources: UpgradeSourcesReport;
+}): UpgradeFeatureItem[] {
+  const { sdk, facts, directApi, detectedCapabilities, detectedNotifications, signals, changelogEntries, sources } = ctx;
+  const detected = new Set(detectedCapabilities);
+  const items: UpgradeFeatureItem[] = [];
+  const seenIds = new Set<string>();
+
+  const push = (item: UpgradeFeatureItem) => {
+    if (seenIds.has(item.id)) return;
+    seenIds.add(item.id);
+    items.push(item);
+  };
+
+  if (sdk.status === 'no-sdk' && directApi && sdk.recommendedPackage) {
+    push({
+      id: 'adopt-official-sdk',
+      title: `Adopt official ${sdk.language} SDK (${sdk.recommendedPackage})`,
+      summary: `Direct Straddle HTTP API calls were detected without an installed SDK. ${sdk.recommendedPackage}${sdk.latestVersion ? ` v${sdk.latestVersion}` : ''} supplies typed models, idempotency helpers, and webhook verification.`,
+      relevance: `Matches detected ${facts.language.value} repository using Straddle HTTP API directly.`,
+      addCapability: null,
+      command: sdk.upgradeCommand,
+      source: sources.registry.source,
+      ...(sdk.releasesUrl ? { url: sdk.releasesUrl } : {}),
+    });
+  }
+
+  for (const spec of CAPABILITY_RECOMMENDATIONS) {
+    if (detected.has(spec.slug)) continue;
+    const relevance = spec.relevance(detected, detectedNotifications, directApi);
+    if (!relevance) continue;
+    push({
+      id: `add-${spec.slug}`,
+      title: spec.title,
+      summary: spec.summary,
+      relevance,
+      addCapability: spec.slug,
+      command: `wizard add ${spec.slug}`,
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  const coveredTopics = {
+    balanceCheck: signals.usesBalanceCheck,
+    authProof: signals.usesAuthProofUpload,
+    bridgeV2: signals.usesBridgeV2Element,
+    embedCapabilities: signals.usesSelfServiceCapabilities,
+  };
+
+  if (sources.changelog.source === 'live' || sources.changelog.source === 'cache') {
+    let addedChangelogFeatures = 0;
+    for (const entry of changelogEntries) {
+      if (addedChangelogFeatures >= 6) break;
+      if (entry.kind !== 'feature') continue;
+      const relevantCaps = entry.capabilities.filter((cap) => detected.has(cap));
+      if (detected.size > 0 && relevantCaps.length === 0) continue;
+
+      const combined = `${entry.title} ${entry.summary}`;
+      if (/balance_check/i.test(combined)) coveredTopics.balanceCheck = true;
+      if (/authorization/i.test(combined)) coveredTopics.authProof = true;
+      if (/straddle-bridge|balance preview/i.test(combined)) coveredTopics.bridgeV2 = true;
+      if (/self-service capabilities|hosted iframe/i.test(combined)) coveredTopics.embedCapabilities = true;
+
+      const onlyReturns = entry.capabilities.length > 0 && entry.capabilities.every((c) => c === 'returns') && !detected.has('returns');
+      if (onlyReturns) continue;
+
+      push({
+        id: `changelog-feature-${slugify(entry.title)}`,
+        title: entry.title,
+        summary: entry.summary,
+        relevance: relevantCaps.length
+          ? `Relevant to your existing ${relevantCaps.join(', ')} integration (${entry.date}).`
+          : `Recently shipped Straddle platform update (${entry.date}).`,
+        addCapability: null,
+        command: null,
+        date: entry.date,
+        source: sources.changelog.source,
+        ...(entry.url ? { url: entry.url } : {}),
+      });
+      addedChangelogFeatures++;
+    }
+  }
+
+  if (detected.has('charges') && !coveredTopics.balanceCheck) {
+    push({
+      id: 'feature-charges-balance-check',
+      title: 'Charge balance check (config.balance_check)',
+      summary: 'Enable config.balance_check on charges to verify account balance before submitting ACH debits and reduce NSF (R01) returns.',
+      relevance: 'Relevant to your existing charges integration.',
+      addCapability: null,
+      command: null,
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (detected.has('charges') && !coveredTopics.authProof) {
+    push({
+      id: 'feature-charges-auth-proof',
+      title: 'Proof-of-authorization upload on charges',
+      summary: 'Attach customer ACH authorization evidence directly to charges to support compliance and dispute defense.',
+      relevance: 'Relevant to your existing charges integration.',
+      addCapability: null,
+      command: null,
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (detected.has('bridge') && !coveredTopics.bridgeV2) {
+    push({
+      id: 'feature-bridge-v2',
+      title: 'Bridge v2 (<straddle-bridge>) widget and balance preview',
+      summary: 'Adopt the updated <straddle-bridge> web component and refreshPaykeyBalance for live account balance previews.',
+      relevance: 'Relevant to your existing bridge integration.',
+      addCapability: null,
+      command: null,
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  if (detected.has('embed') && !coveredTopics.embedCapabilities) {
+    push({
+      id: 'feature-embed-capabilities',
+      title: 'Embed self-service capabilities API & hosted onboarding',
+      summary: 'Configure merchant capabilities programmatically and use hosted iframe onboarding.',
+      relevance: 'Relevant to your existing embed integration.',
+      addCapability: null,
+      command: null,
+      source: sources.changelog.source,
+      url: STRADDLE_CHANGELOG_PAGE_URL,
+    });
+  }
+
+  let addedSdkFeatures = 0;
+  for (const release of sdk.releasesBetween) {
+    for (const feat of release.features) {
+      if (addedSdkFeatures >= 4) break;
+      push({
+        id: `sdk-feature-${release.version}-${slugify(feat)}`,
+        title: `SDK v${release.version}: ${cleanText(feat, 100)}`,
+        summary: cleanText(feat, 260),
+        relevance: `Included when upgrading ${sdk.recommendedPackage ?? 'the Straddle SDK'} to v${sdk.latestVersion ?? release.version}.`,
+        addCapability: null,
+        command: null,
+        source: sources.releases.source,
+        ...(release.url ?? sdk.releasesUrl ? { url: release.url ?? sdk.releasesUrl ?? undefined } : {}),
+      });
+      addedSdkFeatures++;
+    }
+  }
+
+  return items;
+}
+
+const SDK_STATUS_LABEL: Readonly<Record<UpgradeSdkStatus, string>> = {
+  'up-to-date': 'Up to date',
+  'patch-available': 'Patch update available',
+  'minor-available': 'Minor update available',
+  'major-available': 'Major update available',
+  'unknown-installed': 'Installed version unknown',
+  'no-sdk': 'No Straddle SDK installed',
+};
+
+function formatSourceBadge(info: UpgradeSourceInfo): string {
+  if (info.source === 'live') return info.url ? `live (${cleanText(info.url, 120)})` : 'live';
+  if (info.source === 'cache') return `cache${info.cachedAt ? ` (cached ${cleanText(info.cachedAt, 40)})` : ''}`;
+  if (info.source === 'bundle') return `bundle${info.bundleVersion ? ` (v${cleanText(info.bundleVersion, 32)})` : ''}`;
+  return 'bundled-fallback';
+}
+
+function installedVersionSummary(sdk: UpgradeSdkReport): string {
+  if (sdk.status === 'no-sdk') return 'none';
+  if (sdk.installedVersion) {
+    const qual = sdk.installedPrecision === 'exact'
+      ? `exact${sdk.installedSource ? ` from ${cleanText(sdk.installedSource, 80)}` : ''}`
+      : `declared${sdk.declaredVersion ? ` (${cleanText(sdk.declaredVersion, 40)})` : ''}`;
+    return `${cleanText(sdk.installedVersion, 32)} (${qual})`;
+  }
+  return sdk.declaredVersion ? `unknown (${cleanText(sdk.declaredVersion, 40)})` : 'unknown';
+}
+
+export function formatUpgradeReportText(report: UpgradeReport, options?: { look?: Look | null }): string {
+  const look = options?.look ?? null;
+  const sdk = report.sdk;
+  const statusText = SDK_STATUS_LABEL[sdk.status];
+  const pkgDisplay = sdk.packageName
+    ? `${cleanText(sdk.packageName, 120)}${sdk.legacyPackage && sdk.recommendedPackage ? ` (legacy -> ${cleanText(sdk.recommendedPackage, 120)})` : ''}`
+    : (sdk.recommendedPackage ? `none (recommended: ${cleanText(sdk.recommendedPackage, 120)})` : 'none');
+  const latestDisplay = sdk.latestVersion ? `${cleanText(sdk.latestVersion, 32)} [${report.sources.registry.source}]` : 'unavailable';
+  const capsDisplay = report.detectedCapabilities.length ? report.detectedCapabilities.join(', ') : 'none detected';
+  const notifDisplay = report.detectedNotifications.length ? report.detectedNotifications.join(', ') : 'none detected';
+
+  if (look) {
+    const statusStyle = sdk.status === 'up-to-date' ? 'green' : sdk.status === 'major-available' || sdk.legacyPackage ? 'red' : 'yellow';
+    const summaryRows: Array<string | readonly [string, string]> = [
+      ['Status', paint(look, statusStyle, statusText)],
+      ['SDK', pkgDisplay],
+      ['Installed', installedVersionSummary(sdk)],
+      ['Latest', latestDisplay],
+      ...(sdk.upgradeCommand && report.canApplyUpgrade ? [['Upgrade cmd', `\`${cleanText(sdk.upgradeCommand, 140)}\``] as const] : []),
+      ['Capabilities', capsDisplay],
+      ['Notifications', notifDisplay],
+      ...(report.directApi ? [['Direct API', 'Yes (HTTP API calls detected)'] as const] : []),
+    ];
+
+    const blocks: string[] = [card(look, 'Straddle Upgrade Audit', summaryRows)];
+
+    const requiredRows: string[] = report.requiredChanges.length
+      ? report.requiredChanges.flatMap((item, idx) => {
+        const badge = paint(look, item.severity === 'required' ? 'red' : 'yellow', item.kind === 'breaking-change' ? 'BREAKING' : 'DEPRECATED');
+        const lines = [
+          `${idx + 1}. [${badge}] ${cleanText(item.title, 160)} (${item.source})`,
+          `   ${cleanText(item.summary, 280)}`,
+          `   Action: ${cleanText(item.action, 240)}`,
+        ];
+        if (item.examples?.length) {
+          for (const ex of item.examples.slice(0, 3)) lines.push(`   - ${cleanText(ex, 180)}`);
+          if (item.affectedCount && item.affectedCount > Math.min(3, item.examples.length)) {
+            lines.push(`   - … and ${item.affectedCount - Math.min(3, item.examples.length)} more changes`);
+          }
+        }
+        return lines;
+      })
+      : [paint(look, 'green', 'None detected for your current SDK version and Straddle footprint.')];
+    blocks.push(card(look, `Required Changes (${report.requiredChanges.length})`, requiredRows));
+
+    const optionalRows: string[] = report.optionalFeatures.length
+      ? report.optionalFeatures.map((item, idx) => {
+        const cmdSuffix = item.command ? ` — run \`${cleanText(item.command, 80)}\`` : '';
+        return `${idx + 1}. **${cleanText(item.title, 140)}**${cmdSuffix} (${item.source}): ${cleanText(item.summary, 240)}`;
+      })
+      : ['No additional optional features flagged for this repository.'];
+    blocks.push(card(look, `Optional Newly Shipped & Un-adopted Features (${report.optionalFeatures.length})`, optionalRows));
+
+    const sourceRows: Array<string | readonly [string, string]> = [
+      ['Registry', formatSourceBadge(report.sources.registry)],
+      ['Releases', formatSourceBadge(report.sources.releases)],
+      ['Changelog', formatSourceBadge(report.sources.changelog)],
+      ...report.warnings.map((w) => paint(look, 'yellow', `Warning: ${cleanText(w, 260)}`)),
+    ];
+    blocks.push(card(look, 'Data Sources', sourceRows));
+    return blocks.join('\n\n');
+  }
+
+  const lines: string[] = [
+    'Straddle Upgrade Audit',
+    `Status: ${statusText}`,
+    `SDK: ${pkgDisplay}`,
+    `Installed: ${installedVersionSummary(sdk)}`,
+    `Latest: ${latestDisplay}`,
+  ];
+  if (sdk.upgradeCommand && report.canApplyUpgrade) lines.push(`Upgrade command: ${cleanText(sdk.upgradeCommand, 140)}`);
+  lines.push(`Detected capabilities: ${capsDisplay}`);
+  lines.push(`Detected notifications: ${notifDisplay}`);
+  if (report.directApi) lines.push('Direct API: detected (no SDK required for HTTP calls, official SDK recommended)');
+
+  lines.push('', `Required changes (breaking changes & deprecations) [${report.requiredChanges.length}]:`);
+  if (!report.requiredChanges.length) {
+    lines.push('  None detected.');
+  } else {
+    for (const item of report.requiredChanges) {
+      const tag = item.kind === 'breaking-change' ? 'BREAKING' : 'DEPRECATED';
+      lines.push(`  - [${tag}] ${cleanText(item.title, 160)} (${item.source})`);
+      lines.push(`    ${cleanText(item.summary, 280)}`);
+      lines.push(`    Action: ${cleanText(item.action, 240)}`);
+      if (item.examples?.length) {
+        for (const ex of item.examples.slice(0, 3)) lines.push(`    * ${cleanText(ex, 180)}`);
+        if (item.affectedCount && item.affectedCount > Math.min(3, item.examples.length)) {
+          lines.push(`    * ... and ${item.affectedCount - Math.min(3, item.examples.length)} more changes`);
+        }
+      }
+    }
+  }
+
+  lines.push('', `Optional newly shipped & un-adopted features [${report.optionalFeatures.length}]:`);
+  if (!report.optionalFeatures.length) {
+    lines.push('  None.');
+  } else {
+    for (const item of report.optionalFeatures) {
+      const cmd = item.command ? ` [run: ${cleanText(item.command, 80)}]` : '';
+      lines.push(`  - ${cleanText(item.title, 140)}${cmd} (${item.source})`);
+      lines.push(`    ${cleanText(item.summary, 260)}`);
+      lines.push(`    Why: ${cleanText(item.relevance, 200)}`);
+    }
+  }
+
+  lines.push('', 'Data sources:');
+  lines.push(`  Registry: ${formatSourceBadge(report.sources.registry)}`);
+  lines.push(`  Releases: ${formatSourceBadge(report.sources.releases)}`);
+  lines.push(`  Changelog: ${formatSourceBadge(report.sources.changelog)}`);
+  if (report.warnings.length) {
+    lines.push('', 'Warnings:');
+    for (const w of report.warnings) lines.push(`  - ${cleanText(w, 260)}`);
+  }
+  return lines.join('\n');
+}
+
+function mdCell(value: string, maxLen = 200): string {
+  return cleanText(value, maxLen).replace(/\|/g, '\\|');
+}
+
+export function renderUpgradeReportMarkdown(report: UpgradeReport): string {
+  const sdk = report.sdk;
+  const overallStatus = report.requiredChanges.some((c) => c.severity === 'required')
+    ? 'action-required'
+    : report.canApplyUpgrade
+      ? 'upgrade-available'
+      : 'up-to-date';
+
+  const lines: string[] = [
+    '# Straddle Upgrade Audit Report',
+    '',
+    `- Status: ${overallStatus}`,
+    `- Checked at: ${cleanText(report.checkedAt, 40)}`,
+    `- SDK status: ${SDK_STATUS_LABEL[sdk.status]} (${sdk.status})`,
+    `- Installed package: ${sdk.packageName ? `\`${cleanText(sdk.packageName, 120)}\`` : 'none'}${sdk.legacyPackage ? ' (legacy module path)' : ''}`,
+    `- Installed version: ${installedVersionSummary(sdk)}`,
+    `- Latest / target version: ${sdk.latestVersion ? `\`${cleanText(sdk.latestVersion, 32)}\`` : 'unavailable'} (${report.sources.registry.source})`,
+    `- Detected capabilities: ${report.detectedCapabilities.length ? report.detectedCapabilities.join(', ') : 'none'}`,
+    `- Detected notifications: ${report.detectedNotifications.length ? report.detectedNotifications.join(', ') : 'none'}`,
+    `- Direct HTTP API detected: ${report.directApi ? 'yes' : 'no'}`,
+    '',
+    '## SDK Status',
+    '',
+    '| Field | Value |',
+    '| --- | --- |',
+    `| Language | ${mdCell(sdk.language, 60)} |`,
+    `| Package | ${mdCell(sdk.packageName ?? 'none', 120)} |`,
+    `| Recommended package | ${mdCell(sdk.recommendedPackage ?? 'none', 120)} |`,
+    `| Manifest | ${mdCell(sdk.manifest ?? 'none', 120)} |`,
+    `| Installed | ${mdCell(installedVersionSummary(sdk), 120)} |`,
+    `| Latest | ${mdCell(sdk.latestVersion ?? 'unavailable', 40)} |`,
+    `| Upgrade command | ${sdk.upgradeCommand ? `\`${mdCell(sdk.upgradeCommand, 140)}\`` : 'n/a'} |`,
+    '',
+    '## Required Changes (Breaking Changes & Deprecations)',
+    '',
+  ];
+
+  if (!report.requiredChanges.length) {
+    lines.push('No required breaking changes or deprecations detected for this repository.');
+  } else {
+    for (const item of report.requiredChanges) {
+      lines.push(`### [${item.kind === 'breaking-change' ? 'Breaking change' : 'Deprecation'}] ${cleanText(item.title, 160)}`);
+      lines.push('');
+      lines.push(`- Severity: ${item.severity}`);
+      lines.push(`- Source: ${item.source}${item.url ? ` (${cleanText(item.url, 160)})` : ''}`);
+      if (item.affectedCount !== undefined) {
+        lines.push(`- Affected items: ${item.affectedCount}${item.affectedResources?.length ? ` (${item.affectedResources.join(', ')})` : ''}`);
+      }
+      lines.push(`- Summary: ${cleanText(item.summary, 320)}`);
+      lines.push(`- Action: ${cleanText(item.action, 260)}`);
+      if (item.examples?.length) {
+        lines.push('- Sample changes:');
+        for (const ex of item.examples) lines.push(`  - ${cleanText(ex, 220)}`);
+        if (item.affectedCount && item.affectedCount > item.examples.length) {
+          lines.push(`  - ... and ${item.affectedCount - item.examples.length} additional changes in the release notes.`);
+        }
+      }
+      lines.push('');
+    }
+  }
+
+  lines.push('', '## Optional Newly Shipped & Un-adopted Features', '');
+  if (!report.optionalFeatures.length) {
+    lines.push('No optional un-adopted features flagged.');
+  } else {
+    lines.push('| Feature | Capability / Command | Why relevant | Source |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const feat of report.optionalFeatures) {
+      const cmdCell = feat.command ? `\`${mdCell(feat.command, 80)}\`` : (feat.addCapability ?? 'enhancement');
+      lines.push(`| ${mdCell(feat.title, 120)} | ${cmdCell} | ${mdCell(feat.relevance, 160)} | ${feat.source} |`);
+    }
+  }
+
+  lines.push('', '## Data Sources & Warnings', '');
+  lines.push(`- Registry: ${formatSourceBadge(report.sources.registry)}`);
+  lines.push(`- SDK releases: ${formatSourceBadge(report.sources.releases)}`);
+  lines.push(`- Product changelog: ${formatSourceBadge(report.sources.changelog)}`);
+  if (report.warnings.length) {
+    lines.push('');
+    lines.push('### Warnings');
+    lines.push('');
+    for (const w of report.warnings) lines.push(`- ${cleanText(w, 280)}`);
+  }
+
+  lines.push('', '## Next Steps', '');
+  if (report.canApplyUpgrade && sdk.upgradeCommand) {
+    lines.push(`1. Upgrade SDK dependency: \`${cleanText(sdk.upgradeCommand, 140)}\``);
+  }
+  const addCommands = report.optionalFeatures.filter((f) => f.addCapability !== null && f.command !== null).slice(0, 4);
+  if (addCommands.length) {
+    lines.push(`2. Add optional capabilities incrementally: ${addCommands.map((f) => `\`${cleanText(f.command!, 60)}\``).join(', ')}`);
+  }
+  if (!report.canApplyUpgrade && !addCommands.length) {
+    lines.push('No immediate SDK upgrade actions required.');
+  }
+
+  return `${redact(sanitize(lines.join('\n')))}\n`;
+}
+
+function checkRegularDestination(dest: string): string | null {
+  try {
+    const info = lstatSync(dest);
+    if (!info.isFile()) return `${UPGRADE_REPORT_FILE} in the repository isn't a regular file, so I didn't replace it`;
+    return null;
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return null;
+    return cleanText(error instanceof Error ? error.message : String(error), 160);
+  }
+}
+
+export function writeUpgradeReport(
+  repo: string,
+  report: UpgradeReport,
+  exclude: readonly string[] = [],
+): { ok: true; path: string } | { ok: false; reason: string } {
+  if (exclude.map((g) => new RegExp(globPattern(g))).some((re) => re.test(UPGRADE_REPORT_FILE))) {
+    return { ok: false, reason: `${UPGRADE_REPORT_FILE} matches --exclude, so I didn't write it` };
+  }
+  const dest = join(repo, UPGRADE_REPORT_FILE);
+  const destProblem = checkRegularDestination(dest);
+  if (destProblem) return { ok: false, reason: destProblem };
+
+  const safeContent = redact(sanitize(renderUpgradeReportMarkdown(report)));
+  const tmp = join(repo, `.${UPGRADE_REPORT_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    try { writeFileSync(fd, safeContent, 'utf8'); } finally { closeSync(fd); }
+    const raceProblem = checkRegularDestination(dest);
+    if (raceProblem) {
+      rmSync(tmp, { force: true });
+      return { ok: false, reason: raceProblem };
+    }
+    renameSync(tmp, dest);
+    return { ok: true, path: dest };
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    return { ok: false, reason: cleanText(error instanceof Error ? error.message : String(error), 160) };
+  }
+}
+
+const PRESERVED_REPORTS = [
+  'straddle-integration-plan.md',
+  'straddle-integration-report.md',
+  'straddle-test-evidence.md',
+  'straddle-add-plan.md',
+  'straddle-add-report.md',
+  'straddle-add-test-evidence.md',
+] as const;
+
+export function buildUpgradePrompt(report: UpgradeReport, hasPostReview: boolean): string {
+  const sdk = report.sdk;
+  const targetPkg = cleanText(sdk.recommendedPackage ?? sdk.packageName ?? 'the Straddle SDK', 120);
+  const targetVer = sdk.latestVersion ? cleanText(sdk.latestVersion, 32) : 'latest';
+  const fromDesc = sdk.status === 'no-sdk'
+    ? 'direct Straddle HTTP API calls (no SDK installed)'
+    : `${cleanText(sdk.packageName ?? targetPkg, 120)} ${cleanText(sdk.installedVersion ?? sdk.declaredVersion ?? 'unknown', 40)}`;
+
+  const lines: string[] = [
+    `Straddle Wizard SDK upgrade task: migrate from ${fromDesc} to ${targetPkg} ${targetVer}.`,
+    `1. Update the SDK dependency in ${sdk.manifest ? `\`${cleanText(sdk.manifest, 120)}\`` : 'the project dependency manifest'} and its lockfile${sdk.upgradeCommand ? ` using \`${cleanText(sdk.upgradeCommand, 140)}\`` : ''}.`,
+    ...(sdk.legacyPackage && sdk.packageName && sdk.recommendedPackage
+      ? [`   Replace every legacy \`${cleanText(sdk.packageName, 120)}\` import and module reference with \`${cleanText(sdk.recommendedPackage, 120)}\`.`]
+      : []),
+    '2. Inspect the newly installed SDK types, README, and generated `api.md` in the local dependency tree before editing call sites; prefer installed package docs over memory.',
+  ];
+
+  if (report.requiredChanges.length) {
+    lines.push('3. Update ONLY call sites affected by these required breaking changes and deprecations:');
+    for (const item of report.requiredChanges) {
+      const resources = item.affectedResources?.length ? ` [${item.affectedResources.join(', ')}]` : '';
+      lines.push(`   - (${item.kind}) ${cleanText(item.title, 140)}${resources}: ${cleanText(item.action, 220)}`);
+    }
+  } else {
+    lines.push('3. Verify existing Straddle SDK call sites compile and behave cleanly against the upgraded SDK types without modifying unrelated code.');
+  }
+
+  lines.push(
+    `4. Keep scope strict: do NOT modify unrelated application code, and do NOT overwrite or delete prior Straddle contract reports (${PRESERVED_REPORTS.join(', ')}).`,
+    '5. Run the repository test suite, typecheck, and build locally to confirm zero regressions.',
+    '6. Never make unapproved live API or Sandbox writes; any Sandbox request requires a full preview and explicit developer approval first.',
+    `7. Update \`${UPGRADE_REPORT_FILE}\` with the applied SDK version, changed files, required changes resolved, and local test/typecheck/build results.`,
+    hasPostReview
+      ? '8. End with `STRADDLE_HANDOFF`: Straddle Wizard will run an isolated read-only `straddle-payment-review` after your handoff, so return control at `STRADDLE_HANDOFF` without starting a second review.'
+      : '8. End with `STRADDLE_HANDOFF` and summarize the applied SDK version, call-site updates, and verification results.',
+  );
+
+  return redact(sanitize(lines.join('\n')));
 }
