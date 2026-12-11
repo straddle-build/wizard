@@ -2,7 +2,7 @@
 // This is simulated-adapter evidence. Native client proof is recorded separately.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -4428,6 +4428,94 @@ test('wizard upgrade --json, offline fallback, Done read-only exit, and non-Stra
   assert.equal(existsSync(join(green, '.straddle-wizard')), false);
 });
 
+test('wizard upgrade honors saved and current exclusions before reading source, SDK metadata and lockfiles', async () => {
+  const sdkMetadata = 'node_modules/@straddlecom/straddle/package.json';
+  const privateSource = 'private/payouts.ts';
+  const repo = existingStraddleRepo({
+    'package.json': '{"dependencies":{"@straddlecom/straddle":"^1.0.0"}}',
+    [sdkMetadata]: '{"version":"8.0.0"}',
+    'package-lock.json': '{"packages":{"node_modules/@straddlecom/straddle":{"version":"7.0.0"}}}',
+    [privateSource]: "import Straddle from '@straddlecom/straddle'; client.payouts.create();",
+  });
+  const saved = newReceipt({ repo, program: 'audit', pid: process.pid });
+  saved.exclude = ['private', 'node_modules'];
+  saveReceipt(saved);
+  const paths = [sdkMetadata, 'package-lock.json', privateSource].map((file) => join(repo, file));
+  for (const json of [true, false]) {
+    for (const path of paths) utimesSync(path, 1, 1);
+    const args = ['upgrade', '--exclude', 'package-lock.json', ...(json ? ['--json'] : ['--client', 'codex', '--mode', 'manual'])];
+    const result = await runWizard(args, { cwd: repo, input: json ? [] : ['1', '2'] });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    for (const path of paths) assert.equal(statSync(path).atimeMs, 1000, `opened ${path}`);
+    if (json) {
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.sdk.installedVersion, '1.0.0');
+      assert.ok(!report.detectedCapabilities.includes('payouts'));
+    } else {
+      assert.deepEqual(readReceipt(repo).exclude, ['private', 'node_modules', 'package-lock.json']);
+    }
+  }
+});
+
+test('wizard upgrade recommends the corrected language SDK for a direct HTTP integration', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'src/pay.ts': 'fetch("https://sandbox.straddle.com/v1/charges");' });
+  const result = await runWizard([], { cwd: repo, input: ['8', '1', '3', '4', '3'] });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /pip install --upgrade "straddle/);
+  assert.doesNotMatch(result.stdout, /npm install @straddlecom\/straddle/);
+});
+
+test('wizard upgrade stops without payment review on a failed, aborted or missing agent handoff', async () => {
+  const skill = 'straddle-best-practices';
+  for (const [script, code, state, reason] of [
+    [{ text: handoff(skill, 'blocked') }, 1, 'blocked', /handoff status: blocked/],
+    [{ text: handoff(skill, 'complete'), exit: 7 }, 1, 'blocked', /exited with code 7/],
+    [{ text: `STRADDLE_ABORT {"skill":"${skill}","reason":"developer stopped"}` }, 130, 'aborted', /developer stopped/],
+    [{ text: 'Stopped before running local tests.' }, 1, 'blocked', /no completion handoff/],
+  ] as const) {
+    const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"1.0.0"}}' });
+    assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+    const claude = fakeClaude();
+    claude.sessions({ [skill]: script });
+    const result = await runWizard(['upgrade', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: WITH_REVIEW, input: ['1'] });
+    assert.equal(result.code, code, result.stdout + result.stderr);
+    const saved = readReceipt(repo);
+    assert.equal(saved.state, state);
+    assert.match(saved.stateReason, reason);
+    assert.match(result.stdout, /Payment review\s+skipped/);
+    assert.equal(launches(claude).length, 1);
+    assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
+  }
+});
+
+test('wizard upgrade Manual Stop here leaves work in place and never offers a generic skill on resume', async () => {
+  const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"1.0.0"}}' });
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const claude = fakeClaude();
+  claude.setState({ marketplace: SKILLS_SOURCE, installed: true });
+  const opts = { cwd: repo, claude, env: WITH_REVIEW };
+  const stop = await runWizard(['upgrade', '--client', 'claude', '--mode', 'manual'], { ...opts, input: ['1', '2'] });
+  assert.equal(stop.code, 0, stop.stdout + stop.stderr);
+  assert.match(stop.stdout, /Payment review\s+skipped \(stopped before payment review\)/);
+  const saved = readReceipt(repo);
+  assert.equal(saved.state, 'ready');
+  assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
+  const status = await runWizard(['status', '--json'], opts);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).run.paste, null);
+  assert.match(JSON.parse(status.stdout).run.progress, /wizard upgrade/);
+  const resume = await runWizard(['resume', '--mode', 'auto'], { ...opts, input: ['1'] });
+  assert.equal(resume.code, 1, resume.stdout + resume.stderr);
+  assert.match(resume.stdout, /wizard upgrade/);
+  const start = await runWizard([], { ...opts, input: ['2'] });
+  assert.equal(start.code, 130, start.stdout + start.stderr);
+  assert.match(start.stdout, /wizard upgrade/);
+  assert.doesNotMatch(start.stdout, /Resume the skill:straddle-best-practices/);
+  assert.deepEqual(readReceipt(repo), saved);
+  assert.equal(launches(claude).length, 0);
+});
+
 test('wizard upgrade Apply guided SDK upgrade protects prior and additive contracts, bumps SDK, runs isolated review, and prints before -> after summary', async () => {
   const addPlan = makeAddPlan('payouts', 'src/payouts.ts', true);
   const priorFiles: Record<string, string> = {
@@ -4443,11 +4531,8 @@ test('wizard upgrade Apply guided SDK upgrade protects prior and additive contra
   spawnSync('git', ['init', '-q'], { cwd: repo });
   const cacheHome = tempDir('upgrade-apply-cache');
 
-  const bumpedPackageJson = JSON.stringify({
-    name: 'shop',
-    dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.1.0' },
-    devDependencies: { typescript: '5.6.0' },
-  }, null, 2) + '\n';
+  const lockfile = (version: string) => JSON.stringify({ packages: { 'node_modules/@straddlecom/straddle': { version } } });
+  writeFileSync(join(repo, 'package-lock.json'), lockfile('1.0.4'));
 
   const claude = fakeClaude();
   claude.sessions({
@@ -4457,7 +4542,7 @@ test('wizard upgrade Apply guided SDK upgrade protects prior and additive contra
         { path: 'straddle-integration-report.md', content: '# Attempted overwrite of prior report\n' },
         { path: 'straddle-add-plan.md', content: '# Attempted overwrite of additive plan\n' },
         { path: 'straddle-add-report.md', content: '# Attempted overwrite of additive report\n' },
-        { path: 'package.json', content: bumpedPackageJson },
+        { path: 'package-lock.json', content: lockfile('1.1.0') },
         { path: 'src/charges.ts', content: "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000, config: { balance_check: 'enabled' } });\n" },
         { path: 'straddle-upgrade-report.md', content: '# Straddle Upgrade Audit Report\n\n- Applied SDK version: 1.1.0\n' },
       ],
@@ -4509,9 +4594,9 @@ test('wizard upgrade Apply guided SDK upgrade protects prior and additive contra
 
     // Upgrade summary reports before -> after SDK, upgrade report, changed files, and payment review.
     assert.match(r.stdout, /Upgrade summary/);
-    assert.match(r.stdout, /SDK\s+@straddlecom\/straddle 1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
+    assert.match(r.stdout, /SDK\s+@straddlecom\/straddle 1\.0\.4 -> @straddlecom\/straddle 1\.1\.0/);
     assert.match(r.stdout, /Upgrade report\s+straddle-upgrade-report\.md/);
-    assert.match(r.stdout, /Changed files\s+[^\n]*package\.json/);
+    assert.match(r.stdout, /Changed files\s+[^\n]*package-lock\.json/);
     assert.match(r.stdout, /Payment review\s+clean \(saved to straddle-payment-review\.md\)/);
 
     // Receipt is valid and readable by `wizard status --json`.
@@ -4617,7 +4702,7 @@ test('wizard upgrade hands off a selected missing feature directly into wizard a
   });
   assert.equal(menuRun.code, 0, menuRun.stdout + menuRun.stderr);
   assert.match(menuRun.stdout, /Straddle Upgrade Audit/);
-  assert.match(menuRun.stdout, /SDK\s+@straddlecom\/straddle 1\.0\.0 -> @straddlecom\/straddle \^1\.0\.4/);
+  assert.match(menuRun.stdout, /SDK\s+@straddlecom\/straddle \^1\.0\.0 -> @straddlecom\/straddle \^1\.0\.4/);
   assert.equal(launches(menuClaude).length, 1);
   assert.equal(readReceipt(menuRepo).context.existingGoal, 'upgrade-sdk');
 });
@@ -4656,7 +4741,7 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(launches(nonGitClaude).length, 1);
     assert.match(nonGit.stdout, /Payment review skipped/);
     assert.match(nonGit.stdout, /wizard review --base <ref>/);
-    assert.match(nonGit.stdout, /SDK\s+@straddlecom\/straddle 1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
+    assert.match(nonGit.stdout, /SDK\s+@straddlecom\/straddle \^1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
 
     // 2. Manual mode (Codex) prints handoff, warns if a prior contract changes, and skips unsupported review.
     const manualRepo = existingStraddleRepo({ 'straddle-integration-plan.md': APPROVED_PLAN });
@@ -4695,7 +4780,7 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.match(screen, /Use the straddle-best-practices skill\./);
     assert.match(screen, /Warning: prior contract files changed during this upgrade session: straddle-integration-plan\.md/);
     assert.match(screen, /Payment review skipped \(in-session payment review runs in Manual Claude Code, not Manual Codex\)/);
-    assert.match(screen, /SDK\s+@straddlecom\/straddle 1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
+    assert.match(screen, /SDK\s+@straddlecom\/straddle \^1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
     assert.match(screen, /Changed files\s+[^\n]*package\.json/);
 
     // 2b. Cursor Auto skips payment review cleanly and warns when a prior additive contract changes.
@@ -4715,7 +4800,7 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(cursorRes.code, 0, cursorRes.stdout + cursorRes.stderr);
     assert.match(cursorRes.stdout, /Warning: prior contract files changed during this upgrade session: straddle-add-plan\.md/);
     assert.match(cursorRes.stdout, /Payment review skipped \(payment review runs in Claude Code or Codex, not Cursor\)/);
-    assert.match(cursorRes.stdout, /SDK\s+@straddlecom\/straddle 1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
+    assert.match(cursorRes.stdout, /SDK\s+@straddlecom\/straddle \^1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
 
     // 3. Symlinked straddle-upgrade-report.md is refused cleanly with zero agent launches and untouched target.
     const symRepo = existingStraddleRepo();

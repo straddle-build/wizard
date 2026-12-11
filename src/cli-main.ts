@@ -17,7 +17,7 @@ import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHan
 import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
-import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
+import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
 import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
@@ -284,7 +284,7 @@ async function update(): Promise<number> {
 function status(): number {
   const loaded = loadReceipt(repo);
   const mergedReceipt = loaded.kind === 'found'
-    ? { ...loaded.receipt, exclude: [...new Set([...loaded.receipt.exclude, ...exclude])] }
+    ? { ...loaded.receipt, exclude: receiptExcludes(loaded, exclude) }
     : null;
   const check = findBundle({ override: bundlePath, env });
   const clients = CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null));
@@ -400,7 +400,7 @@ async function runAdd(capability?: string): Promise<number> {
 }
 
 async function runUpgradeJson(): Promise<number> {
-  const report = await runUpgradeAudit({ repo, exclude, env, bundlePath });
+  const report = await runUpgradeAudit({ repo, exclude: receiptExcludes(loadReceipt(repo), exclude), env, bundlePath });
   say(JSON.stringify(report, null, 2));
   return 0;
 }

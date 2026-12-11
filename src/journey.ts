@@ -29,12 +29,12 @@ import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
-import { buildUpgradePrompt, formatUpgradeReportText, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
+import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 export interface JourneyOptions {
@@ -2363,6 +2363,10 @@ function withRunFacts(receipt: Receipt): Receipt {
 
 
 async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, confirm: boolean): Promise<number> {
+  if (isGuidedUpgrade(saved)) {
+    io.say(upgradeProgress(saved));
+    return saved.state === 'completed' ? 0 : 1;
+  }
   const receipt = withRunFacts(saved);
   const pending = receipt.sessions.at(-1);
   if (pending?.priorContracts) {
@@ -2434,7 +2438,7 @@ export async function resume(opts: JourneyOptions): Promise<number> {
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
-    loaded.receipt.exclude = [...new Set([...loaded.receipt.exclude, ...opts.exclude])];
+    loaded.receipt.exclude = receiptExcludes(loaded, opts.exclude);
     return resumeRun(io, loaded.receipt, opts, true);
   }
   if (loaded.kind === 'invalid') io.say(`I can't read the saved Wizard receipt (${loaded.reason}). I'm leaving it as it is at ${WIZARD_DIR}/receipt.json.`);
@@ -2466,13 +2470,18 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     let skippable: string | null = null;
     if (loaded.kind === 'found') {
       const saved = loaded.receipt;
-      saved.exclude = [...new Set([...saved.exclude, ...opts.exclude])];
-      const now = savedProgress(saved, withRunFacts(saved).context.providers!);
-      printSaved(io, saved, now);
-      const at = nextStep(now.items);
-      label = at ? `Resume the ${saved.program} run at ${skillRoute(at).title}`
-        : saved.program === 'add' && saved.state !== 'completed' ? 'Finish the saved additive run and check payment review' : null;
-      skippable = goLiveSkippable(now.items);
+      saved.exclude = receiptExcludes(loaded, opts.exclude);
+      if (isGuidedUpgrade(saved)) {
+        io.say(upgradeProgress(saved));
+        label = null;
+      } else {
+        const now = savedProgress(saved, withRunFacts(saved).context.providers!);
+        printSaved(io, saved, now);
+        const at = nextStep(now.items);
+        label = at ? `Resume the ${saved.program} run at ${skillRoute(at).title}`
+          : saved.program === 'add' && saved.state !== 'completed' ? 'Finish the saved additive run and check payment review' : null;
+        skippable = goLiveSkippable(now.items);
+      }
     } else {
       const now = currentProgress({ ...newReceipt({ repo, program, pid: process.pid }), exclude: opts.exclude }, programSkills(program, discover(repo, opts.exclude).providers).map((skill) => ({ skill, total: 0 })));
       io.say(io.bold('This repo already has Straddle files from an earlier run'));
@@ -2481,7 +2490,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       const at = nextStep(now.items);
       label = at ? `Resume at ${skillRoute(at).title}` : null;
     }
-    const next = await io.choose('Start fresh or resume?', [
+    const next = await io.choose(loaded.kind === 'found' && isGuidedUpgrade(loaded.receipt) ? 'Start fresh?' : 'Start fresh or resume?', [
       ...(label ? [{ label, value: 'resume' as const }] : []),
       ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
       { label: 'Start fresh (I keep your current files beside the new ones)', value: 'fresh' as const },
@@ -2856,22 +2865,21 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
 const UPGRADE_SKILL: SkillName = 'straddle-best-practices';
 const UPGRADE_PROTECTED_FILES = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES] as const;
 
-function formatSdkBefore(report: UpgradeReport): string {
-  const { sdk } = report;
-  if (sdk.packageName) {
-    const version = sdk.installedVersion ?? sdk.declaredVersion;
-    return sanitizeOneLine(version ? `${sdk.packageName} ${version}` : sdk.packageName);
-  }
-  return report.directApi ? 'none (direct HTTP API)' : 'none';
+function isGuidedUpgrade(receipt: Receipt): boolean {
+  return receipt.program === `skill:${UPGRADE_SKILL}` && receipt.context.existingGoal === 'upgrade-sdk';
 }
 
-function formatSdkAfter(facts: RepoFacts): string {
-  if (facts.straddleSdk) {
-    const pkg = sanitizeOneLine(facts.straddleSdk.package);
-    const version = sanitizeOneLine(facts.straddleSdk.version);
-    return version ? `${pkg} ${version}` : pkg;
-  }
-  return facts.straddleUsage?.directApi ? 'none (direct HTTP API)' : 'none';
+function upgradeProgress(receipt: Receipt): string {
+  return receipt.state === 'completed' ? 'The saved SDK upgrade is complete.'
+    : 'The saved SDK upgrade is unfinished. Run `wizard upgrade` to check the current files again. Your existing edits stay in place.';
+}
+
+function formatUpgradeSdk(
+  pkg: string | null, sdk: ReturnType<typeof installedSdkVersion>, directApi?: boolean,
+): string {
+  if (!pkg) return directApi ? 'none (direct HTTP API)' : 'none';
+  const version = sdk.installedPrecision === 'declared' ? sdk.declaredVersion : sdk.installedVersion ?? sdk.declaredVersion;
+  return sanitizeOneLine(version ? `${pkg} ${version}` : pkg);
 }
 
 function warnUpgradeProtectedChanges(
@@ -2889,12 +2897,15 @@ function warnUpgradeProtectedChanges(
 function printUpgradeSummary(
   io: Prompter,
   report: UpgradeReport,
-  afterFacts: RepoFacts,
+  receipt: Receipt,
   session: SessionRun,
   reviewOutcome: string,
 ): void {
   io.say(io.bold('Upgrade summary'));
-  row(io, 'SDK', `${formatSdkBefore(report)} -> ${formatSdkAfter(afterFacts)}`);
+  const facts = discover(receipt.repo, receipt.exclude);
+  const before = formatUpgradeSdk(report.sdk.packageName, report.sdk, report.directApi);
+  const after = formatUpgradeSdk(facts.straddleSdk?.package ?? null, installedSdkVersion(receipt.repo, facts, receipt.exclude), facts.straddleUsage?.directApi);
+  row(io, 'SDK', `${before} -> ${after}`);
   row(io, 'Upgrade report', UPGRADE_REPORT);
   const changed = session.changedFiles.length ? session.changedFiles.map(sanitizeOneLine).join(', ') : 'none';
   row(io, 'Changed files', changed);
@@ -3039,7 +3050,7 @@ async function applyGuidedUpgrade(
     warnUpgradeProtectedChanges(io, session, beforeProtected, afterProtected);
     if (!back) {
       const code = finish(receipt, 'ready', 'stopped during guided SDK upgrade');
-      printUpgradeSummary(io, report, discover(repo, exclude), session, 'skipped (stopped before payment review)');
+      printUpgradeSummary(io, report, receipt, session, 'skipped (stopped before payment review)');
       return code;
     }
     upgradeOk = true;
@@ -3128,7 +3139,7 @@ async function applyGuidedUpgrade(
       }
     }
     const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
-    const upgradeAbort = markers.findLast((m) => m.skill === UPGRADE_SKILL && m.kind !== 'progress');
+    const terminal = markers.findLast((m) => m.skill === UPGRADE_SKILL && m.kind !== 'progress');
     if (exit.error) {
       finish(receipt, 'blocked', ended);
       upgradeOutcome = ended;
@@ -3139,11 +3150,14 @@ async function applyGuidedUpgrade(
     } else if (exit.code !== 0) {
       finish(receipt, 'blocked', `${ended} during SDK upgrade`);
       upgradeOutcome = ended;
-    } else if (upgradeAbort?.kind === 'abort') {
-      const reason = upgradeAbort.reason ?? 'no reason given';
+    } else if (terminal?.kind === 'abort') {
+      const reason = terminal.reason ?? 'no reason given';
       finish(receipt, 'aborted', `your agent reported STRADDLE_ABORT for SDK upgrade: ${reason}`);
       io.say(`  Your agent reported STRADDLE_ABORT for SDK upgrade: ${sanitizeOneLine(reason)}. Nothing is rolled back; the work already done stays in place.`);
       upgradeOutcome = `aborted (${reason})`;
+    } else if ((terminal || observedRun(receipt)) && !skillRoute(UPGRADE_SKILL).advanceOn.includes(terminal?.status ?? '')) {
+      upgradeOutcome = terminal ? `handoff status: ${sanitizeOneLine(terminal.status ?? 'missing')}` : 'no completion handoff';
+      finish(receipt, 'blocked', `SDK upgrade stopped (${upgradeOutcome})`);
     } else {
       upgradeOk = true;
       upgradeOutcome = 'completed';
@@ -3182,7 +3196,7 @@ async function applyGuidedUpgrade(
     io.say();
   }
 
-  printUpgradeSummary(io, report, discover(repo, exclude), session, reviewOutcome);
+  printUpgradeSummary(io, report, receipt, session, reviewOutcome);
   const code = EXIT_CODE[receipt.state];
   if (opts.offerLog && readObservedEvents(eventsPath(repo)).events.length) {
     active.settled = code;
@@ -3205,7 +3219,8 @@ async function runUpgradeFlow(
     exclude,
     env: opts.env,
     bundlePath: opts.bundlePath,
-    facts,
+    facts: !facts.straddleSdk && pre.context?.language.source === 'developer'
+      ? { ...facts, language: { value: pre.context.language.value, evidence: [] } } : facts,
     bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
   });
 
@@ -3295,18 +3310,20 @@ export async function upgrade(opts: JourneyOptions): Promise<number> {
   const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? ['upgrade']);
   if (typeof target === 'number') return target;
   opts = target;
-  const facts = discover(opts.repo, opts.exclude);
+  const exclude = receiptExcludes(loadReceipt(opts.repo), opts.exclude);
+  const facts = discover(opts.repo, exclude);
   if (!hasExistingStraddle(facts)) {
     opts.io.say('No existing Straddle integration was detected in this repository (no Straddle SDK declared in manifests and no active Straddle SDK or HTTP API usage found in non-test source files).');
     opts.io.say('Run `wizard` for greenfield onboarding, or run `wizard upgrade` inside a repository that already uses Straddle.');
     return 1;
   }
-  return runUpgradeFlow(opts, { facts, exclude: opts.exclude });
+  return runUpgradeFlow(opts, { facts, exclude });
 }
 
 // For `wizard status`: the saved program as the status line shows it, from the files and recorded events, and the
 // steps you chose to finish without.
 export function savedStatus(receipt: Receipt): { progress: string; skippedSteps: SkillName[] } {
+  if (isGuidedUpgrade(receipt)) return { progress: upgradeProgress(receipt), skippedSteps: [] };
   const now = savedProgress(receipt, withRunFacts(receipt).context.providers!);
   return { progress: `${statusLine(now.items)}${now.skipped ? ` (${skippedNote(now.skipped)})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
 }
@@ -3314,7 +3331,7 @@ export function savedStatus(receipt: Receipt): { progress: string; skippedSteps:
 // For `wizard status` on a Manual run: what `wizard resume` would hand off next, from the files and `env`; null when
 // nothing is left or the next session can't start.
 export function savedHandoff(saved: Receipt, env: NodeJS.ProcessEnv): Handoff | null {
-  if (saved.mode !== 'manual' || !saved.client) return null;
+  if (saved.mode !== 'manual' || !saved.client || isGuidedUpgrade(saved)) return null;
   const receipt = withRunFacts(saved);
   const now = savedProgress(receipt, receipt.context.providers!);
   const next = nextStep(now.items);

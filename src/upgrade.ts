@@ -312,12 +312,17 @@ export function resolveSdkForFacts(facts: RepoFacts): { entry: UpgradeSdkCatalog
 
 function readRegularFileBounded(root: string, relPath: string, exclude: readonly string[], maxBytes: number): string | null {
   const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!normalized || normalized.split('/').some((seg) => seg === '..' || seg === '.')) return null;
-  if (exclude.some((g) => new RegExp(globPattern(g)).test(normalized))) return null;
+  const segments = normalized.split('/');
+  if (!normalized || segments.some((seg) => seg === '..' || seg === '.')) return null;
+  const excluded = exclude.map((glob) => new RegExp(globPattern(glob)));
 
   let current = root;
-  const segments = normalized.split('/');
+  let relativePath = '';
   for (let i = 0; i < segments.length; i++) {
+    if (excluded.length) {
+      relativePath = relativePath ? `${relativePath}/${segments[i]}` : segments[i]!;
+      if (excluded.some((pattern) => pattern.test(relativePath))) return null;
+    }
     current = join(current, segments[i]!);
     let info;
     try { info = lstatSync(current); } catch { return null; }
@@ -333,13 +338,14 @@ function readRegularFileBounded(root: string, relPath: string, exclude: readonly
   } catch { return null; } finally { closeSync(opened.fd); }
 }
 
-function resolveInstalledSdkVersion(
+export function installedSdkVersion(
   repo: string,
-  sdk: RepoFacts['straddleSdk'],
-  entry: UpgradeSdkCatalogEntry | null,
+  facts: RepoFacts,
   exclude: readonly string[],
-): { installedVersion: string | null; declaredVersion: string | null; precision: UpgradeSdkReport['installedPrecision']; source: string | null } {
-  if (!sdk || !entry) return { installedVersion: null, declaredVersion: null, precision: 'none', source: null };
+  entry = resolveSdkForFacts(facts).entry,
+): Pick<UpgradeSdkReport, 'installedVersion' | 'declaredVersion' | 'installedPrecision' | 'installedSource'> {
+  const sdk = facts.straddleSdk;
+  if (!sdk || !entry) return { installedVersion: null, declaredVersion: null, installedPrecision: 'none', installedSource: null };
 
   const declaredRaw = sanitize(sdk.version).trim();
   const declaredVersion = declaredRaw && isStraddleSdkVersion(declaredRaw) ? declaredRaw : null;
@@ -350,7 +356,7 @@ function resolveInstalledSdkVersion(
     const nmRel = rel('node_modules/@straddlecom/straddle/package.json');
     const nmText = readRegularFileBounded(repo, nmRel, exclude, 128 * 1024);
     const nmVer = nmText ? parseSemver(text(field(parseJson(nmText), 'version')) ?? '') : null;
-    if (nmVer) return { installedVersion: nmVer.raw, declaredVersion, precision: 'exact', source: nmRel };
+    if (nmVer) return { installedVersion: nmVer.raw, declaredVersion, installedPrecision: 'exact', installedSource: nmRel };
 
     for (const lockRel of [rel('package-lock.json'), ...(manifestDir ? ['package-lock.json'] : [])]) {
       const lockText = readRegularFileBounded(repo, lockRel, exclude, MAX_LOCAL_METADATA_BYTES);
@@ -359,27 +365,31 @@ function resolveInstalledSdkVersion(
       const lockVer =
         parseSemver(text(field(field(field(parsed, 'packages'), 'node_modules/@straddlecom/straddle'), 'version')) ?? '')
         ?? parseSemver(text(field(field(field(parsed, 'dependencies'), '@straddlecom/straddle'), 'version')) ?? '');
-      if (lockVer) return { installedVersion: lockVer.raw, declaredVersion, precision: 'exact', source: lockRel };
+      if (lockVer) return { installedVersion: lockVer.raw, declaredVersion, installedPrecision: 'exact', installedSource: lockRel };
     }
   } else if (entry.id === 'ruby') {
     const lockRel = rel('Gemfile.lock');
     const lockText = readRegularFileBounded(repo, lockRel, exclude, MAX_LOCAL_METADATA_BYTES);
     const ver = lockText ? parseSemver(/^\s{4}straddle\s+\((\d+\.\d+\.\d+)\)\s*$/m.exec(lockText)?.[1] ?? '') : null;
-    if (ver) return { installedVersion: ver.raw, declaredVersion, precision: 'exact', source: lockRel };
+    if (ver) return { installedVersion: ver.raw, declaredVersion, installedPrecision: 'exact', installedSource: lockRel };
   } else if (entry.id === 'python') {
     for (const lockName of ['uv.lock', 'poetry.lock']) {
       const lockRel = rel(lockName);
       const lockText = readRegularFileBounded(repo, lockRel, exclude, MAX_LOCAL_METADATA_BYTES);
-      const ver = lockText ? parseSemver(/\[\[package\]\][\s\S]{0,300}?name\s*=\s*"straddle"[\s\S]{0,200}?version\s*=\s*"(\d+\.\d+\.\d+)"/.exec(lockText)?.[1] ?? '') : null;
-      if (ver) return { installedVersion: ver.raw, declaredVersion, precision: 'exact', source: lockRel };
+      if (!lockText) continue;
+      for (const [pkg] of lockText.matchAll(/^\[\[package\]\][^\r\n]*(?:\r?\n(?![ \t]*\[)[^\r\n]*)*/gm)) {
+        if (!/^name[ \t]*=[ \t]*"straddle"[ \t]*\r?$/m.test(pkg)) continue;
+        const ver = parseSemver(/^version[ \t]*=[ \t]*"([^"\r\n]+)"/m.exec(pkg)?.[1] ?? '');
+        if (ver) return { installedVersion: ver.raw, declaredVersion, installedPrecision: 'exact', installedSource: lockRel };
+      }
     }
   }
 
   const parsed = declaredVersion ? extractConstraintSemver(declaredVersion) : null;
   if (parsed) {
-    return { installedVersion: parsed.version, declaredVersion, precision: parsed.exact ? 'exact' : 'declared', source: sdk.manifest };
+    return { installedVersion: parsed.version, declaredVersion, installedPrecision: parsed.exact ? 'exact' : 'declared', installedSource: sdk.manifest };
   }
-  return { installedVersion: null, declaredVersion, precision: 'unknown', source: sdk.manifest };
+  return { installedVersion: null, declaredVersion, installedPrecision: 'unknown', installedSource: sdk.manifest };
 }
 
 async function fetchBoundedText(url: string, opts: { timeoutMs: number; maxBytes: number; accept?: string }): Promise<string> {
@@ -1069,7 +1079,7 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   const facts = opts.facts ?? discover(repo, exclude);
   const { entry: sdkEntry, legacyPackage } = resolveSdkForFacts(facts);
   const hasSdk = facts.straddleSdk !== null;
-  const installed = resolveInstalledSdkVersion(repo, facts.straddleSdk, sdkEntry, exclude);
+  const installed = installedSdkVersion(repo, facts, exclude, sdkEntry);
   const detectedCapabilities = detectedAddCapabilities(facts.straddleUsage);
   const detectedNotifications = [...(facts.straddleUsage?.notifications ?? [])];
   const directApi = facts.straddleUsage?.directApi ?? false;
@@ -1198,9 +1208,8 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   }
 
   const status = classifySdkStatus(hasSdk, installed.installedVersion, latestVersion);
-  const releasesBetween = hasSdk
-    ? filterReleasesBetween(allReleases, installed.installedVersion, latestVersion)
-    : allReleases.slice(0, 3);
+  const releasesBetween = filterReleasesBetween(allReleases, installed.installedVersion, latestVersion);
+  if (!hasSdk && releasesBetween.length > 3) releasesBetween.length = 3;
 
   const sdkReport: UpgradeSdkReport = {
     id: sdkEntry?.id ?? null,
@@ -1210,10 +1219,7 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
     legacyPackage,
     manifest: facts.straddleSdk?.manifest ?? null,
     registry: sdkEntry?.registry ?? null,
-    installedVersion: installed.installedVersion,
-    declaredVersion: installed.declaredVersion,
-    installedPrecision: installed.precision,
-    installedSource: installed.source,
+    ...installed,
     latestVersion,
     status,
     upgradeCommand: sdkEntry ? sdkEntry.upgradeCommand(latestVersion) : null,
@@ -1280,11 +1286,11 @@ interface RepoUpgradeSignals {
 
 const REACT_EMBED_PATTERN = /@straddle(?:com|io)\/(?:embed-react|straddle-react|react-embed)\b|\bStraddleEmbed\b|\bstraddle-embed-react\b/i;
 const WELL_KNOWN_SKILLS_PATTERN = /docs\.straddle\.com\/\.well-known\/skills\b/i;
-const BRIDGE_REVIEW_HANDLED_PATTERN = /\b(?:getPaykeyReview|setPaykeyVerificationDecision)\b|\bstatus\s*(?:===?|==|in)\s*[^;\n]{0,80}['"]review['"]|\bcase\s+['"]review['"]\s*:/i;
+const BRIDGE_REVIEW_HANDLED_PATTERN = /\b(?:getPaykeyReview|setPaykeyVerificationDecision|setVerificationDecision|set_verification_decision|paykeys\.review)\b|(?:\bstatus|\[\s*['"]status['"]\s*\])\s*(?:===?|in\b)\s*[^;\n]{0,80}['"]review['"]|\bcase\s+['"]review['"]\s*:/i;
 const BALANCE_CHECK_PATTERN = /\bbalance_check\b/i;
-const AUTH_PROOF_PATTERN = /\b(?:authorization_proof|proof_of_authorization|uploadAuthorization)\b/i;
+const AUTH_PROOF_PATTERN = /\b(?:authorization_proof|proof_of_authorization|uploadAuthorization(?:Proof)?|upload_authorization_proof)\b/i;
 const BRIDGE_V2_ELEMENT_PATTERN = /<straddle-bridge\b/i;
-const SELF_SERVICE_CAPABILITIES_PATTERN = /\/embed\/accounts\/[^'"`\s]+\/capabilities\b|\.embed\.accounts\.capabilities\b/i;
+const SELF_SERVICE_CAPABILITIES_PATTERN = /\bcapability_?requests\b/i;
 
 function scanRepoUpgradeSignals(repo: string, facts: RepoFacts, exclude: readonly string[]): RepoUpgradeSignals {
   const signals: RepoUpgradeSignals = {
@@ -1317,6 +1323,13 @@ function scanRepoUpgradeSignals(repo: string, facts: RepoFacts, exclude: readonl
     if (AUTH_PROOF_PATTERN.test(content)) signals.usesAuthProofUpload = true;
     if (BRIDGE_V2_ELEMENT_PATTERN.test(content)) signals.usesBridgeV2Element = true;
     if (SELF_SERVICE_CAPABILITIES_PATTERN.test(content)) signals.usesSelfServiceCapabilities = true;
+  }
+
+  if (!signals.deprecatedWellKnownSkills) {
+    signals.deprecatedWellKnownSkills = ['AGENTS.md', 'CLAUDE.md', 'README.md'].some((name) => {
+      const content = readRegularFileBounded(repo, name, exclude, MAX_LOCAL_METADATA_BYTES);
+      return content !== null && WELL_KNOWN_SKILLS_PATTERN.test(content);
+    });
   }
 
   return signals;

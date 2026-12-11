@@ -180,6 +180,8 @@ Interactive `wizard upgrade` (also available as **Upgrade SDK and check changelo
 2. **Add a missing feature (`wizard add`).** Shown when the gap report flags un-adopted capabilities (such as `webhooks`, `returns`, or `payouts`). Selecting a capability hands off directly into `wizard add <capability>` in the same process without re-asking Day-0 setup questions.
 3. **Done (leave repository unchanged).** Exits `0` without creating or modifying any repository files or starting an agent.
 
+If you stop a guided SDK upgrade, your edits stay in place. Run `wizard upgrade` again to check the current files. `wizard resume` and `wizard status` point you back to the upgrade instead of offering a generic skill session. A failed upgrade skips payment review. Both `wizard upgrade` and `wizard upgrade --json` keep the exclusions saved in the repository's receipt.
+
 Running `wizard upgrade` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
 
 ### Offline and cache fallback

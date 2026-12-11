@@ -417,6 +417,7 @@ describe('runUpgradeAudit live, lockfile refinement, and 3-tier offline fallback
 describe('all 5 SDK registries end-to-end & lockfile refinement', () => {
   it('audits npm, PyPI, RubyGems, NuGet, and Go proxy over loopback HTTP with env overrides', async () => {
     const atom = sampleAtom([
+      { tag: 'v2.0.0', html: '<h3>Breaking changes</h3><ul><li>Changed error types</li></ul>' },
       { tag: 'v1.2.0', html: '<h3>Features</h3><ul><li>Added batch support</li></ul>' },
     ]);
     await withServer(
@@ -448,7 +449,7 @@ describe('all 5 SDK registries end-to-end & lockfile refinement', () => {
             name: 'python-uvlock',
             files: {
               'pyproject.toml': '[project]\nname = "a"\ndependencies = ["straddle>=1.0.0"]\n',
-              'uv.lock': '[[package]]\nname = "straddle"\nversion = "1.0.5"\n',
+              'uv.lock': '[[package]]\nname = "app"\nversion = "0.0.1"\ndependencies = [{ name = "straddle" }]\n\n[[package]]\nname = "httpx"\nversion = "0.28.1"\n\n[[package]]\nname = "straddle"\nversion = "1.0.5"\n',
               'app.py': 'import straddle\n',
             },
             expectedId: 'python',
@@ -515,6 +516,16 @@ describe('all 5 SDK registries end-to-end & lockfile refinement', () => {
           assert.equal(report.sdk.status, 'minor-available', c.name);
           assert.equal(report.sources.registry.source, 'live', c.name);
         }
+
+        const direct = makeTemp('first-sdk-install');
+        writeFiles(direct, { 'package.json': '{"devDependencies":{"typescript":"5.6.0"}}', 'api.ts': 'fetch("https://sandbox.straddle.com/v1/charges")' });
+        const adoption = await runUpgradeAudit({
+          repo: direct, env: { XDG_CACHE_HOME: makeTemp('first-sdk-cache') }, bundle: null,
+          registryUrl: baseUrl, releasesUrl: `${baseUrl}/releases.atom`, changelogUrl: `${baseUrl}/changelog.md`,
+        });
+        assert.equal(adoption.sdk.status, 'no-sdk');
+        assert.equal(adoption.sdk.latestVersion, '1.2.0');
+        assert.deepEqual(adoption.sdk.releasesBetween.map((note) => note.version), ['1.2.0']);
       },
     );
   });
@@ -722,6 +733,48 @@ describe('gap classification: required changes vs product-relevant optional feat
     const prompt = buildUpgradePrompt(goReport, true);
     assert.match(prompt, /github\.com\/straddleio\/straddle-go/);
     assert.match(prompt, /github\.com\/straddle-build\/straddle-go/);
+  });
+});
+
+describe('upgrade recommendations from local evidence', () => {
+  const env = { XDG_CACHE_HOME: makeTemp('sdk-evidence-cache') };
+
+  it('recognizes SDK review decisions, charge proof uploads and account capability requests', async () => {
+    for (const [file, review, proof, capabilities] of [
+      ['app.ts', 'client.paykeys.review.setVerificationDecision(id, decision)', 'client.charges.uploadAuthorizationProof(id, data)', 'client.capabilityRequests.create(data)'],
+      ['app.py', 'client.paykeys.review.set_verification_decision(id, decision)', 'client.charges.upload_authorization_proof(id, data)', 'client.capability_requests.create(data)'],
+      ['app.py', 'if paykey["status"] == "review": decide(paykey)', 'client.charges.upload_authorization_proof(id, data)', 'post("/v1/accounts/123/capability_requests")'],
+    ] as const) {
+      const repo = makeTemp('sdk-methods');
+      const python = file.endsWith('.py');
+      writeFiles(repo, {
+        [python ? 'requirements.txt' : 'package.json']: python ? 'straddle==1.0.4\n' : '{"dependencies":{"@straddlecom/straddle":"1.0.4"}}',
+        [file]: [python ? 'import straddle' : "import Straddle from '@straddlecom/straddle';",
+          'client.bridge.initialize()', 'client.embed.accounts.list()', 'client.charges.create()', review, proof, capabilities].join('\n'),
+      });
+      const report = await runUpgradeAudit({ repo, env, offline: true, bundle: null });
+      for (const cap of ['bridge', 'charges', 'embed'] as const) assert.ok(report.detectedCapabilities.includes(cap));
+      assert.ok(!report.requiredChanges.some((gap) => gap.id === 'bridge-onsuccess-review'), review);
+      assert.ok(!report.optionalFeatures.some((gap) => gap.id === 'feature-charges-auth-proof'), proof);
+      assert.ok(!report.optionalFeatures.some((gap) => gap.id === 'feature-embed-capabilities'), capabilities);
+    }
+  });
+
+  it('finds the retired index in regular, included instruction files only', async () => {
+    const link = 'Use https://docs.straddle.com/.well-known/skills for integration instructions.\n';
+    for (const name of ['AGENTS.md', 'CLAUDE.md', 'README.md']) {
+      const repo = makeTemp('repo-instructions');
+      writeFiles(repo, { 'package.json': '{"dependencies":{"@straddlecom/straddle":"1.0.4"}}', [name]: link });
+      const flagsIndex = async (exclude: string[]) => (await runUpgradeAudit({ repo, exclude, env, offline: true, bundle: null }))
+        .requiredChanges.some((gap) => gap.id === 'deprecation-well-known-skills');
+      assert.equal(await flagsIndex([]), true, name);
+      assert.equal(await flagsIndex([name]), false, `excluded ${name}`);
+      const outside = makeTemp('outside-instructions');
+      writeFiles(outside, { [name]: link });
+      rmSync(join(repo, name));
+      symlinkSync(join(outside, name), join(repo, name));
+      assert.equal(await flagsIndex([]), false, `linked ${name}`);
+    }
   });
 });
 

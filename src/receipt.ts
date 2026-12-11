@@ -157,6 +157,11 @@ export function saveReceipt(receipt: Receipt): void {
 
 export type LoadedReceipt = { kind: 'none' } | { kind: 'invalid'; reason: string } | { kind: 'found'; receipt: Receipt };
 
+export function receiptExcludes(loaded: LoadedReceipt, requested: string[]): string[] {
+  if (loaded.kind !== 'found' || !loaded.receipt.exclude.length) return requested;
+  return requested.length ? [...new Set([...loaded.receipt.exclude, ...requested])] : loaded.receipt.exclude;
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Claude Code, Codex and Cursor session ids. The id becomes a command argument and part of a file name lookup.
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
