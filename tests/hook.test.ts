@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ADD_CONTRACT_FILES, ADD_PLAN, CONTRACT_FILES, INTEGRATION_PLAN } from '../src/programs.ts';
+import { ADD_CONTRACT_FILES, ADD_PLAN, CONTRACT_FILES, INTEGRATION_PLAN, UPGRADE_REPORT } from '../src/programs.ts';
 import { ROOT, nextRepo, tempDir, writeFiles } from './helpers.ts';
 
 const HOOK = join(ROOT, 'src', 'hook.ts');
@@ -390,4 +390,42 @@ test('prior contracts stay read-only in both additive phases; only denied edits 
   }
   assert.deepEqual(recorded(events).map((e) => [e.kind, e.path]), ['', ADD_PLAN].flatMap(() =>
     [...CONTRACT_FILES, INTEGRATION_PLAN].map((file) => ['edit-denied', file])));
+});
+
+test('wizard upgrade gate unlocks code edits only with a regular upgrade report while protecting prior and additive contracts', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-upgrade-protect'), 'events.jsonl');
+  const protectedAll = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES];
+  writeFiles(repo, { [INTEGRATION_PLAN]: '# Prior plan', [ADD_PLAN]: '# Additive plan' });
+  symlinkSync(ADD_PLAN, join(repo, 'add-shortcut.md'));
+
+  const pre = (file: string) => runHook(repo, events, UPGRADE_REPORT, {
+    hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: file, content: 'updated' },
+  }, undefined, protectedAll);
+
+  // Before straddle-upgrade-report.md exists: app edits denied, straddle-upgrade-report.md allowed.
+  assert.equal(pre('package.json').decision, 'deny');
+  assert.equal(pre(UPGRADE_REPORT).decision, undefined);
+
+  // Symlinked upgrade report must NOT satisfy --gate.
+  const outside = join(tempDir('hook-upgrade-outside'), 'report.md');
+  writeFileSync(outside, '# Fake\n');
+  symlinkSync(outside, join(repo, UPGRADE_REPORT));
+  assert.equal(pre('package.json').decision, 'deny');
+
+  // Regular upgrade report unlocks app edits while every prior and additive contract stays protected.
+  const repo2 = nextRepo();
+  writeFiles(repo2, { [UPGRADE_REPORT]: '# Straddle Upgrade Audit Report\n', [INTEGRATION_PLAN]: '# Prior plan', [ADD_PLAN]: '# Additive plan' });
+  symlinkSync(ADD_PLAN, join(repo2, 'add-shortcut.md'));
+  const pre2 = (file: string) => runHook(repo2, events, UPGRADE_REPORT, {
+    hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: file, content: 'updated' },
+  }, undefined, protectedAll);
+  assert.equal(pre2('package.json').decision, undefined);
+  assert.equal(pre2(UPGRADE_REPORT).decision, undefined);
+  for (const file of [...protectedAll, 'add-shortcut.md']) {
+    const denied = pre2(file);
+    assert.equal(denied.decision, 'deny', file);
+    assert.ok(denied.reason.includes('wizard upgrade'), denied.reason);
+    assert.ok(denied.reason.includes(UPGRADE_REPORT), denied.reason);
+  }
 });

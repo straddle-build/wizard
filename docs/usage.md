@@ -163,6 +163,31 @@ When you omit `[capability]` or choose **Add a capability** from the existing-in
 
 Run `wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `wizard resume` and `wizard summary`.
 
+## Upgrade the SDK and check changelog gaps
+
+Use `wizard upgrade` in a repository that already uses Straddle to compare your installed SDK version and active usage against the latest official SDK release and the Straddle changelog:
+
+```sh
+wizard upgrade
+wizard upgrade --json
+```
+
+`wizard upgrade --json` runs completely read-only with no startup splash, no repository file writes, and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
+
+Interactive `wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
+
+1. **Apply guided SDK upgrade.** Shown when a newer SDK version, a legacy Go module path, or direct HTTP API migration to an official SDK is available. Wizard writes `straddle-upgrade-report.md` atomically (refusing symlinks and excluded paths), records a pre-upgrade Git baseline, and launches a focused upgrade session (`straddle-best-practices`) to update the dependency manifest, inspect installed SDK types, update affected call sites, and run local tests. Claude Code Auto locks prior integration and additive contract files (`straddle-integration-plan.md`, `straddle-add-plan.md`, and their reports) read-only through `--protect`; non-Claude clients and Manual sessions warn if any protected contract changed. After a clean upgrade session, Wizard runs an isolated read-only `straddle-payment-review` scoped to the upgrade diff (or skips with `wizard review --base <ref>` guidance on non-Git repos, Cursor, Manual Codex, or bundles without the review skill) and prints an **Upgrade summary** showing the SDK before and after version.
+2. **Add a missing feature (`wizard add`).** Shown when the gap report flags un-adopted capabilities (such as `webhooks`, `returns`, or `payouts`). Selecting a capability hands off directly into `wizard add <capability>` in the same process without re-asking Day-0 setup questions.
+3. **Done (leave repository unchanged).** Exits `0` without creating or modifying any repository files or starting an agent.
+
+If you stop a guided SDK upgrade, your edits stay in place. Run `wizard upgrade` again to check the current files. `wizard resume` and `wizard status` point you back to the upgrade instead of offering a generic skill session. A failed upgrade skips payment review. Both `wizard upgrade` and `wizard upgrade --json` keep the exclusions saved in the repository's receipt.
+
+Running `wizard upgrade` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
+
+### Offline and cache fallback
+
+When live registry, release feed, or changelog lookups are unavailable, or when `STRADDLE_WIZARD_OFFLINE=1` is set, Wizard falls back in order to the local cache at `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/upgrade-cache.json`, the resolved plugin bundle's version metadata, and built-in offline highlights. Every item and section names its data source and prints warnings when a fallback is used.
+
 ## Resume and inspect a run
 
 Use the following commands to inspect progress and continue work:

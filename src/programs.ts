@@ -6,6 +6,7 @@ export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
 export const AUDIT_REPORT = 'straddle-audit-report.md';
+export const UPGRADE_REPORT = 'straddle-upgrade-report.md';
 export const ADD_PLAN = 'straddle-add-plan.md';
 export const ADD_INTEGRATION_REPORT = 'straddle-add-report.md';
 export const ADD_TEST_EVIDENCE = 'straddle-add-test-evidence.md';
@@ -34,6 +35,7 @@ export const SKILL_ARTIFACTS = [
   ...ADD_CONTRACT_FILES,
   PLAN_VISUAL,
   AUDIT_REPORT,
+  UPGRADE_REPORT,
 ] as const;
 
 export type ContractFile = (typeof CONTRACT_FILES)[number] | (typeof ADD_CONTRACT_FILES)[number];

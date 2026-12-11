@@ -123,6 +123,8 @@ export function runWizard(args: string[], opts: { cwd: string; input?: string[];
     STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
     // Nothing listens here, so a test that forgets its fixture release server never reaches GitHub.
     STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+    // Never reach npm/PyPI/GitHub/docs.straddle.com unless a test explicitly points to local fixture servers.
+    STRADDLE_WIZARD_OFFLINE: '1',
     ...(opts.claude ? { FAKE_CLAUDE_STATE: opts.claude.state } : {}),
     ...opts.env,
   };

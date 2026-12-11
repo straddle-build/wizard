@@ -71,6 +71,8 @@ test('wizard --help advertises doctor, mcp tutorial, --json support, and preserv
   assert.match(r.stdout, /wizard skill list \[--json\]/);
   assert.match(r.stdout, /wizard skill <name>/);
   assert.match(r.stdout, /--json.*doctor.*mcp tutorial/);
+  assert.match(r.stdout, /wizard upgrade \[--json\]/);
+  assert.match(r.stdout, /--json.*upgrade/);
 });
 
 test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1.2.0 in isolated HOME without modifying repo files', async () => {
@@ -238,4 +240,26 @@ test('ME-2175 wizard skill list --json and unknown skill routes remain unaffecte
   const unknown = await runWizard(['skill', 'does-not-exist'], { cwd: repo, env });
   assert.notEqual(unknown.code, 0);
   assert.match(unknown.stdout + unknown.stderr, /Available skills|Unknown skill/i);
+});
+
+test('wizard upgrade and wizard upgrade --json enforce supported flags and positional arguments', async () => {
+  const repo = nextRepo();
+  const env = isolatedHomeEnv({ STRADDLE_WIZARD_OFFLINE: '1' });
+
+  const invalidCases: Array<{ args: string[]; pattern: RegExp }> = [
+    { args: ['upgrade', 'extra'], pattern: /Unexpected arguments: extra/ },
+    { args: ['upgrade', '--base', 'main'], pattern: /--base.*only supported/ },
+    { args: ['upgrade', '--ci'], pattern: /--ci.*only supported/ },
+    { args: ['upgrade', '--fix'], pattern: /--fix.*only supported/ },
+    { args: ['upgrade', '--dry-run'], pattern: /--dry-run.*only supported/ },
+    { args: ['upgrade', '--json', '--client', 'claude'], pattern: /--client.*not supported.*wizard upgrade --json/ },
+    { args: ['upgrade', '--json', '--mode', 'auto'], pattern: /--mode.*not supported.*wizard upgrade --json/ },
+    { args: ['upgrade', '--json', '--yes'], pattern: /--yes.*not supported.*wizard upgrade --json/ },
+  ];
+
+  for (const { args, pattern } of invalidCases) {
+    const r = await runWizard(args, { cwd: repo, env });
+    assert.equal(r.code, 2, `expected exit 2 for ${args.join(' ')}, got ${r.code}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, pattern, `unexpected stderr for ${args.join(' ')}: ${r.stderr}`);
+  }
 });
