@@ -718,3 +718,59 @@ test('summary reports unapproved and modified adopted baselines as NOT APPROVED 
     [['Products', 'charges'], ['Integration type', 'direct'], ['Notification path', 'webhook endpoint']],
   );
 });
+
+test('summary tracks completed wizard add runs from additive artifacts and binds payment review to straddle-add-plan.md', () => {
+  const repo = nextRepo();
+  const greenPlan = makePlan();
+  const addDraft = [
+    '# Straddle additive plan',
+    '',
+    '## Status',
+    '',
+    '- Plan origin: additive',
+    '- Target capability: payouts',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/payouts.ts | add payout creation |',
+    '',
+  ].join('\n');
+  const addHash = approvalHash(addDraft);
+  const addApproved = addDraft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-11, "approved", recorded by straddle-plan, sha256 ${addHash}`);
+  const payoutId = '11111111-2222-4333-8444-555555555555';
+  writeFiles(repo, {
+    'straddle-integration-plan.md': greenPlan.text,
+    'straddle-add-plan.md': addApproved,
+    'straddle-add-report.md': `# Straddle integration report\n\nStatus: complete\nPlan: straddle-add-plan.md\nPlan hash: ${addHash}\n\n## Changed files\n\n| File | Change, in one line |\n| --- | --- |\n| src/payouts.ts | added payouts |\n`,
+    'straddle-add-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-add-plan.md\nPlan hash: ${addHash}\nLatest run: r1\n\n## Run r1, 2026-12-11\n\n- Target: Straddle Sandbox\n\n### Server-side resources\n\n| Resource | ID | Created, reused, or observed |\n| --- | --- | --- |\n| payout | ${payoutId} | created |\n`,
+    'straddle-payment-review.md': `# Straddle payment review\n\nStatus: clean\nPlan hash: ${addHash}\nCode hash: ${'b'.repeat(64)}\nSession files reviewed: 1\n\n## Findings\n\n| Severity | File:line | Impact | Fix |\n| --- | --- | --- | --- |\n| none | - | - | - |\n`,
+  });
+  const receipt = newReceipt({ repo, program: 'add', pid: process.pid });
+  receipt.client = 'cursor';
+  receipt.mode = 'manual';
+  receipt.state = 'completed';
+  receipt.stateReason = 'added payouts; payment review: clean';
+  receipt.context.addCapability = 'payouts';
+  saveReceipt(receipt);
+
+  const built = buildPrSummary(repo);
+  assert.equal(built.ok, true);
+  assert.equal(built.summary.program, 'add');
+  assert.equal(built.summary.complete, true);
+  assert.deepEqual(built.summary.passedSteps, ['Plan', 'Integrate', 'Test']);
+  assert.equal(built.summary.plans[0]!.file, 'straddle-add-plan.md');
+  assert.equal(built.summary.plans[0]!.state, 'approved');
+  assert.equal(built.summary.paymentReview.state, 'present');
+  if (built.summary.paymentReview.state === 'present') {
+    assert.equal(built.summary.paymentReview.planHashAlignment, 'matches');
+  }
+  assert.deepEqual(built.summary.sandboxIds.records.map((r) => [r.file, r.id]), [['straddle-add-test-evidence.md', payoutId]]);
+  assert.deepEqual(built.summary.sandboxIds.staleFiles, []);
+  assert.deepEqual(built.summary.scope.changedFiles.map((f) => f.file), ['src/payouts.ts']);
+});

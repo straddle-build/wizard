@@ -375,6 +375,7 @@ export function extractRecordedSandboxIds(repo: string, exclude: readonly string
     const recorded = readRepoFile(repo, file, exclude);
     if (recorded.kind !== 'read') continue;
     const run = file === 'straddle-test-evidence.md' || file === ADD_TEST_EVIDENCE ? latestTestRun(recorded.text) : recorded.text;
+    if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
     for (const row of tableRows(section(run, heading))) {
       const rawId = row.ID ?? '';
       const id = /^`[^`]+`$/.test(rawId) ? rawId.slice(1, -1).trim() : rawId;

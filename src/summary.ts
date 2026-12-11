@@ -6,11 +6,11 @@ import { globPattern, openRegular, readRepoFile, type RepoFile } from './discove
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { redact } from './log.ts';
 import {
-  CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, MIGRATION_REPORT,
-  programSkills, skillRoute, type ProgramName, type SkillName,
+  ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, MIGRATION_REPORT,
+  programSkills, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName,
 } from './programs.ts';
 import {
-  PLAN_LABELS, RECORDED_IDS, extractPlanDecisions, extractRecordedSandboxIds,
+  ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, extractPlanDecisions, extractRecordedSandboxIds,
   header, planApprovalFromText, progress, section, tableRows,
   type PlanApprovalState, type PlanDecisionKey, type SandboxIdRecord,
 } from './progress.ts';
@@ -152,6 +152,7 @@ const CHECKLIST_FILES = [
   MIGRATION_REPORT,
   'straddle-setup.md',
 ] as const;
+const ADD_CHECKLIST_FILES = [ADD_TEST_EVIDENCE, ADD_INTEGRATION_REPORT] as const;
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 const PLACEHOLDER_CELL = /^(?:none|-|n\/a|\.+)$/i;
@@ -325,15 +326,22 @@ function extractFileChanges(
   const changedFiles: ChangedFileSummary[] = [];
   const seenChanged = new Set<string>();
 
+  const addReport = files.get(ADD_INTEGRATION_REPORT);
+  if (receipt?.program === 'add' && addReport?.kind === 'read') {
+    for (const row of tableRows(section(addReport.text, 'Changed files'))) {
+      addFileEntry(changedFiles, seenChanged, row.File ?? '', row['Change, in one line'] ?? row.Change, ADD_INTEGRATION_REPORT);
+    }
+  }
+
   const integrationReport = files.get('straddle-integration-report.md');
-  if (integrationReport?.kind === 'read') {
+  if (receipt?.program !== 'add' && integrationReport?.kind === 'read') {
     for (const row of tableRows(section(integrationReport.text, 'Changed files'))) {
       addFileEntry(changedFiles, seenChanged, row.File ?? '', row['Change, in one line'] ?? row.Change, 'straddle-integration-report.md');
     }
   }
 
   const migrationReport = files.get(MIGRATION_REPORT);
-  if (migrationReport?.kind === 'read') {
+  if (receipt?.program !== 'add' && migrationReport?.kind === 'read') {
     for (const row of tableRows(section(migrationReport.text, 'Changes'))) {
       addFileEntry(changedFiles, seenChanged, row.File ?? '', row.Change, MIGRATION_REPORT);
     }
@@ -352,17 +360,26 @@ function extractFileChanges(
   const plannedFiles: ChangedFileSummary[] = [];
   if (changedFiles.length === 0) {
     const seenPlanned = new Set<string>();
-    const integrationPlan = files.get(INTEGRATION_PLAN);
-    if (integrationPlan?.kind === 'read') {
-      for (const row of tableRows(section(integrationPlan.text, 'File changes'))) {
-        addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, INTEGRATION_PLAN);
+    if (receipt?.program === 'add') {
+      const addPlan = files.get(ADD_PLAN);
+      if (addPlan?.kind === 'read') {
+        for (const row of tableRows(section(addPlan.text, 'File changes'))) {
+          addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, ADD_PLAN);
+        }
       }
-    }
+    } else {
+      const integrationPlan = files.get(INTEGRATION_PLAN);
+      if (integrationPlan?.kind === 'read') {
+        for (const row of tableRows(section(integrationPlan.text, 'File changes'))) {
+          addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, INTEGRATION_PLAN);
+        }
+      }
 
-    const migrationPlan = files.get(MIGRATION_PLAN);
-    if (migrationPlan?.kind === 'read') {
-      for (const row of tableRows(section(migrationPlan.text, 'Authorized modifications'))) {
-        addFileEntry(plannedFiles, seenPlanned, row.Path ?? '', row['What is added'] || row.Change, MIGRATION_PLAN);
+      const migrationPlan = files.get(MIGRATION_PLAN);
+      if (migrationPlan?.kind === 'read') {
+        for (const row of tableRows(section(migrationPlan.text, 'Authorized modifications'))) {
+          addFileEntry(plannedFiles, seenPlanned, row.Path ?? '', row['What is added'] || row.Change, MIGRATION_PLAN);
+        }
       }
     }
   }
@@ -479,7 +496,7 @@ function extractVerifyChecklist(files: ReadonlyMap<string, RepoFile>, receipt: R
   const fromReceipt = receipt?.sessions.findLast((s) => s.checklist.length)?.checklist ?? [];
   const rawItems: string[] = [...fromReceipt];
   if (rawItems.length === 0) {
-    for (const file of CHECKLIST_FILES) {
+    for (const file of receipt?.program === 'add' ? ADD_CHECKLIST_FILES : CHECKLIST_FILES) {
       const entry = files.get(file);
       if (entry?.kind !== 'read') continue;
       const items = section(entry.text, 'Verify before merging')
@@ -507,13 +524,17 @@ function staleSandboxFiles(
   files: ReadonlyMap<string, RepoFile>,
   approvedFullHashes: ReadonlyMap<string, string>,
   records: readonly SandboxIdRecord[],
+  program: ProgramName,
 ): string[] {
   const stale: string[] = [];
-  for (const [file] of RECORDED_IDS) {
+  const sources = program === 'add' ? ADD_RECORDED_IDS : RECORDED_IDS;
+  for (const [file] of sources) {
     if (!records.some((r) => r.file === file)) continue;
     const entry = files.get(file);
     if (entry?.kind !== 'read') continue;
-    const planFile = posix.normalize(header(entry.text, 'Plan') ?? '') === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN;
+    const planFile = program === 'add'
+      ? ADD_PLAN
+      : posix.normalize(header(entry.text, 'Plan') ?? '') === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN;
     const approvedHash = approvedFullHashes.get(planFile) ?? null;
     const reportHash = parseHex64(header(entry.text, 'Plan hash'));
     if (!approvedHash || reportHash !== approvedHash) stale.push(file);
@@ -716,7 +737,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   const receipt = loaded.kind === 'found' ? loaded.receipt : null;
   const effectiveExclude = [...new Set([...(receipt?.exclude ?? []), ...exclude])];
 
-  const allFiles = [...CONTRACT_FILES, REVIEW_REPORT] as const;
+  const allFiles = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES, REVIEW_REPORT] as const;
   const files = new Map<string, RepoFile>();
   for (const name of allFiles) {
     files.set(name, readRepoFile(repo, name, effectiveExclude));
@@ -751,10 +772,10 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
   const events = readSafeObservedEvents(repo);
-  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed);
+  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program);
   if (!observed && receipt?.state === 'completed') {
     for (const item of items) {
-      if (!item.finished && !skillRoute(item.skill).record && !skillRoute(item.skill).report) {
+      if (!item.finished && !skillRecordFor(item.skill, program) && !skillReportFor(item.skill, program)) {
         Object.assign(item, { done: true, finished: true });
       }
     }
@@ -784,9 +805,15 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
 
   const plans: PlanApprovalSummary[] = [];
   const approvedFullHashes = new Map<string, string>();
-  const includeIntegrationPlan = program !== 'migrate' || files.get(INTEGRATION_PLAN)?.kind !== 'absent';
+  const includeAddPlan = program === 'add' || files.get(ADD_PLAN)?.kind !== 'absent';
+  const includeIntegrationPlan = (program !== 'migrate' && program !== 'add') || files.get(INTEGRATION_PLAN)?.kind !== 'absent';
   const includeMigrationPlan = hasMigrationFile || skills.includes('straddle-migrate');
 
+  if (includeAddPlan) {
+    const inspected = inspectPlanApproval(ADD_PLAN, files.get(ADD_PLAN)!);
+    plans.push(inspected.summary);
+    if (inspected.approvedFullHash) approvedFullHashes.set(ADD_PLAN, inspected.approvedFullHash);
+  }
   if (includeIntegrationPlan) {
     const inspected = inspectPlanApproval(INTEGRATION_PLAN, files.get(INTEGRATION_PLAN)!);
     plans.push(inspected.summary);
@@ -803,7 +830,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     ...extractFileChanges(files, receipt),
   };
 
-  const sandbox = extractRecordedSandboxIds(repo, effectiveExclude);
+  const sandbox = extractRecordedSandboxIds(repo, effectiveExclude, program);
   const sandboxIds = {
     records: sandbox.records.map((r) => ({
       file: r.file,
@@ -813,10 +840,11 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     })),
     excludedCount: sandbox.leftOut,
     synthetic: sandbox.synthetic.map(cleanOneLine),
-    staleFiles: staleSandboxFiles(files, approvedFullHashes, sandbox.records),
+    staleFiles: staleSandboxFiles(files, approvedFullHashes, sandbox.records, program),
   };
 
-  const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(INTEGRATION_PLAN) ?? null);
+  const reviewPlanKey = program === 'add' ? ADD_PLAN : INTEGRATION_PLAN;
+  const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(reviewPlanKey) ?? null);
   const goLive = extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
   const verifyChecklist = extractVerifyChecklist(files, receipt);
 

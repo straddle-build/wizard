@@ -5,6 +5,10 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ADD_CAPABILITY_SPECS, addBuildPrompt, addPlanPrompt, capabilityPickerHint, detectedAddCapabilities,
+  isCapabilityDetected, missingAddCapabilities, resolveAddCapability, type AddCapability,
+} from './add.ts';
+import {
   actionableAuditFindings, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
   type AuditFinding, type AuditRemediationDiff,
 } from './audit.ts';
@@ -23,8 +27,8 @@ import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMess
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
-import { AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, programFor, programSkills, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
+import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
@@ -45,6 +49,7 @@ export interface JourneyOptions {
   exclude: string[];
   yes?: boolean;
   fix?: boolean;
+  addCapability?: AddCapability;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
   offerLog: boolean;
 }
@@ -167,7 +172,6 @@ const EXISTING_INTEGRATION_ADOPT_PROGRAM: ProgramName = 'adopt';
 const ADOPT_PROMPT_GUIDANCE = 'Adopt baseline mode (`wizard adopt`): inspect the existing Straddle integration without modifying application code or sending Straddle requests. Draft or resume `straddle-integration-plan.md` with `- Plan origin: adopted`. Keep `- Plan state: Draft` and `- Approval: none` until review. Record inferred choices in `## Decisions` with Source `inferred from <file:line>` or `assumption`, list open questions and unverified assumptions under `## Unresolved decisions`, and mark the draft `straddle-plan-visual.html` Draft / Unapproved. Only after blockers are resolved and the developer explicitly approves the current plan, follow straddle-plan step 6 to record approval and refresh the visual.';
 
 const EXISTING_GOAL_GUIDANCE: Partial<Record<ExistingIntegrationGoal, string>> = {
-  'add-capability': 'Existing-integration task: add a new Straddle capability while preserving the existing Straddle integration.',
   'upgrade-sdk': 'Existing-integration task: inspect the detected Straddle SDK version (or direct API usage) against the current Straddle API contract and changelog, and report concrete manual upgrade steps without claiming the SDK was upgraded automatically.',
 };
 
@@ -213,6 +217,13 @@ function privacySourceNote(facts: RepoFacts): string[] {
   return [`${names} ${searched.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points${plaidCalls}.`];
 }
 
+function formatAddCapabilityRow(capability: AddCapability, usage: StraddleUsage | null | undefined): string {
+  const spec = ADD_CAPABILITY_SPECS[capability];
+  return isCapabilityDetected(capability, usage)
+    ? `${spec.label} (${spec.slug}, already detected; extending existing capability)`
+    : `${spec.label} (${spec.slug})`;
+}
+
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName, existingMenu = false): void {
   const skills = programSkills(program, facts.providers);
   const existing = hasExistingStraddle(facts);
@@ -225,6 +236,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     ['Provider code', formatProviderEvidence(facts)],
     ...facts.bankLink ? [['Bank connection', 'Plaid Link found: Plan will ask whether to keep Plaid tokens or move to Straddle Bridge'] as [string, string]] : [],
     ...existingMenu ? [] : [
+      ...program === 'add' && context.addCapability ? [['Capability', formatAddCapabilityRow(context.addCapability, facts.straddleUsage)] as [string, string]] : [],
       ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')] as [string, string],
       ['Purpose', programFor(program).purpose] as [string, string],
     ],
@@ -238,7 +250,9 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   ];
   const intro = existingMenu
     ? "This repo already has a Straddle integration. Here's what I found; pick what you want to do next or correct anything that's off."
-    : "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
+    : program === 'add'
+      ? "I'll add a Straddle capability to this repo's existing integration. Here's what I found; correct anything that's off."
+      : "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
   const look = io.look;
   if (look) {
     io.say(intro);
@@ -335,6 +349,33 @@ async function askChoices(io: Prompter, language: string): Promise<Choices | nul
   if (!notificationPath) return null;
   io.say();
   return { products, integrationType, sdk, notificationPath };
+}
+
+function addCapabilityOptions(usage: StraddleUsage | null | undefined): Array<{ label: string; value: AddCapability; hint: string }> {
+  const missing = missingAddCapabilities(usage);
+  const detected = detectedAddCapabilities(usage);
+  return [
+    ...missing.map((slug) => ({
+      label: ADD_CAPABILITY_SPECS[slug].label,
+      value: slug,
+      hint: capabilityPickerHint(slug, usage),
+    })),
+    ...detected.map((slug) => ({
+      label: `${ADD_CAPABILITY_SPECS[slug].label} (already detected)`,
+      value: slug,
+      hint: capabilityPickerHint(slug, usage),
+    })),
+  ];
+}
+
+async function chooseAddCapabilityFromMenu(io: Prompter, usage: StraddleUsage | null | undefined): Promise<AddCapability | 'back' | null> {
+  const picked = await io.choose<AddCapability | 'back'>(
+    'Which Straddle capability do you want to add?',
+    [...addCapabilityOptions(usage), { label: 'Back', value: 'back' as const }],
+    0,
+  );
+  io.say();
+  return picked;
 }
 
 interface ClientInspector {
@@ -653,10 +694,10 @@ const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mod
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const { events, skipped } = readObservedEvents(eventsPath(receipt.repo));
   const observed = observedRun(receipt);
-  const items = progress(receipt.repo, receipt.exclude, steps, events, observed);
+  const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program);
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
-    for (const item of items) if (!skillRoute(item.skill).record && !skillRoute(item.skill).report) Object.assign(item, { done: true, finished: true });
+    for (const item of items) if (!skillRecordFor(item.skill, receipt.program) && !skillReportFor(item.skill, receipt.program)) Object.assign(item, { done: true, finished: true });
   }
   return { items, skipped };
 }
@@ -666,10 +707,11 @@ const skippedNote = (skipped: number) =>
 
 // One row per step: the tick, what its file says (read by the Wizard), what the agent reported, and what the client
 // showed of the step files the agent opened.
-function stepCells(items: readonly StepProgress[], observed: boolean): ['✓' | '▶' | ' ', string, string, string, string][] {
+function stepCells(items: readonly StepProgress[], observed: boolean, program?: ProgramName): ['✓' | '▶' | ' ', string, string, string, string][] {
   return items.map((p) => {
     const route = skillRoute(p.skill);
-    const file = p.skipped ? 'skipped: you finished after Test' : p.record && route.record ? `${route.record.file}: ${p.record.detail}` : 'writes no status file';
+    const recordSpec = skillRecordFor(p.skill, program);
+    const file = p.skipped ? 'skipped: you finished after Test' : p.record && recordSpec ? `${recordSpec.file}: ${p.record.detail}` : 'writes no status file';
     const said = !p.reported ? 'no handoff reported'
       : p.reported.kind === 'abort' ? `reported STRADDLE_ABORT${p.reported.reason ? ` (${p.reported.reason})` : ''}`
         : `reported ${p.reported.status ?? 'a handoff with no status'}`;
@@ -678,21 +720,21 @@ function stepCells(items: readonly StepProgress[], observed: boolean): ['✓' | 
   });
 }
 
-function stepRows(items: readonly StepProgress[], observed: boolean): string[] {
+function stepRows(items: readonly StepProgress[], observed: boolean, program?: ProgramName): string[] {
   const width = Math.max(...items.map((p) => skillRoute(p.skill).title.length)) + 2;
-  return stepCells(items, observed).map(([mark, title, ...rest]) => `${mark} ${title.padEnd(width)}${rest.join(' · ')}`);
+  return stepCells(items, observed, program).map(([mark, title, ...rest]) => `${mark} ${title.padEnd(width)}${rest.join(' · ')}`);
 }
 
 // In a terminal the checklist is a table, its tick a status mark: green done, yellow under way, a dim dot not started.
 const MARK = { '✓': 'green', '▶': 'yellow', ' ': 'dim' } as const;
 
-function printSteps(io: Prompter, { items, skipped }: Progress, observed: boolean): void {
+function printSteps(io: Prompter, { items, skipped }: Progress, observed: boolean, program?: ProgramName): void {
   const look = io.look;
   if (look) {
     // The File column quotes the step file's header, so it's sanitized like a report.
-    const rows = stepCells(items, observed).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
+    const rows = stepCells(items, observed, program).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
     io.say(table({ ...look, width: look.width - 2 }, ['', 'Step', 'File', 'Handoff', 'Progress'], rows).replace(/^/gm, '  '));
-  } else for (const line of stepRows(items, observed)) io.say(`  ${line}`);
+  } else for (const line of stepRows(items, observed, program)) io.say(`  ${line}`);
   if (skipped) io.say(`  ${skippedNote(skipped)}`);
 }
 
@@ -704,7 +746,8 @@ const FILE_LEGEND = "✓ means the file says the step is done. I read each file 
 // Integrate and Test apply the same approval rule to the plan (skills straddle-integrate and straddle-test, step 01-begin).
 function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
   const route = skillRoute(skill);
-  const planFile = route.requiresAnyOf.find((f) => existsSync(join(receipt.repo, f))) ?? route.requiresAnyOf[0];
+  const requires = skillRequiresFor(skill, receipt.program);
+  const planFile = requires.find((f) => existsSync(join(receipt.repo, f))) ?? requires[0];
   if (!planFile) return;
   const plan = readRepoFile(receipt.repo, planFile, receipt.exclude);
   if (plan.kind === 'absent') return;
@@ -780,7 +823,7 @@ function existingStraddleContext(receipt: Receipt): string | null {
   if (parts.length) lines.push(`Existing Straddle integration detected in the repo: ${parts.join('; ')}.`);
   if (receipt.program === 'adopt') {
     lines.push(ADOPT_PROMPT_GUIDANCE);
-  } else if (goal && goal !== 'adopt') {
+  } else if (receipt.program !== 'add' && goal && goal !== 'adopt') {
     const guidance = EXISTING_GOAL_GUIDANCE[goal];
     if (guidance) lines.push(guidance);
   }
@@ -897,7 +940,11 @@ function ensureAdoptDraftVisual(repo: string, exclude: readonly string[]): boole
 }
 
 function planBlockForRequests(receipt: Receipt, skill: SkillName): PlanApprovalStatus | null {
-  const planFile = skillRoute(skill).requiresAnyOf.find((f) => existsSync(join(receipt.repo, f)));
+  if (receipt.program === 'add') {
+    const status = planApprovalStatus(receipt.repo, receipt.exclude, ADD_PLAN);
+    return status.state === 'approved' ? null : status;
+  }
+  const planFile = skillRequiresFor(skill, receipt.program).find((f) => existsSync(join(receipt.repo, f)));
   if (!planFile) return null;
   const status = planApprovalStatus(receipt.repo, receipt.exclude, planFile);
   if (status.state === 'skipped') return status;
@@ -933,11 +980,20 @@ const REOPENED = "This session was reopened by the Straddle Wizard. Approvals gi
 const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
 
 // The skills recognize a line beginning `Straddle Wizard program:` and walk the listed steps in this one session.
-function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: boolean): string {
+function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: boolean, hasPostReview = false): string {
+  const addGuidance = receipt.program === 'add' && receipt.context.addCapability
+    ? [run[0] === 'straddle-plan'
+      ? addPlanPrompt(receipt.context.addCapability, {
+        usage: receipt.context.straddleUsage,
+        hasPriorPlan: existsSync(join(receipt.repo, INTEGRATION_PLAN)),
+      })
+      : addBuildPrompt(receipt.context.addCapability, { hasPostReview })]
+    : [];
   return [
     `Straddle Wizard program: ${run.join(' → ')}. Start at ${run[0]}.`,
     "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
+    ...addGuidance,
     ...(reopened ? [REOPENED] : []),
     contextForAgent(receipt),
   ].join('\n');
@@ -1043,9 +1099,11 @@ function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: S
   const firstRequest = run.findIndex((s) => skillRoute(s).sendsStraddleRequests);
   const sends = config.errors.length ? firstRequest : -1;
   const planBlock = firstRequest < 0 ? null : planBlockForRequests(receipt, run[firstRequest]!);
-  const first = skillRoute(run[0]!);
-  const missing = first.requiresAnyOf.length && !first.requiresAnyOf.some((f) => existsSync(join(receipt.repo, f))) ? first.requiresAnyOf : null;
-  const runnable = firstRequest > 0 && (planBlock || sends > 0) ? run.slice(0, firstRequest) : run;
+  const firstReqs = skillRequiresFor(run[0]!, receipt.program);
+  const missing = firstReqs.length && !firstReqs.some((f) => existsSync(join(receipt.repo, f))) ? firstReqs : null;
+  const runnable = receipt.program === 'add' && run[0] === 'straddle-plan'
+    ? ['straddle-plan' as SkillName]
+    : firstRequest > 0 && (planBlock || sends > 0) ? run.slice(0, firstRequest) : run;
   return { run, config, setupLeft, sends, missing, runnable, blockedPlan: firstRequest === 0 ? planBlock : null };
 }
 
@@ -1068,18 +1126,102 @@ function recordBaseline(io: Prompter, receipt: Receipt, skills: readonly SkillNa
   else if (!result.ok) io.say(`  The payment review can't scope this repo: ${result.reason}. Go Live will list that as a warning.`);
 }
 
-function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv): boolean {
+function reviewCurrent(receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv, planFile: string = INTEGRATION_PLAN): boolean {
   const baseline = currentBaseline(receipt.repo, receipt.runId, env);
   const report = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
-  const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
+  const plan = readRepoFile(receipt.repo, planFile, receipt.exclude);
   if (!baseline || report.kind !== 'read' || plan.kind !== 'read') return false;
   const now = codeHash(receipt.repo, bundle, baseline.snapshot, env, reviewExcludes(receipt.exclude));
   const status = header(report.text, 'Status');
   return now.ok && (status === 'clean' || status === 'findings') && header(report.text, 'Code hash') === now.hash && header(report.text, 'Plan hash') === approvalHash(plan.text);
 }
 
+function addReviewSupport(receipt: Receipt, bundle: Bundle): { supported: true } | { supported: false; reason: string } {
+  if (!hasReview(bundle)) {
+    return { supported: false, reason: `the selected Straddle skills bundle does not include ${REVIEW_SKILL}` };
+  }
+  const client = receipt.client!;
+  const label = CLIENT_LABEL[client];
+  const manual = receipt.mode === 'manual';
+  const canReviewClient = manual ? client === 'claude' : client !== 'cursor';
+  if (!canReviewClient) {
+    return {
+      supported: false,
+      reason: manual
+        ? `in-session payment review runs in Manual Claude Code, not Manual ${label}`
+        : `payment review runs in Claude Code or Codex, not ${label}`,
+    };
+  }
+  return { supported: true };
+}
+
+function recordAddBaseline(io: Prompter, receipt: Receipt, bundle: Bundle, env: NodeJS.ProcessEnv): { ready: boolean; skipReason: string | null } {
+  const support = addReviewSupport(receipt, bundle);
+  if (!support.supported) return { ready: false, skipReason: support.reason };
+  const firstBuildSession = !receipt.sessions.some((s) => s.skills.includes('straddle-integrate') || s.skills.includes('straddle-test'));
+  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), firstBuildSession);
+  if (result.ok) {
+    if (result.created) io.say(`  Recorded pre-implementation baseline (${runRef(receipt.runId)}) so payment review scopes only the additive diff.`);
+    return { ready: true, skipReason: null };
+  }
+  io.say(`  The payment review can't scope this repo (${sanitizeOneLine(result.reason)}); Integrate and Test will still run, and payment review will be skipped.`);
+  return { ready: false, skipReason: result.reason };
+}
+
+async function finalizeAddPhase2(
+  io: Prompter,
+  receipt: Receipt,
+  ready: Ready,
+  opts: JourneyOptions,
+  baselineSkipReason: string | null,
+): Promise<void> {
+  const cap = receipt.context.addCapability!;
+  const spec = ADD_CAPABILITY_SPECS[cap];
+  const support = addReviewSupport(receipt, ready.bundle);
+  const hasBase = currentBaseline(receipt.repo, receipt.runId, opts.env) !== null;
+  if (!support.supported || !hasBase) {
+    const why = !support.supported ? support.reason : (baselineSkipReason ?? 'no Git baseline was recorded for this run');
+    io.say(`  Payment review skipped (${sanitizeOneLine(why)}). Commit your changes and run \`wizard review --base <ref>\` to review the additive diff.`);
+    finish(receipt, 'completed', `added ${spec.slug} and tested in Sandbox`, { env: opts.env });
+    return;
+  }
+  if (reviewCurrent(receipt, ready.bundle, opts.env, ADD_PLAN)) {
+    finish(receipt, 'completed', `added ${spec.slug}; payment review is already current`, { env: opts.env });
+    return;
+  }
+  const review = await runReview(io, receipt, ready, opts, {
+    planFile: ADD_PLAN,
+    intro: `${spec.label} implementation and Sandbox testing are done.`,
+    stopLabel: 'Skip payment review',
+    autoStart: true,
+  });
+  if (!review.ok && review.stopped === 'skipped') {
+    io.say(`  Payment review skipped (${sanitizeOneLine(review.reason)}). Commit your changes and run \`wizard review --base <ref>\` to review the additive diff.`);
+    finish(receipt, 'completed', `added ${spec.slug}; payment review skipped`, { env: opts.env });
+  } else if (!review.ok && review.stopped) {
+    io.say(`  Payment review cancelled (${sanitizeOneLine(review.reason)}; your additive changes stay in place). Commit your changes and run \`wizard review --base <ref>\` to review the additive diff.`);
+    finish(receipt, 'aborted', review.reason, { keepReviewBaseline: true, env: opts.env });
+  } else if (!review.ok) {
+    io.say(`  Payment review incomplete (${sanitizeOneLine(review.reason)}). It's advisory; commit your changes and run \`wizard review --base <ref>\` to retry.`);
+    finish(receipt, 'completed', `added ${spec.slug}; payment review incomplete`, { env: opts.env });
+  } else {
+    finish(receipt, 'completed', `added ${spec.slug}; payment review: ${review.statusLine}`, { env: opts.env });
+  }
+}
+
+function finishUnapprovedAddPlan(io: Prompter, receipt: Receipt, status: PlanApprovalStatus): void {
+  const detail = sanitizeOneLine(status.detail);
+  io.say(`  ${ADD_PLAN} is not approved (${detail}). Integrate and Test will not run until ${ADD_PLAN} is approved with a matching SHA-256 hash.`);
+  if (status.state === 'unapproved') {
+    finish(receipt, 'ready', `awaiting approval of ${ADD_PLAN}`);
+  } else {
+    finish(receipt, 'blocked', `${ADD_PLAN} not approved: ${detail}`);
+  }
+}
+
 interface RunReviewOptions {
   allowNoPlan?: boolean;
+  planFile?: string;
   intro?: string;
   stopLabel?: string;
   autoStart?: boolean;
@@ -1101,9 +1243,10 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
   mkdirSync(runDir, { recursive: true });
   const scope = `${WIZARD_DIR}/runs/${receipt.runId}/review-scope`;
-  const planFile = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
+  const targetPlanFile = reviewOpts.planFile ?? INTEGRATION_PLAN;
+  const planFile = readRepoFile(repo, targetPlanFile, receipt.exclude);
   if (reviewOpts.allowNoPlan && planFile.kind === 'skipped') {
-    return { ok: false, reason: `cannot read ${INTEGRATION_PLAN}: ${planFile.reason}` };
+    return { ok: false, reason: `cannot read ${targetPlanFile}: ${planFile.reason}` };
   }
   const expectedPlanHash = planFile.kind === 'read' ? approvalHash(planFile.text) : 'none';
   const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, expectedPlanHash, opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
@@ -1178,10 +1321,10 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   if (report.codeHash !== null ? report.codeHash !== before.hash : report.status !== 'incomplete') return { ok: false, reason: "the report's Code hash isn't the code's" };
   // The same plan binding Go Live and a saved report need: a review of another plan never counts.
   // Audit remediation on an existing repo without a plan binds to `planHash: 'none'` while still checking codeHash.
-  const planAfter = readRepoFile(repo, INTEGRATION_PLAN, receipt.exclude);
+  const planAfter = readRepoFile(repo, targetPlanFile, receipt.exclude);
   if (report.status !== 'incomplete') {
     if (reviewOpts.allowNoPlan) {
-      if (planAfter.kind === 'skipped') return { ok: false, reason: `cannot verify ${INTEGRATION_PLAN}: ${planAfter.reason}` };
+      if (planAfter.kind === 'skipped') return { ok: false, reason: `cannot verify ${targetPlanFile}: ${planAfter.reason}` };
       const actualPlanHash = planAfter.kind === 'read' ? approvalHash(planAfter.text) : 'none';
       if (actualPlanHash !== expectedPlanHash || report.planHash !== actualPlanHash) {
         return { ok: false, reason: "the report's Plan hash isn't the current plan's" };
@@ -1372,7 +1515,7 @@ async function maybeOfferAuditRemediation(
     const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     // Only this explicitly approved follow-on remediation session unlocks source edits via straddle-audit-report.md.
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', AUDIT_REPORT].map(quote).join(' ') }];
-    const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', 'straddle-audit', ...receipt.exclude.flatMap((e) => ['--exclude', e])];
+    const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', 'straddle-audit', '--program', receipt.program, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
     const hooks = {
       SessionStart: [{ hooks: hook }],
       SessionEnd: [{ hooks: hook }],
@@ -1497,16 +1640,21 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const first = skillRoute(begin);
 
   if (missing) {
-    io.say(`${first.title} needs ${missing.join(' or ')}. Run \`wizard plan\` first: no code changes happen before there's a plan.`);
+    io.say(receipt.program === 'add'
+      ? `${first.title} needs ${missing.join(' or ')}. Run \`wizard resume\` to draft and approve the additive plan first: no code changes happen before there's an approved plan.`
+      : `${first.title} needs ${missing.join(' or ')}. Run \`wizard plan\` first: no code changes happen before there's a plan.`);
     return finish(receipt, 'blocked', `${first.title} needs ${missing.join(' or ')}`);
   }
   if (blockedPlan) {
     const detail = sanitizeOneLine(blockedPlan.detail);
-    if (blockedPlan.state === 'skipped') {
+    if (receipt.program === 'add') {
+      io.say(`${first.title} cannot start: ${blockedPlan.file} is not approved (${detail}).`);
+      io.say(`  Approve ${blockedPlan.file} with a matching SHA-256 hash or run \`wizard resume\` to draft and approve the additive plan first. Each Sandbox write still needs its own approval.`);
+    } else if (blockedPlan.state === 'skipped') {
       io.say(`${first.title} cannot start: I could not verify approval for ${blockedPlan.file} (${detail}). Use a readable, non-excluded plan before running this step.`);
     } else {
       io.say(`${first.title} cannot start: ${blockedPlan.file} is an unapproved adopted baseline (${detail}).`);
-      io.say(`  Run \`wizard adopt\` to review ${blockedPlan.file}${existsSync(join(repo, PLAN_VISUAL)) ? ` and ${PLAN_VISUAL}` : ''}. Choose Start fresh if offered the blocked run. Resolve open decisions and explicitly approve the current plan in the agent, then run \`${['wizard', ...programCommandArgs(receipt.program)].join(' ')}\` again. Each Sandbox write still needs its own approval.`);
+      io.say(`  Run \`wizard adopt\` to review ${blockedPlan.file}${existsSync(join(repo, PLAN_VISUAL)) ? ` and ${PLAN_VISUAL}` : ''}. Choose Start fresh if offered the blocked run. Resolve open decisions and explicitly approve the current plan in the agent, then run \`${['wizard', ...programCommandArgs(receipt.program, receipt.context.addCapability)].join(' ')}\` again. Each Sandbox write still needs its own approval.`);
     }
     return finish(receipt, 'blocked', `${first.title} blocked: ${blockedPlan.file} (${detail})`);
   }
@@ -1532,11 +1680,18 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const split = reviewed && run.includes('straddle-go-live') && begin !== 'straddle-go-live';
   const leg = split ? run.filter((s) => s !== 'straddle-go-live') : run;
 
-  const previous = receipt.sessions.findLast((s) => s.client === client && s.sessionId && s.role !== 'review');
+  const isAddPhase1 = receipt.program === 'add' && begin === 'straddle-plan';
+  const isAddPhase2 = receipt.program === 'add' && begin !== 'straddle-plan';
+  const previous = receipt.sessions.findLast((s) => {
+    if (s.client !== client || !s.sessionId || s.role === 'review') return false;
+    if (isAddPhase1) return s.skills.includes('straddle-plan');
+    if (isAddPhase2) return s.skills.includes('straddle-integrate') || s.skills.includes('straddle-test');
+    return true;
+  });
   const done = atStart.filter((p) => p.finished).map((p) => skillRoute(p.skill).title);
   const render = () => {
     const now = currentProgress(receipt, steps);
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true), ...(now.skipped ? [skippedNote(now.skipped)] : []), '', LEGEND].join('\n');
+    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true, receipt.program), ...(now.skipped ? [skippedNote(now.skipped)] : []), '', LEGEND].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -1547,10 +1702,15 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let priorCursorBytes = 0;
   let exit!: ClientExit;
   let rollout: Rollout | undefined;
+  let addBaseline: { ready: boolean; skipReason: string | null } = { ready: false, skipReason: null };
   try {
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
-    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready, opts, reviewed && begin === 'straddle-go-live'); }
+    if (manual) {
+      if (isAddPhase2) addBaseline = recordAddBaseline(io, receipt, ready.bundle, opts.env);
+      else recordBaseline(io, receipt, skills, ready.bundle, opts.env);
+      return manualSession(io, receipt, steps, leg, ready, opts, reviewed && begin === 'straddle-go-live', addBaseline);
+    }
     const watch = page
       ? `Follow the checklist at ${page.url}`
       : client === 'claude'
@@ -1565,16 +1725,17 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const go = await io.choose('Next', [{ label: 'Start', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0, opts.fix && receipt.program === 'audit' ? true : undefined);
     io.say();
     if (!go) return finish(receipt, 'ready', `stopped before ${first.title}`);
-    recordBaseline(io, receipt, skills, ready.bundle, opts.env);
+    if (isAddPhase2) addBaseline = recordAddBaseline(io, receipt, ready.bundle, opts.env);
+    else recordBaseline(io, receipt, skills, ready.bundle, opts.env);
 
     const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
     mkdirSync(runDir, { recursive: true });
     eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
     const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const gate = receipt.program === 'adopt' ? [] : [...new Set(leg.flatMap((s) => skillRoute(s).editGate))];
+    const gate = [...new Set(leg.flatMap((s) => skillEditGateFor(s, receipt.program)))];
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(',')].map(quote).join(' ') }];
-    const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
+    const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, '--program', receipt.program, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
     const hooks = {
       SessionStart: [{ hooks: hook }],
       SessionEnd: [{ hooks: hook }],
@@ -1601,7 +1762,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
     if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
-    const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
+    const command = launchCommand({ client, skill: begin, repo, context: programPrompt(leg, receipt, previous !== undefined, addBaseline.ready), settingsPath, pluginDir: ready.bundle.path, resume: previous?.sessionId ?? null });
     exit = await runInteractive(command, repo, sessionEnv(opts.env, bundledCli(), process.platform));
     rollout = follower?.stop();
   } finally {
@@ -1631,15 +1792,18 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const safePath = sanitizeOneLine(e.path);
     io.say(receipt.program === 'adopt'
       ? `  Blocked an application code edit during adopt: ${safePath}`
-      : leg.includes('straddle-audit')
-        ? `  Blocked an application code edit during read-only audit: ${safePath}`
-        : `  Blocked an edit before the plan existed: ${safePath}`);
+      : isAddPhase1
+        ? `  Blocked an application code edit during additive planning: ${safePath}`
+        : leg.includes('straddle-audit')
+          ? `  Blocked an application code edit during read-only audit: ${safePath}`
+          : `  Blocked an edit before the plan existed: ${safePath}`);
   }
-  const unexpectedAuditEdits = leg.includes('straddle-audit')
+  const readOnlyPhase = leg.includes('straddle-audit') || isAddPhase1;
+  const unexpectedEdits = readOnlyPhase
     ? session.changedFiles.filter((file) => !(SKILL_ARTIFACTS as readonly string[]).includes(file))
     : [];
-  if (unexpectedAuditEdits.length) {
-    io.say(`  Warning: unexpected repository file changes detected during the read-only audit: ${unexpectedAuditEdits.map(sanitizeOneLine).join(', ')}.`);
+  if (unexpectedEdits.length) {
+    io.say(`  Warning: unexpected repository file changes detected during ${isAddPhase1 ? 'additive planning' : 'the read-only audit'}: ${unexpectedEdits.map(sanitizeOneLine).join(', ')}.`);
   }
   const markers = chat?.transcript ? messages.flatMap(parseMarkers) : events.flatMap((e) => e.kind === 'marker' ? [e.marker] : []);
   const sessionAbort = leg
@@ -1651,23 +1815,47 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const activeSkill = next ?? leg.at(-1) ?? begin;
   const cleanNoFileFinish = !observedRun(receipt)
     && next !== null
-    && atEnd.items.every((p) => p.finished || (!skillRoute(p.skill).record && !skillRoute(p.skill).report && leg.includes(p.skill)));
+    && atEnd.items.every((p) => p.finished || (!skillRecordFor(p.skill, receipt.program) && !skillReportFor(p.skill, receipt.program) && leg.includes(p.skill)));
   let advanced = false;
+  let advanceToAddBuild = false;
   if (exit.error) finish(receipt, 'blocked', ended);
   else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${skillRoute(activeSkill).title}`);
   else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${skillRoute(activeSkill).title}; I don't advance past a failed session`);
   else if (sessionAbort) interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${skillRoute(sessionAbort.skill).title}: ${sessionAbort.reason ?? 'no reason given'}`);
-  else if (next === null) finish(receipt, 'completed', 'every step is done and on file', { env: opts.env });
-  else if (cleanNoFileFinish) {
+  else if (isAddPhase1) {
+    const planAt = atEnd.items.find((p) => p.skill === 'straddle-plan');
+    const planSaid = planAt?.reported;
+    const planStatus = planApprovalStatus(repo, receipt.exclude, ADD_PLAN);
+    if (planSaid?.kind === 'abort') {
+      interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for Plan: ${planSaid.reason ?? 'no reason given'}`);
+    } else if (planSaid?.kind === 'handoff' && !skillRoute('straddle-plan').advanceOn.includes(planSaid.status ?? '')) {
+      finish(receipt, 'blocked', `Plan stopped at ${planSaid.status ?? 'no status'}; ${ADD_PLAN}: ${planStatus.detail}`);
+    } else if (planStatus.state !== 'approved') {
+      finishUnapprovedAddPlan(io, receipt, planStatus);
+    } else if (sends > 0) {
+      finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
+    } else {
+      finish(receipt, 'ready', 'next: Integrate');
+      advanceToAddBuild = true;
+    }
+  } else if (next === null) {
+    if (isAddPhase2) await finalizeAddPhase2(io, receipt, ready, opts, addBaseline.skipReason);
+    else finish(receipt, 'completed', 'every step is done and on file', { env: opts.env });
+  } else if (cleanNoFileFinish) {
     for (const item of atEnd.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
     finish(receipt, 'completed', 'every step is done', { env: opts.env });
   } else if (!run.includes(next) && (sends > 0 || setupLeft)) finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
   else {
     const at = atEnd.items.find((p) => p.skill === next)!;
     const said = at.reported;
+    const recSpec = skillRecordFor(next, receipt.program);
     if (said?.kind === 'abort') interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${skillRoute(next).title}: ${said.reason ?? 'no reason given'}`);
-    else if (said?.kind === 'handoff' && !skillRoute(next).advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${skillRoute(next).title} stopped at ${said.status ?? 'no status'}${at.record ? `; ${skillRoute(next).record!.file}: ${at.record.detail}` : ''}`);
+    else if (said?.kind === 'handoff' && !skillRoute(next).advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${skillRoute(next).title} stopped at ${said.status ?? 'no status'}${at.record && recSpec ? `; ${recSpec.file}: ${at.record.detail}` : ''}`);
     else { finish(receipt, 'ready', `next: ${skillRoute(next).title}`); advanced = true; }
+  }
+  if (advanceToAddBuild) {
+    io.say();
+    return runSession(io, receipt, steps, 'straddle-integrate', ready, opts);
   }
   if (split && next === 'straddle-go-live' && advanced) {
     io.say();
@@ -1721,17 +1909,25 @@ function cursorChat(env: NodeJS.ProcessEnv, repo: string, resumed: string | null
   return found;
 }
 
-function handoffFor(receipt: Receipt, run: readonly SkillName[]): Handoff {
+function handoffFor(receipt: Receipt, run: readonly SkillName[], hasPostReview = false): Handoff {
   const cli = bundledCli();
-  return manualHandoff({ client: receipt.client!, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, false), cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform });
+  return manualHandoff({ client: receipt.client!, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, false, hasPostReview), cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform });
 }
 
 // Manual: the developer runs the program in their own agent and the files decide. I start no process.
-async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: readonly SkillName[], ready: Ready, opts: JourneyOptions, afterReview = false): Promise<number> {
-  const { bundle } = ready;
+async function manualSession(
+  io: Prompter,
+  receipt: Receipt,
+  steps: Steps,
+  run: readonly SkillName[],
+  ready: Ready,
+  opts: JourneyOptions,
+  afterReview = false,
+  addBaseline: { ready: boolean; skipReason: string | null } = { ready: false, skipReason: null },
+): Promise<number> {
   const { env } = opts;
   const label = CLIENT_LABEL[receipt.client!];
-  const { prompt, steps: todo } = handoffFor(receipt, run);
+  const { prompt, steps: todo } = handoffFor(receipt, run, addBaseline.ready);
   io.say("  Manual: I start no agent. Here's the handoff:");
   if (afterReview) io.say(`  Paste it into your earlier ${label} session, the one that ran Test, not the review session.`);
   todo.slice(0, 2).forEach((s, i) => io.say(`    ${i + 1}. ${s}`));
@@ -1749,9 +1945,29 @@ async function manualSession(io: Prompter, receipt: Receipt, steps: Steps, run: 
   }
   const now = currentProgress(receipt, steps);
   const next = nextStep(now.items);
+  const isAddPhase1 = receipt.program === 'add' && run[0] === 'straddle-plan';
+  const isAddPhase2 = receipt.program === 'add' && run[0] !== 'straddle-plan';
+  if (isAddPhase1) {
+    const planStatus = planApprovalStatus(receipt.repo, receipt.exclude, ADD_PLAN);
+    if (planStatus.state !== 'approved') {
+      finishUnapprovedAddPlan(io, receipt, planStatus);
+      io.say();
+      return printSessionReport(io, receipt, steps, now, ready, opts);
+    }
+    const config = straddleConfiguration(env);
+    if (config.errors.length) {
+      finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
+      return printSessionReport(io, receipt, steps, now, ready, opts);
+    }
+    finish(receipt, 'ready', 'next: Integrate');
+    return runSession(io, receipt, steps, 'straddle-integrate', ready, opts);
+  }
   const cleanNoFileFinish = next !== null
-    && now.items.every((p) => p.finished || (!skillRoute(p.skill).record && !skillRoute(p.skill).report && run.includes(p.skill)));
-  if (cleanNoFileFinish) {
+    && now.items.every((p) => p.finished || (!skillRecordFor(p.skill, receipt.program) && !skillReportFor(p.skill, receipt.program) && run.includes(p.skill)));
+  if (next === null && isAddPhase2) {
+    await finalizeAddPhase2(io, receipt, ready, opts, addBaseline.skipReason);
+    io.say();
+  } else if (cleanNoFileFinish) {
     for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
     finish(receipt, 'completed', 'every step is done', { env });
   } else {
@@ -1774,7 +1990,8 @@ function checklistFromBundle(bundle: Bundle, skill: SkillName): string[] {
 
 // Where the test charge is in Straddle: its dashboard page when the test evidence names it, else the payments list.
 function printInStraddle(io: Prompter, receipt: Receipt): void {
-  const evidence = readRepoFile(receipt.repo, 'straddle-test-evidence.md', receipt.exclude);
+  const evidenceFile = receipt.program === 'add' ? ADD_TEST_EVIDENCE : 'straddle-test-evidence.md';
+  const evidence = readRepoFile(receipt.repo, evidenceFile, receipt.exclude);
   if (evidence.kind !== 'read') return;
   const charge = header(evidence.text, 'Test charge');
   io.say(io.bold('See it in Straddle'));
@@ -1806,7 +2023,7 @@ function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string, e
 const FINISH_HERE = 'Finish here (skip Go Live)';
 
 function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number; synthetic: string[] } {
-  const { records, leftOut, synthetic } = extractRecordedSandboxIds(receipt.repo, receipt.exclude);
+  const { records, leftOut, synthetic } = extractRecordedSandboxIds(receipt.repo, receipt.exclude, receipt.program);
   return {
     ids: records.map((r) => `${r.file}: ${r.label} ${r.id}${r.origin ? ` (${r.origin})` : ''}`),
     leftOut,
@@ -1819,6 +2036,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
   const rows: [string, string][] = [
     ['Reason', receipt.stateReason],
+    ...receipt.program === 'add' && receipt.context.addCapability ? [['Capability', `${ADD_CAPABILITY_SPECS[receipt.context.addCapability].label} (${receipt.context.addCapability})`] as [string, string]] : [],
     ['Repository', sanitizeOneLine(receipt.repo)],
     ...receipt.client ? [['Agent', `${CLIENT_LABEL[receipt.client]}, plugin ${receipt.pluginLoad === 'session' ? 'loaded into the session with --plugin-dir (not installed)' : receipt.pluginLoad ?? 'not ready'}`] as [string, string]] : [],
     ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
@@ -1842,7 +2060,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   io.say();
   io.say(io.bold('Steps'));
   const observed = observedRun(receipt);
-  printSteps(io, now, observed);
+  printSteps(io, now, observed, receipt.program);
   io.say(`  ${observed ? LEGEND : FILE_LEGEND}`);
   io.say();
   const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
@@ -1856,7 +2074,8 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     io.say("  The Wizard created or enabled none. Your agent recorded these Sandbox IDs; I didn't verify them:");
     for (const id of ids) io.say(`    ${id}`);
   } else {
-    io.say(`  The Wizard created or enabled none. Your agent recorded no Sandbox IDs in ${RECORDED_IDS.map(([file]) => file).join(' or ')}.`);
+    const idSources = receipt.program === 'add' ? ADD_RECORDED_IDS : RECORDED_IDS;
+    io.say(`  The Wizard created or enabled none. Your agent recorded no Sandbox IDs in ${idSources.map(([file]) => file).join(' or ')}.`);
   }
   if (leftOut) io.say(`  I left out ${leftOut === 1 ? "1 row that doesn't" : `${leftOut} rows that don't`} look like a Sandbox resource record.`);
   for (const file of synthetic) io.say(`  ${file} records an offline synthetic target, so I list none of its records as Sandbox IDs.`);
@@ -1882,7 +2101,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     }
   }
   printInStraddle(io, receipt);
-  const evidence = [...CONTRACT_FILES, REVIEW_REPORT].filter((f) => existsSync(join(receipt.repo, f)));
+  const evidence = (receipt.program === 'add' ? [...ADD_CONTRACT_FILES, REVIEW_REPORT] : [...CONTRACT_FILES, REVIEW_REPORT]).filter((f) => existsSync(join(receipt.repo, f)));
   if (evidence.length) {
     io.say(io.bold('Evidence'));
     for (const f of evidence) io.say(`  ${f}`);
@@ -1893,7 +2112,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const shown = new Set<string>();
   if (look) {
     for (const skill of new Set(receipt.sessions.flatMap((s) => s.skills))) {
-      const file = skillRoute(skill).report;
+      const file = skillReportFor(skill, receipt.program);
       const report = file ? readRepoFile(receipt.repo, file, receipt.exclude) : null;
       if (!file || report?.kind !== 'read') continue;
       shown.add(file);
@@ -1923,7 +2142,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const contradicted = now.items.filter((p) => p.finished && !p.done && !p.skipped && p.reported);
   if (receipt.state === 'completed') {
     for (const p of contradicted) {
-      const file = skillRoute(p.skill).record!.file;
+      const file = skillRecordFor(p.skill, receipt.program)!.file;
       io.say(`${file} says done, but your agent reported ${p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status'}; check that ${file} was rewritten.`);
     }
     if (!contradicted.length) io.say(receipt.program !== 'integration' ? 'Next: review the changed files and the checklist before you merge.'
@@ -1931,6 +2150,8 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
         : "That's the whole program: your integration is built, tested in Sandbox, and reviewed for Go Live. Review the changed files and the checklist before you merge.");
   } else if (auditFollowUp) {
     io.say(`Next: ${RETRY_AUDIT}`);
+  } else if (receipt.program === 'add' && next === null) {
+    io.say('Next: your additive changes stay in place. Commit them and run `wizard review --base <ref>` to run the payment review.');
   } else {
     const where = next ? ` at ${skillRoute(next).title}` : '';
     const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
@@ -1977,6 +2198,10 @@ function existingContractFiles(repo: string): string[] {
   return CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
 }
 
+function existingAddContractFiles(repo: string): string[] {
+  return ADD_CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
+}
+
 function sanitizeOneLine(value: string): string {
   return sanitize(value).replace(/\n+/g, ' ');
 }
@@ -1985,8 +2210,9 @@ function formatWorkspaceStack(app: WorkspaceApp): string {
   return app.framework !== 'unknown' ? `${app.language}, ${app.framework}` : app.language;
 }
 
-function programCommandArgs(program: ProgramName): string[] {
+function programCommandArgs(program: ProgramName, addCapability?: AddCapability): string[] {
   if (program === 'integration') return [];
+  if (program === 'add') return addCapability ? ['add', addCapability] : ['add'];
   if (program.startsWith('skill:')) return ['skill', 'run', program.slice('skill:'.length)];
   return [program];
 }
@@ -2081,9 +2307,12 @@ function printSaved(io: Prompter, receipt: Receipt, now: Progress): void {
   row(io, 'Mode', receipt.mode === 'manual' ? 'Manual (I tell you what to paste)' : receipt.mode === 'auto' ? 'Auto (I start your agent here)' : "not chosen yet; I'll ask");
   row(io, 'Language', answerText(receipt.context.language, []));
   row(io, 'Framework', answerText(receipt.context.framework, []));
+  if (receipt.program === 'add' && receipt.context.addCapability) {
+    row(io, 'Capability', `${ADD_CAPABILITY_SPECS[receipt.context.addCapability].label} (${receipt.context.addCapability})`);
+  }
   row(io, 'Choices', choicesText(receipt));
   if (receipt.exclude.length) row(io, 'Never opened', receipt.exclude.join(', '));
-  printSteps(io, now, observedRun(receipt));
+  printSteps(io, now, observedRun(receipt), receipt.program);
   io.say("  Sandbox write approvals from earlier sessions don't carry over. A recorded plan approval does, while the plan is unchanged.");
   io.say('  I recheck the skills, your agent and your files before we continue.');
   io.say();
@@ -2180,6 +2409,14 @@ export async function resume(opts: JourneyOptions): Promise<number> {
   if (loaded.kind === 'invalid') io.say(`I can't read the saved Wizard receipt (${loaded.reason}). I'm leaving it as it is at ${WIZARD_DIR}/receipt.json.`);
   // Without a receipt, the skills' files still say where the integration stands.
   if (!existingContractFiles(repo).length) {
+    if (existingAddContractFiles(repo).length) {
+      const plan = readRepoFile(repo, ADD_PLAN, opts.exclude);
+      const rawCap = plan.kind === 'read' ? header(plan.text, 'Target capability') : undefined;
+      const resolved = rawCap ? resolveAddCapability(rawCap) : null;
+      io.say("I'll pick up from the additive Straddle files in this repo. First, confirm the details.");
+      io.say();
+      return newRun('add', resolved?.ok ? { ...opts, addCapability: resolved.capability } : opts, loaded, false);
+    }
     io.say(loaded.kind === 'none' ? "There's no saved Wizard run in this repo. Start one with `wizard`." : 'Start a new run with `wizard`; the unreadable file stays beside it.');
     return 1;
   }
@@ -2190,12 +2427,12 @@ export async function resume(opts: JourneyOptions): Promise<number> {
 
 export async function start(program: ProgramName, opts: JourneyOptions): Promise<number> {
   active.settled = null;
-  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs(program));
+  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs(program, opts.addCapability));
   if (typeof target === 'number') return target;
   opts = target;
   const { io, repo } = opts;
   const loaded = loadReceipt(repo);
-  const files = program === 'integration' ? existingContractFiles(repo) : [];
+  const files = program === 'integration' ? existingContractFiles(repo) : program === 'add' ? existingAddContractFiles(repo) : [];
   if (loaded.kind === 'found' || files.length) {
     let label: string | null;
     let skippable: string | null = null;
@@ -2210,7 +2447,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     } else {
       const now = currentProgress({ ...newReceipt({ repo, program, pid: process.pid }), exclude: opts.exclude }, programSkills(program, discover(repo, opts.exclude).providers).map((skill) => ({ skill, total: 0 })));
       io.say(io.bold('This repo already has Straddle files from an earlier run'));
-      printSteps(io, now, false);
+      printSteps(io, now, false, program);
       io.say();
       const at = nextStep(now.items);
       label = at ? `Resume at ${skillRoute(at).title}` : null;
@@ -2223,7 +2460,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     ], 0, opts.fix && program === 'audit' && loaded.kind === 'found' && loaded.receipt.program === 'audit' ? 'fresh' : undefined);
     io.say();
     if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!, opts.env);
-    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun('integration', opts, loaded, false);
+    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun(program === 'add' ? 'add' : 'integration', opts, loaded, false);
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
   return newRun(program, opts, loaded, true);
@@ -2333,14 +2570,20 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   // A new run over a saved one keeps its exclusions too; nothing here removes a protection the developer added.
   const exclude = loaded.kind === 'found' ? loaded.receipt.exclude : opts.exclude;
   const facts = discover(repo, exclude);
+  if (program === 'add' && !hasExistingStraddle(facts)) {
+    io.say('No existing Straddle integration was detected in this repository (no Straddle SDK declared in manifests and no active Straddle SDK or HTTP API usage found in non-test source files).');
+    io.say('Run `wizard` for greenfield onboarding, or run `wizard add` inside a repository that already uses Straddle.');
+    return 1;
+  }
   const context: Receipt['context'] = {
     language: { value: facts.language.value, source: 'detected' },
     framework: { value: facts.framework.value, source: 'detected' },
     choices: null,
-    providers: [...facts.providers],
-    providerDetails: facts.providerDetails,
+    providers: program === 'add' ? [] : [...facts.providers],
+    providerDetails: program === 'add' ? [] : facts.providerDetails,
     bankLink: facts.bankLink,
     ...(hasExistingStraddle(facts) ? { straddleSdk: persistableStraddleSdk(facts.straddleSdk), straddleUsage: facts.straddleUsage } : {}),
+    ...(program === 'add' ? { existingGoal: 'add-capability' as const, ...(opts.addCapability ? { addCapability: opts.addCapability } : {}) } : {}),
   };
   const hasExistingIntegration = program === 'integration' && loaded.kind === 'none' && fresh && hasExistingStraddle(facts);
   const hasProviderChoice = !hasExistingIntegration && program === 'integration' && facts.providers.length > 0;
@@ -2362,7 +2605,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         {
           label: 'Add a capability',
           value: 'add-capability' as const,
-          hint: `Add another Straddle product or flow (${stepTitles(programSkills('integration', []))})`,
+          hint: `Add one Straddle capability (${stepTitles(programSkills('add', []))} + payment review)`,
         },
         {
           label: 'Upgrade SDK and check changelog',
@@ -2402,10 +2645,14 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         break;
       }
       if (pick === 'add-capability') {
-        selectedProgram = 'integration';
+        const chosen = await chooseAddCapabilityFromMenu(io, facts.straddleUsage);
+        if (chosen === null) { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
+        if (chosen === 'back') continue;
+        selectedProgram = 'add';
         context.providers = [];
         context.providerDetails = [];
         context.existingGoal = 'add-capability';
+        context.addCapability = chosen;
         break;
       }
       if (pick === 'upgrade-sdk') {
@@ -2464,6 +2711,24 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
       continue;
     }
+    if (selectedProgram === 'add' && !context.addCapability) {
+      type AddMenuChoice = AddCapability | 'change' | 'privacy' | 'cancel';
+      const pick = await io.choose<AddMenuChoice>('Which Straddle capability do you want to add?', [
+        ...addCapabilityOptions(facts.straddleUsage),
+        { label: 'Change detected context', value: 'change' as const },
+        { label: 'Privacy and data', value: 'privacy' as const },
+        { label: 'Cancel', value: 'cancel' as const },
+      ], 0);
+      io.say();
+      if (pick === 'change') { await correctContext(io, context); continue; }
+      if (pick === 'privacy') { printPrivacy(io, facts); continue; }
+      if (!pick || pick === 'cancel') { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
+      context.addCapability = pick;
+      context.existingGoal = 'add-capability';
+      context.providers = [];
+      context.providerDetails = [];
+      break;
+    }
     const pick = hasProviderChoice
       ? await io.choose('Ready?', [
         {
@@ -2519,12 +2784,16 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     saveReceipt(receipt);
     active.receipt = receipt;
   }
+  const hasPreservedFiles = () => fresh && (
+    (selectedProgram === 'integration' && existingContractFiles(repo).length > 0)
+    || (selectedProgram === 'add' && existingAddContractFiles(repo).length > 0)
+  );
   const cancel = (reason: string) => {
     if (deferReceipt) {
-      io.say(fresh && selectedProgram === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier run and Straddle files stay where they were.' : 'Cancelled. Your earlier run stays where it was.');
+      io.say(hasPreservedFiles() ? 'Cancelled. Your earlier run and Straddle files stay where they were.' : 'Cancelled. Your earlier run stays where it was.');
       return 130;
     }
-    io.say(fresh && selectedProgram === 'integration' && existingContractFiles(repo).length ? 'Cancelled. Your earlier Straddle files stay where they were.' : 'Cancelled.');
+    io.say(hasPreservedFiles() ? 'Cancelled. Your earlier Straddle files stay where they were.' : 'Cancelled.');
     return finish(receipt, 'aborted', reason);
   };
 
@@ -2547,6 +2816,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   if (fresh) {
     keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
     if (selectedProgram === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
+    else if (selectedProgram === 'add') keepAside(io, repo, ADD_CONTRACT_FILES, `previous-${stamp}`);
     pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
   }
   saveReceipt(receipt);
