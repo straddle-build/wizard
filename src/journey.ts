@@ -3008,15 +3008,15 @@ async function applyGuidedUpgrade(
       cliDir: cli.kind === 'bundled' ? cli.dir : null,
       platform: process.platform,
     });
+    const before = snapshot(repo, receipt.exclude);
+    const beforeProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
+    const startedAt = new Date().toISOString();
     io.say(io.bold(`Guided SDK upgrade in ${label}`));
     io.say("  Manual: I start no agent. Here's the upgrade handoff:");
     todo.slice(0, 2).forEach((s, i) => io.say(`    ${i + 1}. ${s}`));
     for (const line of prompt.split('\n')) io.say(`         ${line}`);
     todo.slice(2).forEach((s, i) => io.say(`    ${i + 3}. ${s}`));
     io.say();
-    const before = snapshot(repo, receipt.exclude);
-    const beforeProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
-    const startedAt = new Date().toISOString();
     const back = await io.choose('Next', [
       { label: "I'm back: verify upgrade and run payment review", value: true },
       { label: 'Stop here', value: false },

@@ -101,6 +101,7 @@ Use a focused command when you already know the next step.
 | Review production readiness | `wizard go-live` |
 | Review an existing integration | `wizard audit` (or `wizard audit <area>` for plugin-declared audit areas) |
 | Add a capability to an existing integration | `wizard add [capability]` (`charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, `returns`) |
+| Check SDK and changelog gaps | `wizard upgrade` (or `wizard upgrade --json` for read-only JSON output) |
 
 The table assumes a global installation. With npx, replace `wizard` with `npx @straddlecom/wizard@latest`. For example:
 
@@ -110,7 +111,7 @@ npx @straddlecom/wizard@latest plan
 
 Use `wizard skill list` (or `wizard skill list --json`) to inspect every skill in the resolved bundle, and `wizard skill <name>` to launch any published skill directly (for example `wizard skill straddle-setup` or `wizard skill straddle-payment-review`; `wizard skill run <name>` remains supported as an alias). The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
 
-To check local setup health without starting a coding agent, run `wizard doctor` (or `wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`).
+To check local setup health without starting a coding agent, run `wizard doctor` (or `wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`). To compare an existing integration's installed SDK and usage against the latest Straddle SDK releases and changelog, run `wizard upgrade` (or `wizard upgrade --json`).
 
 ## Contribute
 
