@@ -1402,3 +1402,63 @@ test('Straddle source inventory ignores comments, tests, mocks, fixtures, symlin
   assert.equal(manyFacts.straddleUsage.files[0], 'src/straddle-01.ts');
   assert.equal(manyFacts.straddleUsage.files.at(-1), `src/straddle-${String(MAX_STRADDLE_FILES).padStart(2, '0')}.ts`);
 });
+
+test('detects Straddle returns and reversals capability strictly inside matched Straddle files with zero false positives', () => {
+  const tsRepo = tempDir('straddle-returns-ts');
+  writeFiles(tsRepo, {
+    'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4' } }),
+    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle();\n",
+    'src/returns.ts': [
+      "import { straddle } from './straddle';",
+      'export async function handleReturn(chargeId: string, paykeyId: string, code: string) {',
+      "  if (code === 'R01') return straddle.charges.resubmit(chargeId, {});",
+      "  if (code === 'R29') return straddle.paykeys.unblock(paykeyId);",
+      '  return straddle.charges.refund(chargeId, { amount: 500 });',
+      '}',
+    ].join('\n'),
+  });
+  assert.deepEqual(discover(tsRepo, []).straddleUsage?.capabilities, ['charges', 'paykeys', 'returns']);
+
+  const webhookRepo = tempDir('straddle-returns-webhook');
+  writeFiles(webhookRepo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/webhook.ts': [
+      "app.post('/webhooks/straddle', (req, res) => {",
+      "  const sig = req.headers['straddle-signature'];",
+      "  if (req.body.data.status === 'reversed' && req.body.data.status_details.source === 'customer_dispute') {",
+      '    clawBack(req.body.data.id);',
+      '  }',
+      '  res.sendStatus(200);',
+      '});',
+    ].join('\n'),
+  });
+  const webhookUsage = discover(webhookRepo, []).straddleUsage;
+  assert.deepEqual(webhookUsage?.capabilities, ['returns']);
+  assert.deepEqual(webhookUsage?.notifications, ['webhook']);
+
+  const directHttpRepo = tempDir('straddle-returns-http');
+  writeFiles(directHttpRepo, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/refund.ts': "export const refund = (id: string) => fetch(`https://sandbox.straddle.com/v1/charges/${id}/refund`, { method: 'POST' });\n",
+  });
+  assert.deepEqual(discover(directHttpRepo, []).straddleUsage?.capabilities, ['charges', 'returns']);
+
+  // Ordinary `return` statements, commented return codes, test files, and non-Straddle return handlers must not trigger `returns`.
+  const cleanRepo = tempDir('straddle-returns-negative');
+  writeFiles(cleanRepo, {
+    'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4' } }),
+    'src/charges.ts': [
+      "import Straddle from '@straddlecom/straddle';",
+      'const straddle = new Straddle();',
+      '// TODO: handle R01 reversed and bank_decline later',
+      'export async function createCharge(amount: number) {',
+      '  return straddle.charges.create({ amount });',
+      '}',
+    ].join('\n'),
+    'src/unrelated-returns.ts': "export const handle = (code: string) => code === 'R01' || code === 'reversed' ? 'bank_decline' : 'ok';\n",
+    'src/returns.test.ts': "import Straddle from '@straddlecom/straddle';\nnew Straddle().charges.refund('chg_1');\n",
+  });
+  const cleanUsage = discover(cleanRepo, []).straddleUsage;
+  assert.deepEqual(cleanUsage?.capabilities, ['charges']);
+  assert.deepEqual(cleanUsage?.files, ['src/charges.ts']);
+});

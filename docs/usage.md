@@ -140,6 +140,29 @@ wizard mcp tutorial --json
 
 `wizard mcp tutorial` performs one fixed read-only `straddle_get_account_context` call against `https://mcp.straddle.com/mcp` using Streamable HTTP, confirms the active environment is Sandbox, refuses Production or unverified responses, and prints actionable remediation when OAuth sign-in, bearer credentials, or network access is missing. It never modifies repository files or client configuration.
 
+## Add a capability to an existing integration
+
+Use `wizard add` in a repository that already uses Straddle to add one capability without re-answering Day-0 setup questions:
+
+```sh
+wizard add
+wizard add payouts
+```
+
+Supported capability slugs are `charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, and `returns` (common aliases such as `disbursements`, `webhook`, and `refunds` resolve to their canonical slug). Passing an unknown capability exits with code `2` and lists valid capabilities without starting an agent. Running `wizard add` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
+
+When you omit `[capability]` or choose **Add a capability** from the existing-integration menu, Wizard lists capabilities not yet detected in your source files first (highlighting `webhooks` when polling is detected) and also lets you select an already-detected capability to extend.
+
+`wizard add` runs in two gated phases followed by an advisory payment review:
+
+1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` without editing application code. Integrate and Test start only after Wizard verifies that the approved plan names your chosen capability and its SHA-256 hash matches.
+2. **Additive build and Sandbox test (`straddle-integrate` and `straddle-test`).** Starts only after `straddle-add-plan.md` is verified approved and Sandbox configuration passes. Wizard records a pre-implementation Git baseline, opens the edit gate to `straddle-add-plan.md`, requires a preview and approval for every Sandbox write, and writes `straddle-add-report.md` and `straddle-add-test-evidence.md`.
+3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. When the baseline is unavailable, the client is Cursor or Manual Codex, or the bundle lacks the review skill, Wizard skips the review and prints the `wizard review --base <ref>` command to run after committing.
+
+**Start fresh** keeps only earlier `straddle-add-*` files aside; it leaves your existing integration plans and reports in place. Claude Code Auto blocks file-tool writes to those prior contracts in both phases. Other editing tools, Codex, Cursor, and Manual sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
+
+Run `wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `wizard resume` and `wizard summary`.
+
 ## Resume and inspect a run
 
 Use the following commands to inspect progress and continue work:

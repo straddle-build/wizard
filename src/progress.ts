@@ -3,9 +3,10 @@
 // the Wizard's own record of a choice to finish without Go Live.
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { resolveAddCapability, type AddCapability } from './add.ts';
 import { readRepoFile } from './discovery.ts';
 import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
-import { INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRoute, type SkillName } from './programs.ts';
+import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName } from './programs.ts';
 import { sanitize } from './tui.ts';
 
 // The first `Label: value` line, plain or as a list item, as the skills write their status headers.
@@ -154,11 +155,18 @@ export function isAdoptedBaseline(planText: string): boolean {
   return statusWord(header(planText, 'Plan origin')) === 'adopted';
 }
 
-export function planApprovalFromText(file: string, text: string): PlanApprovalStatus {
+export function planApprovalFromText(file: string, text: string, capability?: AddCapability): PlanApprovalStatus {
   const adopted = isAdoptedBaseline(text);
   const planState = header(text, 'Plan state') ?? 'not recorded';
   if (statusWord(planState) !== 'approved') {
     return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Plan state: ${planState}` };
+  }
+  if (file === ADD_PLAN) {
+    const rawTarget = header(text, 'Target capability');
+    const target = rawTarget ? resolveAddCapability(rawTarget) : null;
+    if (statusWord(header(text, 'Plan origin')) !== 'additive' || !target?.ok || (capability && target.capability !== capability)) {
+      return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Expected an additive plan for ${capability ?? 'a supported target capability'}` };
+    }
   }
   const recorded = /sha256 ([0-9a-f]{64})\b/i.exec(header(text, 'Approval') ?? '')?.[1]?.toLowerCase() ?? null;
   const hash = approvalHash(text);
@@ -171,11 +179,11 @@ export function planApprovalFromText(file: string, text: string): PlanApprovalSt
   return { file, state: 'approved', adopted, planState, hash, detail: 'Plan state: Approved, and the plan is unchanged since' };
 }
 
-export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN): PlanApprovalStatus {
+export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN, capability?: AddCapability): PlanApprovalStatus {
   const plan = readRepoFile(repo, file, exclude);
   if (plan.kind === 'absent') return { file, state: 'missing', adopted: false, planState: null, hash: null, detail: 'not written yet' };
   if (plan.kind === 'skipped') return { file, state: 'skipped', adopted: false, planState: null, hash: null, detail: `not opened: ${plan.reason}` };
-  return planApprovalFromText(file, plan.text);
+  return planApprovalFromText(file, plan.text, capability);
 }
 
 // `hash`: the plan hash the file is for: a finished plan's approved hash, or the `Plan hash:` a report names.
@@ -183,10 +191,10 @@ export interface StepRecord { done: boolean; detail: string; hash?: string }
 type Read = (name: string) => { text: string } | { missing: string };
 
 // A plan is done when it says Approved and its recorded hash is the current content's: an edit after approval voids it.
-function planRecord(read: Read, file: string): StepRecord {
+function planRecord(read: Read, file: string, capability?: AddCapability): StepRecord {
   const plan = read(file);
   if ('missing' in plan) return { done: false, detail: plan.missing };
-  const status = planApprovalFromText(file, plan.text);
+  const status = planApprovalFromText(file, plan.text, capability);
   return status.state === 'approved'
     ? { done: true, detail: status.detail, hash: status.hash! }
     : { done: false, detail: status.detail };
@@ -194,32 +202,37 @@ function planRecord(read: Read, file: string): StepRecord {
 
 // A report is done when its Status says so and, where it names a plan, it was made for the current approved plan: the
 // plan its `Plan:` line names.
-function reportRecord(read: Read, file: string, complete: string, forPlan: boolean): StepRecord {
+function reportRecord(read: Read, file: string, complete: string, forPlan: boolean, requiredPlanFile?: string, capability?: AddCapability): StepRecord {
   const report = read(file);
   if ('missing' in report) return { done: false, detail: report.missing };
   const status = header(report.text, 'Status') ?? 'not recorded';
   const hash = header(report.text, 'Plan hash');
   if (statusWord(status) !== complete) return { done: false, detail: `Status: ${status}`, hash };
   if (!forPlan) return { done: true, detail: `Status: ${status}` };
+  const declaredPlan = header(report.text, 'Plan')?.trim();
+  const normalizedPlan = declaredPlan ? posix.normalize(declaredPlan) : '';
+  if (requiredPlanFile && normalizedPlan !== requiredPlanFile) {
+    return { done: false, detail: `Status: ${status}, but expected Plan: ${requiredPlanFile}`, hash };
+  }
   // `./straddle-migration-plan.md` names the same file.
-  const planFile = posix.normalize(header(report.text, 'Plan') ?? '') === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN;
-  const plan = planRecord(read, planFile);
+  const planFile = requiredPlanFile ?? (normalizedPlan === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN);
+  const plan = planRecord(read, planFile, capability);
   if (!plan.done) return { done: false, detail: `Status: ${status}, but ${planFile} is not approved as it stands`, hash };
   if (hash !== plan.hash) return { done: false, detail: `Status: ${status}, but for an earlier version of ${planFile}`, hash };
   return { done: true, detail: `Status: ${status}, for the current approved plan`, hash };
 }
 
 // What the step's contract file says, read under discovery's boundary: never a symlink or an excluded path.
-export function stepRecord(repo: string, exclude: readonly string[], skill: SkillName): StepRecord | null {
-  const record = skillRoute(skill).record;
+export function stepRecord(repo: string, exclude: readonly string[], skill: SkillName, program?: ProgramName, capability?: AddCapability): StepRecord | null {
+  const record = skillRecordFor(skill, program);
   if (!record) return null;
   const read: Read = (name) => {
     const f = readRepoFile(repo, name, exclude);
     return f.kind === 'read' ? { text: f.text } : { missing: f.kind === 'absent' ? 'not written yet' : `not opened: ${f.reason}` };
   };
-  if (!record.finished) return planRecord(read, record.file);
+  if (!record.finished) return planRecord(read, record.file, capability);
   // Setup comes before any plan; every later report counts only for the current approved plan.
-  return reportRecord(read, record.file, record.finished, skill !== 'straddle-setup');
+  return reportRecord(read, record.file, record.finished, skill !== 'straddle-setup', record.planFile, capability);
 }
 
 export interface StepProgress {
@@ -240,15 +253,15 @@ export interface StepProgress {
 }
 
 // `observed`: the client shows the Wizard the agent's handoffs (Claude Code and Codex in Auto).
-export function progress(repo: string, exclude: readonly string[], steps: ReadonlyArray<{ skill: SkillName; total: number }>, events: readonly ObservedEvent[], observed: boolean): StepProgress[] {
+export function progress(repo: string, exclude: readonly string[], steps: ReadonlyArray<{ skill: SkillName; total: number }>, events: readonly ObservedEvent[], observed: boolean, program?: ProgramName, capability?: AddCapability): StepProgress[] {
   const items = steps.map(({ skill, total }) => {
-    const record = stepRecord(repo, exclude, skill);
+    const record = stepRecord(repo, exclude, skill, program, capability);
     const entered = stepEntries(events, skill).length;
     const reported = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
     const marker = reported?.kind === 'marker' ? reported.marker : undefined;
     const route = skillRoute(skill);
     const agrees = marker?.kind === 'handoff' && route.advanceOn.includes(marker.status ?? '');
-    const reportFile = !observed && !record ? route.report : undefined;
+    const reportFile = !observed && !record ? skillReportFor(skill, program) : undefined;
     const reportPresent = reportFile ? readRepoFile(repo, reportFile, exclude).kind === 'read' : false;
     const done = observed ? agrees && (record ? record.done : entered > 0 || !isKnownSkill(skill)) : record ? record.done : reportPresent;
     const finished = record ? record.done : done;
@@ -319,7 +332,12 @@ export const RECORDED_IDS = [
   ['straddle-test-evidence.md', 'Server-side resources', 'Resource', 'Created, reused, or observed'],
 ] as const;
 
-export type RecordedIdFile = (typeof RECORDED_IDS)[number][0];
+export const ADD_RECORDED_IDS = [
+  [ADD_INTEGRATION_REPORT, 'Sandbox writes run', 'Operation', 'Created or reused'],
+  [ADD_TEST_EVIDENCE, 'Server-side resources', 'Resource', 'Created, reused, or observed'],
+] as const;
+
+export type RecordedIdFile = (typeof RECORDED_IDS)[number][0] | (typeof ADD_RECORDED_IDS)[number][0];
 
 export interface SandboxIdRecord {
   file: RecordedIdFile;
@@ -356,14 +374,15 @@ export function latestTestRun(text: string): string {
 
 // `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),
 // whose records are nothing Straddle holds, so none of them is listed as a Sandbox ID.
-export function extractRecordedSandboxIds(repo: string, exclude: readonly string[]): RecordedSandboxIds {
+export function extractRecordedSandboxIds(repo: string, exclude: readonly string[], program?: ProgramName): RecordedSandboxIds {
   const records: SandboxIdRecord[] = [];
   const synthetic: string[] = [];
   let leftOut = 0;
-  for (const [file, heading, name, originCol] of RECORDED_IDS) {
+  const sources = program === 'add' ? ADD_RECORDED_IDS : RECORDED_IDS;
+  for (const [file, heading, name, originCol] of sources) {
     const recorded = readRepoFile(repo, file, exclude);
     if (recorded.kind !== 'read') continue;
-    const run = file === 'straddle-test-evidence.md' ? latestTestRun(recorded.text) : recorded.text;
+    const run = file === 'straddle-test-evidence.md' || file === ADD_TEST_EVIDENCE ? latestTestRun(recorded.text) : recorded.text;
     if (/offline synthetic/i.test(header(run, 'Target') ?? '')) { synthetic.push(file); continue; }
     for (const row of tableRows(section(run, heading))) {
       const rawId = row.ID ?? '';

@@ -1,6 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
@@ -33,6 +34,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
   wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
+  wizard add [capability]      Add one Straddle capability to an existing integration (plan approval, Sandbox test, payment review)
   wizard get-started | migrate | go-live
   wizard audit [area] [--fix]  Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
@@ -384,7 +386,18 @@ async function runAudit(area?: string): Promise<number> {
   return journey((opts) => start(resolved.program, opts), { resolvedBundle: prepared.bundle, commandArgs, fix: Boolean(values.fix) });
 }
 
-async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix'>): Promise<number> {
+async function runAdd(capability?: string): Promise<number> {
+  clientOption();
+  modeOption();
+  if (capability !== undefined) {
+    const resolved = resolveAddCapability(capability);
+    if (!resolved.ok) fail(formatAddCapabilityError(resolved), 2);
+    return journey((opts) => start('add', opts), { commandArgs: ['add', resolved.capability], addCapability: resolved.capability });
+  }
+  return journey((opts) => start('add', opts), { commandArgs: ['add'] });
+}
+
+async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
   const opts: JourneyOptions = {
@@ -565,6 +578,7 @@ async function main(): Promise<number> {
   }
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (command === 'audit') return runAudit(sub);
+  if (command === 'add') return runAdd(sub);
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
   if (command === 'review' && sub === undefined) return review();

@@ -147,6 +147,40 @@ test('a receipt whose run id, program, client, session skill or session id is no
   }
 });
 
+test('loadReceipt round-trips add program receipts with addCapability and returns usage, and rejects hostile or missing addCapability', () => {
+  const repo = nextRepo();
+  const good = newReceipt({ repo, program: 'add', pid: process.pid });
+  good.context.addCapability = 'payouts';
+  good.context.existingGoal = 'add-capability';
+  good.context.straddleUsage = {
+    capabilities: ['charges', 'returns'],
+    notifications: ['webhook'],
+    directApi: false,
+    files: ['src/charges.ts', 'src/returns.ts'],
+  };
+  saveReceipt(good);
+  const loaded = loadReceipt(repo);
+  assert.equal(loaded.kind, 'found');
+  if (loaded.kind === 'found') {
+    assert.equal(loaded.receipt.program, 'add');
+    assert.equal(loaded.receipt.context.addCapability, 'payouts');
+    assert.deepEqual(loaded.receipt.context.straddleUsage?.capabilities, ['charges', 'returns']);
+  }
+
+  const badCases: Array<[string, Record<string, unknown>]> = [
+    ['missing addCapability on add program', { context: { ...good.context, addCapability: undefined } }],
+    ['prototype pollution __proto__', { context: { ...good.context, addCapability: '__proto__' } }],
+    ['prototype key constructor', { context: { ...good.context, addCapability: 'constructor' } }],
+    ['alias instead of canonical slug', { context: { ...good.context, addCapability: 'payout' } }],
+    ['ANSI escape in addCapability', { context: { ...good.context, addCapability: '\x1b[31mpayouts\x1b[0m' } }],
+    ['non-string addCapability', { context: { ...good.context, addCapability: 42 } }],
+  ];
+  for (const [what, patch] of badCases) {
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({ ...good, ...patch }));
+    assert.equal(loadReceipt(repo).kind, 'invalid', what);
+  }
+});
+
 test('provider evidence from a long workspace path survives a receipt round trip', () => {
   const repo = tempDir('long-workspace');
   const workspace = `apps/${'a'.repeat(249)}`;

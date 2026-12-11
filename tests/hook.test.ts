@@ -3,13 +3,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ADD_CONTRACT_FILES, ADD_PLAN, CONTRACT_FILES, INTEGRATION_PLAN } from '../src/programs.ts';
 import { ROOT, nextRepo, tempDir, writeFiles } from './helpers.ts';
 
 const HOOK = join(ROOT, 'src', 'hook.ts');
 
-function runHook(repo: string, events: string, gate: string, payload: object, cwd?: string) {
-  const r = spawnSync(process.execPath, [HOOK, '--events', events, '--repo', repo, '--gate', gate], { input: JSON.stringify(payload), encoding: 'utf8', ...(cwd ? { cwd } : {}) });
-  return { status: r.status, decision: r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision : undefined };
+function runHook(repo: string, events: string, gate: string, payload: object, cwd?: string, protect: readonly string[] = []) {
+  const r = spawnSync(process.execPath, [HOOK, '--events', events, '--repo', repo, '--gate', gate, ...protect.length ? ['--protect', protect.join(',')] : []], { input: JSON.stringify(payload), encoding: 'utf8', ...(cwd ? { cwd } : {}) });
+  const output = r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : undefined;
+  return { status: r.status, decision: output?.permissionDecision, reason: output?.permissionDecisionReason };
 }
 
 function recorded(events: string) {
@@ -63,7 +65,8 @@ test('a directory does not satisfy the plan gate, and an unavailable event store
   const denied = runHook(repo, join(repo, 'missing', 'events.jsonl'), 'straddle-integration-plan.md', {
     hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: 'src/main.ts' },
   });
-  assert.deepEqual(denied, { status: 0, decision: 'deny' });
+  assert.equal(denied.status, 0);
+  assert.equal(denied.decision, 'deny');
 });
 
 test('fails closed on an edit payload it cannot read', () => {
@@ -334,4 +337,57 @@ test('empty --gate denies repo source edits even after straddle-audit-report.md 
     tool_input: { file_path: join(repo, 'src/app/page.tsx') },
   });
   assert.equal(remediationEdit.decision, undefined);
+});
+
+test('additive artifacts are writable with empty --gate while pre-existing straddle-integration-plan.md never unlocks app edits', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-add-gate'), 'e.jsonl');
+  writeFiles(repo, { 'straddle-integration-plan.md': '# Approved prior plan\n' });
+
+  const pre = (gate: string, file: string) =>
+    runHook(repo, events, gate, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(repo, file), content: 'x' } });
+
+  // Phase 1 (--gate ''): straddle-add-plan.md is allowed, app source is denied even with prior straddle-integration-plan.md.
+  assert.equal(pre('', 'straddle-add-plan.md').decision, undefined);
+  assert.equal(pre('', 'straddle-add-report.md').decision, undefined);
+  assert.equal(pre('', 'straddle-add-test-evidence.md').decision, undefined);
+  assert.equal(pre('', 'src/payouts.ts').decision, 'deny');
+
+  // Phase 2 (--gate straddle-add-plan.md): denied until straddle-add-plan.md is a regular file (symlink does not unlock).
+  const outside = join(tempDir('hook-add-outside'), 'plan.md');
+  writeFileSync(outside, '# Fake\n');
+  symlinkSync(outside, join(repo, 'straddle-add-plan.md'));
+  assert.equal(pre('straddle-add-plan.md', 'src/payouts.ts').decision, 'deny');
+
+  const repo2 = nextRepo();
+  writeFiles(repo2, { 'straddle-add-plan.md': '# Additive plan\n' });
+  assert.equal(
+    runHook(repo2, events, 'straddle-add-plan.md', { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(repo2, 'src/payouts.ts'), content: 'x' } }).decision,
+    undefined,
+  );
+});
+
+test('prior contracts stay read-only in both additive phases; only denied edits are recorded', () => {
+  const repo = nextRepo();
+  const events = join(tempDir('hook-add-protect'), 'events.jsonl');
+  writeFiles(repo, { [ADD_PLAN]: '# Additive plan', [INTEGRATION_PLAN]: '# Prior plan', 'original-evidence.md': '# Earlier evidence' });
+  symlinkSync(INTEGRATION_PLAN, join(repo, 'plan-shortcut.md'));
+  symlinkSync('original-evidence.md', join(repo, 'straddle-test-evidence.md'));
+  for (const gate of ['', ADD_PLAN]) {
+    const pre = (file: string) => runHook(repo, events, gate, {
+      hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: file, content: 'updated report' },
+    }, undefined, CONTRACT_FILES);
+    for (const file of [...CONTRACT_FILES, 'plan-shortcut.md']) {
+      const denied = pre(file);
+      assert.equal(denied.decision, 'deny', file);
+      for (const target of ADD_CONTRACT_FILES) assert.ok(denied.reason.includes(target));
+    }
+    for (const file of ADD_CONTRACT_FILES) {
+      const allowed = pre(file);
+      assert.equal(allowed.status, 0, file);
+      assert.equal(allowed.decision, undefined, file);
+    }
+  }
+  assert.deepEqual(recorded(events).map((e) => [e.kind, e.path]), ['', ADD_PLAN].flatMap(() =>
+    [...CONTRACT_FILES, INTEGRATION_PLAN].map((file) => ['edit-denied', file])));
 });
