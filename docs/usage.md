@@ -140,6 +140,27 @@ wizard mcp tutorial --json
 
 `wizard mcp tutorial` performs one fixed read-only `straddle_get_account_context` call against `https://mcp.straddle.com/mcp` using Streamable HTTP, confirms the active environment is Sandbox, refuses Production or unverified responses, and prints actionable remediation when OAuth sign-in, bearer credentials, or network access is missing. It never modifies repository files or client configuration.
 
+## Add a capability to an existing integration
+
+Use `wizard add` in a repository that already uses Straddle to add one capability without re-answering Day-0 setup questions:
+
+```sh
+wizard add
+wizard add payouts
+```
+
+Supported capability slugs are `charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, and `returns` (common aliases such as `disbursements`, `webhook`, and `refunds` resolve to their canonical slug). Passing an unknown capability exits with code `2` and lists valid capabilities without starting an agent. Running `wizard add` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
+
+When you omit `[capability]` or choose **Add a capability** from the existing-integration menu, Wizard lists capabilities not yet detected in your source files first (highlighting `webhooks` when polling is detected) and also lets you select an already-detected capability to extend.
+
+`wizard add` runs in two gated phases followed by an advisory payment review:
+
+1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` while blocking application code edits. Integrate and Test never start until `straddle-add-plan.md` is explicitly approved with a matching SHA-256 hash.
+2. **Additive build and Sandbox test (`straddle-integrate` and `straddle-test`).** Starts only after `straddle-add-plan.md` is verified approved and Sandbox configuration passes. Wizard records a pre-implementation Git baseline, opens the edit gate to `straddle-add-plan.md`, requires a preview and approval for every Sandbox write, and writes `straddle-add-report.md` and `straddle-add-test-evidence.md`.
+3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to `straddle-add-plan.md`'s hash. On non-Git repositories, Cursor, Manual Codex, or plugin bundles without `straddle-payment-review`, Wizard skips the review cleanly and prints the `wizard review --base <ref>` command to run after committing.
+
+`wizard add` preserves existing greenfield contract files (`straddle-setup.md`, `straddle-integration-plan.md`, `straddle-migration-plan.md`, `straddle-migration-report.md`, `straddle-integration-report.md`, `straddle-test-evidence.md`, and `straddle-go-live-report.md`) untouched, even when you choose **Start fresh** (only earlier `straddle-add-*` files are kept aside). Run `wizard resume` to continue an interrupted, draft, or configuration-blocked `wizard add` run.
+
 ## Resume and inspect a run
 
 Use the following commands to inspect progress and continue work:

@@ -100,6 +100,7 @@ Use a focused command when you already know the next step.
 | Test the integration in sandbox | `wizard test` |
 | Review production readiness | `wizard go-live` |
 | Review an existing integration | `wizard audit` (or `wizard audit <area>` for plugin-declared audit areas) |
+| Add a capability to an existing integration | `wizard add [capability]` (`charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, `returns`) |
 
 The table assumes a global installation. With npx, replace `wizard` with `npx @straddlecom/wizard@latest`. For example:
 
