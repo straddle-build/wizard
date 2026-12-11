@@ -8,7 +8,7 @@ import { CLIENT_NAMES, type ClientName } from './clients.ts';
 import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_STRADDLE_FILES, PROVIDER_NAMES, STRADDLE_CAPABILITIES, STRADDLE_NOTIFICATIONS, isProviderName, isProviderPackage, isProviderPath, isStraddleCapability, isStraddleNotification, isStraddleSdkVersion, type BankLink, type ProviderDetection, type StraddleSdk, type StraddleUsage } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
-import { PROGRAMS, REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
+import { CONTRACT_FILES, PROGRAMS, REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
 
 export const RECEIPT_SCHEMA = 'straddle-wizard/receipt@2';
 export const WIZARD_DIR = '.straddle-wizard';
@@ -44,6 +44,8 @@ export interface SessionRun {
   endedAt: string | null;
   exit: { code: number | null; signal: string | null } | null;
   changedFiles: string[];
+  // Pending additive session: file metadata only, never contents. A Manual handoff can outlive this process.
+  priorContracts?: Record<string, string>;
   // What the before-and-after comparison could not cover (file limit, unreadable paths). Empty means it covered
   // every file discovery may open.
   evidenceLimits: string[];
@@ -258,6 +260,9 @@ function receiptProblem(r: unknown): string | null {
     if (!Array.isArray(skills) || !skills.every((s) => typeof s === 'string' && isSkillId(s))) return 'unknown session skill';
     const role = field(session, 'role');
     if (role !== undefined && role !== 'review') return 'unknown session role';
+    const prior = field(session, 'priorContracts');
+    if (prior !== undefined && (program !== 'add' || !prior || typeof prior !== 'object' || Array.isArray(prior)
+      || !Object.entries(prior).every(([file, stamp]) => (CONTRACT_FILES as readonly string[]).includes(file) && typeof stamp === 'string' && stamp.length <= 160))) return 'invalid prior contract snapshot';
     for (const key of ['changedFiles', 'evidenceLimits', 'checklist']) {
       const list = field(session, key);
       if (!Array.isArray(list) || !list.every((s) => typeof s === 'string')) return `invalid session ${key}`;

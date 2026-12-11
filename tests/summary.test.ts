@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { appendEvents } from '../src/events.ts';
@@ -746,9 +746,11 @@ test('summary tracks completed wizard add runs from additive artifacts and binds
   const payoutId = '11111111-2222-4333-8444-555555555555';
   writeFiles(repo, {
     'straddle-integration-plan.md': greenPlan.text,
+    'straddle-integration-report.md': 'Status: complete\n\n## Changed files\n\n| File | Change |\n| --- | --- |\n| prior.ts | earlier integration |\n',
+    'straddle-go-live-report.md': 'Status: ready\nResult: ready for Production\n\n## Verify before merging\n\n- [ ] Earlier release checklist\n',
     'straddle-add-plan.md': addApproved,
     'straddle-add-report.md': `# Straddle integration report\n\nStatus: complete\nPlan: straddle-add-plan.md\nPlan hash: ${addHash}\n\n## Changed files\n\n| File | Change, in one line |\n| --- | --- |\n| src/payouts.ts | added payouts |\n`,
-    'straddle-add-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-add-plan.md\nPlan hash: ${addHash}\nLatest run: r1\n\n## Run r1, 2026-12-11\n\n- Target: Straddle Sandbox\n\n### Server-side resources\n\n| Resource | ID | Created, reused, or observed |\n| --- | --- | --- |\n| payout | ${payoutId} | created |\n`,
+    'straddle-add-test-evidence.md': `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-add-plan.md\nPlan hash: ${addHash}\nLatest run: r2\n\n## Run r1, 2026-12-10\n\n### Server-side resources\n\n| Resource | ID | Created, reused, or observed |\n| --- | --- | --- |\n| payout | 33333333-2222-4333-8444-555555555555 | created |\n\n## Run r2, 2026-12-11\n\n- Target: Straddle Sandbox\n\n### Server-side resources\n\n| Resource | ID | Created, reused, or observed |\n| --- | --- | --- |\n| payout | ${payoutId} | created |\n\n## Verify before merging\n\n- [ ] Verify payouts\n`,
     'straddle-payment-review.md': `# Straddle payment review\n\nStatus: clean\nPlan hash: ${addHash}\nCode hash: ${'b'.repeat(64)}\nSession files reviewed: 1\n\n## Findings\n\n| Severity | File:line | Impact | Fix |\n| --- | --- | --- | --- |\n| none | - | - | - |\n`,
   });
   const receipt = newReceipt({ repo, program: 'add', pid: process.pid });
@@ -773,4 +775,26 @@ test('summary tracks completed wizard add runs from additive artifacts and binds
   assert.deepEqual(built.summary.sandboxIds.records.map((r) => [r.file, r.id]), [['straddle-add-test-evidence.md', payoutId]]);
   assert.deepEqual(built.summary.sandboxIds.staleFiles, []);
   assert.deepEqual(built.summary.scope.changedFiles.map((f) => f.file), ['src/payouts.ts']);
+  assert.equal(built.summary.goLive.state, 'not-run');
+  assert.deepEqual(built.summary.verifyChecklist, ['- [ ] Verify payouts']);
+  assert.deepEqual(built.summary.plans.map((plan) => plan.file), ['straddle-add-plan.md']);
+
+  rmSync(join(repo, WIZARD_DIR, 'receipt.json'));
+  const clone = buildPrSummary(repo);
+  assert.equal(clone.ok, true);
+  assert.equal(clone.summary.program, 'add');
+  assert.equal(clone.summary.complete, true);
+  assert.deepEqual(clone.summary.scope, built.summary.scope);
+  assert.deepEqual(clone.summary.sandboxIds, built.summary.sandboxIds);
+  assert.deepEqual(clone.summary.verifyChecklist, built.summary.verifyChecklist);
+  assert.deepEqual(clone.summary.paymentReview, built.summary.paymentReview);
+  assert.equal(clone.summary.goLive.state, 'not-run');
+
+  rmSync(join(repo, 'straddle-add-report.md'));
+  const evidence = join(repo, 'straddle-add-test-evidence.md');
+  writeFileSync(evidence, readFileSync(evidence, 'utf8').replace(addHash, '0'.repeat(64)));
+  const stale = buildPrSummary(repo);
+  assert.equal(stale.ok, true);
+  assert.deepEqual(stale.summary.sandboxIds.staleFiles, ['straddle-add-test-evidence.md']);
+  assert.deepEqual(stale.summary.scope.plannedFiles.map((f) => [f.file, f.source]), [['src/payouts.ts', 'straddle-add-plan.md']]);
 });

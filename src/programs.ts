@@ -28,7 +28,7 @@ export const CONTRACT_FILES = [
   'straddle-go-live-report.md',
 ] as const;
 
-// Files the skills themselves write as durable artifacts. The edit gate never blocks these.
+// Files eligible for pre-plan edits unless protected for this session.
 export const SKILL_ARTIFACTS = [
   ...CONTRACT_FILES,
   ...ADD_CONTRACT_FILES,

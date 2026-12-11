@@ -10,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
+import { appendEvents } from '../src/events.ts';
 import { cursorProjectSlug, start, type JourneyOptions } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
@@ -3741,6 +3742,7 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
       steps: ['01-decisions', '03-write-plan', '05-handoff', '06-show-me'],
       writes: [
         { path: 'src/payouts.ts', content: '// blocked before add plan\n' },
+        { path: 'straddle-integration-plan.md', content: '# Plan from the default skill template\n' },
         { path: 'straddle-add-plan.md', content: addPlan.text },
         { path: 'src/payouts.ts', content: '// blocked even after add plan in Phase 1\n' },
       ],
@@ -3750,6 +3752,7 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
       steps: ['01-begin', '07-handoff'],
       writes: [
         { path: 'src/payouts.ts', content: 'export async function createPayout() { return { ok: true }; }\n' },
+        { path: 'straddle-integration-report.md', content: '# Default integration report\n' },
         { path: 'straddle-add-report.md', content: makeAddReport(addPlan.hash, 'src/payouts.ts') },
       ],
       text: handoff('straddle-integrate', 'complete'),
@@ -3757,6 +3760,7 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
     'straddle-test': {
       steps: ['01-begin', '06-evidence'],
       writes: [
+        { path: 'straddle-test-evidence.md', content: '# Default test evidence\n' },
         { path: 'straddle-add-test-evidence.md', content: makeAddEvidence(addPlan.hash) },
       ],
       text: handoff('straddle-test', 'passed', ['- [ ] Payouts tested in Sandbox.']),
@@ -3786,6 +3790,9 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
   assert.match(planSettings.statusLine.command, /'--program' 'add'/);
   assert.match(planLaunch!.at(-1)!, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
   assert.match(r.stdout, /Blocked an application code edit during additive planning: src\/payouts\.ts/);
+  for (const name of ['straddle-integration-plan.md', 'straddle-integration-report.md', 'straddle-test-evidence.md']) {
+    assert.ok(r.stdout.includes(`Blocked an edit to a prior contract file during wizard add: ${name}`));
+  }
 
   // Phase 2: fresh session, --gate straddle-add-plan.md, builds and tests payouts.
   const buildSettings = JSON.parse(readFileSync(buildLaunch![buildLaunch!.indexOf('--settings') + 1]!, 'utf8'));
@@ -4145,4 +4152,106 @@ test('wizard add skips payment review gracefully on non-git repos and bundles wi
   assert.match(readFileSync(join(ctrlcRepo, 'src/payouts.ts'), 'utf8'), /addedPayout = true/);
   assert.equal(existsSync(join(ctrlcRepo, 'straddle-payment-review.md')), false);
   assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
+});
+
+test('receiptless resume runs the additive build in Cursor and warns about prior contract changes', async () => {
+  const plan = makeAddPlan('payouts', 'src/payouts.ts', true);
+  const repo = existingStraddleRepo({ 'straddle-integration-plan.md': APPROVED_PLAN, 'straddle-add-plan.md': plan.text });
+  const cursor = fakeClients('✓ Logged in as dev@example.com');
+  const bin = join(cursor.env.PATH.split(':')[0]!, 'cursor-agent');
+  writeFileSync(bin, readFileSync(bin, 'utf8') + `if [ "$1" = --workspace ]; then
+    echo 'Prior report was created' > "$2/straddle-integration-report.md"
+    cat > "$2/straddle-add-report.md" <<'REPORT'
+${makeAddReport(plan.hash, 'src/payouts.ts')}
+REPORT
+    cat > "$2/straddle-add-test-evidence.md" <<'EVIDENCE'
+${makeAddEvidence(plan.hash)}
+EVIDENCE
+  fi\n`);
+  const result = await runWizard(['resume', '--client', 'cursor', '--mode', 'auto'], { cwd: repo, env: { ...cursor.env, ...WITH_REVIEW }, input: ['1', '1'] });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.equal(readReceipt(repo).context.addCapability, 'payouts');
+  assert.match(result.stdout, /Warning: prior contract files changed[^\n]*straddle-integration-report\.md/);
+  assert.match(result.stdout, /Payment review skipped \(payment review runs in Claude Code or Codex, not Cursor\)/);
+  assert.equal(readFileSync(join(repo, 'straddle-integration-plan.md'), 'utf8'), APPROVED_PLAN);
+});
+
+test('Manual add checks prior contracts on immediate and deferred returns and finishes without replaying Test', async () => {
+  const repo = existingStraddleRepo({ 'straddle-integration-plan.md': APPROVED_PLAN });
+  const plan = makeAddPlan('returns', 'src/returns.ts', true);
+  const env = { ...WITH_REVIEW, HOME: repo, PATH: dirname(process.execPath), STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' };
+  let screen = '';
+  const output = Object.assign(new PassThrough(), { write: (chunk: string) => {
+    screen += chunk;
+    if (chunk.includes('Straddle Wizard program: straddle-plan.')) {
+      writeFiles(repo, { 'straddle-add-plan.md': plan.text, 'straddle-integration-plan.md': '# Changed during planning' });
+    }
+    return true;
+  } });
+  const answers = new PassThrough();
+  answers.end('1\n1\n2\n'); // Confirm, return from planning, then leave the build handoff open.
+  const code = await start('add', { repo, env, io: new Prompter(answers, output), bundlePath: SKILLS_SOURCE, client: 'codex', mode: 'manual', exclude: [], addCapability: 'returns', offerLog: false });
+  assert.equal(code, 0, screen);
+  assert.match(screen, /Warning: prior contract files changed[^\n]*straddle-integration-plan\.md/);
+  assert.match(screen, /Straddle Wizard program: straddle-integrate → straddle-test/);
+  writeFiles(repo, {
+    'straddle-test-evidence.md': '# Changed outside Wizard',
+    'straddle-add-report.md': makeAddReport(plan.hash, 'src/returns.ts'),
+    'straddle-add-test-evidence.md': makeAddEvidence(plan.hash),
+  });
+  const back = await runWizard(['resume'], { cwd: repo, env, input: ['1'] });
+  assert.equal(back.code, 0, back.stdout + back.stderr);
+  assert.match(back.stdout, /Warning: prior contract files changed[^\n]*straddle-test-evidence\.md/);
+  assert.match(back.stdout, /Payment review skipped \(in-session payment review runs in Manual Claude Code, not Manual Codex\)/);
+  assert.equal(readReceipt(repo).state, 'completed');
+  assert.doesNotMatch(back.stdout, /Here's the handoff/);
+});
+
+test('receiptless add reuses the target, but approval for a different capability never opens the build', async () => {
+  const plan = makeAddPlan('payouts', '\x1b[1msrc/payouts.ts\x1b[0m', true);
+  const repo = existingStraddleRepo({ 'straddle-add-plan.md': plan.text });
+  const r = await runWizard(['add', '--client', 'claude', '--mode', 'manual'], { cwd: repo, env: CONFIGURED, input: ['1', '1', '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stdout, /Which Straddle capability do you want to add|\x1b/);
+  assert.match(r.stdout, /Straddle Wizard program: straddle-integrate → straddle-test/);
+  const saved = readReceipt(repo);
+  assert.equal(saved.context.addCapability, 'payouts');
+  saved.context.addCapability = 'returns';
+  saveReceipt(saved);
+  const status = await runWizard(['status', '--json'], { cwd: repo, env: CONFIGURED });
+  const paste = JSON.parse(status.stdout).run.paste;
+  assert.match(paste, /Straddle Wizard program: straddle-plan\./);
+  assert.doesNotMatch(paste, /Straddle Wizard program: straddle-integrate/);
+});
+
+test('receiptless recovery at Test never labels already-implemented code a pre-implementation baseline', async () => {
+  const plan = makeAddPlan('payouts', 'src/payouts.ts', true);
+  const repo = existingStraddleRepo({
+    'straddle-add-plan.md': plan.text,
+    'straddle-add-report.md': makeAddReport(plan.hash, 'src/payouts.ts'),
+    'src/payouts.ts': 'export const alreadyImplemented = true;\n',
+  });
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const r = await runWizard(['resume', '--client', 'claude', '--mode', 'manual'], { cwd: repo, env: WITH_REVIEW, input: ['1', '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Straddle Wizard program: straddle-test\./);
+  assert.match(r.stdout, /no baseline from its first session/);
+  assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
+});
+
+test('a new additive approval ignores an older blocked handoff but still requires Sandbox before build', async () => {
+  const repo = existingStraddleRepo();
+  const plan = makeAddPlan('payouts', 'src/payouts.ts', true);
+  const saved = newReceipt({ repo, program: 'add', pid: process.pid });
+  saved.context.addCapability = 'payouts';
+  saved.client = 'claude';
+  saved.mode = 'auto';
+  saveReceipt(saved);
+  appendEvents(join(repo, '.straddle-wizard', 'events.jsonl'), [{ at: '2026-01-01T00:00:00Z', kind: 'marker', key: 'old:0', marker: { kind: 'handoff', skill: 'straddle-plan', status: 'blocked' } }]);
+  const claude = fakeClaude();
+  claude.sessions({ 'straddle-plan': { writes: [{ path: 'straddle-add-plan.md', content: plan.text }] } });
+  const result = await runWizard(['resume'], { cwd: repo, claude, input: ['1', '1'] });
+  assert.equal(result.code, 1, result.stdout + result.stderr);
+  assert.match(readReceipt(repo).stateReason, /configuration error: STRADDLE_API_KEY is not set/);
+  assert.equal(launches(claude).length, 1);
 });

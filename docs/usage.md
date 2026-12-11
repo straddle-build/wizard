@@ -155,11 +155,13 @@ When you omit `[capability]` or choose **Add a capability** from the existing-in
 
 `wizard add` runs in two gated phases followed by an advisory payment review:
 
-1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` while blocking application code edits. Integrate and Test never start until `straddle-add-plan.md` is explicitly approved with a matching SHA-256 hash.
+1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` without editing application code. Integrate and Test start only after Wizard verifies that the approved plan names your chosen capability and its SHA-256 hash matches.
 2. **Additive build and Sandbox test (`straddle-integrate` and `straddle-test`).** Starts only after `straddle-add-plan.md` is verified approved and Sandbox configuration passes. Wizard records a pre-implementation Git baseline, opens the edit gate to `straddle-add-plan.md`, requires a preview and approval for every Sandbox write, and writes `straddle-add-report.md` and `straddle-add-test-evidence.md`.
-3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to `straddle-add-plan.md`'s hash. On non-Git repositories, Cursor, Manual Codex, or plugin bundles without `straddle-payment-review`, Wizard skips the review cleanly and prints the `wizard review --base <ref>` command to run after committing.
+3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. When the baseline is unavailable, the client is Cursor or Manual Codex, or the bundle lacks the review skill, Wizard skips the review and prints the `wizard review --base <ref>` command to run after committing.
 
-`wizard add` preserves existing greenfield contract files (`straddle-setup.md`, `straddle-integration-plan.md`, `straddle-migration-plan.md`, `straddle-migration-report.md`, `straddle-integration-report.md`, `straddle-test-evidence.md`, and `straddle-go-live-report.md`) untouched, even when you choose **Start fresh** (only earlier `straddle-add-*` files are kept aside). Run `wizard resume` to continue an interrupted, draft, or configuration-blocked `wizard add` run.
+**Start fresh** keeps only earlier `straddle-add-*` files aside; it leaves your existing integration plans and reports in place. Claude Code Auto blocks file-tool writes to those prior contracts in both phases. Other editing tools, Codex, Cursor, and Manual sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
+
+Run `wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `wizard resume` and `wizard summary`.
 
 ## Resume and inspect a run
 

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, lstatSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
+import type { AddCapability } from './add.ts';
 import { EVENT_SURFACE } from './clients.ts';
 import { globPattern, openRegular, readRepoFile, type RepoFile } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
@@ -211,6 +212,7 @@ function readSafeObservedEvents(repo: string): ObservedEvent[] {
 function inspectPlanApproval(
   file: string,
   entry: RepoFile,
+  capability?: AddCapability,
 ): { summary: PlanApprovalSummary; approvedFullHash: string | null } {
   if (entry.kind === 'absent') {
     return {
@@ -224,7 +226,7 @@ function inspectPlanApproval(
       approvedFullHash: null,
     };
   }
-  const status = planApprovalFromText(file, entry.text);
+  const status = planApprovalFromText(file, entry.text, capability);
   if (status.state === 'unapproved') {
     const detail = status.adopted
       ? `${status.detail} (adopted baseline; requires review and approval)`
@@ -273,11 +275,12 @@ function extractDecisions(files: ReadonlyMap<string, RepoFile>, receipt: Receipt
     decisions.push({ label, value: cleaned, source });
   };
 
-  const integrationPlan = files.get(INTEGRATION_PLAN);
-  if (integrationPlan?.kind === 'read') {
-    const settled = extractPlanDecisions(integrationPlan.text);
+  const planFile = files.has(ADD_PLAN) ? ADD_PLAN : INTEGRATION_PLAN;
+  const plan = files.get(planFile);
+  if (plan?.kind === 'read') {
+    const settled = extractPlanDecisions(plan.text);
     for (const key of Object.keys(PLAN_LABELS) as PlanDecisionKey[]) {
-      if (settled[key]) add(DECISION_DISPLAY_LABELS[key], settled[key]!, INTEGRATION_PLAN);
+      if (settled[key]) add(DECISION_DISPLAY_LABELS[key], settled[key]!, planFile);
     }
   }
 
@@ -326,22 +329,15 @@ function extractFileChanges(
   const changedFiles: ChangedFileSummary[] = [];
   const seenChanged = new Set<string>();
 
-  const addReport = files.get(ADD_INTEGRATION_REPORT);
-  if (receipt?.program === 'add' && addReport?.kind === 'read') {
-    for (const row of tableRows(section(addReport.text, 'Changed files'))) {
-      addFileEntry(changedFiles, seenChanged, row.File ?? '', row['Change, in one line'] ?? row.Change, ADD_INTEGRATION_REPORT);
+  const reportFile = files.has(ADD_PLAN) ? ADD_INTEGRATION_REPORT : 'straddle-integration-report.md';
+  const report = files.get(reportFile);
+  if (report?.kind === 'read') {
+    for (const row of tableRows(section(report.text, 'Changed files'))) {
+      addFileEntry(changedFiles, seenChanged, row.File ?? '', row['Change, in one line'] ?? row.Change, reportFile);
     }
   }
-
-  const integrationReport = files.get('straddle-integration-report.md');
-  if (receipt?.program !== 'add' && integrationReport?.kind === 'read') {
-    for (const row of tableRows(section(integrationReport.text, 'Changed files'))) {
-      addFileEntry(changedFiles, seenChanged, row.File ?? '', row['Change, in one line'] ?? row.Change, 'straddle-integration-report.md');
-    }
-  }
-
   const migrationReport = files.get(MIGRATION_REPORT);
-  if (receipt?.program !== 'add' && migrationReport?.kind === 'read') {
+  if (migrationReport?.kind === 'read') {
     for (const row of tableRows(section(migrationReport.text, 'Changes'))) {
       addFileEntry(changedFiles, seenChanged, row.File ?? '', row.Change, MIGRATION_REPORT);
     }
@@ -360,26 +356,17 @@ function extractFileChanges(
   const plannedFiles: ChangedFileSummary[] = [];
   if (changedFiles.length === 0) {
     const seenPlanned = new Set<string>();
-    if (receipt?.program === 'add') {
-      const addPlan = files.get(ADD_PLAN);
-      if (addPlan?.kind === 'read') {
-        for (const row of tableRows(section(addPlan.text, 'File changes'))) {
-          addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, ADD_PLAN);
-        }
+    const planFile = files.has(ADD_PLAN) ? ADD_PLAN : INTEGRATION_PLAN;
+    const plan = files.get(planFile);
+    if (plan?.kind === 'read') {
+      for (const row of tableRows(section(plan.text, 'File changes'))) {
+        addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, planFile);
       }
-    } else {
-      const integrationPlan = files.get(INTEGRATION_PLAN);
-      if (integrationPlan?.kind === 'read') {
-        for (const row of tableRows(section(integrationPlan.text, 'File changes'))) {
-          addFileEntry(plannedFiles, seenPlanned, row.File ?? '', row.Change, INTEGRATION_PLAN);
-        }
-      }
-
-      const migrationPlan = files.get(MIGRATION_PLAN);
-      if (migrationPlan?.kind === 'read') {
-        for (const row of tableRows(section(migrationPlan.text, 'Authorized modifications'))) {
-          addFileEntry(plannedFiles, seenPlanned, row.Path ?? '', row['What is added'] || row.Change, MIGRATION_PLAN);
-        }
+    }
+    const migrationPlan = files.get(MIGRATION_PLAN);
+    if (migrationPlan?.kind === 'read') {
+      for (const row of tableRows(section(migrationPlan.text, 'Authorized modifications'))) {
+        addFileEntry(plannedFiles, seenPlanned, row.Path ?? '', row['What is added'] || row.Change, MIGRATION_PLAN);
       }
     }
   }
@@ -496,7 +483,7 @@ function extractVerifyChecklist(files: ReadonlyMap<string, RepoFile>, receipt: R
   const fromReceipt = receipt?.sessions.findLast((s) => s.checklist.length)?.checklist ?? [];
   const rawItems: string[] = [...fromReceipt];
   if (rawItems.length === 0) {
-    for (const file of receipt?.program === 'add' ? ADD_CHECKLIST_FILES : CHECKLIST_FILES) {
+    for (const file of files.has(ADD_PLAN) ? ADD_CHECKLIST_FILES : CHECKLIST_FILES) {
       const entry = files.get(file);
       if (entry?.kind !== 'read') continue;
       const items = section(entry.text, 'Verify before merging')
@@ -532,12 +519,11 @@ function staleSandboxFiles(
     if (!records.some((r) => r.file === file)) continue;
     const entry = files.get(file);
     if (entry?.kind !== 'read') continue;
-    const planFile = program === 'add'
-      ? ADD_PLAN
-      : posix.normalize(header(entry.text, 'Plan') ?? '') === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN;
+    const declared = posix.normalize(header(entry.text, 'Plan') ?? '');
+    const planFile = program === 'add' ? ADD_PLAN : declared === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN;
     const approvedHash = approvedFullHashes.get(planFile) ?? null;
     const reportHash = parseHex64(header(entry.text, 'Plan hash'));
-    if (!approvedHash || reportHash !== approvedHash) stale.push(file);
+    if (!approvedHash || reportHash !== approvedHash || (program === 'add' && declared !== ADD_PLAN)) stale.push(file);
   }
   return stale;
 }
@@ -737,7 +723,8 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   const receipt = loaded.kind === 'found' ? loaded.receipt : null;
   const effectiveExclude = [...new Set([...(receipt?.exclude ?? []), ...exclude])];
 
-  const allFiles = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES, REVIEW_REPORT] as const;
+  const program = receipt?.program ?? (ADD_CONTRACT_FILES.some((name) => existsSync(join(repo, name))) ? 'add' : 'integration');
+  const allFiles = [...(program === 'add' ? ADD_CONTRACT_FILES : CONTRACT_FILES), REVIEW_REPORT];
   const files = new Map<string, RepoFile>();
   for (const name of allFiles) {
     files.set(name, readRepoFile(repo, name, effectiveExclude));
@@ -766,13 +753,12 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     return { ok: false, reason: `No Straddle receipt or contract files found in ${clean(repo)}. Run \`wizard\` first.` };
   }
 
-  const hasMigrationFile = files.get(MIGRATION_PLAN)?.kind !== 'absent' || files.get(MIGRATION_REPORT)?.kind !== 'absent';
-  const program: ProgramName = receipt?.program ?? 'integration';
+  const hasMigrationFile = program !== 'add' && (files.get(MIGRATION_PLAN)?.kind !== 'absent' || files.get(MIGRATION_REPORT)?.kind !== 'absent');
   const providers = receipt?.context.providers ?? (hasMigrationFile ? ['migration'] : []);
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
   const events = readSafeObservedEvents(repo);
-  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program);
+  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program, receipt?.context.addCapability);
   if (!observed && receipt?.state === 'completed') {
     for (const item of items) {
       if (!item.finished && !skillRecordFor(item.skill, program) && !skillReportFor(item.skill, program)) {
@@ -805,12 +791,11 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
 
   const plans: PlanApprovalSummary[] = [];
   const approvedFullHashes = new Map<string, string>();
-  const includeAddPlan = program === 'add' || files.get(ADD_PLAN)?.kind !== 'absent';
-  const includeIntegrationPlan = (program !== 'migrate' && program !== 'add') || files.get(INTEGRATION_PLAN)?.kind !== 'absent';
+  const includeIntegrationPlan = program !== 'add' && (program !== 'migrate' || files.get(INTEGRATION_PLAN)?.kind !== 'absent');
   const includeMigrationPlan = hasMigrationFile || skills.includes('straddle-migrate');
 
-  if (includeAddPlan) {
-    const inspected = inspectPlanApproval(ADD_PLAN, files.get(ADD_PLAN)!);
+  if (program === 'add') {
+    const inspected = inspectPlanApproval(ADD_PLAN, files.get(ADD_PLAN)!, receipt?.context.addCapability);
     plans.push(inspected.summary);
     if (inspected.approvedFullHash) approvedFullHashes.set(ADD_PLAN, inspected.approvedFullHash);
   }
@@ -845,7 +830,9 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
 
   const reviewPlanKey = program === 'add' ? ADD_PLAN : INTEGRATION_PLAN;
   const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(reviewPlanKey) ?? null);
-  const goLive = extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
+  const goLive: GoLiveSummary = program === 'add'
+    ? { state: 'not-run', detail: 'Go Live is not part of an additive run.' }
+    : extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
   const verifyChecklist = extractVerifyChecklist(files, receipt);
 
   const base: Omit<PrSummary, 'markdown'> = {

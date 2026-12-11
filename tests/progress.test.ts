@@ -419,10 +419,13 @@ test('add program tracks dedicated additive artifacts independently from existin
   // Approved additive plan advances to straddle-integrate.
   writeFiles(repo, { [ADD_PLAN]: addApproved });
   assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add', 'returns')), 'straddle-plan', 'approval belongs to the selected capability');
 
   // An additive report naming straddle-integration-plan.md or using the greenfield plan hash must not finish Integrate.
   writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport('straddle-integration-plan.md', addHash) });
   assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
+  writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport().replace(`Plan: ${ADD_PLAN}\n`, '') });
+  assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate', 'a hash without an additive Plan header is not a completed report');
   writeFiles(repo, { [ADD_INTEGRATION_REPORT]: addReport(ADD_PLAN, hash) });
   assert.equal(nextStep(progress(repo, [], addSteps, [], false, 'add')), 'straddle-integrate');
 
