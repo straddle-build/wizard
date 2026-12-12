@@ -39,7 +39,7 @@ export function planModel(value?: string): Choices['integrationType'] | undefine
     case 'account': case 'direct': return 'direct';
     case 'saas': return 'SaaS';
     case 'marketplace': return 'marketplace';
-    default: return 'not decided';
+    default: return undefined;
   }
 }
 

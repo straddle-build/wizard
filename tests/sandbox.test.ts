@@ -35,7 +35,9 @@ test('Embed supports both platform models, but not Direct or an unresolved saved
   assert.equal(modelMatches('Direct', 'marketplace'), false);
   assert.equal(modelMatches('Direct', planModel('`account`')!), true);
   assert.equal(modelMatches('Embed', 'direct'), false);
-  assert.equal(modelMatches('Embed', planModel('platform')!), false);
+  assert.equal(planModel('platform'), undefined);
+  assert.equal(planModel('not decided'), undefined);
+  assert.equal(modelMatches('Embed', 'not decided'), false);
   assert.equal(modelMatches('Embed', 'SaaS'), true);
   assert.equal(modelMatches('Embed', 'marketplace'), true);
 });

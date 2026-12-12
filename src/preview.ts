@@ -198,7 +198,7 @@ export class Workspace extends Prompter {
     const savedModel = fresh ? undefined : planModel(planDecisions(scope).integrationType);
     const draft = new IntegrationDraft({
       ...context.choices,
-      ...(savedModel && savedModel !== 'not decided' ? { integrationType: savedModel } : {}),
+      ...(savedModel ? { integrationType: savedModel } : {}),
       client: opts.client ?? saved?.client ?? undefined, mode: opts.mode ?? saved?.mode ?? undefined,
     });
     const status = saved && savedStatus(saved);
