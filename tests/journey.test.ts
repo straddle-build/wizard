@@ -12,6 +12,7 @@ import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { appendEvents } from '../src/events.ts';
 import { cursorProjectSlug, start, upgrade, type JourneyOptions } from '../src/journey.ts';
+import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
@@ -1373,6 +1374,50 @@ test('Cursor Auto starts cursor-agent with no permission flag, writes no Claude 
   assert.deepEqual(receipt.sessions.map((s) => s.sessionId), [CURSOR_CHAT, CURSOR_CHAT]);
   assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'runs', receipt.runId)), []);
 });
+
+for (const kind of ['setup', 'plan', 'connected'] as const) {
+  test(`Workbench hands off only allowed steps: ${kind}`, async (t) => {
+    const repo = nextRepo();
+    const { env } = fakeClients('✓ Logged in as dev@example.com');
+    let prompt = '';
+    const workspace = new Workspace({
+      release() { },
+      show(page, send) {
+        if (page.kind === 'handoff') {
+          prompt = page.lines.join('\n');
+          if (kind === 'setup') writeFiles(repo, { 'straddle-setup.md': SETUP_FILE.replace('complete', 'blocked') });
+          send({ kind: 'choose', index: kind === 'setup' ? 1 : 2 });
+        } else {
+          assert.equal(page.kind, 'menu', page.title);
+          send({ kind: 'choose', index: 0 });
+        }
+      },
+    });
+    t.mock.method(workspace, 'configure', async () => {
+      workspace.sandbox = kind === 'connected' ? { kind, access: 'Direct' } : { kind };
+      return {
+        client: 'codex', mode: 'manual', env,
+        choices: { products: 'charges', integrationType: 'marketplace', sdk: 'TypeScript', notificationPath: 'FIFO endpoint' },
+      };
+    });
+    await start('integration', { repo, env, workspace, io: workspace, bundlePath: SKILLS_SOURCE, exclude: [], offerLog: false });
+    const receipt = readReceipt(repo);
+    if (kind === 'connected') {
+      assert.equal(prompt, '');
+      assert.match(receipt.stateReason, /business model no longer matches/);
+    } else {
+      assert.doesNotMatch(prompt, /straddle-integrate/);
+      if (kind === 'plan') {
+        assert.match(prompt, /program: straddle-plan\. Start at straddle-plan\./);
+        assert.match(prompt, /chose Plan without credentials/);
+      } else {
+        assert.match(prompt, /program: straddle-setup → straddle-plan\. Start at straddle-setup\./);
+        assert.equal(receipt.state, 'blocked');
+        assert.match(receipt.stateReason, /Setup blocked/);
+      }
+    }
+  });
+}
 
 test('Manual without a Sandbox configuration: status pastes what the run and resume hand off, from Plan, and nothing when the next step is blocked', async () => {
   const repo = nextRepo();

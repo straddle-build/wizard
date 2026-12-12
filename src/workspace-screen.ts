@@ -1,0 +1,141 @@
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
+import { type Item } from './integration-draft.ts';
+import { sanitize, splash } from './tui.ts';
+
+export interface Page {
+  kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
+  title: string;
+  project: string;
+  stack: string;
+  lines: string[];
+  items: Item[];
+  index: number;
+  selected?: number;
+  summary?: Item[];
+  field?: number;
+  notice?: string;
+  correct?: boolean;
+  editable?: boolean;
+  detour?: boolean;
+  keyIndex?: number;
+}
+export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'help' | 'correct' | 'sandbox' } | { kind: 'input'; value: string };
+export interface Screen {
+  show(page: Page, send: (action: Action) => void): void;
+  release(): void;
+}
+
+export function clean(value: string): string {
+  return sanitize(value).replaceAll('\n', ' ');
+}
+
+// Use readline for numbered input without the optional SDK. A paste can fill a text
+// field, but must never supply an answer to a menu, another prompt or a running child.
+export class Numbered implements Screen {
+  private stop?: () => void;
+
+  release() {
+    this.stop?.();
+    this.stop = undefined;
+  }
+
+  show(page: Page, send: (action: Action) => void) {
+    this.release();
+    const { stdin, stdout } = process;
+    const say = (line: string) => stdout.write(`${sanitize(line)}\n`);
+    const short = stdout.rows <= 18;
+    if (page.kind === 'home') splash({ width: stdout.columns, color: false }).forEach(say);
+    else say(`\n${page.title}`);
+    if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
+      page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
+    }
+    page.lines.forEach(say);
+    page.items.forEach((item, index) => {
+      say(`  ${index + 1}) ${item.label}${item.tag ? ` (${item.tag})` : ''}${page.selected === index ? ' [in draft]' : ''}`);
+      if (item.hint && (!short || page.kind !== 'edit')) say(`     ${item.hint}`);
+    });
+    if (short && page.kind === 'edit') say(`Preview: ${page.items[page.index]!.label}`);
+    if (page.notice) say(page.notice);
+    if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}${page.kind === 'edit' ? ' · ?2 Help for 2' : ''}`);
+    if (page.kind === 'busy') say('Esc Back');
+    const input = new PassThrough();
+    const hidden = page.kind === 'secret';
+    const rl = createInterface({ input, output: hidden ? undefined : stdout, terminal: true, historySize: 0 });
+    const wasRaw = stdin.isRaw;
+    stdin.setRawMode(true);
+    stdout.write('\x1b[?2004h');
+    let paste: string | undefined;
+    let masked = false;
+    const receive = (chunk: Buffer | string) => {
+      const value = chunk.toString();
+      if (value === '\x03') { this.release(); process.emit('SIGINT', 'SIGINT'); return; }
+      if (hidden && !masked && value !== '\x1b') {
+        stdout.write('********');
+        masked = true;
+      }
+      const start = value.indexOf('\x1b[200~');
+      if (paste !== undefined || start >= 0) {
+        const text = paste === undefined ? value.slice(start + 6) : paste + value;
+        const end = text.indexOf('\x1b[201~');
+        if (end < 0) {
+          // Keep enough to reject an oversized key and recognize a split end marker.
+          paste = text.length > 4103 ? text.slice(0, 4097) + text.slice(-6) : text;
+          return;
+        }
+        paste = undefined;
+        const pasted = text.slice(0, end);
+        if (page.keyIndex !== undefined) send({ kind: 'input', value: pasted });
+        else if (page.kind === 'input') rl.write(clean(pasted));
+        else if (hidden) {
+          rl.write(null, { ctrl: true, name: 'u' });
+          rl.write(pasted.trim().replace(/[\x00-\x1f\x7f]/g, ' '));
+        }
+        return;
+      }
+      if (value === '\x1b') { send({ kind: 'back' }); return; }
+      if (page.kind === 'busy' || (value.length > 1 && /[\r\n]/.test(value))) return;
+      if (hidden && rl.line.length > 4096 && value.length > 1) return;
+      input.write(chunk);
+    };
+    stdin.on('data', receive);
+    stdin.resume();
+    this.stop = () => {
+      stdin.off('data', receive);
+      stdin.pause();
+      rl.close();
+      input.destroy();
+      stdin.setRawMode(wasRaw);
+      stdout.write('\x1b[?2004l');
+      if (hidden) stdout.write('\n');
+    };
+    if (page.kind === 'busy') return;
+    const prompt = page.kind === 'input' ? '> ' : page.kind === 'info' ? 'Enter to return: ' : `Choose [${page.index + 1}] · 0 Back: `;
+    if (hidden) stdout.write('Key (hidden) · Enter Continue · Esc Back: ');
+    else {
+      rl.setPrompt(prompt);
+      rl.prompt();
+    }
+    rl.on('line', (line) => {
+      const answer = line.trim();
+      if (hidden) return send({ kind: 'input', value: answer });
+      if (page.kind === 'input') return send({ kind: 'input', value: clean(answer) });
+      if (answer === '0' || page.kind === 'info') return send({ kind: 'back' });
+      if (page.editable && answer.toLowerCase() === 's') return send({ kind: 'sandbox' });
+      if (page.editable && answer === 'g') {
+        page.summary!.forEach((item, index) => say(`  g${index + 1} ${item.label}: ${item.tag}`));
+        rl.prompt();
+        return;
+      }
+      if (page.editable && answer === 'g0' && page.correct) return send({ kind: 'correct' });
+      if (page.editable && /^g[1-6]$/.test(answer)) return send({ kind: 'jump', index: Number(answer.slice(1)) - 1 });
+      const help = answer.startsWith('?');
+      const digits = help ? answer.slice(1) : answer;
+      const index = digits ? Number(digits) - 1 : page.index;
+      if (!page.items[index] || (help && page.kind !== 'edit')) { rl.prompt(); return; }
+      if (help) { page.index = index; return send({ kind: 'help' }); }
+      send({ kind: 'choose', index });
+    });
+  }
+}

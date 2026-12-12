@@ -51,7 +51,7 @@ export const EVENT_SURFACE_NOTE: Record<ClientName, string> = {
   cursor: 'no live checklist: I read the files the skills write when it stops',
 };
 
-const BINARY: Record<ClientName, string> = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
+export const BINARY: Record<ClientName, string> = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
 const MCP_ONLY_BINARY: Record<McpOnlyClientName, string> = { vscode: 'code', copilot: 'copilot', opencode: 'opencode' };
 
 export interface Command {
@@ -229,14 +229,14 @@ type McpConfigRead =
   | { kind: 'missing'; path: string }
   | { kind: 'unverified'; path: string; reason: string }
   | {
-      kind: 'ok';
-      path: string;
-      raw: string;
-      layout: McpConfigLayout;
-      root: Record<string, unknown>;
-      serversMap: Record<string, unknown>;
-      servers: Record<StraddleMcpName, McpServerOwnership>;
-    };
+    kind: 'ok';
+    path: string;
+    raw: string;
+    layout: McpConfigLayout;
+    root: Record<string, unknown>;
+    serversMap: Record<string, unknown>;
+    servers: Record<StraddleMcpName, McpServerOwnership>;
+  };
 
 function readRegularUtf8NoFollow(path: string): { kind: 'missing' } | { kind: 'ok'; raw: string } | { kind: 'error'; reason: string } {
   try {
@@ -1260,7 +1260,7 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 }
 
 // `cliDir`: the bundled Straddle CLI's directory, which the developer puts first on PATH themselves, since I start nothing.
-export function manualHandoff(req: Pick<LaunchRequest, 'client' | 'skill' | 'repo' | 'context'> & { cliDir: string | null; platform: NodeJS.Platform }): Handoff {
+export function manualHandoff(req: Pick<LaunchRequest, 'client' | 'skill' | 'repo' | 'context'> & { cliDir: string | null; platform: NodeJS.Platform; preview?: boolean }): Handoff {
   const label = CLIENT_LABEL[req.client];
   const shell = req.platform === 'win32' ? 'PowerShell' : 'a shell';
   const path = req.cliDir ? ` Start it from ${shell} where you ran \`${prependPath(req.cliDir, req.platform)}\`, so the skills' \`straddle\` commands use the Wizard's Straddle CLI.` : '';
@@ -1270,7 +1270,9 @@ export function manualHandoff(req: Pick<LaunchRequest, 'client' | 'skill' | 'rep
       `Open ${req.repo} in ${label} with the Straddle plugin installed${req.client === 'cursor' ? ' from its team marketplace' : ''}.${path}`,
       `Paste this as your message to the ${label} agent:`,
       `Answer its questions there, and approve or deny each change and each Sandbox request. Nothing here counts as approval.`,
-      "When it stops, run `wizard resume`: I read the files the skills wrote and tell you what to paste next.",
+      req.preview
+        ? 'When the agent stops, return to Wizard and choose “I’m back: read the files”. If you printed this handoff, run `wizard --preview` in the same project and resume the saved run.'
+        : "When it stops, run `wizard resume`: I read the files the skills wrote and tell you what to paste next.",
     ],
   };
 }

@@ -18,6 +18,7 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "preview": "node src/cli.ts --preview",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --test-concurrency=1 tests/*.test.ts"
@@ -30,6 +31,7 @@
     "strip-ansi": "^7.2.0"
   },
   "optionalDependencies": {
-    "@straddlecom/cli": "^1.2.0"
+    "@straddlecom/cli": "^1.2.0",
+    "tui": "0.5.0"
   }
 }

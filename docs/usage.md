@@ -28,6 +28,18 @@ Without the key or sandbox environment, the guided run can proceed through plann
 
 Supply the key in Wizard's shell even if you saved it in the CLI. Claude Code's settings can also supply environment variables that override the shell inside its session. The skills check the environment again before sending requests.
 
+### Connect in the workspace preview
+
+Run `wizard --preview` in an interactive terminal. Choose **Build an integration**, review your project, then choose how to start:
+
+- **Set up Sandbox first.** Type or paste your key in **Sandbox API key** and press Enter to review the access check. In the numbered menu, choose **Enter a Sandbox key** first. You can also use the key from your shell. Wizard asks before reading from Sandbox. With Direct access, Wizard fills in **Business model** for you. With Embed access, choose SaaS or Marketplace if you haven't already. You can edit the choice in your draft. Setup uses your confirmed choice unless it finds a conflict.
+- **Run Setup** without verifying access. Your agent checks the project and tools, then stops if it finds a blocker. You can review the results in `straddle-setup.md`.
+- **Plan without credentials.** Your agent can save a plan for this project without making Straddle API requests. Setup stays pending.
+
+Press `S` in the draft to change the connection. To continue to implementation, verify a matching key and choose **Save for Straddle CLI**. Confirming **Save key and draft** replaces the credentials in `~/.config/straddle/config.toml` for all projects that use that login. Wizard doesn't put the key in your project or pass it to the agent. Configure your app separately.
+
+To resume, run `wizard --preview` again and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
+
 ## Configure an agent
 
 Choose the client with `--client claude`, `--client codex`, or `--client cursor`. Auto requires the client's command on `PATH` and a signed-in session. Manual provides the instructions to use in your own client, including app-only installations.

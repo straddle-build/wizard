@@ -53,6 +53,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard summary [--json]      Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
 
 Options
+  --preview           Open the editable integration workspace in an interactive terminal
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
@@ -78,6 +79,7 @@ function readArgs() {
     return parseArgs({
       allowPositionals: true,
       options: {
+        preview: { type: 'boolean' },
         dir: { type: 'string' },
         client: { type: 'string' },
         mode: { type: 'string' },
@@ -422,6 +424,11 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     ...extra,
   };
   process.on('SIGINT', () => handleInterrupt(io()));
+  if (values.preview && !positionals.length && !opts.yes && opts.io.isInteractive && env.TERM !== 'dumb'
+    && ['', '0', 'false'].includes(env.CI ?? '')) {
+    const { preview } = await import('./preview.ts');
+    return preview(opts);
+  }
   await io().splash();
   return run(opts);
 }

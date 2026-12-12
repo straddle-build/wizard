@@ -17,12 +17,20 @@ export class Prompter {
   #waiting: ((line: string | null) => void) | null = null;
   #buffer = '';
   #ended = false;
+  #listening = false;
 
   constructor(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number }) {
     this.#input = input;
     this.#output = output;
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
     this.#color = Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
+    if (!input.isTTY) this.#listen();
+  }
+
+  // A full-screen view or a native agent may own the terminal before the first line prompt.
+  #listen(): void {
+    this.#listening = true;
+    const input = this.#input;
     input.setEncoding('utf8');
     input.on('data', (chunk: string) => {
       this.#buffer += chunk;
@@ -51,6 +59,7 @@ export class Prompter {
   }
 
   #nextLine(): Promise<string | null> {
+    if (!this.#listening) this.#listen();
     const queued = this.#lines.shift();
     if (queued !== undefined) return Promise.resolve(queued);
     if (this.#ended) return Promise.resolve(null);
@@ -106,7 +115,7 @@ export class Prompter {
     this.say(this.bold(question));
     const width = Math.max(...options.map((o) => o.label.length));
     options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? o.label.padEnd(width) + '  ' + this.dim(o.hint) : o.label}`));
-    for (;;) {
+    for (; ;) {
       const answer = await this.ask(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
       if (answer === null) return this.isInteractive ? null : pipedEofValue ?? null;
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
