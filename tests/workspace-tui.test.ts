@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
@@ -90,4 +91,105 @@ test('a draft filter keeps shortcuts as text until Escape, without changing the 
   assert.match(screen(), /> TypeScript/);
   app.press('enter');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('only a fresh Enter on the new screen can approve the next action', rich, async t => {
+  const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Continue?', items: [{ label: 'Continue' }],
+  });
+  input.write('\x1b[13;1:2u');
+  input.write('\r\r');
+  input.write('\x1b[20');
+  input.write('0~\r\r\x1b[20');
+  input.write('1~');
+  app.press('shift+enter');
+  assert.equal(actions.length, 0);
+  input.write('\r');
+  input.write('\r');
+  ui.show({
+    kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0,
+    items: [{ label: 'Start' }, { label: 'Stop' }],
+  }, action => actions.push(action));
+  input.write('\r');
+  while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+  input.write('\x1b[B');
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }, { kind: 'choose', index: 1 }]);
+  ui.release();
+  assert.equal(input.listenerCount('data'), 0);
+  assert.equal(output.listenerCount('resize'), 0);
+  assert.equal(input.isRaw, false);
+  assert.equal(input.isPaused(), true);
+});
+
+test('a masked Sandbox paste never becomes a search and Ctrl+C returns the terminal before interrupting', rich, async t => {
+  const { input, output, actions, screen, written } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', keyIndex: 0, items: [
+      { label: 'Enter a key', hint: 'Check before saving.' },
+      { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  });
+  input.write('/fixture');
+  input.write('\x1b[B');
+  input.write('\x1b[200~fixture-key\x1b[201~');
+  assert.match(screen(), /••••••••/);
+  assert.doesNotMatch(screen(), /filter/i);
+  assert.doesNotMatch(written(), /fixture/);
+  let interrupted = false;
+  process.once('SIGINT', () => {
+    interrupted = true;
+    assert.equal(input.isRaw, false);
+    assert.equal(input.listenerCount('data'), 0);
+    assert.equal(output.listenerCount('resize'), 0);
+    assert.match(written(), /\x1b\[\?1049l/);
+  });
+  input.write('\x03');
+  assert.equal(interrupted, true);
+  assert.deepEqual(actions, []);
+});
+
+test('no-color Home keeps the keyboard menu under a readable Wizard title', rich, async t => {
+  const { app, actions, screen, resize } = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', items: [{ label: 'Build an integration' }, { label: 'Exit' }],
+  });
+  resize(120, 36);
+  assert.match(screen(), /Straddle Wizard/);
+  assert.match(screen(), /> Build an integration/);
+  app.press('down');
+  resize(36, 8);
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  resize(40, 12);
+  assert.match(screen(), /> Exit/);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('shrinking below the minimum freezes a filtered preview without losing its selection', rich, async t => {
+  const { app, resize, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Which app?', items: [{ label: 'Other' }, { label: 'Shop east' }, { label: 'Shop west' }],
+  });
+  app.type('shop');
+  app.press('down');
+  resize(36, 8);
+  app.press('up');
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  resize(40, 12);
+  assert.match(screen(), /Filter: shop/);
+  assert.match(screen(), /> Shop west/);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
+});
+
+test('editing text deletes whole graphemes and pasted line breaks never submit', rich, async t => {
+  const { input, actions } = await terminal(t, { kind: 'input', title: 'Which framework?' });
+  input.write('\x1b[200~  東京e\u0301\rBeta\x1b[201~');
+  input.write('\x1b[D'.repeat(5));
+  input.write('\x7f');
+  input.write('都');
+  assert.deepEqual(actions, []);
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'input', value: '東京都 Beta' }]);
 });
