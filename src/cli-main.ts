@@ -34,7 +34,7 @@ const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 Sets up Straddle in your repo with your own coding agent, in one guided session.
 
   wizard                       Open Wizard Home in an interactive terminal
-  wizard integration           Review your project and configure an integration from Setup through Go Live
+  wizard integration           Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
   wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
