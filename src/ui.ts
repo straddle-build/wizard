@@ -104,15 +104,20 @@ export class Prompter {
     this.#output.write(line + '\n');
   }
 
-  async #prompt() {
-    if (this.#plain || !this.isInteractive || !this.#input.setRawMode || inCI() || process.env.TERM === 'dumb'
-      || (this.#output.columns ?? 0) < 40 || (this.#output.rows ?? 0) < 12 || Number.parseInt(process.versions.node) < 24) return null;
+  get display() {
+    if (this.#plain || !this.isInteractive || !this.#input.setRawMode || inCI() || process.env.TERM === 'dumb') return 'lines';
+    if ((this.#output.columns ?? 0) < 40 || (this.#output.rows ?? 0) < 12 || Number.parseInt(process.versions.node) < 24) return 'numbered';
     try {
       import.meta.resolve('tui');
+      return 'tui';
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return null;
+      if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return 'numbered';
       throw error;
     }
+  }
+
+  async #prompt() {
+    if (this.display !== 'tui') return null;
     const { prompt } = await import('./prompt.ts');
     await discardPending(this.#input);
     return this.#input.readable ? prompt : null;

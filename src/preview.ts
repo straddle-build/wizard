@@ -15,18 +15,6 @@ import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection } from './workspace-sandbox.ts';
 import { clean, Numbered, type Action, type Page, type Screen, type View } from './workspace-screen.ts';
 
-async function screen(): Promise<Screen> {
-  if (Number.parseInt(process.versions.node) < 24) return new Numbered();
-  try {
-    import.meta.resolve('tui');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return new Numbered();
-    throw error;
-  }
-  const { Terminal } = await import('./workspace-tui.ts');
-  return new Terminal();
-}
-
 export class Workspace extends Prompter {
   private readonly screen: Screen;
   private repo = '';
@@ -150,7 +138,7 @@ export class Workspace extends Prompter {
   private async check(opts: JourneyOptions, answers: Answers) {
     const label = CLIENT_LABEL[answers.client];
     const worker = new Worker(new URL(`./workspace-check${extname(import.meta.url)}`, import.meta.url), {
-      workerData: { client: answers.client, label, bundlePath: opts.bundlePath }, env: opts.env,
+      workerData: { client: answers.client, label, bundlePath: opts.bundlePath, yes: opts.yes }, env: opts.env,
     });
     type Outcome = Extract<CheckMessage, { kind: 'ready' | 'failed' }> | null;
     let current = true;
@@ -378,14 +366,15 @@ export class Workspace extends Prompter {
   }
 }
 
-export async function preview(opts: JourneyOptions): Promise<number> {
-  const workspace = new Workspace(await screen());
+export async function preview(opts: JourneyOptions, entry: 'home' | 'project', display: 'tui' | 'numbered'): Promise<number> {
+  const workspace = new Workspace(display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered());
   const restore = () => workspace.release();
   process.prependListener('SIGINT', restore);
   process.on('exit', restore);
   try {
     let reopen: string | undefined;
-    while (reopen || await workspace.home(opts.repo)) {
+    while (entry === 'project' || reopen || await workspace.home(opts.repo)) {
+      entry = 'home';
       const code = await start('integration', { ...opts, ...(reopen ? { repo: reopen, explicitDir: true } : {}), workspace, io: workspace });
       reopen = undefined;
       if (code === 130 && !workspace.checked) continue;

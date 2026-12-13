@@ -31,7 +31,8 @@ const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 
 Sets up Straddle in your repo with your own coding agent, in one guided session.
 
-  wizard                       Guided integration in one agent session: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
+  wizard                       Open Wizard Home in an interactive terminal
+  wizard integration           Review your project and configure an integration from Setup through Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
   wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
@@ -426,10 +427,13 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     ...extra,
   };
   process.on('SIGINT', () => handleInterrupt(io()));
-  if (values.preview && !positionals.length && !opts.yes && opts.io.isInteractive && env.TERM !== 'dumb'
-    && ['', '0', 'false'].includes(env.CI ?? '')) {
-    const { preview } = await import('./preview.ts');
-    return preview(opts);
+  if (!positionals.length || positionals[0] === 'integration') {
+    const display = opts.io.display;
+    const home = !positionals.length && (values.preview || !Object.keys(values).length);
+    if (display === 'tui' || (home && values.preview && display === 'numbered')) {
+      const { preview } = await import('./preview.ts');
+      return preview(opts, home ? 'home' : 'project', display);
+    }
   }
   await io().splash();
   return run(opts);
