@@ -163,7 +163,11 @@ test('Build and Manage dispatch direct commands only after approving the directo
     [['Build', 'Start a new integration'], ['integration']],
     [['Build', 'Migrate'], ['migrate']],
     [['Build', 'Adopt'], ['adopt']],
+    [['Build', 'Check project setup'], ['setup']],
+    [['Build', 'Plan an integration'], ['plan']],
     [['Build', 'Implement an approved plan'], ['integrate']],
+    [['Build', 'Test in Sandbox'], ['test']],
+    [['Build', 'Check production readiness'], ['go-live']],
     [['Manage', 'Resume'], ['resume']],
     [['Manage', 'Add a capability', 'Add webhooks'], ['add', 'webhooks']],
     [['Manage', 'Upgrade'], ['upgrade']],
@@ -267,6 +271,15 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
   input.write('draft');
   input.write('\x1b');
   assert.equal(actions.length, 2);
+  input.write('\x1b');
+  assert.deepEqual(actions.at(-1), { kind: 'back' });
+  page.home.draft = 'old question';
+  open();
+  input.write('\x1b');
+  input.write('2');
+  input.write('\r');
+  assert.deepEqual(actions.at(-1), { kind: 'choose', index: 1 });
+  open();
   input.write('\x1b');
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });

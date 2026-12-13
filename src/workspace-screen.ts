@@ -133,6 +133,7 @@ export class Numbered implements Screen {
         return send({ kind: 'find' });
       }
       if (page.home && value === '\x1b' && rl.line) {
+        page.home.draft = '';
         rl.write(null, { ctrl: true, name: 'e' });
         rl.write(null, { ctrl: true, name: 'u' });
         return;

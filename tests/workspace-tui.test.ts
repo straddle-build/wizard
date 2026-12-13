@@ -224,6 +224,7 @@ test('Escape clears a sensitive draft locally before exiting and Ctrl+K finds an
   finder.resize(80, 24);
   finder.app.type('webhook');
   assert.match(finder.screen(), /Add Webhooks/i);
+  finder.app.press('left');
   finder.app.press('ctrl+k');
   assert.deepEqual(finder.actions, [{ kind: 'find' }]);
 });

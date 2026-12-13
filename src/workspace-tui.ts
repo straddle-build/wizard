@@ -474,7 +474,12 @@ export class Terminal implements Screen {
           frame.redraw();
         }
       },
-      onValueChange: value => { if (this.reply) home.draft = clean(value); },
+      onValueChange: (value, details) => {
+        if (details.key?.ctrl && details.key.base === 'k') {
+          details.cancel();
+          this.key(details.key, frame);
+        } else if (this.reply) home.draft = clean(value);
+      },
       onSubmit: (value, key) => {
         if (!fresh(key)) return;
         if (value.trim()) this.send({ kind: 'input', value: clean(value.trim()) });
@@ -492,7 +497,7 @@ export class Terminal implements Screen {
     line(frame, menu, rows - 2, pair(p.project, 'No account access', columns), muted);
     const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
     const key = p.index ? 'Open' : 'Ask';
-    const keys = columns < 64 ? `↵ ${key}  ↑↓ Tasks  Ctrl+K Find  ${escape}`
+    const keys = columns < 64 ? `↵ ${key}  ↑↓  Ctrl+K Find  ${escape}`
       : `Enter ${key}    ↑↓ Browse tasks    Ctrl+K Find an action    ${escape}`;
     line(frame, menu, rows - 1, keys, muted);
   }
