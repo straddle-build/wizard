@@ -97,9 +97,14 @@ test('cancel on the first screen stops before anything is saved', async () => {
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
-test('bare Wizard opens Home and integration goes straight to project review, without saving on interrupt', {
-  skip: Number.parseInt(process.versions.node) < 24,
-}, async () => {
+test('bare Wizard and integration open Home and project review respectively, or numbered choices without TUI support', async () => {
+  let rich = Number.parseInt(process.versions.node) >= 24;
+  try {
+    import.meta.resolve('tui');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    rich = false;
+  }
   const terminal = `
     Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
     Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
@@ -112,7 +117,9 @@ test('bare Wizard opens Home and integration goes straight to project review, wi
       cwd: repo, timeout: 5000,
       env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
     });
-    const screens = [...(args.length ? [] : ['Build an integration']), 'Review your project', 'Sandbox API key'];
+    const screens = rich
+      ? [...(args.length ? [] : ['Build an integration']), 'Review your project', 'Sandbox API key']
+      : ['Choose [1]'];
     let stdout = '';
     let stderr = '';
     child.stderr.on('data', chunk => { stderr += chunk; });
@@ -126,7 +133,8 @@ test('bare Wizard opens Home and integration goes straight to project review, wi
     const [code] = await once(child, 'close');
     assert.equal(code, 130, stdout + stderr);
     assert.deepEqual(screens, [], stdout);
-    if (args.length) assert.doesNotMatch(stripAnsi(stdout), /Build an integration/);
+    if (!rich) assert.match(stripAnsi(stdout), /1\) Continue/);
+    if (args.length || !rich) assert.doesNotMatch(stripAnsi(stdout), /Build an integration/);
     assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
   }
 });
