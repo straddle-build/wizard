@@ -153,6 +153,21 @@ If npm omits optional packages, Wizard reports the missing binary and a recovery
 
 Wizard's binary check runs `straddle --version` on the installed platform package. It does not download a replacement during the check. If the bundled binary is unavailable, the skills use an existing `straddle` on `PATH` or the Straddle SDK.
 
+## Browse payment playbooks offline
+
+Choose a [payment playbook](https://docs.straddle.com/playbooks/overview) by the question it answers. In a [source build](#develop-and-test-wizard), list the guides and read one by name:
+
+```sh
+node dist/cli.js playbook list
+node dist/cli.js playbook returns
+```
+
+Each guide lists the evidence you need, explains which dates matter, and links to the full procedure. For example, the Straddle CLI's `returns --days` filter uses the payment creation time (`created_at`), not the date the payment failed or was returned.
+
+`wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
+
+For scripts, use `node dist/cli.js playbook list --json` or `node dist/cli.js playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
+
 ## Diagnose setup without an agent
 
 Run fast, deterministic diagnostics with zero LLM calls and no repository edits:

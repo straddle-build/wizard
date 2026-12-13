@@ -18,6 +18,7 @@ import { preview, Workspace } from './preview.ts';
 import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
+import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
 import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
 import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
@@ -44,6 +45,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard audit [area] [--fix]  Run the full integration audit, or a targeted audit area declared in the plugin bundle
   wizard review --base <ref> [--ci] [--json] [--client claude|codex]
                                Run isolated read-only payment review on git diff from <ref> to HEAD
+  wizard playbook list [--json]    Browse payment guides offline without connecting an account
+  wizard playbook <name> [--json]  Show the evidence and time basis for a guide without running it
   wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
   wizard skill <name>          Run any published skill directly in your coding agent (alias: skill run <name>)
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
@@ -68,7 +71,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, review, summary, and upgrade`;
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, and upgrade`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -77,6 +80,11 @@ function fail(message: string, code = 2): never {
 function emitReviewJson(result: StandaloneReviewResult): never {
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   process.exit(result.exitCode);
+}
+function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryError>[0], message: string, choices?: readonly string[]): never {
+  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message);
+  process.stdout.write(`${formatDiscoveryError(code, message, choices)}\n`);
+  process.exit(2);
 }
 function readArgs() {
   try {
@@ -110,6 +118,9 @@ function readArgs() {
       if (Object.hasOwn(valueFlags, arg)) { i++; continue; }
       if (!arg.startsWith('-')) { firstCommand = arg; break; }
     }
+    if (firstCommand === 'playbook') {
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
+    }
     if (firstCommand === 'review' && rawArgs.includes('--json')) {
       emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
     }
@@ -119,6 +130,26 @@ function readArgs() {
 const { values, positionals } = readArgs();
 const env = process.env;
 const say = (line = '') => process.stdout.write(`${line}\n`);
+
+if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.version))) {
+  const json = Boolean(values.json);
+  const unsupported = Object.keys(values).find((flag) => flag !== 'json' && flag !== 'plain');
+  if (unsupported) failDiscovery(json, 'unsupported_option', `\`--${unsupported}\` is not supported with \`wizard playbook\`.`);
+  const name = positionals[1];
+  if (name === undefined || positionals.length > 2) {
+    failDiscovery(json, 'invalid_arguments', 'Use `wizard playbook list` or `wizard playbook <name>`.', PLAYBOOK_SLUGS);
+  }
+  let output: string;
+  if (name === 'list') {
+    output = formatPlaybookList(json);
+  } else {
+    const guide = resolvePlaybook(name);
+    if (!guide) failDiscovery(json, 'unknown_playbook', 'Unknown playbook. Run `wizard playbook list` to see the guides.', PLAYBOOK_SLUGS);
+    output = formatPlaybook(guide, json);
+  }
+  await new Promise<void>((done) => process.stdout.write(`${output}\n`, () => done()));
+  process.exit(0);
+}
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
 if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
@@ -578,7 +609,7 @@ async function main(): Promise<number> {
     || isReview
     || isUpgrade;
   if (values.json && !supportsJson) {
-    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard review`, `wizard summary`, and `wizard upgrade`.');
+    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, and `wizard upgrade`.');
   }
   if (isDoctor) {
     rejectOptions('wizard doctor', [
