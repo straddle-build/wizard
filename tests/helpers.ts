@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
-import { RUNTIME_PATHS } from '../src/bundle.ts';
+import { RUNTIME_PATHS, releaseDir } from '../src/bundle.ts';
 import type { Receipt } from '../src/receipt.ts';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,6 +29,58 @@ export function writeFiles(root: string, files: Record<string, string>): void {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), content);
   }
+}
+
+const guard = `data:text/javascript,${encodeURIComponent(`
+  import childProcess from 'node:child_process';
+  import { subscribe } from 'node:diagnostics_channel';
+  import fs from 'node:fs';
+  import { registerHooks, syncBuiltinESMExports } from 'node:module';
+  import { Socket } from 'node:net';
+  import { resolve, sep } from 'node:path';
+  import { fileURLToPath } from 'node:url';
+  const project = process.cwd();
+  const forbidden = operation => {
+    console.error('Unexpected discovery side effect:', operation);
+    process.exit(91);
+  };
+  subscribe('node:permission-model:fs', ({ permission, resource }) => forbidden(permission + ' ' + resource));
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === 'node:sqlite') forbidden(specifier);
+      return next(specifier, context);
+    },
+  });
+  globalThis.fetch = () => forbidden('fetch');
+  Socket.prototype.connect = () => forbidden('network');
+  childProcess.ChildProcess.prototype.spawn = () => forbidden('spawn');
+  childProcess.spawnSync = () => forbidden('spawnSync');
+  for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'accessSync']) {
+    const original = fs[name];
+    fs[name] = (file, ...rest) => {
+      if (typeof file !== 'number') {
+        const path = resolve(file instanceof URL ? fileURLToPath(file) : String(file));
+        if (path === process.env.FAULT_PATH) throw new Error('sk_test_hidden_12345: ' + path);
+        if (path === project || path.startsWith(project + sep) || path.endsWith('.sqlite')) forbidden(name);
+      }
+      return original(file, ...rest);
+    };
+  }
+  for (const name of ['mkdirSync', 'writeFileSync', 'appendFileSync', 'renameSync', 'rmSync']) {
+    fs[name] = () => forbidden(name);
+  }
+  syncBuiltinESMExports();
+`)}`;
+
+export function runDiscovery(args: string[], cwd: string, env: NodeJS.ProcessEnv, reads: readonly string[] = []) {
+  const allowed = [ROOT, join(dirname(releaseDir(env)), '*'), ...reads].map(path => `--allow-fs-read=${path}`);
+  return spawnSync(process.execPath, ['--permission', ...allowed, '--import', guard, CLI, ...args], {
+    cwd, encoding: 'utf8', timeout: 10_000,
+    env: {
+      PATH: '', STRADDLE_WIZARD_OFFLINE: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+      STRADDLE_API_KEY: 'sk_test_secret_12345', STRADDLE_BASE_URL: 'https://private-account.invalid', ...env,
+    },
+  });
 }
 
 // A Next.js app with no payment provider, so the integration program has no Migrate step.

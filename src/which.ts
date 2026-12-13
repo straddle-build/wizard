@@ -50,14 +50,15 @@ function score(action: Match, terms: Set<string>, change: boolean) {
     else if (summary.includes(term)) points += 2;
   }
   if (terms.size === 1 && terms.has(action.id)) points++;
-  if (change && action.id.startsWith('add.') && points > (terms.has('add') ? 3 : 0)) points += 3;
+  if (change && action.argv.includes('add') && points > (terms.has('add') ? 3 : 0)) points += 3;
   return points;
 }
 
 export function findActions(query: string, catalog: Catalog) {
   const actions = candidates(catalog);
   const ask = actions.get('ask') ?? actions.get('straddle-ask');
-  const question = /\?|\b(ask|how|what|why|when|where|who|explain|understand|learn)\b/i.test(query);
+  const question = /\?|\b(ask|how|what|why|when|where|who|explain|understand|learn|tell me about|docs|documentation)\b/i.test(query)
+    || /^\s*(is|are|do|does|did|can|could|will|would|should)\b/i.test(query);
   const change = /\b(add|install|implement|set up|configure|integrate|migrate|enable)\b/i.test(query);
   const result = { schema_version: catalog.schema_version, wizard_version: catalog.wizard_version, ok: true };
   if (question && ask) return { ...result, ambiguous: false, matches: [ask], recovery: null };
@@ -87,4 +88,20 @@ export function findActions(query: string, catalog: Catalog) {
       : 'Browse all installed actions or describe the task with a more specific verb.',
   } : null;
   return { ...result, ambiguous, matches, recovery };
+}
+
+export function formatWhich(result: ReturnType<typeof findActions>, json: boolean): string {
+  if (json) return JSON.stringify(result, null, 2);
+  const heading = !result.matches.length ? 'No matching Wizard actions.' : result.ambiguous ? 'Several actions could fit.' : 'Matching Wizard actions.';
+  const lines = [`${heading} Nothing ran.`];
+  for (const [index, action] of result.matches.entries()) {
+    const availability = action.availability === 'guide_only' ? 'guide only'
+      : action.availability === 'unknown' ? 'requirements not checked' : 'available';
+    lines.push('', `${index + 1}. ${action.argv.join(' ')} (${availability}${action.interactive_only ? ', interactive' : ''})`,
+      `   ${action.title}. ${action.summary}`);
+    if (action.prerequisites.length) lines.push(`   Requires: ${action.prerequisites.join('; ')}`);
+    lines.push(`   Effects: ${action.effects.join(', ').replaceAll('_', ' ') || 'none'}`, `   Approval: ${action.approval}`);
+  }
+  if (result.recovery) lines.push('', result.recovery.note, result.recovery.argv.join(' '));
+  return lines.join('\n');
 }

@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { buildAgentContext, inspectAgentBundle } from '../src/agent-context.ts';
+import { loadLocalBundle, releaseDir } from '../src/bundle.ts';
 import { findActions, isWhichQuery } from '../src/which.ts';
-import { tempDir, writeFiles } from './helpers.ts';
+import { runDiscovery, tempDir, writeFiles } from './helpers.ts';
 
 const catalog = buildAgentContext();
-const questions = ['ask about webhooks', 'how do webhooks work?', 'what webhooks do you send?', 'explain webhooks'];
+const questions = [
+  'ask about webhooks', 'how do webhooks work?', 'what webhooks do you send?', 'explain webhooks',
+  'are webhooks signed', 'do you support webhooks', 'tell me about webhooks', 'webhook documentation',
+];
 
 function writeBundle(root: string, withAsk: boolean) {
   writeFiles(root, {
@@ -56,7 +62,7 @@ test('questions prefer the Ask command, then the local skill, but explicit chang
     assert.ok(!result.matches.some(item => item.id === 'add.webhooks'));
   }
   for (const context of [catalog, withoutAsk, withAsk]) {
-    for (const query of ['add webhooks', 'add webhooks to this project', 'set up webhook notifications', 'implement webhooks']) {
+    for (const query of ['add webhooks', 'add webhooks to this project', 'set up webhook notifications', 'implement webhooks', 'configure webhooks']) {
       const result = findActions(query, context);
       assert.equal(result.ambiguous, false, query);
       const change = result.matches[0]!;
@@ -120,4 +126,119 @@ test('queries must be a single nonblank line of at most 256 characters without c
     assert.equal(isWhichQuery(query), false);
   }
   assert.equal(isWhichQuery('x'.repeat(256)), true);
+});
+
+test('which prints catalog actions without touching an empty or poisoned project, network, agent, or database', () => {
+  const cwd = tempDir('secret-project');
+  const env = { HOME: tempDir('secret-home') };
+  const result = runDiscovery(['which', 'investigate failed payments', '--json'], cwd, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  const guide = JSON.parse(result.stdout);
+  assert.equal(guide.schema_version, 1);
+  assert.equal(guide.ok, true);
+  assert.deepEqual(guide.matches[0], catalog.actions.find(action => action.id === 'playbook.returns'));
+  assert.deepEqual(readdirSync(cwd), []);
+  assert.deepEqual(readdirSync(env.HOME), []);
+
+  writeFiles(cwd, { 'package.json': 'poison', '.straddle-wizard/receipt.json': 'sk_test_poison' });
+  const cache = dirname(releaseDir(env));
+  writeFiles(cache, { 'release.json.sqlite': 'not a SQLite database' });
+  const change = runDiscovery(['--json', 'which', 'add webhooks to this project sk_test_private_123', '--plain'], cwd, env);
+  assert.equal(change.status, 0, change.stderr);
+  assert.equal(change.stderr, '');
+  assert.doesNotMatch(change.stdout, /secret-project|secret-home|sk_test_|private-account|this project|\x1b|\\u001b/i);
+  assert.deepEqual(JSON.parse(change.stdout).matches[0], catalog.actions.find(action => action.id === 'add.webhooks'));
+  assert.deepEqual(readdirSync(cache), ['release.json.sqlite']);
+  const question = runDiscovery(['which', 'what webhooks do you send?', '--json'], cwd, env);
+  assert.equal(question.status, 0, question.stderr);
+  const answer = JSON.parse(question.stdout);
+  if (catalog.actions.some(action => action.id === 'ask')) assert.equal(answer.matches[0].id, 'ask');
+  else assert.match(answer.recovery.note, /docs\.straddle\.com/);
+  assert.doesNotMatch(question.stdout, /code_edit|sandbox_write/);
+});
+
+test('which searches a verified cache or explicit bundle without copying private skill text', () => {
+  const cwd = tempDir('project');
+  const env = { HOME: tempDir('private-home') };
+  const plugin = releaseDir(env);
+  writeBundle(plugin, true);
+  const check = loadLocalBundle(plugin);
+  assert.ok(check.ok);
+  writeFiles(dirname(plugin), {
+    'release.json': JSON.stringify({ version: '0.1.7', contentSha256: check.bundle.contentSha256 }),
+    'release.json.sqlite': 'poisoned lock',
+  });
+  const local = tempDir('private-bundle');
+  writeBundle(local, false);
+  for (const [args, target] of [
+    [['ask about webhooks'], catalog.actions.some(action => action.id === 'ask') ? 'ask' : 'straddle-ask'],
+    [['add webhooks'], 'add.webhooks'],
+    [['audit signing', '--bundle', local], 'audit:signing'],
+  ] as const) {
+    const result = runDiscovery(['which', '--json', ...args], cwd, env, [local]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(JSON.parse(result.stdout).matches[0].id, target);
+    assert.doesNotMatch(result.stdout, /private-bundle|private-home|sk_test_|private\/path|Private instructions|Do not print/);
+  }
+  const override = runDiscovery(['which', '--json', 'ask about webhooks', '--bundle', local], cwd, env, [local]);
+  assert.equal(override.status, 0, override.stderr);
+  assert.ok(!JSON.parse(override.stdout).matches.some((match: { id: string }) => match.id === 'straddle-ask'));
+});
+
+test('which reports ambiguous tasks, successful misses, and readable next steps without executing a choice', () => {
+  const cwd = tempDir('which');
+  const env = { HOME: tempDir('home') };
+  const plain = runDiscovery(['which', 'returns', '--plain'], cwd, env);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /wizard playbook returns/);
+  assert.match(plain.stdout, /wizard add returns/);
+  assert.match(plain.stdout, /guide only/i);
+  assert.match(plain.stdout, /existing Straddle integration/i);
+  assert.match(plain.stdout, /plan.*Sandbox write/i);
+  assert.match(plain.stdout, /nothing ran/i);
+  assert.doesNotMatch(plain.stdout, /\x1b|\{"schema_version"/);
+  const missing = runDiscovery(['which', 'deploy kubernetes cluster', '--json'], cwd, env);
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.stderr, '');
+  const result = JSON.parse(missing.stdout);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.matches, []);
+  assert.deepEqual(result.recovery.argv, ['wizard', 'agent-context', '--json']);
+  assert.doesNotMatch(missing.stdout, /kubernetes/);
+});
+
+test('invalid input and unsupported options return a single sanitized argument error', () => {
+  const cwd = tempDir('secret-project');
+  const env = { HOME: tempDir('secret-home') };
+  const secret = 'sk_test_private_12345';
+  for (const args of [
+    [], [''], ['  '], [secret, 'extra'], [secret + '\n'], ['\x1b[31m' + secret], ['x'.repeat(4096)],
+    ['test', '--dir', cwd], ['test', '--client', secret], ['test', '--mode', secret], ['test', '--yes'],
+    ['test', '--unknown-' + secret], ['test', '--bundle'], ['test', '--bundle', ''], ['test', '--bundle', join(env.HOME, secret)],
+  ]) {
+    const result = runDiscovery(['which', '--json', ...args], cwd, env, [env.HOME]);
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.doesNotMatch(result.stdout, /sk_test_|secret-project|secret-home|xxxxx|\x1b|\\u001b/i);
+    const body = JSON.parse(result.stdout);
+    assert.equal(body.ok, false);
+    assert.ok(['invalid_arguments', 'unsupported_option'].includes(body.error.code));
+    assert.ok(body.error.message);
+  }
+  const plain = runDiscovery(['which', '--unknown-' + secret], cwd, env);
+  assert.equal(plain.status, 2);
+  assert.equal(plain.stdout, '');
+  assert.match(plain.stderr, /wizard which/);
+  assert.doesNotMatch(plain.stderr, /sk_test_/);
+});
+
+test('unexpected inspection failures return a path-free execution error', () => {
+  const env = { HOME: tempDir('secret-home') };
+  const result = runDiscovery(['which', 'webhooks', '--json'], tempDir('which'), { ...env, FAULT_PATH: releaseDir(env) });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, '');
+  assert.equal(JSON.parse(result.stdout).error.code, 'execution_error');
+  assert.doesNotMatch(result.stdout, /sk_test_|secret-home/);
 });

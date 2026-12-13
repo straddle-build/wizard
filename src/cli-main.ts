@@ -28,6 +28,7 @@ import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
+import { findActions, formatWhich, isWhichQuery } from './which.ts';
 import { Numbered } from './workspace-screen.ts';
 
 const USAGE = `Straddle Wizard ${WIZARD_VERSION}
@@ -36,6 +37,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
 
   wizard                       Open Wizard Home in an interactive terminal
   wizard agent-context [--json]  Describe supported commands and their effects without reading a project or starting an agent
+  wizard which <query> [--json]  Find ranked Wizard actions by describing a task without running them
   wizard integration           Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
@@ -72,7 +74,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, and agent-context`;
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, agent-context, and which`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -123,6 +125,9 @@ function readArgs() {
     if (firstCommand === 'agent-context') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard agent-context [--json] [--plain] [--bundle <path>].');
     }
+    if (firstCommand === 'which') {
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard which <query> [--json] [--plain] [--bundle <path>].');
+    }
     if (firstCommand === 'playbook') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
     }
@@ -136,11 +141,18 @@ const { values, positionals } = readArgs();
 const env = process.env;
 const say = (line = '') => process.stdout.write(`${line}\n`);
 
-if (positionals[0] === 'agent-context' && (values.json || (!values.help && !values.version))) {
+const discovery = positionals[0];
+if ((discovery === 'agent-context' || discovery === 'which') && (values.json || (!values.help && !values.version))) {
   const json = Boolean(values.json);
-  if (positionals.length !== 1) failDiscovery(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
+  const query = positionals[1];
+  if (discovery === 'agent-context' && positionals.length !== 1) {
+    failDiscovery(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
+  }
+  if (discovery === 'which' && (positionals.length !== 2 || !isWhichQuery(query))) {
+    failDiscovery(json, 'invalid_arguments', 'Use wizard which \"describe a task\". Supply one nonblank query of up to 256 characters without control characters.');
+  }
   if (Object.keys(values).some(key => !['json', 'plain', 'bundle'].includes(key))) {
-    failDiscovery(json, 'unsupported_option', 'wizard agent-context accepts only --json, --plain and --bundle <path>.');
+    failDiscovery(json, 'unsupported_option', `wizard ${discovery} accepts only --json, --plain and --bundle <path>.`);
   }
   if (values.bundle !== undefined && !values.bundle.trim()) failDiscovery(json, 'invalid_arguments', '--bundle requires a non-empty path.');
   try {
@@ -148,7 +160,8 @@ if (positionals[0] === 'agent-context' && (values.json || (!values.help && !valu
     const bundle = inspectAgentBundle(env, values.bundle);
     if (values.bundle && !bundle) failDiscovery(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
     const context = buildAgentContext(bundle);
-    const output = json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
+    const output = query !== undefined ? formatWhich(findActions(query, context), json)
+      : json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
     await new Promise<void>(resolve => process.stdout.write(`${output}\n`, () => resolve()));
     process.exit(0);
   } catch {
@@ -634,7 +647,7 @@ async function main(): Promise<number> {
     || isReview
     || isUpgrade;
   if (values.json && !supportsJson) {
-    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, `wizard upgrade`, and `wizard agent-context`.');
+    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, `wizard upgrade`, `wizard agent-context`, and `wizard which`.');
   }
   if (isDoctor) {
     rejectOptions('wizard doctor', [

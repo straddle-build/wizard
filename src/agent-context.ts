@@ -149,7 +149,12 @@ function toolActions() {
     action({ ...info, id: 'version', title: 'Show version', summary: 'Print the installed Wizard version.', argv: ['wizard', '--version'], aliases: [['wizard', '-v']] }),
     action({
       ...discovery, id: 'agent-context', title: 'Discover Wizard actions', summary: 'Describe supported commands without inspecting a project or running them.',
-      argv: ['wizard', 'agent-context'], flags: [...jsonFlags, '--bundle'], output: 'catalog', next: ['help', 'playbook.list', 'skill.list'],
+      argv: ['wizard', 'agent-context'], flags: [...jsonFlags, '--bundle'], output: 'catalog', next: ['which', 'help', 'playbook.list', 'skill.list'],
+    }),
+    action({
+      ...discovery, id: 'which', title: 'Find Wizard actions', summary: 'Describe a task to rank matching actions without running them.',
+      argv: ['wizard', 'which', '<query>'], inputs: [{ name: 'query', required: true }], flags: [...jsonFlags, '--bundle'],
+      output: 'catalog', next: ['agent-context', 'playbook.list'],
     }),
     action({
       ...playbook, id: 'playbook.list', title: 'List payment playbooks', summary: 'Browse payment guides offline without connecting an account.',
