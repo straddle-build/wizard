@@ -193,3 +193,68 @@ test('editing text deletes whole graphemes and pasted line breaks never submit',
   input.write('\r');
   assert.deepEqual(actions, [{ kind: 'input', value: '東京都 Beta' }]);
 });
+
+test('a wider approval starts at the beginning and requires the full title, option and hint', rich, async t => {
+  const { app, actions, resize, screen } = await terminal(t, {
+    kind: 'menu', section: 'MCP', title: `Apply to /${'checkout/'.repeat(65)}target.json?`,
+    items: [
+      { label: `Replace /${'東京/'.repeat(90)}billing.toml`, hint: `Overwrite /${'config/'.repeat(70)}report.txt` },
+      { label: 'Cancel' },
+    ],
+  });
+  assert.match(screen(), /PgDn More/);
+  app.press('enter');
+  app.press('pagedown');
+  assert.doesNotMatch(screen(), /Apply to/);
+  resize(60, 12);
+  assert.match(screen(), /Apply to/);
+  let seen = '';
+  for (let i = 0; i < 12; i++) {
+    seen += screen().split('\n').slice(1, -3).join('').replaceAll(' ', '');
+    if (!screen().includes('PgDn More')) break;
+    app.press('enter');
+    assert.deepEqual(actions, []);
+    app.press('pagedown');
+  }
+  assert.equal(seen, `Applyto/${'checkout/'.repeat(65)}target.json?Replace/${'東京/'.repeat(90)}billing.tomlOverwrite/${'config/'.repeat(70)}report.txt`);
+  app.press('pageup');
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  app.press('pagedown');
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('the filtered option stays visible above long context and Enter returns from details without choosing', rich, async t => {
+  const { app, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Set up servers?', lines: [...Array(19).fill('Server details'), 'Command target'],
+    items: [{ label: 'Skip' }, { label: 'Set up', hint: 'Update the VS Code configuration.' }],
+  });
+  app.type('vs code');
+  assert.match(screen(), /Update the VS Code configuration\./);
+  app.press('tab');
+  app.press('end');
+  assert.match(screen(), /Command target/);
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('an MCP file path wraps above both actions without forced paging', rich, async t => {
+  const path = '/tmp/wizard-demo-abf1eb9q/Code/User/mcp.json';
+  const { app, actions, screen, resize } = await terminal(t, {
+    kind: 'menu', title: `Apply these changes to ${path}?`, section: 'MCP',
+    lines: Array(25).fill('Register the Straddle API MCP and Docs MCP in VS Code:'),
+    items: [{ label: 'Apply them' }, { label: 'Cancel' }],
+  });
+  for (const [cols, rows] of [[40, 12], [80, 24]] as const) {
+    resize(cols, rows);
+    assert.ok(screen().replaceAll(/\s/g, '').includes(`${path}?`));
+    assert.match(screen(), /> Apply them/);
+    assert.match(screen(), /Cancel/);
+    assert.match(screen(), /Tab Scroll/);
+  }
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});

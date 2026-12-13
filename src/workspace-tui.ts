@@ -58,6 +58,10 @@ export class Terminal implements Screen {
   private overflow = false;
   private input = '';
   private filter?: { query: string; start: number; indices: number[] };
+  private pager?: {
+    index: number; columns: number; rows: number; current: number; last: number;
+    navigate?: (key: Key) => boolean;
+  };
   private nav = 0;
   private showNav = false;
   private scrolling = false;
@@ -109,6 +113,7 @@ export class Terminal implements Screen {
     this.reply = send;
     this.input = '';
     this.filter = undefined;
+    this.pager = undefined;
     this.keyRequired = false;
     this.nav = page.field ?? 0;
     this.showNav = false;
@@ -117,6 +122,7 @@ export class Terminal implements Screen {
   }
 
   private send(action: Action) {
+    if (this.pager && this.pager.current < this.pager.last && (action.kind === 'choose' || action.kind === 'input')) return;
     const reply = this.reply;
     this.reply = undefined;
     reply?.(action);
@@ -130,16 +136,25 @@ export class Terminal implements Screen {
       if (this.input) return narrow ? 'Enter Review  Ctrl+U Clear  Esc Back' : 'Enter Review key    Ctrl+U Clear    ↑↓ Other options    Esc Back';
       return narrow ? '↑↓ Options   Enter Review   Esc Back' : '↑↓ Other options    Enter Review key    Esc Back';
     }
+    if (this.pager) {
+      const { current, last } = this.pager;
+      const step = current < last ? 'PgDn More' : 'Enter Select';
+      const escape = this.filter ? 'Esc Clear' : 'Esc Back';
+      return narrow ? `${step}  ${current + 1}/${last + 1}  ${current ? 'PgUp' : '↑↓'}  ${escape}`
+        : `PgUp Back   ${step}   ${current + 1}/${last + 1}   ${page.kind === 'menu' ? '↑↓ Move   ' : ''}${escape}`;
+    }
+    if (this.scrolling) return page.kind === 'input' ? '↑↓ Scroll    Enter Back to input' : '↑↓ Scroll    Enter Back to choices';
+    if (page.kind === 'input' && this.overflow) return 'Tab Scroll  Enter Confirm  Esc Back';
     if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
     if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
     if (this.showNav) return '↑↓ Move    Enter Edit    Esc Back';
-    if (this.scrolling) return '↑↓ Scroll    Enter Back to choices';
     if (this.filter) {
       if (!this.filter.indices.length) return 'Backspace Edit    Esc Clear filter';
+      if (this.overflow && narrow) return '↑↓  Tab Scroll  ↵ Pick  Esc Clear';
       return narrow ? '↑↓ Move  Enter Pick  Esc Clear filter'
         : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
     }
-    if (page.kind === 'edit') return narrow ? '/ Filter  Tab Draft  ? Help  ↵ Pick'
+    if (page.kind === 'edit') return narrow ? '/ Filter  ? Help  Tab Draft  ↵  Esc'
       : `↑↓ Preview  Enter Choose  / Filter  ? Help  1–6 Jump  Tab Draft  Esc ${page.detour ? 'Cancel' : 'Back'}`;
     if (searchable(page)) {
       if (narrow) return this.overflow ? '/ Filter  Tab Scroll  ↵ Pick  Esc Back' : '↑↓ Move  / Filter  ↵ Pick  Esc Back';
@@ -161,6 +176,7 @@ export class Terminal implements Screen {
         (hint && clean(hint).normalize().toLowerCase().includes(term))) indices.push(index);
     });
     this.filter = { query, start, indices };
+    this.pager = undefined;
     page.index = term ? indices[0] ?? start : start;
   }
 
@@ -173,6 +189,16 @@ export class Terminal implements Screen {
     }
     if (!this.reply || key.event === 'release') return true;
     if (tooSmall(frame.rect) && key.name !== 'escape') return true;
+    if (this.pager) {
+      if (key.name === 'pagedown' || key.name === 'pageup') {
+        if (key.event === 'press' && key.alone) {
+          const next = this.pager.current + (key.name === 'pagedown' ? 1 : -1);
+          this.pager.current = Math.max(0, Math.min(next, this.pager.last));
+        }
+        return true;
+      }
+      if (this.pager.navigate?.(key)) return true;
+    }
     if (key.name === 'paste' && page.keyIndex !== undefined) page.index = page.keyIndex;
     if (key.name !== 'escape' && (page.index === page.keyIndex || page.kind === 'secret')) {
       if (key.name === 'paste') {
@@ -194,10 +220,15 @@ export class Terminal implements Screen {
       return true;
     }
     if (key.name === 'paste' || key.event !== 'press') return true;
+    if (this.scrolling && (fresh(key) || key.name === 'escape')) {
+      if (tooSmall(frame.rect)) this.focus(frame, false);
+      else frame.focus(`${page.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
+      return true;
+    }
     if (key.name === 'escape' || (key.ctrl && key.base === 'd' && !this.input && !this.filter?.query)) {
-      if (this.showNav || this.scrolling) {
+      if (this.showNav) {
         if (tooSmall(frame.rect)) this.focus(frame, false);
-        else frame.focus(`${this.filter ? 'filter' : 'options'}${this.serial}`);
+        else frame.focus(`options${this.serial}`);
       } else if (this.filter) {
         page.index = this.filter.start;
         this.filter = undefined;
@@ -205,10 +236,6 @@ export class Terminal implements Screen {
       return true;
     }
     if (page.kind === 'info' && fresh(key)) this.send({ kind: 'back' });
-    if (fresh(key) && page.items.length && !this.showNav) {
-      frame.focus(`${this.filter ? 'filter' : 'options'}${this.serial}`);
-      return true;
-    }
     if (!page.editable) return false;
     if (key.name === 'left' || key.name === 'right') {
       frame.focus(`${key.name === 'left' ? 'fields' : 'options'}${this.serial}`);
@@ -250,8 +277,8 @@ export class Terminal implements Screen {
     const content = filter ? filter.indices.map(describe) : items.map((_, i) => describe(i));
     Listbox.Root(frame, {
       id, label: rail ? 'Edit integration' : page.title, items: content, value: '', highlighted: content.length ? String(current) : '',
-      style: filter ? undefined : rail ? side : base, theme: filter ? { surface: highlight } : undefined,
-      focusable: !this.filter, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
+      style: filter || this.pager ? undefined : rail ? side : base, theme: filter || this.pager ? { surface: highlight } : undefined,
+      focusable: !this.filter && !this.pager, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
       typeahead: false, spaceSelects: false, autoFocus: rail === this.showNav, wheelAsArrows: true,
       onFocus: () => this.focus(frame, rail),
       onHighlight: (value) => {
@@ -269,6 +296,7 @@ export class Terminal implements Screen {
         } else this.send({ kind: rail ? 'jump' : 'choose', index });
       },
     }, (root) => {
+      if (this.pager) this.pager.navigate = root.api.navigate;
       if (filter) {
         const field = { ...rect, rows: 1 };
         paint(frame, field, side);
@@ -277,7 +305,7 @@ export class Terminal implements Screen {
           id: `filter${this.serial}`, label: 'Filter', value: filter.query, style: side, autoFocus: true,
           onFocus: () => this.focus(frame, false),
           onValueChange: value => { if (this.reply) this.search(value); },
-          onKey: key => root.api.navigate(key),
+          onKey: key => !this.pager && root.api.navigate(key),
         }, input => Input.Field(input, { ...field, x: field.x + 9, columns: field.columns - 10 }));
         rect = { ...rect, y: rect.y + 1, rows: rect.rows - 1 };
         if (!content.length) return line(frame, rect, 0, '  No matches', muted);
@@ -295,7 +323,7 @@ export class Terminal implements Screen {
     this.overflow = lines.length > rect.rows;
     ScrollArea.Root(frame, {
       id: `detail${this.serial}`, label: 'Details', lines, style: base, focusable: this.overflow,
-      onFocus: () => this.focus(frame, false, this.page.items.length > 0),
+      onFocus: () => this.focus(frame, false, this.page.items.length > 0 || this.page.kind === 'input'),
     }, (root) => ScrollArea.Viewport(root, rect));
   }
 
@@ -427,14 +455,14 @@ export class Terminal implements Screen {
   private editor(frame: Frame, rect: Rect, compact: boolean) {
     const p = this.page;
     const item = p.items[p.index]!;
-    const rows = Math.min(this.choiceRows(), Math.max(2, rect.rows - 1));
+    const pad = compact ? 0 : 2;
+    const hint = linesFor([item.hint ?? ''], rect.columns - pad * 2);
+    const rows = Math.min(this.choiceRows(), Math.max(2, rect.rows - hint.length - (compact ? 0 : 2)));
     this.list(frame, { ...rect, rows }, p.items);
     if (this.filter && !this.filter.indices.length) return;
     const gap = compact ? 0 : rect.rows - rows >= 9 ? 2 : 1;
     const rest = { ...rect, y: rect.y + rows + gap, rows: rect.rows - rows - gap };
-    const pad = compact ? 0 : 2;
     const body = inset(rest, [0, pad]);
-    const hint = linesFor([item.hint ?? ''], body.columns);
     const detail = item.detail ? linesFor([item.detail], body.columns) : [];
     const label = p.index === p.selected ? 'In draft' : 'Preview';
     const spacious = rest.rows >= hint.length + detail.length + 6 && !compact;
@@ -455,35 +483,66 @@ export class Terminal implements Screen {
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
     const p = this.page;
     const title = compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
-    const headings = linesFor([title], rect.columns).slice(0, compact ? 1 : 2);
-    headings.forEach((s, i) => line(frame, rect, i, s, bold));
-    const gap = headings.length + (compact ? 0 : 1);
-    const rest = { ...rect, y: rect.y + gap, rows: Math.max(1, rect.rows - gap) };
+    const headings = linesFor([title], rect.columns);
+    const active = this.filter && !this.filter.indices.length ? undefined : p.items[p.index];
+    const target: string[] = [];
+    if (p.kind === 'menu' && p.keyIndex === undefined && active) {
+      if (widthOf(active.label) > rect.columns - 4) target.push(...linesFor([active.label], rect.columns));
+      if (active.hint) target.push(...linesFor([active.hint], rect.columns));
+    }
+    const fieldRows = compact ? 1 : 3;
+    const controls = p.kind === 'input' ? fieldRows : Math.min(this.choiceRows(), this.filter ? 3 : 2);
+    const available = rect.rows - controls;
+    const required = headings.length + target.length + Math.min(1, p.lines.length);
+    const paged = (p.kind === 'input' || (p.kind === 'menu' && p.keyIndex === undefined)) && required > available;
+    let gap = headings.length + (compact || required >= available ? 0 : 1);
+    if (paged) {
+      gap = available;
+      const lines = [...headings, ...linesFor(p.lines, rect.columns), ...target];
+      if (!this.pager || this.pager.index !== p.index || this.pager.columns !== rect.columns || this.pager.rows !== available) {
+        // A row number from the previous wrap could skip part of a newly widened target.
+        this.pager = { index: p.index, columns: rect.columns, rows: available, current: 0, last: Math.ceil(lines.length / available) - 1 };
+      }
+      this.scrolling = false;
+      const first = this.pager.current * available;
+      for (let i = first; i < Math.min(first + available, lines.length); i++) {
+        line(frame, rect, i - first, lines[i]!, i < headings.length ? bold : base);
+      }
+    } else {
+      this.pager = undefined;
+      headings.forEach((s, i) => line(frame, rect, i, s, bold));
+    }
+    const rest = { ...rect, y: rect.y + gap, rows: rect.rows - gap };
     if (p.keyIndex !== undefined) return this.connection(frame, rest, p.keyIndex);
     if (p.kind === 'edit') return this.editor(frame, rest, compact);
     if (p.kind === 'input' || p.kind === 'secret') {
-      const field = { ...rest, rows: compact ? 1 : 3 };
+      const field = { ...rest, rows: fieldRows };
       if (p.kind === 'secret') this.maskedField(frame, field, true);
       else {
         paint(frame, field, side);
         Input.Root(frame, {
           id: `input${this.serial}`, label: p.title, value: this.input, style: side, autoFocus: true,
+          onFocus: () => this.focus(frame, false),
           onValueChange: (value) => { this.input = clean(value); },
           onSubmit: (value, key) => { if (fresh(key)) this.send({ kind: 'input', value: clean(value.trim()) }); },
         }, root => Input.Field(root, inset(field, [compact ? 0 : 1, 2])));
       }
-      const offset = field.rows + 1;
+      if (paged) return;
+      const offset = field.rows + (rest.rows > field.rows + 1 ? 1 : 0);
       this.scroll(frame, { ...rest, y: rest.y + offset, rows: rest.rows - offset }, linesFor(p.lines, rest.columns));
       return;
     }
+    if (paged) return this.list(frame, rest, p.items);
     const lead = p.kind === 'review' && !wide && p.summary ? [p.summary.map(s => s.tag).join(' · '), ''] : [];
-    const hint = this.filter && !this.filter.indices.length ? undefined : p.items[p.index]?.hint;
-    const copy = linesFor([...lead, ...p.lines, ...(hint ? [hint] : [])], rest.columns);
+    const copy = linesFor([...lead, ...p.lines], rest.columns);
     if (!p.items.length) return this.scroll(frame, rest, copy);
-    const rows = Math.min(this.choiceRows(), Math.max(2, rest.rows - (copy.length ? 3 : 0)));
-    const space = !copy.length || compact ? 0 : rest.rows - rows - copy.length >= 4 ? 2 : 1;
-    const description = Math.min(copy.length, Math.max(0, rest.rows - rows - space));
-    this.list(frame, { ...rest, y: rest.y + description + space, rows }, p.items);
+    const room = rest.rows - target.length;
+    const rows = Math.min(this.choiceRows(), Math.max(controls, room - (copy.length ? 3 : 0)));
+    const space = compact || room <= rows + Math.min(copy.length, 1) || !copy.length && !target.length ? 0
+      : room - rows - copy.length >= 4 ? 2 : 1;
+    const description = Math.min(copy.length, room - rows - space);
+    target.forEach((s, i) => line(frame, rest, description + i, s, muted));
+    this.list(frame, { ...rest, y: rest.y + description + target.length + space, rows }, p.items);
     this.scroll(frame, { ...rest, rows: description }, copy);
   }
 
@@ -496,6 +555,7 @@ export class Terminal implements Screen {
     frame.mouse = p.kind === 'edit' || p.kind === 'home' || p.kind === 'review';
     paint(frame, frame.rect, base);
     if (tooSmall(frame.rect)) {
+      this.pager = undefined;
       line(frame, frame.rect, 0, 'Resize to 40×12', bold);
       line(frame, frame.rect, 1, 'Esc Back    Ctrl+C Exit', muted);
       return;
