@@ -415,9 +415,21 @@ function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<
   return { state: 'installed', version, verified: bundle !== null && paths.length > 0 && paths.every((p) => matchesBundle(p, bundle)) };
 }
 
+export const LOGIN_ARGS: Record<ClientName, string[]> = {
+  claude: ['auth', 'status', '--json'],
+  codex: ['login', 'status'],
+  cursor: ['status', '--format', 'json'],
+};
+
+export function clientLogin(client: ClientName, status: number | null, stdout: string): boolean | null {
+  if (client === 'codex') return status === null ? null : status === 0;
+  if (client === 'cursor') return parseCursorLogin(stdout);
+  const loggedIn = field(parseJson(stdout), 'loggedIn');
+  return typeof loggedIn === 'boolean' ? loggedIn : null;
+}
+
 function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const auth = native('claude', ['auth', 'status', '--json'], env);
-  const loggedIn = field(parseJson(auth.stdout), 'loggedIn');
+  const auth = native('claude', LOGIN_ARGS.claude, env);
   const pluginList = native('claude', ['plugin', 'list', '--json'], env);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const entry = Array.isArray(listed) ? listed.find((p) => field(p, 'id') === PLUGIN_ID) : undefined;
@@ -430,7 +442,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
     name: 'claude',
     label: CLIENT_LABEL.claude,
     version,
-    loggedIn: typeof loggedIn === 'boolean' ? loggedIn : null,
+    loggedIn: clientLogin('claude', auth.status, auth.stdout),
     plugin,
     marketplacePath,
     marketplace,
@@ -446,7 +458,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
 }
 
 function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const login = native('codex', ['login', 'status'], env);
+  const login = native('codex', LOGIN_ARGS.codex, env);
   const pluginList = native('codex', ['plugin', 'list', '--json'], env);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const installed = field(listed, 'installed');
@@ -475,7 +487,7 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     name: 'codex',
     label: CLIENT_LABEL.codex,
     version,
-    loggedIn: login.status === null ? null : login.status === 0,
+    loggedIn: clientLogin('codex', login.status, login.stdout),
     plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
     marketplacePath,
     marketplace,
@@ -509,7 +521,7 @@ function parseCursorLogin(stdout: string): boolean | null {
 }
 
 function cursorLoggedIn(env: NodeJS.ProcessEnv): boolean | null {
-  const structured = native('cursor-agent', ['status', '--format', 'json'], env);
+  const structured = native('cursor-agent', LOGIN_ARGS.cursor, env);
   if (structured.status === null) return null;
   if (structured.status === 0) return parseCursorLogin(structured.stdout);
   const fromJson = parseCursorJson(parseJson(structured.stdout));
@@ -1217,7 +1229,7 @@ export function askCommand(req: { client: ClientName; question: string; pluginDi
   return { bin, args: ['-p', '--mode', 'ask', '--output-format', 'text', '--workspace', workDir, '--plugin-dir', pluginDir, prompt] };
 }
 
-// The payment review is the one exception to the rule above, and only for the fresh review process: a new session (no
+// The payment review uses a fresh review process only: a new session (no
 // resume) with the review skill alone, read-only through that process's own flags or settings file. The developer's
 // settings files and the original integration session are never touched (skills wizard-program.md, Payment review).
 // Claude Code: `--restricted` ignores the developer's user, project and local settings files (so none of their hooks,
