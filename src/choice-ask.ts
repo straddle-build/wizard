@@ -6,9 +6,15 @@ import { CHOICE_VALUES, type Choices } from './receipt.ts';
 export const ASKABLE_CHOICE_FIELDS = ['products', 'integrationType', 'sdk', 'notificationPath'] as const;
 type ChoiceField = typeof ASKABLE_CHOICE_FIELDS[number];
 export type InlineOptions = Pick<JourneyOptions, 'env' | 'bundlePath' | 'client'>;
+export const ASK_NOTICE = 'Public docs. Your question goes to your chosen agent. No project or account access.';
 
 export function askableChoice(field: Field): field is ChoiceField {
   return ASKABLE_CHOICE_FIELDS.some(choice => choice === field);
+}
+
+export function optionNames(field: ChoiceField): string[] {
+  const options: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
+  return options.map(value => names[value]);
 }
 
 export async function inlineAnswer(
@@ -18,7 +24,7 @@ export async function inlineAnswer(
   const limit = 64 * 1024;
   let text = '';
   const code = await runAsk({
-    question, env, bundlePath, client: client === 'cursor' ? undefined : client, signal, confirmDownload,
+    question, env, bundlePath, client, signal, confirmDownload,
     write(chunk) {
       if (text.length > limit) return;
       text += chunk;
@@ -35,9 +41,9 @@ export async function askAboutChoice(
   prompt: (placeholder: string, answer?: string) => Promise<string | null>,
   ask: (question: string) => ReturnType<typeof inlineAnswer>,
 ) {
-  const options: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
-  const label = index === undefined ? undefined : names[options[index]!];
-  const topic = `${labels[field]}: ${label ?? options.map(value => names[value]).join(', ')}`;
+  const options = optionNames(field);
+  const label = index === undefined ? undefined : options[index];
+  const topic = `${labels[field]}: ${label ?? options.join(', ')}`;
   const history: string[] = [];
   let answer: string | undefined;
   for (; ;) {

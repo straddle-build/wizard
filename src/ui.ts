@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
-import { askAboutChoice, inlineAnswer, type InlineOptions } from './choice-ask.ts';
+import { ASK_NOTICE, askAboutChoice, inlineAnswer, type InlineOptions } from './choice-ask.ts';
 import type { Choices } from './receipt.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
@@ -143,7 +143,7 @@ export class Prompter {
 
   async askChoice(field: keyof Choices, opts: InlineOptions) {
     await askAboutChoice(field, undefined, (placeholder, answer) => {
-      if (answer) this.say(answer);
+      this.say(answer ?? ASK_NOTICE);
       return this.#line(`${placeholder} `, true);
     }, async question => {
       const controller = new AbortController();

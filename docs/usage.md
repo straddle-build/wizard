@@ -12,9 +12,11 @@ Run `wizard` to open Home and choose **Build an integration**. `wizard integrati
 
 Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
 
-When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers.
+When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
-Ask a follow-up or press Enter on an empty line to return to the same choice. Esc also takes you back. Asking doesn't select an option, save your draft, or approve any work.
+If you passed `--client` or already chose a coding agent in the draft, your question goes only to that agent. Otherwise Wizard uses Claude Code if you're signed in, then Codex. Wizard doesn't start Cursor for a question, so with Cursor it shows guide links instead of asking another agent.
+
+Ask a follow-up or press Enter on an empty line to return to the same choice. Esc or Ctrl+C also takes you back without ending the run, even while an answer is arriving. Asking doesn't select an option, save your draft, or approve any work.
 
 If you see **PgDn More**, press Page Down to read the rest of the question or choice before selecting it. When **Tab Scroll** appears, press Tab and use the arrow keys to read the details. Press Enter to return to the choices.
 

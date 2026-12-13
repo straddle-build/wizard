@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { downloadRelease, listReleases, loadCachedRelease, loadLocalBundle, pickRelease, type Bundle } from './bundle.ts';
-import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type AskClientName } from './clients.ts';
+import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type AskClientName, type ClientName } from './clients.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
@@ -13,7 +13,8 @@ import { sanitize } from './tui.ts';
 export interface AskOptions {
   question: string;
   env: NodeJS.ProcessEnv;
-  client?: AskClientName;
+  // Cursor is never started: it can't limit a session to the public Docs MCP. No other agent answers in its place.
+  client?: ClientName;
   bundlePath?: string;
   yes?: boolean;
   signal?: AbortSignal;
@@ -120,9 +121,9 @@ async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.Proc
   }
 }
 
-async function selectClient(opts: AskOptions, dir: string) {
+async function selectClient(chosen: AskClientName | undefined, opts: AskOptions, dir: string) {
   const env = askEnv(opts.env, dir);
-  for (const client of opts.client ? [opts.client] : HEADLESS_ASK_CLIENTS) {
+  for (const client of chosen ? [chosen] : HEADLESS_ASK_CLIENTS) {
     const bin = resolveExecutable(BINARY[client], env, { cwd: dir });
     if (!bin) continue;
     let stdout = '';
@@ -195,7 +196,7 @@ function claudeStream(emit: AskOptions['write']) {
 }
 
 export async function runAsk(opts: AskOptions): Promise<number> {
-  const { env, write, signal } = opts;
+  const { env, write, signal, client: chosen } = opts;
   if (signal?.aborted) return 130;
   const question = safeText(opts.question, env.STRADDLE_API_KEY).trim();
   if (!question) return 2;
@@ -206,13 +207,16 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     return 1;
   };
   if (question.includes('[redacted]')) write('I removed sensitive data. Rotate any credentials you pasted.\n');
+  if (chosen === 'cursor') {
+    return fallback('Wizard does not start Cursor for a public docs question because Cursor cannot limit a session to the public Docs MCP. Your question was not sent to another agent. Use the straddle-ask skill in Cursor, or choose Claude Code or Codex (`--client claude` or `--client codex`).');
+  }
   let failure = 'Wizard could not start an agent in a temporary directory. Run `wizard doctor`.';
   try {
-    const selected = await withTemp(dir => selectClient(opts, dir));
+    const selected = await withTemp(dir => selectClient(chosen, opts, dir));
     if (signal?.aborted) return 130;
     if (typeof selected === 'number') return selected;
     if (!selected) {
-      const name = opts.client ? CLIENT_LABEL[opts.client] : 'Claude Code or Codex';
+      const name = chosen ? CLIENT_LABEL[chosen] : 'Claude Code or Codex';
       return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`wizard doctor\`.`);
     }
     const { client, bin } = selected;

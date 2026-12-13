@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { type Item } from './integration-draft.ts';
+import { discardPending } from './terminal.ts';
 import { markdown, sanitize, splash } from './tui.ts';
 
 export type BodyLine = string | { readonly markdown: string };
@@ -33,6 +34,8 @@ export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back'
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
   update?(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>): void;
+  // Drops keys typed before the next page, for a screen whose show reads at once.
+  discardInput?(): Promise<void>;
   release(): void;
 }
 
@@ -72,6 +75,11 @@ export class Numbered implements Screen {
     this.stop = undefined;
   }
 
+  async discardInput() {
+    this.release();
+    await discardPending(process.stdin);
+  }
+
   show(page: Page, send: (action: Action) => void) {
     this.release();
     const { stdin, stdout } = process;
@@ -91,8 +99,7 @@ export class Numbered implements Screen {
     if (short && page.kind === 'edit') say(`Preview: ${page.items[page.index]!.label}`);
     if (page.notice) say(page.notice);
     if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}`);
-    const askable = page.kind === 'edit' && page.askable;
-    if (askable) say('  ? Ask about these options · ?2 Ask about option 2');
+    if (page.askable) say(`  ? Ask about these options${page.kind === 'edit' ? ' · ?2 Ask about option 2' : ''}`);
     if (page.kind === 'input' && page.placeholder) say(page.placeholder);
     if (page.kind === 'busy') say('Esc Back');
     const input = new PassThrough();
@@ -166,10 +173,10 @@ export class Numbered implements Screen {
       }
       if (page.editable && answer === 'g0' && page.correct) return send({ kind: 'correct' });
       if (page.editable && /^g[1-6]$/.test(answer)) return send({ kind: 'jump', index: Number(answer.slice(1)) - 1 });
-      if (askable && /^\?\d*$/.test(answer)) {
+      if (page.askable && /^\?\d*$/.test(answer)) {
         if (answer === '?') return send({ kind: 'help', option: 'all' });
         const option = Number(answer.slice(1)) - 1;
-        if (page.items[option]) return send({ kind: 'help', option });
+        if (page.kind === 'edit' && page.items[option]) return send({ kind: 'help', option });
       }
       const index = answer ? Number(answer) - 1 : page.index;
       if (page.items[index]) return send({ kind: 'choose', index });

@@ -3,7 +3,7 @@ import { EventEmitter, getEventListeners, on, once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { runAsk } from '../src/ask.ts';
 import stripAnsi from 'strip-ansi';
@@ -22,13 +22,16 @@ function fixture(t: TestContext) {
   const repo = join(root, 'private-shop');
   const bundle = join(root, 'plugin');
   const log = join(root, 'questions');
+  const calls = join(root, 'calls');
+  const pid = join(root, 'pid');
   mkdirSync(repo);
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
   const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key' };
-  const agent = (reply = `console.log('An ordered batch. https://docs.straddle.com/webhooks/overview');`) => {
-    const file = join(root, 'claude');
+  const agent = (reply = `console.log('An ordered batch. https://docs.straddle.com/webhooks/overview');`, name = 'claude') => {
+    const file = join(root, name);
     writeFileSync(file, `#!${process.execPath}
 const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
 if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
 else {
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.at(-1)) + '\\n');
@@ -38,7 +41,19 @@ else {
     chmodSync(file, 0o755);
   };
   const questions = (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
-  return { repo, env, agent, questions };
+  const launched = () => existsSync(calls);
+  // The rename publishes the process ID whole, so a reader never sees an empty file.
+  const hang = () => agent(`fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
+  fs.renameSync(${JSON.stringify(`${pid}.tmp`)}, ${JSON.stringify(pid)});
+  setTimeout(() => {}, 7000);`);
+  const running = async () => {
+    while (!existsSync(pid)) await sleep(10, undefined, { signal: t.signal });
+    const id = Number(readFileSync(pid, 'utf8'));
+    rmSync(pid);
+    return id;
+  };
+  const stopped = (id: number) => assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
+  return { repo, env, agent, questions, launched, hang, running, stopped };
 }
 
 test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
@@ -136,18 +151,28 @@ function streams(t: TestContext) {
 let rich = Number.parseInt(process.versions.node) >= 24;
 try { import.meta.resolve('tui'); } catch { rich = false; }
 
-async function interview(t: TestContext, numbered: boolean) {
+function interrupts(t: TestContext) {
+  let count = 0;
+  const listener = () => { count++; };
+  process.on('SIGINT', listener);
+  t.after(() => { process.off('SIGINT', listener); });
+  return () => count;
+}
+
+async function rig(t: TestContext, numbered: boolean, section?: string) {
   const f = fixture(t);
   const { input, output, line, see } = streams(t);
   const events = new EventEmitter();
   const pages = on(events, 'page', { signal: t.signal });
   const ui = numbered ? new Numbered() : new (await import('../src/workspace-tui.ts')).Terminal(input, output);
+  if (numbered || section) {
+    const write = process.stdout.write.bind(process.stdout);
+    t.mock.method(process.stdout, 'write', (chunk: string | Uint8Array) => typeof chunk === 'string' ? output.write(chunk) : write(chunk));
+  }
   if (numbered) {
     const descriptor = Object.getOwnPropertyDescriptor(process, 'stdin')!;
     Object.defineProperty(process, 'stdin', { configurable: true, value: input });
     t.after(() => { Object.defineProperty(process, 'stdin', descriptor); });
-    const write = process.stdout.write.bind(process.stdout);
-    t.mock.method(process.stdout, 'write', (chunk: string | Uint8Array) => typeof chunk === 'string' ? output.write(chunk) : write(chunk));
   }
   let app: ReturnType<Terminal['show']> | undefined;
   const workspace = new Workspace({
@@ -160,7 +185,10 @@ async function interview(t: TestContext, numbered: boolean) {
       if (!(ui instanceof Numbered)) ui.update(patch);
       events.emit('update', patch.lines?.join('\n'));
     },
-  });
+    async discardInput() {
+      if (ui instanceof Numbered) await ui.discardInput();
+    },
+  }, section);
   workspace.project(f.repo);
   t.after(() => workspace.release());
   const next = async (kind: Page['kind']): Promise<Page> => {
@@ -170,17 +198,22 @@ async function interview(t: TestContext, numbered: boolean) {
     await setImmediate();
     return page;
   };
-  const context = newReceipt({ repo: f.repo, program: 'integration', pid: process.pid }).context;
+  return { ...f, workspace, input, line, see, next, events, screen: () => app!.screen().join('\n'), press: (key: string) => app!.press(key) };
+}
+
+async function interview(t: TestContext, numbered: boolean) {
+  const ui = await rig(t, numbered);
+  const context = newReceipt({ repo: ui.repo, program: 'integration', pid: process.pid }).context;
   context.language.value = 'private-language';
   context.framework.value = 'private-framework';
-  const done = workspace.configure(context, {
-    repo: f.repo, env: f.env, io: workspace, exclude: [], offerLog: false,
+  const done = ui.workspace.configure(context, {
+    repo: ui.repo, env: ui.env, io: ui.workspace, exclude: [], offerLog: false,
     client: undefined, mode: undefined, bundlePath: undefined,
   }, { 'private-language': 'Go' });
-  const setup = await next('menu');
-  if (numbered) line(String(setup.items.length));
-  else { app!.press('end'); app!.press('enter'); }
-  return { ...f, input, line, see, done, next, events, screen: () => app!.screen().join('\n'), press: (key: string) => app!.press(key) };
+  const setup = await ui.next('menu');
+  if (numbered) ui.line(String(setup.items.length));
+  else { ui.press('end'); ui.press('enter'); }
+  return { ...ui, done };
 }
 
 const privateData = /private-shop|wizard-choice-ask|private-framework|private-language|private-key|suggested|charge\.event|payout\.event/;
@@ -209,6 +242,7 @@ for (const numbered of [false, true]) {
       }
       const question = await ui.next('input');
       assert.ok(question.title.includes(`Return to: ${label}`));
+      if (!numbered) assert.match(ui.screen(), /Public docs\. Your question goes to your chosen agent\./);
       if (field === 3) assert.match(question.lines.join('\n'), /First in, first out/);
       ui.line('What does it mean?');
       await ui.next('busy');
@@ -288,6 +322,7 @@ test('plain integration asks separately, preserves SDK suggestion and requires a
 
 test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !rich, timeout: 5000 }, async t => {
   const ui = await interview(t, false);
+  const interrupted = interrupts(t);
   ui.agent(`console.log('Partial answer'); setTimeout(() => {}, 7000);`);
   await ui.next('edit');
   ui.press('down');
@@ -308,6 +343,15 @@ test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !
   ui.input.write('?');
   await ui.next('input');
   ui.input.write('\x03');
+  assert.equal((await ui.next('edit')).index, 1);
+  // A terminal with the kitty keyboard protocol reports the held key again, then its release.
+  ui.input.write('\x1b[99;5:2u');
+  ui.input.write('\x1b[99;5:3u');
+  await setImmediate();
+  assert.equal(interrupted(), 0);
+  ui.input.write('?');
+  await ui.next('input');
+  ui.press('escape');
   assert.equal((await ui.next('edit')).index, 1);
   assert.equal(ui.questions().length, 1);
   ui.press('escape');
@@ -330,8 +374,12 @@ test('Numbered keeps its default after an empty question, unavailable client, fa
     ui.line('?');
     const question = await ui.next('input');
     assert.match(question.title, /Return to: SDK/);
-    if (outcome === 'empty') ui.line('');
-    else {
+    if (outcome === 'empty') {
+      ui.line('');
+      // A second Enter that arrives while the choice returns must not accept its default.
+      await setImmediate();
+      ui.input.write('\r');
+    } else {
       if (outcome === 'failure') ui.agent('process.exit(7);');
       if (outcome === 'declined') delete ui.env.STRADDLE_WIZARD_BUNDLE;
       if (outcome === 'offline') ui.env.STRADDLE_WIZARD_OFFLINE = '1';
@@ -416,4 +464,149 @@ test('plain text accepts punctuation, approvals retry and a pipe never enters As
   const result = await piped.choose('Product', options, undefined, undefined, async () => assert.fail('Ask ran in a pipe'));
   assert.equal(result, false);
   assert.doesNotMatch(await see('Enter a number'), /\? Ask/);
+});
+
+for (const numbered of [false, true]) {
+  test(`${numbered ? 'Numbered' : 'Terminal'} section workspace asks about a guided choice and returns to it`, {
+    skip: !numbered && !rich, timeout: 10000,
+  }, async t => {
+    const ui = await rig(t, numbered, 'Plan');
+    ui.agent();
+    const choose = (option: number) => {
+      if (numbered) ui.line(String(option));
+      else {
+        ui.press('home');
+        for (let i = 1; i < option; i++) ui.press('down');
+        ui.press('enter');
+      }
+    };
+    const done = start('integration', {
+      repo: ui.repo, env: ui.env, io: ui.workspace, workspace: ui.workspace, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false,
+    });
+    await ui.next('menu');
+    choose(1);
+    const products = await ui.next('menu');
+    assert.equal(products.title, 'What do you want to build?');
+    if (numbered) {
+      assert.match(await ui.see('Choose ['), /\? Ask about these options\n/);
+      ui.line('?');
+    } else {
+      assert.match(ui.screen(), /\? Ask/);
+      ui.press('down');
+      ui.input.write('?');
+    }
+    assert.equal((await ui.next('input')).title, 'Return to: Products');
+    ui.line('Which one sends money?');
+    await ui.next('busy');
+    assert.match((await ui.next('input')).lines.join('\n'), /An ordered batch/);
+    ui.line('');
+    const restored = await ui.next('menu');
+    assert.equal(restored.title, products.title);
+    assert.equal(restored.index, numbered ? 0 : 1);
+    if (!numbered) {
+      ui.input.write('f');
+      ui.input.write('?');
+      assert.match(ui.screen(), /Filter: +f\?/);
+      ui.press('escape');
+    }
+    choose(2);
+    for (const title of ['How does your business use Straddle?', 'Which Straddle SDK?', 'How should your app learn about payment status?']) {
+      const page = await ui.next('menu');
+      assert.equal(page.title, title);
+      assert.equal(page.askable, true);
+      choose(2);
+    }
+    assert.equal((await ui.next('menu')).askable, false);
+    ui.input.write('\x1b');
+    assert.equal(await done, 130);
+    assert.deepEqual(readReceipt(ui.repo).context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
+    assert.equal(ui.questions().length, 1);
+    assert.match(ui.questions()[0]!, /\nProducts: Charges, Payouts only, Charges and payouts, Decide with my agent\nWhich one sends money\?$/);
+    assert.doesNotMatch(ui.questions()[0]!, privateData);
+  });
+}
+
+test('a draft that chose Cursor shows guide links and never starts Claude Code or Codex', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(undefined, 'codex');
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  const client = await ui.next('edit');
+  ui.line(String(client.items.findIndex(item => item.label === 'Cursor') + 1));
+  await ui.next('edit');
+  ui.line('g4');
+  const updates = await ui.next('edit');
+  ui.line('?2');
+  await ui.next('input');
+  ui.line('Is private-key safe to send?');
+  await ui.next('busy');
+  const body = (await ui.next('input')).lines.join('\n');
+  assert.match(body, /does not start Cursor/);
+  assert.match(body, /was not sent to another agent/);
+  assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
+  assert.doesNotMatch(body, /private-key/);
+  assert.equal(ui.launched(), false);
+  ui.input.write('\x1b');
+  const restored = await ui.next('edit');
+  assert.equal(restored.field, 3);
+  assert.deepEqual(restored.summary, updates.summary);
+  ui.line('0');
+  assert.equal((await ui.next('edit')).field, 5);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('plain Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {
+  const { repo, env, hang, running, stopped } = fixture(t);
+  hang();
+  const interrupted = interrupts(t);
+  const { input, output, line, see } = streams(t);
+  const io = new Prompter(input, output, true);
+  const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
+  await see('Choose [1]:');
+  line('1');
+  await see('Choose:');
+  for (const key of ['\x1b', '\x03']) {
+    line('?');
+    await see('Ask about these options');
+    line('Can I send money?');
+    const agent = await running();
+    input.write(key);
+    assert.match(await see('Choose:'), /Pay by Bank charges[\s\S]+\? Ask about these options/);
+    stopped(agent);
+  }
+  assert.equal(interrupted(), 0);
+  input.write('\x1b');
+  assert.equal(await done, 130);
+  assert.equal(readReceipt(repo).context.choices, null);
+});
+
+test('Numbered Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {
+  const ui = await interview(t, true);
+  ui.hang();
+  const interrupted = interrupts(t);
+  const original = await ui.next('edit');
+  for (const key of ['\x1b', '\x03']) {
+    ui.line('?');
+    await ui.next('input');
+    ui.line('Can I send money?');
+    await ui.next('busy');
+    const agent = await ui.running();
+    ui.input.write(key);
+    const restored = await ui.next('edit');
+    assert.equal(restored.field, 0);
+    assert.equal(restored.index, original.index);
+    assert.equal(restored.selected, -1);
+    ui.stopped(agent);
+  }
+  assert.equal(interrupted(), 0);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
 });
