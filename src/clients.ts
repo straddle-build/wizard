@@ -9,9 +9,11 @@ import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
+import { ASK_SKILL } from './programs.ts';
 
 export type ClientName = 'claude' | 'codex' | 'cursor';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
+export const HEADLESS_ASK_CLIENTS = CLIENT_NAMES;
 export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
 export type McpOnlyClientName = 'vscode' | 'copilot' | 'opencode';
 export type McpClientName = ClientName | McpOnlyClientName;
@@ -1168,6 +1170,51 @@ export function launchCommand(req: LaunchRequest): Command {
     return { bin: 'cursor-agent', args: ['--workspace', req.repo, '--plugin-dir', req.pluginDir, ...(req.resume ? [`--resume=${req.resume}`] : []), prompt] };
   }
   return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
+}
+
+// Codex merges MCP tables with user settings, including auth headers. Ignore the user config
+// for this invocation only. Codex still uses CODEX_HOME for the developer's login.
+function codexAskMcp(): string[] {
+  return [
+    '--ignore-user-config', '--disable', 'plugins',
+    '-c', `mcp_servers={"straddle-docs"={url="${DOCS_MCP_URL}",enabled=true},"straddle-api"={url="${API_MCP_URL}",enabled=false}}`,
+  ];
+}
+
+export function askCommand(req: { client: ClientName; question: string; pluginDir: string; workDir: string; configDir: string }): Command {
+  const { client, question, pluginDir, workDir, configDir } = req;
+  const skill = join(pluginDir, 'skills', ASK_SKILL, 'SKILL.md');
+  const prompt = startPrompt(client, ASK_SKILL, [
+    ...(client === 'claude' ? [] : [`Read and follow ${JSON.stringify(skill)}.`]),
+    'Answer once with sources. Use only the skill references and public straddle-docs MCP. Do not access a project or account.',
+    question,
+  ].join('\n'));
+  const bin = BINARY[client];
+  if (client === 'claude') {
+    const mcp = join(configDir, 'mcp.json');
+    const settings = join(configDir, 'settings.json');
+    const allow = ['Read', 'Skill', 'mcp__straddle-docs__*'];
+    const deny = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'mcp__straddle-api__*'];
+    writeFileSync(mcp, JSON.stringify({ mcpServers: { 'straddle-docs': { type: 'http', url: DOCS_MCP_URL } } }), { mode: 0o600, flag: 'wx' });
+    writeFileSync(settings, JSON.stringify({ permissions: { allow, deny, disableBypassPermissionsMode: 'disable' } }), { mode: 0o600, flag: 'wx' });
+    return {
+      bin, args: [
+        '-p', '--no-session-persistence', '--restricted', '--strict-mcp-config', '--mcp-config', mcp,
+        '--tools', 'Read,Skill', '--allowedTools', allow.join(','), '--add-dir', pluginDir, '--settings', settings,
+        '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--plugin-dir', pluginDir, prompt,
+      ]
+    };
+  }
+  if (client === 'codex') {
+    return {
+      bin, args: [
+        'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+        '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks',
+        ...codexAskMcp(), '-C', workDir, prompt,
+      ]
+    };
+  }
+  return { bin, args: ['-p', '--mode', 'ask', '--output-format', 'text', '--workspace', workDir, '--plugin-dir', pluginDir, prompt] };
 }
 
 // The payment review is the one exception to the rule above, and only for the fresh review process: a new session (no

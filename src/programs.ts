@@ -5,6 +5,7 @@ export const PLAN_VISUAL = 'straddle-plan-visual.html';
 export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
+export const ASK_SKILL = 'straddle-ask';
 export const AUDIT_REPORT = 'straddle-audit-report.md';
 export const UPGRADE_REPORT = 'straddle-upgrade-report.md';
 export const ADD_PLAN = 'straddle-add-plan.md';
