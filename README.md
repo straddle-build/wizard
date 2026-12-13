@@ -90,6 +90,8 @@ See [Resume and inspect a run](docs/usage.md#resume-and-inspect-a-run) for compl
 
 ## Run one task
 
+Not sure which command to use? In a [source build](docs/usage.md#develop-and-test-wizard), try `node dist/cli.js which "investigate failed payments"`. It suggests `wizard playbook returns` without running it. [Search by task](docs/usage.md#find-an-action-by-task) to compare what each command does and which approvals it needs.
+
 Use a focused command when you already know the next step.
 
 | Task | Command |

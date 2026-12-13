@@ -67,6 +67,7 @@ test('wizard --help advertises doctor, mcp tutorial, --json support, and preserv
   const r = await runWizard(['--help'], { cwd: repo, env: isolatedHomeEnv() });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /wizard agent-context \[--json\]/);
+  assert.match(r.stdout, /wizard which <query> \[--json\]/);
   assert.match(r.stdout, /wizard doctor \[--json\]/);
   assert.match(r.stdout, /wizard mcp tutorial \[--json\]/);
   assert.match(r.stdout, /wizard skill list \[--json\]/);
@@ -76,7 +77,7 @@ test('wizard --help advertises doctor, mcp tutorial, --json support, and preserv
   assert.match(r.stdout, /wizard playbook <name> \[--json\]/);
   assert.match(r.stdout, /--json.*doctor.*mcp tutorial/);
   assert.match(r.stdout, /wizard upgrade \[--json\]/);
-  assert.match(r.stdout, /--json.*upgrade/);
+  assert.match(r.stdout, /--json.*upgrade.*which/);
 });
 
 test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1.2.0 in isolated HOME without modifying repo files', async () => {

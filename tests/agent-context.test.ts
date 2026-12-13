@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +8,7 @@ import { loadLocalBundle, releaseDir } from '../src/bundle.ts';
 import { PLAYBOOKS } from '../src/playbooks.ts';
 import { PROGRAMS } from '../src/programs.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
-import { CLI, ROOT, fakeClients, tempDir, writeFiles } from './helpers.ts';
+import { fakeClients, runDiscovery, tempDir, writeFiles } from './helpers.ts';
 
 const catalog = buildAgentContext();
 const byId = new Map(catalog.actions.map(action => [action.id, action]));
@@ -55,6 +54,11 @@ test('the versioned catalog covers the public programs, direct tools and command
   assert.deepEqual(byId.get('help')?.argv, ['wizard', '--help']);
   assert.ok(byId.get('help')?.aliases.some(argv => argv.join(' ') === 'wizard help'));
   assert.deepEqual(byId.get('version')?.argv, ['wizard', '--version']);
+  const which = byId.get('which')!;
+  assert.deepEqual(which.argv, ['wizard', 'which', '<query>']);
+  assert.ok(which.inputs.some(input => input.name === 'query' && input.required));
+  assert.deepEqual(which.effects, []);
+  assert.equal(which.approval, 'none');
   assert.deepEqual(byId.get('skill.run')?.argv, ['wizard', 'skill', '<name>']);
   assert.deepEqual(byId.get('skill.run')?.aliases, [['wizard', 'skill', 'run', '<name>']]);
   assert.ok(byId.get('skill.run')?.inputs.some(input => input.name === 'name' && input.required));
@@ -98,7 +102,7 @@ test('full integration, implementation and additive changes expose different pre
 test('JSON support does not imply read-only, noninteractive approval or a headless journey', () => {
   const jsonActions = catalog.actions.filter(action => action.json_supported).map(action => action.id);
   assert.deepEqual(new Set(jsonActions), new Set([
-    'status', 'doctor', 'mcp.tutorial', 'skill.list', 'review', 'summary', 'upgrade.json', 'agent-context',
+    'status', 'doctor', 'mcp.tutorial', 'skill.list', 'review', 'summary', 'upgrade.json', 'agent-context', 'which',
     'playbook.list', ...PLAYBOOKS.map(guide => guide.id),
   ]));
   const review = byId.get('review')!;
@@ -228,62 +232,10 @@ test('cache inspection tolerates absent, malformed, symlinked and modified relea
   assert.equal(buildAgentContext(inspectAgentBundle(other)).skills.status, 'unknown');
 });
 
-const guard = `data:text/javascript,${encodeURIComponent(`
-  import childProcess from 'node:child_process';
-  import { subscribe } from 'node:diagnostics_channel';
-  import fs from 'node:fs';
-  import { registerHooks, syncBuiltinESMExports } from 'node:module';
-  import { Socket } from 'node:net';
-  import { resolve, sep } from 'node:path';
-  import { fileURLToPath } from 'node:url';
-  const project = process.cwd();
-  const forbidden = operation => {
-    console.error('Unexpected discovery side effect:', operation);
-    process.exit(91);
-  };
-  subscribe('node:permission-model:fs', ({ permission, resource }) => forbidden(permission + ' ' + resource));
-  registerHooks({
-    resolve(specifier, context, next) {
-      if (specifier === 'node:sqlite') forbidden(specifier);
-      return next(specifier, context);
-    },
-  });
-  globalThis.fetch = () => forbidden('fetch');
-  Socket.prototype.connect = () => forbidden('network');
-  childProcess.ChildProcess.prototype.spawn = () => forbidden('spawn');
-  childProcess.spawnSync = () => forbidden('spawnSync');
-  for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'accessSync']) {
-    const original = fs[name];
-    fs[name] = (file, ...rest) => {
-      if (typeof file !== 'number') {
-        const path = resolve(file instanceof URL ? fileURLToPath(file) : String(file));
-        if (path === process.env.FAULT_PATH) throw new Error('sk_test_hidden_12345: ' + path);
-        if (path === project || path.startsWith(project + sep) || path.endsWith('.sqlite')) forbidden(name);
-      }
-      return original(file, ...rest);
-    };
-  }
-  for (const name of ['mkdirSync', 'writeFileSync', 'appendFileSync', 'renameSync', 'rmSync']) {
-    fs[name] = () => forbidden(name);
-  }
-  syncBuiltinESMExports();
-`)}`;
-
-function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, reads: readonly string[] = []) {
-  const allowed = [ROOT, join(dirname(releaseDir(env)), '*'), ...reads].map(path => `--allow-fs-read=${path}`);
-  return spawnSync(process.execPath, ['--permission', ...allowed, '--import', guard, CLI, ...args], {
-    cwd, encoding: 'utf8', timeout: 10_000,
-    env: {
-      PATH: '', STRADDLE_WIZARD_OFFLINE: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
-      STRADDLE_API_KEY: 'sk_test_secret_12345', STRADDLE_BASE_URL: 'https://private-account.invalid', ...env,
-    },
-  });
-}
-
 test('discovery works offline in an empty directory and never inspects even a poisoned project or starts a client', () => {
   const cwd = tempDir('private-project-token');
   const home = tempDir('private-home-token');
-  const empty = run(['agent-context', '--json'], cwd, { HOME: home });
+  const empty = runDiscovery(['agent-context', '--json'], cwd, { HOME: home });
   assert.equal(empty.status, 0, empty.stderr);
   assert.equal(empty.stderr, '');
   assert.deepEqual(JSON.parse(empty.stdout), catalog);
@@ -299,7 +251,7 @@ test('discovery works offline in an empty directory and never inspects even a po
     'package.json': 'poisoned package',
     '.straddle-wizard/receipt.json': '{"account":"acct_private","prompt":"private prompt"}',
   });
-  const result = run(['--json', 'agent-context', '--plain'], cwd, clients.env);
+  const result = runDiscovery(['--json', 'agent-context', '--plain'], cwd, clients.env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, empty.stdout);
   assert.deepEqual(clients.calls(), []);
@@ -316,20 +268,20 @@ test('a local bundle takes precedence over the cache without exposing the path o
   const record = join(dirname(plugin), 'release.json');
   writeFileSync(record, JSON.stringify({ version: '0.1.7', contentSha256: check.bundle.contentSha256 }));
   writeFileSync(`${record}.sqlite`, 'poisoned lock');
-  const cached = run(['agent-context', '--json'], cwd, env);
+  const cached = runDiscovery(['agent-context', '--json'], cwd, env);
   assert.equal(cached.status, 0, cached.stderr);
   assert.equal(JSON.parse(cached.stdout).skills.status, 'available');
   assert.equal(cached.stderr, '');
   assert.doesNotMatch(cached.stdout, /private-home-token|private-project-token|private prompt|sk_test_|local-path|acct_123|\x1b|\\u001b/i);
   assert.deepEqual(readdirSync(cwd), []);
   writeFileSync(record, 'corrupted');
-  const damaged = run(['agent-context', '--json'], cwd, env);
+  const damaged = runDiscovery(['agent-context', '--json'], cwd, env);
   assert.equal(damaged.status, 0, damaged.stderr);
   assert.deepEqual(JSON.parse(damaged.stdout), catalog);
 
   const bundle = tempDir('explicit-bundle-token');
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.1"}', 'skills/other/SKILL.md': '# Another skill' });
-  const local = run(['agent-context', '--bundle', bundle, '--json'], cwd, { ...env, STRADDLE_WIZARD_BUNDLE: plugin }, [bundle]);
+  const local = runDiscovery(['agent-context', '--bundle', bundle, '--json'], cwd, { ...env, STRADDLE_WIZARD_BUNDLE: plugin }, [bundle]);
   assert.equal(local.status, 0, local.stderr);
   const context = JSON.parse(local.stdout);
   assert.deepEqual(context.skills.items.map(item => item.name), ['other']);
@@ -346,7 +298,7 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
     ['--client', secret], ['--mode', secret], ['--exclude', secret], ['--base', secret],
     ['--ci'], ['--fix'], ['--dry-run'], ['--preview'], ['--yes'], ['--help'], ['--version'], ['--bundle'],
   ]) {
-    const result = run(['agent-context', '--json', ...args], cwd, env, [env.HOME]);
+    const result = runDiscovery(['agent-context', '--json', ...args], cwd, env, [env.HOME]);
     assert.equal(result.status, 2, `${args[0]}: ${result.stderr}`);
     assert.equal(result.stderr, '');
     assert.doesNotMatch(result.stdout, /sk_test_|sensitive-project|sensitive-home|\x1b|\\u001b/i);
@@ -360,12 +312,12 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
 
 test('an unexpected discovery failure returns a path-free execution error', () => {
   const env = { HOME: tempDir('private-home-token') };
-  const result = run(['agent-context', '--json'], tempDir('fault'), { ...env, FAULT_PATH: releaseDir(env) });
+  const result = runDiscovery(['agent-context', '--json'], tempDir('fault'), { ...env, FAULT_PATH: releaseDir(env) });
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stderr, '');
   assert.equal(JSON.parse(result.stdout).error.code, 'execution_error');
   assert.doesNotMatch(result.stdout, /sk_test_|private-home-token/);
-  const plain = run(['agent-context'], tempDir('fault'), { ...env, FAULT_PATH: releaseDir(env) });
+  const plain = runDiscovery(['agent-context'], tempDir('fault'), { ...env, FAULT_PATH: releaseDir(env) });
   assert.equal(plain.status, 1);
   assert.equal(plain.stdout, '');
   assert.match(plain.stderr, /could not describe/i);
@@ -373,7 +325,7 @@ test('an unexpected discovery failure returns a path-free execution error', () =
 });
 
 test('discovery lists every playbook and alias as an offline guide, not an executable investigation', () => {
-  const result = run(['agent-context', '--json'], tempDir('guides'), { HOME: tempDir('guides-home') });
+  const result = runDiscovery(['agent-context', '--json'], tempDir('guides'), { HOME: tempDir('guides-home') });
   assert.equal(result.status, 0, result.stderr);
   const { actions }: typeof catalog = JSON.parse(result.stdout);
   const routes = new Map(actions.map(action => [action.id, action]));
@@ -404,15 +356,15 @@ test('discovery lists every playbook and alias as an offline guide, not an execu
 test('the plain summary explains scope and the JSON catalog covers every public route', () => {
   const cwd = tempDir('plain');
   const env = { HOME: tempDir('plain-home') };
-  const plain = run(['agent-context'], cwd, env);
+  const plain = runDiscovery(['agent-context'], cwd, env);
   assert.equal(plain.status, 0, plain.stderr);
   assert.match(plain.stdout, /integration.*integrate/s);
   assert.match(plain.stdout, /agent-context --json/);
   assert.doesNotMatch(plain.stdout, /\x1b|\{\"schema_version\"/);
-  const help = run(['--help'], cwd, env);
+  const help = runDiscovery(['--help'], cwd, env);
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /wizard agent-context \[--json\]/);
-  const json = run(['agent-context', '--json'], cwd, env);
+  const json = runDiscovery(['agent-context', '--json'], cwd, env);
   assert.equal(json.status, 0, json.stderr);
   const { actions }: typeof catalog = JSON.parse(json.stdout);
   const commands = new Set(actions.map(action => action.argv.join(' ')));
