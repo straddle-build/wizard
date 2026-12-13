@@ -32,12 +32,14 @@ function terminal(t: TestContext) {
 test('numbered prompts ignore leftover keys and never treat cancellation like piped EOF', { timeout: 3000 }, async t => {
   const { io, input, see, released } = terminal(t);
   const options = [{ label: 'Run', value: 1 }, { label: 'Stop', value: 0 }];
+  input.write('\r');
   const first = io.choose('First?', options, 1);
   await see('Choose [2]');
+  input.write('1');
   input.write('\r');
-  input.write('\r');
-  assert.equal(await first, 0);
+  assert.equal(await first, 1);
   released();
+  input.write('\r');
   const second = io.choose('Next?', options, 1, 1);
   await see('Choose [2]');
   input.write('\x1b[20');
