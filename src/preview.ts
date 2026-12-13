@@ -129,22 +129,17 @@ export class Workspace extends Prompter {
     await this.detour(field, opts, optionNames(field));
   }
 
-  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[]) => Promise<void>) {
+  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, run,
-      show: view => this.show(this.page(view)),
+      show: async view => {
+        if (this.active && (view.home || view.detour)) await this.screen.discardInput?.();
+        return this.show(this.page(view));
+      },
       ask: async (question, client) => {
-        const { runAsk } = await import('./ask.ts');
-        let answer = '';
-        const code = await runAsk({
-          question, client, env: opts.env, bundlePath: opts.bundlePath,
-          write: chunk => { answer += chunk; },
-          confirmDownload: async () => await this.choose('Download the Straddle skills?', [
-            { label: 'Download', value: true }, { label: 'Skip download', value: false },
-          ], 1) ?? false,
-        });
-        return code === 130 ? null : answer;
+        const answer = await this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs');
+        return answer?.text ?? null;
       },
     });
   }

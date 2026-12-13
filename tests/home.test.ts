@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -68,6 +68,7 @@ test('plain and small terminals accept questions and open offline playbooks by n
   for (const args of [[], ['--plain']]) {
     const cwd = directory(t);
     const output = await interactive(cwd, args, [
+      [/0 Exit:/, '1'], [/1/, '\r'], [/Ask about public docs[\s\S]*> /, '\x03'],
       [/0 Exit:/, '4'], [/4/, '\r'], [/Choose \[1\]/, '\r'],
       [/Enter to return:/, '\r'], [/Choose \[1\]/, '\x1b'],
       [/0 Exit:/, 'How do holds work?'], [/holds work\?/, '\r'],
@@ -78,6 +79,41 @@ test('plain and small terminals accept questions and open offline playbooks by n
     assert.match(output, /Choose an agent[\s\S]*No local agent is ready[\s\S]*docs\.straddle\.com/);
     assert.deepEqual(readdirSync(cwd), []);
   }
+});
+
+test('Home streams an answer and lets Esc or Ctrl+C cancel it without exiting', async t => {
+  const cwd = directory(t);
+  const bin = directory(t);
+  const bundle = join(bin, 'plugin');
+  writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
+  writeFileSync(join(bin, 'claude'), `#!${process.execPath}
+if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
+else { console.log('Partial answer'); setTimeout(() => {}, 5000); }
+`, { mode: 0o755 });
+  let rich = Number.parseInt(process.versions.node) >= 24;
+  try { import.meta.resolve('tui'); } catch { rich = false; }
+  for (const [args, key] of [[[], '\x1b'], [['--plain'], '\x03']] as const) {
+    const tui = rich && !args.length;
+    const output = await interactive(cwd, [...args], [
+      [/Ctrl\+K|0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
+      [/Codex[\s\S]*(?:Esc Back|Choose \[1\])/, '\r'],
+      [tui ? /Partial answer/ : /Esc Back/, key],
+      [/Ctrl\+K|0 Exit:/, '\x1b'], [/Try "How|0 Exit:/, '\x1b'],
+    ], { env: { PATH: bin, STRADDLE_WIZARD_BUNDLE: bundle } });
+    if (tui) assert.match(output, /… Ask about public docs/);
+    assert.doesNotMatch(output, /Ask a follow-up|docs\.straddle\.com/);
+  }
+});
+
+test('Home still runs discovery when the startup directory disappears', { skip: process.platform === 'win32' }, async t => {
+  const cwd = directory(t);
+  const output = await interactive(cwd, ['--plain'], [
+    [/0 Exit:/, () => { rmdirSync(cwd); return '\x0b'; }],
+    [/Find an action[\s\S]*> /, 'agent-context'], [/agent-context/, '\r'],
+    [/Discover Wizard actions[\s\S]*Choose \[1\]/, '\r'], [/0 Exit:/, '\x1b'],
+  ]);
+  assert.match(output, /supports \d+ actions/);
+  assert.doesNotMatch(output, /Could not start Wizard|ENOENT/);
 });
 
 test('selecting a project runs integration and returns to the selected project after cancellation', async t => {
@@ -190,11 +226,11 @@ test('Build and Manage dispatch direct commands only after approving the directo
     [['Manage', 'Add a capability', 'Add webhooks'], ['add', 'webhooks']],
     [['Manage', 'Upgrade'], ['upgrade']],
     [['Manage', 'Audit an integration'], ['audit']],
-    [['Manage', 'Review payment'], ['review', '--base', 'HEAD^']],
+    [['Manage', 'Review payment', { type: '' }, 'Codex'], ['review', '--base', 'HEAD^', '--client', 'codex']],
     [['Manage', 'PR summary'], ['summary']],
     [['Manage', 'Session log'], ['log']],
   ] as const) {
-    const { commands, screens } = await visit(cwd, [...path, ...(command[0] === 'review' ? [{ type: '' }] : []), 'Inspect', 'Exit']);
+    const { commands, screens } = await visit(cwd, [...path, 'Inspect', 'Exit']);
     assert.deepEqual(commands, [[...command, '--dir', cwd]]);
     assert.match(screens.at(-2)!, /Inspect this project\?[\s\S]*review the plan before any code changes/);
     assert.ok(screens.at(-2)!.includes(cwd));
@@ -214,11 +250,32 @@ test('seven offline guides show evidence and source links without selecting a pr
 test('Developer tools distinguish account checks from local setup and project skills', async t => {
   const cwd = directory(t);
   const { commands, screens } = await visit(cwd, [
-    'Developer tools', 'Diagnostics', 'Back', 'Developer tools', 'Add MCP', 'Developer tools', 'List skills',
+    'Developer tools', 'Diagnostics', 'Back', 'Developer tools', 'Add MCP', 'VS Code', 'Developer tools', 'List skills',
     'Developer tools', 'Run a skill', 'Enter a skill name', { type: 'straddle-setup' }, 'Inspect', 'Exit',
   ]);
   assert.match(screens[2]!, /verifies configured Straddle credentials with Straddle/);
-  assert.deepEqual(commands, [['mcp', 'add'], ['skill', 'list'], ['skill', 'straddle-setup', '--dir', cwd]]);
+  assert.deepEqual(commands, [['mcp', 'add', '--client', 'vscode'], ['skill', 'list'], ['skill', 'straddle-setup', '--dir', cwd]]);
+});
+
+test('Home prompts only for supported clients and never starts a cancelled action', async t => {
+  const cwd = directory(t);
+  const plugin = ['Claude Code', 'Codex', 'Cursor'];
+  const mcp = [...plugin, 'VS Code', 'GitHub Copilot CLI', 'OpenCode'];
+  for (const [path, clients, pick, args] of [
+    [['Developer tools', 'Install'], plugin, 'Cursor', ['install', '--client', 'cursor']],
+    [['Developer tools', 'Remove the Straddle plugin'], plugin, 'Claude Code', ['remove', '--client', 'claude']],
+    [['Developer tools', 'Add MCP'], mcp, 'OpenCode', ['mcp', 'add', '--client', 'opencode']],
+    [['Developer tools', 'Remove MCP'], mcp, 'GitHub Copilot CLI', ['mcp', 'remove', '--client', 'copilot']],
+    [['Manage', 'Review payment', { type: 'main' }], ['Claude Code', 'Codex'], 'Codex', ['review', '--base', 'main', '--client', 'codex', '--dir', cwd]],
+  ] as const) {
+    const { commands } = await visit(cwd, [
+      ...path, 'Back', ...path, view => {
+        assert.deepEqual(view.items?.map(item => item.label), clients);
+        return pick;
+      }, ...(args[0] === 'review' ? ['Inspect'] : []), 'Exit',
+    ]);
+    assert.deepEqual(commands, [args]);
+  }
 });
 
 test('Find explains matches and offers Ask or Browse without running a guess', async t => {
@@ -231,6 +288,17 @@ test('Find explains matches and offers Ask or Browse without running a guess', a
   assert.match(screens[2]!, /wizard add webhooks[\s\S]*Requires:[\s\S]*Effects:[\s\S]*Approval:/);
   assert.match(screens.at(-2)!, /zzzzqqzz[\s\S]*Ask[\s\S]*Browse/);
   assert.deepEqual(commands, [['add', 'webhooks', '--dir', cwd]]);
+});
+
+test('Find keeps Home and search local and dispatches the selected discovery command', async t => {
+  const cwd = directory(t);
+  const home = await visit(cwd, ['Ctrl+K', { type: 'home' }, 'Open Wizard Home', 'Exit']);
+  assert.deepEqual(home.commands, []);
+  const { commands } = await visit(cwd, [
+    'Ctrl+K', { type: 'which' }, 'Find Wizard actions', { type: 'agent-context' }, 'Discover Wizard actions',
+    'Ctrl+K', { type: 'help' }, 'Show help', 'Ctrl+K', { type: 'version' }, 'Show version', 'Exit',
+  ]);
+  assert.deepEqual(commands, [['agent-context'], ['--help'], ['--version']]);
 });
 
 test('only a selected project shows progress, including finished and unreadable receipts, without repair', async t => {

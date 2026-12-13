@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
@@ -658,11 +659,13 @@ function rejectOptions(commandLabel: string, checks: ReadonlyArray<readonly [str
   }
 }
 
-async function runFromHome(args: string[]) {
+async function runFromHome(args: string[], project?: string) {
   workspace!.release();
   await discardPending(process.stdin);
   const flags = values.plain ? ['--plain'] : values.preview && args[0] === 'integration' ? ['--preview'] : [];
-  const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], repo, env);
+  const dir = project ?? repo;
+  const cwd = statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? dir : tmpdir();
+  const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], cwd, env);
   let interrupted = false;
   const interrupt = () => { interrupted = true; };
   process.on('SIGINT', interrupt);

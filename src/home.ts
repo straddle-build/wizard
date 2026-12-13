@@ -2,7 +2,8 @@ import { statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
-import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, type AskClientName } from './clients.ts';
+import { ASK_NOTICE } from './choice-ask.ts';
+import { CLIENT_LABEL, CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, type AskClientName, type McpClientName } from './clients.ts';
 import { savedStatus } from './journey.ts';
 import { redact } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
@@ -18,7 +19,7 @@ interface HomeOptions {
   env: NodeJS.ProcessEnv;
   show: Show;
   ask: (question: string, client: AskClientName) => Promise<string | null>;
-  run: (args: string[]) => Promise<void>;
+  run: (args: string[], project?: string) => Promise<void>;
 }
 
 const groups = [
@@ -60,6 +61,13 @@ const tools = [
   { value: 'status', label: 'Project status' },
   { value: 'reference', label: 'Docs, CLI and SDK reference' },
 ];
+const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
+  install: CLIENT_NAMES,
+  remove: CLIENT_NAMES,
+  'mcp.add': MCP_CLIENT_NAMES,
+  'mcp.remove': MCP_CLIENT_NAMES,
+  review: HEADLESS_ASK_CLIENTS,
+};
 const catalog = buildAgentContext();
 const warning = 'Remove the credential or payment ID before asking.';
 const sensitive = /\b(?:(?:sk|pk|rk|whsec|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
@@ -115,7 +123,9 @@ function savedWork(project: string) {
   return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: 'Check current files with wizard resume' }];
 }
 
-async function conversation({ show, ask }: HomeOptions, question: string) {
+async function conversation(opts: HomeOptions, question: string) {
+  const show: Show = view => opts.show({ ...view, detour: true });
+  if (!question) question = await input(show, 'Ask about public docs') ?? '';
   let client: AskClientName | undefined;
   let history = '';
   while (question) {
@@ -123,11 +133,9 @@ async function conversation({ show, ask }: HomeOptions, question: string) {
       question = await input(show, warning, ['Nothing was sent. Enter a new question without private details.']) ?? '';
       continue;
     }
-    client ??= await choose(show, 'Choose an agent', HEADLESS_ASK_CLIENTS.map(value => ({ value, label: CLIENT_LABEL[value] })), [
-      'Public docs. Your question goes to your chosen agent. No project or account access.', question,
-    ]);
+    client ??= await choose(show, 'Choose an agent', HEADLESS_ASK_CLIENTS.map(value => ({ value, label: CLIENT_LABEL[value] })), [ASK_NOTICE, question]);
     if (!client) return question;
-    const answer = await ask(history ? `${history}\nFollow-up: ${question}` : question, client);
+    const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
     if (answer === null) return question;
     history = `${history}\nQuestion: ${question}\nAnswer: ${answer}`.slice(-8192);
     question = await input(show, 'Ask a follow-up or press Enter to return', answer.split('\n')) ?? '';
@@ -168,7 +176,7 @@ async function find(show: Show, draft: string) {
       { value: 'home', label: 'Browse tasks' },
       { value: 'edit', label: 'Edit search' },
     ], [query, ...(results.length ? [] : ['No matching tasks. Ask about public docs or browse tasks.'])]);
-    if (id !== 'edit') return { draft: query, id };
+    if (id !== 'edit' && id !== 'which') return { draft: query, id };
     query = await input(show, 'Find an action', [query]) ?? '';
     if (!query) return { draft };
   }
@@ -254,8 +262,7 @@ export async function runHome(opts: HomeOptions) {
       args = id === 'audit.area' ? ['audit', target] : target === 'list' || target === 'run' ? ['skill', 'run', target] : ['skill', target];
     }
     if (id === 'ask') {
-      const question = home.draft || await input(show, 'Ask about public docs');
-      if (question) home.draft = await conversation(opts, question);
+      home.draft = await conversation(opts, home.draft);
       continue;
     }
     if (id === 'review') {
@@ -263,7 +270,12 @@ export async function runHome(opts: HomeOptions) {
       if (base === undefined) continue;
       args = ['review', '--base', base || 'HEAD^'];
     }
-    if (id === 'which') args = ['which', '--', home.draft];
+    const clients = clientsByAction[id];
+    if (clients) {
+      const client = await choose(show, 'Choose a client', clients.map(value => ({ value, label: MCP_CLIENT_LABEL[value] })));
+      if (!client) continue;
+      args.push('--client', client);
+    }
     if (id === 'doctor' || id === 'mcp.tutorial') {
       const hint = id === 'doctor' ? 'Doctor checks installed agents and verifies configured Straddle credentials with Straddle.' : command.summary;
       if (!await choose(show, command.title, [{ label: 'Continue', hint, value: true }, { label: 'Cancel', value: false }])) continue;
@@ -273,7 +285,7 @@ export async function runHome(opts: HomeOptions) {
       if (!project) continue;
       args.push('--dir', project);
     }
-    await run(args);
+    await run(args, project);
     home.draft = '';
   }
 }
