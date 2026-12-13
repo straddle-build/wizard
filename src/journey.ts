@@ -319,7 +319,8 @@ async function correctContext(io: Prompter, context: Receipt['context']): Promis
   io.say();
 }
 
-async function askChoices(io: Prompter, language: string): Promise<Choices | null> {
+async function askChoices(io: Prompter, language: string, opts: JourneyOptions): Promise<Choices | null> {
+  const ask = (field: keyof Choices) => () => io.askChoice(field, opts);
   const notDecided = { label: 'Not decided yet (your agent asks later)', value: 'not decided' as const };
   const cancel = { label: 'Cancel', value: null };
   const products = await io.choose('What do you want to build?', [
@@ -327,26 +328,27 @@ async function askChoices(io: Prompter, language: string): Promise<Choices | nul
     { label: 'Payouts (send money)', value: 'payouts' as const },
     { label: 'Charges and payouts', value: 'charges and payouts' as const },
     notDecided, cancel,
-  ]);
+  ], undefined, undefined, ask('products'));
   if (!products) return null;
   const integrationType = await io.choose('How does your business use Straddle?', [
     { label: 'Direct: payments for your own business', value: 'direct' as const },
     { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' as const },
     { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' as const },
     notDecided, cancel,
-  ]);
+  ], undefined, undefined, ask('integrationType'));
   if (!integrationType) return null;
   const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({ label: s, value: s }));
   const suggested = SDK_FOR_LANGUAGE[language];
   const suggestedIndex = suggested ? sdkOptions.findIndex((o) => o.value === suggested) : -1;
-  const sdk = await io.choose(suggested ? `Which Straddle SDK? (suggested: ${suggested})` : 'Which Straddle SDK?', [...sdkOptions, notDecided, cancel], suggestedIndex >= 0 ? suggestedIndex : undefined);
+  const sdk = await io.choose(suggested ? `Which Straddle SDK? (suggested: ${suggested})` : 'Which Straddle SDK?',
+    [...sdkOptions, notDecided, cancel], suggestedIndex >= 0 ? suggestedIndex : undefined, undefined, ask('sdk'));
   if (!sdk) return null;
   const notificationPath = await io.choose('How should your app learn about payment status?', [
     { label: 'Webhook endpoint (Straddle sends events)', value: 'webhook endpoint' as const },
     { label: 'FIFO endpoint', value: 'FIFO endpoint' as const },
     { label: 'Polling endpoint (your app pulls events)', value: 'polling endpoint' as const },
     notDecided, cancel,
-  ]);
+  ], undefined, undefined, ask('notificationPath'));
   if (!notificationPath) return null;
   io.say();
   return { products, integrationType, sdk, notificationPath };
@@ -2460,7 +2462,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   receipt.wizardPid = process.pid;
   // Choices the first run didn't finish are finished now, before any readiness check or agent session.
   if (programFor(receipt.program).asksChoices && !receipt.context.choices) {
-    receipt.context.choices = await askChoices(io, receipt.context.language.value);
+    receipt.context.choices = await askChoices(io, receipt.context.language.value, opts);
     if (!receipt.context.choices) return finish(receipt, 'aborted', 'you cancelled while choosing');
     saveReceipt(receipt);
   }
@@ -2911,7 +2913,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   };
 
   if (programFor(selectedProgram).asksChoices && !context.choices) {
-    const choices = await askChoices(io, context.language.value);
+    const choices = await askChoices(io, context.language.value, opts);
     if (!choices) return cancel('you cancelled while choosing');
     receipt.context.choices = choices;
     if (!deferReceipt) saveReceipt(receipt);

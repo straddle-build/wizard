@@ -22,7 +22,7 @@ export async function discardPending(input: Input) {
 
 // Decode keys separately from readline's editor. A whole paste, even one split over
 // several reads, can only edit this answer. Only an Enter read on its own can finish it.
-export async function numberedLine(input: Input, output: Output, question: string): Promise<string | null> {
+export async function numberedLine(input: Input, output: Output, question: string, cancelOnInterrupt = false): Promise<string | null> {
   await discardPending(input);
   if (!input.readable) return null;
   const keys = new PassThrough();
@@ -66,7 +66,8 @@ export async function numberedLine(input: Input, output: Output, question: strin
     else if (key.name === 'return' || key.name === 'enter') {
       if (alone) resolve(editor.line.trim());
     } else if (key.ctrl && key.name === 'c') {
-      process.emit('SIGINT', 'SIGINT');
+      if (cancelOnInterrupt) cancel();
+      else process.emit('SIGINT', 'SIGINT');
     } else if (key.name === 'escape' || (key.ctrl && key.name === 'd' && !editor.line)) cancel();
     else editor.write(s, key);
   });

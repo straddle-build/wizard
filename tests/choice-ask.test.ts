@@ -1,0 +1,612 @@
+import assert from 'node:assert/strict';
+import { EventEmitter, getEventListeners, on, once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
+import { test, type TestContext } from 'node:test';
+import { runAsk } from '../src/ask.ts';
+import stripAnsi from 'strip-ansi';
+import { askAboutChoice, inlineAnswer } from '../src/choice-ask.ts';
+import { start } from '../src/journey.ts';
+import { Workspace } from '../src/preview.ts';
+import { newReceipt } from '../src/receipt.ts';
+import { Prompter } from '../src/ui.ts';
+import { Numbered, type Page } from '../src/workspace-screen.ts';
+import type { Terminal } from '../src/workspace-tui.ts';
+import { readReceipt, tempDir, writeFiles } from './helpers.ts';
+
+function fixture(t: TestContext) {
+  const root = tempDir('choice-ask');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'private-shop');
+  const bundle = join(root, 'plugin');
+  const log = join(root, 'questions');
+  const calls = join(root, 'calls');
+  const pid = join(root, 'pid');
+  mkdirSync(repo);
+  writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
+  const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key' };
+  const agent = (reply = `console.log('An ordered batch. https://docs.straddle.com/webhooks/overview');`, name = 'claude') => {
+    const file = join(root, name);
+    writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
+if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
+else {
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.at(-1)) + '\\n');
+  ${reply}
+}
+`);
+    chmodSync(file, 0o755);
+  };
+  const questions = (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
+  const launched = () => existsSync(calls);
+  // The rename publishes the process ID whole, so a reader never sees an empty file.
+  const hang = () => agent(`fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
+  fs.renameSync(${JSON.stringify(`${pid}.tmp`)}, ${JSON.stringify(pid)});
+  setTimeout(() => {}, 7000);`);
+  const running = async () => {
+    while (!existsSync(pid)) await sleep(10, undefined, { signal: t.signal });
+    const id = Number(readFileSync(pid, 'utf8'));
+    rmSync(pid);
+    return id;
+  };
+  const stopped = (id: number) => assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
+  return { repo, env, agent, questions, launched, hang, running, stopped };
+}
+
+test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
+  const { env, agent, questions } = fixture(t);
+  agent();
+  const output: string[] = [];
+  const options = { env, question: 'What is FIFO?', write: (chunk: string) => output.push(chunk) };
+  assert.equal(await runAsk({ ...options, signal: AbortSignal.abort() }), 130);
+  delete env.STRADDLE_WIZARD_BUNDLE;
+  const controller = new AbortController();
+  const code = await runAsk({ ...options, signal: controller.signal, confirmDownload: async () => { controller.abort(); return false; } });
+  assert.equal(code, 130);
+  assert.deepEqual(questions(), []);
+  assert.deepEqual(output, []);
+});
+
+test('abort stops the agent process group, releases listeners and removes the temporary working directory', { timeout: 5000 }, async t => {
+  const { env, agent } = fixture(t);
+  agent(`
+  const nested = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 7000)'], { stdio: 'inherit' });
+  nested.on('spawn', () => console.log('Ready ' + process.cwd()));`);
+  const controller = new AbortController();
+  let output = '';
+  const code = await runAsk({
+    env, question: 'What is FIFO?', signal: controller.signal,
+    write(chunk) {
+      output += chunk;
+      if (output.includes('Ready ')) controller.abort();
+    },
+  });
+  assert.equal(code, 130);
+  assert.doesNotMatch(output, /docs.straddle.com/);
+  const cwd = output.match(/Ready (.+)/)?.[1];
+  assert.ok(cwd);
+  assert.equal(existsSync(cwd), false);
+  assert.deepEqual(getEventListeners(controller.signal, 'abort'), []);
+});
+
+test('a follow-up carries public FIFO context but another decision starts fresh', async t => {
+  const { agent, questions, env } = fixture(t);
+  agent();
+  const input = ['How does it work?', 'How do I retry?', '', 'Which should I choose?', ''];
+  const prompt = async () => input.shift() ?? null;
+  const ask = (question: string) => inlineAnswer(question, { env, bundlePath: undefined, client: undefined }, t.signal, async () => false);
+  await askAboutChoice('notificationPath', 1, prompt, ask);
+  await askAboutChoice('sdk', undefined, prompt, ask);
+  const [initial, followUp, next] = questions();
+  assert.match(initial!, /Payment updates: FIFO endpoint\nHow does it work\?/);
+  assert.match(followUp!, /How does it work\?[\s\S]+An ordered batch[\s\S]+How do I retry\?/);
+  assert.doesNotMatch(followUp!, /Asking Claude|private-key/);
+  assert.match(next!, /SDK: TypeScript, Python, Ruby, C#, Go/);
+  assert.doesNotMatch(next!, /FIFO|ordered batch|suggested/);
+});
+
+test('aborting pending release lookup stops the request without starting an agent or writing fallback links', async t => {
+  const { agent, env, questions } = fixture(t);
+  agent();
+  delete env.STRADDLE_WIZARD_BUNDLE;
+  const controller = new AbortController();
+  let requestSignal: AbortSignal | null | undefined;
+  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    requestSignal = options.signal;
+    controller.abort();
+    throw new Error('connection closed');
+  });
+  const answer = await inlineAnswer('What is FIFO?', { env, bundlePath: undefined, client: undefined }, controller.signal, async () => true);
+  assert.equal(requestSignal?.aborted, true);
+  assert.equal(answer, null);
+  assert.deepEqual(questions(), []);
+});
+
+function streams(t: TestContext) {
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 36 });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  t.after(() => { process.env = env; });
+  let text = '';
+  output.on('data', chunk => { text += chunk; });
+  const see = async (needle: string) => {
+    while (!stripAnsi(text).includes(needle)) await once(output, 'data', { signal: t.signal });
+    const result = stripAnsi(text);
+    text = '';
+    return result;
+  };
+  const line = (value: string) => {
+    if (value) input.write(value);
+    input.write('\r');
+  };
+  return { input, output, line, see };
+}
+
+let rich = Number.parseInt(process.versions.node) >= 24;
+try { import.meta.resolve('tui'); } catch { rich = false; }
+
+function interrupts(t: TestContext) {
+  let count = 0;
+  const listener = () => { count++; };
+  process.on('SIGINT', listener);
+  t.after(() => { process.off('SIGINT', listener); });
+  return () => count;
+}
+
+async function rig(t: TestContext, numbered: boolean, section?: string) {
+  const f = fixture(t);
+  const { input, output, line, see } = streams(t);
+  const events = new EventEmitter();
+  const pages = on(events, 'page', { signal: t.signal });
+  const ui = numbered ? new Numbered() : new (await import('../src/workspace-tui.ts')).Terminal(input, output);
+  if (numbered || section) {
+    const write = process.stdout.write.bind(process.stdout);
+    t.mock.method(process.stdout, 'write', (chunk: string | Uint8Array) => typeof chunk === 'string' ? output.write(chunk) : write(chunk));
+  }
+  if (numbered) {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+    Object.defineProperty(process, 'stdin', { configurable: true, value: input });
+    t.after(() => { Object.defineProperty(process, 'stdin', descriptor); });
+  }
+  let app: ReturnType<Terminal['show']> | undefined;
+  const workspace = new Workspace({
+    show(page, send) {
+      app = ui.show(page, send) || undefined;
+      events.emit('page', page);
+    },
+    release: () => ui.release(),
+    update(patch) {
+      if (!(ui instanceof Numbered)) ui.update(patch);
+      events.emit('update', patch.lines?.join('\n'));
+    },
+    async discardInput() {
+      if (ui instanceof Numbered) await ui.discardInput();
+    },
+  }, section);
+  workspace.project(f.repo);
+  t.after(() => workspace.release());
+  const next = async (kind: Page['kind']): Promise<Page> => {
+    const [page] = (await pages.next()).value;
+    assert.equal(page.kind, kind, page.title);
+    await setImmediate();
+    await setImmediate();
+    return page;
+  };
+  return { ...f, workspace, input, line, see, next, events, screen: () => app!.screen().join('\n'), press: (key: string) => app!.press(key) };
+}
+
+async function interview(t: TestContext, numbered: boolean) {
+  const ui = await rig(t, numbered);
+  const context = newReceipt({ repo: ui.repo, program: 'integration', pid: process.pid }).context;
+  context.language.value = 'private-language';
+  context.framework.value = 'private-framework';
+  const done = ui.workspace.configure(context, {
+    repo: ui.repo, env: ui.env, io: ui.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: undefined,
+  }, { 'private-language': 'Go' });
+  const setup = await ui.next('menu');
+  if (numbered) ui.line(String(setup.items.length));
+  else { ui.press('end'); ui.press('enter'); }
+  return { ...ui, done };
+}
+
+const privateData = /private-shop|wizard-choice-ask|private-framework|private-language|private-key|suggested|charge\.event|payout\.event/;
+
+for (const numbered of [false, true]) {
+  test(`${numbered ? 'Numbered' : 'Terminal'} keeps all four choices and prior answers intact across Ask and follow-ups`, {
+    skip: !numbered && !rich, timeout: 10000,
+  }, async t => {
+    const ui = await interview(t, numbered);
+    ui.agent();
+    for (const [field, label] of ['Payouts only', 'SaaS platform', 'Python', 'FIFO endpoint'].entries()) {
+      const original = await ui.next('edit');
+      const previous = structuredClone(original.summary);
+      const initialIndex = original.index;
+      assert.equal(original.field, field);
+      if (numbered) {
+        const output = await ui.see('Choose [');
+        assert.match(output, /\? Ask about these options/);
+        ui.line('?2');
+      } else {
+        assert.match(ui.screen(), /\? Ask about this choice/);
+        ui.press('home');
+        ui.press('down');
+        assert.ok(ui.screen().includes(`> ${label}`), ui.screen());
+        ui.input.write('?');
+      }
+      const question = await ui.next('input');
+      assert.ok(question.title.includes(`Return to: ${label}`));
+      if (!numbered) assert.match(ui.screen(), /Public docs\. Your question goes to your chosen agent\./);
+      if (field === 3) assert.match(question.lines.join('\n'), /First in, first out/);
+      ui.line('What does it mean?');
+      await ui.next('busy');
+      const answer = await ui.next('input');
+      assert.match(answer.lines.join('\n'), /An ordered batch.*docs.straddle.com/);
+      assert.ok(ui.questions().at(-1)!.includes(label));
+      if (field === 3) {
+        ui.line('And retries?');
+        await ui.next('busy');
+        await ui.next('input');
+        assert.match(ui.questions().at(-1)!, /ordered batch[\s\S]*And retries\?/);
+        assert.doesNotMatch(ui.questions().at(-1)!, /Payouts|SaaS|Python/);
+      }
+      ui.line('');
+      const restored = await ui.next('edit');
+      assert.equal(restored.field, field);
+      assert.equal(restored.index, numbered ? initialIndex : 1);
+      assert.equal(restored.selected, -1);
+      assert.deepEqual(restored.summary, previous);
+      assert.equal(existsSync(join(ui.repo, '.straddle-wizard')), false);
+      if (numbered) ui.line('2');
+      else { assert.ok(ui.screen().includes(`> ${label}`)); ui.press('enter'); }
+    }
+    assert.doesNotMatch(ui.questions().join('\n'), privateData);
+    for (const field of [4, 5]) {
+      const page = await ui.next('edit');
+      assert.equal(page.field, field);
+      assert.deepEqual(page.summary!.slice(0, 4).map(item => item.tag), ['Payouts only', 'SaaS platform', 'Python', 'FIFO endpoint']);
+      if (numbered) {
+        ui.line('?');
+        ui.line('1');
+      } else {
+        assert.doesNotMatch(ui.screen(), /\? Ask/);
+        ui.input.write('?');
+        ui.press('enter');
+      }
+    }
+    await ui.next('review');
+    if (numbered) ui.line('3');
+    else { ui.press('end'); ui.press('enter'); }
+    assert.equal(await ui.done, null);
+  });
+}
+
+test('plain integration asks separately, preserves SDK suggestion and requires a new number', { timeout: 10000 }, async t => {
+  const { repo, env, agent, questions } = fixture(t);
+  agent();
+  writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
+  const { input, output, line, see } = streams(t);
+  const io = new Prompter(input, output, true);
+  const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
+  assert.doesNotMatch(await see('Choose [1]:'), /\? Ask/);
+  line('1');
+  for (const [field, label] of ['Pay by Bank charges', 'Direct:', 'TypeScript', 'FIFO endpoint'].entries()) {
+    const prompt = field === 2 ? 'Choose [1]:' : 'Choose:';
+    const before = await see(prompt);
+    assert.ok(before.includes(label), before);
+    assert.match(before, /\? Ask about these options/);
+    line('?');
+    await see('Ask about these options');
+    line('What are the differences?');
+    assert.match(await see('Ask a follow-up'), /An ordered batch/);
+    line('');
+    const after = await see(prompt);
+    assert.ok(after.includes(label));
+    if (field === 2) assert.match(after, /suggested: TypeScript/);
+    line('2');
+  }
+  await see('Choose');
+  input.write('\x1b');
+  assert.equal(await done, 130);
+  assert.deepEqual(readReceipt(repo).context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
+  assert.equal(questions().length, 4);
+  assert.match(questions()[3]!, /FIFO endpoint/);
+  assert.doesNotMatch(questions().join('\n'), privateData);
+});
+
+test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !rich, timeout: 5000 }, async t => {
+  const ui = await interview(t, false);
+  const interrupted = interrupts(t);
+  ui.agent(`console.log('Partial answer'); setTimeout(() => {}, 7000);`);
+  await ui.next('edit');
+  ui.press('down');
+  ui.input.write('?');
+  await ui.next('input');
+  const chunks = on(ui.events, 'update', { signal: t.signal });
+  ui.line('Can I send money?');
+  await ui.next('busy');
+  for await (const [text] of chunks) if (text.includes('Partial answer')) break;
+  await setImmediate();
+  assert.match(ui.screen(), /Partial answer/);
+  assert.match(ui.screen(), /… Return to: Payouts only/);
+  ui.press('escape');
+  const restored = await ui.next('edit');
+  assert.equal(restored.index, 1);
+  assert.equal(restored.selected, -1);
+  assert.doesNotMatch(ui.screen(), /docs.straddle.com/);
+  ui.input.write('?');
+  await ui.next('input');
+  ui.input.write('\x03');
+  assert.equal((await ui.next('edit')).index, 1);
+  // A terminal with the kitty keyboard protocol reports the held key again, then its release.
+  ui.input.write('\x1b[99;5:2u');
+  ui.input.write('\x1b[99;5:3u');
+  await setImmediate();
+  assert.equal(interrupted(), 0);
+  ui.input.write('?');
+  await ui.next('input');
+  ui.press('escape');
+  assert.equal((await ui.next('edit')).index, 1);
+  assert.equal(ui.questions().length, 1);
+  ui.press('escape');
+  await ui.next('menu');
+  ui.press('down');
+  ui.press('enter');
+  assert.equal(await ui.done, null);
+});
+
+test('Numbered keeps its default after an empty question, unavailable client, failure and declined download', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  await ui.next('edit');
+  ui.line('2');
+  await ui.next('edit');
+  ui.line('3');
+  const sdk = await ui.next('edit');
+  assert.equal(sdk.index, 4);
+  const previous = structuredClone(sdk.summary);
+  for (const outcome of ['empty', 'unavailable', 'failure', 'declined', 'offline', 'missing']) {
+    ui.line('?');
+    const question = await ui.next('input');
+    assert.match(question.title, /Return to: SDK/);
+    if (outcome === 'empty') {
+      ui.line('');
+      // A second Enter that arrives while the choice returns must not accept its default.
+      await setImmediate();
+      ui.input.write('\r');
+    } else {
+      if (outcome === 'failure') ui.agent('process.exit(7);');
+      if (outcome === 'declined') delete ui.env.STRADDLE_WIZARD_BUNDLE;
+      if (outcome === 'offline') ui.env.STRADDLE_WIZARD_OFFLINE = '1';
+      if (outcome === 'missing') {
+        const old = join(ui.env.HOME!, 'older');
+        writeFiles(old, { 'plugin.json': '{"version":"0.1.6"}' });
+        ui.env.STRADDLE_WIZARD_BUNDLE = old;
+      }
+      ui.line('Which SDK?');
+      await ui.next('busy');
+      if (outcome === 'declined') {
+        const consent = await ui.next('menu');
+        assert.equal(consent.items[consent.index]!.label, 'Skip download');
+        ui.line('?');
+        ui.line('');
+      }
+      const answer = await ui.next('input');
+      const body = answer.lines.join('\n');
+      assert.match(body, /https:\/\/docs.straddle.com/);
+      assert.match(body, outcome === 'unavailable' ? /No local agent/ : outcome === 'failure' ? /could not answer/
+        : outcome === 'declined' ? /No verified plugin/ : outcome === 'offline' ? /offline/ : /does not include straddle-ask/);
+      ui.input.write('\x1b');
+    }
+    const restored = await ui.next('edit');
+    assert.equal(restored.index, 4);
+    assert.equal(restored.selected, -1);
+    assert.deepEqual(restored.summary, previous);
+  }
+  assert.equal(ui.questions().length, 1);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('question marks edit text and filters without opening Ask from the draft navigation or approvals', { skip: !rich, timeout: 5000 }, async t => {
+  const ui = await interview(t, false);
+  await ui.next('edit');
+  ui.input.write('/');
+  ui.input.write('foo?');
+  assert.match(ui.screen(), /Filter: +foo\?/);
+  assert.doesNotMatch(ui.screen(), /\? Ask/);
+  ui.press('escape');
+  ui.press('tab');
+  ui.input.write('?');
+  assert.doesNotMatch(ui.screen(), /\? Ask/);
+  ui.press('escape');
+  ui.input.write('?');
+  await ui.next('input');
+  ui.input.write('?');
+  assert.match(ui.screen(), / +\?$/m);
+  ui.press('escape');
+  await ui.next('edit');
+  ui.press('escape');
+  await ui.next('menu');
+  ui.input.write('?');
+  assert.match(ui.screen(), /Filter: +\?/);
+  ui.press('escape');
+  ui.press('down');
+  ui.press('enter');
+  assert.equal(await ui.done, null);
+  assert.deepEqual(ui.questions(), []);
+});
+
+test('plain text accepts punctuation, approvals retry and a pipe never enters Ask', { timeout: 3000 }, async t => {
+  const { input, output, see, line } = streams(t);
+  const io = new Prompter(input, output, true);
+  const answer = io.ask('Framework? ');
+  await see('Framework?');
+  line('?');
+  assert.equal(await answer, '?');
+  const options = [{ label: 'Approve', value: true }, { label: 'Cancel', value: false }];
+  const approval = io.choose('Save?', options);
+  assert.doesNotMatch(await see('Choose:'), /\? Ask/);
+  line('?');
+  assert.match(await see('Choose:'), /Enter a number/);
+  line('2');
+  assert.equal(await approval, false);
+  const pipe = new PassThrough();
+  pipe.end('?\n2\n');
+  const piped = new Prompter(pipe, output);
+  const result = await piped.choose('Product', options, undefined, undefined, async () => assert.fail('Ask ran in a pipe'));
+  assert.equal(result, false);
+  assert.doesNotMatch(await see('Enter a number'), /\? Ask/);
+});
+
+for (const numbered of [false, true]) {
+  test(`${numbered ? 'Numbered' : 'Terminal'} section workspace asks about a guided choice and returns to it`, {
+    skip: !numbered && !rich, timeout: 10000,
+  }, async t => {
+    const ui = await rig(t, numbered, 'Plan');
+    ui.agent();
+    const choose = (option: number) => {
+      if (numbered) ui.line(String(option));
+      else {
+        ui.press('home');
+        for (let i = 1; i < option; i++) ui.press('down');
+        ui.press('enter');
+      }
+    };
+    const done = start('integration', {
+      repo: ui.repo, env: ui.env, io: ui.workspace, workspace: ui.workspace, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false,
+    });
+    await ui.next('menu');
+    choose(1);
+    const products = await ui.next('menu');
+    assert.equal(products.title, 'What do you want to build?');
+    if (numbered) {
+      assert.match(await ui.see('Choose ['), /\? Ask about these options\n/);
+      ui.line('?');
+    } else {
+      assert.match(ui.screen(), /\? Ask/);
+      ui.press('down');
+      ui.input.write('?');
+    }
+    assert.equal((await ui.next('input')).title, 'Return to: Products');
+    ui.line('Which one sends money?');
+    await ui.next('busy');
+    assert.match((await ui.next('input')).lines.join('\n'), /An ordered batch/);
+    ui.line('');
+    const restored = await ui.next('menu');
+    assert.equal(restored.title, products.title);
+    assert.equal(restored.index, numbered ? 0 : 1);
+    if (!numbered) {
+      ui.input.write('f');
+      ui.input.write('?');
+      assert.match(ui.screen(), /Filter: +f\?/);
+      ui.press('escape');
+    }
+    choose(2);
+    for (const title of ['How does your business use Straddle?', 'Which Straddle SDK?', 'How should your app learn about payment status?']) {
+      const page = await ui.next('menu');
+      assert.equal(page.title, title);
+      assert.equal(page.askable, true);
+      choose(2);
+    }
+    assert.equal((await ui.next('menu')).askable, false);
+    ui.input.write('\x1b');
+    assert.equal(await done, 130);
+    assert.deepEqual(readReceipt(ui.repo).context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
+    assert.equal(ui.questions().length, 1);
+    assert.match(ui.questions()[0]!, /\nProducts: Charges, Payouts only, Charges and payouts, Decide with my agent\nWhich one sends money\?$/);
+    assert.doesNotMatch(ui.questions()[0]!, privateData);
+  });
+}
+
+test('a draft that chose Cursor shows guide links and never starts Claude Code or Codex', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(undefined, 'codex');
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  const client = await ui.next('edit');
+  ui.line(String(client.items.findIndex(item => item.label === 'Cursor') + 1));
+  await ui.next('edit');
+  ui.line('g4');
+  const updates = await ui.next('edit');
+  ui.line('?2');
+  await ui.next('input');
+  ui.line('Is private-key safe to send?');
+  await ui.next('busy');
+  const body = (await ui.next('input')).lines.join('\n');
+  assert.match(body, /does not start Cursor/);
+  assert.match(body, /was not sent to another agent/);
+  assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
+  assert.doesNotMatch(body, /private-key/);
+  assert.equal(ui.launched(), false);
+  ui.input.write('\x1b');
+  const restored = await ui.next('edit');
+  assert.equal(restored.field, 3);
+  assert.deepEqual(restored.summary, updates.summary);
+  ui.line('0');
+  assert.equal((await ui.next('edit')).field, 5);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('plain Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {
+  const { repo, env, hang, running, stopped } = fixture(t);
+  hang();
+  const interrupted = interrupts(t);
+  const { input, output, line, see } = streams(t);
+  const io = new Prompter(input, output, true);
+  const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
+  await see('Choose [1]:');
+  line('1');
+  await see('Choose:');
+  for (const key of ['\x1b', '\x03']) {
+    line('?');
+    await see('Ask about these options');
+    line('Can I send money?');
+    const agent = await running();
+    input.write(key);
+    assert.match(await see('Choose:'), /Pay by Bank charges[\s\S]+\? Ask about these options/);
+    stopped(agent);
+  }
+  assert.equal(interrupted(), 0);
+  input.write('\x1b');
+  assert.equal(await done, 130);
+  assert.equal(readReceipt(repo).context.choices, null);
+});
+
+test('Numbered Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {
+  const ui = await interview(t, true);
+  ui.hang();
+  const interrupted = interrupts(t);
+  const original = await ui.next('edit');
+  for (const key of ['\x1b', '\x03']) {
+    ui.line('?');
+    await ui.next('input');
+    ui.line('Can I send money?');
+    await ui.next('busy');
+    const agent = await ui.running();
+    ui.input.write(key);
+    const restored = await ui.next('edit');
+    assert.equal(restored.field, 0);
+    assert.equal(restored.index, original.index);
+    assert.equal(restored.selected, -1);
+    ui.stopped(agent);
+  }
+  assert.equal(interrupted(), 0);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
