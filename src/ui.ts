@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
 import { numberedLine, type Input, type Output } from './terminal.ts';
-import { sanitize, splash, type Look } from './tui.ts';
+import { markdown, sanitize, splash, type Look } from './tui.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
 
@@ -105,6 +105,13 @@ export class Prompter {
 
   say(line = ''): void {
     this.#output.write(line + '\n');
+  }
+
+  sayMarkdown(text: string): void {
+    const look = this.reportLook;
+    if (!look) return;
+    const indent = look.width >= 6 ? '  ' : '';
+    this.say(markdown({ ...look, width: Math.max(1, look.width - indent.length) }, text).replace(/^(?=.)/gm, indent));
   }
 
   get display() {

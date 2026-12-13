@@ -33,7 +33,7 @@ import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, recei
 import { modelMatches, planModel, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
-import { card, markdown, paint, sanitize, table } from './tui.ts';
+import { card, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
@@ -2165,14 +2165,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && receipt.sessions.some((s) => s.skills.includes(p.skill)))?.skill;
   if (printed) {
     io.say(io.bold('Verify before merging (as your agent last printed it)'));
-    if (reportLook) io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, printed.checklist.join('\n')).replace(/^(?=.)/gm, '  '));
+    if (reportLook) io.sayMarkdown(printed.checklist.join('\n'));
     else for (const item of printed.checklist) io.say(`  ${item}`);
     io.say();
   } else if (bundle && ran) {
     const items = checklistFromBundle(bundle, ran);
     if (items.length) {
       io.say(io.bold(`Verify before merging (from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"})`));
-      if (reportLook) io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, items.join('\n')).replace(/^(?=.)/gm, '  '));
+      if (reportLook) io.sayMarkdown(items.join('\n'));
       else for (const item of items) io.say(`  ${item}`);
       io.say();
     }
@@ -2194,7 +2194,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       if (!file || report?.kind !== 'read') continue;
       shown.add(file);
       io.say(io.bold(`${skillRoute(skill).title} report (${file})`));
-      io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, report.text).replace(/^(?=.)/gm, '  '));
+      io.sayMarkdown(report.text);
       io.say();
     }
     if (receipt.sessions.some((s) => s.role === 'review' || s.skills.includes('straddle-go-live'))) {
@@ -2202,7 +2202,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       if (reviewReport.kind === 'read') {
         shown.add(REVIEW_REPORT);
         io.say(io.bold(`Payment review report (${REVIEW_REPORT})`));
-        io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, reviewReport.text).replace(/^(?=.)/gm, '  '));
+        io.sayMarkdown(reviewReport.text);
         io.say();
       }
     }

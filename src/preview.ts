@@ -14,7 +14,7 @@ import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection } from './workspace-sandbox.ts';
-import { clean, type Action, type Page, type Screen, type View } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type Page, type Screen, type View } from './workspace-screen.ts';
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
@@ -22,7 +22,7 @@ export class Workspace extends Prompter {
   private active = false;
   private repo = '';
   private stack = '';
-  private lines: string[] = [];
+  private blocks: BodyLine[] = [];
   private reviewing = false;
   private summary?: Page['summary'];
   private notice?: string;
@@ -47,21 +47,30 @@ export class Workspace extends Prompter {
     this.active = false;
     process.off('SIGINT', this.interrupt);
     if (this.section) {
-      const text = this.printOnExit ?? this.takeLines().join('\n');
+      const text = this.printOnExit ?? formatBody(this.takeBlocks(), super.reportLook?.width ?? 80).join('\n');
       this.printOnExit = undefined;
       if (text) super.say(text);
     }
   }
 
   override get look() { return null; }
-  override say(line = '') { this.lines.push(...sanitize(line).split('\n')); }
+  override get reportLook() { return super.reportLook ?? { width: 80, color: false }; }
+  override say(line = '') { this.blocks.push(...sanitize(line).split('\n')); }
+  override sayMarkdown(text: string) { this.blocks.push({ markdown: sanitize(text) }); }
 
-  private takeLines() {
-    const lines = this.lines;
-    this.lines = [];
-    while (lines.length && !lines[0]?.trim()) lines.shift();
-    while (lines.length && !lines.at(-1)?.trim()) lines.pop();
-    return lines;
+  private takeBlocks() {
+    const blocks = this.blocks;
+    this.blocks = [];
+    const blank = (block: BodyLine | undefined) => typeof block === 'string' && !block.trim();
+    while (blocks.length && blank(blocks[0])) blocks.shift();
+    while (blocks.length && blank(blocks.at(-1))) blocks.pop();
+    return blocks;
+  }
+
+  private body(blocks: BodyLine[]): Pick<Page, 'lines' | 'blocks'> {
+    return blocks.some((block) => typeof block !== 'string')
+      ? { lines: [], blocks }
+      : { lines: blocks as string[] };
   }
 
   private page(view: View): Page {
@@ -101,7 +110,7 @@ export class Workspace extends Prompter {
     this.checked = undefined;
     this.sandbox = undefined;
     this.logAvailable = false;
-    this.lines = [];
+    this.blocks = [];
   }
 
   review(facts: RepoFacts, context: Receipt['context'], providers: string) {
@@ -117,25 +126,25 @@ export class Workspace extends Prompter {
   }
 
   override async ask(question: string): Promise<string | null> {
-    const action = await this.show(this.page({ kind: 'input', title: clean(question), lines: this.takeLines() }));
+    const action = await this.show(this.page({ kind: 'input', title: clean(question), ...this.body(this.takeBlocks()) }));
     return action.kind === 'input' ? action.value : null;
   }
 
   override async choose<T>(question: string, options: readonly Option<T>[], index = 0): Promise<T | null> {
-    const lines = this.takeLines();
+    const body = this.body(this.takeBlocks());
     const items = options.map((option) => ({ label: clean(option.label), hint: option.hint && clean(option.hint) }));
     const review = this.reviewing;
     this.reviewing = false;
-    const action = await this.show(this.page({ kind: 'menu', title: review ? 'Review your project' : clean(question), lines, items, index }));
+    const action = await this.show(this.page({ kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index }));
     return action.kind === 'choose' ? options[action.index]?.value ?? null : null;
   }
 
   async launch(label: string, steps: string, previous: boolean) {
     const action = await this.show(this.page({
       kind: 'menu', title: `Start ${label} here?`,
-      lines: [`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`,
+      ...this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`,
         'Answer questions and approve the plan and each Sandbox write directly in the agent. Starting grants no approvals.',
-      `Exit ${label} to return to Wizard.`, '', ...this.takeLines()],
+      `Exit ${label} to return to Wizard.`, '', ...this.takeBlocks()]),
       items: [{ label: 'Start' }, { label: 'Stop and resume later' }],
     }));
     return action.kind === 'choose' && action.index === 0;
@@ -145,8 +154,8 @@ export class Workspace extends Prompter {
     const body = [...(earlier ? [earlier] : []), ...handoff.steps.slice(0, 2), '', handoff.prompt, '', ...handoff.steps.slice(2)].map(sanitize);
     const action = await this.show(this.page({
       kind: 'handoff', title: `Use an existing ${label} session`,
-      lines: [`No agent started. Print the message to copy it into ${label}, or scroll to read it here.`, '',
-      ...body.flatMap((s) => s.split('\n')), '', ...this.takeLines()], items: [
+      ...this.body([`No agent started. Print the message to copy it into ${label}, or scroll to read it here.`, '',
+      ...body.flatMap((s) => s.split('\n')), '', ...this.takeBlocks()]), items: [
         { label: 'Print handoff and exit' },
         { label: "I’m back: read the files" },
         { label: 'Stop and resume later' },
@@ -346,7 +355,7 @@ export class Workspace extends Prompter {
       return;
     }
     const loaded = loadReceipt(this.repo);
-    const report = this.takeLines();
+    const report = this.takeBlocks();
     const lines: string[] = [];
     let title = code ? 'Wizard stopped' : 'Run complete';
     let retry = false;
@@ -369,20 +378,21 @@ export class Workspace extends Prompter {
         ...(retry || saved.state === 'completed' ? [] : ['Run wizard to continue from the saved files.']));
     }
     const items = [{ label: 'Exit to terminal' }];
-    if (!lines.length) lines.push(...report);
-    else if (report.length) items.push({ label: 'View full report' });
+    const hasReport = lines.length > 0 && report.length > 0;
+    const body: BodyLine[] = lines.length ? lines : [...report];
+    if (hasReport) items.push({ label: 'View full report' });
     if (this.logAvailable) items.push({ label: 'Open session log' });
     if (retry) items.push({ label: 'Reopen saved draft' });
     for (; ;) {
-      const action = await this.show(this.page({ kind: 'result', title, lines, items }));
+      const action = await this.show(this.page({ kind: 'result', title, ...this.body(body), items }));
       if (action.kind !== 'choose' || action.index === 0) break;
       if (retry && action.index === items.length - 1) return this.repo;
-      if (action.index === 1 && report.length) {
-        await this.show(this.page({ kind: 'info', title: 'Run report', lines: report }));
+      if (action.index === 1 && hasReport) {
+        await this.show(this.page({ kind: 'info', title: 'Run report', ...this.body(report) }));
       } else {
         const path = await writeLog(this.repo);
         if (path) openFile(path);
-        lines.push(path ? `Session log: ${clean(path)}` : 'No session log was recorded.');
+        body.push(path ? `Session log: ${clean(path)}` : 'No session log was recorded.');
       }
     }
   }

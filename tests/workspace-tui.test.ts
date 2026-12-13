@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
+import { Workspace } from '../src/preview.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import type { Action, Page, View } from '../src/workspace-screen.ts';
 
 const rich = { skip: Number.parseInt(process.versions.node) < 24, timeout: 3000 };
@@ -284,4 +289,103 @@ test('widening past scrollable details returns focus to choices and text input',
   input.app.type('Remix');
   input.app.press('enter');
   assert.deepEqual(input.actions, [{ kind: 'input', value: 'Remix' }]);
+});
+
+test('View full report lays out Markdown tables at panel width across wide and narrow resizes', rich, async t => {
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const repo = mkdtempSync(join(tmpdir(), 'wizard-report-panel-'));
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.state = 'blocked';
+  receipt.stateReason = 'Setup blocked.';
+  saveReceipt(receipt);
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 36 });
+  let bytes = '';
+  output.on('data', chunk => { bytes += chunk; });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  const ui = new Terminal(input, output);
+  let app: ReturnType<typeof ui.show> | undefined;
+  const workspace = new Workspace({
+    release: () => ui.release(),
+    show(page, send) { app = ui.show(page, send); },
+  });
+  t.after(() => {
+    workspace.release();
+    process.env = env;
+    rmSync(repo, { recursive: true, force: true });
+  });
+  workspace.project(repo);
+  workspace.say('Setup report (straddle-setup.md)');
+  workspace.sayMarkdown([
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '## Checks',
+    '',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Agent client | Claude Code in a local checkout | Client installation is available |',
+    '| Docs MCP | Configured for this project | Local settings are present |',
+    '| Sandbox key | Missing \x1b]0;unsafe\x07\x1b[31mSTRADDLE_API_KEY\x1b[0m | Checked shell environment (not .env) |',
+    '',
+    '## Next actions',
+    '',
+    '- [ ] Check the Sandbox key before continuing.',
+  ].join('\n'));
+  const waitFor = async (pattern: RegExp) => {
+    while (!app || !pattern.test(app.screen().join('\n'))) await once(output, 'data', { signal: t.signal });
+  };
+  const done = workspace.result(1);
+  await waitFor(/View full report/);
+  app!.press('down');
+  app!.press('enter');
+  await waitFor(/Run report/);
+  const borderWidths: number[] = [];
+  for (const [cols, rows] of [[120, 36], [80, 24], [40, 12], [120, 36]] as const) {
+    Object.assign(output, { columns: cols, rows });
+    output.emit('resize');
+    app!.settle();
+    assert.equal(app!.screen().length, rows);
+    const seen: string[] = [];
+    app!.press('home');
+    app!.settle();
+    for (let i = 0; i < 30; i++) {
+      const frame = app!.screen();
+      seen.push(...frame);
+      const before = frame.join('\n');
+      app!.press('pagedown');
+      app!.settle();
+      if (app!.screen().join('\n') === before) break;
+    }
+    let topBorder = 0;
+    for (const row of seen) {
+      if (row.includes('┌') || row.includes('┐')) {
+        const match = /┌[─┬]+┐/.exec(row);
+        assert.ok(match, `${cols}x${rows}: broken top border: ${row}`);
+        topBorder = Math.max(topBorder, match[0].length);
+      }
+      if (row.includes('├') || row.includes('┤')) assert.match(row, /├[─┼]+┤/, `${cols}x${rows}: broken divider: ${row}`);
+      if (row.includes('└') || row.includes('┘')) assert.match(row, /└[─┴]+┘/, `${cols}x${rows}: broken bottom border: ${row}`);
+    }
+    assert.ok(topBorder > 0, `${cols}x${rows}: missing table border`);
+    borderWidths.push(topBorder);
+    const text = seen.join('\n');
+    assert.match(text, /Setup report \(straddle-setup\.md\)/);
+    assert.match(text, /Claude/);
+    assert.match(text, /STRADDLE_/);
+    assert.match(text, /☐ Check the Sandbox key/);
+    assert.doesNotMatch(text, /unsafe/);
+  }
+  assert.ok(borderWidths[0]! > borderWidths[2]!, `expected wider 120x36 table (${borderWidths[0]}) than 40x12 (${borderWidths[2]})`);
+  assert.equal(borderWidths[3], borderWidths[0], 'resizing back to 120x36 should restore table width');
+  assert.doesNotMatch(bytes, /unsafe|\x1b\]0;/);
+  app!.press('escape');
+  await waitFor(/Exit to terminal/);
+  app!.press('enter');
+  await done;
 });

@@ -1493,6 +1493,68 @@ for (const kind of ['setup', 'plan', 'connected'] as const) {
   });
 }
 
+test('Workbench View full report renders Setup report tables within narrow and wide panel widths', async (t) => {
+  const { formatBody } = await import('../src/workspace-screen.ts');
+  const { cells } = await import('../src/tui.ts');
+  const repo = nextRepo();
+  const { env } = fakeClients('✓ Logged in as dev@example.com');
+  const setupTable = [
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Agent client | Claude Code in a local checkout | Client installation is available |',
+    '| Sandbox key | Missing \x1b]0;unsafe\x07STRADDLE_API_KEY | Checked shell environment |',
+  ].join('\n');
+  let reportPage: import('../src/workspace-screen.ts').Page | undefined;
+  const workspace = new Workspace({
+    release() { },
+    show(page, send) {
+      if (page.kind === 'handoff') {
+        writeFiles(repo, { 'straddle-setup.md': setupTable });
+        send({ kind: 'choose', index: 1 });
+      } else if (page.kind === 'result') {
+        const viewIdx = page.items.findIndex((i) => i.label === 'View full report');
+        assert.ok(viewIdx > 0, 'result screen should offer View full report');
+        send({ kind: 'choose', index: reportPage ? 0 : viewIdx });
+      } else if (page.kind === 'info' && page.title === 'Run report') {
+        reportPage = page;
+        send({ kind: 'back' });
+      } else {
+        send({ kind: 'choose', index: 0 });
+      }
+    },
+  });
+  t.mock.method(workspace, 'configure', async () => {
+    workspace.sandbox = { kind: 'setup' };
+    return {
+      client: 'codex', mode: 'manual', env,
+      choices: { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' },
+    };
+  });
+  const code = await start('integration', { repo, env, workspace, io: workspace, bundlePath: SKILLS_SOURCE, exclude: [], offerLog: false });
+  await workspace.result(code);
+  assert.ok(reportPage, 'expected Run report page');
+  const widths: number[] = [];
+  for (const width of [68, 41]) {
+    const rendered = formatBody(reportPage.blocks ?? reportPage.lines, width);
+    const top = rendered.find((row) => row.includes('┌'));
+    assert.ok(top, `missing table border at width ${width}`);
+    assert.match(top, /┌[─┬]+┐/);
+    for (const row of rendered) {
+      if (/[┌├└│]/.test(row)) assert.ok(cells(row) <= width, `row exceeded ${width} cols: ${row}`);
+    }
+    widths.push(cells(top));
+    const joined = rendered.join('\n');
+    assert.match(joined, /Setup report \(straddle-setup\.md\)/);
+    assert.match(joined, /Claude/);
+    assert.doesNotMatch(joined, /unsafe/);
+  }
+  assert.ok(widths[0]! > widths[1]!, `expected wider layout at 68 (${widths[0]}) than 41 (${widths[1]})`);
+});
+
 test('Manual without a Sandbox configuration: status pastes what the run and resume hand off, from Plan, and nothing when the next step is blocked', async () => {
   const repo = nextRepo();
   const fake = fakeClients('✓ Logged in as dev@example.com');

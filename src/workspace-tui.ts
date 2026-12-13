@@ -3,7 +3,7 @@ import {
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
 import { landscape } from './workspace-art.ts';
-import { clean, type Action, type Page, type Screen } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
 
@@ -21,7 +21,7 @@ const highlight = { bg: '#164353', fg: sea, bold: true } as const;
 const side = { bg: raised, fg: paper } as const;
 const secondary = { bg: raised, fg: quiet } as const;
 const theme = { ...defaultTheme, primary: accent, muted, highlight, selected: accent, surface: side };
-const linesFor = (lines: string[], width: number) => lines.flatMap((line) => line ? wrap(clean(line), Math.max(1, width - 1)) : ['']);
+const linesFor = (lines: readonly BodyLine[], width: number) => formatBody(lines, Math.max(1, width - 1), wrap);
 
 function line(frame: Frame, rect: Rect, offset: number, value: string, style: StyleInput = base) {
   text(frame, rect.x, rect.y + offset, truncate(clean(value), rect.columns), style, rect);
@@ -66,6 +66,7 @@ export class Terminal implements Screen {
   private showNav = false;
   private scrolling = false;
   private serial = 0;
+  private cached?: { serial: number; width: number; lines: string[] };
 
   constructor(input: InputStream = process.stdin, output: Output = process.stdout) {
     this.stdin = input;
@@ -78,6 +79,7 @@ export class Terminal implements Screen {
     if (!this.app) return;
     this.input = '';
     this.filter = undefined;
+    this.cached = undefined;
     this.app.stop();
     if (this.wasRaw) this.stdin.setRawMode?.(true);
     this.app = undefined;
@@ -119,6 +121,14 @@ export class Terminal implements Screen {
     this.showNav = false;
     this.scrolling = false;
     this.serial++;
+    this.cached = undefined;
+  }
+
+  private bodyLines(body: readonly BodyLine[], width: number) {
+    if (this.cached?.serial === this.serial && this.cached.width === width) return this.cached.lines;
+    const lines = linesFor(body, width);
+    this.cached = { serial: this.serial, width, lines };
+    return lines;
   }
 
   private send(action: Action) {
@@ -482,6 +492,7 @@ export class Terminal implements Screen {
 
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
     const p = this.page;
+    const body = p.blocks ?? p.lines;
     const title = compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
     const headings = linesFor([title], rect.columns);
     const active = this.filter && !this.filter.indices.length ? undefined : p.items[p.index];
@@ -493,12 +504,12 @@ export class Terminal implements Screen {
     const fieldRows = compact ? 1 : 3;
     const controls = p.kind === 'input' ? fieldRows : Math.min(this.choiceRows(), this.filter ? 3 : 2);
     const available = rect.rows - controls;
-    const required = headings.length + target.length + Math.min(1, p.lines.length);
+    const required = headings.length + target.length + Math.min(1, body.length);
     const paged = (p.kind === 'input' || (p.kind === 'menu' && p.keyIndex === undefined)) && required > available;
     let gap = headings.length + (compact || required >= available ? 0 : 1);
     if (paged) {
       gap = available;
-      const lines = [...headings, ...linesFor(p.lines, rect.columns), ...target];
+      const lines = [...headings, ...this.bodyLines(body, rect.columns), ...target];
       if (!this.pager || this.pager.index !== p.index || this.pager.columns !== rect.columns || this.pager.rows !== available) {
         // A row number from the previous wrap could skip part of a newly widened target.
         this.pager = { index: p.index, columns: rect.columns, rows: available, current: 0, last: Math.ceil(lines.length / available) - 1 };
@@ -529,12 +540,12 @@ export class Terminal implements Screen {
       }
       if (paged) return;
       const offset = field.rows + (rest.rows > field.rows + 1 ? 1 : 0);
-      this.scroll(frame, { ...rest, y: rest.y + offset, rows: rest.rows - offset }, linesFor(p.lines, rest.columns));
+      this.scroll(frame, { ...rest, y: rest.y + offset, rows: rest.rows - offset }, this.bodyLines(body, rest.columns));
       return;
     }
     if (paged) return this.list(frame, rest, p.items);
     const lead = p.kind === 'review' && !wide && p.summary ? [p.summary.map(s => s.tag).join(' · '), ''] : [];
-    const copy = linesFor([...lead, ...p.lines], rest.columns);
+    const copy = [...linesFor(lead, rest.columns), ...this.bodyLines(body, rest.columns)];
     if (!p.items.length) return this.scroll(frame, rest, copy);
     const room = rest.rows - target.length;
     const rows = Math.min(this.choiceRows(), Math.max(controls, room - (copy.length ? 3 : 0)));
