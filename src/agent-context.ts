@@ -8,7 +8,7 @@ import { ADD_PLAN, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isK
 import { WIZARD_VERSION } from './version.ts';
 
 type Argv = readonly ['wizard', ...string[]];
-type Input = { name: string; required: boolean; choices?: readonly string[] };
+type Input = { name: string; required: boolean; choices?: readonly string[]; value?: string; repeatable?: boolean };
 type Recovery = { argv: Argv; note: string };
 
 interface ActionSpec {
@@ -29,10 +29,17 @@ interface ActionSpec {
   next: readonly string[];
 }
 
+const pathInputs: readonly Input[] = [
+  { name: '--dir', required: false, value: 'project directory' },
+  { name: '--bundle', required: false, value: 'plugin directory' },
+  { name: '--exclude', required: false, value: 'glob', repeatable: true },
+];
+
 function action(spec: ActionSpec) {
   const { flags = [], aliases = [], inputs = [], prerequisites = [], recovery = null, handoff = null, availability = 'unknown' } = spec;
   return {
-    ...spec, supported: true, availability, aliases, inputs, flags, prerequisites, recovery, handoff,
+    ...spec, supported: true, availability, aliases, flags, prerequisites, recovery, handoff,
+    inputs: [...inputs, ...pathInputs.filter(input => flags.includes(input.name))],
     json_supported: flags.includes('--json'), interactive_only: handoff !== null,
   };
 }
@@ -232,17 +239,20 @@ export function inspectAgentBundle(env: NodeJS.ProcessEnv, override = env.STRADD
 }
 
 const paymentReviewFlags = [...projectFlags, '--client', '--base', '--yes', '--plain'];
+const ACCOUNT_ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/;
 
 function bundleCapabilities(bundle?: Bundle) {
   const areas = new Map<string, string>();
-  const auditAreas = Array.from(bundle?.auditAreas ?? [], ([area, skill]) => {
+  const auditAreas = [];
+  for (const [area, skill] of bundle?.auditAreas ?? []) {
+    if (ACCOUNT_ID.test(area) || ACCOUNT_ID.test(skill)) continue;
     areas.set(skill, area);
-    return {
+    auditAreas.push({
       area, skill, argv: ['wizard', 'audit', area],
       flags: skill === REVIEW_SKILL ? paymentReviewFlags : skill === DEFAULT_AUDIT_SKILL ? [...journeyFlags, '--fix'] : journeyFlags,
-    };
-  });
-  const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name)).map(([name, info]) => {
+    });
+  }
+  const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name) && !ACCOUNT_ID.test(name)).map(([name, info]) => {
     const route = name === REVIEW_SKILL ? 'review' : isKnownSkill(name) ? name.slice('straddle-'.length) : 'unknown';
     return {
       name, route, audit_area: areas.get(name) ?? 'unknown',
@@ -267,13 +277,24 @@ export function buildAgentContext(bundle?: Bundle) {
     ...integration, id: 'home', title: 'Open Wizard Home', summary: 'Choose a task in an interactive terminal. Numbered prompts can start the integration journey.',
     argv: ['wizard'], flags: [...journeyFlags, '--preview'], next: ['integration', 'resume'],
   });
+  const addInputs = add.inputs.filter(input => input.name !== 'capability');
   for (const slug of ADD_CAPABILITIES) {
     const spec = ADD_CAPABILITY_SPECS[slug];
     actions.push({
       ...add, id: `add.${slug}`, title: `Add ${spec.label}`, summary: spec.summary, argv: ['wizard', 'add', slug],
-      aliases: spec.aliases.map(alias => ['wizard', 'add', alias]), inputs: journey.inputs,
+      aliases: spec.aliases.map(alias => ['wizard', 'add', alias]), inputs: addInputs,
     });
   }
   actions.push(...toolActions());
   return { schema_version: 1, wizard_version: WIZARD_VERSION, actions, ...bundleCapabilities(bundle) };
+}
+
+export function formatAgentContext(context: ReturnType<typeof buildAgentContext>): string {
+  return [
+    `Straddle Wizard ${context.wizard_version} supports ${context.actions.length} actions.`,
+    'wizard integration guides the full integration. wizard integrate implements an approved plan only.',
+    `Local skill metadata: ${context.skills.status}. Declared audit areas: ${context.audit_areas.status}.`,
+    'Use wizard agent-context --json for commands, prerequisites, effects and approvals.',
+    'Discovery does not check your project or account, run an action or grant approval.',
+  ].join('\n');
 }
