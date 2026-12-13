@@ -58,20 +58,25 @@ export function findActions(query: string, catalog: Catalog) {
   const actions = candidates(catalog);
   const ask = actions.get('ask') ?? actions.get('straddle-ask');
   const question = /\?|\b(ask|how|what|why|when|where|who|explain|understand|learn|tell me about|docs|documentation)\b/i.test(query)
-    || /^\s*(is|are|do|does|did|can|could|will|would|should)\b/i.test(query);
+    || /^\s*(is|are|do|does|did|can|could|will|would|should|which)\s/i.test(query);
   const change = /\b(add|install|implement|set up|configure|integrate|migrate|enable)\b/i.test(query);
   const result = { schema_version: catalog.schema_version, wizard_version: catalog.wizard_version, ok: true };
-  if (question && ask) return { ...result, ambiguous: false, matches: [ask], recovery: null };
   const terms = new Set(words(query));
+  if (question) terms.delete('which');
   const ranked = [];
   for (const action of actions.values()) {
-    if (question && action.effects.length) continue;
+    if (question && (action === ask || (!change && action.effects.length))) continue;
     const points = score(action, terms, change);
     if (points) ranked.push({ action, points });
   }
   ranked.sort((a, b) => b.points - a.points || a.action.argv.length - b.action.argv.length);
   const best = ranked[0]?.points ?? 0;
-  const matches: Match[] = [];
+  const tied = best === ranked[1]?.points;
+  if (question && ask && !change && (!best || tied)) {
+    return { ...result, ambiguous: false, matches: [ask], recovery: null };
+  }
+  const mixedIntent = question && change && ask !== undefined;
+  const matches: Match[] = mixedIntent ? [ask] : [];
   for (const { action, points } of ranked) {
     if (matches.length === 5 || points < best - 1) break;
     if (matches.length === 4 && matches.every(match => match.output === action.output)) continue;
@@ -80,10 +85,10 @@ export function findActions(query: string, catalog: Catalog) {
   if (!change && terms.size === 1 && matches.length === 1 && matches[0]?.id.startsWith('add.')) {
     matches.push(ask ?? actions.get('agent-context')!);
   }
-  const ambiguous = matches.length > 1 && (terms.size === 1 || best === ranked[1]?.points);
-  const recovery = !matches.length || ambiguous || question ? {
+  const ambiguous = matches.length > 1 && (mixedIntent || terms.size === 1 || tied);
+  const recovery = !matches.length || ambiguous ? {
     argv: ['wizard', 'agent-context', '--json'],
-    note: question
+    note: question && !ask
       ? 'No Ask action is available locally. Visit docs.straddle.com for answers or browse the installed commands.'
       : 'Browse all installed actions or describe the task with a more specific verb.',
   } : null;

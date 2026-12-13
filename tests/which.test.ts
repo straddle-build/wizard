@@ -10,7 +10,7 @@ import { runDiscovery, tempDir, writeFiles } from './helpers.ts';
 const catalog = buildAgentContext();
 const questions = [
   'ask about webhooks', 'how do webhooks work?', 'what webhooks do you send?', 'explain webhooks',
-  'are webhooks signed', 'do you support webhooks', 'tell me about webhooks', 'webhook documentation',
+  'are webhooks signed', 'do you support webhooks', 'tell me about webhooks', 'webhook documentation', 'which webhooks are signed?',
 ];
 
 function writeBundle(root: string, withAsk: boolean) {
@@ -42,7 +42,7 @@ test('a question never recommends editing code when there is no Ask action or sk
   }
 });
 
-test('questions prefer the Ask command, then the local skill, but explicit changes still find Add', () => {
+function questionCatalogs() {
   const root = tempDir('private-bundle');
   writeBundle(root, true);
   const local = buildAgentContext(inspectAgentBundle({}, root));
@@ -53,6 +53,42 @@ test('questions prefer the Ask command, then the local skill, but explicit chang
       argv: ['wizard', 'ask', '<question>'] as const, effects: ['agent_session'],
     }]
   };
+  const offline = { ...catalog, actions: catalog.actions.filter(action => action.id !== 'ask') };
+  return { offline, withoutAsk, withAsk };
+}
+
+test('a specific guide answers a payment question even when an Ask command or skill is available', () => {
+  for (const context of Object.values(questionCatalogs())) {
+    for (const query of ['how to investigate failed payments', 'which payments failed?']) {
+      const result = findActions(query, context);
+      assert.equal(result.matches[0]?.id, 'playbook.returns', query);
+      assert.equal(result.ambiguous, false);
+      assert.equal(result.recovery, null);
+    }
+  }
+});
+
+test('a question about making a change shows the approval and any available Ask alternative', () => {
+  const { offline, withoutAsk, withAsk } = questionCatalogs();
+  for (const [context, ask] of [[offline, undefined], [withoutAsk, 'straddle-ask'], [withAsk, 'ask']] as const) {
+    for (const query of ['how do I add webhooks?', 'can you add webhooks?']) {
+      const result = findActions(query, context);
+      const change = result.matches.find(match => match.id === 'add.webhooks');
+      assert.ok(change, query);
+      assert.match(change.approval, /plan.*each Sandbox write/i);
+      assert.equal(result.ambiguous, Boolean(ask));
+      if (ask) {
+        assert.ok(result.matches.some(match => match.id === ask));
+        assert.doesNotMatch(result.recovery!.note, /No Ask/);
+      } else {
+        assert.equal(result.recovery, null);
+      }
+    }
+  }
+});
+
+test('questions prefer the Ask command, then the local skill, but explicit changes still find Add', () => {
+  const { offline, withoutAsk, withAsk } = questionCatalogs();
   for (const query of [...questions, 'how do payment holds work?']) {
     const skill = findActions(query, withoutAsk).matches[0]!;
     assert.deepEqual(skill.argv, ['wizard', 'skill', 'straddle-ask'], query);
@@ -61,7 +97,7 @@ test('questions prefer the Ask command, then the local skill, but explicit chang
     assert.deepEqual(result.matches[0]?.argv, ['wizard', 'ask', '<question>']);
     assert.ok(!result.matches.some(item => item.id === 'add.webhooks'));
   }
-  for (const context of [catalog, withoutAsk, withAsk]) {
+  for (const context of [offline, withoutAsk, withAsk]) {
     for (const query of ['add webhooks', 'add webhooks to this project', 'set up webhook notifications', 'implement webhooks', 'configure webhooks']) {
       const result = findActions(query, context);
       assert.equal(result.ambiguous, false, query);
