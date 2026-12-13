@@ -119,7 +119,7 @@ To check local setup health without starting a coding agent, run `wizard doctor`
 
 ## Ask a Straddle question
 
-In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js ask "How do payment holds work?"`. Your signed-in coding agent [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) without opening your project or using a Straddle API key.
+In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js ask "How do payment holds work?"`. Claude Code or Codex, whichever you're signed in to, [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) without opening your project or using a Straddle API key.
 
 ## Find a payment guide
 

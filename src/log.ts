@@ -71,6 +71,10 @@ const PII_KEYWORD = /(?<![A-Za-z])(?:ssn|ein)(?![A-Za-z])|tax[_ -]?id/i;
 const SECRET_KEYWORD = /api[_ -]?key|secret|token|password|paykey|signature|authorization|(?<![A-Za-z])(?:ssn|ein)(?![A-Za-z])|tax[_ -]?id/i;
 const LABEL = /(account|routing)(?: (?:number|num|no))?[\w-]*|(?:api[_ -]?key|secret|token|password|paykey|signature|authorization)[\w-]*|(?<![A-Za-z])(?:ssn|ein)(?:(?![A-Za-z])[\w-]*)?|tax[_ -]?id[\w-]*/gi;
 const AUTH_SCHEME = /\b(Bearer|Basic)[ \t]+/gi;
+// In prose (a question someone typed, an agent's answer) an ordinary word often follows: "a Bearer token", "Basic
+// auth", "the basic steps". An ordinary word is 20 letters or fewer, in one case or capitalized, with sentence
+// punctuation around it. A credential with a digit, mixed case, a symbol or more length still goes.
+const PROSE_WORD = /^\(?(?:[A-Z]?[a-z]{1,19}|[A-Z]{1,20})[.,;:?!)]*$/;
 const STRAY = ',;}\\"\'`';
 const isWordChar = (c: string | undefined) => c !== undefined && !/\s/.test(c) && !STRAY.includes(c);
 
@@ -165,7 +169,8 @@ function redactNamed(text: string): string {
   return out + text.slice(copied);
 }
 
-function redactAuthSchemes(text: string): string {
+function redactAuthSchemes(text: string, prose: boolean): string {
+  const kept = (word: string) => prose && PROSE_WORD.test(word);
   let out = '';
   let copied = 0;
   AUTH_SCHEME.lastIndex = 0;
@@ -180,7 +185,7 @@ function redactAuthSchemes(text: string): string {
       const next = part ? text[p + part.open] : undefined;
       if (part && next !== undefined && next !== q && !/\s/.test(next)) {
         const inner = text.slice(p + part.open, part.end - part.close);
-        if (inner && inner !== '[redacted]') {
+        if (inner && inner !== '[redacted]' && !kept(inner)) {
           out += text.slice(copied, p) + `${text.slice(p, p + part.open)}[redacted]${text.slice(part.end - part.close, part.end)}`;
           copied = part.end;
           AUTH_SCHEME.lastIndex = part.end;
@@ -190,7 +195,7 @@ function redactAuthSchemes(text: string): string {
     }
     let end = p;
     while (end < text.length && !/[\s"'`\\]/.test(text[end]!)) end++;
-    if (end > p) {
+    if (end > p && !kept(text.slice(p, end))) {
       out += text.slice(copied, p) + '[redacted]';
       copied = end;
       AUTH_SCHEME.lastIndex = end;
@@ -240,9 +245,9 @@ const AFTER_NAMED: RedactRule[] = [
   [/\/(?:Users|home)\/[\w.-]+(?=\/|\b)/g, '~'],
 ];
 
-export function redact(raw: string): string {
+export function redact(raw: string, opts: { prose?: boolean } = {}): string {
   const apply = (s: string, rules: readonly RedactRule[]) => rules.reduce((t, [pattern, to]) => (typeof to === 'string' ? t.replace(pattern, to) : t.replace(pattern, to)), s);
-  return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS))), AFTER_NAMED);
+  return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS), opts.prose === true)), AFTER_NAMED);
 }
 
 // Long outputs and inputs stop at 2000 characters, always after redaction, so a clip never splits a secret past its rule.

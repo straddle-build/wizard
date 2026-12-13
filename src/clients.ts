@@ -13,7 +13,10 @@ import { ASK_SKILL } from './programs.ts';
 
 export type ClientName = 'claude' | 'codex' | 'cursor';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
-export const HEADLESS_ASK_CLIENTS = CLIENT_NAMES;
+// Ask promises the public Docs MCP and nothing else. Claude Code and Codex can limit one process to it. cursor-agent
+// has no flag to leave out the plugin's straddle-api server or the developer's own MCP servers, so Ask never starts it.
+export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
+export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
 export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
 export type McpOnlyClientName = 'vscode' | 'copilot' | 'opencode';
 export type McpClientName = ClientName | McpOnlyClientName;
@@ -421,9 +424,8 @@ export const LOGIN_ARGS: Record<ClientName, string[]> = {
   cursor: ['status', '--format', 'json'],
 };
 
-export function clientLogin(client: ClientName, status: number | null, stdout: string): boolean | null {
+export function clientLogin(client: AskClientName, status: number | null, stdout: string): boolean | null {
   if (client === 'codex') return status === null ? null : status === 0;
-  if (client === 'cursor') return parseCursorLogin(stdout);
   const loggedIn = field(parseJson(stdout), 'loggedIn');
   return typeof loggedIn === 'boolean' ? loggedIn : null;
 }
@@ -1193,7 +1195,7 @@ function codexAskMcp(): string[] {
   ];
 }
 
-export function askCommand(req: { client: ClientName; question: string; pluginDir: string; workDir: string; configDir: string }): Command {
+export function askCommand(req: { client: AskClientName; question: string; pluginDir: string; workDir: string; configDir: string }): Command {
   const { client, question, pluginDir, workDir, configDir } = req;
   const skill = join(pluginDir, 'skills', ASK_SKILL, 'SKILL.md');
   const prompt = startPrompt(client, ASK_SKILL, [
@@ -1217,16 +1219,13 @@ export function askCommand(req: { client: ClientName; question: string; pluginDi
       ]
     };
   }
-  if (client === 'codex') {
-    return {
-      bin, args: [
-        'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
-        '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks',
-        ...codexAskMcp(), '-C', workDir, prompt,
-      ]
-    };
-  }
-  return { bin, args: ['-p', '--mode', 'ask', '--output-format', 'text', '--workspace', workDir, '--plugin-dir', pluginDir, prompt] };
+  return {
+    bin, args: [
+      'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+      '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks',
+      ...codexAskMcp(), '-C', workDir, prompt,
+    ]
+  };
 }
 
 // The payment review uses a fresh review process only: a new session (no

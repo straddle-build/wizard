@@ -54,14 +54,6 @@ test('Codex starts an ephemeral read-only Ask without user MCP servers or plugin
   assert.ok(args.at(-1)!.includes(question));
 });
 
-test('Cursor uses Ask mode without granting trust, auto-approval or write access', () => {
-  const { bin, args } = askCommand({ ...request, client: 'cursor', configDir: '/unused' });
-  assert.equal(bin, 'cursor-agent');
-  assert.deepEqual(args.slice(0, -1), ['-p', '--mode', 'ask', '--output-format', 'text', '--workspace', '/empty', '--plugin-dir', '/local plugin']);
-  assert.match(args.at(-1)!, /straddle-ask/);
-  assert.ok(args.at(-1)!.includes(question));
-});
-
 function fixture(t: TestContext, withAsk = true) {
   const root = tempDir('ask');
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -76,7 +68,7 @@ function fixture(t: TestContext, withAsk = true) {
   const env = {
     PATH: bin, HOME: home, TMPDIR: tmp, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_WIZARD_OFFLINE: '1',
     STRADDLE_API_KEY: 'private-credential', STRADDLE_ENVIRONMENT: 'production', STRADDLE_BASE_URL: 'https://private.invalid',
-    STRADDLE_ACCOUNT_ID: 'acc_private', CODEX_HOME: join(home, '.codex'),
+    STRADDLE_ACCOUNT_ID: 'acc_private', STRADDLE_CUSTOM: 'secret', INIT_CWD: project, OLDPWD: project, CODEX_HOME: join(home, '.codex'),
   };
   function agent(name: string, reply: string, loggedIn = true) {
     const file = join(bin, name);
@@ -86,9 +78,8 @@ const args = process.argv.slice(2);
 const cwd = process.cwd();
 const env = process.env;
 if (env.HOME !== ${JSON.stringify(home)} || env.CODEX_HOME !== ${JSON.stringify(env.CODEX_HOME)} ||
-    Object.keys(env).some(key => ['STRADDLE_API_KEY','STRADDLE_ACCOUNT_ID','STRADDLE_ENVIRONMENT','STRADDLE_BASE_URL'].includes(key)) ||
+    Object.keys(env).some(key => key.startsWith('STRADDLE_') || key === 'INIT_CWD' || key === 'OLDPWD') ||
     cwd === ${JSON.stringify(project)} || (fs.statSync(cwd).mode & 0o777) !== 0o700 || fs.readdirSync(cwd).length) process.exit(42);
-if (args[0] === '--version') { console.log('1.2.3'); process.exit(0); }
 if (['auth', 'login', 'status'].includes(args[0])) {
   console.log(JSON.stringify({loggedIn: ${loggedIn}, isAuthenticated: ${loggedIn}}));
   process.exit(args[0] === 'login' && !${loggedIn} ? 1 : 0);
@@ -162,16 +153,41 @@ process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ 
   assert.doesNotMatch(output, /Discarded event/);
 });
 
-test('automatic selection skips signed-out clients, prefers Codex to Cursor and removes secrets before launch', async t => {
+test('automatic selection skips signed-out clients, never starts Cursor and removes secrets before launch', async t => {
   const f = fixture(t);
   f.agent('claude', 'process.exit(90)', false);
-  f.agent('codex', `console.log('Source: https://docs.straddle.com/guides/payments/statuses');`);
   f.agent('cursor-agent', 'process.exit(91)');
+  assert.equal(await f.run(), 1);
+  assert.match(f.chunks.join(''), /sign in to Claude Code or Codex/);
+  assert.throws(f.launch, /ENOENT/);
+  f.agent('codex', `console.log('Source: https://docs.straddle.com/guides/payments/statuses');`);
   assert.equal(await f.run(`${question} sk_test_private123 private-credential`), 0);
   const output = f.chunks.join('');
   assert.match(output, /Asking Codex/);
   assert.doesNotMatch(output + JSON.stringify(f.launch()), /sk_test_|private-credential/);
   assert.deepEqual(readdirSync(f.home), []);
+});
+
+test('ordinary words after Bearer and Basic stay in the question and answer, while pasted credentials never reach the agent', async t => {
+  const f = fixture(t);
+  f.agent('claude', `console.log('Send a Bearer token. The basic steps: https://docs.straddle.com/api-reference/authentication');`);
+  for (const q of ['How do I send a Bearer token?', 'How does Basic auth work?']) {
+    f.chunks.length = 0;
+    assert.equal(await f.run(q), 0);
+    const output = f.chunks.join('');
+    assert.ok(f.launch().args.at(-1).includes(q), q);
+    assert.match(output, /Send a Bearer token\. The basic steps: https:/);
+    assert.doesNotMatch(output, /redacted|Rotate/);
+  }
+  for (const [label, value] of [
+    ['Bearer ', 'eyJhbGciOiJIUzI1NiJ9'], ['Basic ', 'dXNlcjpwYXNz'], ['DB_PASSWORD=', 'supersecret'], ['', 'sk_test_private123'], ['', 'private-credential'],
+  ] as const) {
+    f.chunks.length = 0;
+    assert.equal(await f.run(`Why does ${label}${value} fail?`), 0);
+    const output = f.chunks.join('');
+    assert.match(output, /^I removed sensitive data\. Rotate any credentials/, label + value);
+    assert.ok(!(output + JSON.stringify(f.launch())).includes(value), label + value);
+  }
 });
 
 test('no agent, no login, older skills and agent failures retain a safe question and relevant next steps', async t => {
@@ -193,9 +209,9 @@ test('no agent, no login, older skills and agent failures retain a safe question
   f.agent('claude', `console.error('never-print'); process.exit(7);`);
   await fallback(/straddle-ask[\s\S]*wizard update/);
   writeFiles(f.bundle, { 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
-  await fallback(/Claude Code/);
+  await fallback(/Claude Code could not answer/);
   f.agent('claude', `console.log('{invalid-json');`);
-  await fallback(/Claude Code/);
+  await fallback(/Claude Code could not answer/);
 });
 
 test('a credential split across text deltas stays out of partial answers and errors', async t => {
@@ -221,7 +237,7 @@ console.log(JSON.stringify({ type:'result', is_error:true, result:'private error
 for (const [route, client, bin, label] of [
   [['ask'], 'claude', 'claude', 'Claude Code'],
   [['skill', 'straddle-ask'], 'codex', 'codex', 'Codex'],
-  [['skill', 'run', 'straddle-ask'], 'cursor', 'cursor-agent', 'Cursor'],
+  [['skill', 'run', 'straddle-ask'], 'claude', 'claude', 'Claude Code'],
 ] as const) {
   test(`${route.join(' ')} asks ${label} in an empty private directory and leaves no project or client state`, async t => {
     const f = fixture(t);
@@ -241,20 +257,42 @@ for (const [route, client, bin, label] of [
   });
 }
 
-test('noninteractive Ask never reads stdin and needs explicit consent to download a missing bundle', async t => {
-  const f = fixture(t);
-  f.agent('claude', `console.log('Verified answer');`);
+async function askRelease(t: TestContext) {
   const zip = storedZip([
     { name: 'plugin.json', data: Buffer.from('{"version":"0.1.7"}') },
     { name: 'skills/straddle-ask/SKILL.md', data: Buffer.from('# Ask') },
   ]);
   const server = await releaseServer([{ tag: 'v0.1.7', zip }]);
   t.after(() => server.close());
+  return server;
+}
+
+test('a missing bundle downloads only after the developer approves the prompt', async t => {
+  const f = fixture(t);
+  f.agent('claude', `console.log('Verified answer');`);
+  const server = await askRelease(t);
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_OFFLINE: '0', STRADDLE_WIZARD_RELEASES: server.url };
+  let prompts = 0;
+  const ask = (approve: boolean) => runAsk({ question, env, write: f.write, confirmDownload: async () => { prompts++; return approve; } });
+  assert.equal(await ask(false), 1);
+  assert.equal(prompts, 1);
+  assert.match(f.chunks.join(''), /--yes/);
+  assert.deepEqual(server.requests, []);
+  assert.equal(await ask(true), 0);
+  assert.equal(prompts, 2);
+  assert.match(f.chunks.join(''), /Verified answer/);
+  assert.ok(server.requests.includes('/v0.1.7/SHA256SUMS'));
+});
+
+test('noninteractive Ask never reads stdin and needs explicit consent to download a missing bundle', async t => {
+  const f = fixture(t);
+  f.agent('claude', `console.log('Verified answer');`);
+  const server = await askRelease(t);
   const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url };
   for (const [args, code, message] of [
     [[], 2, /question/i],
     [[question], 1, /offline/i],
-    [[question, '--client', 'cursor'], 1, /Cursor/],
+    [[question, '--client', 'codex'], 1, /Codex/],
   ] as const) {
     const child = spawn(process.execPath, [CLI, 'ask', ...args], { cwd: f.project, env, timeout: 5000 });
     let output = '';
@@ -290,6 +328,16 @@ test('Ask explains how to supply a question when only terminal controls were pas
   assert.match(result.stderr, /question.*wizard ask/);
   assert.doesNotMatch(result.stderr, /\x1b/);
   assert.equal(result.stdout, '');
+});
+
+test('Ask refuses Cursor, which cannot be limited to the public Docs server, and names what to use instead', async t => {
+  const f = fixture(t);
+  f.agent('cursor-agent', 'process.exit(91)');
+  const r = await runWizard(['ask', question, '--client', 'cursor'], { cwd: f.project, env: f.env });
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /Cursor can't limit.*public Docs MCP.*--client claude.*--client codex.*straddle-ask/);
+  assert.equal(r.stdout, '');
+  assert.throws(f.launch, /ENOENT/);
 });
 
 test('Ask rejects project and workflow options without forwarding or echoing credentials', async t => {

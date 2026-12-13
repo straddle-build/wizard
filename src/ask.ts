@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { downloadRelease, listReleases, loadCachedRelease, loadLocalBundle, pickRelease, type Bundle } from './bundle.ts';
-import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type ClientName } from './clients.ts';
+import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type AskClientName } from './clients.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
@@ -13,7 +13,7 @@ import { sanitize } from './tui.ts';
 export interface AskOptions {
   question: string;
   env: NodeJS.ProcessEnv;
-  client?: ClientName;
+  client?: AskClientName;
   bundlePath?: string;
   yes?: boolean;
   confirmDownload?: () => Promise<boolean>;
@@ -44,7 +44,7 @@ const topics: readonly [RegExp, string][] = [
 
 function safeText(raw: string, key: string | undefined): string {
   const clean = sanitize(raw);
-  return redact(key ? clean.replaceAll(key, '[redacted]') : clean);
+  return redact(key ? clean.replaceAll(key, '[redacted]') : clean, { prose: true });
 }
 
 function mayContainSecret(tail: string, prefixes: readonly string[]): boolean {
@@ -205,7 +205,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     const selected = await withTemp(dir => selectClient(opts, dir));
     if (typeof selected === 'number') return selected;
     if (!selected) {
-      const name = opts.client ? CLIENT_LABEL[opts.client] : 'Claude Code, Codex or Cursor';
+      const name = opts.client ? CLIENT_LABEL[opts.client] : 'Claude Code or Codex';
       return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`wizard doctor\`.`);
     }
     const { client, bin } = selected;
