@@ -14,75 +14,44 @@ function runInPty(code: string): string {
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     timeout: 4000,
-    env: {
-      ...process.env,
-      TERM: 'xterm-256color',
-      NODE_BIN: process.execPath,
-      PROBE_CODE: code,
-    },
+    env: { ...process.env, TERM: 'xterm-256color', NODE_BIN: process.execPath, PROBE_CODE: code },
   });
-}
-
-function parseResult<T>(output: string): T {
-  const match = output.match(/RESULT:(\{[^\r\n]+\})/);
-  assert.ok(match?.[1], `missing RESULT line in PTY output: ${JSON.stringify(output)}`);
-  return JSON.parse(match[1]) as T;
 }
 
 test('spawnInteractive restores stty mode, visible cursor and paste mode after dirty child exit or signal', pty, () => {
   const out = runInPty(`
+    import assert from 'node:assert/strict';
     import { execFileSync } from 'node:child_process';
     import { once } from 'node:events';
     import { spawnInteractive } from ${JSON.stringify(TERMINAL_URL)};
     const stty = () => execFileSync('stty', ['-g'], { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
     const before = stty();
+    assert.ok(before.length > 0);
     const listeners = process.listenerCount('exit');
 
     const dirtyExit = spawnInteractive('/bin/sh', ['-c', 'stty raw; printf "\\\\033[?25l\\\\033[?2004hCHILD_EXIT:%s\\\\n" "$(stty -g)"; exit 1'], process.cwd(), process.env);
     const [exitCode, exitSignal] = await once(dirtyExit, 'exit');
-    const afterExit = stty();
-    const listenersAfterExit = process.listenerCount('exit');
+    assert.equal(exitCode, 1);
+    assert.equal(exitSignal, null);
+    assert.equal(stty(), before);
+    assert.equal(process.listenerCount('exit'), listeners);
     process.stdout.write('AFTER_EXIT\\n');
 
     const dirtySig = spawnInteractive('/bin/sh', ['-c', 'stty raw; printf "\\\\033[?25l\\\\033[?2004hCHILD_SIG:%s\\\\n" "$(stty -g)"; kill -TERM $$'], process.cwd(), process.env);
     const [sigCode, sigSignal] = await once(dirtySig, 'exit');
-    const afterSig = stty();
-    const listenersAfterSig = process.listenerCount('exit');
+    assert.equal(sigCode, null);
+    assert.equal(sigSignal, 'SIGTERM');
+    assert.equal(stty(), before);
+    assert.equal(process.listenerCount('exit'), listeners);
     process.stdout.write('AFTER_SIG\\n');
-
-    console.log('RESULT:' + JSON.stringify({
-      before, exitCode, exitSignal, afterExit, listenersAfterExit: listenersAfterExit - listeners,
-      sigCode, sigSignal, afterSig, listenersAfterSig: listenersAfterSig - listeners,
-    }));
+    process.stdout.write('BEFORE:' + before + '\\n');
   `);
 
-  const result = parseResult<{
-    before: string;
-    exitCode: number | null;
-    exitSignal: string | null;
-    afterExit: string;
-    listenersAfterExit: number;
-    sigCode: number | null;
-    sigSignal: string | null;
-    afterSig: string;
-    listenersAfterSig: number;
-  }>(out);
-
-  assert.ok(result.before.length > 0);
+  const before = out.match(/BEFORE:([^\r\n]+)/)?.[1];
   const childExitMode = out.match(/CHILD_EXIT:([^\r\n]+)/)?.[1];
   const childSigMode = out.match(/CHILD_SIG:([^\r\n]+)/)?.[1];
-  assert.ok(childExitMode && childExitMode !== result.before, 'child did not alter stty mode before exit');
-  assert.ok(childSigMode && childSigMode !== result.before, 'child did not alter stty mode before signal');
-
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.exitSignal, null);
-  assert.equal(result.afterExit, result.before);
-  assert.equal(result.listenersAfterExit, 0);
-
-  assert.equal(result.sigCode, null);
-  assert.equal(result.sigSignal, 'SIGTERM');
-  assert.equal(result.afterSig, result.before);
-  assert.equal(result.listenersAfterSig, 0);
+  assert.ok(before && childExitMode && childExitMode !== before, 'child did not alter stty mode before exit');
+  assert.ok(childSigMode && childSigMode !== before, 'child did not alter stty mode before signal');
 
   const afterExitAt = out.indexOf('AFTER_EXIT');
   const afterSigAt = out.indexOf('AFTER_SIG');
@@ -97,33 +66,20 @@ test('spawnInteractive restores stty mode, visible cursor and paste mode after d
 });
 
 test('spawnInteractive preserves terminal state and exit listeners when a child fails to start', pty, () => {
-  const out = runInPty(`
+  runInPty(`
+    import assert from 'node:assert/strict';
     import { execFileSync } from 'node:child_process';
     import { once } from 'node:events';
     import { spawnInteractive } from ${JSON.stringify(TERMINAL_URL)};
     const stty = () => execFileSync('stty', ['-g'], { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' }).trim();
     const before = stty();
+    assert.ok(before.length > 0);
     const listeners = process.listenerCount('exit');
     const child = spawnInteractive('/nonexistent/wizard-missing-bin', [], process.cwd(), process.env);
     const [err] = await once(child, 'error');
-    const after = stty();
-    const listenersAfter = process.listenerCount('exit');
-    console.log('RESULT:' + JSON.stringify({
-      before, after, pid: child.pid ?? null, code: err.code ?? null, listenersAfter: listenersAfter - listeners,
-    }));
+    assert.equal(child.pid, undefined);
+    assert.equal(err.code, 'ENOENT');
+    assert.equal(stty(), before);
+    assert.equal(process.listenerCount('exit'), listeners);
   `);
-
-  const result = parseResult<{
-    before: string;
-    after: string;
-    pid: number | null;
-    code: string | null;
-    listenersAfter: number;
-  }>(out);
-
-  assert.ok(result.before.length > 0);
-  assert.equal(result.pid, null);
-  assert.equal(result.code, 'ENOENT');
-  assert.equal(result.after, result.before);
-  assert.equal(result.listenersAfter, 0);
 });
