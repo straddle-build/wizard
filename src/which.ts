@@ -54,8 +54,13 @@ function score(action: Match, terms: Set<string>, change: boolean) {
   return points;
 }
 
-export function findActions(query: string, catalog: Catalog) {
+export function findActions(query: string, catalog: Catalog, bundleFlag = false) {
   const actions = candidates(catalog);
+  // Skills and audit areas exist only in the plugin that --bundle selected, so their commands must select it again.
+  // The placeholder keeps the local path out of the output.
+  const bundle = bundleFlag ? ['--bundle', '<path>'] : [];
+  const runnable = (action: Match): Match => bundle.length && !catalog.actions.some(item => item === action)
+    ? { ...action, argv: [...action.argv, ...bundle] } : action;
   const ask = actions.get('ask') ?? actions.get('straddle-ask');
   const question = /\?|\b(ask|how|what|why|when|where|who|explain|understand|learn|tell me about|docs|documentation)\b/i.test(query)
     || /^\s*(is|are|do|does|did|can|could|will|would|should|which)\s/i.test(query);
@@ -67,13 +72,14 @@ export function findActions(query: string, catalog: Catalog) {
   for (const action of actions.values()) {
     if (question && (action === ask || (!change && action.effects.length))) continue;
     const points = score(action, terms, change);
-    if (points) ranked.push({ action, points });
+    // One summary word is too weak a match to answer a question, so Ask or the documentation answers it instead.
+    if (points >= (question && !change ? 3 : 1)) ranked.push({ action, points });
   }
   ranked.sort((a, b) => b.points - a.points || a.action.argv.length - b.action.argv.length);
   const best = ranked[0]?.points ?? 0;
   const tied = best === ranked[1]?.points;
   if (question && ask && !change && (!best || tied)) {
-    return { ...result, ambiguous: false, matches: [ask], recovery: null };
+    return { ...result, ambiguous: false, matches: [runnable(ask)], recovery: null };
   }
   const mixedIntent = question && change && ask !== undefined;
   const matches: Match[] = mixedIntent ? [ask] : [];
@@ -82,17 +88,16 @@ export function findActions(query: string, catalog: Catalog) {
     if (matches.length === 4 && matches.every(match => match.output === action.output)) continue;
     matches.push(action);
   }
-  if (!change && terms.size === 1 && matches.length === 1 && matches[0]?.id.startsWith('add.')) {
-    matches.push(ask ?? actions.get('agent-context')!);
-  }
-  const ambiguous = matches.length > 1 && (mixedIntent || terms.size === 1 || tied);
+  const unrequested = !change && matches.length === 1 && matches[0]!.id.startsWith('add.');
+  if (unrequested) matches.push(ask ?? actions.get('agent-context')!);
+  const ambiguous = matches.length > 1 && (mixedIntent || unrequested || terms.size === 1 || tied);
   const recovery = !matches.length || ambiguous ? {
-    argv: ['wizard', 'agent-context', '--json'],
+    argv: ['wizard', 'agent-context', '--json', ...bundle],
     note: question && !ask
       ? 'No Ask action is available locally. Visit docs.straddle.com for answers or browse the installed commands.'
       : 'Browse all installed actions or describe the task with a more specific verb.',
   } : null;
-  return { ...result, ambiguous, matches, recovery };
+  return { ...result, ambiguous, matches: matches.map(runnable), recovery };
 }
 
 export function formatWhich(result: ReturnType<typeof findActions>, json: boolean): string {

@@ -130,7 +130,7 @@ The first search suggests `wizard playbook returns`, an offline guide. The secon
 
 `wizard which` searches the [command catalog](#discover-commands-for-an-agent), including skills and audit areas from a verified cache or a plugin you select with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. For a question such as `how do webhooks work?`, Wizard suggests an action that answers questions or points you to the documentation instead of suggesting a code change.
 
-With `--json`, `matches` contains up to five ranked actions with separate `argv` arguments, `prerequisites`, `effects`, and `approval`. When `ambiguous` is `true`, compare the alternatives or ask the developer which one they mean. No match is a successful search with `matches: []` and a next step in `recovery`. Search uses the same exit codes as `agent-context`.
+With `--json`, `matches` contains up to five ranked actions with separate `argv` arguments, `prerequisites`, `effects`, and `approval`. When you search with `--bundle`, commands for that plugin's skills and audit areas end with `--bundle <path>`. Replace `<path>` with the same plugin directory before you run one. When `ambiguous` is `true`, compare the alternatives or ask the developer which one they mean. No match is a successful search with `matches: []` and a next step in `recovery`. Search uses the same exit codes as `agent-context`.
 
 ## Discover commands for an agent
 

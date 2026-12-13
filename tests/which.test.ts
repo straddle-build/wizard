@@ -11,6 +11,7 @@ const catalog = buildAgentContext();
 const questions = [
   'ask about webhooks', 'how do webhooks work?', 'what webhooks do you send?', 'explain webhooks',
   'are webhooks signed', 'do you support webhooks', 'tell me about webhooks', 'webhook documentation', 'which webhooks are signed?',
+  'what webhook events does Straddle send?',
 ];
 
 function writeBundle(root: string, withAsk: boolean) {
@@ -123,6 +124,18 @@ test('broad topics show distinct alternatives with different consequences', () =
   assert.ok(returns.includes('playbook.returns') && returns.includes('add.returns'));
 });
 
+test('a capability named without a change verb never returns Add as the only choice', () => {
+  const { offline, withoutAsk, withAsk } = questionCatalogs();
+  for (const [context, alternative] of [[offline, 'agent-context'], [withoutAsk, 'straddle-ask'], [withAsk, 'ask']] as const) {
+    for (const query of ['webhooks are signed', 'signed webhook notifications']) {
+      const result = findActions(query, context);
+      assert.deepEqual(result.matches.map(match => match.id), ['add.webhooks', alternative], query);
+      assert.equal(result.ambiguous, true, query);
+      assert.deepEqual(result.recovery?.argv, ['wizard', 'agent-context', '--json']);
+    }
+  }
+});
+
 test('search uses catalog aliases, titles and summaries, including skills and audit areas without their private prose', () => {
   const root = tempDir('private-bundle');
   writeBundle(root, false);
@@ -138,6 +151,12 @@ test('search uses catalog aliases, titles and summaries, including skills and au
     assert.deepEqual(result.matches[0]?.argv, expected, query);
     assert.doesNotMatch(JSON.stringify(result), /private-bundle|sk_test_|private\/path|Private instructions/);
   }
+  const selected = findActions('audit', local, true);
+  const argv = (id: string) => selected.matches.find(match => match.id === id)?.argv;
+  assert.deepEqual(argv('audit:signing'), ['wizard', 'audit', 'signing', '--bundle', '<path>']);
+  assert.deepEqual(argv('audit'), ['wizard', 'audit']);
+  assert.deepEqual(selected.recovery?.argv, ['wizard', 'agent-context', '--json', '--bundle', '<path>']);
+  assert.deepEqual(findActions('skill verify signatures', local, true).matches[0]?.argv, ['wizard', 'skill', 'verify-signatures', '--bundle', '<path>']);
   const review = findActions('audit payments', local).matches[0]!;
   assert.deepEqual(review.argv, ['wizard', 'audit', 'payments']);
   assert.ok(review.flags.includes('--base') && !review.flags.includes('--fix'));
@@ -158,7 +177,10 @@ test('unmatched queries include a usable offline recovery and never include the 
 });
 
 test('queries must be a single nonblank line of at most 256 characters without control codes', () => {
-  for (const query of [undefined, '', '  ', '\x1b[31madd webhooks', 'hi\0', '\nreturns', 'audit\x7f', 'a\x9bb', 'x'.repeat(257), 'x'.repeat(4096)]) {
+  for (const query of [
+    undefined, '', '  ', '\x1b[31madd webhooks', 'hi\0', '\nreturns', 'audit\x7f', 'a\x9bb', 'add\u200ewebhooks', 'returns\u202e',
+    'x'.repeat(257), 'x'.repeat(4096),
+  ]) {
     assert.equal(isWhichQuery(query), false);
   }
   assert.equal(isWhichQuery('x'.repeat(256)), true);
@@ -221,6 +243,9 @@ test('which searches a verified cache or explicit bundle without copying private
   const override = runDiscovery(['which', '--json', 'ask about webhooks', '--bundle', local], cwd, env, [local]);
   assert.equal(override.status, 0, override.stderr);
   assert.ok(!JSON.parse(override.stdout).matches.some((match: { id: string }) => match.id === 'straddle-ask'));
+  const selected = runDiscovery(['which', 'audit signing', '--bundle', local], cwd, env, [local]);
+  assert.match(selected.stdout, /^1\. wizard audit signing --bundle <path> /m);
+  assert.doesNotMatch(selected.stdout, /private-bundle/);
 });
 
 test('which reports ambiguous tasks, successful misses, and readable next steps without executing a choice', () => {
@@ -228,6 +253,8 @@ test('which reports ambiguous tasks, successful misses, and readable next steps 
   const env = { HOME: tempDir('home') };
   const plain = runDiscovery(['which', 'returns', '--plain'], cwd, env);
   assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /^Several actions could fit\./);
+  assert.match(plain.stdout, /\nwizard agent-context --json\n$/);
   assert.match(plain.stdout, /wizard playbook returns/);
   assert.match(plain.stdout, /wizard add returns/);
   assert.match(plain.stdout, /guide only/i);
@@ -243,6 +270,14 @@ test('which reports ambiguous tasks, successful misses, and readable next steps 
   assert.deepEqual(result.matches, []);
   assert.deepEqual(result.recovery.argv, ['wizard', 'agent-context', '--json']);
   assert.doesNotMatch(missing.stdout, /kubernetes/);
+  const plainMiss = runDiscovery(['which', 'deploy kubernetes cluster'], cwd, env);
+  assert.equal(plainMiss.status, 0, plainMiss.stderr);
+  assert.match(plainMiss.stdout, /^No matching Wizard actions\./);
+  assert.match(plainMiss.stdout, /\nwizard agent-context --json\n$/);
+  assert.doesNotMatch(plainMiss.stdout, /kubernetes/);
+  const single = runDiscovery(['which', 'add webhooks'], cwd, env);
+  assert.match(single.stdout, /^Matching Wizard actions\./);
+  assert.doesNotMatch(single.stdout, /agent-context/);
 });
 
 test('invalid input and unsupported options return a single sanitized argument error', () => {

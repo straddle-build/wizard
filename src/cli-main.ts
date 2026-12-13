@@ -160,7 +160,7 @@ if ((discovery === 'agent-context' || discovery === 'which') && (values.json || 
     const bundle = inspectAgentBundle(env, values.bundle);
     if (values.bundle && !bundle) failDiscovery(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
     const context = buildAgentContext(bundle);
-    const output = query !== undefined ? formatWhich(findActions(query, context), json)
+    const output = query !== undefined ? formatWhich(findActions(query, context, values.bundle !== undefined), json)
       : json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
     await new Promise<void>(resolve => process.stdout.write(`${output}\n`, () => resolve()));
     process.exit(0);
