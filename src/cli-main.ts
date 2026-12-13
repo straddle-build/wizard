@@ -78,20 +78,15 @@ function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
   process.exit(code);
 }
-function failAgentContext(json: boolean, code: 'unsupported_option' | 'invalid_arguments' | 'execution_error', message: string): never {
-  const exitCode = code === 'execution_error' ? 1 : 2;
-  if (!json) fail(message, exitCode);
-  process.stdout.write(`${JSON.stringify({ schema_version: 1, ok: false, error: { code, message } })}\n`);
-  process.exit(exitCode);
-}
 function emitReviewJson(result: StandaloneReviewResult): never {
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   process.exit(result.exitCode);
 }
 function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryError>[0], message: string, choices?: readonly string[]): never {
-  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message);
+  const exitCode = code === 'execution_error' ? 1 : 2;
+  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message, exitCode);
   process.stdout.write(`${formatDiscoveryError(code, message, choices)}\n`);
-  process.exit(2);
+  process.exit(exitCode);
 }
 function readArgs() {
   try {
@@ -126,7 +121,7 @@ function readArgs() {
       if (!arg.startsWith('-')) { firstCommand = arg; break; }
     }
     if (firstCommand === 'agent-context') {
-      failAgentContext(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard agent-context [--json] [--plain] [--bundle <path>].');
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard agent-context [--json] [--plain] [--bundle <path>].');
     }
     if (firstCommand === 'playbook') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
@@ -143,21 +138,21 @@ const say = (line = '') => process.stdout.write(`${line}\n`);
 
 if (positionals[0] === 'agent-context' && (values.json || (!values.help && !values.version))) {
   const json = Boolean(values.json);
-  if (positionals.length !== 1) failAgentContext(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
+  if (positionals.length !== 1) failDiscovery(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
   if (Object.keys(values).some(key => !['json', 'plain', 'bundle'].includes(key))) {
-    failAgentContext(json, 'unsupported_option', 'wizard agent-context accepts only --json, --plain and --bundle <path>.');
+    failDiscovery(json, 'unsupported_option', 'wizard agent-context accepts only --json, --plain and --bundle <path>.');
   }
-  if (values.bundle !== undefined && !values.bundle.trim()) failAgentContext(json, 'invalid_arguments', '--bundle requires a non-empty path.');
+  if (values.bundle !== undefined && !values.bundle.trim()) failDiscovery(json, 'invalid_arguments', '--bundle requires a non-empty path.');
   try {
     const { buildAgentContext, formatAgentContext, inspectAgentBundle } = await import('./agent-context.ts');
     const bundle = inspectAgentBundle(env, values.bundle);
-    if (values.bundle && !bundle) failAgentContext(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
+    if (values.bundle && !bundle) failDiscovery(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
     const context = buildAgentContext(bundle);
-    const output = json ? JSON.stringify(context) : formatAgentContext(context);
+    const output = json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
     await new Promise<void>(resolve => process.stdout.write(`${output}\n`, () => resolve()));
     process.exit(0);
   } catch {
-    failAgentContext(json, 'execution_error', 'Wizard could not describe the installed commands.');
+    failDiscovery(json, 'execution_error', 'Wizard could not describe the installed commands.');
   }
 }
 

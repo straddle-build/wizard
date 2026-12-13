@@ -175,7 +175,7 @@ export function formatPlaybook(guide: PlaybookGuide, json: boolean): string {
 }
 
 export function formatDiscoveryError(
-  code: 'invalid_arguments' | 'unknown_playbook' | 'unsupported_option',
+  code: 'invalid_arguments' | 'unknown_playbook' | 'unsupported_option' | 'execution_error',
   message: string,
   validChoices?: readonly string[],
 ): string {
