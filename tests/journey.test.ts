@@ -2,12 +2,14 @@
 // This is simulated-adapter evidence. Native client proof is recorded separately.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { appendEvents } from '../src/events.ts';
@@ -93,6 +95,40 @@ test('cancel on the first screen stops before anything is saved', async () => {
   assert.match(r.stdout, /Program\s+Setup → Plan → Integrate → Test → Go Live\n/);
   assert.match(r.stdout, /Cancelled\. I haven't saved or changed anything\./);
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('bare Wizard opens Home and integration goes straight to project review, without saving on interrupt', {
+  skip: Number.parseInt(process.versions.node) < 24,
+}, async () => {
+  const terminal = `
+    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
+  `;
+  for (const args of [[], ['integration']]) {
+    const repo = nextRepo();
+    const child = spawn(process.execPath, [
+      `--import=data:text/javascript,${encodeURIComponent(terminal)}`, join(ROOT, 'src', 'cli.ts'), ...args,
+    ], {
+      cwd: repo, timeout: 5000,
+      env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
+    });
+    const screens = [...(args.length ? [] : ['Build an integration']), 'Review your project', 'Sandbox API key'];
+    let stdout = '';
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      if (screens[0] && stripAnsi(stdout).includes(screens[0])) {
+        screens.shift();
+        child.stdin.write(screens.length ? '\r' : '\x03');
+      }
+    });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 130, stdout + stderr);
+    assert.deepEqual(screens, [], stdout);
+    if (args.length) assert.doesNotMatch(stripAnsi(stdout), /Build an integration/);
+    assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  }
 });
 
 test('--plain preserves piped corrections and stops before launching the agent on EOF', async () => {
