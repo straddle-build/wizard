@@ -258,3 +258,30 @@ test('an MCP file path wraps above both actions without forced paging', rich, as
   app.press('enter');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
 });
+
+test('widening past scrollable details returns focus to choices and text input', rich, async t => {
+  const menu = await terminal(t, {
+    kind: 'menu', title: 'Set up servers?',
+    lines: Array.from({ length: 8 }, (_, i) => `Detail line ${i + 1}`),
+    items: [{ label: 'Apply' }, { label: 'Cancel' }],
+  });
+  menu.app.press('tab');
+  assert.match(menu.screen(), /Back to choices/);
+  menu.resize(120, 36);
+  assert.doesNotMatch(menu.screen(), /Back to choices/);
+  menu.app.press('down');
+  menu.app.press('enter');
+  assert.deepEqual(menu.actions, [{ kind: 'choose', index: 1 }]);
+
+  const input = await terminal(t, {
+    kind: 'input', title: 'Which framework?',
+    lines: Array.from({ length: 10 }, (_, i) => `Context ${i + 1}`),
+  });
+  input.app.press('tab');
+  assert.match(input.screen(), /Back to input/);
+  input.resize(120, 36);
+  assert.doesNotMatch(input.screen(), /Back to input/);
+  input.app.type('Remix');
+  input.app.press('enter');
+  assert.deepEqual(input.actions, [{ kind: 'input', value: 'Remix' }]);
+});

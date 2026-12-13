@@ -587,6 +587,10 @@ export class Terminal implements Screen {
         }
       }
       if (wide || !this.showNav) this.panel(frame, main, compact, wide);
+      if (this.scrolling && !this.overflow) {
+        this.scrolling = false;
+        frame.focus(`${p.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
+      }
     }
     const keys = this.shortcuts(columns < 76);
     line(frame, area, area.rows - 1, keys, muted);
