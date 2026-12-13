@@ -9,9 +9,14 @@ import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
+import { ASK_SKILL } from './programs.ts';
 
 export type ClientName = 'claude' | 'codex' | 'cursor';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
+// Ask promises the public Docs MCP and nothing else. Claude Code and Codex can limit one process to it. cursor-agent
+// has no flag to leave out the plugin's straddle-api server or the developer's own MCP servers, so Ask never starts it.
+export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
+export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
 export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
 export type McpOnlyClientName = 'vscode' | 'copilot' | 'opencode';
 export type McpClientName = ClientName | McpOnlyClientName;
@@ -413,9 +418,20 @@ function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<
   return { state: 'installed', version, verified: bundle !== null && paths.length > 0 && paths.every((p) => matchesBundle(p, bundle)) };
 }
 
+export const LOGIN_ARGS: Record<ClientName, string[]> = {
+  claude: ['auth', 'status', '--json'],
+  codex: ['login', 'status'],
+  cursor: ['status', '--format', 'json'],
+};
+
+export function clientLogin(client: AskClientName, status: number | null, stdout: string): boolean | null {
+  if (client === 'codex') return status === null ? null : status === 0;
+  const loggedIn = field(parseJson(stdout), 'loggedIn');
+  return typeof loggedIn === 'boolean' ? loggedIn : null;
+}
+
 function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const auth = native('claude', ['auth', 'status', '--json'], env);
-  const loggedIn = field(parseJson(auth.stdout), 'loggedIn');
+  const auth = native('claude', LOGIN_ARGS.claude, env);
   const pluginList = native('claude', ['plugin', 'list', '--json'], env);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const entry = Array.isArray(listed) ? listed.find((p) => field(p, 'id') === PLUGIN_ID) : undefined;
@@ -428,7 +444,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
     name: 'claude',
     label: CLIENT_LABEL.claude,
     version,
-    loggedIn: typeof loggedIn === 'boolean' ? loggedIn : null,
+    loggedIn: clientLogin('claude', auth.status, auth.stdout),
     plugin,
     marketplacePath,
     marketplace,
@@ -444,7 +460,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
 }
 
 function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const login = native('codex', ['login', 'status'], env);
+  const login = native('codex', LOGIN_ARGS.codex, env);
   const pluginList = native('codex', ['plugin', 'list', '--json'], env);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const installed = field(listed, 'installed');
@@ -473,7 +489,7 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     name: 'codex',
     label: CLIENT_LABEL.codex,
     version,
-    loggedIn: login.status === null ? null : login.status === 0,
+    loggedIn: clientLogin('codex', login.status, login.stdout),
     plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
     marketplacePath,
     marketplace,
@@ -507,7 +523,7 @@ function parseCursorLogin(stdout: string): boolean | null {
 }
 
 function cursorLoggedIn(env: NodeJS.ProcessEnv): boolean | null {
-  const structured = native('cursor-agent', ['status', '--format', 'json'], env);
+  const structured = native('cursor-agent', LOGIN_ARGS.cursor, env);
   if (structured.status === null) return null;
   if (structured.status === 0) return parseCursorLogin(structured.stdout);
   const fromJson = parseCursorJson(parseJson(structured.stdout));
@@ -1170,7 +1186,49 @@ export function launchCommand(req: LaunchRequest): Command {
   return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
 }
 
-// The payment review is the one exception to the rule above, and only for the fresh review process: a new session (no
+// Codex merges MCP tables with user settings, including auth headers. Ignore the user config
+// for this invocation only. Codex still uses CODEX_HOME for the developer's login.
+function codexAskMcp(): string[] {
+  return [
+    '--ignore-user-config', '--disable', 'plugins',
+    '-c', `mcp_servers={"straddle-docs"={url="${DOCS_MCP_URL}",enabled=true},"straddle-api"={url="${API_MCP_URL}",enabled=false}}`,
+  ];
+}
+
+export function askCommand(req: { client: AskClientName; question: string; pluginDir: string; workDir: string; configDir: string }): Command {
+  const { client, question, pluginDir, workDir, configDir } = req;
+  const skill = join(pluginDir, 'skills', ASK_SKILL, 'SKILL.md');
+  const prompt = startPrompt(client, ASK_SKILL, [
+    ...(client === 'claude' ? [] : [`Read and follow ${JSON.stringify(skill)}.`]),
+    'Answer once with sources. Use only the skill references and public straddle-docs MCP. Do not access a project or account.',
+    question,
+  ].join('\n'));
+  const bin = BINARY[client];
+  if (client === 'claude') {
+    const mcp = join(configDir, 'mcp.json');
+    const settings = join(configDir, 'settings.json');
+    const allow = ['Read', 'Skill', 'mcp__straddle-docs__*'];
+    const deny = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'mcp__straddle-api__*'];
+    writeFileSync(mcp, JSON.stringify({ mcpServers: { 'straddle-docs': { type: 'http', url: DOCS_MCP_URL } } }), { mode: 0o600, flag: 'wx' });
+    writeFileSync(settings, JSON.stringify({ permissions: { allow, deny, disableBypassPermissionsMode: 'disable' } }), { mode: 0o600, flag: 'wx' });
+    return {
+      bin, args: [
+        '-p', '--no-session-persistence', '--restricted', '--strict-mcp-config', '--mcp-config', mcp,
+        '--tools', 'Read,Skill', '--allowedTools', allow.join(','), '--add-dir', pluginDir, '--settings', settings,
+        '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--plugin-dir', pluginDir, prompt,
+      ]
+    };
+  }
+  return {
+    bin, args: [
+      'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+      '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks',
+      ...codexAskMcp(), '-C', workDir, prompt,
+    ]
+  };
+}
+
+// The payment review uses a fresh review process only: a new session (no
 // resume) with the review skill alone, read-only through that process's own flags or settings file. The developer's
 // settings files and the original integration session are never touched (skills wizard-program.md, Payment review).
 // Claude Code: `--restricted` ignores the developer's user, project and local settings files (so none of their hooks,

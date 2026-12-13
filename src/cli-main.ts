@@ -5,7 +5,7 @@ import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
-  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
+  CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
   applyFilePlan, displayCommand, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
   isClientName, isExtraMcpClientState, isMcpClientName, isMcpOnlyClientName, mcpAddPlan, mcpRemovePlan,
   removePlan, runCommands, updatePlan,
@@ -15,7 +15,7 @@ import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
-import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
+import { ASK_SKILL, PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
 import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
@@ -50,6 +50,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
                                Run isolated read-only payment review on git diff from <ref> to HEAD
   wizard playbook list [--json]    Browse payment guides offline without connecting an account
   wizard playbook <name> [--json]  Show the evidence and time basis for a guide without running it
+  wizard ask <question>        Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
   wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
   wizard skill <name>          Run any published skill directly in your coding agent (alias: skill run <name>)
   wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
@@ -131,6 +132,9 @@ function readArgs() {
     if (firstCommand === 'playbook') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
     }
+    if (firstCommand === 'ask' || (firstCommand === 'skill' && rawArgs.includes(ASK_SKILL))) {
+      fail('Use wizard ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].');
+    }
     if (firstCommand === 'review' && rawArgs.includes('--json')) {
       emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
     }
@@ -191,6 +195,38 @@ if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.ve
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
 if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
+
+const skillIndex = positionals[1] === 'run' ? 2 : 1;
+const askArgs = positionals[0] === 'ask' ? positionals.slice(1)
+  : positionals[0] === 'skill' && positionals[skillIndex] === ASK_SKILL ? positionals.slice(skillIndex + 1) : undefined;
+if (askArgs) {
+  const unsupported = Object.keys(values).find(key => !['client', 'bundle', 'plain', 'yes'].includes(key));
+  if (unsupported) fail(`\`--${unsupported}\` is not supported with \`wizard ask\`.`);
+  if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
+  if (values.client === 'cursor') {
+    fail('`wizard ask` doesn\'t start Cursor because Cursor can\'t limit a session to the public Docs MCP. Use --client claude or --client codex, or use the straddle-ask skill in Cursor.');
+  }
+  const client = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
+  if (values.client !== undefined && !client) fail('Use --client claude or codex with `wizard ask`.');
+  const io = process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
+  let question = askArgs.join(' ').trim();
+  if (!question && io) {
+    question = await io.ask('What would you like to know about Straddle? ') ?? '';
+    if (!question) process.exit(130);
+  }
+  const { runAsk } = await import('./ask.ts');
+  const code = await runAsk({
+    question, env, client, bundlePath: values.bundle, yes: values.yes,
+    write: chunk => process.stdout.write(chunk),
+    confirmDownload: io ? async () => await io.choose('Download the Straddle skills?', [
+      { label: 'Download', value: true }, { label: 'Cancel', value: false },
+    ], 0) ?? false : undefined,
+  });
+  if (code === 2) fail('Pass a question, for example: wizard ask "How do payment holds work?"');
+  await new Promise<void>(done => process.stdout.write('', () => done()));
+  process.exit(code);
+}
+
 const isReviewPositional = positionals[0] === 'review';
 const failOrReviewJson = (message: string, code = 2): never => {
   if (isReviewPositional && values.json) {

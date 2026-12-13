@@ -131,10 +131,25 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
   assert.deepEqual(byId.get('agent-context')?.effects, []);
 });
 
+test('Ask discloses a local agent session but needs no project, account or interactive handoff', () => {
+  const ask = byId.get('ask')!;
+  assert.deepEqual(ask.argv, ['wizard', 'ask', '<question>']);
+  assert.deepEqual(ask.aliases, [['wizard', 'skill', 'straddle-ask'], ['wizard', 'skill', 'run', 'straddle-ask']]);
+  assert.deepEqual(ask.flags, ['--client', '--bundle', '--plain', '--yes']);
+  assert.deepEqual(choices(ask, '--client'), ['claude', 'codex']);
+  assert.ok(ask.inputs.some(input => input.name === 'question' && input.required));
+  assert.deepEqual(ask.effects, ['client_check', 'release_lookup', 'plugin_download', 'cache_write', 'agent_session']);
+  assert.equal(ask.handoff, null);
+  assert.equal(ask.output, 'text');
+  assert.match(ask.approval, /download.*--yes/);
+  assert.deepEqual(ask.recovery?.argv, ['wizard', 'doctor']);
+});
+
 function writeBundle(root: string) {
   writeFiles(root, {
     'plugin.json': '{"version":"0.1.7"}',
     'skills/straddle-integrate/SKILL.md': '---\ndescription: Implement an approved plan.\nmetadata:\n  version: 0.1.0\n---\n',
+    'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n',
     'skills/straddle-payment-review/SKILL.md': '---\nmetadata:\n  audit-area: payments\n---\n',
     'skills/future-skill/SKILL.md': '---\nname: future-skill\n---\nNever emit this private prompt.\n',
     'skills/list/SKILL.md': '---\nname: list\n---\n',
@@ -161,6 +176,10 @@ test('the catalog uses declared audit areas, keeps missing fields unknown and do
   const skills = new Map(result.skills.items.map(item => [item.name, item]));
   assert.equal(skills.get('straddle-integrate')?.version, '0.1.0');
   assert.equal(skills.get('straddle-integrate')?.route, 'integrate');
+  const ask = skills.get('straddle-ask')!;
+  assert.equal(ask.route, 'ask');
+  assert.deepEqual(ask.flags, byId.get('ask')!.flags);
+  assert.deepEqual(ask.inputs, byId.get('ask')!.inputs);
   assert.equal(skills.get('future-skill')?.description, 'unknown');
   assert.equal(skills.get('future-skill')?.version, 'unknown');
   assert.equal(skills.get('future-skill')?.route, 'unknown');
