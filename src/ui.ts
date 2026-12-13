@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
+import { askAboutChoice, inlineAnswer, type InlineOptions } from './choice-ask.ts';
+import type { Choices } from './receipt.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
 
@@ -130,23 +132,72 @@ export class Prompter {
     return this.#line(question);
   }
 
-  async #line(question: string) {
+  async #line(question: string, cancelOnInterrupt = false) {
     question = sanitize(question);
-    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question);
+    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question, cancelOnInterrupt);
     this.#output.write(question);
     const line = await this.#nextLine();
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
   }
 
+  async askChoice(field: keyof Choices, opts: InlineOptions) {
+    await askAboutChoice(field, undefined, (placeholder, answer) => {
+      if (answer) this.say(answer);
+      return this.#line(`${placeholder} `, true);
+    }, async question => {
+      const controller = new AbortController();
+      const input = this.#input;
+      const wasRaw = Boolean(input.isRaw);
+      const cancel = (chunk: Buffer) => {
+        const value = chunk.toString();
+        if (value === '\x1b' || value === '\x03') controller.abort();
+      };
+      const listen = () => {
+        input.setRawMode?.(true);
+        input.on('data', cancel);
+        input.resume();
+      };
+      const stop = () => {
+        input.pause();
+        input.off('data', cancel);
+        input.setRawMode?.(wasRaw);
+      };
+      this.say('Asking… Esc to return.');
+      listen();
+      try {
+        return await inlineAnswer(question, opts, controller.signal, async () => {
+          stop();
+          const answer = await this.#line('Download the Straddle skills? [y/N] ', true);
+          if (answer === null) controller.abort();
+          if (!answer || !/^y(es)?$/i.test(answer)) return false;
+          listen();
+          return true;
+        });
+      } finally {
+        stop();
+      }
+    });
+  }
+
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
-  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T): Promise<T | null> {
-    this.say(this.bold(sanitize(question)));
+  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T, ask?: () => Promise<void>): Promise<T | null> {
     const width = Math.max(...options.map((o) => o.label.length));
-    options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
+    const canAsk = this.isInteractive && ask;
+    const show = () => {
+      this.say(this.bold(sanitize(question)));
+      options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
+      if (canAsk) this.say('  ? Ask about these options');
+    };
+    show();
     for (; ;) {
       const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
       if (answer === null) return this.#input.isTTY ? null : pipedEofValue ?? null;
+      if (answer === '?' && canAsk) {
+        await canAsk();
+        show();
+        continue;
+      }
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;
       if (picked) return picked.value;

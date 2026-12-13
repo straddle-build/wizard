@@ -23,11 +23,16 @@ export interface Page {
   editable?: boolean;
   detour?: boolean;
   keyIndex?: number;
+  askable?: boolean;
+  placeholder?: string;
+  spinner?: boolean;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'help' | 'correct' | 'sandbox' } | { kind: 'input'; value: string };
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' }
+  | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
+  update?(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>): void;
   release(): void;
 }
 
@@ -85,7 +90,10 @@ export class Numbered implements Screen {
     });
     if (short && page.kind === 'edit') say(`Preview: ${page.items[page.index]!.label}`);
     if (page.notice) say(page.notice);
-    if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}${page.kind === 'edit' ? ' · ?2 Help for 2' : ''}`);
+    if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}`);
+    const askable = page.kind === 'edit' && page.askable;
+    if (askable) say('  ? Ask about these options · ?2 Ask about option 2');
+    if (page.kind === 'input' && page.placeholder) say(page.placeholder);
     if (page.kind === 'busy') say('Esc Back');
     const input = new PassThrough();
     const hidden = page.kind === 'secret';
@@ -97,6 +105,7 @@ export class Numbered implements Screen {
     let masked = false;
     const receive = (chunk: Buffer | string) => {
       const value = chunk.toString();
+      if (value === '\x03' && page.detour && !page.editable) return send({ kind: 'back' });
       if (value === '\x03') { this.release(); process.emit('SIGINT', 'SIGINT'); return; }
       if (hidden && !masked && value !== '\x1b') {
         stdout.write('********');
@@ -157,12 +166,14 @@ export class Numbered implements Screen {
       }
       if (page.editable && answer === 'g0' && page.correct) return send({ kind: 'correct' });
       if (page.editable && /^g[1-6]$/.test(answer)) return send({ kind: 'jump', index: Number(answer.slice(1)) - 1 });
-      const help = answer.startsWith('?');
-      const digits = help ? answer.slice(1) : answer;
-      const index = digits ? Number(digits) - 1 : page.index;
-      if (!page.items[index] || (help && page.kind !== 'edit')) { rl.prompt(); return; }
-      if (help) { page.index = index; return send({ kind: 'help' }); }
-      send({ kind: 'choose', index });
+      if (askable && /^\?\d*$/.test(answer)) {
+        if (answer === '?') return send({ kind: 'help', option: 'all' });
+        const option = Number(answer.slice(1)) - 1;
+        if (page.items[option]) return send({ kind: 'help', option });
+      }
+      const index = answer ? Number(answer) - 1 : page.index;
+      if (page.items[index]) return send({ kind: 'choose', index });
+      rl.prompt();
     });
   }
 }

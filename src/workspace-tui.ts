@@ -53,6 +53,8 @@ export class Terminal implements Screen {
   private page!: Page;
   private reply?: (action: Action) => void;
   private transition?: NodeJS.Immediate;
+  private spinner?: NodeJS.Timeout;
+  private tick = 0;
   private wasRaw = false;
   private keyRequired = false;
   private overflow = false;
@@ -75,6 +77,7 @@ export class Terminal implements Screen {
 
   release() {
     clearImmediate(this.transition);
+    clearInterval(this.spinner);
     this.reply = undefined;
     if (!this.app) return;
     this.input = '';
@@ -110,7 +113,20 @@ export class Terminal implements Screen {
     return this.app;
   }
 
+  update(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>) {
+    Object.assign(this.page, patch);
+    this.cached = undefined;
+    this.app?.redraw();
+  }
+
   private present(page: Page, send: (action: Action) => void) {
+    clearInterval(this.spinner);
+    if (page.kind === 'busy' && page.spinner && !process.env.NO_COLOR) {
+      this.spinner = setInterval(() => {
+        this.tick++;
+        this.app?.redraw();
+      }, 100);
+    }
     this.page = page;
     this.reply = send;
     this.input = '';
@@ -154,6 +170,7 @@ export class Terminal implements Screen {
         : `PgUp Back   ${step}   ${current + 1}/${last + 1}   ${page.kind === 'menu' ? '↑↓ Move   ' : ''}${escape}`;
     }
     if (this.scrolling) return page.kind === 'input' ? '↑↓ Scroll    Enter Back to input' : '↑↓ Scroll    Enter Back to choices';
+    if (page.kind === 'input' && page.detour) return `${this.overflow ? 'Tab Scroll  ' : ''}Enter Ask  Esc Return`;
     if (page.kind === 'input' && this.overflow) return 'Tab Scroll  Enter Confirm  Esc Back';
     if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
     if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
@@ -164,8 +181,10 @@ export class Terminal implements Screen {
       return narrow ? '↑↓ Move  Enter Pick  Esc Clear filter'
         : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
     }
-    if (page.kind === 'edit') return narrow ? '/ Filter  ? Help  Tab Draft  ↵  Esc'
-      : `↑↓ Preview  Enter Choose  / Filter  ? Help  1–6 Jump  Tab Draft  Esc ${page.detour ? 'Cancel' : 'Back'}`;
+    if (page.kind === 'edit') {
+      if (narrow) return `/ Filter  ${page.askable ? '? Ask  ' : ''}Tab Draft  ↵  Esc`;
+      return `↑↓ Move  ↵ Choose  ${page.askable ? '? Ask about this choice  ' : ''}/ Filter  Tab Draft  Esc ${page.detour ? 'Cancel' : 'Back'}`;
+    }
     if (searchable(page)) {
       if (narrow) return this.overflow ? '/ Filter  Tab Scroll  ↵ Pick  Esc Back' : '↑↓ Move  / Filter  ↵ Pick  Esc Back';
       return `↑↓ Move    Type to filter    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Back`;
@@ -193,6 +212,10 @@ export class Terminal implements Screen {
   private key(key: Key, frame: Frame) {
     const page = this.page;
     if (key.ctrl && key.base === 'c') {
+      if (page.detour && !page.editable) {
+        if (key.event === 'press') this.send({ kind: 'back' });
+        return true;
+      }
       this.release();
       if (!process.emit('SIGINT', 'SIGINT')) process.exit(130);
       return true;
@@ -255,7 +278,7 @@ export class Terminal implements Screen {
     if (/^[1-6]$/.test(key.text)) this.send({ kind: 'jump', index: Number(key.text) - 1 });
     else if (key.text === '0' && page.correct) this.send({ kind: 'correct' });
     else if (key.text.toLowerCase() === 's') this.send({ kind: 'sandbox' });
-    else if (key.text === '?' && page.kind === 'edit') this.send({ kind: 'help' });
+    else if (key.text === '?' && page.kind === 'edit' && page.askable && !this.filter && !this.showNav && !this.scrolling) this.send({ kind: 'help' });
     else return false;
     return true;
   }
@@ -493,7 +516,8 @@ export class Terminal implements Screen {
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
     const p = this.page;
     const body = p.blocks ?? p.lines;
-    const title = compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
+    const title = p.kind === 'busy' && p.spinner ? `${process.env.NO_COLOR ? '…' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[this.tick % 10]} ${p.title}`
+      : compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
     const headings = linesFor([title], rect.columns);
     const active = this.filter && !this.filter.indices.length ? undefined : p.items[p.index];
     const target: string[] = [];
@@ -532,7 +556,7 @@ export class Terminal implements Screen {
       else {
         paint(frame, field, side);
         Input.Root(frame, {
-          id: `input${this.serial}`, label: p.title, value: this.input, style: side, autoFocus: true,
+          id: `input${this.serial}`, label: p.title, value: this.input, placeholder: p.placeholder, style: side, autoFocus: true,
           onFocus: () => this.focus(frame, false),
           onValueChange: (value) => { this.input = clean(value); },
           onSubmit: (value, key) => { if (fresh(key)) this.send({ kind: 'input', value: clean(value.trim()) }); },
