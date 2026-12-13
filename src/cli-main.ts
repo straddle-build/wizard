@@ -56,8 +56,8 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
   wizard summary [--json]      Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
 
 Options
-  --preview           Open the editable integration workspace in an interactive terminal
-  --plain             Use numbered choices instead of searchable prompts
+  --preview           Open Wizard Home, with numbered menus if the full-screen workspace isn't available
+  --plain             Use numbered prompts without the workspace
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)

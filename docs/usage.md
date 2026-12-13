@@ -4,13 +4,19 @@ Configure an agent, manage the Straddle plugin, and continue an integration from
 
 Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.2.1`.
 
-## Answer guided prompts
+## Use the interactive workspace
 
-In a searchable menu, type part of a choice or its description to filter the list. Use the Up and Down arrows to move the `>` marker. If **PgDn More** appears, press Page Down to read the rest of the choice before you select it.
+The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `wizard` in these examples.
 
-Use the Left and Right arrows and Backspace to edit a filter or text answer. After typing or pasting, press Enter separately to submit. Press Esc to cancel the current prompt.
+Run `wizard` to open Home and choose **Build an integration**. `wizard integration` goes straight to your project. Other commands open their own task. For example, `wizard integrate` runs only the implementation step.
 
-Run `wizard --plain` for numbered choices. Wizard also uses numbered choices on Node.js versions before 24, without the optional `tui` package, in CI, and in terminals smaller than 40 columns by 12 rows. `NO_COLOR` turns off color without changing navigation. To script answers, pipe one line per prompt.
+Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter, `?` for help, or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
+
+If you see **PgDn More**, press Page Down to read the rest of the question or choice before selecting it. When **Tab Scroll** appears, press Tab and use the arrow keys to read the details. Press Enter to return to the choices.
+
+The workspace needs Node.js 24 or later, the optional `tui` package, and an interactive terminal at least 40 columns wide and 12 rows tall. `NO_COLOR` turns off color without changing navigation.
+
+Run `wizard --plain` for numbered prompts. Wizard also uses numbered prompts when the workspace isn't available, in CI, with `TERM=dumb`, or when you redirect input or output. To script answers, pipe one line per prompt.
 
 ## Configure sandbox requests
 
@@ -36,9 +42,11 @@ Without the key or sandbox environment, the guided run can proceed through plann
 
 Supply the key in Wizard's shell even if you saved it in the CLI. Claude Code's settings can also supply environment variables that override the shell inside its session. The skills check the environment again before sending requests.
 
-### Connect in the workspace preview
+### Connect in the workspace
 
-Run `wizard --preview` in an interactive terminal. Choose **Build an integration**, review your project, then choose how to start:
+In the source checkout, run `wizard integration` to review your project. If your terminal is too small, you have Node.js 22, or `tui` isn't installed, run `wizard --preview` in an interactive terminal and choose **Build an integration** for a numbered version of the workspace.
+
+After reviewing your project, choose how to start:
 
 - **Set up Sandbox first.** Type or paste your key in **Sandbox API key** and press Enter to review the access check. In the numbered menu, choose **Enter a Sandbox key** first. You can also use the key from your shell. Wizard asks before reading from Sandbox. With Direct access, Wizard fills in **Business model** for you. With Embed access, choose SaaS or Marketplace if you haven't already. You can edit the choice in your draft. Setup uses your confirmed choice unless it finds a conflict.
 - **Run Setup** without verifying access. Your agent checks the project and tools, then stops if it finds a blocker. You can review the results in `straddle-setup.md`.
@@ -46,7 +54,7 @@ Run `wizard --preview` in an interactive terminal. Choose **Build an integration
 
 Press `S` in the draft to change the connection. To continue to implementation, verify a matching key and choose **Save for Straddle CLI**. Confirming **Save key and draft** replaces the credentials in `~/.config/straddle/config.toml` for all projects that use that login. Wizard doesn't put the key in your project or pass it to the agent. Configure your app separately.
 
-To resume, run `wizard --preview` again and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
+To reopen a draft, run `wizard integration` (or `wizard --preview` for numbered menus) and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
 
 ## Configure an agent
 
@@ -253,7 +261,7 @@ When Wizard finds a saved run or Straddle state files, it offers a fresh start o
 
 The receipt moves after you confirm context. Skill files and events move after you choose an agent and mode. Cancelling before those choices keeps the skill files in place. Single-step commands such as `wizard plan` run their skill without moving the integration's state files aside.
 
-Ctrl-C at a Wizard prompt saves an aborted run and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
+Ctrl-C exits an unsaved draft without writing it. If a run is already in progress, Ctrl-C at a Wizard prompt marks it aborted and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 
 ## Inspect the session log
 
