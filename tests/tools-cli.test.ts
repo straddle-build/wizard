@@ -70,6 +70,8 @@ test('wizard --help advertises doctor, mcp tutorial, --json support, and preserv
   assert.match(r.stdout, /wizard mcp tutorial \[--json\]/);
   assert.match(r.stdout, /wizard skill list \[--json\]/);
   assert.match(r.stdout, /wizard skill <name>/);
+  assert.match(r.stdout, /wizard playbook list \[--json\]/);
+  assert.match(r.stdout, /wizard playbook <name> \[--json\]/);
   assert.match(r.stdout, /--json.*doctor.*mcp tutorial/);
   assert.match(r.stdout, /wizard upgrade \[--json\]/);
   assert.match(r.stdout, /--json.*upgrade/);
