@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { runAsk } from '../src/ask.ts';
 import { askCommand } from '../src/clients.ts';
-import { tempDir, writeFiles } from './helpers.ts';
+import { CLI, releaseServer, runWizard, storedZip, tempDir, writeFiles } from './helpers.ts';
 
 const question = 'How do payment holds work?';
 const request = { question, workDir: '/empty', pluginDir: '/local plugin' };
@@ -195,4 +197,120 @@ console.log(JSON.stringify({ type:'result', is_error:true, result:'private error
   const output = f.chunks.join('');
   assert.match(output, /Do not share \[redacted\]/);
   assert.doesNotMatch(output, /sk_live_|token123|private-credential|private error/);
+});
+
+for (const [route, client, bin, label] of [
+  [['ask'], 'claude', 'claude', 'Claude Code'],
+  [['skill', 'straddle-ask'], 'codex', 'codex', 'Codex'],
+  [['skill', 'run', 'straddle-ask'], 'cursor', 'cursor-agent', 'Cursor'],
+] as const) {
+  test(`${route.join(' ')} asks ${label} in an empty private directory and leaves no project or client state`, async t => {
+    const f = fixture(t);
+    f.agent(bin, `console.log('Payment status: https://docs.straddle.com/guides/payments/statuses');`);
+    const result = await runWizard([...route, 'How do', 'payment holds work?', '--plain', '--client', client, '--bundle', f.bundle], {
+      cwd: f.project, env: { ...f.env, STRADDLE_WIZARD_BUNDLE: '/missing' },
+    });
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    assert.ok(result.stdout.startsWith(`Asking ${label}`), result.stdout);
+    assert.match(result.stdout, /Payment status: https:\/\/docs\.straddle\.com/);
+    const { args, cwd } = f.launch();
+    assert.ok(args.at(-1).includes(question));
+    assert.ok(cwd.startsWith(f.tmp));
+    assert.deepEqual(readdirSync(f.tmp), []);
+    assert.deepEqual(readdirSync(f.project), []);
+    assert.deepEqual(readdirSync(f.home), []);
+  });
+}
+
+test('noninteractive Ask never reads stdin and needs explicit consent to download a missing bundle', async t => {
+  const f = fixture(t);
+  f.agent('claude', `console.log('Verified answer');`);
+  const zip = storedZip([
+    { name: 'plugin.json', data: Buffer.from('{"version":"0.1.7"}') },
+    { name: 'skills/straddle-ask/SKILL.md', data: Buffer.from('# Ask') },
+  ]);
+  const server = await releaseServer([{ tag: 'v0.1.7', zip }]);
+  t.after(() => server.close());
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url };
+  for (const [args, code, message] of [
+    [[], 2, /question/i],
+    [[question], 1, /offline/i],
+    [[question, '--client', 'cursor'], 1, /Cursor/],
+  ] as const) {
+    const child = spawn(process.execPath, [CLI, 'ask', ...args], { cwd: f.project, env, timeout: 5000 });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+    const [exit] = await once(child, 'close');
+    assert.equal(exit, code, output);
+    assert.match(output, message);
+    if (code === 1) {
+      assert.ok(output.includes(question));
+      assert.match(output, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
+    }
+  }
+  env.STRADDLE_WIZARD_OFFLINE = '0';
+  const declined = await runWizard(['ask', question], { cwd: f.project, env });
+  assert.equal(declined.code, 1);
+  assert.match(declined.stdout, /--yes/);
+  assert.deepEqual(server.requests, []);
+  const approved = await runWizard(['ask', '--yes', question], { cwd: f.project, env });
+  assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+  assert.match(approved.stdout, /Verified answer/);
+  assert.ok(server.requests.includes('/v0.1.7/SHA256SUMS'));
+  env.STRADDLE_WIZARD_OFFLINE = '1';
+  const cached = await runWizard(['ask', question], { cwd: f.project, env });
+  assert.equal(cached.code, 0, cached.stderr);
+  assert.match(cached.stdout, /Verified answer/);
+  assert.deepEqual(readdirSync(f.project), []);
+});
+
+test('Ask rejects project and workflow options without forwarding or echoing credentials', async t => {
+  const f = fixture(t);
+  for (const options of [
+    ['--dir', '/missing'], ['--exclude', '*'], ['--mode', 'manual'], ['--base', 'HEAD'], ['--ci'], ['--fix'],
+    ['--dry-run'], ['--json'], ['--preview'], ['--client', 'opencode'], ['--client', 'vscode'], ['--client', 'copilot'],
+    ['--client', 'sk_live_private123'], ['--bad-sk_test_private123'], ['--bundle', ' '],
+  ]) {
+    const r = await runWizard(['ask', question, 'sk_test_private123', ...options], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 2, options.join(' '));
+    assert.match(r.stderr, /--/);
+    assert.doesNotMatch(r.stdout + r.stderr, /sk_test_|sk_live_|private123/);
+  }
+  assert.deepEqual(readdirSync(f.project), []);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  test(`${signal} stops the agent and its descendants and removes temporary files`, async t => {
+    const f = fixture(t);
+    f.agent('claude', `
+const nested = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'inherit' });
+nested.on('spawn', () => console.log('Ready'));
+`);
+    const child = spawn(process.execPath, [CLI, 'ask', question], { cwd: f.project, env: f.env, timeout: 5000, killSignal: 'SIGKILL' });
+    let output = '';
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (output.includes('Ready')) child.kill(signal);
+    });
+    const [code] = await once(child, 'close');
+    assert.equal(code, signal === 'SIGINT' ? 130 : 143, output);
+    assert.deepEqual(readdirSync(f.tmp), []);
+    assert.deepEqual(readdirSync(f.project), []);
+    assert.deepEqual(readdirSync(f.home), []);
+  });
+}
+
+test('Ask still works when the shell directory disappears before command dispatch', async t => {
+  const f = fixture(t);
+  f.agent('claude', `console.log('Source: https://docs.straddle.com/guides/payments/statuses');`);
+  const removeCwd = `import {rmdirSync} from 'node:fs'; rmdirSync(${JSON.stringify(f.project)});`;
+  const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(removeCwd)}`, CLI, 'ask', question], {
+    cwd: f.project, env: f.env, timeout: 5000,
+  });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0, output);
+  assert.match(output, /Source: https:\/\/docs\.straddle\.com/);
+  assert.deepEqual(readdirSync(f.tmp), []);
 });

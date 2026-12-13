@@ -171,6 +171,21 @@ If npm omits optional packages, Wizard reports the missing binary and a recovery
 
 Wizard's binary check runs `straddle --version` on the installed platform package. It does not download a replacement during the check. If the bundled binary is unavailable, the skills use an existing `straddle` on `PATH` or the Straddle SDK.
 
+## Ask a question without opening a project
+
+In a [source build](#develop-and-test-wizard), ask your coding agent about Straddle payments or APIs:
+
+```sh
+node dist/cli.js ask "How do payment holds work?"
+node dist/cli.js ask --client codex "Why did a webhook repeat?"
+```
+
+Wizard names the agent and streams one answer with sources. It uses the first signed-in client it finds in this order: Claude Code, Codex, then Cursor. To choose one, pass `--client claude`, `--client codex`, or `--client cursor`. In a terminal, omit the question to enter it at a prompt.
+
+`wizard ask`, `wizard skill straddle-ask`, and `wizard skill run straddle-ask` use the same skill and public Docs MCP. Wizard starts the agent in an empty temporary directory without `STRADDLE_API_KEY`. It doesn't read your project, check your Straddle account, or save a run. Keep credentials out of your question.
+
+Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If the agent can't answer, Wizard prints your question with detected secrets removed, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `wizard update` or choose a bundle that includes it.
+
 ## Browse payment playbooks offline
 
 Choose a [payment playbook](https://docs.straddle.com/playbooks/overview) by the question it answers. In a [source build](#develop-and-test-wizard), list the guides and read one by name:

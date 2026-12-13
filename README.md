@@ -115,6 +115,10 @@ Use `wizard skill list` (or `wizard skill list --json`) to inspect every skill i
 
 To check local setup health without starting a coding agent, run `wizard doctor` (or `wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`). To compare an existing integration's installed SDK and usage against the latest Straddle SDK releases and changelog, run `wizard upgrade` (or `wizard upgrade --json`).
 
+## Ask a Straddle question
+
+In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js ask "How do payment holds work?"`. Your signed-in coding agent [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) without opening your project or using a Straddle API key.
+
 ## Find a payment guide
 
 In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js playbook list` to browse seven [payment guides](docs/usage.md#browse-payment-playbooks-offline) offline. For example, `node dist/cli.js playbook returns` explains which dates and records you need to investigate a failed payment. It doesn't connect to an account or run the investigation.

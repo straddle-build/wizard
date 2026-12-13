@@ -5,7 +5,7 @@ import { DEFAULT_AUDIT_SKILL } from './audit.ts';
 import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
 import { CLIENT_NAMES, MCP_CLIENT_NAMES } from './clients.ts';
 import { PLAYBOOKS } from './playbooks.ts';
-import { ADD_PLAN, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
+import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 type Argv = readonly ['wizard', ...string[]];
@@ -137,6 +137,17 @@ function programAction(name: keyof typeof PROGRAMS) {
   });
 }
 
+const ask = action({
+  id: 'ask', title: 'Ask a Straddle question', summary: 'Get a sourced answer from your local coding agent using public Docs MCP.',
+  argv: ['wizard', 'ask', '<question>'], aliases: [['wizard', 'skill', ASK_SKILL], ['wizard', 'skill', 'run', ASK_SKILL]],
+  inputs: [{ name: 'question', required: true }, client], flags: ['--client', '--bundle', '--plain', '--yes'],
+  effects: ['client_check', ...pluginEffects, 'agent_session'], output: 'text',
+  approval: 'Confirm any plugin download unless using --yes. No project or account access.',
+  prerequisites: ['Installed and signed-in coding agent (Claude Code, Codex, or Cursor)', 'Straddle plugin bundle with straddle-ask'],
+  recovery: { argv: ['wizard', 'doctor'], note: 'Check installed coding agents or browse docs.straddle.com.' },
+  next: ['playbook.list', 'agent-context'],
+});
+
 function toolActions() {
   const info = { ...discovery, flags: ['--plain'], output: 'text', next: ['agent-context'] } as const;
   const playbook = { ...discovery, flags: jsonFlags, output: 'guide' } as const;
@@ -159,6 +170,7 @@ function toolActions() {
       ...playbook, id: guide.id, title: guide.title, summary: guide.summary, argv: guide.argv,
       aliases: guide.aliases.map(alias => ['wizard', 'playbook', alias]), availability: guide.availability, next: ['playbook.list'],
     })),
+    ask,
     action({
       id: 'status', title: 'Check project status', summary: 'Inspect local tools, configuration and saved progress. Output can include paths and handoff text.',
       argv: ['wizard', 'status'], flags: [...projectFlags, ...jsonFlags], effects: ['project_read', 'client_check', 'cli_check'],
@@ -283,14 +295,14 @@ function bundleCapabilities(bundle?: Bundle) {
     });
   }
   const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name) && !ACCOUNT_ID.test(name)).map(([name, info]) => {
-    const route = name === REVIEW_SKILL ? 'review' : isKnownSkill(name) ? name.slice('straddle-'.length) : 'unknown';
+    const route = name === ASK_SKILL ? ask.id : name === REVIEW_SKILL ? 'review' : isKnownSkill(name) ? name.slice('straddle-'.length) : 'unknown';
     return {
       name, route, audit_area: areas.get(name) ?? 'unknown',
       version: /^\d+\.\d+\.\d+$/.test(info.version) ? info.version : 'unknown',
       // Report the presence of descriptions, not arbitrary text from a local file.
       description: info.description.trim() ? 'available' : 'unknown',
       argv: name === 'list' || name === 'run' ? ['wizard', 'skill', 'run', name] : ['wizard', 'skill', name],
-      ...(name === REVIEW_SKILL ? reviewOptions : journeyOptions),
+      ...(name === ASK_SKILL ? { flags: ask.flags, inputs: ask.inputs } : name === REVIEW_SKILL ? reviewOptions : journeyOptions),
     };
   });
   return {
