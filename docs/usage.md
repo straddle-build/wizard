@@ -117,6 +117,21 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 Cursor Auto uses `cursor-agent` with the workspace and plugin directory. Resume adds the saved chat ID. Wizard leaves Cursor configuration changes to the instructions shown in Manual setup.
 
+## Find an action by task
+
+In a [source build](#develop-and-test-wizard), describe the task in one quoted argument of up to 256 characters. Use a single line without control characters.
+
+```sh
+node dist/cli.js which "investigate failed payments"
+node dist/cli.js which "add webhooks to this project" --json
+```
+
+The first search suggests `wizard playbook returns`, an offline guide. The second suggests `wizard add webhooks`, which requires an existing integration, plan approval before code edits, and separate approval for each Sandbox write. Search works offline and never runs a match, reads your project, or checks your account.
+
+`wizard which` searches the [command catalog](#discover-commands-for-an-agent), including skills and audit areas from a verified cache or a plugin you select with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. For a question such as `how do webhooks work?`, Wizard suggests an action that answers questions or points you to the documentation instead of suggesting a code change.
+
+With `--json`, `matches` contains up to five ranked actions with separate `argv` arguments, `prerequisites`, `effects`, and `approval`. When `ambiguous` is `true`, compare the alternatives or ask the developer which one they mean. No match is a successful search with `matches: []` and a next step in `recovery`. Search uses the same exit codes as `agent-context`.
+
 ## Discover commands for an agent
 
 In a [source build](#develop-and-test-wizard), inspect the commands Wizard supports before choosing one:
