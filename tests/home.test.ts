@@ -18,7 +18,7 @@ function directory(t: TestContext) {
   return cwd;
 }
 
-async function interactive(cwd: string, args: string[], steps: [RegExp, string][], options: {
+async function interactive(cwd: string, args: string[], steps: [RegExp, string | (() => string)][], options: {
   columns?: number; isolated?: boolean; env?: NodeJS.ProcessEnv; exitCode?: number;
 } = {}) {
   const tty = `data:text/javascript,${encodeURIComponent(`
@@ -37,7 +37,8 @@ async function interactive(cwd: string, args: string[], steps: [RegExp, string][
     output += chunk;
     current += chunk;
     if (steps[0]?.[0].test(stripAnsi(current))) {
-      child.stdin.write(steps.shift()![1]);
+      const input = steps.shift()![1];
+      child.stdin.write(typeof input === 'string' ? input : input());
       current = '';
     }
   });
@@ -93,6 +94,23 @@ test('selecting a project runs integration and returns to the selected project a
   assert.match(output, /Inspect this project\?[\s\S]*Next.js[\s\S]*Switch or clear project/);
   assert.deepEqual(readdirSync(cwd), []);
   assert.deepEqual(readdirSync(project), ['package.json']);
+});
+
+test('the return row checks current files instead of resuming from the rendered snapshot', async t => {
+  const cwd = directory(t);
+  const saved = newReceipt({ repo: cwd, program: 'setup', pid: process.pid });
+  saved.context.providers = [];
+  saveReceipt(saved);
+  const output = await interactive(cwd, ['--plain'], [
+    [/0 Exit:/, '7'], [/7/, '\r'], [/Choose \[1\]/, '\r'],
+    [/6\) Continue[\s\S]*0 Exit:/, () => {
+      writeFileSync(receiptPath(cwd), 'now unreadable');
+      return '6';
+    }],
+    [/6/, '\r'], [/Saved receipt is unreadable[\s\S]*0 Exit:/, '\x1b'],
+  ]);
+  assert.match(output, /I can't read the saved Wizard receipt/);
+  assert.equal(readFileSync(receiptPath(cwd), 'utf8'), 'now unreadable');
 });
 
 test('CI and dumb interactive terminals retain scripted journey prompts', async t => {
