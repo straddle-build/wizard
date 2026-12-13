@@ -207,8 +207,7 @@ if (askArgs) {
   if (client !== undefined && !isClientName(client)) fail('Use --client claude, codex or cursor with `wizard ask`.');
   const io = process.stdin.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
   let question = askArgs.join(' ').trim();
-  if (!question) {
-    if (!io) fail('Pass a question, for example: wizard ask "How do payment holds work?"');
+  if (!question && io) {
     question = await io.ask('What would you like to know about Straddle? ') ?? '';
     if (!question) process.exit(130);
   }
@@ -220,6 +219,7 @@ if (askArgs) {
       { label: 'Download', value: true }, { label: 'Cancel', value: false },
     ], 0) ?? false : undefined,
   });
+  if (code === 2) fail('Pass a question, for example: wizard ask "How do payment holds work?"');
   await new Promise<void>(done => process.stdout.write('', () => done()));
   process.exit(code);
 }

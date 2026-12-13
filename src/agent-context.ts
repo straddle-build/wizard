@@ -145,7 +145,7 @@ const ask = action({
   approval: 'Confirm any plugin download unless using --yes. No project or account access.',
   prerequisites: ['Installed and signed-in coding agent (Claude Code, Codex, or Cursor)', 'Straddle plugin bundle with straddle-ask'],
   recovery: { argv: ['wizard', 'doctor'], note: 'Check installed coding agents or browse docs.straddle.com.' },
-  next: ['playbook.list', 'agent-context'],
+  next: ['playbook.list', 'agent-context', 'which'],
 });
 
 function toolActions() {

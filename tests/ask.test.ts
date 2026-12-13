@@ -150,6 +150,18 @@ test('Ask accepts a final assistant event without a newline or plain text from a
   assert.doesNotMatch(f.chunks.join(''), /\x1b/);
 });
 
+test('an oversized Claude event is skipped without losing the next answer', async t => {
+  const f = fixture(t);
+  f.agent('claude', `
+console.log(JSON.stringify({ type: 'system' }));
+console.log(' '.repeat(2 * 1024 * 1024) + JSON.stringify({ type: 'result', result: 'Discarded event.' }));
+process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'The answer.' }] } }));`);
+  assert.equal(await f.run(), 0);
+  const output = f.chunks.join('');
+  assert.match(output, /The answer\./);
+  assert.doesNotMatch(output, /Discarded event/);
+});
+
 test('automatic selection skips signed-out clients, prefers Codex to Cursor and removes secrets before launch', async t => {
   const f = fixture(t);
   f.agent('claude', 'process.exit(90)', false);
@@ -188,15 +200,22 @@ test('no agent, no login, older skills and agent failures retain a safe question
 
 test('a credential split across text deltas stays out of partial answers and errors', async t => {
   const f = fixture(t);
+  const parts = [
+    'Do not share s', 'k_live_to', 'ken123, or private-', 'credential.',
+    ' Use `s', 'k_live_12345` or STRADDLE_API_KEY=s', 'k_live_67890 or "sk_', 'test_abc123".',
+    ' Too long: sk_live_', 'x'.repeat(4096), 'sensitive-suffix Safe text.',
+  ];
   f.agent('claude', `
-for (const text of ['Do not share s', 'k_live_to', 'ken123, or private-', 'credential.']) {
+for (const text of ${JSON.stringify(parts)}) {
   console.log(JSON.stringify({ type:'stream_event', event:{ type:'content_block_delta', delta:{ type:'text_delta', text } } }));
 }
 console.log(JSON.stringify({ type:'result', is_error:true, result:'private error' }));`);
   assert.equal(await f.run(), 1);
   const output = f.chunks.join('');
   assert.match(output, /Do not share \[redacted\]/);
-  assert.doesNotMatch(output, /sk_live_|token123|private-credential|private error/);
+  assert.match(output, /Use `\[redacted\]` or STRADDLE_API_KEY=\[redacted\] or "\[redacted\]"/);
+  assert.match(output, /Too long: \[redacted\] Safe text\./);
+  assert.doesNotMatch(output, /sk_live_|sk_test_|token123|12345|67890|abc123|private-credential|sensitive-suffix|private error/);
 });
 
 for (const [route, client, bin, label] of [
@@ -262,6 +281,15 @@ test('noninteractive Ask never reads stdin and needs explicit consent to downloa
   assert.equal(cached.code, 0, cached.stderr);
   assert.match(cached.stdout, /Verified answer/);
   assert.deepEqual(readdirSync(f.project), []);
+});
+
+test('Ask explains how to supply a question when only terminal controls were passed', async t => {
+  const f = fixture(t);
+  const result = await runWizard(['ask', '\x1b[31m'], { cwd: f.project, env: f.env });
+  assert.equal(result.code, 2);
+  assert.match(result.stderr, /question.*wizard ask/);
+  assert.doesNotMatch(result.stderr, /\x1b/);
+  assert.equal(result.stdout, '');
 });
 
 test('Ask rejects project and workflow options without forwarding or echoing credentials', async t => {

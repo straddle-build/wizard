@@ -47,6 +47,17 @@ function safeText(raw: string, key: string | undefined): string {
   return redact(key ? clean.replaceAll(key, '[redacted]') : clean);
 }
 
+function mayContainSecret(tail: string, prefixes: readonly string[]): boolean {
+  for (const prefix of prefixes) {
+    if (tail.includes(prefix)) return true;
+    // Even the first letter of a key can arrive separately, after a quote or assignment.
+    for (let n = 1; n < prefix.length && n <= tail.length; n++) {
+      if (prefix.startsWith(tail.slice(-n))) return true;
+    }
+  }
+  return false;
+}
+
 async function withTemp<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const root = tmpdir();
   if (!isAbsolute(root)) throw new Error('Ask needs an absolute temporary directory.');
@@ -123,6 +134,7 @@ async function selectClient(opts: AskOptions, dir: string) {
 // Claude repeats the streamed answer in assistant and result records. Never forward raw events or tool inputs.
 function claudeStream(emit: AskOptions['write']) {
   let pending = '';
+  let lineBytes = 0;
   let format: 'json' | 'text' | undefined;
   let streamed = false;
   let answered = false;
@@ -158,13 +170,18 @@ function claudeStream(emit: AskOptions['write']) {
         if (chunk.trimStart()) format = chunk.trimStart().startsWith('{') ? 'json' : 'text';
       }
       if (format === 'text') return emit(chunk);
-      const lines = (pending + chunk).split('\n');
-      pending = lines.pop()!;
-      if (pending.length > 1024 * 1024) {
+      for (let start = 0; start < chunk.length;) {
+        const end = chunk.indexOf('\n', start);
+        const part = chunk.slice(start, end < 0 ? undefined : end);
+        // Skip an oversized tool event through its newline, never treating its tail as a new event.
+        lineBytes += Buffer.byteLength(part);
+        pending = lineBytes > 1024 * 1024 ? '' : pending + part;
+        if (end < 0) return;
+        if (pending) event(pending);
         pending = '';
-        failed = true;
+        lineBytes = 0;
+        start = end + 1;
       }
-      for (const line of lines) event(line);
     },
     finish() {
       if (pending) event(pending);
@@ -219,14 +236,26 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       let newline = false;
       const key = env.STRADDLE_API_KEY;
       const prefixes = ['sk_', 'pk_', 'rk_', 'whsec_', ...(key ? [key] : [])];
-      let pending = '';
+      let pending: string | null = '';
       const emit = (chunk: string) => {
-        const value = pending + sanitize(chunk);
+        let value = sanitize(chunk);
+        if (pending === null) {
+          const separator = value.search(/[ \n]/);
+          if (separator < 0) return;
+          value = value.slice(separator);
+        } else if (pending) {
+          value = pending + value;
+        }
         const start = Math.max(value.lastIndexOf(' '), value.lastIndexOf('\n')) + 1;
         const tail = value.slice(start);
-        // A model can split a credential anywhere, even between the "s" and "k" of its prefix.
-        pending = tail && prefixes.some(prefix => tail.includes(prefix) || prefix.startsWith(tail)) ? tail : '';
-        const part = safeText(pending ? value.slice(0, start) : value, key);
+        const hold = tail && mayContainSecret(tail, prefixes);
+        pending = hold ? tail : '';
+        let part = safeText(hold ? value.slice(0, start) : value, key);
+        if (pending.length > 4096) {
+          // Redact the entire token, including continuations arriving in later chunks.
+          pending = null;
+          part += '[redacted]';
+        }
         if (!part) return;
         answered ||= Boolean(part.trim());
         newline = part.endsWith('\n');
