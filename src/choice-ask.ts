@@ -1,0 +1,63 @@
+import { runAsk, type AskOptions } from './ask.ts';
+import { labels, names, type Field } from './integration-draft.ts';
+import type { JourneyOptions } from './journey.ts';
+import { CHOICE_VALUES, type Choices } from './receipt.ts';
+
+export const ASKABLE_CHOICE_FIELDS = ['products', 'integrationType', 'sdk', 'notificationPath'] as const;
+type ChoiceField = typeof ASKABLE_CHOICE_FIELDS[number];
+export type InlineOptions = Pick<JourneyOptions, 'env' | 'bundlePath' | 'client'>;
+export const ASK_NOTICE = 'Public docs. Your question goes to your chosen agent. No project or account access.';
+
+export function askableChoice(field: Field): field is ChoiceField {
+  return ASKABLE_CHOICE_FIELDS.some(choice => choice === field);
+}
+
+export function optionNames(field: ChoiceField): string[] {
+  const options: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
+  return options.map(value => names[value]);
+}
+
+export async function inlineAnswer(
+  question: string, { env, bundlePath, client }: InlineOptions, signal: AbortSignal,
+  confirmDownload: NonNullable<AskOptions['confirmDownload']>, update?: (text: string) => void,
+) {
+  const limit = 64 * 1024;
+  let text = '';
+  const code = await runAsk({
+    question, env, bundlePath, client, signal, confirmDownload,
+    write(chunk) {
+      if (text.length > limit) return;
+      text += chunk;
+      if (text.length > limit) text = `${text.slice(0, limit)}\n[Answer truncated]`;
+      update?.(text);
+    },
+  });
+  if (code === 130 || code === 143) return null;
+  return { text: text.trimEnd(), answered: code === 0 };
+}
+
+export async function askAboutChoice(
+  field: ChoiceField, index: number | undefined,
+  prompt: (placeholder: string, answer?: string) => Promise<string | null>,
+  ask: (question: string) => ReturnType<typeof inlineAnswer>,
+) {
+  const options = optionNames(field);
+  const label = index === undefined ? undefined : options[index];
+  const topic = `${labels[field]}: ${label ?? options.join(', ')}`;
+  const history: string[] = [];
+  let answer: string | undefined;
+  for (; ;) {
+    const placeholder = answer === undefined ? `Ask about ${label ?? 'these options'} (Enter to ask, Esc to return)…`
+      : 'Ask a follow-up (blank Enter or Esc to return)…';
+    const question = (await prompt(placeholder, answer))?.trim();
+    if (!question) return;
+    const result = await ask([topic, ...history, question].join('\n'));
+    if (!result) return;
+    answer = result.text;
+    if (result.answered && question.length <= 1024) {
+      const body = answer.replace(/^Asking [^\n]+ \.\.\.\n/, '');
+      history.push(`Q: ${question}\nA: ${body.slice(0, 4096)}`);
+      if (history.length > 2) history.shift();
+    }
+  }
+}

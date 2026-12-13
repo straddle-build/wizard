@@ -1,9 +1,10 @@
 import { basename, extname } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
 import { BINARY, CLIENT_LABEL, CLIENT_NAMES, type ClientState, type Handoff } from './clients.ts';
 import type { RepoFacts } from './discovery.ts';
 import { resolveExecutable } from './exec-path.ts';
-import { fields, IntegrationDraft, type Answers } from './integration-draft.ts';
+import { fields, IntegrationDraft, labels, type Answers } from './integration-draft.ts';
 import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { stepRecord } from './progress.ts';
@@ -89,6 +90,45 @@ export class Workspace extends Prompter {
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
 
+  update(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>) {
+    this.screen.update?.(patch);
+  }
+
+  private async answer(question: string, opts: InlineOptions, title: string) {
+    const controller = new AbortController();
+    const busy = () => this.screen.show(this.page({
+      kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
+    }), () => controller.abort());
+    busy();
+    return inlineAnswer(question, opts, controller.signal, async () => {
+      const action = await this.show(this.page({
+        kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
+        items: [{ label: 'Download' }, { label: 'Skip download' }],
+      }));
+      if (action.kind !== 'choose') { controller.abort(); return false; }
+      if (action.index !== 0) return false;
+      busy();
+      return true;
+    }, text => this.update({ lines: text.split('\n') }));
+  }
+
+  // Ask on pages of their own, so nothing typed there reaches the choice they return to.
+  private async detour(field: keyof Choices, opts: InlineOptions, about: string[], index?: number, label = labels[field]) {
+    const title = `Return to: ${label}`;
+    await askAboutChoice(field, index, async (placeholder, answer) => {
+      const input = await this.show(this.page({
+        kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
+        lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],
+      }));
+      return input.kind === 'input' ? input.value : null;
+    }, question => this.answer(question, opts, title));
+    await this.screen.discardInput?.();
+  }
+
+  override async askChoice(field: keyof Choices, opts: InlineOptions) {
+    await this.detour(field, opts, optionNames(field));
+  }
+
   async home(repo: string) {
     this.project(repo);
     const pick = await this.show(this.page({
@@ -130,12 +170,17 @@ export class Workspace extends Prompter {
     return action.kind === 'input' ? action.value : null;
   }
 
-  override async choose<T>(question: string, options: readonly Option<T>[], index = 0): Promise<T | null> {
+  override async choose<T>(question: string, options: readonly Option<T>[], index = 0, _pipedEofValue?: T, ask?: () => Promise<void>): Promise<T | null> {
     const body = this.body(this.takeBlocks());
     const items = options.map((option) => ({ label: clean(option.label), hint: option.hint && clean(option.hint) }));
     const review = this.reviewing;
     this.reviewing = false;
-    const action = await this.show(this.page({ kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index }));
+    const page = this.page({ kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index, askable: Boolean(ask) });
+    let action = await this.show(page);
+    while (action.kind === 'help' && ask) {
+      await ask();
+      action = await this.show(page);
+    }
     return action.kind === 'choose' ? options[action.index]?.value ?? null : null;
   }
 
@@ -245,8 +290,15 @@ export class Workspace extends Prompter {
       const field = draft.active;
       if (field !== 'review') {
         const editor = draft.editor(field, language, sdkForLanguage[language], installed, access);
-        const page = this.page({ ...shared, ...editor, kind: 'edit', field: fields.indexOf(field) });
-        const action = await this.show(page);
+        const page = this.page({ ...shared, ...editor, kind: 'edit', field: fields.indexOf(field), askable: askableChoice(field) });
+        let action = await this.show(page);
+        while (action.kind === 'help' && askableChoice(field)) {
+          const index = action.option === 'all' ? undefined : action.option ?? page.index;
+          const item = index === undefined ? undefined : editor.items[index]!;
+          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client: draft.answers.client },
+            item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
+          action = await this.show(page);
+        }
         draft.highlights[field] = page.index;
         if (action.kind === 'back') {
           if (draft.back()) continue;
@@ -259,16 +311,6 @@ export class Workspace extends Prompter {
         else if (action.kind === 'sandbox') changeConnection = true;
         else if (action.kind === 'choose') draft.choose(field, action.index);
         else if (action.kind === 'correct') await correct?.();
-        else if (action.kind === 'help') {
-          const item = editor.items[page.index]!;
-          await this.show(this.page({
-            kind: 'info', title: item.label, lines: [
-              ...(item.help ? [item.help, ''] : [item.hint ?? '', '']), item.detail ?? '',
-              ...(field === 'notificationPath' ? ['', 'docs.straddle.com/webhooks/overview/endpoints'] : []),
-              '', 'Your draft hasn’t changed.',
-            ]
-          }));
-        }
         continue;
       }
       const answers = draft.complete()!;
