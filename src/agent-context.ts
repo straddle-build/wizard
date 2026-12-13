@@ -36,11 +36,15 @@ const pathInputs: readonly Input[] = [
   { name: '--exclude', required: false, value: 'glob', repeatable: true },
 ];
 
+function withPathInputs(inputs: readonly Input[], flags: readonly string[]) {
+  return [...inputs, ...pathInputs.filter(input => flags.includes(input.name))];
+}
+
 function action(spec: ActionSpec) {
   const { flags, aliases = [], inputs = [], prerequisites = [], recovery = null, handoff = null, availability = 'unknown' } = spec;
   return {
     ...spec, supported: true, availability, aliases, prerequisites, recovery, handoff,
-    inputs: [...inputs, ...pathInputs.filter(input => flags.includes(input.name))],
+    inputs: withPathInputs(inputs, flags),
     json_supported: flags.includes('--json'), interactive_only: handoff !== null,
   };
 }
@@ -48,6 +52,7 @@ function action(spec: ActionSpec) {
 const client = { name: '--client', required: false, choices: CLIENT_NAMES };
 const reviewClient = { ...client, choices: ['claude', 'codex'] };
 const mode = { name: '--mode', required: false, choices: ['auto', 'manual'] };
+const reviewMode = { ...mode, choices: ['auto'] };
 const reviewBase = { name: '--base', required: false, value: 'Git ref for payment review only (default: HEAD^)' };
 const jsonFlags = ['--json', '--plain'];
 const projectFlags = ['--dir', '--exclude', '--bundle'];
@@ -179,6 +184,7 @@ function toolActions() {
       summary: command === 'update' ? 'Refresh the skills and update the selected client or all installed copies.' : 'Change the plugin in the selected coding client.',
       argv: ['wizard', command], inputs: [client], flags: ['--client', '--bundle', '--plain', '--yes'],
       effects: command === 'remove' ? ['client_check', 'client_configuration'] : [...pluginEffects, 'client_check', 'client_configuration'],
+      approval: command === 'remove' ? config.approval : 'Confirm any plugin download, then the proposed client changes, or pass --yes.',
     })),
     action({
       id: 'log', title: 'Open the session log', summary: 'Write a redacted HTML page. Open it in a terminal or print its path in a pipe.',
@@ -192,9 +198,10 @@ function toolActions() {
     }),
     action({
       id: 'review', title: 'Review committed payment changes', summary: 'Run an isolated read-only review against HEAD and save straddle-payment-review.md.',
-      argv: ['wizard', 'review', '--base', '<ref>'], inputs: [{ name: '--base', required: true }, reviewClient, { ...mode, choices: ['auto'] }],
+      argv: ['wizard', 'review', '--base', '<ref>'], inputs: [{ name: '--base', required: true }, reviewClient, reviewMode],
       flags: [...skillFlags, '--ci', '--json'],
-      effects: ['project_read', ...pluginEffects, 'client_check', 'agent_session', 'report_write'], approval: 'Confirm plugin downloads unless using --yes or --ci.',
+      effects: ['project_read', ...pluginEffects, 'client_check', 'review_scope_write', 'agent_session', 'transcript_read', 'report_write'],
+      approval: 'Confirm plugin downloads unless using --yes or --ci.',
       output: 'report', prerequisites: ['Git repository and base ref', 'Claude Code or Codex in Auto mode', 'Payment review skill'], recovery: listSkills, next: ['summary'],
     }),
     action({
@@ -259,6 +266,11 @@ export function inspectAgentBundle(env: NodeJS.ProcessEnv, override = env.STRADD
 
 const ACCOUNT_ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/;
 
+// Payment review runs in a read-only session, so it accepts only Claude Code or Codex in Auto mode.
+const reviewOptions = { flags: skillFlags, inputs: withPathInputs([reviewClient, reviewMode, reviewBase], skillFlags) };
+const journeyOptions = { flags: journeyFlags, inputs: withPathInputs(journey.inputs, journeyFlags) };
+const fullAuditOptions = { flags: auditFlags, inputs: withPathInputs(journey.inputs, auditFlags) };
+
 function bundleCapabilities(bundle?: Bundle) {
   const areas = new Map<string, string>();
   const auditAreas = [];
@@ -267,7 +279,7 @@ function bundleCapabilities(bundle?: Bundle) {
     areas.set(skill, area);
     auditAreas.push({
       area, skill, argv: ['wizard', 'audit', area],
-      flags: skill === REVIEW_SKILL ? skillFlags : skill === DEFAULT_AUDIT_SKILL ? auditFlags : journeyFlags,
+      ...(skill === REVIEW_SKILL ? reviewOptions : skill === DEFAULT_AUDIT_SKILL ? fullAuditOptions : journeyOptions),
     });
   }
   const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name) && !ACCOUNT_ID.test(name)).map(([name, info]) => {
@@ -278,7 +290,7 @@ function bundleCapabilities(bundle?: Bundle) {
       // Report the presence of descriptions, not arbitrary text from a local file.
       description: info.description.trim() ? 'available' : 'unknown',
       argv: name === 'list' || name === 'run' ? ['wizard', 'skill', 'run', name] : ['wizard', 'skill', name],
-      flags: name === REVIEW_SKILL ? skillFlags : journeyFlags,
+      ...(name === REVIEW_SKILL ? reviewOptions : journeyOptions),
     };
   });
   return {

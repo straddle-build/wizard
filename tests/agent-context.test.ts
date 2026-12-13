@@ -9,10 +9,12 @@ import { loadLocalBundle, releaseDir } from '../src/bundle.ts';
 import { PLAYBOOKS } from '../src/playbooks.ts';
 import { PROGRAMS } from '../src/programs.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
-import { CLI, fakeClients, tempDir, writeFiles } from './helpers.ts';
+import { CLI, ROOT, fakeClients, tempDir, writeFiles } from './helpers.ts';
 
 const catalog = buildAgentContext();
 const byId = new Map(catalog.actions.map(action => [action.id, action]));
+const choices = (entry: { inputs: readonly { name: string; choices?: readonly string[] }[] }, flag: string) =>
+  entry.inputs.find(input => input.name === flag)?.choices;
 
 test('the versioned catalog covers the public programs, direct tools and command aliases', () => {
   assert.equal(catalog.schema_version, 1);
@@ -61,7 +63,9 @@ test('the versioned catalog covers the public programs, direct tools and command
   for (const id of ['skill.run', 'audit.area']) {
     const action = byId.get(id)!;
     assert.ok(action.inputs.some(input => input.name === '--base' && !input.required), id);
-    assert.match(action.summary, /only .*review.*--base/i);
+    assert.deepEqual(choices(action, '--client'), ['claude', 'codex', 'cursor'], id);
+    assert.deepEqual(choices(action, '--mode'), ['auto', 'manual'], id);
+    assert.match(action.summary, /only .*review.*--base.*Claude Code or Codex in Auto mode/i);
   }
   assert.deepEqual(byId.get('audit.fix')?.argv, ['wizard', 'audit', '--fix']);
   assert.ok(byId.get('audit.fix')?.effects.includes('code_edit'));
@@ -101,9 +105,17 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
   assert.deepEqual(review.argv, ['wizard', 'review', '--base', '<ref>']);
   assert.ok(review.flags.includes('--ci'));
   assert.ok(review.inputs.some(input => input.name === '--base' && input.required));
-  assert.ok(review.effects.includes('report_write'));
+  assert.deepEqual(choices(review, '--client'), ['claude', 'codex']);
+  assert.deepEqual(choices(review, '--mode'), ['auto']);
+  for (const effect of ['review_scope_write', 'agent_session', 'transcript_read', 'report_write']) assert.ok(review.effects.includes(effect), effect);
   assert.ok(byId.get('summary')?.effects.includes('report_write'));
   assert.ok(byId.get('skill.list')?.effects.includes('plugin_download'));
+  for (const id of ['install', 'update']) {
+    assert.ok(byId.get(id)?.effects.includes('plugin_download'), id);
+    assert.match(byId.get(id)!.approval, /plugin download.*client changes/i, id);
+  }
+  assert.ok(!byId.get('remove')?.effects.includes('plugin_download'));
+  assert.doesNotMatch(byId.get('remove')!.approval, /download/i);
   assert.ok(byId.get('doctor')?.effects.includes('account_read'));
   assert.ok(byId.get('mcp.tutorial')?.effects.includes('account_read'));
   assert.ok(byId.get('mcp.remove')?.flags.includes('--dry-run'));
@@ -153,9 +165,24 @@ test('the catalog uses declared audit areas, keeps missing fields unknown and do
   assert.equal(result.audit_areas.status, 'available');
   assert.deepEqual(result.audit_areas.items.map(item => item.area), ['payments', 'signing']);
   const payments = result.audit_areas.items.find(item => item.area === 'payments')!;
+  const signing = result.audit_areas.items.find(item => item.area === 'signing')!;
   assert.deepEqual(payments.argv, ['wizard', 'audit', 'payments']);
   assert.ok(payments.flags.includes('--base') && !payments.flags.includes('--fix'));
-  assert.ok(!result.audit_areas.items.find(item => item.area === 'signing')?.flags.includes('--base'));
+  assert.ok(!signing.flags.includes('--base'));
+  for (const entry of [payments, skills.get('straddle-payment-review')!]) {
+    assert.deepEqual(choices(entry, '--client'), ['claude', 'codex'], entry.argv.join(' '));
+    assert.deepEqual(choices(entry, '--mode'), ['auto'], entry.argv.join(' '));
+    assert.ok(entry.inputs.some(input => input.name === '--base' && !input.required), entry.argv.join(' '));
+  }
+  for (const entry of [signing, skills.get('straddle-integrate')!]) {
+    assert.deepEqual(choices(entry, '--client'), ['claude', 'codex', 'cursor'], entry.argv.join(' '));
+    assert.deepEqual(choices(entry, '--mode'), ['auto', 'manual'], entry.argv.join(' '));
+  }
+  for (const entry of [...result.skills.items, ...result.audit_areas.items]) {
+    for (const flag of ['--dir', '--bundle', '--exclude', '--client', '--mode', '--base']) {
+      assert.equal(entry.inputs.some(input => input.name === flag), entry.flags.includes(flag), `${entry.argv.join(' ')} ${flag}`);
+    }
+  }
   assert.doesNotMatch(JSON.stringify(result), /sensitive-bundle-path|sk_test_hidden|private prompt|local-path|acct_12345678|123e4567-e89b/);
 });
 
@@ -184,6 +211,7 @@ test('cache inspection tolerates absent, malformed, symlinked and modified relea
 
 const guard = `data:text/javascript,${encodeURIComponent(`
   import childProcess from 'node:child_process';
+  import { subscribe } from 'node:diagnostics_channel';
   import fs from 'node:fs';
   import { registerHooks, syncBuiltinESMExports } from 'node:module';
   import { Socket } from 'node:net';
@@ -194,6 +222,7 @@ const guard = `data:text/javascript,${encodeURIComponent(`
     console.error('Unexpected discovery side effect:', operation);
     process.exit(91);
   };
+  subscribe('node:permission-model:fs', ({ permission, resource }) => forbidden(permission + ' ' + resource));
   registerHooks({
     resolve(specifier, context, next) {
       if (specifier === 'node:sqlite') forbidden(specifier);
@@ -221,8 +250,9 @@ const guard = `data:text/javascript,${encodeURIComponent(`
   syncBuiltinESMExports();
 `)}`;
 
-function run(args: string[], cwd: string, env: NodeJS.ProcessEnv) {
-  return spawnSync(process.execPath, ['--import', guard, CLI, ...args], {
+function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, reads: readonly string[] = []) {
+  const allowed = [ROOT, join(dirname(releaseDir(env)), '*'), ...reads].map(path => `--allow-fs-read=${path}`);
+  return spawnSync(process.execPath, ['--permission', ...allowed, '--import', guard, CLI, ...args], {
     cwd, encoding: 'utf8', timeout: 10_000,
     env: {
       PATH: '', STRADDLE_WIZARD_OFFLINE: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
@@ -280,7 +310,7 @@ test('a local bundle takes precedence over the cache without exposing the path o
 
   const bundle = tempDir('explicit-bundle-token');
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.1"}', 'skills/other/SKILL.md': '# Another skill' });
-  const local = run(['agent-context', '--bundle', bundle, '--json'], cwd, { ...env, STRADDLE_WIZARD_BUNDLE: plugin });
+  const local = run(['agent-context', '--bundle', bundle, '--json'], cwd, { ...env, STRADDLE_WIZARD_BUNDLE: plugin }, [bundle]);
   assert.equal(local.status, 0, local.stderr);
   const context = JSON.parse(local.stdout);
   assert.deepEqual(context.skills.items.map(item => item.name), ['other']);
@@ -297,7 +327,7 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
     ['--client', secret], ['--mode', secret], ['--exclude', secret], ['--base', secret],
     ['--ci'], ['--fix'], ['--dry-run'], ['--preview'], ['--yes'], ['--help'], ['--version'], ['--bundle'],
   ]) {
-    const result = run(['agent-context', '--json', ...args], cwd, env);
+    const result = run(['agent-context', '--json', ...args], cwd, env, [env.HOME]);
     assert.equal(result.status, 2, `${args[0]}: ${result.stderr}`);
     assert.equal(result.stderr, '');
     assert.doesNotMatch(result.stdout, /sk_test_|sensitive-project|sensitive-home|\x1b|\\u001b/i);

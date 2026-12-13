@@ -131,9 +131,9 @@ The JSON document has `schema_version: 1`. Each entry in `actions` includes its 
 
 `supported` describes this Wizard version. `availability` is `available`, `guide_only`, or `unknown`. Unknown means Wizard hasn't verified the requirements, not that the command is missing. For example, `wizard integration` guides the full integration, but `wizard integrate` only implements an approved `straddle-integration-plan.md`.
 
-`skills` and `audit_areas` describe a verified cached release or a local plugin selected with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. Missing metadata stays `unknown`. The `description` field reports whether a skill declares a description, without copying its text. To see the descriptions, use `wizard skill list`, which can download a plugin release.
+`skills` and `audit_areas` describe a verified cached release or a local plugin selected with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. Missing metadata stays `unknown`. The `description` field reports whether a skill declares a description, without copying its text. To see the descriptions, run `wizard skill list` with the same `--bundle`. Without a local plugin, `wizard skill list` can download a plugin release.
 
-With `--json`, Wizard writes one document to standard output. Exit code `0` means success, `2` means invalid arguments or an incompatible local bundle, and `1` means discovery failed. On error, check `error.code` and `error.message`.
+With `--json`, Wizard writes one document to standard output. Exit code `0` means success, `2` means invalid arguments or a `--bundle` directory that isn't a compatible plugin, and `1` means discovery failed. If `STRADDLE_WIZARD_BUNDLE` isn't a compatible plugin, discovery still exits `0` and reports `skills` and `audit_areas` as `unknown`. On error, check `error.code` and `error.message`.
 
 ## Select a plugin release
 
