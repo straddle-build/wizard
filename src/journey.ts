@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -32,6 +32,7 @@ import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanD
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { modelMatches, planModel, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
+import { spawnInteractive } from './terminal.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
@@ -1067,7 +1068,7 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
   const forward = (signal: NodeJS.Signals) => child.kill(signal);
   let child: ChildProcess;
   try {
-    child = spawn(bin, command.args, { cwd, env, stdio: 'inherit' });
+    child = spawnInteractive(bin, command.args, cwd, env);
   } catch (error) {
     return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error) });
   }

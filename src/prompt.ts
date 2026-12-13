@@ -1,13 +1,14 @@
-import { Input, runApp, text, truncate, wrap, type TerminalInput, type TerminalOutput } from 'tui';
+import { Input, runApp, text, truncate, wrap } from 'tui';
+import type { Input as InputStream, Output } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import type { Option } from './ui.ts';
 
-type InputStream = NodeJS.ReadableStream & TerminalInput;
 const clean = (s: string) => sanitize(s).replaceAll('\n', ' ');
 
-export function prompt(input: InputStream, output: TerminalOutput): Promise<string | null>;
-export function prompt<T>(input: InputStream, output: TerminalOutput, options: readonly Option<T>[], defaultIndex?: number): Promise<T | null>;
-export async function prompt<T>(input: InputStream, output: TerminalOutput, options?: readonly Option<T>[], defaultIndex = 0): Promise<string | T | null> {
+export function prompt(input: InputStream, output: Output): Promise<string | null>;
+export function prompt<T>(input: InputStream, output: Output, options: readonly Option<T>[], defaultIndex?: number): Promise<T | null>;
+export async function prompt<T>(input: InputStream, output: Output, options?: readonly Option<T>[], defaultIndex = 0): Promise<string | T | null> {
+  const wasRaw = input.isRaw;
   const items = options?.map(({ label, hint = '', value }) => ({ label: clean(label), hint: clean(hint), value }));
   let matches = items;
   let index = defaultIndex;
@@ -75,6 +76,7 @@ export async function prompt<T>(input: InputStream, output: TerminalOutput, opti
     },
     keys(key) {
       if (key.ctrl && key.base === 'c') {
+        process.off('SIGINT', app.stop);
         app.stop();
         if (!process.emit('SIGINT', 'SIGINT')) process.exit(130);
         return true;
@@ -107,10 +109,13 @@ export async function prompt<T>(input: InputStream, output: TerminalOutput, opti
     },
   });
   input.on('end', app.stop);
+  process.prependOnceListener('SIGINT', app.stop);
   try {
     await app.done();
     return answer;
   } finally {
     input.off('end', app.stop);
+    process.off('SIGINT', app.stop);
+    if (wasRaw) input.setRawMode?.(true);
   }
 }

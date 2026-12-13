@@ -4,6 +4,14 @@ Configure an agent, manage the Straddle plugin, and continue an integration from
 
 Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.2.1`.
 
+## Answer guided prompts
+
+In a searchable menu, type part of a choice or its description to filter the list. Use the Up and Down arrows to move the `>` marker. If **PgDn More** appears, press Page Down to read the rest of the choice before you select it.
+
+Use the Left and Right arrows and Backspace to edit a filter or text answer. After typing or pasting, press Enter separately to submit. Press Esc to cancel the current prompt.
+
+Run `wizard --plain` for numbered choices. Wizard also uses numbered choices on Node.js versions before 24, without the optional `tui` package, in CI, and in terminals smaller than 40 columns by 12 rows. `NO_COLOR` turns off color without changing navigation. To script answers, pipe one line per prompt.
+
 ## Configure sandbox requests
 
 Wizard reads `STRADDLE_API_KEY`, `STRADDLE_ENVIRONMENT`, and `STRADDLE_BASE_URL` from the shell that starts it. It records whether the key is present. Keep the key in your shell or secret manager.

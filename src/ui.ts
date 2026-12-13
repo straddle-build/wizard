@@ -1,14 +1,12 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
+import { discardPending, numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, splash, type Look } from './tui.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
 
 // CI is set to any value but empty, false or 0. Read when called, since tests change the environment.
 const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
-
-type Input = NodeJS.ReadableStream & { isTTY?: boolean; isRaw?: boolean; setRawMode?(raw: boolean): unknown };
-type Output = NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
 
 export class Prompter {
   #input: Input;
@@ -84,7 +82,7 @@ export class Prompter {
   // plain lines in a pipe. A terminal that reports no width (a pty without a window size says 0) gets 80.
   get look(): Look | null {
     const columns = this.#output.columns ?? 0;
-    return this.#output.isTTY && !this.#plain ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
+    return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
   }
 
   get isInteractive(): boolean {
@@ -94,7 +92,7 @@ export class Prompter {
   // The start splash, drawn a line at a time over ~300 ms in a color terminal. A pipe, CI and a dumb terminal get none.
   async splash(): Promise<void> {
     const look = this.look;
-    if (!look || inCI() || process.env.TERM === 'dumb') return;
+    if (!look || this.#plain || inCI() || process.env.TERM === 'dumb') return;
     for (const line of splash(look)) {
       this.say(line);
       if (look.color) await sleep(25);
@@ -115,7 +113,9 @@ export class Prompter {
       if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return null;
       throw error;
     }
-    return (await import('./prompt.ts')).prompt;
+    const { prompt } = await import('./prompt.ts');
+    await discardPending(this.#input);
+    return this.#input.readable ? prompt : null;
   }
 
   async ask(question: string): Promise<string | null> {
@@ -128,7 +128,9 @@ export class Prompter {
   }
 
   async #line(question: string) {
-    this.#output.write(sanitize(question));
+    question = sanitize(question);
+    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question);
+    this.#output.write(question);
     const line = await this.#nextLine();
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
@@ -143,7 +145,7 @@ export class Prompter {
     options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
     for (; ;) {
       const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
-      if (answer === null) return this.isInteractive ? null : pipedEofValue ?? null;
+      if (answer === null) return this.#input.isTTY ? null : pipedEofValue ?? null;
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;
       if (picked) return picked.value;
