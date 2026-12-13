@@ -1,18 +1,106 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { runHome } from '../src/home.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { Numbered, type Action, type View } from '../src/workspace-screen.ts';
+import { CLI, ROOT, guard, writeFiles } from './helpers.ts';
 
 function directory(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'wizard-home-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   return cwd;
 }
+
+async function interactive(cwd: string, args: string[], steps: [RegExp, string][], options: {
+  columns?: number; isolated?: boolean; env?: NodeJS.ProcessEnv; exitCode?: number;
+} = {}) {
+  const tty = `data:text/javascript,${encodeURIComponent(`
+    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+    Object.assign(process.stdout, { isTTY: true, columns: ${options.columns ?? 80}, rows: 24 });
+  `)}`;
+  const isolate = options.isolated ? ['--permission', `--allow-fs-read=${ROOT}`, '--import', guard] : [];
+  const child = spawn(process.execPath, [...isolate, CLI, ...args], {
+    cwd, timeout: 8000,
+    env: { PATH: '', HOME: cwd, TERM: 'xterm-256color', NODE_OPTIONS: `--import=${tty}`, NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1', ...options.env },
+  });
+  let output = '';
+  let current = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    output += chunk;
+    current += chunk;
+    if (steps[0]?.[0].test(stripAnsi(current))) {
+      child.stdin.write(steps.shift()![1]);
+      current = '';
+    }
+  });
+  const [code] = await once(child, 'close');
+  assert.equal(code, options.exitCode ?? 0, output);
+  assert.deepEqual(steps, [], output);
+  return stripAnsi(output);
+}
+
+test('opening Home and typing do not read the directory, start a process, check credentials or access the network', async t => {
+  const cwd = directory(t);
+  writeFiles(cwd, { 'package.json': 'poisoned', '.straddle-wizard/receipt.json': 'broken' });
+  for (const args of [[], ['--plain'], ['--preview']]) {
+    const text = await interactive(cwd, args, [
+      [/No account access[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
+      [/webhook/i, '\x1b'],
+      [/(?:Try "How|0 Exit:)/, '\x1b'],
+    ], { isolated: true, env: { STRADDLE_API_KEY: 'sk_test_secret_12345' } });
+    assert.match(text, /No project selected/);
+    assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
+    assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
+    assert.equal(readFileSync(receiptPath(cwd), 'utf8'), 'broken');
+  }
+});
+
+test('plain and small terminals accept questions and open offline playbooks by number without a project', async t => {
+  for (const args of [[], ['--plain']]) {
+    const cwd = directory(t);
+    const output = await interactive(cwd, args, [
+      [/0 Exit:/, '4'], [/4/, '\r'], [/Choose \[1\]/, '\r'],
+      [/Enter to return:/, '\r'], [/Choose \[1\]/, '\x1b'],
+      [/0 Exit:/, 'How do holds work?'], [/holds work\?/, '\r'],
+      [/Choose \[1\]/, '\r'], [/Ask a follow-up[\s\S]*> /, '\r'], [/0 Exit:/, '\x1b'],
+    ], { columns: args.length ? 80 : 32 });
+    assert.match(output, /1\) Ask about public docs/);
+    assert.match(output, /docs\.straddle\.com\/playbooks\/reconcile-payments/);
+    assert.match(output, /Choose an agent[\s\S]*No local agent is ready[\s\S]*docs\.straddle\.com/);
+    assert.deepEqual(readdirSync(cwd), []);
+  }
+});
+
+test('selecting a project runs integration and returns to the selected project after cancellation', async t => {
+  const cwd = directory(t);
+  const project = directory(t);
+  writeFileSync(join(project, 'package.json'), '{"dependencies":{"next":"15.0.0"}}');
+  const output = await interactive(cwd, ['--plain'], [
+    [/0 Exit:/, '2'], [/2/, '\r'], [/Choose \[1\]/, '\r'],
+    [/Choose \[1\]/, '2'], [/2/, '\r'], [/Current directory:[\s\S]*> /, project], [new RegExp(`${basename(project)}$`), '\r'],
+    [/Choose \[1\]/, '\r'], [/1\) Continue[\s\S]*Choose/, '\x1b'],
+    [/Switch or clear project[\s\S]*0 Exit:/, '\x1b'],
+  ]);
+  assert.ok(output.includes(project));
+  assert.match(output, /Inspect this project\?[\s\S]*Next.js[\s\S]*Switch or clear project/);
+  assert.deepEqual(readdirSync(cwd), []);
+  assert.deepEqual(readdirSync(project), ['package.json']);
+});
+
+test('CI and dumb interactive terminals retain scripted journey prompts', async t => {
+  for (const env of [{ CI: '1' }, { TERM: 'dumb' }]) {
+    const output = await interactive(directory(t), [], [[/1\) Continue[\s\S]*Choose/, '\x03']], { env, exitCode: 130 });
+    assert.doesNotMatch(output, /No project selected|Type a question/);
+  }
+});
 
 type Step = string | { type: string } | ((view: View) => Step);
 

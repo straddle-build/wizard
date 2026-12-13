@@ -89,17 +89,24 @@ export class Workspace extends Prompter {
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
 
-  async home(repo: string) {
-    this.project(repo);
-    const pick = await this.show(this.page({
-      kind: 'home', title: 'Straddle Wizard', items: [
-        { label: 'Build an integration', hint: `Review ${clean(basename(repo))} and configure payments.` },
-        { label: 'Exit', hint: 'Return to your terminal.' },
-      ]
-    }));
-    if (pick.kind !== 'choose' || pick.index !== 0) return false;
-    this.screen.show(this.page({ kind: 'busy', title: 'Reading your project…', lines: [clean(repo)] }), () => this.release());
-    return true;
+  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[]) => Promise<void>) {
+    const { runHome } = await import('./home.ts');
+    return runHome({
+      cwd: opts.repo, env: opts.env, run,
+      show: view => this.show(this.page(view)),
+      ask: async (question, client) => {
+        const { runAsk } = await import('./ask.ts');
+        let answer = '';
+        const code = await runAsk({
+          question, client, env: opts.env, bundlePath: opts.bundlePath,
+          write: chunk => { answer += chunk; },
+          confirmDownload: async () => await this.choose('Download the Straddle skills?', [
+            { label: 'Download', value: true }, { label: 'Skip download', value: false },
+          ], 1) ?? false,
+        });
+        return code === 130 ? null : answer;
+      },
+    });
   }
 
   project(repo: string) {
@@ -398,18 +405,15 @@ export class Workspace extends Prompter {
   }
 }
 
-export async function preview(opts: JourneyOptions, workspace: Workspace, entry: 'home' | 'project'): Promise<number> {
+export async function preview(opts: JourneyOptions, workspace: Workspace): Promise<number> {
   let reopen: string | undefined;
-  while (entry === 'project' || reopen || await workspace.home(opts.repo)) {
-    entry = 'home';
+  for (; ;) {
     const code = await start('integration', reopen ? { ...opts, repo: reopen, explicitDir: true } : opts);
-    reopen = undefined;
-    if (code === 130 && !workspace.checked) continue;
+    if (code === 130 && !workspace.checked) return code;
     const interrupt = () => { workspace.release(); process.exit(code); };
     process.prependOnceListener('SIGINT', interrupt);
     reopen = await workspace.result(code);
     process.off('SIGINT', interrupt);
     if (!reopen) return code;
   }
-  return 0;
 }

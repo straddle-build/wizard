@@ -31,7 +31,7 @@ export function writeFiles(root: string, files: Record<string, string>): void {
   }
 }
 
-const guard = `data:text/javascript,${encodeURIComponent(`
+export const guard = `data:text/javascript,${encodeURIComponent(`
   import childProcess from 'node:child_process';
   import { subscribe } from 'node:diagnostics_channel';
   import fs from 'node:fs';

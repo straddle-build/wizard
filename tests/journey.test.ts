@@ -97,7 +97,7 @@ test('cancel on the first screen stops before anything is saved', async () => {
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
-test('bare Wizard and integration open Home and project review respectively, or numbered choices without TUI support', async () => {
+test('integration and flags-only starts go straight to project review without opening Home', async () => {
   let rich = Number.parseInt(process.versions.node) >= 24;
   try {
     import.meta.resolve('tui');
@@ -109,8 +109,8 @@ test('bare Wizard and integration open Home and project review respectively, or 
     Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
     Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
   `;
-  for (const args of [[], ['integration']]) {
-    const repo = nextRepo();
+  const repo = nextRepo();
+  for (const args of [['integration'], ['--dir', repo], ['--client', 'claude']]) {
     const child = spawn(process.execPath, [
       `--import=data:text/javascript,${encodeURIComponent(terminal)}`, join(ROOT, 'src', 'cli.ts'), ...args,
     ], {
@@ -118,7 +118,7 @@ test('bare Wizard and integration open Home and project review respectively, or 
       env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
     });
     const screens = rich
-      ? [...(args.length ? [] : ['Build an integration']), 'Review your project', 'Sandbox API key']
+      ? ['Review your project', 'Sandbox API key']
       : ['Choose [1]'];
     let stdout = '';
     let stderr = '';
@@ -134,7 +134,7 @@ test('bare Wizard and integration open Home and project review respectively, or 
     assert.equal(code, 130, stdout + stderr);
     assert.deepEqual(screens, [], stdout);
     if (!rich) assert.match(stripAnsi(stdout), /1\) Continue/);
-    if (args.length || !rich) assert.doesNotMatch(stripAnsi(stdout), /Build an integration/);
+    assert.doesNotMatch(stripAnsi(stdout), /Build an integration|No project selected/);
     assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
   }
 });
