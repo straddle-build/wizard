@@ -2,12 +2,14 @@
 // This is simulated-adapter evidence. Native client proof is recorded separately.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { appendEvents } from '../src/events.ts';
@@ -93,6 +95,78 @@ test('cancel on the first screen stops before anything is saved', async () => {
   assert.match(r.stdout, /Program\s+Setup → Plan → Integrate → Test → Go Live\n/);
   assert.match(r.stdout, /Cancelled\. I haven't saved or changed anything\./);
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('bare Wizard and integration open Home and project review respectively, or numbered choices without TUI support', async () => {
+  let rich = Number.parseInt(process.versions.node) >= 24;
+  try {
+    import.meta.resolve('tui');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    rich = false;
+  }
+  const terminal = `
+    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
+  `;
+  for (const args of [[], ['integration']]) {
+    const repo = nextRepo();
+    const child = spawn(process.execPath, [
+      `--import=data:text/javascript,${encodeURIComponent(terminal)}`, join(ROOT, 'src', 'cli.ts'), ...args,
+    ], {
+      cwd: repo, timeout: 5000,
+      env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
+    });
+    const screens = rich
+      ? [...(args.length ? [] : ['Build an integration']), 'Review your project', 'Sandbox API key']
+      : ['Choose [1]'];
+    let stdout = '';
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      if (screens[0] && stripAnsi(stdout).includes(screens[0])) {
+        screens.shift();
+        child.stdin.write(screens.length ? '\r' : '\x03');
+      }
+    });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 130, stdout + stderr);
+    assert.deepEqual(screens, [], stdout);
+    if (!rich) assert.match(stripAnsi(stdout), /1\) Continue/);
+    if (args.length || !rich) assert.doesNotMatch(stripAnsi(stdout), /Build an integration/);
+    assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  }
+});
+
+test('--plain preserves piped corrections and stops before launching the agent on EOF', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': {
+      steps: ['05-report'],
+      writes: [{ path: 'straddle-audit-report.md', content: '# Straddle audit\n\nStatus: clean\n' }],
+      text: handoff('straddle-audit', 'clean'),
+    },
+  });
+
+  // Retry, change the framework, accept the corrected context, then close stdin at Start.
+  const stopped = await runWizard(['audit', '--plain', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo, claude, input: ['invalid', '2', '2', '  Remix  ', ''],
+  });
+  assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+  assert.match(stopped.stdout, /1\) Start\b/);
+  const receipt = readReceipt(repo);
+  assert.deepEqual(receipt.context.framework, { value: 'Remix', source: 'developer' });
+  assert.equal(receipt.state, 'ready');
+  assert.equal(launches(claude).length, 0);
+
+  const resumed = await runWizard(['resume', '--plain'], { cwd: repo, claude, input: ['1', ''] });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.match(resumed.stdout, /✓ Audit/);
+  assert.doesNotMatch(resumed.stdout, /Open the session log/);
+  assert.equal(launches(claude).length, 1);
+  assert.equal(readReceipt(repo).state, 'completed');
 });
 
 test('privacy screen shows the source boundary before any agent work', async () => {
@@ -1418,6 +1492,68 @@ for (const kind of ['setup', 'plan', 'connected'] as const) {
     }
   });
 }
+
+test('Workbench View full report renders Setup report tables within narrow and wide panel widths', async (t) => {
+  const { formatBody } = await import('../src/workspace-screen.ts');
+  const { cells } = await import('../src/tui.ts');
+  const repo = nextRepo();
+  const { env } = fakeClients('✓ Logged in as dev@example.com');
+  const setupTable = [
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Agent client | Claude Code in a local checkout | Client installation is available |',
+    '| Sandbox key | Missing \x1b]0;unsafe\x07STRADDLE_API_KEY | Checked shell environment |',
+  ].join('\n');
+  let reportPage: import('../src/workspace-screen.ts').Page | undefined;
+  const workspace = new Workspace({
+    release() { },
+    show(page, send) {
+      if (page.kind === 'handoff') {
+        writeFiles(repo, { 'straddle-setup.md': setupTable });
+        send({ kind: 'choose', index: 1 });
+      } else if (page.kind === 'result') {
+        const viewIdx = page.items.findIndex((i) => i.label === 'View full report');
+        assert.ok(viewIdx > 0, 'result screen should offer View full report');
+        send({ kind: 'choose', index: reportPage ? 0 : viewIdx });
+      } else if (page.kind === 'info' && page.title === 'Run report') {
+        reportPage = page;
+        send({ kind: 'back' });
+      } else {
+        send({ kind: 'choose', index: 0 });
+      }
+    },
+  });
+  t.mock.method(workspace, 'configure', async () => {
+    workspace.sandbox = { kind: 'setup' };
+    return {
+      client: 'codex', mode: 'manual', env,
+      choices: { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' },
+    };
+  });
+  const code = await start('integration', { repo, env, workspace, io: workspace, bundlePath: SKILLS_SOURCE, exclude: [], offerLog: false });
+  await workspace.result(code);
+  assert.ok(reportPage, 'expected Run report page');
+  const widths: number[] = [];
+  for (const width of [68, 41]) {
+    const rendered = formatBody(reportPage.blocks ?? reportPage.lines, width);
+    const top = rendered.find((row) => row.includes('┌'));
+    assert.ok(top, `missing table border at width ${width}`);
+    assert.match(top, /┌[─┬]+┐/);
+    for (const row of rendered) {
+      if (/[┌├└│]/.test(row)) assert.ok(cells(row) <= width, `row exceeded ${width} cols: ${row}`);
+    }
+    widths.push(cells(top));
+    const joined = rendered.join('\n');
+    assert.match(joined, /Setup report \(straddle-setup\.md\)/);
+    assert.match(joined, /Claude/);
+    assert.doesNotMatch(joined, /unsafe/);
+  }
+  assert.ok(widths[0]! > widths[1]!, `expected wider layout at 68 (${widths[0]}) than 41 (${widths[1]})`);
+});
 
 test('Manual without a Sandbox configuration: status pastes what the run and resume hand off, from Plan, and nothing when the next step is blocked', async () => {
   const repo = nextRepo();

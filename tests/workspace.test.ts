@@ -3,10 +3,11 @@ import { homedir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
+import { Workspace } from '../src/preview.ts';
 import { cliStore } from '../src/sandbox.ts';
+import { cells } from '../src/tui.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
 import { Numbered, type Action } from '../src/workspace-screen.ts';
-
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
   draft.highlights.notificationPath = 1;
@@ -70,4 +71,60 @@ test('numbered input isolates paste, returns on Esc and restores raw mode on Ctr
   input.emit('data', '\x03');
   assert.equal(interrupted, true);
   assert.equal(input.isRaw, false);
+});
+
+test('Numbered report screens and section workspaces lay out Markdown tables within terminal width and sanitize escapes', (t) => {
+  const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const origIn = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+  const origCols = Object.getOwnPropertyDescriptor(process.stdout, 'columns');
+  const origTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process, 'stdin', { configurable: true, value: input });
+  Object.defineProperty(process.stdout, 'columns', { configurable: true, value: 50 });
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  const screen = new Numbered();
+  t.after(() => {
+    screen.release();
+    Object.defineProperty(process, 'stdin', origIn);
+    if (origCols) Object.defineProperty(process.stdout, 'columns', origCols);
+    else delete (process.stdout as { columns?: number }).columns;
+    if (origTty) Object.defineProperty(process.stdout, 'isTTY', origTty);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  });
+  let out = '';
+  t.mock.method(process.stdout, 'write', (chunk: string | Uint8Array) => { out += String(chunk); return true; });
+  const reportMd = [
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Sandbox key | Missing \x1b]0;unsafe\x07\x1b[31mSTRADDLE_API_KEY\x1b[0m | Checked shell environment |',
+    '',
+    '- [ ] Configure Sandbox credentials',
+  ].join('\n');
+
+  screen.show({
+    kind: 'info', title: 'Run report', project: 'shop', stack: '', lines: [],
+    blocks: ['Setup report (straddle-setup.md)', { markdown: reportMd }],
+    items: [], index: 0,
+  }, () => { });
+  screen.release();
+  for (const row of out.split('\n')) {
+    if (row.includes('┌') || row.includes('┐')) assert.match(row, /┌[─┬]+┐/);
+    if (row.includes('└') || row.includes('┘')) assert.match(row, /└[─┴]+┘/);
+    if (/[┌├└│]/.test(row)) assert.ok(cells(row) <= 50, `table exceeded 50 columns: ${row}`);
+  }
+  assert.match(out, /☐ Configure Sandbox credentials/);
+  assert.doesNotMatch(out, /unsafe|\x1b\]0;/);
+
+  out = '';
+  const sectionWorkspace = new Workspace({ show() { }, release() { } }, 'Audit');
+  sectionWorkspace.say('Audit report (straddle-audit-report.md)');
+  sectionWorkspace.sayMarkdown(reportMd);
+  sectionWorkspace.release();
+  for (const row of out.split('\n')) {
+    if (row.includes('┌') || row.includes('┐')) assert.match(row, /┌[─┬]+┐/);
+    if (row.includes('└') || row.includes('┘')) assert.match(row, /└[─┴]+┘/);
+    if (/[┌├└│]/.test(row)) assert.ok(cells(row) <= 50, `section table exceeded 50 columns: ${row}`);
+  }
+  assert.match(out, /Audit report \(straddle-audit-report\.md\)/);
+  assert.match(out, /☐ Configure Sandbox credentials/);
+  assert.doesNotMatch(out, /unsafe|\x1b\]0;/);
 });

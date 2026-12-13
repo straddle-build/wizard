@@ -21,9 +21,9 @@ class CheckPrompter extends Prompter {
   }
 }
 
-const { bundlePath, client, label }: { bundlePath?: string; client: ClientName; label: string } = workerData;
+const { bundlePath, client, label, yes }: { bundlePath?: string; client: ClientName; label: string; yes?: boolean } = workerData;
 const io = new CheckPrompter(process.stdin, process.stderr);
-const result = await prepareBundle(io, { env: process.env, override: bundlePath }, false);
+const result = await prepareBundle(io, { env: process.env, override: bundlePath }, Boolean(yes));
 if (result?.ok) {
   parentPort!.postMessage({ kind: 'checking', title: `Checking ${label}…` } satisfies CheckMessage);
   const state = inspectClient(client, process.env, result.bundle);

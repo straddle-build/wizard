@@ -13,6 +13,7 @@ import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { REVIEW_SKILL } from './programs.ts';
 import { WIZARD_DIR } from './receipt.ts';
+import { spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
 // The payment review (skills wizard-program.md, "Payment review"). The skill and its session-state script come from
 // the plugin bundle; a bundle without the skill keeps the program as it was.
@@ -1032,7 +1033,9 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
   const { promise, resolve } = Promise.withResolvers<ReviewProcessExit>();
   let child: ChildProcess;
   try {
-    child = spawn(bin, command.args, { cwd, env, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+    child = capture
+      ? spawn(bin, command.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawnInteractive(bin, command.args, cwd, env);
   } catch (error) {
     return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelled: false, stdout: '', stderr: '' });
   }

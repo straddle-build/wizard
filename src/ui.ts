@@ -1,17 +1,17 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
-import { splash, type Look } from './tui.ts';
+import { numberedLine, type Input, type Output } from './terminal.ts';
+import { markdown, sanitize, splash, type Look } from './tui.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
 
 // CI is set to any value but empty, false or 0. Read when called, since tests change the environment.
 const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
 
-// Numbered menus over plain lines. Cooked terminal mode keeps line editing and Ctrl-C with the terminal, and
-// the same code reads scripted answers from a pipe.
 export class Prompter {
-  #input: NodeJS.ReadableStream & { isTTY?: boolean };
-  #output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number };
+  #input: Input;
+  #output: Output;
+  #plain: boolean;
   #color: boolean;
   #lines: string[] = [];
   #waiting: ((line: string | null) => void) | null = null;
@@ -19,12 +19,12 @@ export class Prompter {
   #ended = false;
   #listening = false;
 
-  constructor(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number }) {
+  constructor(input: Input, output: Output, plain = false) {
     this.#input = input;
     this.#output = output;
+    this.#plain = plain;
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
-    this.#color = Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
-    if (!input.isTTY) this.#listen();
+    this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
   }
 
   // A full-screen view or a native agent may own the terminal before the first line prompt.
@@ -79,9 +79,13 @@ export class Prompter {
 
   // The boxed screens, sized to the terminal and capped at 100 columns (the CLI's default card width), or null for
   // plain lines in a pipe. A terminal that reports no width (a pty without a window size says 0) gets 80.
-  get look(): Look | null {
+  get reportLook(): Look | null {
     const columns = this.#output.columns ?? 0;
     return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
+  }
+
+  get look(): Look | null {
+    return this.reportLook;
   }
 
   get isInteractive(): boolean {
@@ -91,7 +95,7 @@ export class Prompter {
   // The start splash, drawn a line at a time over ~300 ms in a color terminal. A pipe, CI and a dumb terminal get none.
   async splash(): Promise<void> {
     const look = this.look;
-    if (!look || inCI() || process.env.TERM === 'dumb') return;
+    if (!look || this.#plain || inCI() || process.env.TERM === 'dumb') return;
     for (const line of splash(look)) {
       this.say(line);
       if (look.color) await sleep(25);
@@ -103,7 +107,32 @@ export class Prompter {
     this.#output.write(line + '\n');
   }
 
+  sayMarkdown(text: string): void {
+    const look = this.reportLook;
+    if (!look) return;
+    const indent = look.width >= 6 ? '  ' : '';
+    this.say(markdown({ ...look, width: Math.max(1, look.width - indent.length) }, text).replace(/^(?=.)/gm, indent));
+  }
+
+  get display() {
+    if (this.#plain || !this.isInteractive || !this.#input.setRawMode || inCI() || process.env.TERM === 'dumb') return 'lines';
+    if ((this.#output.columns ?? 0) < 40 || (this.#output.rows ?? 0) < 12 || Number.parseInt(process.versions.node) < 24) return 'numbered';
+    try {
+      import.meta.resolve('tui');
+      return 'tui';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return 'numbered';
+      throw error;
+    }
+  }
+
   async ask(question: string): Promise<string | null> {
+    return this.#line(question);
+  }
+
+  async #line(question: string) {
+    question = sanitize(question);
+    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question);
     this.#output.write(question);
     const line = await this.#nextLine();
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
@@ -112,12 +141,12 @@ export class Prompter {
 
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
   async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T): Promise<T | null> {
-    this.say(this.bold(question));
+    this.say(this.bold(sanitize(question)));
     const width = Math.max(...options.map((o) => o.label.length));
-    options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? o.label.padEnd(width) + '  ' + this.dim(o.hint) : o.label}`));
+    options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
     for (; ;) {
-      const answer = await this.ask(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
-      if (answer === null) return this.isInteractive ? null : pipedEofValue ?? null;
+      const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
+      if (answer === null) return this.#input.isTTY ? null : pipedEofValue ?? null;
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;
       if (picked) return picked.value;

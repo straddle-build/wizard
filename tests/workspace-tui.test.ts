@@ -1,0 +1,391 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test, type TestContext } from 'node:test';
+import { IntegrationDraft } from '../src/integration-draft.ts';
+import { Workspace } from '../src/preview.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import type { Action, Page, View } from '../src/workspace-screen.ts';
+
+const rich = { skip: Number.parseInt(process.versions.node) < 24, timeout: 3000 };
+try {
+  import.meta.resolve('tui');
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
+  rich.skip = true;
+}
+
+async function terminal(t: TestContext, view: View) {
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 40, rows: 12 });
+  let bytes = '';
+  output.on('data', chunk => { bytes += chunk; });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  const terminal = new Terminal(input, output);
+  t.after(() => { terminal.release(); process.env = env; });
+  const actions: Action[] = [];
+  const page: Page = { project: 'shop', stack: '', items: [], lines: [], index: 0, ...view };
+  const app = terminal.show(page, action => actions.push(action));
+  const resize = (columns: number, rows: number) => {
+    Object.assign(output, { columns, rows });
+    output.emit('resize');
+    app.settle();
+    assert.equal(app.screen().length, rows);
+  };
+  return { input, output, terminal, app, actions, resize, screen: () => app.screen().join('\n'), written: () => bytes };
+}
+
+test('typing a hint narrows duplicate labels and arrows keep the original choice across resize', rich, async t => {
+  const { input, actions, screen, resize, written } = await terminal(t, {
+    kind: 'menu', section: 'Audit', title: 'Where should the report go?', items: [
+      { label: 'Skip' },
+      { label: 'Save', hint: 'Update test' },
+      { label: 'Save', hint: 'Update \x1b]0;unsafe\x07billing' },
+    ],
+  });
+  assert.match(screen(), /[Ff]ilter/);
+  input.write('UPDATE');
+  input.write('\x1b[B');
+  assert.doesNotMatch(screen(), /Skip/);
+  assert.match(screen(), /Update billing/);
+  resize(120, 36);
+  assert.match(screen(), /Straddle Wizard +\/ +Audit/);
+  assert.match(screen(), /> Save/);
+  assert.match(screen(), /Update billing/);
+  assert.doesNotMatch(screen(), /Integration draft|Review project/);
+  assert.doesNotMatch(written(), /unsafe|\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
+});
+
+test('an empty search cannot select a hidden option and Backspace removes a whole grapheme', rich, async t => {
+  const { input, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Choose a project', items: [{ label: 'Shop' }, { label: '東京' }],
+  });
+  input.write('東京e\u0301');
+  assert.match(screen(), /No matches/);
+  input.write('\r');
+  assert.deepEqual(actions, []);
+  input.write('\x7f');
+  assert.match(screen(), /> 東京/);
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('a draft filter keeps shortcuts as text until Escape, without changing the saved answer', rich, async t => {
+  const draft = new IntegrationDraft({ sdk: 'Python' });
+  const { app, actions, screen } = await terminal(t, {
+    kind: 'edit', field: 2, editable: true, summary: draft.summary(),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript', new Set()),
+  });
+  assert.match(screen(), /\/ Filter/);
+  app.type('/s1?');
+  assert.match(screen(), /No matches/);
+  app.press('escape');
+  assert.match(screen(), /> Python\s+In draft/);
+  assert.deepEqual(actions, []);
+  app.type('/typescript');
+  assert.match(screen(), /> TypeScript/);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('only a fresh Enter on the new screen can approve the next action', rich, async t => {
+  const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Continue?', items: [{ label: 'Continue' }],
+  });
+  input.write('\x1b[13;1:2u');
+  input.write('\r\r');
+  input.write('\x1b[20');
+  input.write('0~\r\r\x1b[20');
+  input.write('1~');
+  app.press('shift+enter');
+  assert.equal(actions.length, 0);
+  input.write('\r');
+  input.write('\r');
+  ui.show({
+    kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0,
+    items: [{ label: 'Start' }, { label: 'Stop' }],
+  }, action => actions.push(action));
+  input.write('\r');
+  while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+  input.write('\x1b[B');
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }, { kind: 'choose', index: 1 }]);
+  ui.release();
+  assert.equal(input.listenerCount('data'), 0);
+  assert.equal(output.listenerCount('resize'), 0);
+  assert.equal(input.isRaw, false);
+  assert.equal(input.isPaused(), true);
+});
+
+test('a masked Sandbox paste never becomes a search and Ctrl+C returns the terminal before interrupting', rich, async t => {
+  const { input, output, actions, screen, written } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', keyIndex: 0, items: [
+      { label: 'Enter a key', hint: 'Check before saving.' },
+      { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  });
+  input.write('/fixture');
+  input.write('\x1b[B');
+  input.write('\x1b[200~fixture-key\x1b[201~');
+  assert.match(screen(), /••••••••/);
+  assert.doesNotMatch(screen(), /filter/i);
+  assert.doesNotMatch(written(), /fixture/);
+  let interrupted = false;
+  process.once('SIGINT', () => {
+    interrupted = true;
+    assert.equal(input.isRaw, false);
+    assert.equal(input.listenerCount('data'), 0);
+    assert.equal(output.listenerCount('resize'), 0);
+    assert.match(written(), /\x1b\[\?1049l/);
+  });
+  input.write('\x03');
+  assert.equal(interrupted, true);
+  assert.deepEqual(actions, []);
+});
+
+test('no-color Home keeps the keyboard menu under a readable Wizard title', rich, async t => {
+  const { app, actions, screen, resize } = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', items: [{ label: 'Build an integration' }, { label: 'Exit' }],
+  });
+  resize(120, 36);
+  assert.match(screen(), /Straddle Wizard/);
+  assert.match(screen(), /> Build an integration/);
+  app.press('down');
+  resize(36, 8);
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  resize(40, 12);
+  assert.match(screen(), /> Exit/);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('shrinking below the minimum freezes a filtered preview without losing its selection', rich, async t => {
+  const { app, resize, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Which app?', items: [{ label: 'Other' }, { label: 'Shop east' }, { label: 'Shop west' }],
+  });
+  app.type('shop');
+  app.press('down');
+  resize(36, 8);
+  app.press('up');
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  resize(40, 12);
+  assert.match(screen(), /Filter: shop/);
+  assert.match(screen(), /> Shop west/);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
+});
+
+test('editing text deletes whole graphemes and pasted line breaks never submit', rich, async t => {
+  const { input, actions } = await terminal(t, { kind: 'input', title: 'Which framework?' });
+  input.write('\x1b[200~  東京e\u0301\rBeta\x1b[201~');
+  input.write('\x1b[D'.repeat(5));
+  input.write('\x7f');
+  input.write('都');
+  assert.deepEqual(actions, []);
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'input', value: '東京都 Beta' }]);
+});
+
+test('a wider approval starts at the beginning and requires the full title, option and hint', rich, async t => {
+  const { app, actions, resize, screen } = await terminal(t, {
+    kind: 'menu', section: 'MCP', title: `Apply to /${'checkout/'.repeat(65)}target.json?`,
+    items: [
+      { label: `Replace /${'東京/'.repeat(90)}billing.toml`, hint: `Overwrite /${'config/'.repeat(70)}report.txt` },
+      { label: 'Cancel' },
+    ],
+  });
+  assert.match(screen(), /PgDn More/);
+  app.press('enter');
+  app.press('pagedown');
+  assert.doesNotMatch(screen(), /Apply to/);
+  resize(60, 12);
+  assert.match(screen(), /Apply to/);
+  let seen = '';
+  for (let i = 0; i < 12; i++) {
+    seen += screen().split('\n').slice(1, -3).join('').replaceAll(' ', '');
+    if (!screen().includes('PgDn More')) break;
+    app.press('enter');
+    assert.deepEqual(actions, []);
+    app.press('pagedown');
+  }
+  assert.equal(seen, `Applyto/${'checkout/'.repeat(65)}target.json?Replace/${'東京/'.repeat(90)}billing.tomlOverwrite/${'config/'.repeat(70)}report.txt`);
+  app.press('pageup');
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  app.press('pagedown');
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('the filtered option stays visible above long context and Enter returns from details without choosing', rich, async t => {
+  const { app, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Set up servers?', lines: [...Array(19).fill('Server details'), 'Command target'],
+    items: [{ label: 'Skip' }, { label: 'Set up', hint: 'Update the VS Code configuration.' }],
+  });
+  app.type('vs code');
+  assert.match(screen(), /Update the VS Code configuration\./);
+  app.press('tab');
+  app.press('end');
+  assert.match(screen(), /Command target/);
+  app.press('enter');
+  assert.deepEqual(actions, []);
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('an MCP file path wraps above both actions without forced paging', rich, async t => {
+  const path = '/tmp/wizard-demo-abf1eb9q/Code/User/mcp.json';
+  const { app, actions, screen, resize } = await terminal(t, {
+    kind: 'menu', title: `Apply these changes to ${path}?`, section: 'MCP',
+    lines: Array(25).fill('Register the Straddle API MCP and Docs MCP in VS Code:'),
+    items: [{ label: 'Apply them' }, { label: 'Cancel' }],
+  });
+  for (const [cols, rows] of [[40, 12], [80, 24]] as const) {
+    resize(cols, rows);
+    assert.ok(screen().replaceAll(/\s/g, '').includes(`${path}?`));
+    assert.match(screen(), /> Apply them/);
+    assert.match(screen(), /Cancel/);
+    assert.match(screen(), /Tab Scroll/);
+  }
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('widening past scrollable details returns focus to choices and text input', rich, async t => {
+  const menu = await terminal(t, {
+    kind: 'menu', title: 'Set up servers?',
+    lines: Array.from({ length: 8 }, (_, i) => `Detail line ${i + 1}`),
+    items: [{ label: 'Apply' }, { label: 'Cancel' }],
+  });
+  menu.app.press('tab');
+  assert.match(menu.screen(), /Back to choices/);
+  menu.resize(120, 36);
+  assert.doesNotMatch(menu.screen(), /Back to choices/);
+  menu.app.press('down');
+  menu.app.press('enter');
+  assert.deepEqual(menu.actions, [{ kind: 'choose', index: 1 }]);
+
+  const input = await terminal(t, {
+    kind: 'input', title: 'Which framework?',
+    lines: Array.from({ length: 10 }, (_, i) => `Context ${i + 1}`),
+  });
+  input.app.press('tab');
+  assert.match(input.screen(), /Back to input/);
+  input.resize(120, 36);
+  assert.doesNotMatch(input.screen(), /Back to input/);
+  input.app.type('Remix');
+  input.app.press('enter');
+  assert.deepEqual(input.actions, [{ kind: 'input', value: 'Remix' }]);
+});
+
+test('View full report lays out Markdown tables at panel width across wide and narrow resizes', rich, async t => {
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const repo = mkdtempSync(join(tmpdir(), 'wizard-report-panel-'));
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.state = 'blocked';
+  receipt.stateReason = 'Setup blocked.';
+  saveReceipt(receipt);
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 36 });
+  let bytes = '';
+  output.on('data', chunk => { bytes += chunk; });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  const ui = new Terminal(input, output);
+  let app: ReturnType<typeof ui.show> | undefined;
+  const workspace = new Workspace({
+    release: () => ui.release(),
+    show(page, send) { app = ui.show(page, send); },
+  });
+  t.after(() => {
+    workspace.release();
+    process.env = env;
+    rmSync(repo, { recursive: true, force: true });
+  });
+  workspace.project(repo);
+  workspace.say('Setup report (straddle-setup.md)');
+  workspace.sayMarkdown([
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '## Checks',
+    '',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Agent client | Claude Code in a local checkout | Client installation is available |',
+    '| Docs MCP | Configured for this project | Local settings are present |',
+    '| Sandbox key | Missing \x1b]0;unsafe\x07\x1b[31mSTRADDLE_API_KEY\x1b[0m | Checked shell environment (not .env) |',
+    '',
+    '## Next actions',
+    '',
+    '- [ ] Check the Sandbox key before continuing.',
+  ].join('\n'));
+  const waitFor = async (pattern: RegExp) => {
+    while (!app || !pattern.test(app.screen().join('\n'))) await once(output, 'data', { signal: t.signal });
+  };
+  const done = workspace.result(1);
+  await waitFor(/View full report/);
+  app!.press('down');
+  app!.press('enter');
+  await waitFor(/Run report/);
+  const borderWidths: number[] = [];
+  for (const [cols, rows] of [[120, 36], [80, 24], [40, 12], [120, 36]] as const) {
+    Object.assign(output, { columns: cols, rows });
+    output.emit('resize');
+    app!.settle();
+    assert.equal(app!.screen().length, rows);
+    const seen: string[] = [];
+    app!.press('home');
+    app!.settle();
+    for (let i = 0; i < 30; i++) {
+      const frame = app!.screen();
+      seen.push(...frame);
+      const before = frame.join('\n');
+      app!.press('pagedown');
+      app!.settle();
+      if (app!.screen().join('\n') === before) break;
+    }
+    let topBorder = 0;
+    for (const row of seen) {
+      if (row.includes('┌') || row.includes('┐')) {
+        const match = /┌[─┬]+┐/.exec(row);
+        assert.ok(match, `${cols}x${rows}: broken top border: ${row}`);
+        topBorder = Math.max(topBorder, match[0].length);
+      }
+      if (row.includes('├') || row.includes('┤')) assert.match(row, /├[─┼]+┤/, `${cols}x${rows}: broken divider: ${row}`);
+      if (row.includes('└') || row.includes('┘')) assert.match(row, /└[─┴]+┘/, `${cols}x${rows}: broken bottom border: ${row}`);
+    }
+    assert.ok(topBorder > 0, `${cols}x${rows}: missing table border`);
+    borderWidths.push(topBorder);
+    const text = seen.join('\n');
+    assert.match(text, /Setup report \(straddle-setup\.md\)/);
+    assert.match(text, /Claude/);
+    assert.match(text, /STRADDLE_/);
+    assert.match(text, /☐ Check the Sandbox key/);
+    assert.doesNotMatch(text, /unsafe/);
+  }
+  assert.ok(borderWidths[0]! > borderWidths[2]!, `expected wider 120x36 table (${borderWidths[0]}) than 40x12 (${borderWidths[2]})`);
+  assert.equal(borderWidths[3], borderWidths[0], 'resizing back to 120x36 should restore table width');
+  assert.doesNotMatch(bytes, /unsafe|\x1b\]0;/);
+  app!.press('escape');
+  await waitFor(/Exit to terminal/);
+  app!.press('enter');
+  await done;
+});

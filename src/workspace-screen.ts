@@ -1,14 +1,18 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { type Item } from './integration-draft.ts';
-import { sanitize, splash } from './tui.ts';
+import { markdown, sanitize, splash } from './tui.ts';
+
+export type BodyLine = string | { readonly markdown: string };
 
 export interface Page {
   kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
   title: string;
+  section?: string;
   project: string;
   stack: string;
   lines: string[];
+  blocks?: readonly BodyLine[];
   items: Item[];
   index: number;
   selected?: number;
@@ -31,6 +35,28 @@ export function clean(value: string): string {
   return sanitize(value).replaceAll('\n', ' ');
 }
 
+export function formatBody(
+  blocks: readonly BodyLine[],
+  width: number,
+  wrapLine?: (line: string, width: number) => string[],
+): string[] {
+  const room = Math.max(1, width);
+  const indent = room >= 6 ? '  ' : '';
+  const inner = Math.max(1, room - indent.length);
+  const out: string[] = [];
+  for (const block of blocks) {
+    if (typeof block === 'string') {
+      if (!block) out.push('');
+      else if (wrapLine) out.push(...wrapLine(clean(block), room));
+      else out.push(sanitize(block));
+    } else {
+      const rendered = markdown({ width: inner, color: false }, block.markdown);
+      for (const line of rendered.split('\n')) out.push(line ? indent + line : '');
+    }
+  }
+  return out;
+}
+
 // Use readline for numbered input without the optional SDK. A paste can fill a text
 // field, but must never supply an answer to a menu, another prompt or a running child.
 export class Numbered implements Screen {
@@ -51,7 +77,8 @@ export class Numbered implements Screen {
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }
-    page.lines.forEach(say);
+    const columns = stdout.columns ?? 0;
+    formatBody(page.blocks ?? page.lines, Math.min(columns > 0 ? columns : 80, 100)).forEach(say);
     page.items.forEach((item, index) => {
       say(`  ${index + 1}) ${item.label}${item.tag ? ` (${item.tag})` : ''}${page.selected === index ? ' [in draft]' : ''}`);
       if (item.hint && (!short || page.kind !== 'edit')) say(`     ${item.hint}`);
