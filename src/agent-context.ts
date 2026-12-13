@@ -1,6 +1,10 @@
+import { lstatSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
+import { DEFAULT_AUDIT_SKILL } from './audit.ts';
+import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
 import { CLIENT_NAMES, MCP_CLIENT_NAMES } from './clients.ts';
-import { ADD_PLAN, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS } from './programs.ts';
+import { ADD_PLAN, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 type Argv = readonly ['wizard', ...string[]];
@@ -208,7 +212,54 @@ function toolActions() {
   ];
 }
 
-export function buildAgentContext() {
+export function inspectAgentBundle(env: NodeJS.ProcessEnv, override = env.STRADDLE_WIZARD_BUNDLE): Bundle | undefined {
+  try {
+    if (override) {
+      const check = loadLocalBundle(override);
+      return check.ok ? check.bundle : undefined;
+    }
+    const dir = releaseDir(env);
+    if (!isAbsolute(dir) || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    const record = join(dirname(dir), 'release.json');
+    if (!lstatSync(record, { throwIfNoEntry: false })?.isFile()) return;
+    const check = inspectCachedRelease(env);
+    return check.ok ? check.bundle : undefined;
+  } catch (error) {
+    // The cache can disappear or become unreadable during a lock-free inspection.
+    if (error instanceof Error && 'code' in error) return;
+    throw error;
+  }
+}
+
+const paymentReviewFlags = [...projectFlags, '--client', '--base', '--yes', '--plain'];
+
+function bundleCapabilities(bundle?: Bundle) {
+  const areas = new Map<string, string>();
+  const auditAreas = Array.from(bundle?.auditAreas ?? [], ([area, skill]) => {
+    areas.set(skill, area);
+    return {
+      area, skill, argv: ['wizard', 'audit', area],
+      flags: skill === REVIEW_SKILL ? paymentReviewFlags : skill === DEFAULT_AUDIT_SKILL ? [...journeyFlags, '--fix'] : journeyFlags,
+    };
+  });
+  const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name)).map(([name, info]) => {
+    const route = name === REVIEW_SKILL ? 'review' : isKnownSkill(name) ? name.slice('straddle-'.length) : 'unknown';
+    return {
+      name, route, audit_area: areas.get(name) ?? 'unknown',
+      version: /^\d+\.\d+\.\d+$/.test(info.version) ? info.version : 'unknown',
+      // Report the presence of descriptions, not arbitrary text from a local file.
+      description: info.description.trim() ? 'available' : 'unknown',
+      argv: name === 'list' || name === 'run' ? ['wizard', 'skill', 'run', name] : ['wizard', 'skill', name],
+      flags: name === REVIEW_SKILL ? paymentReviewFlags : journeyFlags,
+    };
+  });
+  return {
+    skills: { status: skills.length ? 'available' : 'unknown', items: skills, recovery: listSkills },
+    audit_areas: { status: auditAreas.length ? 'available' : 'unknown', items: auditAreas, recovery: listSkills },
+  };
+}
+
+export function buildAgentContext(bundle?: Bundle) {
   const actions = (Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[]).map(programAction);
   const integration = actions.find(item => item.id === 'integration')!;
   const add = actions.find(item => item.id === 'add')!;
@@ -224,5 +275,5 @@ export function buildAgentContext() {
     });
   }
   actions.push(...toolActions());
-  return { schema_version: 1, wizard_version: WIZARD_VERSION, actions };
+  return { schema_version: 1, wizard_version: WIZARD_VERSION, actions, ...bundleCapabilities(bundle) };
 }

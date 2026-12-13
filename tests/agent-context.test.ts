@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ADD_CAPABILITIES } from '../src/add.ts';
-import { buildAgentContext } from '../src/agent-context.ts';
+import { buildAgentContext, inspectAgentBundle } from '../src/agent-context.ts';
+import { loadLocalBundle, releaseDir } from '../src/bundle.ts';
 import { PROGRAMS } from '../src/programs.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
+import { tempDir, writeFiles } from './helpers.ts';
 
 const catalog = buildAgentContext();
 const byId = new Map(catalog.actions.map(action => [action.id, action]));
@@ -93,4 +97,69 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
   assert.ok(check.effects.includes('project_read') && !check.effects.includes('code_edit'));
   assert.ok(!check.flags.includes('--client') && !check.flags.includes('--yes'));
   assert.deepEqual(byId.get('agent-context')?.effects, []);
+});
+
+function writeBundle(root: string) {
+  writeFiles(root, {
+    'plugin.json': '{"version":"0.1.7"}',
+    'skills/straddle-integrate/SKILL.md': '---\ndescription: Implement an approved plan.\nmetadata:\n  version: 0.1.0\n---\n',
+    'skills/straddle-payment-review/SKILL.md': '---\nmetadata:\n  audit-area: payments\n---\n',
+    'skills/future-skill/SKILL.md': '---\nname: future-skill\n---\nNever emit this private prompt.\n',
+    'skills/list/SKILL.md': '---\nname: list\n---\n',
+    'skills/another-skill/SKILL.md': '---\ndescription: "sk_test_hidden_12345 /private/local-path acct_12345678"\nmetadata:\n  version: "/private/local-path"\n  audit-area: signing\n---\n',
+  });
+}
+
+test('unverified bundles do not invent skills or audit areas and disclose the download in recovery', () => {
+  for (const group of [catalog.skills, catalog.audit_areas]) {
+    assert.equal(group.status, 'unknown');
+    assert.deepEqual(group.items, []);
+    assert.deepEqual(group.recovery.argv, ['wizard', 'skill', 'list']);
+    assert.match(group.recovery.note, /download.*release/i);
+  }
+});
+
+test('the catalog uses declared audit areas, keeps missing fields unknown and does not copy skill prose or paths', () => {
+  const bundle = tempDir('sensitive-bundle-path');
+  writeBundle(bundle);
+  const result = buildAgentContext(inspectAgentBundle({ STRADDLE_WIZARD_BUNDLE: bundle }));
+  assert.equal(result.skills.status, 'available');
+  const skills = new Map(result.skills.items.map(item => [item.name, item]));
+  assert.equal(skills.get('straddle-integrate')?.version, '0.1.0');
+  assert.equal(skills.get('straddle-integrate')?.route, 'integrate');
+  assert.equal(skills.get('future-skill')?.description, 'unknown');
+  assert.equal(skills.get('future-skill')?.version, 'unknown');
+  assert.equal(skills.get('future-skill')?.route, 'unknown');
+  assert.equal(skills.get('future-skill')?.audit_area, 'unknown');
+  assert.deepEqual(skills.get('list')?.argv, ['wizard', 'skill', 'run', 'list']);
+  assert.equal(result.audit_areas.status, 'available');
+  assert.deepEqual(result.audit_areas.items.map(item => item.area), ['payments', 'signing']);
+  const payments = result.audit_areas.items.find(item => item.area === 'payments')!;
+  assert.deepEqual(payments.argv, ['wizard', 'audit', 'payments']);
+  assert.ok(payments.flags.includes('--base') && !payments.flags.includes('--fix'));
+  assert.ok(!result.audit_areas.items.find(item => item.area === 'signing')?.flags.includes('--base'));
+  assert.doesNotMatch(JSON.stringify(result), /sensitive-bundle-path|sk_test_hidden|private prompt|local-path|acct_12345678/);
+});
+
+test('cache inspection tolerates absent, malformed, symlinked and modified releases without using the SQLite lock', () => {
+  const env = { HOME: tempDir('cache-home') };
+  const plugin = releaseDir(env);
+  const record = join(dirname(plugin), 'release.json');
+  const status = () => buildAgentContext(inspectAgentBundle(env)).skills.status;
+  assert.equal(status(), 'unknown');
+  mkdirSync(plugin, { recursive: true });
+  writeBundle(plugin);
+  writeFileSync(`${record}.sqlite`, 'not a SQLite database');
+  writeFileSync(record, 'malformed{');
+  assert.equal(status(), 'unknown');
+  const check = loadLocalBundle(plugin);
+  assert.ok(check.ok);
+  writeFileSync(record, JSON.stringify({ version: '0.1.7', contentSha256: check.bundle.contentSha256 }));
+  assert.equal(status(), 'available');
+  writeFileSync(join(plugin, 'skills/future-skill/SKILL.md'), 'changed');
+  assert.equal(status(), 'unknown');
+  const other = { HOME: tempDir('symlinked-record') };
+  writeBundle(releaseDir(other));
+  symlinkSync(record, join(dirname(releaseDir(other)), 'release.json'));
+  assert.equal(buildAgentContext(inspectAgentBundle(other)).skills.status, 'unknown');
 });
