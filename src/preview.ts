@@ -137,10 +137,7 @@ export class Workspace extends Prompter {
         if (this.active && (view.home || view.detour)) await this.screen.discardInput?.();
         return this.show(this.page(view));
       },
-      ask: async (question, client) => {
-        const answer = await this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs');
-        return answer?.text ?? null;
-      },
+      ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
     });
   }
 

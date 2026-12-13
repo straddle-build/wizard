@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
-import { ASK_NOTICE } from './choice-ask.ts';
+import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
 import { CLIENT_LABEL, CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, type AskClientName, type McpClientName } from './clients.ts';
 import { savedStatus } from './journey.ts';
 import { redact } from './log.ts';
@@ -18,7 +18,7 @@ interface HomeOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   show: Show;
-  ask: (question: string, client: AskClientName) => Promise<string | null>;
+  ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
 }
 
@@ -136,9 +136,13 @@ async function conversation(opts: HomeOptions, question: string) {
     client ??= await choose(show, 'Choose an agent', HEADLESS_ASK_CLIENTS.map(value => ({ value, label: CLIENT_LABEL[value] })), [ASK_NOTICE, question]);
     if (!client) return question;
     const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
-    if (answer === null) return question;
-    history = `${history}\nQuestion: ${question}\nAnswer: ${answer}`.slice(-8192);
-    question = await input(show, 'Ask a follow-up or press Enter to return', answer.split('\n')) ?? '';
+    if (!answer) return question;
+    if (!answer.answered) {
+      await show({ kind: 'info', title: 'Ask about public docs', lines: answer.text.split('\n') });
+      return question;
+    }
+    history = `${history}\nQuestion: ${question}\nAnswer: ${answer.text}`.slice(-8192);
+    question = await input(show, 'Ask a follow-up or press Enter to return', answer.text.split('\n')) ?? '';
   }
   return '';
 }
@@ -280,12 +284,10 @@ export async function runHome(opts: HomeOptions) {
       const hint = id === 'doctor' ? 'Doctor checks installed agents and verifies configured Straddle credentials with Straddle.' : command.summary;
       if (!await choose(show, command.title, [{ label: 'Continue', hint, value: true }, { label: 'Cancel', value: false }])) continue;
     }
-    if (command.flags.includes('--dir')) {
-      project ??= await selectProject(show, cwd);
-      if (!project) continue;
-      args.push('--dir', project);
-    }
-    await run(args, project);
+    // A project task runs in its directory, as the direct command would, so a monorepo root still asks which app.
+    const scoped = command.flags.includes('--dir');
+    if (scoped && !(project ??= await selectProject(show, cwd))) continue;
+    await run(args, scoped ? project : undefined);
     home.draft = '';
   }
 }

@@ -664,12 +664,14 @@ async function runFromHome(args: string[], project?: string) {
   await discardPending(process.stdin);
   const flags = values.plain ? ['--plain'] : values.preview && args[0] === 'integration' ? ['--preview'] : [];
   const dir = project ?? repo;
-  const cwd = statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? dir : tmpdir();
-  const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], cwd, env);
+  const found = statSync(dir, { throwIfNoEntry: false })?.isDirectory();
   let interrupted = false;
   const interrupt = () => { interrupted = true; };
   process.on('SIGINT', interrupt);
   try {
+    // A project task never falls back to another directory.
+    if (project && !found) throw new Error(`${project} is not a directory.`);
+    const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], found ? dir : tmpdir(), env);
     const [code] = await once(child, 'close');
     if (interrupted || code === 130) return;
   } catch (error) {

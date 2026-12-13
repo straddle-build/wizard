@@ -10,7 +10,7 @@ The workspace controls here describe the [source checkout](#develop-and-test-wiz
 
 Run `wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Wizard doesn't inspect your directory, check credentials, or download anything when you open Home.
 
-Type a question and press Enter. Choose Claude Code or Codex to answer from public docs. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. Esc clears a draft before it exits Home.
+Type a question and press Enter. Choose Claude Code or Codex to answer from public docs. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows guide links and keeps your question in the field. Esc clears a draft before it exits Home.
 
 Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
@@ -21,7 +21,7 @@ Press Down or Enter with an empty question to browse tasks:
 - **Investigate payments** opens seven offline guides. Each describes the evidence you need. No account requests run.
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
 
-For a project task, confirm the directory at **Inspect this project?** or choose a different one. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
+For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
 
 Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
 
@@ -75,7 +75,7 @@ After reviewing your project, choose how to start:
 
 Press `S` in the draft to change the connection. To continue to implementation, verify a matching key and choose **Save for Straddle CLI**. Confirming **Save key and draft** replaces the credentials in `~/.config/straddle/config.toml` for all projects that use that login. Wizard doesn't put the key in your project or pass it to the agent. Configure your app separately.
 
-To reopen a draft, run `wizard integration` (or `wizard --preview` for numbered menus) and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
+To reopen a draft, run `wizard integration` (or `wizard --preview integration` for numbered menus) and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
 
 ## Configure an agent
 
