@@ -51,6 +51,9 @@ test('the versioned catalog covers the public programs, direct tools and command
     assert.deepEqual(byId.get(cmd.replace(' ', '.'))?.argv, ['wizard', ...cmd.split(' ')]);
   }
   assert.deepEqual(byId.get('home')?.argv, ['wizard']);
+  assert.deepEqual(byId.get('home')?.effects, []);
+  assert.deepEqual(byId.get('home')?.prerequisites, ['Interactive terminal']);
+  assert.ok(!byId.get('home')?.flags.includes('--dir'));
   assert.deepEqual(byId.get('help')?.argv, ['wizard', '--help']);
   assert.ok(byId.get('help')?.aliases.some(argv => argv.join(' ') === 'wizard help'));
   assert.deepEqual(byId.get('version')?.argv, ['wizard', '--version']);

@@ -129,17 +129,16 @@ export class Workspace extends Prompter {
     await this.detour(field, opts, optionNames(field));
   }
 
-  async home(repo: string) {
-    this.project(repo);
-    const pick = await this.show(this.page({
-      kind: 'home', title: 'Straddle Wizard', items: [
-        { label: 'Build an integration', hint: `Review ${clean(basename(repo))} and configure payments.` },
-        { label: 'Exit', hint: 'Return to your terminal.' },
-      ]
-    }));
-    if (pick.kind !== 'choose' || pick.index !== 0) return false;
-    this.screen.show(this.page({ kind: 'busy', title: 'Reading your project…', lines: [clean(repo)] }), () => this.release());
-    return true;
+  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
+    const { runHome } = await import('./home.ts');
+    return runHome({
+      cwd: opts.repo, env: opts.env, run,
+      show: async view => {
+        if (this.active && (view.home || view.detour)) await this.screen.discardInput?.();
+        return this.show(this.page(view));
+      },
+      ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
+    });
   }
 
   project(repo: string) {
@@ -440,18 +439,15 @@ export class Workspace extends Prompter {
   }
 }
 
-export async function preview(opts: JourneyOptions, workspace: Workspace, entry: 'home' | 'project'): Promise<number> {
+export async function preview(opts: JourneyOptions, workspace: Workspace): Promise<number> {
   let reopen: string | undefined;
-  while (entry === 'project' || reopen || await workspace.home(opts.repo)) {
-    entry = 'home';
+  for (; ;) {
     const code = await start('integration', reopen ? { ...opts, repo: reopen, explicitDir: true } : opts);
-    reopen = undefined;
-    if (code === 130 && !workspace.checked) continue;
+    if (code === 130 && !workspace.checked) return code;
     const interrupt = () => { workspace.release(); process.exit(code); };
     process.prependOnceListener('SIGINT', interrupt);
     reopen = await workspace.result(code);
     process.off('SIGINT', interrupt);
     if (!reopen) return code;
   }
-  return 0;
 }

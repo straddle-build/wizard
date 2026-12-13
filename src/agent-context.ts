@@ -318,12 +318,13 @@ function bundleCapabilities(bundle?: Bundle) {
 
 export function buildAgentContext(bundle?: Bundle) {
   const actions = (Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[]).map(programAction);
-  const integration = actions.find(item => item.id === 'integration')!;
   const add = actions.find(item => item.id === 'add')!;
-  actions.unshift({
-    ...integration, id: 'home', title: 'Open Wizard Home', summary: 'Choose a task in an interactive terminal. Numbered prompts can start the integration journey.',
-    argv: ['wizard'], flags: [...journeyFlags, '--preview'], next: ['integration', 'resume', 'playbook.list'],
-  });
+  actions.unshift(action({
+    ...discovery, id: 'home', title: 'Open Wizard Home', summary: 'Ask a question or browse tasks without inspecting a project.',
+    argv: ['wizard'], flags: ['--plain', '--preview'], output: 'interactive', prerequisites: ['Interactive terminal'],
+    handoff: 'Open Wizard in a terminal. Choose a project before starting project work.',
+    next: ['ask', 'which', 'integration', 'resume', 'playbook.list'],
+  }));
   const addInputs = add.inputs.filter(input => input.name !== 'capability');
   for (const slug of ADD_CAPABILITIES) {
     const spec = ADD_CAPABILITY_SPECS[slug];

@@ -2,9 +2,15 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { type Item } from './integration-draft.ts';
 import { discardPending } from './terminal.ts';
-import { markdown, sanitize, splash } from './tui.ts';
+import { markdown, sanitize } from './tui.ts';
 
 export type BodyLine = string | { readonly markdown: string };
+
+export interface HomePageState {
+  draft: string;
+  placeholder: string;
+  suggest: (draft: string) => { warning?: string; shortcuts?: string };
+}
 
 export interface Page {
   kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
@@ -23,13 +29,14 @@ export interface Page {
   correct?: boolean;
   editable?: boolean;
   detour?: boolean;
+  home?: HomePageState;
   keyIndex?: number;
   askable?: boolean;
   placeholder?: string;
   spinner?: boolean;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
@@ -85,8 +92,8 @@ export class Numbered implements Screen {
     const { stdin, stdout } = process;
     const say = (line: string) => stdout.write(`${sanitize(line)}\n`);
     const short = stdout.rows <= 18;
-    if (page.kind === 'home') splash({ width: stdout.columns, color: false }).forEach(say);
-    else say(`\n${page.title}`);
+    say(`\n${page.title}`);
+    if (page.home) say(page.project);
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }
@@ -130,11 +137,21 @@ export class Numbered implements Screen {
         paste = undefined;
         const pasted = text.slice(0, end);
         if (page.keyIndex !== undefined) send({ kind: 'input', value: pasted });
-        else if (page.kind === 'input') rl.write(clean(pasted));
+        else if (page.kind === 'input' || page.home) rl.write(clean(pasted));
         else if (hidden) {
           rl.write(null, { ctrl: true, name: 'u' });
           rl.write(pasted.trim().replace(/[\x00-\x1f\x7f]/g, ' '));
         }
+        return;
+      }
+      if (page.home && value === '\x0b') {
+        page.home.draft = clean(rl.line);
+        return send({ kind: 'find' });
+      }
+      if (page.home && value === '\x1b' && rl.line) {
+        page.home.draft = '';
+        rl.write(null, { ctrl: true, name: 'e' });
+        rl.write(null, { ctrl: true, name: 'u' });
         return;
       }
       if (value === '\x1b') { send({ kind: 'back' }); return; }
@@ -154,17 +171,20 @@ export class Numbered implements Screen {
       if (hidden) stdout.write('\n');
     };
     if (page.kind === 'busy') return;
-    const prompt = page.kind === 'input' ? '> ' : page.kind === 'info' ? 'Enter to return: ' : `Choose [${page.index + 1}] · 0 Back: `;
+    const prompt = page.home ? 'Type a question or choose a number · 0 Exit: '
+      : page.kind === 'input' ? '> ' : page.kind === 'info' ? 'Enter to return: ' : `Choose [${page.index + 1}] · 0 Back: `;
     if (hidden) stdout.write('Key (hidden) · Enter Continue · Esc Back: ');
     else {
       rl.setPrompt(prompt);
       rl.prompt();
+      if (page.home?.draft) rl.write(page.home.draft);
     }
     rl.on('line', (line) => {
       const answer = line.trim();
       if (hidden) return send({ kind: 'input', value: answer });
       if (page.kind === 'input') return send({ kind: 'input', value: clean(answer) });
       if (answer === '0' || page.kind === 'info') return send({ kind: 'back' });
+      if (page.home && answer && !/^\d+$/.test(answer)) return send({ kind: 'input', value: clean(answer) });
       if (page.editable && answer.toLowerCase() === 's') return send({ kind: 'sandbox' });
       if (page.editable && answer === 'g') {
         page.summary!.forEach((item, index) => say(`  g${index + 1} ${item.label}: ${item.tag}`));

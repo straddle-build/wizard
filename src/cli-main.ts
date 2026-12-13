@@ -1,4 +1,6 @@
+import { once } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
@@ -23,6 +25,7 @@ import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.t
 import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
+import { discardPending, numberedLine, spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
@@ -33,7 +36,7 @@ import { Numbered } from './workspace-screen.ts';
 
 const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 
-Sets up Straddle in your repo with your own coding agent, in one guided session.
+Ask about Straddle, browse payment guides, or work on an integration with your coding agent.
 
   wizard                       Open Wizard Home in an interactive terminal
   wizard agent-context [--json]  Describe supported commands and their effects without reading a project or starting an agent
@@ -64,7 +67,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
 
 Options
   --preview           Open Wizard Home, with numbered menus if the full-screen workspace isn't available
-  --plain             Use numbered prompts without the workspace
+  --plain             Use numbered Home and prompts without the full-screen workspace
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
@@ -239,7 +242,10 @@ if (values.bundle !== undefined && !values.bundle.trim()) failOrReviewJson('--bu
 const repo = resolve(values.dir ?? process.cwd());
 const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
 const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map((s) => s.trim()).filter(Boolean) ?? [])];
-if (!existsSync(repo) || !statSync(repo).isDirectory()) failOrReviewJson(`${repo} is not a directory.`);
+const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
+const bare = !positionals.length && Object.keys(values).every(key => key === 'plain' || key === 'preview');
+const openHome = bare && (values.plain ? new Prompter(process.stdin, process.stdout) : lines).display !== 'lines';
+if (!openHome && (!existsSync(repo) || !statSync(repo).isDirectory())) failOrReviewJson(`${repo} is not a directory.`);
 function clientOption(): ClientName | undefined {
   if (values.client === undefined) return undefined;
   if (isClientName(values.client)) return values.client;
@@ -276,7 +282,6 @@ function pickMcpClient(): McpClientName {
   fail(`Pass --client ${found.length ? found.join(' or ') : MCP_CLIENT_NAMES.join(', ')}.`);
 }
 
-const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
 let workspace: Workspace | undefined;
 
 async function preparedBundle(): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
@@ -537,10 +542,7 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     ...extra,
   };
   process.on('SIGINT', () => handleInterrupt(lines));
-  if (workspace && !workspace.section) {
-    const home = !positionals.length && (values.preview || !Object.keys(values).length);
-    return preview(opts, workspace, home ? 'home' : 'project');
-  }
+  if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
   return run(opts);
 }
@@ -657,6 +659,29 @@ function rejectOptions(commandLabel: string, checks: ReadonlyArray<readonly [str
   }
 }
 
+async function runFromHome(args: string[], project?: string) {
+  workspace!.release();
+  await discardPending(process.stdin);
+  const flags = values.plain ? ['--plain'] : values.preview && args[0] === 'integration' ? ['--preview'] : [];
+  const dir = project ?? repo;
+  const found = statSync(dir, { throwIfNoEntry: false })?.isDirectory();
+  let interrupted = false;
+  const interrupt = () => { interrupted = true; };
+  process.on('SIGINT', interrupt);
+  try {
+    // A project task never falls back to another directory.
+    if (project && !found) throw new Error(`${project} is not a directory.`);
+    const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], found ? dir : tmpdir(), env);
+    const [code] = await once(child, 'close');
+    if (interrupted || code === 130) return;
+  } catch (error) {
+    say(`Could not start Wizard: ${sanitize((error as Error).message)}`);
+  } finally {
+    process.off('SIGINT', interrupt);
+  }
+  if (lines.display === 'tui') await numberedLine(process.stdin, process.stdout, '\nPress Enter to return to Home: ');
+}
+
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (values.preview && values.plain) failOrReviewJson('Choose either `--preview` or `--plain`.');
@@ -709,11 +734,12 @@ async function main(): Promise<number> {
   }
   if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
     const display = lines.display;
-    if (display === 'tui' || (values.preview && !command && display === 'numbered')) {
+    if (openHome || display === 'tui' || (values.preview && (!command || command === 'integration') && display === 'numbered')) {
       const screen = display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
-      const section = !command || command === 'integration' ? undefined
+      const section = openHome ? 'Home' : !command || command === 'integration' ? undefined
         : command === 'mcp' ? 'MCP' : command[0]!.toUpperCase() + command.slice(1).replaceAll('-', ' ');
       workspace = new Workspace(screen, section);
+      if (openHome) return workspace.home({ repo, env, bundlePath }, runFromHome);
       workspace.project(repo);
     }
   }

@@ -235,6 +235,23 @@ export class Terminal implements Screen {
     }
     if (!this.reply || key.event === 'release') return true;
     if (tooSmall(frame.rect) && key.name !== 'escape') return true;
+    if (page.home) {
+      const home = page.home;
+      if (key.ctrl && key.base === 'k' && key.event === 'press' && key.alone) {
+        this.send({ kind: 'find' });
+      } else if (key.name === 'escape' || (key.ctrl && key.base === 'd' && !home.draft)) {
+        if (!home.draft) this.send({ kind: 'back' });
+        else {
+          home.draft = '';
+          page.index = 0;
+          frame.focus(`question${this.serial}`);
+        }
+      } else if (page.index === 0 && key.name === 'down') {
+        page.index = 1;
+        frame.focus(`options${this.serial}`);
+      } else return false;
+      return true;
+    }
     if (this.pager) {
       if (key.name === 'pagedown' || key.name === 'pageup') {
         if (key.event === 'press' && key.alone) {
@@ -322,17 +339,31 @@ export class Terminal implements Screen {
         if (label === 'Payment updates') label = 'Updates';
         if (label === 'Business model') label = 'Model';
       }
+      if (page.home && width >= 70 && items[index]!.hint && widthOf(label) <= 24) {
+        label = label.padEnd(25) + ' ' + items[index]!.hint;
+      }
       return { value: String(index), label: pair(`${marker}${clean(label)}`, clean(badge), width) };
     };
     const content = filter ? filter.indices.map(describe) : items.map((_, i) => describe(i));
+    if (page.home) content.shift();
     Listbox.Root(frame, {
       id, label: rail ? 'Edit integration' : page.title, items: content, value: '', highlighted: content.length ? String(current) : '',
       style: filter || this.pager ? undefined : rail ? side : base, theme: filter || this.pager ? { surface: highlight } : undefined,
       focusable: !this.filter && !this.pager, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
-      typeahead: false, spaceSelects: false, autoFocus: rail === this.showNav, wheelAsArrows: true,
-      onFocus: () => this.focus(frame, rail),
-      onHighlight: (value) => {
+      typeahead: false, spaceSelects: false, autoFocus: page.home ? page.index > 0 : rail === this.showNav, wheelAsArrows: true,
+      onFocus: () => {
+        if (page.home && !page.index) {
+          page.index = 1;
+          frame.redraw();
+        }
+        this.focus(frame, rail);
+      },
+      onHighlight: (value, details) => {
         if (!this.reply) return;
+        if (page.home && page.index === 1 && details.key?.name === 'up') {
+          frame.focus(`question${this.serial}`);
+          return;
+        }
         if (rail) this.nav = Number(value);
         else page.index = Number(value);
       },
@@ -454,19 +485,61 @@ export class Terminal implements Screen {
 
   private home(frame: Frame) {
     const p = this.page;
-    const { columns, rows } = frame.rect;
-    const artRows = Math.min(30, Math.max(0, rows - (rows >= 30 ? 12 : rows >= 22 ? 8 : 6)));
-    const art = { ...frame.rect, rows: artRows };
-    const menu = align(frame.rect, { width: Math.min(78, columns - 4), horizontal: 'center' });
-    const illustrated = !process.env.NO_COLOR && artRows >= 6;
-    if (illustrated) landscape(frame, art, night);
-    const named = illustrated && artRows >= 14 && columns >= 80;
-    const y = illustrated ? artRows + (rows >= 22 ? 1 : 0) : Math.floor((rows - 6) / 2);
-    line(frame, menu, y, pair(named ? 'Project' : 'Straddle Wizard', p.project, menu.columns), illustrated ? muted : bold);
-    const actions = { ...menu, y: y + (rows >= 22 ? 2 : 1), rows: p.items.length };
-    this.list(frame, actions, p.items);
-    const hint = linesFor([p.items[p.index]?.hint ?? ''], menu.columns);
-    hint.forEach((s, i) => line(frame, menu, actions.y + actions.rows + (rows >= 22 ? 1 : 0) + i, s, muted));
+    const home = p.home!;
+    const menu = align(inset(frame.rect, [0, frame.rect.columns < 60 ? 1 : 2]), {
+      width: 100, height: 36, horizontal: 'center', vertical: 'center',
+    });
+    const { columns, rows } = menu;
+    const illustrated = !process.env.NO_COLOR && frame.rect.columns >= 80 && rows >= 24;
+    const spacious = rows >= 30 || (!illustrated && rows >= 18);
+    const tasks = p.items.length - 1;
+    let row = 0;
+    if (illustrated) {
+      row = Math.max(14, rows - 15);
+      landscape(frame, { ...frame.rect, y: menu.y, rows: row }, night);
+    } else {
+      if (spacious) row = Math.max(0, Math.floor((rows - 16) / 2));
+      line(frame, menu, row++, p.title, accent);
+    }
+    if (spacious) row++;
+    const field = { ...menu, y: menu.y + row++, rows: 1 };
+    paint(frame, field, side);
+    line(frame, field, 0, p.index ? '  ' : '> ', { ...accent, bg: raised });
+    Input.Root(frame, {
+      id: `question${this.serial}`, label: p.items[0]!.label, autoFocus: !p.index, style: side,
+      value: home.draft, placeholder: home.placeholder,
+      onFocus: () => {
+        if (p.index) {
+          p.index = 0;
+          frame.redraw();
+        }
+      },
+      onValueChange: (value, details) => {
+        if (details.key?.ctrl && details.key.base === 'k') {
+          details.cancel();
+          this.key(details.key, frame);
+        } else if (this.reply) home.draft = clean(value);
+      },
+      onSubmit: (value, key) => {
+        if (!fresh(key)) return;
+        if (value.trim()) this.send({ kind: 'input', value: clean(value.trim()) });
+        else frame.focus(`options${this.serial}`);
+      },
+    }, root => Input.Field(root, { ...field, x: field.x + 2, columns: columns - 2 }));
+    const { warning, shortcuts } = home.suggest(home.draft);
+    const hint = shortcuts ? `Ctrl+K  ${shortcuts}` : p.items[0]!.label;
+    line(frame, menu, row++, warning ?? hint, warning ? { bg: night, fg: gold } : muted);
+    if (spacious) row++;
+    const detail = columns < 72 && p.index && p.items[p.index]?.hint;
+    const count = Math.min(tasks, rows - row - 2 - (detail && spacious ? 2 : 0));
+    this.list(frame, { ...menu, y: menu.y + row, rows: count }, p.items);
+    if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, muted));
+    line(frame, menu, rows - 2, pair(p.project, 'No account access', columns), muted);
+    const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
+    const key = p.index ? 'Open' : 'Ask';
+    const keys = columns < 64 ? `↵ ${key}  ↑↓  Ctrl+K Find  ${escape}`
+      : `Enter ${key}    ↑↓ Browse tasks    Ctrl+K Find an action    ${escape}`;
+    line(frame, menu, rows - 1, keys, muted);
   }
 
   private sidebar(frame: Frame, panel: Rect) {
@@ -612,11 +685,10 @@ export class Terminal implements Screen {
       line(frame, frame.rect, 1, 'Esc Back    Ctrl+C Exit', muted);
       return;
     }
+    if (p.kind === 'home') return this.home(frame);
     const pad = compact ? 1 : columns >= 100 ? 4 : 2;
     const area = align(inset(frame.rect, [rows >= 26 ? 1 : 0, pad]), { width: 120, height: 38, horizontal: 'center', vertical: 'center' });
-    if (p.kind === 'home') {
-      this.home(frame);
-    } else {
+    {
       const status = !wide && p.notice ? 1 : 0;
       const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
       const name = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'}`;
