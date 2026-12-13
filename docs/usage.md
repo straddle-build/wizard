@@ -117,6 +117,24 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 Cursor Auto uses `cursor-agent` with the workspace and plugin directory. Resume adds the saved chat ID. Wizard leaves Cursor configuration changes to the instructions shown in Manual setup.
 
+## Discover commands for an agent
+
+In a [source build](#develop-and-test-wizard), inspect the commands Wizard supports before choosing one:
+
+```sh
+node dist/cli.js agent-context --json
+```
+
+Omit `--json` for a short summary. Discovery works offline. It doesn't read your project, check your account, download a plugin, or start an agent.
+
+The JSON document has `schema_version: 1`. Each entry in `actions` includes its `id`, separate `argv` arguments, `inputs`, and `flags`. Replace placeholders such as `<ref>` with the required input. Check `prerequisites`, `effects`, and `approval` before running a command. For `interactive_only` actions, give the developer the command and the `handoff` instructions. Discovery doesn't grant approval.
+
+`supported` describes this Wizard version. `availability` is `available`, `guide_only`, or `unknown`. Unknown means Wizard hasn't verified the requirements, not that the command is missing. For example, `wizard integration` guides the full integration, but `wizard integrate` only implements an approved `straddle-integration-plan.md`.
+
+`skills` and `audit_areas` describe a verified cached release or a local plugin selected with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. Missing metadata stays `unknown`. The `description` field reports whether a skill declares a description, without copying its text. To see the descriptions, run `wizard skill list` with the same `--bundle`. Without a local plugin, `wizard skill list` can download a plugin release.
+
+With `--json`, Wizard writes one document to standard output. Exit code `0` means success, `2` means invalid arguments or a `--bundle` directory that isn't a compatible plugin, and `1` means discovery failed. If `STRADDLE_WIZARD_BUNDLE` isn't a compatible plugin, discovery still exits `0` and reports `skills` and `audit_areas` as `unknown`. On error, check `error.code` and `error.message`.
+
 ## Select a plugin release
 
 Wizard `0.2.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.

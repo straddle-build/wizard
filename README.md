@@ -21,6 +21,8 @@ wizard --version
 
 Wizard includes the Straddle CLI on supported macOS, Linux, and Windows systems through npm's optional platform packages. Keep optional dependencies enabled. See [CLI installation and recovery](docs/usage.md#use-the-bundled-cli) if Wizard reports a missing binary.
 
+In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js agent-context --json` to [discover commands and their approval requirements](docs/usage.md#discover-commands-for-an-agent). Discovery works offline without reading your project or starting a coding agent.
+
 ## Start an integration
 
 Open a terminal in the project where you want to add Straddle:

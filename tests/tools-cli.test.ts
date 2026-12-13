@@ -66,6 +66,7 @@ test('wizard --help advertises doctor, mcp tutorial, --json support, and preserv
   const repo = nextRepo();
   const r = await runWizard(['--help'], { cwd: repo, env: isolatedHomeEnv() });
   assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /wizard agent-context \[--json\]/);
   assert.match(r.stdout, /wizard doctor \[--json\]/);
   assert.match(r.stdout, /wizard mcp tutorial \[--json\]/);
   assert.match(r.stdout, /wizard skill list \[--json\]/);

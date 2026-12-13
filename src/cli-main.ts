@@ -35,6 +35,7 @@ const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 Sets up Straddle in your repo with your own coding agent, in one guided session.
 
   wizard                       Open Wizard Home in an interactive terminal
+  wizard agent-context [--json]  Describe supported commands and their effects without reading a project or starting an agent
   wizard integration           Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   wizard resume                Pick up at the first unfinished step, from the files the skills wrote
   wizard setup | plan | integrate | test
@@ -71,7 +72,7 @@ Options
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
   --dry-run           Print the wizard mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, and upgrade`;
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, and agent-context`;
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -82,9 +83,10 @@ function emitReviewJson(result: StandaloneReviewResult): never {
   process.exit(result.exitCode);
 }
 function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryError>[0], message: string, choices?: readonly string[]): never {
-  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message);
+  const exitCode = code === 'execution_error' ? 1 : 2;
+  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message, exitCode);
   process.stdout.write(`${formatDiscoveryError(code, message, choices)}\n`);
-  process.exit(2);
+  process.exit(exitCode);
 }
 function readArgs() {
   try {
@@ -118,6 +120,9 @@ function readArgs() {
       if (Object.hasOwn(valueFlags, arg)) { i++; continue; }
       if (!arg.startsWith('-')) { firstCommand = arg; break; }
     }
+    if (firstCommand === 'agent-context') {
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard agent-context [--json] [--plain] [--bundle <path>].');
+    }
     if (firstCommand === 'playbook') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
     }
@@ -130,6 +135,26 @@ function readArgs() {
 const { values, positionals } = readArgs();
 const env = process.env;
 const say = (line = '') => process.stdout.write(`${line}\n`);
+
+if (positionals[0] === 'agent-context' && (values.json || (!values.help && !values.version))) {
+  const json = Boolean(values.json);
+  if (positionals.length !== 1) failDiscovery(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
+  if (Object.keys(values).some(key => !['json', 'plain', 'bundle'].includes(key))) {
+    failDiscovery(json, 'unsupported_option', 'wizard agent-context accepts only --json, --plain and --bundle <path>.');
+  }
+  if (values.bundle !== undefined && !values.bundle.trim()) failDiscovery(json, 'invalid_arguments', '--bundle requires a non-empty path.');
+  try {
+    const { buildAgentContext, formatAgentContext, inspectAgentBundle } = await import('./agent-context.ts');
+    const bundle = inspectAgentBundle(env, values.bundle);
+    if (values.bundle && !bundle) failDiscovery(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
+    const context = buildAgentContext(bundle);
+    const output = json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
+    await new Promise<void>(resolve => process.stdout.write(`${output}\n`, () => resolve()));
+    process.exit(0);
+  } catch {
+    failDiscovery(json, 'execution_error', 'Wizard could not describe the installed commands.');
+  }
+}
 
 if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.version))) {
   const json = Boolean(values.json);
@@ -609,7 +634,7 @@ async function main(): Promise<number> {
     || isReview
     || isUpgrade;
   if (values.json && !supportsJson) {
-    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, and `wizard upgrade`.');
+    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, `wizard upgrade`, and `wizard agent-context`.');
   }
   if (isDoctor) {
     rejectOptions('wizard doctor', [

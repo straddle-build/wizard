@@ -351,7 +351,8 @@ export function loadCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   return readCache(env, () => inspectCachedRelease(env));
 }
 
-function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
+// Without readCache's SQLite lock, this snapshot is suitable for discovery only.
+export function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   const dir = releaseDir(env);
   const record = readRecord(env);
   const version = text(field(record, 'version'));

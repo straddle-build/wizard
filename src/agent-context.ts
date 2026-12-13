@@ -1,0 +1,330 @@
+import { lstatSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
+import { DEFAULT_AUDIT_SKILL } from './audit.ts';
+import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
+import { CLIENT_NAMES, MCP_CLIENT_NAMES } from './clients.ts';
+import { PLAYBOOKS } from './playbooks.ts';
+import { ADD_PLAN, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
+import { WIZARD_VERSION } from './version.ts';
+
+type Argv = readonly ['wizard', ...string[]];
+type Input = { name: string; required: boolean; choices?: readonly string[]; value?: string; repeatable?: boolean };
+type Recovery = { argv: Argv; note: string };
+
+interface ActionSpec {
+  id: string;
+  title: string;
+  summary: string;
+  argv: Argv;
+  aliases?: readonly Argv[];
+  inputs?: readonly Input[];
+  flags: readonly string[];
+  availability?: 'available' | 'unknown' | 'guide_only';
+  effects: readonly string[];
+  approval: string;
+  output: 'interactive' | 'text' | 'report' | 'catalog' | 'configuration' | 'json' | 'guide';
+  handoff?: string;
+  prerequisites?: readonly string[];
+  recovery?: Recovery;
+  next: readonly string[];
+}
+
+const pathInputs: readonly Input[] = [
+  { name: '--dir', required: false, value: 'project directory' },
+  { name: '--bundle', required: false, value: 'plugin directory' },
+  { name: '--exclude', required: false, value: 'glob', repeatable: true },
+];
+
+function withPathInputs(inputs: readonly Input[], flags: readonly string[]) {
+  return [...inputs, ...pathInputs.filter(input => flags.includes(input.name))];
+}
+
+function action(spec: ActionSpec) {
+  const { flags, aliases = [], inputs = [], prerequisites = [], recovery = null, handoff = null, availability = 'unknown' } = spec;
+  return {
+    ...spec, supported: true, availability, aliases, prerequisites, recovery, handoff,
+    inputs: withPathInputs(inputs, flags),
+    json_supported: flags.includes('--json'), interactive_only: handoff !== null,
+  };
+}
+
+const client = { name: '--client', required: false, choices: CLIENT_NAMES };
+const reviewClient = { ...client, choices: ['claude', 'codex'] };
+const mode = { name: '--mode', required: false, choices: ['auto', 'manual'] };
+const reviewMode = { ...mode, choices: ['auto'] };
+const reviewBase = { name: '--base', required: false, value: 'Git ref for payment review only (default: HEAD^)' };
+const jsonFlags = ['--json', '--plain'];
+const projectFlags = ['--dir', '--exclude', '--bundle'];
+const journeyFlags = [...projectFlags, '--client', '--mode', '--plain', '--yes'];
+const skillFlags = [...journeyFlags, '--base'];
+const auditFlags = [...journeyFlags, '--fix'];
+const pluginEffects = ['release_lookup', 'plugin_download', 'cache_write'];
+const journeyEffects = [
+  'project_read', ...pluginEffects, 'client_check', 'client_configuration', 'agent_session', 'run_record_write',
+  'optional_transcript_read', 'optional_browser_open',
+];
+const journey = {
+  inputs: [client, mode], flags: journeyFlags, output: 'interactive',
+  handoff: 'Give the command to the developer to choose the project, direct the agent and approve changes. --yes accepts plugin downloads, not plans or Sandbox writes.',
+} as const;
+const project = ['Project directory', 'Coding agent in Auto or Manual mode'];
+const existing = [...project, 'Existing Straddle integration'];
+const sandbox = 'Sandbox credentials and environment before sending requests';
+const planApproval = 'Approve the plan before code edits. Preview and approve each Sandbox write separately.';
+const checkSetup: Recovery = { argv: ['wizard', 'status'], note: 'Check the project, client configuration and saved run.' };
+const listSkills: Recovery = { argv: ['wizard', 'skill', 'list'], note: 'Listing skills may download a plugin release.' };
+const discovery = { availability: 'available', effects: [], approval: 'none' } as const;
+
+const programs: Record<keyof typeof PROGRAMS, Pick<ActionSpec, 'title' | 'effects' | 'approval' | 'prerequisites' | 'next' | 'recovery'>> = {
+  integration: {
+    title: 'Full integration, including migration when needed',
+    effects: ['account_read', 'credential_save', 'plan_write', 'code_edit', 'sandbox_write', 'report_write'],
+    approval: `Confirm Sandbox access and credential storage separately. ${planApproval}`,
+    prerequisites: [...project, sandbox], next: ['status', 'resume', 'summary'],
+  },
+  setup: {
+    title: 'Check project setup', effects: ['report_write'], approval: 'Confirm setup and any client changes.',
+    prerequisites: project, next: ['plan'],
+  },
+  'get-started': {
+    title: 'Choose an integration approach', effects: [], approval: 'Confirm the project and integration choices.',
+    prerequisites: project, next: ['integration'],
+  },
+  plan: {
+    title: 'Plan an integration', effects: ['plan_write'], approval: 'Review the plan and approve it before implementation.',
+    prerequisites: project, next: ['integrate'],
+  },
+  adopt: {
+    title: 'Document an existing integration', effects: ['plan_write'], approval: 'Review the baseline plan.',
+    prerequisites: existing, next: ['audit', 'add'],
+  },
+  add: {
+    title: 'Add a capability', effects: ['plan_write', 'code_edit', 'sandbox_write', 'report_write'],
+    approval: `Review ${ADD_PLAN}. ${planApproval}`, prerequisites: [...existing, sandbox], next: ['status', 'summary'],
+  },
+  integrate: {
+    title: 'Implementation step only', effects: ['code_edit', 'sandbox_write', 'report_write'], approval: planApproval,
+    prerequisites: [...project, `Approved ${INTEGRATION_PLAN}`, sandbox], next: ['test'],
+    recovery: { argv: ['wizard', 'plan'], note: 'Create or refresh the plan and approve it.' },
+  },
+  test: {
+    title: 'Test in Sandbox', effects: ['sandbox_write', 'report_write'], approval: 'Preview and approve each Sandbox write.',
+    prerequisites: [...project, `Approved ${INTEGRATION_PLAN} or ${MIGRATION_PLAN}`, sandbox], next: ['go-live'],
+  },
+  audit: {
+    title: 'Audit an integration', effects: ['report_write', 'optional_code_edit', 'optional_sandbox_write'],
+    approval: 'Select findings to fix. With --fix, closed piped input selects all Critical and High findings. Preview and approve each Sandbox write separately.',
+    prerequisites: existing, next: ['audit.fix'], recovery: listSkills,
+  },
+  migrate: {
+    title: 'Add Straddle alongside another provider', effects: ['plan_write', 'code_edit', 'report_write'],
+    approval: `Approve ${MIGRATION_PLAN} before code edits.`, prerequisites: [...project, 'Existing payment provider'], next: ['test'],
+  },
+  'go-live': {
+    title: 'Check production readiness', effects: ['report_write'], approval: 'Review the evidence. This check does not deploy changes.',
+    prerequisites: existing, next: ['summary'],
+  },
+};
+
+function programAction(name: keyof typeof PROGRAMS) {
+  const details = programs[name];
+  return action({
+    ...journey, recovery: checkSetup, ...details, id: name, argv: ['wizard', name], summary: PROGRAMS[name].purpose,
+    effects: [...journeyEffects, ...details.effects],
+    flags: name === 'audit' ? auditFlags : journeyFlags,
+    inputs: name === 'add' ? [...journey.inputs, { name: 'capability', required: false, choices: ADD_CAPABILITIES }] : journey.inputs,
+  });
+}
+
+function toolActions() {
+  const info = { ...discovery, flags: ['--plain'], output: 'text', next: ['agent-context'] } as const;
+  const playbook = { ...discovery, flags: jsonFlags, output: 'guide' } as const;
+  const config = {
+    output: 'configuration', approval: 'Confirm the proposed client changes or pass --yes.',
+    prerequisites: ['Supported client'], recovery: checkSetup, next: ['status'],
+  } as const;
+  return [
+    action({ ...info, id: 'help', title: 'Show help', summary: 'List Wizard commands and options.', argv: ['wizard', '--help'], aliases: [['wizard', 'help'], ['wizard', '-h']] }),
+    action({ ...info, id: 'version', title: 'Show version', summary: 'Print the installed Wizard version.', argv: ['wizard', '--version'], aliases: [['wizard', '-v']] }),
+    action({
+      ...discovery, id: 'agent-context', title: 'Discover Wizard actions', summary: 'Describe supported commands without inspecting a project or running them.',
+      argv: ['wizard', 'agent-context'], flags: [...jsonFlags, '--bundle'], output: 'catalog', next: ['help', 'playbook.list', 'skill.list'],
+    }),
+    action({
+      ...playbook, id: 'playbook.list', title: 'List payment playbooks', summary: 'Browse payment guides offline without connecting an account.',
+      argv: ['wizard', 'playbook', 'list'], availability: 'guide_only', next: PLAYBOOKS.map(guide => guide.id),
+    }),
+    ...PLAYBOOKS.map(guide => action({
+      ...playbook, id: guide.id, title: guide.title, summary: guide.summary, argv: guide.argv,
+      aliases: guide.aliases.map(alias => ['wizard', 'playbook', alias]), availability: guide.availability, next: ['playbook.list'],
+    })),
+    action({
+      id: 'status', title: 'Check project status', summary: 'Inspect local tools, configuration and saved progress. Output can include paths and handoff text.',
+      argv: ['wizard', 'status'], flags: [...projectFlags, ...jsonFlags], effects: ['project_read', 'client_check', 'cli_check'],
+      approval: 'none', output: 'report', prerequisites: ['Project directory'], next: ['resume', 'doctor'],
+    }),
+    action({
+      id: 'doctor', title: 'Diagnose setup', summary: 'Check installed tools and verify credentials and account capabilities with Straddle.',
+      argv: ['wizard', 'doctor'], flags: jsonFlags, effects: ['client_check', 'cli_check', 'account_read'],
+      approval: 'No prompt before the authenticated check.', output: 'report', prerequisites: ['Straddle CLI and credentials for account checks'], recovery: checkSetup, next: ['setup'],
+    }),
+    action({
+      id: 'mcp.tutorial', title: 'Check hosted MCP', summary: 'Verify Sandbox connectivity with a read-only account request.',
+      argv: ['wizard', 'mcp', 'tutorial'], flags: jsonFlags, effects: ['account_read'], approval: 'No prompt before the authenticated check.',
+      output: 'report', prerequisites: ['Sandbox MCP credentials', 'Network connection'], recovery: checkSetup, next: ['mcp.add'],
+    }),
+    ...(['add', 'remove'] as const).map(command => action({
+      ...config, id: `mcp.${command}`, title: command === 'add' ? 'Register MCP servers' : 'Remove MCP servers',
+      summary: 'Change client MCP registration or print the plan with --dry-run.', argv: ['wizard', 'mcp', command],
+      inputs: [{ ...client, choices: MCP_CLIENT_NAMES }], flags: ['--client', '--yes', '--dry-run', '--plain'], effects: ['client_check', 'client_configuration'],
+    })),
+    ...(['install', 'update', 'remove'] as const).map(command => action({
+      ...config, id: command, title: { install: 'Install', update: 'Update', remove: 'Remove' }[command] + ' the Straddle plugin',
+      summary: command === 'update' ? 'Refresh the skills and update the selected client or all installed copies.' : 'Change the plugin in the selected coding client.',
+      argv: ['wizard', command], inputs: [client], flags: ['--client', '--bundle', '--plain', '--yes'],
+      effects: command === 'remove' ? ['client_check', 'client_configuration'] : [...pluginEffects, 'client_check', 'client_configuration'],
+      approval: command === 'remove' ? config.approval : 'Confirm any plugin download, then the proposed client changes, or pass --yes.',
+    })),
+    action({
+      id: 'log', title: 'Open the session log', summary: 'Write a redacted HTML page. Open it in a terminal or print its path in a pipe.',
+      argv: ['wizard', 'log'], flags: ['--dir', '--plain'], effects: ['project_read', 'transcript_read', 'report_write', 'browser_open'], approval: 'none',
+      output: 'report', prerequisites: ['Recorded Wizard session'], recovery: checkSetup, next: ['summary'],
+    }),
+    action({
+      id: 'summary', title: 'Summarize a run', summary: 'Write straddle-pr-summary.md even with --json.',
+      argv: ['wizard', 'summary'], flags: ['--dir', '--exclude', ...jsonFlags], effects: ['project_read', 'report_write'], approval: 'none',
+      output: 'report', prerequisites: ['Saved run or integration reports'], recovery: checkSetup, next: ['log'],
+    }),
+    action({
+      id: 'review', title: 'Review committed payment changes', summary: 'Run an isolated read-only review against HEAD and save straddle-payment-review.md.',
+      argv: ['wizard', 'review', '--base', '<ref>'], inputs: [{ name: '--base', required: true }, reviewClient, reviewMode],
+      flags: [...skillFlags, '--ci', '--json'],
+      effects: ['project_read', ...pluginEffects, 'client_check', 'review_scope_write', 'agent_session', 'transcript_read', 'report_write'],
+      approval: 'Confirm plugin downloads unless using --yes or --ci.',
+      output: 'report', prerequisites: ['Git repository and base ref', 'Claude Code or Codex in Auto mode', 'Payment review skill'], recovery: listSkills, next: ['summary'],
+    }),
+    action({
+      id: 'skill.list', title: 'List plugin skills', summary: 'Resolve the plugin release and list its published skills.',
+      argv: ['wizard', 'skill', 'list'], flags: ['--bundle', '--yes', ...jsonFlags], effects: pluginEffects,
+      approval: 'Confirm any download or pass --yes.', output: 'catalog', prerequisites: ['Local bundle or access to plugin releases'], recovery: checkSetup, next: ['skill.run'],
+    }),
+    action({
+      ...journey, id: 'skill.run', title: 'Run a published skill', summary: 'Only straddle-payment-review accepts --base. It requires Claude Code or Codex in Auto mode.',
+      argv: ['wizard', 'skill', '<name>'], aliases: [['wizard', 'skill', 'run', '<name>']], flags: skillFlags,
+      inputs: [...journey.inputs, { name: 'name', required: true }, reviewBase],
+      effects: [...journeyEffects, 'report_write', 'unknown'], approval: 'Review the selected skill and its approval requirements.',
+      prerequisites: [...project, 'Named skill in the resolved plugin'], recovery: listSkills, next: ['status'],
+    }),
+    action({
+      ...journey, id: 'audit.area', title: 'Audit a selected area', summary: 'Only payment review accepts --base. It requires Claude Code or Codex in Auto mode.',
+      argv: ['wizard', 'audit', '<area>'], flags: skillFlags, inputs: [...journey.inputs, { name: 'area', required: true }, reviewBase],
+      effects: [...journeyEffects, 'report_write', 'unknown'], approval: 'Check the declared skill before running it.',
+      prerequisites: [...project, 'Area declared in the resolved plugin'], recovery: listSkills, next: ['status'],
+    }),
+    action({
+      ...journey, id: 'audit.fix', title: 'Fix audit findings', summary: 'Remediate selected Critical or High findings and run payment review.',
+      argv: ['wizard', 'audit', '--fix'], flags: auditFlags, effects: [...journeyEffects, 'report_write', 'code_edit', 'sandbox_write'],
+      approval: programs.audit.approval, prerequisites: [...existing, 'Full straddle-audit workflow'], recovery: listSkills, next: ['status'],
+    }),
+    action({
+      ...journey, id: 'resume', title: 'Resume a saved run', summary: 'Read saved work and continue at the first unfinished step.',
+      argv: ['wizard', 'resume'], effects: [...journeyEffects, 'plan_write', 'code_edit', 'sandbox_write', 'report_write'], approval: planApproval,
+      prerequisites: [...project, 'Saved run or integration files'], recovery: checkSetup, next: ['status', 'summary'],
+    }),
+    action({
+      ...journey, id: 'upgrade', title: 'Upgrade the SDK', summary: 'Check for gaps and choose whether to upgrade the SDK or add a capability.',
+      argv: ['wizard', 'upgrade'], effects: [...journeyEffects, 'plan_write', 'report_write', 'code_edit', 'sandbox_write'],
+      approval: `Choose whether to apply changes. For added capabilities, ${planApproval}`, prerequisites: existing, recovery: checkSetup, next: ['upgrade.json', 'add'],
+    }),
+    action({
+      id: 'upgrade.json', title: 'Check SDK and changelog gaps', summary: 'Compare installed usage with release metadata without editing the project or starting an agent.',
+      argv: ['wizard', 'upgrade', '--json'], flags: [...projectFlags, ...jsonFlags], effects: ['project_read', 'release_lookup', 'cache_write'],
+      approval: 'none', output: 'json', prerequisites: ['Existing Straddle integration'], recovery: checkSetup, next: ['upgrade'],
+    }),
+  ];
+}
+
+export function inspectAgentBundle(env: NodeJS.ProcessEnv, override = env.STRADDLE_WIZARD_BUNDLE): Bundle | undefined {
+  try {
+    if (override) {
+      const check = loadLocalBundle(override);
+      return check.ok ? check.bundle : undefined;
+    }
+    const dir = releaseDir(env);
+    if (!isAbsolute(dir) || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+    const record = join(dirname(dir), 'release.json');
+    if (!lstatSync(record, { throwIfNoEntry: false })?.isFile()) return;
+    const check = inspectCachedRelease(env);
+    return check.ok ? check.bundle : undefined;
+  } catch (error) {
+    // The cache can disappear or become unreadable during a lock-free inspection.
+    if (error instanceof Error && 'code' in error) return;
+    throw error;
+  }
+}
+
+const ACCOUNT_ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/;
+
+// Payment review runs in a read-only session, so it accepts only Claude Code or Codex in Auto mode.
+const reviewOptions = { flags: skillFlags, inputs: withPathInputs([reviewClient, reviewMode, reviewBase], skillFlags) };
+const journeyOptions = { flags: journeyFlags, inputs: withPathInputs(journey.inputs, journeyFlags) };
+const fullAuditOptions = { flags: auditFlags, inputs: withPathInputs(journey.inputs, auditFlags) };
+
+function bundleCapabilities(bundle?: Bundle) {
+  const areas = new Map<string, string>();
+  const auditAreas = [];
+  for (const [area, skill] of bundle?.auditAreas ?? []) {
+    if (ACCOUNT_ID.test(area) || ACCOUNT_ID.test(skill)) continue;
+    areas.set(skill, area);
+    auditAreas.push({
+      area, skill, argv: ['wizard', 'audit', area],
+      ...(skill === REVIEW_SKILL ? reviewOptions : skill === DEFAULT_AUDIT_SKILL ? fullAuditOptions : journeyOptions),
+    });
+  }
+  const skills = Object.entries(bundle?.skills ?? {}).filter(([name]) => isSkillId(name) && !ACCOUNT_ID.test(name)).map(([name, info]) => {
+    const route = name === REVIEW_SKILL ? 'review' : isKnownSkill(name) ? name.slice('straddle-'.length) : 'unknown';
+    return {
+      name, route, audit_area: areas.get(name) ?? 'unknown',
+      version: /^\d+\.\d+\.\d+$/.test(info.version) ? info.version : 'unknown',
+      // Report the presence of descriptions, not arbitrary text from a local file.
+      description: info.description.trim() ? 'available' : 'unknown',
+      argv: name === 'list' || name === 'run' ? ['wizard', 'skill', 'run', name] : ['wizard', 'skill', name],
+      ...(name === REVIEW_SKILL ? reviewOptions : journeyOptions),
+    };
+  });
+  return {
+    skills: { status: skills.length ? 'available' : 'unknown', items: skills, recovery: listSkills },
+    audit_areas: { status: auditAreas.length ? 'available' : 'unknown', items: auditAreas, recovery: listSkills },
+  };
+}
+
+export function buildAgentContext(bundle?: Bundle) {
+  const actions = (Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[]).map(programAction);
+  const integration = actions.find(item => item.id === 'integration')!;
+  const add = actions.find(item => item.id === 'add')!;
+  actions.unshift({
+    ...integration, id: 'home', title: 'Open Wizard Home', summary: 'Choose a task in an interactive terminal. Numbered prompts can start the integration journey.',
+    argv: ['wizard'], flags: [...journeyFlags, '--preview'], next: ['integration', 'resume', 'playbook.list'],
+  });
+  const addInputs = add.inputs.filter(input => input.name !== 'capability');
+  for (const slug of ADD_CAPABILITIES) {
+    const spec = ADD_CAPABILITY_SPECS[slug];
+    actions.push({
+      ...add, id: `add.${slug}`, title: `Add ${spec.label}`, summary: spec.summary, argv: ['wizard', 'add', slug],
+      aliases: spec.aliases.map(alias => ['wizard', 'add', alias]), inputs: addInputs,
+    });
+  }
+  actions.push(...toolActions());
+  return { schema_version: 1, wizard_version: WIZARD_VERSION, actions, ...bundleCapabilities(bundle) };
+}
+
+export function formatAgentContext(context: ReturnType<typeof buildAgentContext>): string {
+  return [
+    `Straddle Wizard ${context.wizard_version} supports ${context.actions.length} actions.`,
+    'wizard integration guides the full integration. wizard integrate implements an approved plan only.',
+    `Local skill metadata: ${context.skills.status}. Declared audit areas: ${context.audit_areas.status}.`,
+    'Use wizard agent-context --json for commands, prerequisites, effects and approvals.',
+    'Discovery does not check your project or account, run an action or grant approval.',
+  ].join('\n');
+}
