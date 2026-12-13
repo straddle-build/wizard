@@ -95,6 +95,36 @@ test('cancel on the first screen stops before anything is saved', async () => {
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
+test('--plain preserves piped corrections and stops before launching the agent on EOF', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-audit': {
+      steps: ['05-report'],
+      writes: [{ path: 'straddle-audit-report.md', content: '# Straddle audit\n\nStatus: clean\n' }],
+      text: handoff('straddle-audit', 'clean'),
+    },
+  });
+
+  // Retry, change the framework, accept the corrected context, then close stdin at Start.
+  const stopped = await runWizard(['audit', '--plain', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo, claude, input: ['invalid', '2', '2', '  Remix  ', ''],
+  });
+  assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+  assert.match(stopped.stdout, /1\) Start\b/);
+  const receipt = readReceipt(repo);
+  assert.deepEqual(receipt.context.framework, { value: 'Remix', source: 'developer' });
+  assert.equal(receipt.state, 'ready');
+  assert.equal(launches(claude).length, 0);
+
+  const resumed = await runWizard(['resume', '--plain'], { cwd: repo, claude, input: ['1', ''] });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.match(resumed.stdout, /✓ Audit/);
+  assert.doesNotMatch(resumed.stdout, /Open the session log/);
+  assert.equal(launches(claude).length, 1);
+  assert.equal(readReceipt(repo).state, 'completed');
+});
+
 test('privacy screen shows the source boundary before any agent work', async () => {
   const repo = nextRepo();
   writeFiles(repo, { '.env': 'x' });
