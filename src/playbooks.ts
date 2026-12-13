@@ -32,7 +32,7 @@ export interface PlaybookGuide {
 }
 
 const SCOPE = 'Environment, acting account, and time of the last complete sync.';
-const GUIDE_ONLY = 'Guide only. Wizard never runs an investigation or reads live or local account data with this command, even after an upgrade.';
+const GUIDE_ONLY = 'Guide only. Even after an upgrade, this command never runs an investigation or reads live or local account data.';
 
 type GuideContent = Pick<PlaybookGuide, 'title' | 'summary' | 'answers' | 'evidence' | 'timeBasis' | 'caveats' | 'aliases' | 'keywords'>;
 
@@ -53,7 +53,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
   'payment-progress': {
     title: 'Check payment progress',
     summary: 'Group payments by status and identify candidates for cancellation review.',
-    answers: 'What is each payment’s status, and which payments might still be cancelable?',
+    answers: 'What is the status of each payment, and which might still be cancelable?',
     evidence: [SCOPE, 'Charge and payout IDs, amounts, statuses, and current hold details.'],
     timeBasis: 'Cancellation candidates reflect the stored status at the last sync.',
     caveats: ['Check current status, hold details, and permissions before relying on a candidate list.'],
@@ -65,7 +65,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     summary: 'Inspect failure reasons and find repeated failures by paykey or customer.',
     answers: 'Which payments failed or reversed, and why?',
     evidence: [SCOPE, 'Payment IDs, creation dates, failed or reversed statuses, and current status_details codes and reasons.', 'Paykeys or customer IDs to group repeated failures.'],
-    timeBasis: 'The Straddle CLI’s --days filter uses payment creation time (created_at), not when the payment failed or was returned.',
+    timeBasis: 'In the Straddle CLI, --days filters by payment creation time (created_at), not when the payment failed or was returned.',
     caveats: ['A payment created before the window can be missing even if it failed today. Records with missing or invalid creation dates remain in the report.'],
     aliases: ['return', 'failed-payments', 'failures', 'reversals'],
     keywords: ['failed', 'reversed', 'returned', 'ACH return', 'repeat failures'],
@@ -93,7 +93,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
   'account-cash-flow': {
     title: 'Compare charge and payout volume',
     summary: 'Compare payment creation volume by day or seven-day period.',
-    answers: 'How many charges and payouts did we create, and for what amounts?',
+    answers: 'How many charges and payouts did you create, and what were the totals?',
     evidence: [SCOPE, 'Payment types, amounts, creation dates, reporting window, and local time zone.'],
     timeBasis: 'Group payments by created_at in the local time zone. Seven-day periods start on the first day of the window.',
     caveats: ['Payment creation volume includes all stored statuses, even failed and canceled payments. It measures payment activity, not bank transfers.'],
