@@ -1,17 +1,19 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
-import { splash, type Look } from './tui.ts';
+import { sanitize, splash, type Look } from './tui.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
 
 // CI is set to any value but empty, false or 0. Read when called, since tests change the environment.
 const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
 
-// Numbered menus over plain lines. Cooked terminal mode keeps line editing and Ctrl-C with the terminal, and
-// the same code reads scripted answers from a pipe.
+type Input = NodeJS.ReadableStream & { isTTY?: boolean; isRaw?: boolean; setRawMode?(raw: boolean): unknown };
+type Output = NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
+
 export class Prompter {
-  #input: NodeJS.ReadableStream & { isTTY?: boolean };
-  #output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number };
+  #input: Input;
+  #output: Output;
+  #plain: boolean;
   #color: boolean;
   #lines: string[] = [];
   #waiting: ((line: string | null) => void) | null = null;
@@ -19,11 +21,12 @@ export class Prompter {
   #ended = false;
   #listening = false;
 
-  constructor(input: NodeJS.ReadableStream & { isTTY?: boolean }, output: NodeJS.WritableStream & { isTTY?: boolean; columns?: number }) {
+  constructor(input: Input, output: Output, plain = false) {
     this.#input = input;
     this.#output = output;
+    this.#plain = plain;
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
-    this.#color = Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
+    this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
     if (!input.isTTY) this.#listen();
   }
 
@@ -81,7 +84,7 @@ export class Prompter {
   // plain lines in a pipe. A terminal that reports no width (a pty without a window size says 0) gets 80.
   get look(): Look | null {
     const columns = this.#output.columns ?? 0;
-    return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
+    return this.#output.isTTY && !this.#plain ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
   }
 
   get isInteractive(): boolean {
@@ -103,8 +106,29 @@ export class Prompter {
     this.#output.write(line + '\n');
   }
 
+  async #prompt() {
+    if (this.#plain || !this.isInteractive || !this.#input.setRawMode || inCI() || process.env.TERM === 'dumb'
+      || (this.#output.columns ?? 0) < 40 || (this.#output.rows ?? 0) < 12 || Number.parseInt(process.versions.node) < 24) return null;
+    try {
+      import.meta.resolve('tui');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return null;
+      throw error;
+    }
+    return (await import('./prompt.ts')).prompt;
+  }
+
   async ask(question: string): Promise<string | null> {
-    this.#output.write(question);
+    const prompt = await this.#prompt();
+    if (prompt) {
+      this.say(this.bold(sanitize(question).trimEnd()));
+      return prompt(this.#input, this.#output);
+    }
+    return this.#line(question);
+  }
+
+  async #line(question: string) {
+    this.#output.write(sanitize(question));
     const line = await this.#nextLine();
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
@@ -112,11 +136,13 @@ export class Prompter {
 
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
   async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T): Promise<T | null> {
-    this.say(this.bold(question));
+    const prompt = await this.#prompt();
+    this.say(this.bold(sanitize(question)));
+    if (prompt) return prompt(this.#input, this.#output, options, defaultIndex);
     const width = Math.max(...options.map((o) => o.label.length));
-    options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? o.label.padEnd(width) + '  ' + this.dim(o.hint) : o.label}`));
+    options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
     for (; ;) {
-      const answer = await this.ask(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
+      const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
       if (answer === null) return this.isInteractive ? null : pipedEofValue ?? null;
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;

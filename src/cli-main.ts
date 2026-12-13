@@ -54,6 +54,7 @@ Sets up Straddle in your repo with your own coding agent, in one guided session.
 
 Options
   --preview           Open the editable integration workspace in an interactive terminal
+  --plain             Use numbered choices instead of searchable prompts
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     claude, codex or cursor (mcp add/remove also accepts vscode, copilot or opencode)
   --mode <mode>       auto (I start your agent here) or manual (I tell you what to paste into your own agent)
@@ -80,6 +81,7 @@ function readArgs() {
       allowPositionals: true,
       options: {
         preview: { type: 'boolean' },
+        plain: { type: 'boolean' },
         dir: { type: 'string' },
         client: { type: 'string' },
         mode: { type: 'string' },
@@ -168,7 +170,7 @@ function pickMcpClient(): McpClientName {
 
 // One reader for stdin, shared by every question in this process.
 let prompter: Prompter | null = null;
-const io = () => (prompter ??= new Prompter(process.stdin, process.stdout));
+const io = () => (prompter ??= new Prompter(process.stdin, process.stdout, values.plain));
 
 async function preparedBundle(targetIo = io()): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
   const check = await prepareBundle(targetIo, { override: bundlePath, env }, Boolean(values.yes));
@@ -347,7 +349,7 @@ function status(): number {
 }
 
 async function skillList(): Promise<number> {
-  const bundleIo = values.json ? new Prompter(process.stdin, process.stderr) : io();
+  const bundleIo = values.json ? new Prompter(process.stdin, process.stderr, true) : io();
   const prepared = await preparedBundle(bundleIo);
   if (!prepared.ok) return prepared.exitCode;
   const { bundle } = prepared;
@@ -526,7 +528,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
         }
         return { ok: true, client, bundle: resolvedBundle };
       }
-      const bundleIo = json ? new Prompter(process.stdin, process.stderr) : io();
+      const bundleIo = json ? new Prompter(process.stdin, process.stderr, true) : io();
       const check = await prepareBundle(bundleIo, { override: bundlePath, env }, Boolean(values.yes || ci));
       if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
       if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
@@ -547,6 +549,7 @@ function rejectOptions(commandLabel: string, checks: ReadonlyArray<readonly [str
 
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
+  if (values.preview && values.plain) failOrReviewJson('Choose either `--preview` or `--plain`.');
   if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
   if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
   if (command === 'upgrade' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
