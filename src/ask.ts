@@ -16,6 +16,7 @@ export interface AskOptions {
   client?: AskClientName;
   bundlePath?: string;
   yes?: boolean;
+  signal?: AbortSignal;
   confirmDownload?: () => Promise<boolean>;
   write: (chunk: string) => void;
 }
@@ -81,7 +82,8 @@ function askEnv(source: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
   return env;
 }
 
-async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, write: AskOptions['write']) {
+async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, write: AskOptions['write'], signal?: AbortSignal) {
+  if (signal?.aborted) return 130;
   const windows = process.platform === 'win32';
   const child = spawn(bin, args, { cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   let interrupted: number | undefined;
@@ -100,6 +102,7 @@ async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.Proc
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
   process.once('exit', stop);
+  signal?.addEventListener('abort', onInt, { once: true });
   const timeout = setTimeout(stop, timeoutMs);
   try {
     child.stdout.setEncoding('utf8').on('data', write);
@@ -113,6 +116,7 @@ async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.Proc
     process.off('exit', stop);
     process.off('SIGINT', onInt);
     process.off('SIGTERM', onTerm);
+    signal?.removeEventListener('abort', onInt);
   }
 }
 
@@ -124,7 +128,7 @@ async function selectClient(opts: AskOptions, dir: string) {
     let stdout = '';
     const code = await invoke(bin, LOGIN_ARGS[client], dir, env, 10_000, chunk => {
       if (stdout.length < 64 * 1024) stdout += chunk;
-    });
+    }, opts.signal);
     if (code === 130 || code === 143) return code;
     if (code === 0 && clientLogin(client, code, stdout) !== false) return { client, bin };
   }
@@ -191,10 +195,12 @@ function claudeStream(emit: AskOptions['write']) {
 }
 
 export async function runAsk(opts: AskOptions): Promise<number> {
-  const { env, write } = opts;
+  const { env, write, signal } = opts;
+  if (signal?.aborted) return 130;
   const question = safeText(opts.question, env.STRADDLE_API_KEY).trim();
   if (!question) return 2;
   const fallback = (reason: string) => {
+    if (signal?.aborted) return 130;
     const path = topics.find(([pattern]) => pattern.test(question))?.[1] ?? 'guides/coreconcepts';
     write(`${reason}\nQuestion: ${question}\nhttps://docs.straddle.com/${path}\nhttps://docs.straddle.com/guides/overview\n`);
     return 1;
@@ -203,6 +209,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   let failure = 'Wizard could not start an agent in a temporary directory. Run `wizard doctor`.';
   try {
     const selected = await withTemp(dir => selectClient(opts, dir));
+    if (signal?.aborted) return 130;
     if (typeof selected === 'number') return selected;
     if (!selected) {
       const name = opts.client ? CLIENT_LABEL[opts.client] : 'Claude Code or Codex';
@@ -220,9 +227,12 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       if (!opts.yes && !await opts.confirmDownload?.()) {
         return fallback('No verified plugin is available. Run `wizard install` or use `--yes` to download it.');
       }
-      const release = pickRelease(await listReleases(env));
+      if (signal?.aborted) return 130;
+      const release = pickRelease(await listReleases(env, {}, signal));
+      if (signal?.aborted) return 130;
       if (typeof release === 'string') return fallback(failure);
-      check = await downloadRelease(release, env);
+      check = await downloadRelease(release, env, signal);
+      if (signal?.aborted) return 130;
     }
     if (!check.ok) return fallback(failure);
     if (!hasAskSkill(check.bundle)) return fallback('This plugin does not include straddle-ask. Run `wizard update` or choose a newer `--bundle`.');
@@ -238,6 +248,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       const prefixes = ['sk_', 'pk_', 'rk_', 'whsec_', ...(key ? [key] : [])];
       let pending: string | null = '';
       const emit = (chunk: string) => {
+        if (signal?.aborted) return;
         let value = sanitize(chunk);
         if (pending === null) {
           const separator = value.search(/[ \n]/);
@@ -263,7 +274,8 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       };
       const stream = client === 'claude' ? claudeStream(emit) : undefined;
       write(`Asking ${label} ...\n`);
-      const code = await invoke(bin, command.args, workDir, askEnv(env, workDir), 120_000, stream?.write ?? emit);
+      const code = await invoke(bin, command.args, workDir, askEnv(env, workDir), 120_000, stream?.write ?? emit, signal);
+      if (signal?.aborted) return 130;
       const valid = stream?.finish() ?? true;
       if (pending) emit('\n');
       if (answered && !newline) write('\n');

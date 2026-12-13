@@ -391,10 +391,15 @@ async function httpError(url: string, response: Response, mode: 'releases' | 'co
   return new Error(`GET ${url}: HTTP ${response.status}`);
 }
 
-async function get(url: string, opts: { timeoutMs?: number; mode?: 'releases' | 'compare'; accept?: string } = {}): Promise<Buffer> {
+function requestSignal(timeoutMs: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function get(url: string, opts: { timeoutMs?: number; mode?: 'releases' | 'compare'; accept?: string; signal?: AbortSignal } = {}): Promise<Buffer> {
   const headers: Record<string, string> = { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` };
   if (opts.accept) headers.accept = opts.accept;
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) });
+  const response = await fetch(url, { headers, signal: requestSignal(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, opts.signal) });
   if (!response.ok) throw await httpError(url, response, opts.mode ?? 'releases');
   return Buffer.from(await response.arrayBuffer());
 }
@@ -430,12 +435,12 @@ function releaseRecord(webBase: URL, tag: string, notes = ''): Record<string, un
   };
 }
 
-async function resolveLatestTag(webBase: URL, timeoutMs: number): Promise<string> {
+async function resolveLatestTag(webBase: URL, timeoutMs: number, signal?: AbortSignal): Promise<string> {
   const url = `${webRoot(webBase)}/latest`;
   const response = await fetch(url, {
     headers: { 'user-agent': `straddle-wizard/${WIZARD_VERSION}` },
     redirect: 'manual',
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: requestSignal(timeoutMs, signal),
   });
   await response.body?.cancel().catch(() => {});
   if (!REDIRECT_STATUSES.has(response.status)) throw new Error(`GET ${url}: expected redirect, got HTTP ${response.status}`);
@@ -546,8 +551,8 @@ function parseReleasesAtom(xml: string, atomUrl: string, webBase: URL): { notesB
   return { notesByTag, entries };
 }
 
-async function listReleasesFromApi(url: string, timeoutMs: number): Promise<unknown[]> {
-  const list = parseJson((await get(url, { timeoutMs })).toString('utf8'));
+async function listReleasesFromApi(url: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown[]> {
+  const list = parseJson((await get(url, { timeoutMs, signal })).toString('utf8'));
   if (!Array.isArray(list)) throw new Error(`${url} did not return a list of releases`);
   return list;
 }
@@ -555,18 +560,18 @@ async function listReleasesFromApi(url: string, timeoutMs: number): Promise<unkn
 // Throws when the list cannot be read, so the caller can fall back to the release already on this machine.
 // STRADDLE_WIZARD_RELEASES points at another URL serving the same JSON as the GitHub releases API (mirrors, tests).
 // On the default GitHub path, resolve via github.com redirects/Atom first to avoid the 60 req/hr api.github.com limit.
-export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEndpoints = {}): Promise<unknown> {
+export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEndpoints = {}, signal?: AbortSignal): Promise<unknown> {
   const timeoutMs = endpoints.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (env.STRADDLE_WIZARD_RELEASES) return listReleasesFromApi(env.STRADDLE_WIZARD_RELEASES, timeoutMs);
+  if (env.STRADDLE_WIZARD_RELEASES) return listReleasesFromApi(env.STRADDLE_WIZARD_RELEASES, timeoutMs, signal);
 
   const webBase = new URL(endpoints.webUrl ?? PLUGIN_RELEASES.webUrl);
   const apiUrl = endpoints.apiUrl ?? PLUGIN_RELEASES.url;
   let latestTag: string | undefined;
 
   try {
-    latestTag = await resolveLatestTag(webBase, timeoutMs);
+    latestTag = await resolveLatestTag(webBase, timeoutMs, signal);
     const atomUrl = `${webRoot(webBase)}.atom`;
-    const xml = (await get(atomUrl, { timeoutMs, accept: 'application/atom+xml, application/xml, text/xml' })).toString('utf8');
+    const xml = (await get(atomUrl, { timeoutMs, signal, accept: 'application/atom+xml, application/xml, text/xml' })).toString('utf8');
     const { notesByTag, entries } = parseReleasesAtom(xml, atomUrl, webBase);
     const latest = { version: latestTag.slice(1) };
     const records = [releaseRecord(webBase, latestTag, notesByTag.get(latestTag))];
@@ -578,9 +583,10 @@ export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEnd
     if (inRange(latest.version) || records.length > 1 || (entries < ATOM_MAX_ENTRIES && notesByTag.has(latestTag))) return records;
     throw new Error(`no ${PLUGIN_RELEASES.range} release found in ${atomUrl}`);
   } catch (webError) {
+    signal?.throwIfAborted();
     if (latestTag && inRange(latestTag.slice(1))) return [releaseRecord(webBase, latestTag)];
     try {
-      return await listReleasesFromApi(apiUrl, timeoutMs);
+      return await listReleasesFromApi(apiUrl, timeoutMs, signal);
     } catch (apiError) {
       const why = (e: unknown) => e instanceof Error ? e.message : String(e);
       throw new Error(`${why(apiError)} (web release lookup also failed: ${why(webError)})`);
@@ -715,11 +721,12 @@ export type Downloaded = BundleCheck & { keptEdits: KeptEdits | null };
 
 // Downloads a release and its SHA256SUMS, verifies them, and only then replaces the cached release. A cached copy that
 // no longer matches what the Wizard verified is moved into editedDir, never deleted.
-export async function downloadRelease(release: Release, env: NodeJS.ProcessEnv): Promise<Downloaded> {
+export async function downloadRelease(release: Release, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Downloaded> {
   let archive: Buffer;
   let sums: string;
   try {
-    [archive, sums] = await Promise.all([get(release.archiveUrl), get(release.sumsUrl).then((b) => b.toString('utf8'))]);
+    [archive, sums] = await Promise.all([get(release.archiveUrl, { signal }), get(release.sumsUrl, { signal }).then((b) => b.toString('utf8'))]);
+    signal?.throwIfAborted();
   } catch (error) {
     return { ok: false, reason: `Downloading plugin release ${release.tag} failed: ${error instanceof Error ? error.message : String(error)}`, keptEdits: null };
   }

@@ -5,12 +5,12 @@ import { modelMatches, type Access } from './sandbox.ts';
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
 export type Field = typeof fields[number];
 export type Answers = Choices & { client: ClientName; mode: Mode };
-const labels: Record<Field, string> = {
+export const labels: Readonly<Record<Field, string>> = {
   products: 'Products', integrationType: 'Business model', sdk: 'SDK', notificationPath: 'Payment updates',
   client: 'Coding agent', mode: 'Handoff',
 };
 const values = { ...CHOICE_VALUES, client: CLIENT_NAMES, mode: ['manual', 'auto'] } as const;
-const names: Record<Answers[Field], string> = {
+export const names: Readonly<Record<Answers[Field], string>> = {
   charges: 'Charges', payouts: 'Payouts only', 'charges and payouts': 'Charges and payouts', 'not decided': 'Decide with my agent',
   direct: 'Direct', SaaS: 'SaaS platform', marketplace: 'Marketplace',
   TypeScript: 'TypeScript', Python: 'Python', Ruby: 'Ruby', 'C#': 'C#', Go: 'Go',
