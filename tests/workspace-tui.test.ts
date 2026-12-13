@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
+import { runHome } from '../src/home.ts';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
@@ -154,21 +155,77 @@ test('a masked Sandbox paste never becomes a search and Ctrl+C returns the termi
   assert.deepEqual(actions, []);
 });
 
-test('no-color Home keeps the keyboard menu under a readable Wizard title', rich, async t => {
-  const { app, actions, screen, resize } = await terminal(t, {
-    kind: 'home', title: 'Straddle Wizard', items: [{ label: 'Build an integration' }, { label: 'Exit' }],
+async function homeTerminal(t: TestContext) {
+  let home!: View;
+  await runHome({
+    cwd: process.cwd(), env: {},
+    async show(view) { home = view; return { kind: 'back' }; },
+    async ask() { return assert.fail('No question was submitted'); },
+    async run() { assert.fail('No task was selected'); },
   });
-  resize(120, 36);
-  assert.match(screen(), /Straddle Wizard/);
+  return terminal(t, home);
+}
+
+test('Home focuses the question first, keeps all groups visible and preserves the selection across resize', rich, async t => {
+  const { app, actions, screen, resize, written } = await homeTerminal(t);
+  for (const [width, height] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
+    resize(width, height);
+    assert.match(screen(), /Straddle Wizard/);
+    assert.match(screen(), /> Try "How do payment holds work\?"/);
+    assert.match(screen(), /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
+    assert.match(screen(), /No project selected\s+No account access/);
+    assert.match(screen(), /Ctrl\+K/);
+  }
+  assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  delete process.env.NO_COLOR;
+  resize(80, 24);
+  assert.match(screen(), /[▀▄]/);
+  assert.match(screen(), /Find a playbook by the question it answers/);
+  app.press('enter');
   assert.match(screen(), /> Build an integration/);
   app.press('down');
   resize(36, 8);
   app.press('enter');
   assert.deepEqual(actions, []);
   resize(40, 12);
-  assert.match(screen(), /> Exit/);
+  assert.match(screen(), /> Manage an integration/);
   app.press('enter');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+  assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
+});
+
+test('a draft survives task browsing and resize and Enter always asks from the field', rich, async t => {
+  const { app, input, actions, screen, resize } = await homeTerminal(t);
+  app.press('down');
+  assert.match(screen(), /> Build an integration/);
+  app.press('up');
+  input.write('\x1b[200~add webhooks\rnow\x1b[201~');
+  input.write('\r\r');
+  input.write('\x1b[13;1:2u');
+  assert.deepEqual(actions, []);
+  resize(80, 24);
+  assert.match(screen(), /add webhooks now/);
+  app.press('tab');
+  assert.match(screen(), /> Build an integration/);
+  app.press('shift+tab');
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'add webhooks now' }]);
+});
+
+test('Escape clears a sensitive draft locally before exiting and Ctrl+K finds an action', rich, async t => {
+  const home = await homeTerminal(t);
+  home.app.type('Check chg_123');
+  assert.match(home.screen(), /credential or payment ID/);
+  home.app.press('escape');
+  assert.deepEqual(home.actions, []);
+  assert.doesNotMatch(home.screen(), /chg_123/);
+  home.app.press('escape');
+  assert.deepEqual(home.actions, [{ kind: 'back' }]);
+  const finder = await homeTerminal(t);
+  finder.resize(80, 24);
+  finder.app.type('webhook');
+  assert.match(finder.screen(), /Add Webhooks/i);
+  finder.app.press('ctrl+k');
+  assert.deepEqual(finder.actions, [{ kind: 'find' }]);
 });
 
 test('shrinking below the minimum freezes a filtered preview without losing its selection', rich, async t => {
