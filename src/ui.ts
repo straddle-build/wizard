@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
-import { discardPending, numberedLine, type Input, type Output } from './terminal.ts';
+import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, splash, type Look } from './tui.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
@@ -25,7 +25,6 @@ export class Prompter {
     this.#plain = plain;
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
     this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
-    if (!input.isTTY) this.#listen();
   }
 
   // A full-screen view or a native agent may own the terminal before the first line prompt.
@@ -80,9 +79,13 @@ export class Prompter {
 
   // The boxed screens, sized to the terminal and capped at 100 columns (the CLI's default card width), or null for
   // plain lines in a pipe. A terminal that reports no width (a pty without a window size says 0) gets 80.
-  get look(): Look | null {
+  get reportLook(): Look | null {
     const columns = this.#output.columns ?? 0;
     return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
+  }
+
+  get look(): Look | null {
+    return this.reportLook;
   }
 
   get isInteractive(): boolean {
@@ -116,19 +119,7 @@ export class Prompter {
     }
   }
 
-  async #prompt() {
-    if (this.display !== 'tui') return null;
-    const { prompt } = await import('./prompt.ts');
-    await discardPending(this.#input);
-    return this.#input.readable ? prompt : null;
-  }
-
   async ask(question: string): Promise<string | null> {
-    const prompt = await this.#prompt();
-    if (prompt) {
-      this.say(this.bold(sanitize(question).trimEnd()));
-      return prompt(this.#input, this.#output);
-    }
     return this.#line(question);
   }
 
@@ -143,9 +134,7 @@ export class Prompter {
 
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
   async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T): Promise<T | null> {
-    const prompt = await this.#prompt();
     this.say(this.bold(sanitize(question)));
-    if (prompt) return prompt(this.#input, this.#output, options, defaultIndex);
     const width = Math.max(...options.map((o) => o.label.length));
     options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
     for (; ;) {

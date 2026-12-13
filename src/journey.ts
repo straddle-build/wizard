@@ -778,7 +778,7 @@ function showAuditFindings(io: Prompter, receipt: Receipt): void {
   const report = readRepoFile(receipt.repo, AUDIT_REPORT, receipt.exclude);
   if (report.kind === 'absent') { io.say(`  ${AUDIT_REPORT} wasn't written.`); return; }
   if (report.kind === 'skipped') { io.say(`  ${AUDIT_REPORT} isn't shown: I don't open it because ${sanitizeOneLine(report.reason)}.`); return; }
-  if (io.look) return;
+  if (io.reportLook) return;
   io.say(io.bold(`Findings (${AUDIT_REPORT})`));
   const table = section(report.text, 'Findings').filter((l) => l.trim().startsWith('|'));
   for (const line of table.length ? table : ['(no findings table in the report)']) io.say(`  ${sanitize(line.trim())}`);
@@ -1920,8 +1920,11 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const code = await printSessionReport(io, receipt, steps, atEnd, ready, opts);
   if (opts.offerLog && readObservedEvents(eventsFile).events.length) {
     active.settled = code;
-    if (opts.workspace) opts.workspace.logAvailable = true;
-    else await offerLog(io, repo);
+    if (opts.workspace && !opts.workspace.section) opts.workspace.logAvailable = true;
+    else {
+      opts.workspace?.release();
+      await offerLog(io, repo);
+    }
   }
   return code;
 }
@@ -2125,6 +2128,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       : []),
   ];
   const look = io.look;
+  const reportLook = io.reportLook;
   if (look) io.say(card(look, title, rows));
   else {
     io.say(io.bold(title));
@@ -2161,14 +2165,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && receipt.sessions.some((s) => s.skills.includes(p.skill)))?.skill;
   if (printed) {
     io.say(io.bold('Verify before merging (as your agent last printed it)'));
-    if (look) io.say(markdown({ ...look, width: look.width - 2 }, printed.checklist.join('\n')).replace(/^(?=.)/gm, '  '));
+    if (reportLook) io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, printed.checklist.join('\n')).replace(/^(?=.)/gm, '  '));
     else for (const item of printed.checklist) io.say(`  ${item}`);
     io.say();
   } else if (bundle && ran) {
     const items = checklistFromBundle(bundle, ran);
     if (items.length) {
       io.say(io.bold(`Verify before merging (from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"})`));
-      if (look) io.say(markdown({ ...look, width: look.width - 2 }, items.join('\n')).replace(/^(?=.)/gm, '  '));
+      if (reportLook) io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, items.join('\n')).replace(/^(?=.)/gm, '  '));
       else for (const item of items) io.say(`  ${item}`);
       io.say();
     }
@@ -2183,14 +2187,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   // In a terminal, each report the steps this run covered wrote (a plan has its own screen), rendered from its Markdown.
   // A pipe keeps the plain lines above.
   const shown = new Set<string>();
-  if (look) {
+  if (reportLook) {
     for (const skill of new Set(receipt.sessions.flatMap((s) => s.skills))) {
       const file = skillReportFor(skill, receipt.program);
       const report = file ? readRepoFile(receipt.repo, file, receipt.exclude) : null;
       if (!file || report?.kind !== 'read') continue;
       shown.add(file);
       io.say(io.bold(`${skillRoute(skill).title} report (${file})`));
-      io.say(markdown({ ...look, width: look.width - 2 }, report.text).replace(/^(?=.)/gm, '  '));
+      io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, report.text).replace(/^(?=.)/gm, '  '));
       io.say();
     }
     if (receipt.sessions.some((s) => s.role === 'review' || s.skills.includes('straddle-go-live'))) {
@@ -2198,7 +2202,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       if (reviewReport.kind === 'read') {
         shown.add(REVIEW_REPORT);
         io.say(io.bold(`Payment review report (${REVIEW_REPORT})`));
-        io.say(markdown({ ...look, width: look.width - 2 }, reviewReport.text).replace(/^(?=.)/gm, '  '));
+        io.say(markdown({ ...reportLook, width: reportLook.width - 2 }, reviewReport.text).replace(/^(?=.)/gm, '  '));
         io.say();
       }
     }
@@ -2446,7 +2450,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
     if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
   }
-  if (opts.workspace && receipt.program === 'integration') {
+  if (opts.workspace && !opts.workspace.section && receipt.program === 'integration') {
     const setup = await opts.workspace.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
     receipt.context.choices = setup.choices;
@@ -2489,6 +2493,7 @@ export async function resume(opts: JourneyOptions): Promise<number> {
   if (typeof target === 'number') return target;
   opts = target;
   const { io, repo } = opts;
+  opts.workspace?.project(repo);
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
@@ -2690,8 +2695,13 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const hasProviderChoice = !hasExistingIntegration && program === 'integration' && facts.providers.length > 0;
   let selectedProgram: ProgramName = program;
   for (; ;) {
-    if (opts.workspace) opts.workspace.review(facts, context, formatProviderEvidence(facts));
-    else printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
+    if (opts.workspace) {
+      opts.workspace.review(facts, context, formatProviderEvidence(facts));
+      if (opts.workspace.section) {
+        if (context.addCapability) io.say(formatAddCapabilityRow(context.addCapability, facts.straddleUsage));
+        io.say(programFor(selectedProgram).purpose);
+      }
+    } else printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
     if (hasExistingIntegration) {
       const pick = await io.choose('What would you like to do?', [
         {
@@ -2863,7 +2873,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     else if (pick === 'privacy') printPrivacy(io, facts);
     else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
   }
-  if (opts.workspace && selectedProgram === 'integration') {
+  if (opts.workspace && !opts.workspace.section && selectedProgram === 'integration') {
     const setup = await opts.workspace.configure(context, opts, SDK_FOR_LANGUAGE, undefined, () => correctContext(io, context), fresh);
     if (!setup) return 130;
     context.choices = setup.choices;
@@ -3266,6 +3276,7 @@ async function applyGuidedUpgrade(
   const code = EXIT_CODE[receipt.state];
   if (opts.offerLog && readObservedEvents(eventsPath(repo)).events.length) {
     active.settled = code;
+    opts.workspace?.release();
     await offerLog(io, repo);
   }
   return code;
@@ -3376,6 +3387,7 @@ export async function upgrade(opts: JourneyOptions): Promise<number> {
   const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? ['upgrade']);
   if (typeof target === 'number') return target;
   opts = target;
+  opts.workspace?.project(opts.repo);
   const exclude = receiptExcludes(loadReceipt(opts.repo), opts.exclude);
   const facts = discover(opts.repo, exclude);
   if (!hasExistingStraddle(facts)) {

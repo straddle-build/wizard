@@ -14,6 +14,7 @@ import {
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
+import { preview, Workspace } from './preview.ts';
 import { PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
@@ -26,6 +27,7 @@ import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
+import { Numbered } from './workspace-screen.ts';
 
 const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 
@@ -169,42 +171,45 @@ function pickMcpClient(): McpClientName {
   fail(`Pass --client ${found.length ? found.join(' or ') : MCP_CLIENT_NAMES.join(', ')}.`);
 }
 
-// One reader for stdin, shared by every question in this process.
-let prompter: Prompter | null = null;
-const io = () => (prompter ??= new Prompter(process.stdin, process.stdout, values.plain));
+const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
+let workspace: Workspace | undefined;
 
-async function preparedBundle(targetIo = io()): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
+async function preparedBundle(): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
+  const targetIo = workspace ?? lines;
   const check = await prepareBundle(targetIo, { override: bundlePath, env }, Boolean(values.yes));
+  workspace?.release();
   if (check === null) {
-    targetIo.say("Cancelled. I didn't download anything.");
+    lines.say("Cancelled. I didn't download anything.");
     return { ok: false, exitCode: 130 };
   }
   if (!check.ok) {
-    targetIo.say(sanitize(check.reason));
+    lines.say(sanitize(check.reason));
     return { ok: false, exitCode: 1 };
   }
   return { ok: true, bundle: check.bundle, releaseListed: check.releaseListed };
 }
 
 async function confirmAndRun(plan: McpConfigPlan, heading: string, dryRun = false): Promise<number> {
-  say(sanitize(heading));
-  printPlan(say, plan);
+  const io = workspace ?? lines;
+  const write = workspace && !values.yes && !dryRun && (plan.kind === 'file' || plan.kind === 'commands')
+    ? (line: string) => io.say(line) : say;
+  write(sanitize(heading));
+  printPlan(write, plan);
   if (plan.kind === 'nothing') return 0;
   if (plan.kind === 'manual') { say("I didn't change anything; follow the steps above in the client."); return 1; }
   if (dryRun) { say("Dry run: I didn't change anything."); return 0; }
+  if (!values.yes) {
+    const file = plan.kind === 'file';
+    const question = file ? `Apply these changes to ${plan.path}?` : 'Run these commands?';
+    const go = await io.choose(question, [{ label: file ? 'Apply them' : 'Run them', value: true }, { label: 'Cancel', value: false }], 0);
+    workspace?.release();
+    if (!go) { say("Cancelled. I didn't change anything."); return 130; }
+  }
   if (plan.kind === 'file') {
-    if (!values.yes) {
-      const go = await io().choose(sanitize(`Apply these changes to ${plan.path}?`), [{ label: 'Apply them', value: true }, { label: 'Cancel', value: false }], 0);
-      if (!go) { say("Cancelled. I didn't change anything."); return 130; }
-    }
     const written = applyFilePlan(plan);
     if (!written.ok) { say(sanitize(written.reason)); return 1; }
     say(sanitize(`Updated ${plan.path}.`));
     return 0;
-  }
-  if (!values.yes) {
-    const go = await io().choose('Run these commands?', [{ label: 'Run them', value: true }, { label: 'Cancel', value: false }], 0);
-    if (!go) { say("Cancelled. I didn't change anything."); return 130; }
   }
   let ok = true;
   for (const r of runCommands(plan.commands, env)) {
@@ -350,8 +355,7 @@ function status(): number {
 }
 
 async function skillList(): Promise<number> {
-  const bundleIo = values.json ? new Prompter(process.stdin, process.stderr, true) : io();
-  const prepared = await preparedBundle(bundleIo);
+  const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const { bundle } = prepared;
   const skills = bundleSkillCatalog(bundle);
@@ -417,7 +421,8 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     repo,
     explicitDir: values.dir !== undefined,
     env,
-    io: io(),
+    io: workspace ?? lines,
+    workspace,
     bundlePath,
     client: clientOption(),
     mode: modeOption(),
@@ -426,16 +431,12 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
-  process.on('SIGINT', () => handleInterrupt(io()));
-  if (!positionals.length || positionals[0] === 'integration') {
-    const display = opts.io.display;
+  process.on('SIGINT', () => handleInterrupt(lines));
+  if (workspace && !workspace.section) {
     const home = !positionals.length && (values.preview || !Object.keys(values).length);
-    if (display === 'tui' || (home && values.preview && display === 'numbered')) {
-      const { preview } = await import('./preview.ts');
-      return preview(opts, home ? 'home' : 'project', display);
-    }
+    return preview(opts, workspace, home ? 'home' : 'project');
   }
-  await io().splash();
+  if (!workspace) await lines.splash();
   return run(opts);
 }
 
@@ -532,8 +533,8 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
         }
         return { ok: true, client, bundle: resolvedBundle };
       }
-      const bundleIo = json ? new Prompter(process.stdin, process.stderr, true) : io();
-      const check = await prepareBundle(bundleIo, { override: bundlePath, env }, Boolean(values.yes || ci));
+      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env }, Boolean(values.yes || ci));
+      workspace?.release();
       if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
       if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
       if (!hasReview(check.bundle)) {
@@ -601,6 +602,16 @@ async function main(): Promise<number> {
     ]);
     return runMcpTutorial({ env, json: Boolean(values.json) });
   }
+  if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
+    const display = lines.display;
+    if (display === 'tui' || (values.preview && !command && display === 'numbered')) {
+      const screen = display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
+      const section = !command || command === 'integration' ? undefined
+        : command === 'mcp' ? 'MCP' : command[0]!.toUpperCase() + command.slice(1).replaceAll('-', ' ');
+      workspace = new Workspace(screen, section);
+      workspace.project(repo);
+    }
+  }
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (command === 'audit') return runAudit(sub);
   if (command === 'add') return runAdd(sub);
@@ -635,4 +646,4 @@ async function main(): Promise<number> {
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
 }
-process.exitCode = await main();
+process.exitCode = await main().finally(() => workspace?.release());

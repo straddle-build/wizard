@@ -9,14 +9,17 @@ import { openFile, redact, writeLog } from './log.ts';
 import { stepRecord } from './progress.ts';
 import { loadReceipt, type Choices, type Receipt } from './receipt.ts';
 import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection } from './workspace-sandbox.ts';
-import { clean, Numbered, type Action, type Page, type Screen, type View } from './workspace-screen.ts';
+import { clean, type Action, type Page, type Screen, type View } from './workspace-screen.ts';
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
+  readonly section?: string;
+  private active = false;
   private repo = '';
   private stack = '';
   private lines: string[] = [];
@@ -28,15 +31,29 @@ export class Workspace extends Prompter {
   sandbox?: SandboxSession;
   logAvailable = false;
 
-  constructor(screen: Screen) {
-    super(process.stdin, process.stderr);
+  constructor(screen: Screen, section?: string) {
+    super(process.stdin, process.stdout, true);
+    this.section = section;
     this.screen = screen;
   }
 
-  release() { this.screen.release(); }
+  private interrupt = () => {
+    this.release();
+    if (!process.listenerCount('SIGINT')) process.exit(130);
+  };
+
+  release() {
+    this.screen.release();
+    this.active = false;
+    process.off('SIGINT', this.interrupt);
+    if (this.section) {
+      const text = this.printOnExit ?? this.takeLines().join('\n');
+      this.printOnExit = undefined;
+      if (text) super.say(text);
+    }
+  }
+
   override get look() { return null; }
-  override bold(text: string) { return text; }
-  override dim(text: string) { return text; }
   override say(line = '') { this.lines.push(...sanitize(line).split('\n')); }
 
   private takeLines() {
@@ -50,11 +67,16 @@ export class Workspace extends Prompter {
   private page(view: View): Page {
     return {
       project: clean(basename(this.repo)), stack: this.stack, lines: [], items: [], index: 0,
-      summary: this.summary, notice: this.notice, ...view
+      section: this.section, summary: this.summary, notice: this.notice, ...view
     };
   }
 
-  private show(page: Page): Promise<Action> {
+  private async show(page: Page): Promise<Action> {
+    if (!this.active) {
+      process.prependListener('SIGINT', this.interrupt);
+      await discardPending(process.stdin);
+      this.active = true;
+    }
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
 
@@ -330,7 +352,7 @@ export class Workspace extends Prompter {
     let retry = false;
     if (loaded.kind === 'found') {
       const saved = loaded.receipt;
-      title = `Integration · ${saved.state}`;
+      title = `${saved.program === 'integration' ? 'Integration' : clean(saved.program)} · ${saved.state}`;
       const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
       const blocked = setup && /^Status: blocked/i.test(setup.detail);
       if (setup && !setup.done) {
@@ -344,7 +366,7 @@ export class Workspace extends Prompter {
       if (!blocked) lines.push(clean(saved.stateReason));
       lines.push(savedStatus(saved).progress,
         ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
-        ...(retry || saved.state === 'completed' ? [] : ['Run wizard --preview to continue from the saved files.']));
+        ...(retry || saved.state === 'completed' ? [] : ['Run wizard to continue from the saved files.']));
     }
     const items = [{ label: 'Exit to terminal' }];
     if (!lines.length) lines.push(...report);
@@ -366,28 +388,18 @@ export class Workspace extends Prompter {
   }
 }
 
-export async function preview(opts: JourneyOptions, entry: 'home' | 'project', display: 'tui' | 'numbered'): Promise<number> {
-  const workspace = new Workspace(display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered());
-  const restore = () => workspace.release();
-  process.prependListener('SIGINT', restore);
-  process.on('exit', restore);
-  try {
-    let reopen: string | undefined;
-    while (entry === 'project' || reopen || await workspace.home(opts.repo)) {
-      entry = 'home';
-      const code = await start('integration', { ...opts, ...(reopen ? { repo: reopen, explicitDir: true } : {}), workspace, io: workspace });
-      reopen = undefined;
-      if (code === 130 && !workspace.checked) continue;
-      const interrupt = () => { restore(); process.exit(code); };
-      process.prependOnceListener('SIGINT', interrupt);
-      reopen = await workspace.result(code);
-      process.off('SIGINT', interrupt);
-      if (!reopen) return code;
-    }
-    return 0;
-  } finally {
-    restore();
-    process.off('SIGINT', restore);
-    process.off('exit', restore);
+export async function preview(opts: JourneyOptions, workspace: Workspace, entry: 'home' | 'project'): Promise<number> {
+  let reopen: string | undefined;
+  while (entry === 'project' || reopen || await workspace.home(opts.repo)) {
+    entry = 'home';
+    const code = await start('integration', reopen ? { ...opts, repo: reopen, explicitDir: true } : opts);
+    reopen = undefined;
+    if (code === 130 && !workspace.checked) continue;
+    const interrupt = () => { workspace.release(); process.exit(code); };
+    process.prependOnceListener('SIGINT', interrupt);
+    reopen = await workspace.result(code);
+    process.off('SIGINT', interrupt);
+    if (!reopen) return code;
   }
+  return 0;
 }
