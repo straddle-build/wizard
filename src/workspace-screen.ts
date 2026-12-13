@@ -6,6 +6,7 @@ import { sanitize, splash } from './tui.ts';
 export interface Page {
   kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
   title: string;
+  section?: string;
   project: string;
   stack: string;
   lines: string[];

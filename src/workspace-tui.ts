@@ -6,6 +6,7 @@ import { splash } from './tui.ts';
 import { landscape } from './workspace-art.ts';
 import { clean, type Action, type Page, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
+import type { Input as InputStream, Output } from './terminal.ts';
 
 const night = '#081320';
 const raised = '#102036';
@@ -21,7 +22,7 @@ const highlight = { bg: '#164353', fg: sea, bold: true } as const;
 const side = { bg: raised, fg: paper } as const;
 const secondary = { bg: raised, fg: quiet } as const;
 const theme = { ...defaultTheme, primary: accent, muted, highlight, selected: accent, surface: side };
-const linesFor = (lines: string[], width: number) => lines.flatMap((line) => line ? wrap(line, Math.max(1, width - 1)) : ['']);
+const linesFor = (lines: string[], width: number) => lines.flatMap((line) => line ? wrap(clean(line), Math.max(1, width - 1)) : ['']);
 
 function line(frame: Frame, rect: Rect, offset: number, value: string, style: StyleInput = base) {
   text(frame, rect.x, rect.y + offset, truncate(clean(value), rect.columns), style, rect);
@@ -38,38 +39,33 @@ function fresh(key: Key | null) {
   return key?.event === 'press' && (key.alone || key.mouse?.action === 'press');
 }
 
-function shortcuts(page: Page, narrow: boolean, navigation: boolean, scrolling: boolean, overflow: boolean, hasKey: boolean) {
-  if (page.kind === 'busy') return 'Esc Back';
-  if (page.keyIndex === page.index || page.kind === 'secret') {
-    if (page.items.length < 2) return 'Enter Review  Ctrl+U Clear  Esc Back';
-    if (hasKey) return narrow ? 'Enter Review  Ctrl+U Clear  Esc Back' : 'Enter Review key    Ctrl+U Clear    ↑↓ Other options    Esc Back';
-    return narrow ? '↑↓ Options   Enter Review   Esc Back' : '↑↓ Other options    Enter Review key    Esc Back';
-  }
-  if (page.kind === 'input') return 'Enter Confirm    Esc Back';
-  if (page.kind === 'info') return overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
-  if (navigation) return '↑↓ Move    Enter Edit    Esc Back';
-  if (scrolling) return '↑↓ Scroll    Enter Back to choices';
-  if (page.kind === 'edit') return narrow ? 'Tab Draft  ↵ Pick  ? Help  Esc Back'
-    : `↑↓ Preview   Enter Choose   ? Help   1–6 Jump   Tab Draft   Esc ${page.detour ? 'Cancel' : 'Back'}`;
-  if (overflow) return narrow ? 'Enter Select  Tab Scroll  Esc Back' : '↑↓ Move    Enter Select    Tab Scroll details    Esc Back';
-  if (page.editable) return narrow ? 'Tab Draft  ↵ Select  Esc Back' : '↑↓ Move   Enter Select   1–6 Jump   Tab Draft   Esc Back';
-  return '↑↓ Move    Enter Select    Esc Back';
+function searchable(page: Page) {
+  return page.kind === 'edit' || (page.kind === 'menu' && page.keyIndex === undefined);
 }
 
 export class Terminal implements Screen {
   private app?: ReturnType<typeof runApp>;
+  private readonly stdin: InputStream;
+  private readonly stdout: Output;
   private page!: Page;
   private send!: (action: Action) => void;
   private keyRequired = false;
   private overflow = false;
   private input = '';
+  private filter?: { query: string; start: number; indices: number[] };
   private nav = 0;
   private showNav = false;
   private scrolling = false;
   private serial = 0;
 
+  constructor(input: InputStream = process.stdin, output: Output = process.stdout) {
+    this.stdin = input;
+    this.stdout = output;
+  }
+
   release() {
     this.input = '';
+    this.filter = undefined;
     this.app?.stop();
     this.app = undefined;
   }
@@ -78,6 +74,7 @@ export class Terminal implements Screen {
     this.page = page;
     this.send = send;
     this.input = '';
+    this.filter = undefined;
     this.keyRequired = false;
     this.nav = page.field ?? 0;
     this.showNav = false;
@@ -85,6 +82,7 @@ export class Terminal implements Screen {
     this.serial++;
     if (!this.app) {
       this.app = runApp({
+        input: this.stdin, output: this.stdout, heldKeys: true,
         view: (frame) => this.view(frame), keys: (key) => this.key(key),
         colors: process.env.NO_COLOR ? 'none' : undefined, mouse: { motion: false }, theme,
       });
@@ -92,6 +90,49 @@ export class Terminal implements Screen {
       this.app.redraw();
       this.app.settle();
     }
+    return this.app;
+  }
+
+  private shortcuts(narrow: boolean) {
+    const page = this.page;
+    if (page.kind === 'busy') return 'Esc Back';
+    if (page.keyIndex === page.index || page.kind === 'secret') {
+      if (page.items.length < 2) return 'Enter Review  Ctrl+U Clear  Esc Back';
+      if (this.input) return narrow ? 'Enter Review  Ctrl+U Clear  Esc Back' : 'Enter Review key    Ctrl+U Clear    ↑↓ Other options    Esc Back';
+      return narrow ? '↑↓ Options   Enter Review   Esc Back' : '↑↓ Other options    Enter Review key    Esc Back';
+    }
+    if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
+    if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
+    if (this.showNav) return '↑↓ Move    Enter Edit    Esc Back';
+    if (this.scrolling) return '↑↓ Scroll    Enter Back to choices';
+    if (this.filter) {
+      if (!this.filter.indices.length) return 'Backspace Edit    Esc Clear filter';
+      return narrow ? '↑↓ Move  Enter Pick  Esc Clear filter'
+        : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
+    }
+    if (page.kind === 'edit') return narrow ? '/ Filter  Tab Draft  ? Help  ↵ Pick'
+      : `↑↓ Preview  Enter Choose  / Filter  ? Help  1–6 Jump  Tab Draft  Esc ${page.detour ? 'Cancel' : 'Back'}`;
+    if (searchable(page)) {
+      if (narrow) return this.overflow ? '/ Filter  Tab Scroll  ↵ Pick  Esc Back' : '↑↓ Move  / Filter  ↵ Pick  Esc Back';
+      return `↑↓ Move    Type to filter    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Back`;
+    }
+    if (this.overflow) return narrow ? 'Enter Select  Tab Scroll  Esc Back' : '↑↓ Move    Enter Select    Tab Scroll details    Esc Back';
+    if (page.editable) return narrow ? 'Tab Draft  ↵ Select  Esc Back' : '↑↓ Move   Enter Select   1–6 Jump   Tab Draft   Esc Back';
+    return '↑↓ Move    Enter Select    Esc Back';
+  }
+
+  private search(value: string) {
+    const page = this.page;
+    const start = this.filter?.start ?? page.index;
+    const query = clean(value);
+    const term = query.trim().normalize().toLowerCase();
+    const indices: number[] = [];
+    page.items.forEach(({ label, hint }, index) => {
+      if (!term || clean(label).normalize().toLowerCase().includes(term) ||
+        (hint && clean(hint).normalize().toLowerCase().includes(term))) indices.push(index);
+    });
+    this.filter = { query, start, indices };
+    page.index = term ? indices[0] ?? start : start;
   }
 
   private key(key: Key) {
@@ -116,10 +157,19 @@ export class Terminal implements Screen {
       this.keyRequired = false;
       return true;
     }
+    if (!this.showNav && !this.scrolling && !this.filter && searchable(page) &&
+      ((key.name === 'char' && !key.ctrl && !key.alt) || key.name === 'paste') &&
+      (key.text === '/' || page.kind === 'menu')) {
+      this.search(key.text === '/' ? '' : key.text);
+      return true;
+    }
     if (key.name === 'paste' || key.event !== 'press') return true;
     if (key.name === 'escape') {
-      if (this.showNav || this.scrolling) this.app?.focus(`options${this.serial}`);
-      else this.send({ kind: 'back' });
+      if (this.showNav || this.scrolling) this.app?.focus(`${this.filter ? 'filter' : 'options'}${this.serial}`);
+      else if (this.filter) {
+        page.index = this.filter.start;
+        this.filter = undefined;
+      } else this.send({ kind: 'back' });
       return true;
     }
     if (page.kind === 'info' && key.name === 'enter' && key.alone) this.send({ kind: 'back' });
@@ -152,7 +202,9 @@ export class Terminal implements Screen {
     const page = this.page;
     const current = rail ? this.nav : page.index;
     const id = `${rail ? 'fields' : 'options'}${this.serial}`;
-    const content = items.map(({ label, tag }, index) => {
+    const filter = rail ? undefined : this.filter;
+    const describe = (index: number) => {
+      let { label, tag } = items[index]!;
       const pointer = index === current ? '›' : ' ';
       const marker = rail ? `${pointer}${index + 1} ` : index === current ? '> ' : index === page.selected ? '● ' : '  ';
       const badge = !rail && index === page.selected ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
@@ -162,10 +214,12 @@ export class Terminal implements Screen {
         if (label === 'Business model') label = 'Model';
       }
       return { value: String(index), label: pair(`${marker}${clean(label)}`, clean(badge), width) };
-    });
+    };
+    const content = filter ? filter.indices.map(describe) : items.map((_, i) => describe(i));
     Listbox.Root(frame, {
-      id, label: rail ? 'Edit integration' : page.title, items: content, value: '', highlighted: String(current),
-      style: rail ? side : base, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
+      id, label: rail ? 'Edit integration' : page.title, items: content, value: '', highlighted: content.length ? String(current) : '',
+      style: filter ? undefined : rail ? side : base, theme: filter ? { surface: highlight } : undefined,
+      focusable: !this.filter, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
       typeahead: false, spaceSelects: false, autoFocus: rail === this.showNav, wheelAsArrows: true,
       onFocus: () => this.focus(frame, rail),
       onHighlight: (value) => { if (rail) this.nav = Number(value); else page.index = Number(value); },
@@ -179,11 +233,26 @@ export class Terminal implements Screen {
           else this.keyRequired = true;
         } else this.send({ kind: rail ? 'jump' : 'choose', index });
       },
-    }, (root) => Listbox.Content(root, rect, slots && ((list) => {
-      // Like the SDK finder, give each action its own hit area but keep one keyboard owner.
-      slots.forEach((row, i) => Listbox.Item(list, row,
-        i === page.keyIndex ? () => this.maskedField(frame, row, i === current) : null, content[i]!));
-    })));
+    }, (root) => {
+      if (filter) {
+        const field = { ...rect, rows: 1 };
+        paint(frame, field, side);
+        line(frame, field, 0, ' Filter: ', { ...accent, bg: raised });
+        Input.Root(frame, {
+          id: `filter${this.serial}`, label: 'Filter', value: filter.query, style: side, autoFocus: true,
+          onFocus: () => this.focus(frame, false),
+          onValueChange: value => this.search(value),
+          onKey: key => root.api.navigate(key),
+        }, input => Input.Field(input, { ...field, x: field.x + 9, columns: field.columns - 10 }));
+        rect = { ...rect, y: rect.y + 1, rows: rect.rows - 1 };
+        if (!content.length) return line(frame, rect, 0, '  No matches', muted);
+      }
+      Listbox.Content(root, rect, slots && ((list) => {
+        // Like the SDK finder, give each action its own hit area but keep one keyboard owner.
+        slots.forEach((row, i) => Listbox.Item(list, row,
+          i === page.keyIndex ? () => this.maskedField(frame, row, i === current) : null, content[i]!));
+      }));
+    });
   }
 
   private scroll(frame: Frame, rect: Rect, lines: string[]) {
@@ -302,6 +371,7 @@ export class Terminal implements Screen {
     let row = portrait + 1;
     line(frame, rect, row++, pair(p.project, p.correct ? '0 Edit' : '', rect.columns), { ...side, bold: true });
     line(frame, rect, row++, p.stack, secondary);
+    if (p.section) return;
     row += panel.rows - row >= 11 ? 2 : 1;
     const summary = p.summary;
     const count = summary?.filter(item => item.tag !== 'Choose').length ?? 0;
@@ -327,8 +397,9 @@ export class Terminal implements Screen {
   private editor(frame: Frame, rect: Rect, compact: boolean) {
     const p = this.page;
     const item = p.items[p.index]!;
-    const rows = Math.min(p.items.length, Math.max(1, rect.rows - 1));
+    const rows = Math.min(this.choiceRows(), Math.max(2, rect.rows - 1));
     this.list(frame, { ...rect, rows }, p.items);
+    if (this.filter && !this.filter.indices.length) return;
     const gap = compact ? 0 : rect.rows - rows >= 9 ? 2 : 1;
     const rest = { ...rect, y: rect.y + rows + gap, rows: rect.rows - rows - gap };
     const pad = compact ? 0 : 2;
@@ -345,6 +416,10 @@ export class Terminal implements Screen {
     if (!compact) line(frame, body, top, `${label}  ·  ${item.label}`, { ...accent, bg: raised });
     hint.forEach((s, i) => line(frame, body, start + i, s, side));
     if (showDetail) detail.forEach((s, i) => line(frame, body, more + i, s, secondary));
+  }
+
+  private choiceRows() {
+    return this.filter ? 1 + Math.max(1, this.filter.indices.length) : this.page.items.length;
   }
 
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
@@ -372,10 +447,10 @@ export class Terminal implements Screen {
       return;
     }
     const lead = p.kind === 'review' && !wide && p.summary ? [p.summary.map(s => s.tag).join(' · '), ''] : [];
-    const hint = p.items[p.index]?.hint;
+    const hint = this.filter && !this.filter.indices.length ? undefined : p.items[p.index]?.hint;
     const copy = linesFor([...lead, ...p.lines, ...(hint ? [hint] : [])], rest.columns);
     if (!p.items.length) return this.scroll(frame, rest, copy);
-    const rows = Math.min(p.items.length, Math.max(1, rest.rows - (copy.length ? 3 : 0)));
+    const rows = Math.min(this.choiceRows(), Math.max(2, rest.rows - (copy.length ? 3 : 0)));
     const space = !copy.length || compact ? 0 : rest.rows - rows - copy.length >= 4 ? 2 : 1;
     const description = Math.min(copy.length, Math.max(0, rest.rows - rows - space));
     this.list(frame, { ...rest, y: rest.y + description + space, rows }, p.items);
@@ -386,7 +461,7 @@ export class Terminal implements Screen {
     const p = this.page;
     const { columns, rows } = frame.rect;
     const compact = rows < 18 || columns < 60;
-    const wide = columns >= 80 && rows >= 20 && !!(p.summary || p.stack);
+    const wide = columns >= 80 && rows >= 20 && (p.section ? !process.env.NO_COLOR : !!(p.summary || p.stack));
     this.overflow = false;
     frame.mouse = p.kind === 'edit' || p.kind === 'home' || p.kind === 'review';
     paint(frame, frame.rect, base);
@@ -397,7 +472,7 @@ export class Terminal implements Screen {
     } else {
       const status = !wide && p.notice ? 1 : 0;
       const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
-      const name = compact ? '✦ Build' : '✦  Straddle Wizard  /  Build';
+      const name = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'}`;
       const context = wide ? p.notice ?? (p.summary ? 'Integration draft' : '') : p.project;
       line(frame, header!, 0, pair(name, context, area.columns), accent);
       if (status) line(frame, footer!, footer!.rows - 2, p.notice!, { bg: night, fg: gold });
@@ -418,7 +493,7 @@ export class Terminal implements Screen {
       }
       if (wide || !this.showNav) this.panel(frame, main, compact, wide);
     }
-    const keys = shortcuts(p, columns < 76, this.showNav, this.scrolling, this.overflow, !!this.input);
+    const keys = this.shortcuts(columns < 76);
     line(frame, area, area.rows - 1, keys, muted);
   }
 }
