@@ -56,6 +56,22 @@ test('filtering duplicate labels by their hints keeps the original choice across
   released();
 });
 
+test('long choices require paging to the target and keep the full selection in scrollback', rich, async t => {
+  const { io, input, see, released, written } = terminal(t);
+  const target = `Apply to /${'checkout/'.repeat(40)}billing.json`;
+  const choice = io.choose('Update?', [{ label: target, value: true }, { label: 'Cancel', value: false }], 0);
+  await see('PgDn More');
+  input.write('\r');
+  await setImmediate();
+  assert.equal(input.isRaw, true);
+  input.write('\x1b[6~');
+  await see('billing.json');
+  input.write('\r');
+  assert.equal(await choice, true);
+  assert.ok(stripAnsi(written()).includes(target));
+  released();
+});
+
 test('no match, pasted answers, repeated and batched Enter cannot take the default', rich, async t => {
   const { io, input, see, released } = terminal(t);
   const options = [{ label: 'Run', value: true }, { label: 'Stop', value: false }];

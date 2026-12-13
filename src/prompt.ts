@@ -18,15 +18,23 @@ export async function prompt<T>(input: InputStream, output: Output, options?: re
   let answer: string | T | null = null;
   let summary: string | undefined;
 
+  // Keep the question above a short menu in view. Allow one row per other choice
+  // and enough room for the longest focused choice, up to seven rows in total.
+  let menuRows = items ? Math.max(1, items.length) : 0;
+  if (items && menuRows < 7) {
+    const width = Math.max(1, (output.columns ?? 0) - 2);
+    for (const item of items) {
+      menuRows = Math.max(menuRows, items.length - 1 + wrap(item.label, width).length + wrap(item.hint, width).length);
+      if (menuRows >= 7) break;
+    }
+  }
+
   const app = runApp({
-    input, output, rows: items ? 9 : 2, heldKeys: true, surfaces: false,
+    input, output, rows: 2 + Math.min(menuRows, 7), heldKeys: true, surfaces: false,
     colors: process.env.NO_COLOR ? 'none' : undefined,
     view(frame) {
       const { columns, rows } = frame.rect;
-      if (summary !== undefined) {
-        text(frame, 0, 0, truncate(summary, columns));
-        return;
-      }
+      if (summary !== undefined) return;
       const label = items ? 'Filter' : 'Answer';
       text(frame, 0, 0, `${label}: `, frame.theme.heading);
       Input.Root(frame, {
@@ -98,7 +106,7 @@ export async function prompt<T>(input: InputStream, output: Output, options?: re
           const current = matches[index];
           if (!current || page < last) return true;
           answer = current.value;
-          summary = `> ${current.label}`;
+          summary = `> ${current.label}${current.hint ? `  ${current.hint}` : ''}`;
         } else {
           answer = query.trim();
           summary = query;
@@ -112,6 +120,7 @@ export async function prompt<T>(input: InputStream, output: Output, options?: re
   process.prependOnceListener('SIGINT', app.stop);
   try {
     await app.done();
+    if (summary !== undefined) output.write(`${summary}\n`);
     return answer;
   } finally {
     input.off('end', app.stop);
