@@ -82,10 +82,9 @@ function emitReviewJson(result: StandaloneReviewResult): never {
   process.exit(result.exitCode);
 }
 function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryError>[0], message: string, choices?: readonly string[]): never {
-  const exitCode = code === 'execution_error' ? 1 : 2;
-  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message, exitCode);
+  if (!json) fail(choices ? `${message}\nChoices: ${choices.join(', ')}` : message);
   process.stdout.write(`${formatDiscoveryError(code, message, choices)}\n`);
-  process.exit(exitCode);
+  process.exit(2);
 }
 function readArgs() {
   try {

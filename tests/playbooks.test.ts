@@ -43,7 +43,7 @@ test('guides distinguish creation dates and stored statuses from events and curr
   assert.match(resolvePlaybook('returns')!.timeBasis, /--days.*created_at.*not .*failed or was returned/i);
   const volume = resolvePlaybook('account-cash-flow')!;
   assert.match(volume.timeBasis, /created_at/);
-  assert.match(volume.caveats.join(' '), /all stored statuses.*not bank transfers/i);
+  assert.match(volume.caveats.join(' '), /exclude failed, reversed, and cancelled payments.*not bank transfers/i);
   assert.match(resolvePlaybook('identity-review')!.timeBasis, /age_days.*creation.*not time in review/i);
   assert.match(resolvePlaybook('payment-progress')!.timeBasis, /cancellation candidates.*stored status.*sync/i);
 });
@@ -74,13 +74,6 @@ function readJson(result: RunResult, exitCode: number) {
 
 test('list and guide commands work offline without permission to read the project or home', async () => {
   const opts = offline();
-  const list = await runWizard(['playbook', 'list', '--plain'], opts);
-  assert.equal(list.code, 0, list.stderr);
-  assert.match(list.stdout, /guide only/i);
-  for (const [slug, , question] of guides) {
-    assert.ok(list.stdout.includes(`wizard playbook ${slug}`));
-    assert.match(list.stdout, question);
-  }
   const catalog = readJson(await runWizard(['playbook', 'list', '--json'], opts), 0);
   assert.equal(catalog.overview_url, 'https://docs.straddle.com/playbooks/overview');
   assert.deepEqual(catalog.playbooks.map((guide: { slug: string }) => guide.slug), slugs);
@@ -91,6 +84,18 @@ test('list and guide commands work offline without permission to read the projec
     assert.deepEqual(guide.argv, ['wizard', 'playbook', guide.slug]);
     assert.ok(guide.evidence.length && guide.time_basis && guide.caveats.length);
     assert.match(guide.execution_note, /never.*investigation/i);
+  }
+  const list = await runWizard(['playbook', 'list', '--plain'], opts);
+  assert.equal(list.code, 0, list.stderr);
+  const [header, ...entries] = list.stdout.split(/\n(?=wizard playbook )/);
+  assert.match(header!, /guide only/i);
+  assert.equal(entries.length, guides.length);
+  for (const [index, [slug, , question]] of guides.entries()) {
+    const entry = entries[index]!;
+    assert.ok(entry.startsWith(`wizard playbook ${slug}\n`), entry);
+    assert.match(entry, question);
+    assert.match(entry, /\n {2}Evidence: \S/);
+    for (const item of catalog.playbooks[index].evidence) assert.ok(header!.includes(item) || entry.includes(item), `${slug}: ${item}`);
   }
   const detail = await runWizard(['playbook', 'returns'], opts);
   assert.equal(detail.code, 0, detail.stderr);

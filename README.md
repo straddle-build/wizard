@@ -115,7 +115,7 @@ To check local setup health without starting a coding agent, run `wizard doctor`
 
 ## Find a payment guide
 
-In a [source build](docs/usage.md#develop-and-test-wizard), use `wizard playbook list` to browse seven [payment guides](docs/usage.md#browse-payment-playbooks-offline) offline. For example, `wizard playbook returns` explains which dates and records you need to investigate a failed payment. It doesn't connect to an account or run the investigation.
+In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js playbook list` to browse seven [payment guides](docs/usage.md#browse-payment-playbooks-offline) offline. For example, `node dist/cli.js playbook returns` explains which dates and records you need to investigate a failed payment. It doesn't connect to an account or run the investigation.
 
 ## Contribute
 

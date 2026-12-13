@@ -28,13 +28,12 @@ export interface PlaybookGuide {
   readonly canRun: false;
   readonly executionNote: string;
   readonly argv: readonly ['wizard', 'playbook', PlaybookSlug];
-  readonly keywords: readonly string[];
 }
 
 const SCOPE = 'Environment, acting account, and time of the last complete sync.';
 const GUIDE_ONLY = 'Guide only. Even after an upgrade, this command never runs an investigation or reads live or local account data.';
 
-type GuideContent = Pick<PlaybookGuide, 'title' | 'summary' | 'answers' | 'evidence' | 'timeBasis' | 'caveats' | 'aliases' | 'keywords'>;
+type GuideContent = Pick<PlaybookGuide, 'title' | 'summary' | 'answers' | 'evidence' | 'timeBasis' | 'caveats' | 'aliases'>;
 
 const CONTENT: Record<PlaybookSlug, GuideContent> = {
   'reconcile-payments': {
@@ -48,7 +47,6 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
       'A zero amount can mean the funding event is missing. Verify the event before interpreting the total.',
     ],
     aliases: ['reconcile', 'reconciliation'],
-    keywords: ['deposit', 'funding', 'bank transfer', 'outstanding'],
   },
   'payment-progress': {
     title: 'Check payment progress',
@@ -58,7 +56,6 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     timeBasis: 'Cancellation candidates reflect the stored status at the last sync.',
     caveats: ['Check current status, hold details, and permissions before relying on a candidate list.'],
     aliases: ['pipeline', 'progress'],
-    keywords: ['payment status', 'cancel', 'on hold', 'scheduled'],
   },
   returns: {
     title: 'Investigate failed and returned payments',
@@ -68,7 +65,6 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     timeBasis: 'In the Straddle CLI, --days filters by payment creation time (created_at), not when the payment failed or was returned.',
     caveats: ['A payment created before the window can be missing even if it failed today. Records with missing or invalid creation dates remain in the report.'],
     aliases: ['return', 'failed-payments', 'failures', 'reversals'],
-    keywords: ['failed', 'reversed', 'returned', 'ACH return', 'repeat failures'],
   },
   'identity-review': {
     title: 'Review identity queue items',
@@ -78,7 +74,6 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     timeBasis: 'age_days counts whole days since resource creation, not time in review.',
     caveats: ['Review duration requires the time the item entered review. Marketplace customers and paykeys belong to the platform.'],
     aliases: ['review-queue', 'identity'],
-    keywords: ['customer', 'verification', 'review queue', 'paykey'],
   },
   'expiring-paykeys': {
     title: 'Find paykeys that need attention',
@@ -88,17 +83,15 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     timeBasis: 'The expiration window uses whole days remaining until expires_at, rounded down.',
     caveats: ['Expiration takes priority over a block. Without a valid expires_at, zero days remaining does not prove expiration.'],
     aliases: ['expiring', 'paykeys', 'blocked-paykeys'],
-    keywords: ['expiration', 'blocked', 'unblock', 'bank connection'],
   },
   'account-cash-flow': {
     title: 'Compare charge and payout volume',
     summary: 'Compare payment creation volume by day or seven-day period.',
     answers: 'How many charges and payouts did you create, and what were the totals?',
-    evidence: [SCOPE, 'Payment types, amounts, creation dates, reporting window, and local time zone.'],
+    evidence: [SCOPE, 'Payment types, statuses, amounts, creation dates, reporting window, and local time zone.'],
     timeBasis: 'Group payments by created_at in the local time zone. Seven-day periods start on the first day of the window.',
-    caveats: ['Payment creation volume includes all stored statuses, even failed and canceled payments. It measures payment activity, not bank transfers.'],
+    caveats: ['Counts and totals exclude failed, reversed, and cancelled payments but include payments that have not settled. They measure payment creation volume, not bank transfers.'],
     aliases: ['cashflow', 'cash-flow', 'volume'],
-    keywords: ['charges', 'payouts', 'daily', 'weekly', 'net volume'],
   },
   'investigate-data': {
     title: 'Investigate payment data',
@@ -108,7 +101,6 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     timeBasis: 'Results reflect the last sync. Without a date filter, the status summary covers all stored dates.',
     caveats: ['Search limits can hide matches. Use SQL for complete counts and separate charges from payouts when direction matters.'],
     aliases: ['search', 'sql', 'data'],
-    keywords: ['search', 'query', 'local records', 'payment totals'],
   },
 };
 
@@ -157,8 +149,9 @@ export function formatPlaybookList(json: boolean): string {
   return [
     'Payment operations playbooks',
     GUIDE_ONLY,
+    `Evidence for every guide: ${SCOPE}`,
     '',
-    ...PLAYBOOKS.map(({ argv, answers }) => `${argv.join(' ')}\n  ${answers}`),
+    ...PLAYBOOKS.map(({ argv, answers, evidence }) => `${argv.join(' ')}\n  ${answers}\n  Evidence: ${evidence.filter((item) => item !== SCOPE).join(' ')}`),
     '',
     `Overview: ${PLAYBOOKS_OVERVIEW_URL}`,
   ].join('\n');
@@ -182,7 +175,7 @@ export function formatPlaybook(guide: PlaybookGuide, json: boolean): string {
 }
 
 export function formatDiscoveryError(
-  code: 'invalid_arguments' | 'unknown_playbook' | 'unsupported_option' | 'execution_error',
+  code: 'invalid_arguments' | 'unknown_playbook' | 'unsupported_option',
   message: string,
   validChoices?: readonly string[],
 ): string {
