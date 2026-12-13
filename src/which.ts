@@ -1,0 +1,90 @@
+import type { buildAgentContext } from './agent-context.ts';
+
+type Catalog = ReturnType<typeof buildAgentContext>;
+type Action = Catalog['actions'][number];
+type Match = Omit<Action, 'argv'> & { argv: readonly string[] };
+
+export function isWhichQuery(query: string | undefined): query is string {
+  return query !== undefined && /^.{1,256}$/u.test(query) && !/[\p{Cc}\p{Cf}]/u.test(query) && query.trim() !== '';
+}
+
+function candidates(catalog: Catalog) {
+  const actions = new Map<string, Match>(catalog.actions.map(action => [action.id, action]));
+  const routes = new Map(catalog.skills.items.map(skill => [skill.name, skill.route]));
+  for (const skill of catalog.skills.items) {
+    if (skill.name === 'straddle-ask' && actions.has('ask')) continue;
+    const route = actions.get(skill.route);
+    const id = skill.name.startsWith('straddle-') ? skill.name : `skill:${skill.name}`;
+    actions.set(id, {
+      ...(route ?? actions.get('skill.run')!), id, title: `Run skill ${skill.name}`,
+      summary: route?.summary ?? 'Run this skill from the inspected plugin bundle.',
+      argv: skill.argv, aliases: [], flags: skill.flags, inputs: skill.inputs, json_supported: false,
+    });
+  }
+  for (const item of catalog.audit_areas.items) {
+    const route = routes.get(item.skill);
+    const target = actions.get(route === 'review' || route === 'audit' ? route : 'audit.area')!;
+    const id = `audit:${item.area}`;
+    actions.set(id, {
+      ...target, id, title: `Audit ${item.area}`, summary: `Run the ${item.skill} skill for this audit area.`,
+      argv: item.argv, aliases: [], flags: item.flags, inputs: item.inputs, json_supported: false,
+    });
+  }
+  return actions;
+}
+
+const filler = new Set(['a', 'an', 'and', 'for', 'i', 'in', 'my', 'of', 'on', 'the', 'this', 'to', 'with', 'wizard', 'straddle']);
+
+function words(text: string) {
+  return (text.toLowerCase().match(/[a-z0-9_]+/g) ?? [])
+    .filter(word => !filler.has(word))
+    .map(word => word.replace(/(?<=[^su])s$/, ''));
+}
+
+function score(action: Match, terms: Set<string>, change: boolean) {
+  const names = words(`${action.id} ${action.title} ${action.argv.join(' ')} ${action.aliases.flat().join(' ')}`);
+  const summary = words(action.summary);
+  let points = 0;
+  for (const term of terms) {
+    if (names.includes(term)) points += 3;
+    else if (summary.includes(term)) points += 2;
+  }
+  if (terms.size === 1 && terms.has(action.id)) points++;
+  if (change && action.id.startsWith('add.') && points > (terms.has('add') ? 3 : 0)) points += 3;
+  return points;
+}
+
+export function findActions(query: string, catalog: Catalog) {
+  const actions = candidates(catalog);
+  const ask = actions.get('ask') ?? actions.get('straddle-ask');
+  const question = /\?|\b(ask|how|what|why|when|where|who|explain|understand|learn)\b/i.test(query);
+  const change = /\b(add|install|implement|set up|configure|integrate|migrate|enable)\b/i.test(query);
+  const result = { schema_version: catalog.schema_version, wizard_version: catalog.wizard_version, ok: true };
+  if (question && ask) return { ...result, ambiguous: false, matches: [ask], recovery: null };
+  const terms = new Set(words(query));
+  const ranked = [];
+  for (const action of actions.values()) {
+    if (question && action.effects.length) continue;
+    const points = score(action, terms, change);
+    if (points) ranked.push({ action, points });
+  }
+  ranked.sort((a, b) => b.points - a.points || a.action.argv.length - b.action.argv.length);
+  const best = ranked[0]?.points ?? 0;
+  const matches: Match[] = [];
+  for (const { action, points } of ranked) {
+    if (matches.length === 5 || points < best - 1) break;
+    if (matches.length === 4 && matches.every(match => match.output === action.output)) continue;
+    matches.push(action);
+  }
+  if (!change && terms.size === 1 && matches.length === 1 && matches[0]?.id.startsWith('add.')) {
+    matches.push(ask ?? actions.get('agent-context')!);
+  }
+  const ambiguous = matches.length > 1 && (terms.size === 1 || best === ranked[1]?.points);
+  const recovery = !matches.length || ambiguous || question ? {
+    argv: ['wizard', 'agent-context', '--json'],
+    note: question
+      ? 'No Ask action is available locally. Visit docs.straddle.com for answers or browse the installed commands.'
+      : 'Browse all installed actions or describe the task with a more specific verb.',
+  } : null;
+  return { ...result, ambiguous, matches, recovery };
+}
