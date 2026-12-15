@@ -190,13 +190,13 @@ test('CI and dumb interactive terminals retain scripted journey prompts', async 
 
 type Step = string | { type: string } | ((view: View) => Step);
 
-async function visit(cwd: string, steps: Step[], unanswered = 0) {
+async function visit(cwd: string, steps: Step[], unanswered = 0, env: NodeJS.ProcessEnv = {}) {
   const commands: string[][] = [];
   const projects: (string | undefined)[] = [];
   const questions: string[] = [];
   const screens: string[] = [];
   const code = await runHome({
-    cwd, env: {},
+    cwd, env,
     async show(view) {
       const items = view.items ?? [];
       screens.push([view.title, view.project, view.notice, ...view.lines ?? [], ...items.flatMap(i => [i.label, i.hint])].join('\n'));
@@ -343,10 +343,28 @@ test('Find explains matches and offers Ask or Browse without running a guess', a
   ]);
   assert.match(screens[2]!, /Understand webhook events/);
   assert.match(screens[2]!, /docs.straddle.com\/webhooks/);
-  assert.match(screens[2]!, /wizard add webhooks[\s\S]*Requires:[\s\S]*Effects:[\s\S]*Approval:/);
+  assert.match(screens[2]!, /straddle-wizard add webhooks[\s\S]*Requires:[\s\S]*Effects:[\s\S]*Approval:/);
   assert.match(screens.at(-2)!, /zzzzqqzz[\s\S]*Ask[\s\S]*Browse/);
   assert.deepEqual(commands, [['add', 'webhooks']]);
   assert.deepEqual(projects, [cwd]);
+});
+
+test('Home shows the launch prefix but dispatches only the selected subcommand', async t => {
+  const cwd = directory(t);
+  const saved = newReceipt({ repo: cwd, program: 'setup', pid: process.pid });
+  saveReceipt(saved);
+  const { commands, screens } = await visit(cwd, [
+    'Build', 'Start a new integration', 'Inspect', 'Continue',
+    'Ctrl+K', { type: 'webhook' }, 'Add webhooks', 'Developer tools', 'Docs', 'Back', 'Exit',
+  ], 0, { STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  assert.deepEqual(commands, [['integration'], ['resume'], ['add', 'webhooks']]);
+  const text = screens.join('\n');
+  assert.match(text, /straddle wizard integration /);
+  assert.match(text, /straddle wizard integrate /);
+  assert.match(text, /straddle wizard resume/);
+  assert.match(text, /straddle wizard add webhooks/);
+  assert.match(text, /straddle wizard ask <question>/);
+  assert.match(text, /Wizard: straddle wizard --help/);
 });
 
 test('Find keeps Home and search local and dispatches the selected discovery command', async t => {

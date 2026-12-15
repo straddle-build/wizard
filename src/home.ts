@@ -4,6 +4,7 @@ import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
 import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS, type AskClientName, type McpClientName } from './clients.ts';
+import { wizardCmd, wizardCommandTokens } from './command.ts';
 import { savedStatus } from './journey.ts';
 import { redact } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
@@ -28,13 +29,13 @@ const groups = [
   { value: 'investigate', label: 'Investigate payments', hint: 'Find a playbook by the question it answers' },
   { value: 'tools', label: 'Developer tools', hint: 'Agents, skills, MCP, SDKs and diagnostics' },
 ];
-const build = [
-  { value: 'integration', label: 'Start a new integration', hint: 'wizard integration · Full journey from setup to go-live' },
+const build = (prefix: string) => [
+  { value: 'integration', label: 'Start a new integration', hint: `${prefix} integration · Full journey from setup to go-live` },
   { value: 'migrate', label: 'Migrate from another provider' },
   { value: 'adopt', label: 'Adopt an existing Straddle integration' },
   { value: 'setup', label: 'Check project setup' },
   { value: 'plan', label: 'Plan an integration' },
-  { value: 'integrate', label: 'Implement an approved plan', hint: 'wizard integrate · Implementation step only' },
+  { value: 'integrate', label: 'Implement an approved plan', hint: `${prefix} integrate · Implementation step only` },
   { value: 'test', label: 'Test in Sandbox' },
   { value: 'go-live', label: 'Check production readiness' },
 ];
@@ -68,15 +69,15 @@ const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
   'mcp.remove': MCP_CLIENT_NAMES,
   review: REVIEW_CLIENTS,
 };
-const catalog = buildAgentContext();
+type Catalog = ReturnType<typeof buildAgentContext>;
 const warning = 'Remove the credential or payment ID before asking.';
 const sensitive = /\b(?:(?:sk|pk|rk|whsec|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
 const privateText = (text: string) => sensitive.test(text) || redact(text, { prose: true }) !== text;
-const matches = (query: string) => isWhichQuery(query) ? findActions(query, catalog).matches : [];
+const matches = (catalog: Catalog, query: string) => isWhichQuery(query) ? findActions(query, catalog).matches : [];
 
-function suggest(draft: string) {
+function suggest(catalog: Catalog, draft: string) {
   if (privateText(draft)) return { warning };
-  const shortcuts = matches(draft).slice(0, 2).map(match => match.title).join(' · ');
+  const shortcuts = matches(catalog, draft).slice(0, 2).map(match => match.title).join(' · ');
   return { shortcuts };
 }
 
@@ -114,13 +115,13 @@ async function selectProject(show: Show, cwd: string, selected?: string) {
   }
 }
 
-function savedWork(project: string) {
+function savedWork(project: string, prefix: string) {
   const saved = loadReceipt(project);
   if (saved.kind === 'none') return [];
   if (saved.kind === 'invalid') return [{ value: 'invalid', label: 'Saved receipt is unreadable', hint: 'Wizard left the file unchanged.' }];
   const { progress } = savedStatus(saved.receipt);
   const label = saved.receipt.state === 'completed' ? 'Finished' : 'Continue';
-  return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: 'Check current files with wizard resume' }];
+  return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: `Check current files with ${prefix} resume` }];
 }
 
 async function conversation(opts: HomeOptions, question: string) {
@@ -157,14 +158,15 @@ async function investigate(show: Show, id?: string) {
   }
 }
 
-async function find(show: Show, draft: string) {
+async function find(show: Show, draft: string, catalog: Catalog) {
+  const ask = catalog.actions.find(action => action.id === 'ask')!.argv.join(' ');
   let query = draft.trim();
   for (; ;) {
     if (!query) query = await input(show, 'Find an action', ['Describe a task, for example, add webhooks.']) ?? '';
     if (!query) return { draft };
     if (privateText(query)) return { draft: query, id: 'ask' };
     const webhook = /\bwebhooks?\b/i.test(query);
-    const results = matches(query);
+    const results = matches(catalog, query);
     const items = results.filter(m => m.id !== 'ask').map(m => ({
       value: m.id, label: m.id === 'add.webhooks' ? 'Add webhooks to this project' : m.title,
       hint: [m.argv.join(' '), m.summary, `Requires: ${m.prerequisites.join('; ') || 'none'}`,
@@ -174,7 +176,7 @@ async function find(show: Show, draft: string) {
       ...items,
       {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
-        hint: 'wizard ask <question>\nRequires: Claude Code or Codex\nEffects: Start a public docs session. No project or account access.\nApproval: Choose an agent and confirm any download.'
+        hint: `${ask}\nRequires: Claude Code or Codex\nEffects: Start a public docs session. No project or account access.\nApproval: Choose an agent and confirm any download.`
       },
       ...(webhook ? [{ value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },
@@ -197,18 +199,21 @@ async function pluginTarget({ show, env }: HomeOptions, skill: boolean) {
   const value = await input(show, `Enter ${label}`);
   if (!value) return;
   if (skill ? isSkillId(value) : /^[a-z0-9][a-z0-9-]*$/.test(value)) return value;
-  await show({ kind: 'info', title: `Invalid ${label}`, lines: ['Check the available names with wizard skill list.'] });
+  await show({ kind: 'info', title: `Invalid ${label}`, lines: [`Check the available names with ${wizardCmd('skill list', { env })}.`] });
 }
 
 export async function runHome(opts: HomeOptions) {
   const { show, cwd, run } = opts;
+  const tokens = wizardCommandTokens({ env: opts.env });
+  const prefix = tokens.join(' ');
+  const catalog = buildAgentContext(undefined, tokens);
   let project: string | undefined;
-  const home = { draft: '', placeholder: 'Try "How do payment holds work?"', suggest };
+  const home = { draft: '', placeholder: 'Try "How do payment holds work?"', suggest: (draft: string) => suggest(catalog, draft) };
   for (; ;) {
     const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
     const items = [
       { label: 'Ask about public docs', value: 'ask' }, ...groups,
-      ...(project ? savedWork(project) : []), { label: 'Find an action', value: 'find' }, select, { label: 'Exit', value: 'exit' },
+      ...(project ? savedWork(project, prefix) : []), { label: 'Find an action', value: 'find' }, select, { label: 'Exit', value: 'exit' },
     ];
     const action = await show({
       kind: 'home', title: 'Straddle Wizard', home, items,
@@ -218,13 +223,13 @@ export async function runHome(opts: HomeOptions) {
     let id = action.kind === 'choose' ? items[action.index]!.value : action.kind === 'input' ? 'ask' : action.kind;
     if (id === 'back' || id === 'exit') return 0;
     if (id === 'find') {
-      const found = await find(show, home.draft);
+      const found = await find(show, home.draft, catalog);
       home.draft = found.draft;
       if (!found.id || found.id === 'home') continue;
       id = found.id;
     }
     if (id === 'build' || id === 'manage' || id === 'tools') {
-      const choices = id === 'build' ? build : id === 'manage' ? [...manage, select] : tools;
+      const choices = id === 'build' ? build(prefix) : id === 'manage' ? [...manage, select] : tools;
       const picked = await choose(show, groups.find(g => g.value === id)!.label, choices);
       if (!picked) continue;
       id = picked;
@@ -245,7 +250,7 @@ export async function runHome(opts: HomeOptions) {
       await show({
         kind: 'info', title: 'Docs, CLI and SDK reference', lines: [
           'Docs: https://docs.straddle.com/guides/overview', 'Webhooks: https://docs.straddle.com/webhooks/overview/101',
-          'SDKs: https://docs.straddle.com/developer-tools/sdks', 'Straddle CLI: straddle --help', 'Wizard: wizard --help',
+          'SDKs: https://docs.straddle.com/developer-tools/sdks', 'Straddle CLI: straddle --help', `Wizard: ${prefix} --help`,
         ]
       });
       continue;
@@ -258,7 +263,7 @@ export async function runHome(opts: HomeOptions) {
       id = picked;
     }
     const command = catalog.actions.find(a => a.id === id)!;
-    let args = command.argv.slice(1);
+    let args = command.argv.slice(tokens.length);
     if (id === 'skill.run' || id === 'audit.area') {
       const target = await pluginTarget(opts, id === 'skill.run');
       if (!target) continue;
