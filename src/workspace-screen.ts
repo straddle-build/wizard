@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fields, type Item } from './integration-draft.ts';
-import { discardPending } from './terminal.ts';
+import { discardPending, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize } from './tui.ts';
 
 export type BodyLine = string | { readonly markdown: string };
@@ -90,6 +90,11 @@ export function formatBody(
 // field, but must never supply an answer to a menu, another prompt or a running child.
 export class Numbered implements Screen {
   private stop?: () => void;
+  private readonly streams: { stdin: Input; stdout: Output };
+
+  constructor(streams: { stdin: Input; stdout: Output } = process) {
+    this.streams = streams;
+  }
 
   release() {
     this.stop?.();
@@ -98,14 +103,17 @@ export class Numbered implements Screen {
 
   async discardInput() {
     this.release();
-    await discardPending(process.stdin);
+    await discardPending(this.streams.stdin);
   }
 
   show(page: Page, send: (action: Action) => void) {
     this.release();
-    const { stdin, stdout } = process;
+    const { stdin, stdout } = this.streams;
+    if (!stdin.readable || !stdin.setRawMode) return send({ kind: 'back' });
+    const wasRaw = !!stdin.isRaw;
+    stdin.setRawMode(true);
     const say = (line: string) => stdout.write(`${sanitize(line)}\n`);
-    const short = stdout.rows <= 18;
+    const short = (stdout.rows ?? 24) <= 18;
     say(`\n${page.title}`);
     if (page.home) say(page.project);
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
@@ -129,9 +137,8 @@ export class Numbered implements Screen {
     if (page.kind === 'busy') say('Esc Back');
     const input = new PassThrough();
     const hidden = page.kind === 'secret';
-    const rl = createInterface({ input, output: hidden ? undefined : stdout, terminal: true, historySize: 0 });
-    const wasRaw = stdin.isRaw;
-    stdin.setRawMode(true);
+    const keyMenu = page.keyIndex !== undefined;
+    const rl = createInterface({ input, output: hidden || keyMenu ? undefined : stdout, terminal: true, historySize: 0 });
     stdout.write('\x1b[?2004h');
     let paste: string | undefined;
     let masked = false;
@@ -158,7 +165,7 @@ export class Numbered implements Screen {
         else if (page.kind === 'input' || page.home) rl.write(clean(pasted));
         else if (hidden) {
           rl.write(null, { ctrl: true, name: 'u' });
-          rl.write(pasted.trim().replace(/[\x00-\x1f\x7f]/g, ' '));
+          rl.write(pasted.replace(/[\x00-\x1f\x7f]/g, ' '));
         }
         return;
       }
@@ -177,14 +184,17 @@ export class Numbered implements Screen {
       if (hidden && rl.line.length > 4096 && value.length > 1) return;
       input.write(chunk);
     };
+    const end = () => send({ kind: 'back' });
+    stdin.once('end', end);
     stdin.on('data', receive);
     stdin.resume();
     this.stop = () => {
       stdin.off('data', receive);
+      stdin.off('end', end);
       stdin.pause();
       rl.close();
       input.destroy();
-      stdin.setRawMode(wasRaw);
+      stdin.setRawMode?.(wasRaw);
       stdout.write('\x1b[?2004l');
       if (hidden) stdout.write('\n');
     };
@@ -192,14 +202,15 @@ export class Numbered implements Screen {
     const prompt = page.home ? 'Type a question or choose a number · 0 Exit: '
       : page.kind === 'input' ? '> ' : page.kind === 'info' ? 'Enter to return: ' : `Choose [${page.index + 1}] · 0 Back: `;
     if (hidden) stdout.write('Key (hidden) · Enter Continue · Esc Back: ');
+    else if (keyMenu) stdout.write(prompt);
     else {
       rl.setPrompt(prompt);
       rl.prompt();
       if (page.home?.draft) rl.write(page.home.draft);
     }
     rl.on('line', (line) => {
+      if (hidden) return send({ kind: 'input', value: line });
       const answer = line.trim();
-      if (hidden) return send({ kind: 'input', value: answer });
       if (page.kind === 'input') return send({ kind: 'input', value: clean(answer) });
       if (answer === '0' || page.kind === 'info') return send({ kind: 'back' });
       if (filterable && answer.startsWith('/')) {
@@ -228,7 +239,8 @@ export class Numbered implements Screen {
       const row = answer ? Number(answer) - 1 : matches ? 0 : page.index;
       const index = matches ? matches[row] : row;
       if (index !== undefined && page.items[index]) return send({ kind: 'choose', index });
-      rl.prompt();
+      if (keyMenu) stdout.write(`\n${prompt}`);
+      else rl.prompt();
     });
   }
 }

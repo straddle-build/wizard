@@ -30,12 +30,13 @@ test('Sandbox verification needs consent and does not authorize a save', async (
       if (page.keyIndex !== undefined) return { kind: 'input', value: 'fixture-key' };
       if (page.title === 'Check Sandbox access?') {
         assert.equal(request.mock.callCount(), 0);
+        assert.equal(page.items?.[1]?.label, 'Skip verification');
         return { kind: 'choose', index: verify ? 0 : 1 };
       }
       if (page.kind === 'busy') return new Promise<never>(() => { });
       assert.equal(page.title, 'Sandbox verified · Embed');
       return { kind: 'choose', index: 0 };
-    }, homedir(), {}, false, false);
+    }, homedir(), {}, { setup: true, plan: true });
     assert.equal(request.mock.callCount(), Number(verify));
     assert.equal(result?.session.access, verify ? 'Embed' : undefined);
     assert.equal(result?.save, undefined);

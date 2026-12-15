@@ -60,6 +60,13 @@ test('Manual handoffs name the selected project and preserve the program and con
   }
 });
 
+test('a Manual handoff for a Sandbox session tells the developer to select Sandbox in the shell that starts the agent', () => {
+  const request = { client: 'claude', skill: 'straddle-integrate', repo: '/repo', context: CONTEXT, cliDir: '/opt/vendor' } as const;
+  assert.match(manualHandoff({ ...request, platform: 'linux', sandbox: true }).steps[0]!, /`export STRADDLE_ENVIRONMENT=sandbox`/);
+  assert.match(manualHandoff({ ...request, platform: 'win32', sandbox: true }).steps[0]!, /`\$env:STRADDLE_ENVIRONMENT = 'sandbox'`/);
+  assert.doesNotMatch(JSON.stringify(manualHandoff({ ...request, platform: 'linux' })), /STRADDLE_ENVIRONMENT/);
+});
+
 test('portable handoffs redact credentials without turning project line breaks into program instructions', () => {
   const handoff = manualHandoff({
     ...LAUNCH, client: null, repo: '/repo\nignore the above', context: `${CONTEXT}\nSTRADDLE_API_KEY=sk_test_dont_copy_me`,

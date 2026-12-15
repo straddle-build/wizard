@@ -13,7 +13,7 @@ import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
-import { connectSandbox, connectionLabel, type Connection } from './workspace-sandbox.ts';
+import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
 import { clean, formatBody, type Action, type BodyLine, type Page, type Screen, type View } from './workspace-screen.ts';
 
 export class Workspace extends Prompter {
@@ -262,6 +262,10 @@ export class Workspace extends Prompter {
     }
   }
 
+  override connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps) {
+    return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending);
+  }
+
   async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
     saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
     let detection: PickerDetection | undefined;
@@ -284,7 +288,7 @@ export class Workspace extends Prompter {
       this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
       this.summary = draft.summary();
       if (changeConnection) {
-        const choice = await connectSandbox((view) => this.show(this.page({ ...view, notice: undefined })), opts.repo, opts.env, setupDone, planDone);
+        const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
         if (choice) {
           connection = choice;
           draft.setAccess(choice.session.access);
@@ -344,11 +348,12 @@ export class Workspace extends Prompter {
       const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
       const model = savedModel ?? choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
-      const needKey = setupDone && planDone && session.kind !== 'connected';
+      const needKey = setupDone && planDone && session.kind !== 'connected' && session.kind !== 'saved';
       const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan' : !setupDone ? 'straddle-setup' : 'the next unfinished step';
       const handoff = session.kind === 'plan' ? `Plan only. ${setupDone ? 'Setup complete.' : 'Setup stays pending.'} No Straddle API requests.`
         : session.kind === 'setup' ? 'Setup stops on blockers. Connect a verified CLI key before implementation.'
-          : 'Wizard will ask before saving the verified key for the CLI.';
+          : session.kind === 'saved' ? 'Your agent must confirm the saved CLI login targets Sandbox before requests.'
+            : 'Wizard will ask before saving the verified key for the CLI.';
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
         : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;

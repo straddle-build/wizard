@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
-import { modelMatches, planModel, sandboxEnv, verifySandbox } from '../src/sandbox.ts';
+import { cliStore, modelMatches, planModel, sandboxEnv, verifySandbox } from '../src/sandbox.ts';
+import { bundledCli } from '../src/straddle-cli.ts';
+import { nextRepo, tempDir } from './helpers.ts';
 
 for (const [responses, expected] of [
   [[200], 'Embed'], [[403, 200], 'Direct'], [[403, 403], null], [[403, 401], null], [[401], null], [[302], null], [[503], null],
@@ -24,7 +28,7 @@ for (const [responses, expected] of [
 
 test('never sends a live or multiline key and never treats malformed success as Embed', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'not a list' }));
-  for (const value of ['sk_live_not_a_real_key', 'two\nlines', '']) {
+  for (const value of ['sk_live_not_a_real_key', 'SK_LIVE_fixture', 'two\nlines', ' padded ', '']) {
     assert.ok('reason' in await verifySandbox(value, new AbortController().signal));
   }
   assert.equal(fetch.mock.callCount(), 0);
@@ -76,4 +80,18 @@ test('agents receive the Sandbox target without shell credentials, including Win
   const env = { PATH: '/bin', STRADDLE_API_KEY: 'private', Straddle_Api_Key: 'other', STRADDLE_BASE_URL: 'https://production.straddle.com' };
   assert.deepEqual(sandboxEnv(env), { PATH: '/bin', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_BASE_URL: 'https://sandbox.straddle.com' });
   assert.equal(env.STRADDLE_API_KEY, 'private');
+});
+
+test('the saved-login check reads the home directory the Straddle CLI resolves on each platform', () => {
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const signedIn = tempDir('cli-signed-in');
+  const empty = tempDir('cli-empty');
+  const config = join(signedIn, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], { env: {}, input: 'sk_test_saved_fixture' }).status, 0);
+  const repo = nextRepo();
+  assert.equal(cliStore(repo, { HOME: empty, USERPROFILE: signedIn }, 'win32').present, true);
+  assert.equal(cliStore(repo, { HOME: signedIn, USERPROFILE: empty }, 'win32').present, false);
+  assert.equal(cliStore(repo, { HOME: signedIn, USERPROFILE: empty }, 'linux').present, true);
+  assert.equal(cliStore(repo, { HOME: empty, USERPROFILE: signedIn }, 'linux').present, false);
 });

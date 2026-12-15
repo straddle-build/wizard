@@ -468,9 +468,9 @@ function status(): number {
   const check = findBundle({ override: bundlePath, env });
   const clients = CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null));
   const mcpClients = MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env));
-  const config = straddleConfiguration(env);
+  const config = straddleConfiguration(env, repo);
   const cli = bundledCli();
-  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, env) : null;
+  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config) : null;
   const run = mergedReceipt
     ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt), paste: handoff?.prompt ?? null }
     : loaded.kind === 'invalid' ? { error: `unreadable receipt: ${loaded.reason}` } : null;
@@ -517,7 +517,7 @@ function status(): number {
     say(sanitize(`  ${c.label.padEnd(24)}${c.version ?? 'not found'}${c.version ? `, ${pluginInfo}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`));
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
-  say(`  Straddle key   STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is set (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'is set') : 'is not set'}`);
+  say(`  Straddle key   ${config.savedLogin ? 'Saved Straddle CLI login (not verified)' : `STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is a live key. Use a Sandbox key' : 'is set') : 'is not set'}`}`);
   say(`  Environment    ${config.environment}`);
   if (config.errors.length) say(`  Configuration error for Straddle requests: ${config.errors.join('; ')}`);
   say(`  Saved run      ${run === null ? 'none' : 'error' in run ? run.error : `${run.program} program, ${run.state}: ${run.reason}`}`);

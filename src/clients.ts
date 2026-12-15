@@ -780,7 +780,7 @@ export type McpConfigPlan = ConfigPlan | FileConfigPlan;
 const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
   `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the "straddle" plugin.`,
-  'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into the Wizard.',
+  'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into agent chat.',
 ];
 
 const SESSION_SETUP = {
@@ -1557,7 +1557,9 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 }
 
 // `cliDir`: the bundled Straddle CLI's directory, which the developer puts first on PATH themselves, since I start nothing.
-export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean }): Handoff {
+// `sandbox`: the session relies on a Sandbox selection made in Wizard. The skills count only an explicit selection in
+// the agent's own environment, and Wizard's process environment never reaches a session it doesn't start.
+export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean; sandbox?: boolean }): Handoff {
   const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
   const install = req.client === 'cursor' ? `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the Straddle plugin.`
     : req.client === 'claude' || req.client === 'codex' ? `Install the Straddle plugin with \`wizard install --client ${req.client}\` if needed.`
@@ -1565,10 +1567,11 @@ export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'conte
         : `If needed, install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`;
   const shell = req.platform === 'win32' ? 'PowerShell' : 'a shell';
   const path = req.cliDir ? ` Start it from ${shell} where you ran \`${prependPath(req.cliDir, req.platform)}\`, so the skills' \`straddle\` commands use the Wizard's Straddle CLI.` : '';
+  const select = req.sandbox ? ` Run \`${req.platform === 'win32' ? "$env:STRADDLE_ENVIRONMENT = 'sandbox'" : 'export STRADDLE_ENVIRONMENT=sandbox'}\` in the shell that starts it. The skills refuse Straddle requests until their environment selects Sandbox.` : '';
   return {
     prompt: startPrompt(req.client, req.skill, `Selected project: ${req.repo.replace(/[\r\n]/g, ' ')}\n${redact(req.context, { prose: true })}`),
     steps: [
-      `Open ${req.repo} in ${label}. ${install}${path}`,
+      `Open ${req.repo} in ${label}. ${install}${path}${select}`,
       'Wizard starts no process and sends nothing automatically. Paste this message in your existing session:',
       'Review the visual plan in `straddle-plan-visual.html`. Approve or deny the plan, changes and each Sandbox write in your agent. Copying this message never completes a step or counts as approval.',
       'Companion does not start automatically. Returning to Wizard is optional.',

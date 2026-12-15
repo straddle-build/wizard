@@ -4,6 +4,8 @@ import { ASK_NOTICE, askAboutChoice, inlineAnswer, type InlineOptions } from './
 import type { Choices } from './receipt.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
+import { connectSandbox, type PendingSteps } from './workspace-sandbox.ts';
+import { Numbered, type Action } from './workspace-screen.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
 
@@ -139,6 +141,19 @@ export class Prompter {
     const line = await this.#nextLine();
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
+  }
+
+  async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps) {
+    if (!this.#input.setRawMode || this.#listening) return undefined;
+    const screen = new Numbered({ stdin: this.#input, stdout: this.#output });
+    try {
+      await screen.discardInput();
+      return await connectSandbox(view => new Promise<Action>(resolve => {
+        screen.show({ project: '', stack: '', lines: [], items: [], index: 0, ...view }, resolve);
+      }), repo, env, pending);
+    } finally {
+      screen.release();
+    }
   }
 
   async askChoice(field: keyof Choices, opts: InlineOptions) {

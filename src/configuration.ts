@@ -1,20 +1,25 @@
-// Straddle configuration as the developer's shell declares it. Presence and the `sk_live_` prefix only: the key value
-// is never stored in Wizard state or printed.
+import { cliStore, sandboxConflict, validSandboxKey } from './sandbox.ts';
 
 export interface StraddleConfiguration {
   key: 'present' | 'missing';
   liveKey: boolean;
+  savedLogin: boolean;
   environment: string;
   // Each entry blocks every Straddle request by the skills that send them.
   errors: string[];
 }
 
-export function straddleConfiguration(env: NodeJS.ProcessEnv): StraddleConfiguration {
+export function straddleConfiguration(env: NodeJS.ProcessEnv, repo?: string): StraddleConfiguration {
   const errors: string[] = [];
   const rawKey = env.STRADDLE_API_KEY?.trim() ?? '';
   const key = rawKey ? 'present' : 'missing';
-  const liveKey = rawKey.startsWith('sk_live_');
+  const liveKey = /^sk_live_/i.test(rawKey);
+  if (key === 'missing' && repo && !sandboxConflict(env) && cliStore(repo, env).present) {
+    return { key, liveKey, savedLogin: true, environment: 'sandbox (saved Straddle CLI login, not verified)', errors };
+  }
   if (key === 'missing') errors.push('STRADDLE_API_KEY is not set');
+  else if (liveKey) errors.push('STRADDLE_API_KEY is a live key. Use a Sandbox key');
+  else if (!validSandboxKey(env.STRADDLE_API_KEY!)) errors.push('Use one Sandbox key without spaces or line breaks');
 
   const declared = env.STRADDLE_ENVIRONMENT?.trim() || undefined;
   const baseUrl = env.STRADDLE_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
@@ -39,5 +44,5 @@ export function straddleConfiguration(env: NodeJS.ProcessEnv): StraddleConfigura
     environment = 'not declared';
     errors.push('no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
   }
-  return { key, liveKey, environment, errors };
+  return { key, liveKey, savedLogin: false, environment, errors };
 }

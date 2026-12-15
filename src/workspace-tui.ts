@@ -256,7 +256,7 @@ export class Terminal implements Screen {
     if (key.name === 'paste' && page.keyIndex !== undefined) page.index = page.keyIndex;
     if (key.name !== 'escape' && (page.index === page.keyIndex || page.kind === 'secret')) {
       if (key.name === 'paste') {
-        this.input = key.text.trim().slice(0, 4097);
+        this.input = key.text.slice(0, 4097);
       } else if (key.name === 'backspace') this.input = this.input.slice(0, -1);
       else if (key.ctrl && key.base === 'u') this.input = '';
       else if (key.name === 'char' && !key.ctrl && !key.alt) {

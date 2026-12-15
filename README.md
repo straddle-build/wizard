@@ -50,14 +50,14 @@ The guided run takes you through the following steps:
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 
-Planning can begin before you have an API key. Before implementation or testing sends Straddle requests, set a sandbox key from the [Straddle dashboard](https://dashboard.straddle.com) and declare the sandbox environment. In Bash or Zsh, replace the placeholder with your key:
+You can plan without a key. Before implementation or testing, use a Sandbox key from the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh, replace the placeholder with your key:
 
 ```sh
 export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
 ```
 
-Wizard reads the key from these shell variables, including when the CLI already has a saved token. For PowerShell and base URL configuration, see [Configure sandbox requests](docs/usage.md#configure-sandbox-requests).
+In a [source build](docs/usage.md#develop-and-test-wizard), you can also use a saved Straddle CLI login. Leave `STRADDLE_API_KEY` unset so Wizard can find it. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
 
 ## Choose how your agent runs
 

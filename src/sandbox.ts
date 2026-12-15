@@ -10,6 +10,7 @@ const ORIGIN = 'https://sandbox.straddle.com';
 export type Access = 'Direct' | 'Embed';
 export type SandboxSession =
   | { kind: 'plan'; access?: never }
+  | { kind: 'saved'; access?: never }
   | { kind: 'setup'; access?: Access }
   | { kind: 'connected'; access: Access };
 
@@ -43,10 +44,14 @@ export function planModel(value?: string): Choices['integrationType'] | undefine
   }
 }
 
+export function validSandboxKey(key: string) {
+  return key.length <= 4096 && !/^sk_live_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
+}
+
 // Match the CLI's capability probe, not its cross-environment retry on a 401.
 // A denied accounts read alone says nothing about the validity of the key.
 export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{ access: Access } | { reason: string }> {
-  if (/^sk_live_/i.test(key) || !/^[\x21-\x7e]+$/.test(key) || key.length > 4096) {
+  if (!validSandboxKey(key)) {
     return { reason: 'Use one Sandbox key from the dashboard. Wizard sent no request.' };
   }
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(8000)]);
@@ -77,10 +82,9 @@ export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{
 
 // Use the CLI's normal per-user store, never a project path or a redirected config.
 // Only the bundled CLI sees the file contents. Its output never reaches the terminal.
-export function cliStore(repo: string, env: NodeJS.ProcessEnv) {
-  const cli = bundledCli();
-  if (cli.kind !== 'bundled') return { reason: 'Install Wizard with optional packages to save a key for the CLI.' };
-  const home = homedir();
+// The CLI resolves the store with Go's os.UserHomeDir: USERPROFILE on Windows, HOME elsewhere.
+export function cliStore(repo: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const config = join(home, '.config', 'straddle', 'config.toml');
   const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG override.';
   if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { reason: unsafe };
@@ -96,16 +100,21 @@ export function cliStore(repo: string, env: NodeJS.ProcessEnv) {
   const options = { env: sandboxEnv(env), timeout: 4000, windowsHide: true };
   try {
     if (!safe()) return { reason: unsafe };
+    const cli = bundledCli();
+    if (cli.kind !== 'bundled') return { reason: 'Install Wizard with optional packages to save a key for the CLI.' };
     const check = spawnSync(cli.path, ['auth', 'status', '--json', '--config', config], {
       ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16_384,
     });
     const present = field(parseJson(check.stdout ?? ''), 'authenticated');
-    if (typeof present !== 'boolean') return { reason: 'Check your CLI configuration with straddle auth status and try again.' };
+    // An empty CLI store reports authenticated: false with exit code 4.
+    if (typeof present !== 'boolean' || (check.status !== 0 && !(check.status === 4 && !present))) {
+      return { reason: 'Check your CLI configuration with straddle auth status and try again.' };
+    }
     return {
       present,
       save(key: string) {
         try {
-          return safe() && spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], {
+          return validSandboxKey(key) && safe() && spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], {
             ...options, input: key, stdio: ['pipe', 'ignore', 'ignore'],
           }).status === 0;
         } catch { return false; }
