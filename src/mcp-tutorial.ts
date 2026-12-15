@@ -1,4 +1,5 @@
 import { API_MCP_URL, CONNECT_MCP_GUIDE } from './clients.ts';
+import { wizardCommandPrefix } from './command.ts';
 import { parseJson, text } from './json.ts';
 import { WIZARD_VERSION } from './version.ts';
 
@@ -48,6 +49,7 @@ export interface McpTutorialOptions {
 }
 
 interface RequestContext {
+  prefix: string;
   fetchImpl: typeof globalThis.fetch;
   authMode: McpAuthMode;
   bearerToken: string | null;
@@ -79,7 +81,11 @@ function fail(
   };
 }
 
-function authFailure(authMode: McpAuthMode, httpStatus: number, wwwAuthenticate: string): McpTutorialFailure {
+function retryHosted(prefix: string): string {
+  return `Retry \`${prefix} mcp tutorial\` against hosted \`${API_MCP_URL}\`.`;
+}
+
+function authFailure({ authMode, prefix }: RequestContext, httpStatus: number, wwwAuthenticate: string): McpTutorialFailure {
   if (authMode === 'oauth') {
     const challenged = /\bbearer\b/i.test(wwwAuthenticate) || /resource_metadata\s*=/i.test(wwwAuthenticate);
     return fail(
@@ -87,8 +93,8 @@ function authFailure(authMode: McpAuthMode, httpStatus: number, wwwAuthenticate:
       'oauth',
       `Hosted Straddle API MCP (${API_MCP_URL}) requires authentication${challenged ? ' (OAuth challenge received)' : ''}. Wizard does not extract client OAuth tokens or read .env/credential stores.`,
       [
-        'Keyless OAuth (coding client): run `wizard mcp add --client <client>` or install the Straddle plugin, sign in via Clerk OAuth choosing Sandbox, and run `straddle_get_account_context` in your client.',
-        'Direct Bearer (terminal check): `export STRADDLE_API_KEY=<your-sandbox-key>` and `export STRADDLE_ENVIRONMENT=sandbox`, then re-run `wizard mcp tutorial`.',
+        `Keyless OAuth (coding client): run \`${prefix} mcp add --client <client>\` or install the Straddle plugin, sign in via Clerk OAuth choosing Sandbox, and run \`straddle_get_account_context\` in your client.`,
+        `Direct Bearer (terminal check): \`export STRADDLE_API_KEY=<your-sandbox-key>\` and \`export STRADDLE_ENVIRONMENT=sandbox\`, then re-run \`${prefix} mcp tutorial\`.`,
         `MCP auth guide: ${CONNECT_MCP_GUIDE}`,
       ],
       httpStatus,
@@ -109,6 +115,7 @@ function authFailure(authMode: McpAuthMode, httpStatus: number, wwwAuthenticate:
 
 function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestContext } | { ok: false; failure: McpTutorialFailure } {
   const env = options.env ?? process.env;
+  const prefix = wizardCommandPrefix({ env });
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     return {
@@ -142,7 +149,7 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'Refusing to run MCP tutorial: STRADDLE_API_KEY looks like a Production key (sk_live_).',
         [
           'Export a Sandbox API key (`export STRADDLE_API_KEY=<sandbox-key>` and `export STRADDLE_ENVIRONMENT=sandbox`) and retry.',
-          'Or unset STRADDLE_API_KEY to connect with keyless OAuth in your coding client (`wizard mcp add --client <client>`).',
+          `Or unset STRADDLE_API_KEY to connect with keyless OAuth in your coding client (\`${prefix} mcp add --client <client>\`).`,
         ],
       ),
     };
@@ -156,7 +163,7 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'production_refused',
         authMode,
         'Refusing to run MCP tutorial: STRADDLE_ENVIRONMENT is not set to sandbox.',
-        ['Switch your shell to Sandbox (`export STRADDLE_ENVIRONMENT=sandbox` or unset it) before running `wizard mcp tutorial`.'],
+        [`Switch your shell to Sandbox (\`export STRADDLE_ENVIRONMENT=sandbox\` or unset it) before running \`${prefix} mcp tutorial\`.`],
       ),
     };
   }
@@ -169,7 +176,7 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'production_refused',
         authMode,
         `Refusing to run MCP tutorial: STRADDLE_BASE_URL does not target ${SANDBOX_API_BASE_URL}.`,
-        [`Unset STRADDLE_BASE_URL or set it to ${SANDBOX_API_BASE_URL} before running \`wizard mcp tutorial\`.`],
+        [`Unset STRADDLE_BASE_URL or set it to ${SANDBOX_API_BASE_URL} before running \`${prefix} mcp tutorial\`.`],
       ),
     };
   }
@@ -177,6 +184,7 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
   return {
     ok: true,
     ctx: {
+      prefix,
       fetchImpl: options.fetch ?? globalThis.fetch,
       authMode,
       bearerToken: authMode === 'bearer' ? trimmedKey : null,
@@ -310,8 +318,8 @@ async function postMcp(
           ? `Timed out reaching hosted Straddle API MCP (${API_MCP_URL}).`
           : `Could not reach hosted Straddle API MCP (${API_MCP_URL}).`,
         [
-          `Check network, VPN, or firewall access to ${API_MCP_URL} and retry \`wizard mcp tutorial\`.`,
-          'Run `wizard doctor` to inspect local client and CLI setup while offline.',
+          `Check network, VPN, or firewall access to ${API_MCP_URL} and retry \`${ctx.prefix} mcp tutorial\`.`,
+          `Run \`${ctx.prefix} doctor\` to inspect local client and CLI setup while offline.`,
         ],
       ),
     };
@@ -335,7 +343,7 @@ async function postMcp(
     await response.body?.cancel().catch(() => {});
     return {
       ok: false,
-      failure: authFailure(ctx.authMode, response.status, response.headers.get('www-authenticate') ?? ''),
+      failure: authFailure(ctx, response.status, response.headers.get('www-authenticate') ?? ''),
     };
   }
 
@@ -353,8 +361,8 @@ async function postMcp(
         ctx.authMode,
         `Hosted Straddle API MCP returned HTTP ${response.status}.`,
         [
-          'Retry `wizard mcp tutorial` in a moment.',
-          'Run `wizard doctor` to inspect local Straddle setup.',
+          `Retry \`${ctx.prefix} mcp tutorial\` in a moment.`,
+          `Run \`${ctx.prefix} doctor\` to inspect local Straddle setup.`,
         ],
         response.status,
       ),
@@ -369,7 +377,7 @@ async function postMcp(
         'unverified',
         ctx.authMode,
         'Hosted Straddle API MCP returned an unreadable or oversized response.',
-        ['Retry `wizard mcp tutorial` and confirm no proxy is rewriting MCP responses.'],
+        [`Retry \`${ctx.prefix} mcp tutorial\` and confirm no proxy is rewriting MCP responses.`],
       ),
     };
   }
@@ -384,7 +392,7 @@ async function postMcp(
             'unverified',
             ctx.authMode,
             'Hosted Straddle API MCP rejected the initialized notification.',
-            ['Retry `wizard mcp tutorial` against hosted `https://mcp.straddle.com/mcp`.'],
+            [retryHosted(ctx.prefix)],
           ),
         };
       }
@@ -409,7 +417,7 @@ async function postMcp(
     const errCode = isPlainObject(message.error) ? message.error.code : undefined;
     const errText = isPlainObject(message.error) ? text(message.error.message) ?? '' : '';
     if (errCode === 401 || errCode === 403 || /\b(unauthori[sz]ed|unauthenticated|authentication required|forbidden)\b/i.test(errText)) {
-      return { ok: false, failure: authFailure(ctx.authMode, errCode === 403 ? 403 : 401, '') };
+      return { ok: false, failure: authFailure(ctx, errCode === 403 ? 403 : 401, '') };
     }
     return {
       ok: false,
@@ -417,7 +425,7 @@ async function postMcp(
         'unverified',
         ctx.authMode,
         'Hosted Straddle API MCP returned a JSON-RPC error.',
-        ['Confirm your Straddle MCP authentication is connected to Sandbox and retry `wizard mcp tutorial`.'],
+        [`Confirm your Straddle MCP authentication is connected to Sandbox and retry \`${ctx.prefix} mcp tutorial\`.`],
       ),
     };
   }
@@ -425,13 +433,13 @@ async function postMcp(
   return { ok: true, message, response };
 }
 
-function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpAuthMode): McpTutorialResult {
+function verifySandboxResult(callResult: Record<string, unknown>, { authMode, prefix }: RequestContext): McpTutorialResult {
   if (callResult.isError === true) {
     return fail(
       'unverified',
       authMode,
       'straddle_get_account_context returned an MCP tool error.',
-      ['Confirm your Straddle MCP authentication is connected to Sandbox and retry `wizard mcp tutorial`.'],
+      [`Confirm your Straddle MCP authentication is connected to Sandbox and retry \`${prefix} mcp tutorial\`.`],
     );
   }
 
@@ -449,7 +457,7 @@ function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpA
           'unverified',
           authMode,
           'straddle_get_account_context returned multiple JSON objects; refusing ambiguous context.',
-          ['Retry `wizard mcp tutorial` against hosted `https://mcp.straddle.com/mcp`.'],
+          [retryHosted(prefix)],
         );
       }
       fromContent = parsed;
@@ -466,7 +474,7 @@ function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpA
         'unverified',
         authMode,
         'straddle_get_account_context returned conflicting environment or policy values.',
-        ['Refusing unverified MCP response; retry `wizard mcp tutorial`.'],
+        [`Refusing unverified MCP response; retry \`${prefix} mcp tutorial\`.`],
       );
     }
   }
@@ -505,7 +513,7 @@ function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpA
       'unverified',
       authMode,
       'Could not verify Sandbox environment from straddle_get_account_context.',
-      ['Connect to Straddle Sandbox MCP and retry `wizard mcp tutorial`.'],
+      [`Connect to Straddle Sandbox MCP and retry \`${prefix} mcp tutorial\`.`],
     );
   }
 
@@ -515,7 +523,7 @@ function verifySandboxResult(callResult: Record<string, unknown>, authMode: McpA
       'production_refused',
       authMode,
       'Refusing Production MCP session: straddle_get_account_context reported a Production policy.',
-      ['Reconnect Straddle MCP in Sandbox and retry `wizard mcp tutorial`.'],
+      [`Reconnect Straddle MCP in Sandbox and retry \`${prefix} mcp tutorial\`.`],
     );
   }
 
@@ -568,7 +576,7 @@ async function executeMcpTutorial(options: McpTutorialOptions): Promise<McpTutor
       'unverified',
       ctx.authMode,
       'Hosted Straddle API MCP did not negotiate a valid protocolVersion.',
-      ['Retry `wizard mcp tutorial` against hosted `https://mcp.straddle.com/mcp`.'],
+      [retryHosted(ctx.prefix)],
     );
   }
 
@@ -578,7 +586,7 @@ async function executeMcpTutorial(options: McpTutorialOptions): Promise<McpTutor
       'unverified',
       ctx.authMode,
       'Hosted Straddle API MCP returned an invalid Mcp-Session-Id header.',
-      ['Retry `wizard mcp tutorial` against hosted `https://mcp.straddle.com/mcp`.'],
+      [retryHosted(ctx.prefix)],
     );
   }
 
@@ -606,11 +614,11 @@ async function executeMcpTutorial(options: McpTutorialOptions): Promise<McpTutor
       'unverified',
       ctx.authMode,
       'straddle_get_account_context did not return a valid MCP tool result.',
-      ['Retry `wizard mcp tutorial` against hosted `https://mcp.straddle.com/mcp`.'],
+      [retryHosted(ctx.prefix)],
     );
   }
 
-  return verifySandboxResult(callResult, ctx.authMode);
+  return verifySandboxResult(callResult, ctx);
 }
 
 function formatHuman(result: McpTutorialResult): string {

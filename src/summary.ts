@@ -18,6 +18,7 @@ import {
 import { WIZARD_DIR, loadReceipt, type Choices, type Receipt, type RunState } from './receipt.ts';
 import { REVIEW_REPORT, parseReviewFindings, type FindingCounts, type ReviewFinding } from './review.ts';
 import { sanitize } from './tui.ts';
+import { wizardCmd, wizardCommandPrefix } from './command.ts';
 
 export const PR_SUMMARY_FILE = 'straddle-pr-summary.md';
 
@@ -421,10 +422,11 @@ function extractGoLive(
   entry: RepoFile,
   goLiveSkipped: boolean,
   approvedFullHashes: ReadonlyMap<string, string>,
+  env?: NodeJS.ProcessEnv,
 ): GoLiveSummary {
   if (entry.kind === 'absent') {
     return goLiveSkipped
-      ? { state: 'skipped', detail: 'Go Live was skipped after Test; run `wizard go-live` before Production.' }
+      ? { state: 'skipped', detail: `Go Live was skipped after Test; run \`${wizardCmd('go-live', { env })}\` before Production.` }
       : { state: 'not-run', detail: 'straddle-go-live-report.md not found' };
   }
   if (entry.kind === 'skipped') {
@@ -718,7 +720,11 @@ function renderMarkdown(summary: Omit<PrSummary, 'markdown'>): string {
   return `${redact(sanitize(lines.join('\n')))}\n`;
 }
 
-function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): { ok: true; summary: PrSummary; effectiveExclude: string[] } | { ok: false; reason: string } {
+function buildPrSummaryWithExcludes(
+  repo: string,
+  exclude: readonly string[],
+  env?: NodeJS.ProcessEnv,
+): { ok: true; summary: PrSummary; effectiveExclude: string[] } | { ok: false; reason: string } {
   const loaded = loadReceipt(repo);
   const receipt = loaded.kind === 'found' ? loaded.receipt : null;
   const effectiveExclude = [...new Set([...(receipt?.exclude ?? []), ...exclude])];
@@ -750,7 +756,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
       const skipped = artifacts.map((a) => `${a.file}: ${a.detail}`).join('; ');
       return { ok: false, reason: `No readable Straddle receipt or contract files found in ${clean(repo)} (${skipped}).` };
     }
-    return { ok: false, reason: `No Straddle receipt or contract files found in ${clean(repo)}. Run \`wizard\` first.` };
+    return { ok: false, reason: `No Straddle receipt or contract files found in ${clean(repo)}. Run \`${wizardCommandPrefix({ env })}\` first.` };
   }
 
   const hasMigrationFile = program !== 'add' && (files.get(MIGRATION_PLAN)?.kind !== 'absent' || files.get(MIGRATION_REPORT)?.kind !== 'absent');
@@ -832,7 +838,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(reviewPlanKey) ?? null);
   const goLive: GoLiveSummary = program === 'add'
     ? { state: 'not-run', detail: 'Go Live is not part of an additive run.' }
-    : extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
+    : extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes, env);
   const verifyChecklist = extractVerifyChecklist(files, receipt);
 
   const base: Omit<PrSummary, 'markdown'> = {
@@ -859,8 +865,8 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
   return { ok: true, summary: { ...base, markdown: renderMarkdown(base) }, effectiveExclude };
 }
 
-export function buildPrSummary(repo: string, exclude: readonly string[] = []): SummaryResult {
-  const built = buildPrSummaryWithExcludes(repo, exclude);
+export function buildPrSummary(repo: string, exclude: readonly string[] = [], env?: NodeJS.ProcessEnv): SummaryResult {
+  const built = buildPrSummaryWithExcludes(repo, exclude, env);
   return built.ok ? { ok: true, summary: built.summary } : built;
 }
 
@@ -904,8 +910,9 @@ export function writePrSummary(repo: string, markdown: string, exclude: readonly
 export function generatePrSummary(
   repo: string,
   exclude: readonly string[] = [],
+  env?: NodeJS.ProcessEnv,
 ): { ok: true; summary: PrSummary; write: WriteSummaryResult } | { ok: false; reason: string } {
-  const built = buildPrSummaryWithExcludes(repo, exclude);
+  const built = buildPrSummaryWithExcludes(repo, exclude, env);
   if (!built.ok) return built;
   const write = writePrSummary(repo, built.summary.markdown, built.effectiveExclude);
   return { ok: true, summary: built.summary, write };

@@ -12,6 +12,7 @@ import { redact } from './log.ts';
 import { ADD_CONTRACT_FILES, CONTRACT_FILES, UPGRADE_REPORT } from './programs.ts';
 import { card, paint, sanitize, type Look } from './tui.ts';
 import { WIZARD_VERSION } from './version.ts';
+import { wizardCmd } from './command.ts';
 
 export const UPGRADE_REPORT_FILE = UPGRADE_REPORT;
 export const UPGRADE_ADD_CAPABILITIES = ADD_CAPABILITIES;
@@ -1234,7 +1235,9 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   };
 
   const signals = scanRepoUpgradeSignals(repo, facts, exclude);
+  const addCommand = wizardCmd('add', { env });
   const requiredChanges = buildRequiredChanges({
+    addCommand,
     sdk: sdkReport,
     detectedCapabilities,
     detectedNotifications,
@@ -1244,6 +1247,7 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
     sources,
   });
   const optionalFeatures = buildOptionalFeatures({
+    addCommand,
     sdk: sdkReport,
     facts,
     directApi,
@@ -1340,6 +1344,7 @@ function slugify(raw: string): string {
 }
 
 function buildRequiredChanges(ctx: {
+  addCommand: string;
   sdk: UpgradeSdkReport;
   detectedCapabilities: readonly UpgradeAddCapability[];
   detectedNotifications: readonly StraddleNotification[];
@@ -1427,7 +1432,7 @@ function buildRequiredChanges(ctx: {
       severity: hasWebhooks ? 'recommended' : 'required',
       title: 'Replace status polling with signed webhooks',
       summary: 'Polling charge, payout, or event endpoints for routine status updates is deprecated in favor of signed webhook notifications.',
-      action: 'Run `wizard add webhooks` to consume signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and remove status polling loops.',
+      action: `Run \`${ctx.addCommand} webhooks\` to consume signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and remove status polling loops.`,
       source: bundleMeta ? 'bundle' : sources.changelog.source,
       url: STRADDLE_CHANGELOG_PAGE_URL,
     });
@@ -1574,6 +1579,7 @@ const CAPABILITY_RECOMMENDATIONS: readonly CapabilityRecommendationSpec[] = [
 ];
 
 function buildOptionalFeatures(ctx: {
+  addCommand: string;
   sdk: UpgradeSdkReport;
   facts: RepoFacts;
   directApi: boolean;
@@ -1617,7 +1623,7 @@ function buildOptionalFeatures(ctx: {
       summary: spec.summary,
       relevance,
       addCapability: spec.slug,
-      command: `wizard add ${spec.slug}`,
+      command: `${ctx.addCommand} ${spec.slug}`,
       source: sources.changelog.source,
       url: STRADDLE_CHANGELOG_PAGE_URL,
     });
@@ -1811,7 +1817,7 @@ export function formatUpgradeReportText(report: UpgradeReport, options?: { look?
 
     const optionalRows: string[] = report.optionalFeatures.length
       ? report.optionalFeatures.map((item, idx) => {
-        const cmdSuffix = item.command ? ` — run \`${cleanText(item.command, 80)}\`` : '';
+        const cmdSuffix = item.command ? ` [run: \`${cleanText(item.command)}\`]` : '';
         return `${idx + 1}. **${cleanText(item.title, 140)}**${cmdSuffix} (${item.source}): ${cleanText(item.summary, 240)}`;
       })
       : ['No additional optional features flagged for this repository.'];
@@ -1862,7 +1868,7 @@ export function formatUpgradeReportText(report: UpgradeReport, options?: { look?
     lines.push('  None.');
   } else {
     for (const item of report.optionalFeatures) {
-      const cmd = item.command ? ` [run: ${cleanText(item.command, 80)}]` : '';
+      const cmd = item.command ? ` [run: ${cleanText(item.command)}]` : '';
       lines.push(`  - ${cleanText(item.title, 140)}${cmd} (${item.source})`);
       lines.push(`    ${cleanText(item.summary, 260)}`);
       lines.push(`    Why: ${cleanText(item.relevance, 200)}`);
@@ -1952,7 +1958,7 @@ export function renderUpgradeReportMarkdown(report: UpgradeReport): string {
     lines.push('| Feature | Capability / Command | Why relevant | Source |');
     lines.push('| --- | --- | --- | --- |');
     for (const feat of report.optionalFeatures) {
-      const cmdCell = feat.command ? `\`${mdCell(feat.command, 80)}\`` : (feat.addCapability ?? 'enhancement');
+      const cmdCell = feat.command ? `\`${mdCell(feat.command)}\`` : (feat.addCapability ?? 'enhancement');
       lines.push(`| ${mdCell(feat.title, 120)} | ${cmdCell} | ${mdCell(feat.relevance, 160)} | ${feat.source} |`);
     }
   }
@@ -1974,7 +1980,7 @@ export function renderUpgradeReportMarkdown(report: UpgradeReport): string {
   }
   const addCommands = report.optionalFeatures.filter((f) => f.addCapability !== null && f.command !== null).slice(0, 4);
   if (addCommands.length) {
-    lines.push(`2. Add optional capabilities incrementally: ${addCommands.map((f) => `\`${cleanText(f.command!, 60)}\``).join(', ')}`);
+    lines.push(`2. Add optional capabilities incrementally: ${addCommands.map((f) => `\`${cleanText(f.command!)}\``).join(', ')}`);
   }
   if (!report.canApplyUpgrade && !addCommands.length) {
     lines.push('No immediate SDK upgrade actions required.');

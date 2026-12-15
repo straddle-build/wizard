@@ -1,5 +1,5 @@
 // The Straddle CLI the Wizard installs with itself, seen from inside a launched session (the scripted Claude Code in
-// tests/fixtures/fake-claude.mjs) and from `wizard status`.
+// tests/fixtures/fake-claude.mjs) and from the status command.
 import assert from 'node:assert/strict';
 import { chmodSync, cpSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';

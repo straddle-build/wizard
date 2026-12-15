@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { wizardCommandPrefix } from './command.ts';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
 import { isSkillId, type SkillName } from './programs.ts';
@@ -362,12 +363,14 @@ export function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   const record = readRecord(env);
   const version = text(field(record, 'version'));
   if (!version || !existsSync(dir)) {
-    return { ok: false, reason: `No Straddle plugin release is on this machine yet. \`wizard\` or \`wizard install\` downloads the newest ${PLUGIN_RELEASES.range} release.` };
+    const prefix = wizardCommandPrefix({ env });
+    return { ok: false, reason: `No Straddle plugin release is on this machine yet. \`${prefix}\` or \`${prefix} install\` downloads the newest ${PLUGIN_RELEASES.range} release.` };
   }
   const check = readPlugin(dir, 'release');
   if (!check.ok) return check;
   if (check.bundle.pluginVersion !== version || check.bundle.contentSha256 !== text(field(record, 'contentSha256')) || inspectEdits(env)) {
-    return { ok: false, reason: `${dir} no longer matches plugin release v${version} as the Wizard verified it. \`wizard\` or \`wizard install\` downloads it again.` };
+    const prefix = wizardCommandPrefix({ env });
+    return { ok: false, reason: `${dir} no longer matches plugin release v${version} as the Wizard verified it. \`${prefix}\` or \`${prefix} install\` downloads it again.` };
   }
   return check;
 }

@@ -1,3 +1,4 @@
+import { wizardCmd } from './command.ts';
 import type { StraddleUsage } from './discovery.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN } from './programs.ts';
 import { sanitize } from './tui.ts';
@@ -114,14 +115,15 @@ export function resolveAddCapability(raw: string): AddCapabilityResolution {
   };
 }
 
-export function formatAddCapabilityError(error: Extract<AddCapabilityResolution, { ok: false }>): string {
+export function formatAddCapabilityError(error: Extract<AddCapabilityResolution, { ok: false }>, env?: NodeJS.ProcessEnv): string {
   const lines = [error.reason, 'Available capabilities:'];
   const width = Math.max(12, ...ADD_CAPABILITIES.map((slug) => slug.length + 2));
   for (const slug of ADD_CAPABILITIES) {
     const spec = ADD_CAPABILITY_SPECS[slug];
     lines.push(`  ${slug.padEnd(width)}${spec.label}: ${spec.summary}`);
   }
-  lines.push('Run `wizard add <capability>` or `wizard add` to pick interactively.');
+  const add = wizardCmd('add', { env });
+  lines.push(`Run \`${add} <capability>\` or \`${add}\` to pick interactively.`);
   return lines.join('\n');
 }
 
@@ -152,7 +154,7 @@ export function capabilityPickerHint(capability: AddCapability, usage: StraddleU
 
 export function addPlanPrompt(
   capability: AddCapability,
-  options: { usage?: StraddleUsage | null; hasPriorPlan?: boolean } = {},
+  options: { usage?: StraddleUsage | null; hasPriorPlan?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const spec = ADD_CAPABILITY_SPECS[capability];
   const pollingNote = capability === 'webhooks' && options.usage?.notifications.includes('polling')
@@ -162,7 +164,7 @@ export function addPlanPrompt(
     ? `Read \`${INTEGRATION_PLAN}\` for context if helpful, and never modify or overwrite \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`
     : `Never modify or overwrite any existing \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`;
   return [
-    `Additive capability mode (\`wizard add ${spec.slug}\`): add ${spec.label} (${spec.summary}) to the existing Straddle integration.`,
+    `Additive capability mode (\`${wizardCmd('add', { env: options.env })} ${spec.slug}\`): add ${spec.label} (${spec.summary}) to the existing Straddle integration.`,
     `Inspect the existing Straddle client, auth, environment setup, error handling, and repo conventions instead of re-asking Day-0 setup questions (SDK, integration model, language, framework).`,
     `Consult straddle-best-practices references: ${spec.references.join(', ')}.`,
     ...(pollingNote ? [pollingNote] : []),
@@ -174,11 +176,11 @@ export function addPlanPrompt(
 
 export function addBuildPrompt(
   capability: AddCapability,
-  options: { hasPostReview?: boolean } = {},
+  options: { hasPostReview?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const spec = ADD_CAPABILITY_SPECS[capability];
   return [
-    `Additive build and Sandbox test mode (\`wizard add ${spec.slug}\`): implement and test ONLY ${spec.label} (${spec.summary}) from the approved additive plan \`${ADD_PLAN}\`.`,
+    `Additive build and Sandbox test mode (\`${wizardCmd('add', { env: options.env })} ${spec.slug}\`): implement and test ONLY ${spec.label} (${spec.summary}) from the approved additive plan \`${ADD_PLAN}\`.`,
     `Consult straddle-best-practices references: ${spec.references.join(', ')}.`,
     `Verify approval against \`${ADD_PLAN}\` (not \`${INTEGRATION_PLAN}\`), reuse the existing Straddle client, auth, and repo conventions, and edit only files authorized in \`${ADD_PLAN}\`.`,
     `Write the additive integration report to \`${ADD_INTEGRATION_REPORT}\` and additive test evidence to \`${ADD_TEST_EVIDENCE}\`, each with \`Plan: ${ADD_PLAN}\` and \`Plan hash: <approved sha256 of ${ADD_PLAN}>\`. Never modify or overwrite \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`,

@@ -133,13 +133,14 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
 
     const missingKeyRes = await runWizard(['doctor', '--json'], {
       cwd: repo,
-      env: isolatedHomeEnv({ STRADDLE_BASE_URL: healthyApi.baseUrl }),
+      env: isolatedHomeEnv({ STRADDLE_BASE_URL: healthyApi.baseUrl, STRADDLE_WIZARD_COMMAND: 'straddle wizard' }),
     });
     assert.equal(missingKeyRes.code, 1, missingKeyRes.stdout + missingKeyRes.stderr);
     const missingKey = JSON.parse(missingKeyRes.stdout) as DoctorReport;
     assert.equal(missingKey.cli.auth, 'missing_credentials');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
     assert.match(missingKey.hints.join('\n'), /`straddle auth setup`/);
+    assert.match(missingKey.hints.join('\n'), /`straddle wizard mcp add --client/);
 
     const plainMissing = await runWizard(['doctor'], {
       cwd: repo,
@@ -169,7 +170,7 @@ test('wizard mcp tutorial refuses Production environment in plain and JSON modes
 
   const jsonRes = await runWizard(['mcp', 'tutorial', '--json'], {
     cwd: repo,
-    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production' }),
+    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production', STRADDLE_WIZARD_COMMAND: 'straddle wizard' }),
   });
   const parsed = JSON.parse(jsonRes.stdout) as { ok: boolean; code: string; endpoint: string; tool: string; remediation: string[]; environment?: unknown };
   assert.equal(parsed.ok, false);
@@ -177,14 +178,15 @@ test('wizard mcp tutorial refuses Production environment in plain and JSON modes
   assert.equal(parsed.endpoint, 'https://mcp.straddle.com/mcp');
   assert.equal(parsed.tool, 'straddle_get_account_context');
   assert.equal(parsed.environment, undefined);
-  assert.ok(parsed.remediation.length > 0);
+  assert.match(parsed.remediation.join('\n'), /`straddle wizard mcp tutorial`/);
 
   const plainRes = await runWizard(['mcp', 'tutorial'], {
     cwd: repo,
-    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production' }),
+    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production', npm_command: 'exec', npm_execpath: '/usr/bin/npm' }),
   });
   assert.equal(plainRes.code, 1);
   assert.match(plainRes.stdout, /production_refused|STRADDLE_ENVIRONMENT/i);
+  assert.match(plainRes.stdout, /`npx @straddlecom\/wizard@latest mcp tutorial`/);
   assert.deepEqual(snapshotTree(repo), before);
 });
 

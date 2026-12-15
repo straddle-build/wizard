@@ -1,4 +1,5 @@
 import { bundleLabel, type Bundle } from './bundle.ts';
+import { wizardCommandPrefix } from './command.ts';
 import { outsideFence } from './events.ts';
 import { REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
 import { header, section, tableRows } from './progress.ts';
@@ -64,7 +65,7 @@ export function resolveAuditTarget(bundle: Bundle, area?: string): AuditTarget {
   };
 }
 
-export function formatAuditError(error: Extract<AuditTarget, { ok: false }>, bundle: Bundle): string {
+export function formatAuditError(error: Extract<AuditTarget, { ok: false }>, bundle: Bundle, env?: NodeJS.ProcessEnv): string {
   const lines = [error.reason];
   if (error.available.length) {
     lines.push(`Available audit areas in the ${sanitize(bundleLabel(bundle))}:`);
@@ -75,10 +76,11 @@ export function formatAuditError(error: Extract<AuditTarget, { ok: false }>, bun
   } else {
     lines.push(`No targeted audit areas are declared in the ${sanitize(bundleLabel(bundle))}.`);
   }
+  const prefix = wizardCommandPrefix({ env });
   lines.push(
     error.hasDefault
-      ? 'Run `wizard audit` for the default full audit, or `wizard skill list` for all skills.'
-      : 'Run `wizard skill list` for all skills.',
+      ? `Run \`${prefix} audit\` for the default full audit, or \`${prefix} skill list\` for all skills.`
+      : `Run \`${prefix} skill list\` for all skills.`,
   );
   return lines.join('\n');
 }
