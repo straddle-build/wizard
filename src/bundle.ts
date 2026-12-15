@@ -243,6 +243,11 @@ export function loadLocalBundle(path: string): BundleCheck {
   return readPlugin(resolve(path), 'local');
 }
 
+export function bundleSupportsCompanion(bundle: Bundle): boolean {
+  const reference = join(bundle.path, 'skills', 'straddle-plan', 'references', 'companion.md');
+  return lstatSync(reference, { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
 // True when path holds exactly the bundle's plugin: nothing else a client could load, and the same content.
 export function matchesBundle(path: string, bundle: Bundle): boolean {
   const check = readPlugin(resolve(path), bundle.kind);
