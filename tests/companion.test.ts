@@ -14,6 +14,7 @@ import {
   attachCompanionRun, declineCompanionRun, findPendingCompanionForHome, resolveCompanionRunForPane,
   runCompanionAgentCommand,
 } from '../src/companion.ts';
+import { runCompanionWorkbench } from '../src/companion-workbench.ts';
 import { approvalHash } from '../src/progress.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from '../src/programs.ts';
 import { CLI, ROOT, guard, tempDir, writeFiles } from './helpers.ts';
@@ -154,6 +155,7 @@ test('Codex requires an unambiguous session and explains unavailable clients', a
   assert.equal(existsSync(state), false);
   const { json } = await open(both, '--client', 'codex');
   assert.ok(json.runId);
+  assert.equal((await open({ ...codex, CLAUDE_CODE_SESSION_ID: '' })).json.runId, json.runId);
   assert.equal((await open({ CODEX_SESSION_ID: codex.CODEX_THREAD_ID })).json.runId, json.runId);
   assert.match((await open(both, '--client', 'claude')).error, /different session/);
 });
@@ -186,6 +188,75 @@ test('the CLI finds the Codex ancestor through a shell with a closing parenthesi
   assert.equal(run.agentPid, Number(result.stdout.split('\n')[0]));
   assert.equal(run.client, 'codex');
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('Codex queues only fixed notices after saving the answer, disconnect and decline', { skip: process.platform === 'win32' }, async t => {
+  const { env, root, repo, file, open, call, attach } = fixture(t, codex);
+  const bin = join(root, 'bin');
+  const log = join(root, 'calls');
+  const local = join(repo, 'node_modules', '.bin');
+  mkdirSync(local, { recursive: true });
+  mkdirSync(bin);
+  for (const dir of [repo, local]) {
+    writeFileSync(join(dir, 'codex'), `#!/bin/sh\necho unsafe >> "${log}"\n`, { mode: 0o700 });
+  }
+  writeFileSync(join(bin, 'codex'), `#!${process.execPath}
+    const fs = require('node:fs');
+    const run = JSON.parse(fs.readFileSync(${JSON.stringify(file)}, 'utf8'));
+    fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([run.connection, run.pendingSelection, ...process.argv.slice(2)]) + '\\n');
+  `, { mode: 0o700 });
+  Object.assign(env, { PATH: [repo, local, bin].join(':'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  const id = await open();
+  const host = attach(id);
+  assert.equal((await call(['sync', id, '1'], { question })).json.revision, 2);
+  assert.equal(host.select(2, 'plaid').accepted, true);
+  assert.equal(host.refresh().notice, null);
+  host.disconnect('Do not queue this text');
+  const next = await open();
+  assert.equal(declineCompanionRun(next, env), true);
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(calls.map(row => row.slice(0, -1)), [
+    ['connected', 'plaid', 'queue', '--thread', 'test-thread-1', '--message'],
+    ['disconnected', 'plaid', 'queue', '--thread', 'test-thread-1', '--message'],
+    ['declined', null, 'queue', '--thread', 'test-thread-1', '--message'],
+  ]);
+  const [selection, disconnected, declined] = calls.map(row => row.at(-1));
+  assert.ok(selection.includes(`straddle wizard companion check ${id} 2 --json`));
+  assert.match(selection, /before editing straddle-integration-plan\.md.*does not approve the plan or any Sandbox write/i);
+  assert.match(disconnected, new RegExp(`disconnected.*${id}`));
+  assert.match(declined, new RegExp(`declined.*${next}`));
+  for (const end of [disconnected, declined]) assert.match(end, /keep confirmed decisions.*in chat without reopening Companion/i);
+  assert.doesNotMatch(JSON.stringify(calls), /Plaid Link|Do not queue|Which bank flow|Connect a bank/);
+});
+
+test('a failed queue leaves a checkable answer and tells the developer how to continue', { skip: process.platform === 'win32' }, async t => {
+  const { root, env, open, attach, call } = fixture(t, codex);
+  writeFileSync(join(root, 'codex'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  Object.assign(env, { PATH: root });
+  const id = await open();
+  const host = attach(id);
+  assert.equal(host.select(1, 'plaid').accepted, true);
+  assert.equal((await call(['check', id, '1'])).json.valid, true);
+  assert.equal((await call(['receive', id, '--once', '--timeout-ms', '500'])).json.optionId, 'plaid');
+  const output = new PassThrough();
+  await runCompanionWorkbench(host, { plain: true, input: Readable.from(['q\n']), output });
+  assert.match(output.read().toString().replace(/\s+/g, ' '), /Sent: Plaid Link\. Could not wake Codex.*check Companion or answer in chat/i);
+  assert.equal((await call(['receive', id, '--once'])).json.disconnectedBy, 'wizard');
+});
+
+test('Codex rejects late answers after a plan edit or chat correction even without a queue binary', async t => {
+  const { repo, open, call, attach } = fixture(t, codex);
+  const id = await open();
+  const host = attach(id);
+  assert.equal(host.select(1, 'bridge').accepted, true);
+  assert.match(host.refresh().notice ?? '', /Could not wake Codex/);
+  writeFiles(repo, { [INTEGRATION_PLAN]: plan });
+  assert.equal((await call(['check', id, '1'])).json.valid, false);
+  assert.equal((await call(['sync', id, '1'], { question })).json.revision, 2);
+  assert.equal(host.select(1, 'bridge').accepted, false);
+  assert.equal(host.refresh().pendingSelection, null);
+  writeFileSync(join(repo, INTEGRATION_PLAN), plan.replace('Draft', 'Blocked'));
+  assert.equal(host.select(2, 'bridge').accepted, false);
 });
 
 test('check and sync refuse a valid foreign session and a valid foreign run ID', async t => {

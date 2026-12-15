@@ -42,8 +42,8 @@ interface CompanionCapability {
 const chatFallback = 'Continue Plan in chat or use Wizard handoff.';
 export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
   claude: {
-    support: 'verified', wake: 'Claude Code reports completion of a background Companion receiver.',
-    fallback: 'Answer in chat.',
+    support: 'verified', wake: 'Claude Code streams Companion events through Monitor.',
+    fallback: 'Use a background Bash receiver or answer in chat.',
   },
   codex: {
     support: 'verified', wake: 'codex queue wakes the owning thread. Companion needs access outside the sandbox.',

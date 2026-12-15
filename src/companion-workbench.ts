@@ -157,7 +157,7 @@ class Workbench {
       const by = s.disconnectedBy ? ` by ${s.disconnectedBy}` : '';
       return clean(`Disconnected${by}${s.disconnectReason ? `: ${s.disconnectReason}` : ''}`);
     }
-    if (s.pendingSelection) return clean(`Sent: ${s.pendingSelection.optionLabel}. Waiting for ${s.clientLabel}.`);
+    if (s.pendingSelection) return clean(`Sent: ${s.pendingSelection.optionLabel}. ${s.notice ?? `Waiting for ${s.clientLabel}.`}`);
     return clean(this.rejection ?? s.notice ?? '');
   }
 
