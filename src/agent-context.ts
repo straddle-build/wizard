@@ -259,7 +259,7 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
     }),
     action({
       ...journey, id: 'audit.fix', title: 'Fix audit findings', summary: 'Remediate selected Critical or High findings and run payment review.',
-      argv: ['audit', '--fix'], flags: auditFlags, effects: [...journeyEffects, 'plan_write', 'report_write', 'code_edit', 'sandbox_write'],
+      argv: ['audit', '--fix'], flags: auditFlags, effects: [...journeyEffects, 'report_write', 'code_edit', 'sandbox_write'],
       approval: programs.audit.approval, prerequisites: [...existing, 'Full straddle-audit workflow'], recovery: listSkills, next: ['status'],
     }),
     action({

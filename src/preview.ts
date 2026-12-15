@@ -433,7 +433,7 @@ export class Workspace extends Prompter {
     }
   }
 
-  async result(code: number, env: NodeJS.ProcessEnv) {
+  async result(code: number, env: NodeJS.ProcessEnv = process.env) {
     if (this.printOnExit) {
       this.release();
       process.stdout.write(`\n${this.printOnExit}\n`);

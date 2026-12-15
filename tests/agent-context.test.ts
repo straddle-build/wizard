@@ -78,6 +78,7 @@ test('the versioned catalog covers the public programs, direct tools and command
   assert.deepEqual(byId.get('audit.fix')?.argv, ['straddle-wizard', 'audit', '--fix']);
   assert.ok(byId.get('audit.fix')?.effects.includes('code_edit'));
   assert.ok(byId.get('audit.fix')?.effects.includes('sandbox_write'));
+  assert.ok(!byId.get('audit.fix')?.effects.includes('plan_write'));
   assert.match(byId.get('audit.fix')!.approval, /approve.*sandbox write/i);
   assert.ok(!byId.get('audit')?.effects.includes('code_edit'));
 });

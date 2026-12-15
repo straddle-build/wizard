@@ -1,7 +1,11 @@
 export const WIZARD_BIN = 'straddle-wizard';
 export const DEFAULT_WIZARD_ARGV = [WIZARD_BIN] as const;
 const wizardPackage = '@straddlecom/wizard@latest';
-const commandToken = /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*|@[a-z0-9._-]+\/[a-z0-9._-]+(?:@[a-z0-9._-]+)?)$/;
+const executable = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+const packageSpec = /^@[a-z0-9._-]+\/[a-z0-9._-]+(?:@[a-z0-9._-]+)?$/;
+// The prefix also prints in JSON output, which is never redacted, so the credential shapes that `redact()` in
+// log.ts hides are refused here: secret key prefixes, JWTs and Bearer or Basic values.
+const credential = /(?<![a-z0-9])(?:(?:sk|pk|rk|whsec|paykey)_|pk\d+\.|eyJ|(?:bearer|basic) +\S)/i;
 
 export interface WizardCommandOptions {
   env?: NodeJS.ProcessEnv;
@@ -13,9 +17,9 @@ export function wizardCommandTokens({
   env = process.env, argv = process.argv, moduleUrl = import.meta.url,
 }: WizardCommandOptions = {}): readonly string[] {
   const override = env.STRADDLE_WIZARD_COMMAND;
-  if (override && override.length <= 128 && !/[^\x20-\x7e]|\.\.|sk_(?:live|test)_/i.test(override)) {
+  if (override && override.length <= 128 && !/[^\x20-\x7e]|\.\./.test(override) && !credential.test(override)) {
     const tokens = override.trim().split(/ +/);
-    if (tokens.length <= 4 && tokens.every(token => commandToken.test(token))) return tokens;
+    if (tokens.length <= 4 && executable.test(tokens[0]!) && tokens.every(token => executable.test(token) || packageSpec.test(token))) return tokens;
   }
 
   const launchedFrom = (pattern: RegExp) => pattern.test(moduleUrl) || pattern.test(argv[1] ?? '');

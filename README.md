@@ -12,7 +12,7 @@ Use Node.js 22.18 or later, which includes npm and npx. Check the available comm
 npx @straddlecom/wizard@latest --help
 ```
 
-The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. For npm release `0.2.1`, use npx. To install a release that provides the global `straddle-wizard` command:
+The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. For npm release `0.2.1`, use npx. Releases after `0.2.1` provide the global `straddle-wizard` command:
 
 ```sh
 npm install -g @straddlecom/wizard

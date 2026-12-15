@@ -13,13 +13,18 @@ test('a wrapper overrides the runner and stays tokenized for agents', () => {
     ['pnpm', 'dlx', '@straddlecom/wizard@0.2.1']);
   const limit = `a b c ${'d'.repeat(122)}`;
   assert.equal(wizardCommandPrefix({ env: { STRADDLE_WIZARD_COMMAND: limit } }), limit);
+  assert.equal(wizardCommandPrefix({ env: { STRADDLE_WIZARD_COMMAND: 'task_runner basic-wizard' } }), 'task_runner basic-wizard');
 });
 
 test('invalid overrides never enter hints and still allow runner detection', () => {
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxIn0', 'c2lnbmF0dXJl'].join('.');
   for (const value of [
     '', '   ', 'sk_test_secret; rm -rf /', 'sk_test_secret', 'straddle sk_live_secret', '$(echo bad)', 'a|cat',
     '`cmd`', 'a&&b', 'straddle\nwizard', 'straddle\tcommand', 'wizard\r', '\x1b[31mfoo', 'a\x00b', 'a\x7fb',
     '../evil', 'a..b', '/usr/bin/tool', 'C:\\app\\cli', 'dir/tool', '--flag', 'tool -v', 'a b c d e', 'x'.repeat(129),
+    'whsec_secret', 'rk_live_secret', 'pk_test_secret', 'PAYKEY_secret', 'pk1.secret.value', 'npx whsec_secret',
+    jwt, `straddle ${jwt}`, 'Bearer abcdef123456', 'basic dXNlcjpwYXNz',
+    '@straddlecom/wizard', '@straddlecom/wizard@latest resume',
   ]) {
     const opts = { ...local, env: { STRADDLE_WIZARD_COMMAND: value } };
     assert.equal(wizardCmd('resume', opts), 'straddle-wizard resume');
