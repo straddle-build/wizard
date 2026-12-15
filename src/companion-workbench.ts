@@ -59,8 +59,9 @@ export async function runCompanionDisclosure(
     const output = opts.output ?? process.stdout;
     output.write(`${copy.join('\n')}\n\n1) Allow\n2) Decline\n`);
     for await (const command of commands(opts)) {
-      if (command === '1') return 'allow';
-      if (command === '2') return 'decline';
+      const answer = command.toLowerCase();
+      if (answer === '1' || answer === 'allow') return 'allow';
+      if (answer === '2' || answer === 'decline') return 'decline';
       output.write('Enter 1 to allow or 2 to decline.\n');
     }
     return 'decline';
@@ -177,10 +178,11 @@ class Workbench {
     } else add('Waiting for a question.');
     if (decisions.length) {
       lines.push('', 'Confirmed decisions');
-      for (const row of decisions) add(`${row.number}. ${row.topic}: ${row.choice}`);
+      for (const row of decisions) add(`${row.number ? `${row.number}. ` : '• '}${row.topic}: ${row.choice}`);
     }
     if (plan.visualPath) add(`${plan.visualExists ? 'Visual' : 'Not yet saved'}: ${plan.visualPath}`);
     if (plan.detail) add(plan.detail);
+    if (plan.state === 'approved') add('Ready for Integrate or Test. No need to repeat Plan.');
     return { lines, focus };
   }
 }

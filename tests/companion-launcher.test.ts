@@ -37,7 +37,7 @@ test('only Claude Code can drive Companion and old 0.1.x bundles remain usable',
 
 test('multiplexers and terminal CLIs pass the Node command as argv without a shell', () => {
   const cases: [NodeJS.ProcessEnv, string, string[]][] = [
-    [{ TMUX: 'socket', ZELLIJ: '1', TERM: 'xterm-kitty' }, 'tmux', ['split-window', '-h', '--']],
+    [{ TMUX: 'socket', ZELLIJ: '1', TERM: 'xterm-kitty' }, 'tmux', ['split-window', '-h', '-c', repo, '--']],
     [{ ZELLIJ: '0' }, 'zellij', ['action', 'new-pane', '--direction', 'right', '--cwd', repo, '--']],
     [{ ZELLIJ_SESSION_NAME: 'dev', TERN_PANE: '7' }, 'zellij', ['action', 'new-pane', '--direction', 'right', '--cwd', repo, '--']],
     [{ TERN_PANE: '7', WEZTERM_PANE: '4' }, 'tern', ['split', '7', 'right', '--cwd', repo, '--']],
@@ -48,6 +48,8 @@ test('multiplexers and terminal CLIs pass the Node command as argv without a she
   for (const [env, bin, args] of cases) {
     assert.deepEqual(planTerminalLaunch({ ...request, env }), { terminal: bin, bin, args: [...args, ...command] });
   }
+  const tmux = planTerminalLaunch({ ...request, env: { TMUX: 'socket' }, repo: '/tmp/app;' });
+  assert.deepEqual(tmux?.args, ['split-window', '-h', '-c', '/tmp/app\\;', '--', ...command]);
 });
 
 test('Windows Terminal cannot interpret semicolons in paths as more commands', () => {
@@ -59,7 +61,7 @@ test('Windows Terminal cannot interpret semicolons in paths as more commands', (
   });
   assert.deepEqual(plan, {
     terminal: 'windows-terminal', bin: 'wt.exe', args: ['-w', '0', 'split-pane', '-V', '-d',
-      'C:\\repo\\;split-pane', 'C:\\Program Files\\;bin\\node.exe', 'C:\\my\\;app\\;v1\\cli.js', 'companion', '--run', runId]
+      'C:\\repo\\;split-pane', '--', 'C:\\Program Files\\;bin\\node.exe', 'C:\\my\\;app\\;v1\\cli.js', 'companion', '--run', runId]
   });
 });
 

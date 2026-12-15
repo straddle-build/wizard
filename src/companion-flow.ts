@@ -2,7 +2,7 @@ import type { CompanionOption } from './companion-view.ts';
 import { cells, sanitize, wrap } from './tui.ts';
 
 function pad(line: string, width: number) {
-  return line + ' '.repeat(width - cells(line));
+  return line + ' '.repeat(Math.max(0, width - cells(line)));
 }
 
 export function renderFlow(

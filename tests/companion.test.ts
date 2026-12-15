@@ -148,7 +148,9 @@ test('a preview cannot answer, a preexisting selection is delivered, and a chat 
   const received = await call(['receive', id, '--once', '--timeout-ms', '1000']);
   assert.deepEqual(received.json, { event: 'selection', runId: id, revision: 1, questionId: 'question-2', optionId: 'plaid', optionLabel: 'Plaid Link' });
   const before = readFileSync(file, 'utf8');
-  assert.equal((await call(['check', id, '1'])).json.valid, true);
+  assert.deepEqual((await call(['check', id, '1'])).json, {
+    valid: true, revision: 1, questionId: 'question-2', optionId: 'plaid', optionLabel: 'Plaid Link',
+  });
   assert.equal(readFileSync(file, 'utf8'), before);
   writeFileSync(join(repo, INTEGRATION_PLAN), plan.replace('TypeScript', 'Java'));
   assert.equal((await call(['check', id, '1'])).json.valid, false);
@@ -180,7 +182,7 @@ test('Enter compares publication bytes, including state lines ignored by the app
   assert.equal(stale.snapshot.plan.state, 'blocked');
   assert.equal(stale.snapshot.pendingSelection, null);
   await call(['sync', id, '1'], { question });
-  writeFileSync(join(repo, INTEGRATION_PLAN), plan.replace('open (round 1) | open', 'Bridge | developer'));
+  writeFileSync(join(repo, INTEGRATION_PLAN), plan.replace('| 2 |', '| 2. |').replace('open (round 1) | open', 'Bridge | developer'));
   assert.equal(host.select(2, 'bridge').accepted, false);
   await call(['sync', id, '2'], { question });
   assert.equal(host.select(3, 'bridge').accepted, false);

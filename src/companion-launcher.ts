@@ -35,7 +35,8 @@ export function planTerminalLaunch({ env, platform, repo, nodeExec, cliEntry, ru
   const command = [nodeExec, cliEntry, 'companion', '--run', runId];
   if (env.TMUX) {
     // tmux treats a trailing semicolon as a command separator even in argv mode.
-    return { terminal: 'tmux', bin: 'tmux', args: ['split-window', '-h', '--', ...command.map(arg => arg.replace(/;$/, '\\;'))] };
+    const args = ['split-window', '-h', '-c', repo, '--', ...command].map(arg => arg.replace(/;$/, '\\;'));
+    return { terminal: 'tmux', bin: 'tmux', args };
   }
   const args = ['--cwd', repo, '--', ...command];
   if (env.ZELLIJ || env.ZELLIJ_SESSION_NAME) {
@@ -49,8 +50,8 @@ export function planTerminalLaunch({ env, platform, repo, nodeExec, cliEntry, ru
   }
   if (env.WEZTERM_PANE) return { terminal: 'wezterm', bin: 'wezterm', args: ['cli', 'split-pane', '--right', ...args] };
   if (platform === 'win32' && env.WT_SESSION) {
-    const escaped = [repo, ...command].map(arg => arg.replaceAll(';', '\\;'));
-    return { terminal: 'windows-terminal', bin: 'wt.exe', args: ['-w', '0', 'split-pane', '-V', '-d', ...escaped] };
+    const args = ['-w', '0', 'split-pane', '-V', '-d', repo, '--', ...command].map(arg => arg.replaceAll(';', '\\;'));
+    return { terminal: 'windows-terminal', bin: 'wt.exe', args };
   }
   if (platform !== 'darwin') return null;
   const terminal = env.TERM_PROGRAM === 'ghostty' || env.GHOSTTY_RESOURCES_DIR ? 'ghostty'
@@ -76,7 +77,7 @@ export function launchTerminalPane(request: LaunchRequest): boolean {
   const exe = resolveExecutable(plan.bin, env, opts);
   if (!exe) return false;
   const child = spawnSync(exe, plan.args, {
-    cwd: request.repo, env, stdio: 'ignore', windowsHide: true, timeout: 1500, killSignal: 'SIGKILL',
+    cwd: request.repo, env, stdio: 'ignore', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL',
   });
   return !child.error && child.status === 0;
 }

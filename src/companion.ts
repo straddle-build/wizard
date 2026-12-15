@@ -10,6 +10,10 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { bundleSupportsCompanion, loadLocalBundle } from './bundle.ts';
 import { CLIENT_LABEL, SESSION_ID, isCompanionClient, type CompanionClientName } from './clients.ts';
 import { COMPANION_RUN_ID, launchTerminalPane } from './companion-launcher.ts';
+import type {
+  CompanionConnectionState, CompanionDecisionRow, CompanionDisclosureRequest, CompanionOption, CompanionPendingSelectionView,
+  CompanionPlanSnapshot, CompanionPlanViewState, CompanionQuestion, CompanionViewSnapshot, CompanionWorkbenchHost,
+} from './companion-view.ts';
 import { readRepoFile, type RepoFile } from './discovery.ts';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson } from './json.ts';
@@ -17,46 +21,6 @@ import { redact } from './log.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from './programs.ts';
 import { planApprovalFromText, section, tableRows } from './progress.ts';
 import { sanitize } from './tui.ts';
-
-interface CompanionFlowStep { id: string; title: string; detail: string; object?: string }
-interface CompanionOption { id: string; label: string; summary?: string; tradeoffs?: string[]; steps: CompanionFlowStep[] }
-interface CompanionQuestion {
-  id: string; number?: string; title: string; prompt: string; recommendedOptionId?: string; options: CompanionOption[];
-}
-interface CompanionDecisionRow { number: string; topic: string; choice: string; source: string; status: string }
-type CompanionPlanViewState = 'missing' | 'draft' | 'blocked' | 'approved' | 'modified-after-approval' | 'missing-hash' | 'skipped';
-interface CompanionPlanSnapshot {
-  state: CompanionPlanViewState; label: string; approvalHash: string | null; detail: string;
-  planPath: string; visualPath: string; visualExists: boolean;
-}
-type CompanionConnectionState = 'pending' | 'connected' | 'disconnected' | 'declined';
-interface CompanionPendingSelectionView { revision: number; questionId: string; optionId: string; optionLabel: string }
-interface CompanionDisclosureRequest {
-  runId: string; client: string; clientLabel: string; sessionShort: string; repoPath: string; repoName: string;
-}
-interface CompanionViewSnapshot extends CompanionDisclosureRequest {
-  connection: CompanionConnectionState;
-  disconnectedBy?: 'agent' | 'wizard' | 'process-exited';
-  disconnectReason?: string;
-  revision: number;
-  question: CompanionQuestion | null;
-  previewOptionId: string | null;
-  previewSeq: number;
-  pendingSelection: CompanionPendingSelectionView | null;
-  notice: string | null;
-  plan: CompanionPlanSnapshot;
-  decisions: readonly CompanionDecisionRow[];
-}
-type CompanionSelectResult =
-  | { accepted: true; revision: number; optionId: string }
-  | { accepted: false; reason: string; snapshot: CompanionViewSnapshot };
-interface CompanionWorkbenchHost {
-  initialSnapshot(): CompanionViewSnapshot;
-  subscribe(listener: (snapshot: CompanionViewSnapshot) => void): () => void;
-  select(renderedRevision: number, optionId: string): CompanionSelectResult;
-  refresh(): CompanionViewSnapshot;
-  disconnect(reason?: string): void;
-}
 
 interface Owner { client: CompanionClientName; sessionId: string; agentPid: number }
 interface Run extends Owner {
@@ -391,9 +355,11 @@ function selectionProblem(run: Run, revision: number, exclude: readonly string[]
   if (!run.question || run.revision !== revision) return STALE;
   const file = readRepoFile(run.repoPath, INTEGRATION_PLAN, exclude);
   if (file.kind === 'skipped' || fingerprint(file) !== run.publishedPlanSha256) return 'The plan changed. Ask for an updated question.';
-  const number = (value: string) => value.replace(/^q(?=\d)/i, '').toLowerCase();
+  const number = (value: string) => value.replace(/^q(?=\d)/i, '').replace(/\.$/, '').toLowerCase();
   const target = number(run.question.number ?? run.question.id);
-  if (decisions(file).some(row => number(row.number) === target && row.status !== 'open')) return 'This decision is no longer open.';
+  if (target.length > 0 && decisions(file).some(row => row.number.length > 0 && number(row.number) === target && row.status !== 'open')) {
+    return 'This decision is no longer open.';
+  }
   return null;
 }
 
@@ -646,7 +612,7 @@ export async function runCompanionAgentCommand(args: readonly string[], opts: Ag
         env, platform: process.platform, repo, nodeExec: process.execPath,
         cliEntry: opts.cliEntrypoint ?? process.argv[1] ?? '', runId: run.runId
       })) {
-        for (let i = 0; i < 20 && current.connection === 'pending'; i++) {
+        for (let i = 0; i < 60 && current.connection === 'pending'; i++) {
           await delay(50);
           current = readRun(path, run.runId);
         }
@@ -668,9 +634,14 @@ export async function runCompanionAgentCommand(args: readonly string[], opts: Ag
       const run = readRun(path, runId);
       verifyOwner(run, agent);
       if (verb === 'check') {
-        const problem = selectionProblem(run, revision, []) ?? (run.pendingSelection ? null : 'There is no pending selection.');
-        emit({ valid: !problem, revision: run.revision, reason: problem ?? undefined });
-        return problem ? 1 : 0;
+        const problem = selectionProblem(run, revision, []);
+        const selected = !problem && selection(run);
+        if (!selected) {
+          emit({ valid: false, revision: run.revision, reason: problem ?? 'There is no pending selection.' });
+          return 1;
+        }
+        emit({ valid: true, ...selected });
+        return 0;
       }
       const next = saveRun(path, sync(run, revision, payload));
       emit({ ok: true, runId, revision: next.revision, previewSeq: next.previewSeq, connection: next.connection });
