@@ -33,7 +33,7 @@ import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaselin
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
-import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { modelMatches, planModel, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, table } from './tui.ts';
@@ -250,8 +250,8 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   const errors = facts.errors.map((err) => `Detection error: ${err}`);
   const privacy = [
     'Your coding agent reads and edits this repo on your machine. I read dependency manifests and file names, scan',
-    `non-test source files locally for Straddle usage, and hash other files locally so I can tell you what changed. I never open .env files, keys or credential files (${facts.excluded.length} skipped),`,
-    'and I send nothing to Straddle.',
+    `non-test source files locally for Straddle usage, and hash other files locally so I can tell you what changed. I skip .env files, keys and credential files (${facts.excluded.length} skipped).`,
+    'I check Sandbox access only with your permission.',
     ...privacySourceNote(facts),
   ];
   const intro = existingMenu
@@ -281,13 +281,32 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
-function prepareSandbox(opts: JourneyOptions, skills: readonly SkillName[], announce: boolean): JourneyOptions {
+async function prepareSandbox(opts: JourneyOptions, skills: readonly SkillName[], announce: boolean): Promise<JourneyOptions | number> {
   const { io, env } = opts;
   const requests = skills.some(skill => skillRoute(skill).sendsStraddleRequests);
   const config = straddleConfiguration(env, requests ? opts.repo : undefined);
   if (config.savedLogin) {
     io.say('Using your saved Straddle CLI login for Sandbox. Wizard hasn’t verified it.');
     return { ...opts, env: sandboxEnv(env), sandbox: { kind: 'saved' } };
+  }
+  if (requests && config.errors.length && io.isInteractive && !opts.yes && !sandboxConflict(env)) {
+    const connection = await io.connectSandbox(opts.repo, env, {
+      setup: skills.includes('straddle-setup'), plan: skills.includes('straddle-plan'),
+    });
+    if (connection === null) return 130;
+    if (connection) {
+      if (connection.save) {
+        const save = await io.choose('Save this key in ~/.config/straddle/config.toml? This replaces CLI credentials for all projects.', [
+          { label: 'Save for Straddle CLI', value: true }, { label: 'Cancel without saving', value: false },
+        ], 1);
+        if (!save) return 130;
+        if (!connection.save()) {
+          io.say('Couldn’t save the key. Check permissions on the default Straddle CLI config and try again.');
+          return 1;
+        }
+      }
+      return { ...opts, env: sandboxEnv(env), sandbox: connection.session };
+    }
   }
   if (!announce) return opts;
   if (config.key === 'missing') {
@@ -310,8 +329,8 @@ function printPrivacy(io: Prompter, facts: RepoFacts): void {
   if (facts.excluded.length > 20) skipped.push(`and ${facts.excluded.length - 20} more`);
   io.say(`  Skipped without opening: ${skipped.length ? skipped.join(', ') : 'nothing sensitive found'}`);
   if (facts.truncated) io.say("  Discovery stopped at its file limit, so I didn't inspect the rest of the repo.");
-  io.say('  I send nothing to Straddle and host no model. Your coding agent reads and edits the repo under its own settings and');
-  io.say('  sends content to its own model provider. Straddle requests happen only in your agent, with your approval.');
+  io.say('  I check Sandbox access only with your permission. I ask separately before saving a key for the Straddle CLI.');
+  io.say('  Your coding agent reads and edits the repo under its own settings and sends content to its model provider.');
   io.say(`  I keep run state in ${WIZARD_DIR}/ (git-ignored): receipt.json and events.jsonl. Neither ever holds your API key.`);
   io.say();
 }
@@ -1064,7 +1083,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: bo
   return [
     `Straddle Wizard program: ${run.join(' → ')}. Start at ${run[0]}.`,
     "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
-    ...(sandbox?.kind === 'plan' ? ['The developer chose Plan without credentials. Use this repository and save the real plan. Make no Straddle API requests. Require completed Setup before implementation.'] : []),
+    ...(sandbox?.kind === 'plan' ? ['The developer chose Plan without credentials. Save the plan without making any Straddle API requests. Stop after Plan.'] : []),
     ...(sandbox && receipt.context.choices ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
     ...(sandbox && sandbox.kind !== 'plan' ? [
       'The developer selected Sandbox. Stop on any Setup blocker. Continue to Plan only if listed and Setup is complete. Never ask for a key in chat.',
@@ -1187,12 +1206,11 @@ const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and re
 function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession) {
   const skills = items.map((p) => p.skill);
   let run = skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
-  // The preview makes deferral explicit. Never include migration or implementation in an unverified handoff.
   if (sandbox?.kind === 'plan') run = run.filter((s) => s === 'straddle-plan');
   if (sandbox?.kind === 'setup') run = run.filter((s) => s === 'straddle-setup' || s === 'straddle-plan');
   if (!run.length) return null;
   const firstRequest = run.findIndex((s) => skillRoute(s).sendsStraddleRequests);
-  const sends = config.errors.length && sandbox?.kind !== 'connected' ? firstRequest : -1;
+  const sends = config.errors.length ? firstRequest : -1;
   const planBlock = firstRequest < 0 ? null : planBlockForRequests(receipt, run[firstRequest]!);
   const firstReqs = skillRequiresFor(run[0]!, receipt.program);
   const missing = firstReqs.length && !firstReqs.some((f) => existsSync(join(receipt.repo, f))) ? firstReqs : null;
@@ -1748,12 +1766,12 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const skills = steps.map((s) => s.skill);
   const atStart = currentProgress(receipt, steps).items;
   const { sandbox } = opts;
-  const config = straddleConfiguration(opts.env, sandbox?.kind === 'saved' ? repo : undefined);
+  const config = straddleConfiguration(opts.env, sandbox?.kind === 'saved' || sandbox?.kind === 'connected' ? repo : undefined);
   const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox);
-  if (!sessionPlan) return finish(receipt, 'blocked', 'Review the saved steps and connect to Sandbox in wizard --preview.');
+  if (!sessionPlan) return finish(receipt, 'blocked', 'Run `wizard resume` and connect to Sandbox before continuing.');
   if (sandbox?.kind === 'connected') {
-    const model = planModel(planDecisions(receipt).integrationType) ?? receipt.context.choices!.integrationType;
-    if (!modelMatches(sandbox.access, model)) return finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
+    const model = planModel(planDecisions(receipt).integrationType) ?? receipt.context.choices?.integrationType;
+    if (model && !modelMatches(sandbox.access, model)) return finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
   }
   const { run: planned, sends, missing, runnable: run, blockedPlan } = sessionPlan;
   const begin = run[0]!;
@@ -1965,7 +1983,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
     } else {
       finish(receipt, 'ready', 'next: Integrate');
-      advanceToAddBuild = true;
+      advanceToAddBuild = sandbox?.kind !== 'plan';
     }
   } else if (next === null) {
     if (isAddPhase2) await finalizeAddPhase2(io, receipt, ready, opts, addBaseline.skipReason);
@@ -2056,11 +2074,11 @@ function cursorChat(env: NodeJS.ProcessEnv, repo: string, resumed: string | null
   return found;
 }
 
-function handoffFor(receipt: Receipt, run: readonly SkillName[], hasPostReview = false, sandbox?: SandboxSession): Handoff {
+function handoffFor(receipt: Receipt, run: readonly SkillName[], hasPostReview = false, sandbox?: SandboxSession, preview = false): Handoff {
   const cli = bundledCli();
   return manualHandoff({
     client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, false, hasPostReview, sandbox),
-    cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview: !!sandbox && sandbox.kind !== 'saved',
+    cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview,
   });
 }
 
@@ -2083,7 +2101,7 @@ async function manualSession(
     session.priorContracts = priorContractSnapshot(receipt.repo);
     saveReceipt(receipt);
   }
-  const { prompt, steps: todo } = handoffFor(receipt, run, addBaseline.ready, opts.sandbox);
+  const { prompt, steps: todo } = handoffFor(receipt, run, addBaseline.ready, opts.sandbox, !!opts.workspace && !opts.workspace.section);
   const earlier = afterReview ? `Paste it into your earlier ${label} session, the one that ran Test, not the review session.` : '';
   let back: boolean | null;
   if (opts.workspace) {
@@ -2118,6 +2136,7 @@ async function manualSession(
       return printSessionReport(io, receipt, steps, now, ready, opts);
     }
     finish(receipt, 'ready', 'next: Integrate');
+    if (opts.sandbox?.kind === 'plan') return printSessionReport(io, receipt, steps, now, ready, opts);
     return runSession(io, receipt, steps, 'straddle-integrate', ready, opts);
   }
   const cleanNoFileFinish = next !== null
@@ -2535,7 +2554,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
     if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
   }
-  if (opts.workspace && !opts.workspace.section && receipt.program === 'integration') {
+  if (opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration') {
     const setup = await opts.workspace.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
     receipt.context.choices = setup.choices;
@@ -2543,7 +2562,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
   } else {
-    opts = prepareSandbox(opts, now.items.filter(item => !item.finished).map(item => item.skill), false);
+    const prepared = await prepareSandbox(opts, now.items.filter(item => !item.finished).map(item => item.skill), false);
+    if (typeof prepared === 'number') return prepared;
+    opts = prepared;
   }
   active.receipt = receipt;
   receipt.wizardPid = process.pid;
@@ -2957,7 +2978,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
   }
   const receipt = newReceipt({ repo, program: selectedProgram, pid: process.pid });
-  if (opts.workspace && !opts.workspace.section && selectedProgram === 'integration') {
+  if (opts.workspace && !opts.workspace.section && !opts.yes && selectedProgram === 'integration') {
     const setup = await opts.workspace.configure(context, opts, SDK_FOR_LANGUAGE, undefined, () => correctContext(io, context), fresh);
     if (!setup) return 130;
     context.choices = setup.choices;
@@ -2965,7 +2986,12 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
   } else {
-    opts = prepareSandbox(opts, programFor(selectedProgram).skills, true);
+    const skills = programFor(selectedProgram).skills;
+    const pending = fresh || skills.length === 1 ? skills
+      : savedProgress({ ...receipt, context, exclude }, context.providers ?? []).items.filter(item => !item.finished).map(item => item.skill);
+    const prepared = await prepareSandbox(opts, pending, true);
+    if (typeof prepared === 'number') return prepared;
+    opts = prepared;
   }
 
   const priorAdopted = loaded.kind === 'found'

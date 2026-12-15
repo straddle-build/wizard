@@ -773,7 +773,7 @@ export type McpConfigPlan = ConfigPlan | FileConfigPlan;
 const CURSOR_PLUGIN_STEPS = [
   "I can't drive Cursor from here, so do this in Cursor:",
   `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the "straddle" plugin.`,
-  'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into the Wizard.',
+  'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into agent chat.',
 ];
 
 const SESSION_SETUP = {

@@ -104,8 +104,11 @@ export function cliStore(repo: string, env: NodeJS.ProcessEnv) {
     const check = spawnSync(cli.path, ['auth', 'status', '--json', '--config', config], {
       ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16_384,
     });
-    const present = check.status === 0 ? field(parseJson(check.stdout ?? ''), 'authenticated') : undefined;
-    if (typeof present !== 'boolean') return { reason: 'Check your CLI configuration with straddle auth status and try again.' };
+    const present = field(parseJson(check.stdout ?? ''), 'authenticated');
+    // An empty CLI store reports authenticated: false with exit code 4.
+    if (typeof present !== 'boolean' || (check.status !== 0 && !(check.status === 4 && !present))) {
+      return { reason: 'Check your CLI configuration with straddle auth status and try again.' };
+    }
     return {
       present,
       save(key: string) {

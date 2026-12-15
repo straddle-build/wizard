@@ -26,7 +26,7 @@ function fixture(t: TestContext) {
   const pid = join(root, 'pid');
   mkdirSync(repo);
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
-  const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key' };
+  const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key', STRADDLE_ENVIRONMENT: 'sandbox' };
   const agent = (reply = `console.log('An ordered batch. https://docs.straddle.com/webhooks/overview');`, name = 'claude') => {
     const file = join(root, name);
     writeFileSync(file, `#!${process.execPath}
