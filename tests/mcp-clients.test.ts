@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync,
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_NAMES, type FileMcpClientName } from '../src/clients.ts';
-import { fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
+import { BUNDLE_WITHOUT_REVIEW, SKILLS_PLUGIN_VERSION, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
 const FAKE_SECRET = 'sk_sandbox_secret_do_not_write';
 
@@ -488,4 +488,29 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
   assert.equal(help.code, 0);
   assert.ok(help.stdout.includes(MCP_CLIENT_NAMES.join('|')), help.stdout);
   assert.ok(help.stdout.includes('--dry-run'), help.stdout);
+});
+
+test('wizard mcp add picks Claude Code automatically when Pi and OMP, which keep no MCP settings, are also on PATH', async () => {
+  const claude = fakeClaude();
+  claude.setState({ installed: false });
+  symlinkSync(process.execPath, join(claude.bin, 'node'));
+  const env = isolatedEnv(tempDir('mcp-pick'), { PATH: `${claude.bin}:${fakeBins({ pi: '1.0.0', omp: '1.0.0' })}` });
+  const r = await runWizard(['mcp', 'add', '--dry-run'], { cwd: nextRepo(), claude, env });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Register the Straddle API MCP and Docs MCP in Claude Code:/);
+  assert.match(r.stdout, /claude mcp add --transport http -s user straddle-api/);
+});
+
+test('wizard mcp add leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
+  const repo = nextRepo();
+  for (const [path, registers] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+    const bin = tempDir('agy-bin');
+    const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
+    writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') echo 'No MCP servers configured.' ;;\n  *) exit 1 ;;\nesac\n`);
+    chmodSync(join(bin, 'agy'), 0o755);
+    const r = await runWizard(['mcp', 'add', '--client', 'antigravity', '--dry-run'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin }) });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(r.stdout.includes(`agy mcp add straddle-api ${API_MCP_URL}`), registers, r.stdout);
+    assert.equal(r.stdout.includes('The Straddle plugin already declares both MCP servers'), !registers, r.stdout);
+  }
 });

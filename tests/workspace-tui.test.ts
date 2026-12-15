@@ -126,7 +126,9 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
   app.type('/antigravity');
   assert.match(screen(), /Google Antigravity (?:desktop )?app/);
   assert.match(screen(), /Google Antigravity CLI/);
+  assert.doesNotMatch(screen(), /Claude Code/);
   app.press('escape');
+  assert.match(screen(), /Claude Code/);
   app.press('escape');
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });

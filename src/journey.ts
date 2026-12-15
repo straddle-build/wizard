@@ -428,11 +428,12 @@ async function browseSetup(io: Prompter, detection: PickerDetection) {
 
 async function chooseClient(opts: JourneyOptions, bundle: Bundle, fix: boolean): Promise<AgentChoice | null> {
   const { io } = opts;
-  const detection = await detectPickerAgents(opts.env, opts.repo, bundle);
-  const { title, items } = agentPicker(detection);
-  const options = items.map(({ label, tag, value, hint }) => ({ label: tag ? `${label} (${tag})` : label, value, hint }));
-  const first = detection.agents.find(a => a.status === 'ready');
+  // Detect on every pass: the developer may install an agent while browsing the setup catalog.
   for (; ;) {
+    const detection = await detectPickerAgents(opts.env, opts.repo, bundle);
+    const { title, items } = agentPicker(detection);
+    const options = items.map(({ label, tag, value, hint }) => ({ label: tag ? `${label} (${tag})` : label, value, hint }));
+    const first = detection.agents.find(a => a.status === 'ready');
     const choice = await io.choose(title, [...options, { label: 'Cancel', value: null }], 0, fix ? first?.name : undefined);
     io.say();
     if (choice !== 'catalog') return choice;
@@ -684,7 +685,10 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
     if (manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified')) return { bundle };
     if (!client.version) {
       io.say(`${client.label} isn't installed or isn't on your PATH. Install it, or run \`wizard\` again and pick another agent.`);
-      return unavailable(`${client.label} not found`);
+      if (await io.choose('Next', [switchOption, stopOption]) !== 'switch') return finish(receipt, 'blocked', `${client.label} not found`);
+      // The existing session can't be in a CLI that isn't installed, so the handoff names no agent.
+      receipt.client = null;
+      return fallback();
     }
     // Manual: you log in to your own agent; I start none.
     if (!manual && client.loggedIn === false) {
@@ -1624,7 +1628,7 @@ async function maybeOfferAuditRemediation(
     remSession.endedAt = new Date().toISOString();
     remSession.exit = { code: exit.code, signal: exit.signal };
     const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= remSession.startedAt);
-    const claudeSession = events.findLast((e) => e.kind === 'session-start' && e.session);
+    const claudeSession = client === 'claude' ? events.findLast((e) => e.kind === 'session-start' && e.session) : undefined;
     const chat = chatsBefore ? cursorChat(opts.env, repo, null, chatsBefore) : null;
     remSession.sessionId ??= rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
     const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
@@ -1883,7 +1887,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   session.endedAt = new Date().toISOString();
   session.exit = { code: exit.code, signal: exit.signal };
   const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= session.startedAt);
-  const claudeSession = events.findLast((e) => e.kind === 'session-start' && e.session);
+  const claudeSession = client === 'claude' ? events.findLast((e) => e.kind === 'session-start' && e.session) : undefined;
   const chat = chatsBefore ? cursorChat(opts.env, repo, previous?.sessionId ?? null, chatsBefore) : null;
   session.sessionId ??= rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
   const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];
@@ -3254,7 +3258,7 @@ async function applyGuidedUpgrade(
     session.endedAt = new Date().toISOString();
     session.exit = { code: exit.code, signal: exit.signal };
     const events = readObservedEvents(eventsFile).events.filter((e) => e.at >= session.startedAt);
-    const claudeSession = events.findLast((e) => e.kind === 'session-start' && e.session);
+    const claudeSession = client === 'claude' ? events.findLast((e) => e.kind === 'session-start' && e.session) : undefined;
     const chat = chatsBefore ? cursorChat(opts.env, repo, null, chatsBefore) : null;
     session.sessionId ??= rollout?.session ?? (claudeSession?.kind === 'session-start' ? claudeSession.session ?? null : chat?.id ?? null);
     const transcripts = chat?.transcript ? [chat.transcript] : [...new Set(events.flatMap((e) => (e.kind === 'session-start' && e.transcript ? [e.transcript] : [])))];

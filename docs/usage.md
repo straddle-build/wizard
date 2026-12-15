@@ -486,7 +486,7 @@ Run `wizard summary` to regenerate the file and print its contents. Use `--dir <
 
 ### Configure MCP for more clients
 
-`wizard mcp add` and `wizard mcp remove` accept `--client vscode` (VS Code), `--client copilot` (GitHub Copilot CLI), and `--client opencode` (OpenCode). For example, use `wizard mcp add --client vscode` to configure the Straddle servers, then `wizard status` to check their registration. These clients support MCP only; Wizard doesn't start guided sessions in them.
+`wizard mcp add` and `wizard mcp remove` accept `--client vscode` (VS Code), `--client copilot` (GitHub Copilot CLI), and `--client opencode` (OpenCode). For example, use `wizard mcp add --client vscode` to configure the Straddle servers, then `wizard status` to check their registration. VS Code and GitHub Copilot CLI support MCP only; Wizard doesn't start guided sessions in them.
 
 ### Choose the app and migration path
 

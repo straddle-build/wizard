@@ -280,9 +280,11 @@ function pickClient(): ClientName {
 function pickMcpClient(): McpClientName {
   const chosen = mcpClientOption();
   if (chosen) return chosen;
-  const found = MCP_CLIENT_NAMES.filter(name => resolveExecutable(MCP_BINARY[name], env, { cwd: repo }));
+  // Pi and OMP keep no MCP settings Wizard can change, so only an explicit --client picks them.
+  const candidates = MCP_CLIENT_NAMES.filter(name => name !== 'pi' && name !== 'omp');
+  const found = candidates.filter(name => resolveExecutable(MCP_BINARY[name], env, { cwd: repo }));
   if (found.length === 1) return found[0]!;
-  fail(`Pass --client ${found.length ? found.join(' or ') : MCP_CLIENT_NAMES.join(', ')}.`);
+  fail(`Pass --client ${found.length ? found.join(' or ') : candidates.join(', ')}.`);
 }
 
 let workspace: Workspace | undefined;
@@ -353,7 +355,8 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
 
 async function configureMcp(action: 'add' | 'remove'): Promise<number> {
   const client = pickMcpClient();
-  const state = inspectMcpClient(client, env);
+  const local = findBundle({ override: bundlePath, env });
+  const state = inspectMcpClient(client, env, local.ok ? local.bundle : null);
   if (!isExtraMcpClientState(state) && (state.name === 'claude' || state.name === 'codex' || state.name === 'antigravity') && state.version === null) {
     say(`${state.label} isn't installed or isn't on your PATH.`);
     return 1;

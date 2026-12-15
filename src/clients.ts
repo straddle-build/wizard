@@ -1204,7 +1204,8 @@ function sessionMcpPlan(name: 'pi' | 'omp'): ConfigPlan {
 }
 
 function antigravityMcpAddPlan(state: ClientState): ConfigPlan {
-  if (state.plugin.state === 'installed') return { kind: 'nothing', note: 'The Straddle plugin already declares both MCP servers in Google Antigravity CLI.' };
+  // An older plugin copy may declare servers agy can't load, so only a copy that matches the bundle makes registration redundant.
+  if (state.plugin.verified) return { kind: 'nothing', note: 'The Straddle plugin already declares both MCP servers in Google Antigravity CLI.' };
   if (state.mcpServers.state !== 'known') return { kind: 'manual', steps: ['Check `agy mcp list` before adding servers. I could not verify the current entries.'] };
   const { servers } = state.mcpServers;
   const foreign = STRADDLE_MCP_NAMES.filter(name => servers[name].state === 'foreign');
@@ -1406,11 +1407,17 @@ export function listAntigravityConversations(env: NodeJS.ProcessEnv): Set<string
   return ids;
 }
 
+// `agy conversations list` spans every project, so with two new conversations the launched one is unknown.
 export function findAntigravityConversation(env: NodeJS.ProcessEnv, resumed: string | null, before: ReadonlySet<string>): string | null {
   if (resumed && SESSION_ID.test(resumed)) return resumed;
   if ('unavailable' in before) return null;
-  for (const id of listAntigravityConversations(env)) if (!before.has(id)) return id;
-  return null;
+  let fresh: string | null = null;
+  for (const id of listAntigravityConversations(env)) {
+    if (before.has(id)) continue;
+    if (fresh) return null;
+    fresh = id;
+  }
+  return fresh;
 }
 
 // Codex merges MCP tables with user settings, including auth headers. Ignore the user config

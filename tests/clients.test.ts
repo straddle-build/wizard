@@ -480,7 +480,7 @@ test('session-only agents give portable plugin instructions; Pi and OMP never ch
   }
 });
 
-test('agy verifies the enabled installed copy before removal and skips redundant MCP registration', async () => {
+test('agy verifies the enabled installed copy before removal and skips MCP registration only for a verified copy', async () => {
   const check = loadLocalBundle(SKILLS_SOURCE);
   assert.ok(check.ok);
   const bundle = check.bundle;
@@ -500,8 +500,12 @@ test('agy verifies the enabled installed copy before removal and skips redundant
       assert.deepEqual(plan.commands, [{ bin: 'agy', args: ['plugin', 'install', bundle.path] }]);
     }
     const removal = removePlan(state, bundle);
-    if (!verified) assert.equal(removal.kind, 'manual');
-    else {
+    if (!verified) {
+      assert.equal(removal.kind, 'manual');
+      const add = mcpAddPlan(state);
+      assert.equal(add.kind, 'commands');
+      assert.deepEqual(add.commands.map(displayCommand), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
+    } else {
       assert.equal(removal.kind, 'commands');
       assert.deepEqual(removal.commands, [{ bin: 'agy', args: ['plugin', 'uninstall', 'straddle'] }]);
       assert.equal(mcpAddPlan(state).kind, 'nothing');
@@ -546,13 +550,16 @@ test('OpenCode ignores preambles, sessions in other projects and unsafe IDs, and
   assert.equal(findOpenCodeSession(env, repo, null, listOpenCodeSessions({ PATH: '' }, repo)), null);
 });
 
-test('agy captures a new conversation by UUID and never adopts an old conversation after a failed snapshot', () => {
+test('agy captures the one new conversation by UUID, never guesses between two, and never adopts an old one after a failed snapshot', () => {
   const args = 'conversations list --sort age --limit 0';
   const old = 'a41c8909-e202-4566-843b-ef4d8ba4fc2c';
   const fresh = 'c1e49ba1-016d-44f6-8b81-8c444435ecd1';
+  const other = '5d0b1c7e-3f2a-4b8e-9c1d-2e4f6a8b0c12';
   const before = listAntigravityConversations(stubClientEnv('agy', { [args]: `Old ${old}` }).env);
   const { env } = stubClientEnv('agy', { [args]: `Old ${old}\nNew ${fresh}` });
   assert.equal(findAntigravityConversation(env, null, before), fresh);
+  const two = stubClientEnv('agy', { [args]: `New ${other}\nOld ${old}\nNew ${fresh}` }).env;
+  assert.equal(findAntigravityConversation(two, null, before), null);
   assert.equal(findAntigravityConversation(env, old, before), old);
   assert.equal(findAntigravityConversation(env, null, listAntigravityConversations({ PATH: '' })), null);
 });

@@ -1607,7 +1607,8 @@ test('plain mode without a CLI offers portable handoff first, browses setup and 
 });
 
 test('missing and logged-out CLIs can hand off without losing the selected project or draft', async () => {
-  for (const [client, answer] of [['pi', '1'], ['cursor', '3']] as const) {
+  // fakeClients has no agy, so Google Antigravity CLI is the missing CLI.
+  for (const [client, answer] of [['antigravity', '1'], ['cursor', '3']] as const) {
     const repo = nextRepo();
     const fake = fakeClients('Not logged in');
     const r = await runWizard(['--plain', '--mode', 'auto', '--client', client], {
@@ -1620,9 +1621,40 @@ test('missing and logged-out CLIs can hand off without losing the selected proje
     const receipt = readReceipt(repo);
     assert.equal(receipt.mode, 'manual');
     assert.equal(receipt.pluginLoad, 'manual');
-    assert.equal(receipt.client, client);
     assert.equal(receipt.sessions[0]?.exit, null);
+    if (client === 'cursor') assert.equal(receipt.client, 'cursor');
+    else {
+      assert.equal(receipt.client, null);
+      assert.match(r.stdout, /Use an existing coding agent/);
+      assert.match(r.stdout, /install-portable-skills/);
+      assert.doesNotMatch(r.stdout, /wizard install --client/);
+    }
   }
+});
+
+test('the agent picker detects a CLI installed while browsing the setup catalog', async () => {
+  const repo = nextRepo();
+  const bin = tempDir('installed-while-browsing');
+  const input = new PassThrough();
+  let printed = '';
+  const output = Object.assign(new PassThrough(), {
+    write: (chunk: string) => {
+      printed += chunk;
+      if (chunk.includes('0 to go back') && !existsSync(join(bin, 'claude'))) {
+        writeFileSync(join(bin, 'claude'), "#!/bin/sh\necho '2.1.283 (Claude Code)'\n");
+        chmodSync(join(bin, 'claude'), 0o755);
+        input.end('0\n');
+      }
+      return true;
+    },
+  });
+  input.write(`${[...CHOICES, '2'].join('\n')}\n`);
+  await start('integration', {
+    repo, env: { ...CONFIGURED, HOME: repo, PATH: `${bin}:/usr/bin:/bin` }, io: new Prompter(input, output),
+    bundlePath: BUNDLE_WITHOUT_REVIEW, client: undefined, mode: undefined, exclude: [], offerLog: false,
+  });
+  assert.match(printed.slice(printed.indexOf('0 to go back')), /Where do you want to work\?\n\s+1\) Claude Code \(Can start here\)/, printed);
+  assert.equal(readReceipt(repo).stateReason, 'you cancelled at agent choice');
 });
 
 for (const client of ['pi', 'omp', 'opencode', 'antigravity'] as const) {

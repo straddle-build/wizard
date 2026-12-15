@@ -330,8 +330,11 @@ export class Workspace extends Prompter {
           if (field !== 'client') draft.choose(field, action.index);
           else {
             const choice = clientPicker!.items[action.index]!.value;
-            if (choice === 'catalog') await this.browseSetup(detection!);
-            else draft.chooseAgent(choice);
+            if (choice === 'catalog') {
+              await this.browseSetup(detection!);
+              // The developer may install an agent while browsing, so the picker detects again.
+              detection = undefined;
+            } else draft.chooseAgent(choice);
           }
         } else if (action.kind === 'correct') await correct?.();
         continue;
@@ -379,7 +382,8 @@ export class Workspace extends Prompter {
       for (; ;) {
         const result = await this.check({ ...opts, env }, answers);
         if (!result) break;
-        const failure = result.kind === 'failed' ? clean(result.reason) : mode === 'auto' && !result.state?.version
+        const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
+        const failure = result.kind === 'failed' ? clean(result.reason) : missing
           ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
           : mode === 'auto' && client !== 'existing' && result.state?.loggedIn === false
             ? `Sign in with ${LOGIN_COMMAND[client]} in another terminal, then retry.` : null;
@@ -393,7 +397,11 @@ export class Workspace extends Prompter {
           }));
           if (recover.kind === 'choose' && recover.index === 0) continue;
           if (recover.kind === 'choose' && recover.index === 2) draft.jump('client');
-          if (recover.kind === 'choose' && recover.index === 3) draft.choose('mode', 0);
+          // A CLI that isn't installed can't hold the existing session, so the handoff names no agent.
+          if (recover.kind === 'choose' && recover.index === 3) {
+            if (missing) draft.chooseAgent('existing');
+            else draft.choose('mode', 0);
+          }
           break;
         }
         const proceed = await this.show(this.page({
