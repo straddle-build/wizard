@@ -41,7 +41,13 @@ With redirected input or output, in CI, or with `TERM=dumb`, `wizard` skips Home
 
 ## Configure sandbox requests
 
-Wizard reads `STRADDLE_API_KEY`, `STRADDLE_ENVIRONMENT`, and `STRADDLE_BASE_URL` from the shell that starts it. It records whether the key is present. Keep the key in your shell or secret manager.
+In a [source build](#develop-and-test-wizard), `wizard integration`, `wizard add`, `wizard integrate`, `wizard test`, and `wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `wizard skill straddle-integrate` and `wizard skill straddle-test`.
+
+If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` unset. Wizard asks the bundled CLI whether you're signed in. It doesn't read the key or verify the login with Straddle. Your agent must confirm the CLI uses Sandbox credentials and targets `https://sandbox.straddle.com` before sending requests.
+
+Wizard only uses the default CLI config at `~/.config/straddle/config.toml`, outside your project and without symlinks. Unset `STRADDLE_CONFIG` to use it. A shell key takes precedence. Wizard rejects live keys and conflicting environment or host settings instead of falling back to a saved login.
+
+### Use a shell key
 
 In Bash or Zsh, select sandbox and supply your sandbox key:
 
@@ -59,23 +65,25 @@ $env:STRADDLE_ENVIRONMENT = "sandbox"
 
 An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and SDKs. For sandbox requests, remove that override or set it to `https://sandbox.straddle.com`. Wizard reports a configuration error when the two settings disagree or the target is outside sandbox.
 
-New integrations start with Setup unless you choose **Plan without credentials** in the workspace. Setup reports missing configuration in `straddle-setup.md`. Set the key and sandbox environment, then run `wizard resume` to continue. Wizard won't start a step that sends Straddle requests until you've configured sandbox access.
+Claude Code settings can override your shell variables inside a session. Check your agent's environment before making requests.
 
-Supply the key in Wizard's shell even if you saved it in the CLI. Claude Code's settings can also supply environment variables that override the shell inside its session. The skills check the environment again before sending requests.
+With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `wizard resume`.
 
 ### Connect in the workspace
 
-In the source checkout, run `wizard integration` to review your project. To use a numbered version of the workspace on Node.js 22, in a small terminal, or without `tui`, run `wizard --preview`, choose **Build an integration**, then **Start a new integration** and confirm the directory.
+After project review, Wizard offers Sandbox setup if you need credentials, including in `--plain` and numbered terminals. Choose **Enter a Sandbox key** and use the hidden field. In the full-screen workspace, type or paste directly in **Sandbox API key**. Never paste a key into agent chat.
 
-After reviewing your project, choose how to start:
+1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
+2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
 
-- **Set up Sandbox first.** Type or paste your key in **Sandbox API key** and press Enter to review the access check. In the numbered menu, choose **Enter a Sandbox key** first. You can also use the key from your shell. Wizard asks before reading from Sandbox. With Direct access, Wizard fills in **Business model** for you. With Embed access, choose SaaS or Marketplace if you haven't already. You can edit the choice in your draft. Setup uses your confirmed choice unless it finds a conflict.
-- **Run Setup** without verifying access. Your agent checks the project and tools, then stops if it finds a blocker. You can review the results in `straddle-setup.md`.
-- **Plan without credentials.** Your agent can save a plan for this project without making Straddle API requests. Setup stays pending.
+You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model**. With Embed access, choose SaaS or Marketplace.
 
-Press `S` in the draft to change the connection. To continue to implementation, verify a matching key and choose **Save for Straddle CLI**. Confirming **Save key and draft** replaces the credentials in `~/.config/straddle/config.toml` for all projects that use that login. Wizard doesn't put the key in your project or pass it to the agent. Configure your app separately.
+If you aren't ready to connect, choose an unfinished step:
 
-To reopen a draft, run `wizard integration` (or `wizard --preview integration` for numbered menus) and choose the saved run. Wizard checks the current plan and Setup report. It never reads a key back from the CLI, so enter the key again or use your shell key to verify access.
+- **Run Setup without a key** checks the project and tools. Review any blockers in `straddle-setup.md`.
+- **Plan without credentials** saves a plan without making Straddle API requests. It leaves unfinished Setup pending and stops before implementation, even if you approve the plan.
+
+Run `wizard resume` when you're ready to continue. To reopen the integration draft, run `wizard integration` or `wizard --preview integration` for numbered menus and choose the saved run.
 
 ## Configure an agent
 
