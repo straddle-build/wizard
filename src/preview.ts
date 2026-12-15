@@ -1,10 +1,9 @@
 import { basename, extname } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
-import { BINARY, CLIENT_LABEL, CLIENT_NAMES, type ClientState, type Handoff } from './clients.ts';
+import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import type { RepoFacts } from './discovery.ts';
-import { resolveExecutable } from './exec-path.ts';
-import { fields, IntegrationDraft, labels, type Answers } from './integration-draft.ts';
+import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { stepRecord } from './progress.ts';
@@ -186,19 +185,17 @@ export class Workspace extends Prompter {
   async launch(label: string, steps: string, previous: boolean) {
     const action = await this.show(this.page({
       kind: 'menu', title: `Start ${label} here?`,
-      ...this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`,
-        'Answer questions and approve the plan and each Sandbox write directly in the agent. Starting grants no approvals.',
-      `Exit ${label} to return to Wizard.`, '', ...this.takeBlocks()]),
+      ...this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]),
       items: [{ label: 'Start' }, { label: 'Stop and resume later' }],
     }));
     return action.kind === 'choose' && action.index === 0;
   }
 
-  async handoff(label: string, handoff: Handoff, earlier: string) {
+  async handoff(label: string | null, handoff: Handoff, earlier: string) {
     const body = [...(earlier ? [earlier] : []), ...handoff.steps.slice(0, 2), '', handoff.prompt, '', ...handoff.steps.slice(2)].map(sanitize);
     const action = await this.show(this.page({
-      kind: 'handoff', title: `Use an existing ${label} session`,
-      ...this.body([`No agent started. Print the message to copy it into ${label}, or scroll to read it here.`, '',
+      kind: 'handoff', title: label ? `Use an existing ${label} session` : 'Use an existing coding agent',
+      ...this.body([`No agent started. Print the message to copy it into ${label ?? 'your agent'}, or scroll to read it here.`, '',
       ...body.flatMap((s) => s.split('\n')), '', ...this.takeBlocks()]), items: [
         { label: 'Print handoff and exit' },
         { label: "I’m back: read the files" },
@@ -210,10 +207,23 @@ export class Workspace extends Prompter {
     return action.index === 1;
   }
 
+  async browseSetup(detection: PickerDetection) {
+    const catalog = setupCatalog(detection);
+    const page = this.page({ ...catalog, kind: 'menu', notice: 'Read only. Nothing will be installed or changed.' });
+    for (; ;) {
+      const action = await this.show(page);
+      if (action.kind !== 'choose') return;
+      page.index = action.index;
+      const item = catalog.items[action.index]!;
+      await this.show(this.page({ kind: 'info', title: item.label, lines: item.lines, notice: page.notice }));
+    }
+  }
+
   private async check(opts: JourneyOptions, answers: Answers) {
-    const label = CLIENT_LABEL[answers.client];
+    const client = answers.client === 'existing' ? null : answers.client;
+    const label = client ? CLIENT_LABEL[client] : 'your agent';
     const worker = new Worker(new URL(`./workspace-check${extname(import.meta.url)}`, import.meta.url), {
-      workerData: { client: answers.client, label, bundlePath: opts.bundlePath, yes: opts.yes }, env: opts.env,
+      workerData: { client, label, bundlePath: opts.bundlePath, yes: opts.yes }, env: opts.env,
     });
     type Outcome = Extract<CheckMessage, { kind: 'ready' | 'failed' }> | null;
     let current = true;
@@ -254,7 +264,7 @@ export class Workspace extends Prompter {
 
   async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
     saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
-    const installed = new Set(CLIENT_NAMES.filter((name) => resolveExecutable(BINARY[name], opts.env, { cwd: opts.repo })));
+    let detection: PickerDetection | undefined;
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
     const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
@@ -262,7 +272,8 @@ export class Workspace extends Prompter {
     const draft = new IntegrationDraft({
       ...context.choices,
       ...(savedModel ? { integrationType: savedModel } : {}),
-      client: opts.client ?? saved?.client ?? undefined, mode: opts.mode ?? saved?.mode ?? undefined,
+      client: opts.client ?? saved?.client ?? (saved?.mode === 'manual' && opts.mode !== 'auto' ? 'existing' : undefined),
+      mode: opts.mode ?? saved?.mode ?? undefined,
     });
     const status = saved && savedStatus(saved);
     const env = sandboxEnv(opts.env);
@@ -288,13 +299,20 @@ export class Workspace extends Prompter {
       const shared = { editable: true, correct: !!correct, detour: !!draft.origin };
       const field = draft.active;
       if (field !== 'review') {
-        const editor = draft.editor(field, language, sdkForLanguage[language], installed, access);
-        const page = this.page({ ...shared, ...editor, kind: 'edit', field: fields.indexOf(field), askable: askableChoice(field) });
+        const clientPicker = field === 'client'
+          ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
+          : undefined;
+        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
+        const client = draft.answers.client;
+        const page = this.page({
+          ...shared, ...editor, kind: 'edit', field: fields.indexOf(field),
+          index: draft.highlights[field] ?? editor.index, askable: client !== 'existing' && askableChoice(field),
+        });
         let action = await this.show(page);
-        while (action.kind === 'help' && askableChoice(field)) {
+        while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
           const index = action.option === 'all' ? undefined : action.option ?? page.index;
           const item = index === undefined ? undefined : editor.items[index]!;
-          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client: draft.answers.client },
+          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
             item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
           action = await this.show(page);
         }
@@ -308,13 +326,19 @@ export class Workspace extends Prompter {
           if (cancel.kind === 'choose' && cancel.index === 1) return null;
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
         else if (action.kind === 'sandbox') changeConnection = true;
-        else if (action.kind === 'choose') draft.choose(field, action.index);
-        else if (action.kind === 'correct') await correct?.();
+        else if (action.kind === 'choose') {
+          if (field !== 'client') draft.choose(field, action.index);
+          else {
+            const choice = clientPicker!.items[action.index]!.value;
+            if (choice === 'catalog') await this.browseSetup(detection!);
+            else draft.chooseAgent(choice);
+          }
+        } else if (action.kind === 'correct') await correct?.();
         continue;
       }
       const answers = draft.complete()!;
       const { client, mode, ...choices } = answers;
-      const label = CLIENT_LABEL[client];
+      const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
       const model = savedModel ?? choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
       const needKey = setupDone && planDone && session.kind !== 'connected';
@@ -329,12 +353,13 @@ export class Workspace extends Prompter {
         ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
           `Start with ${first}. ${handoff}`,
-          mode === 'manual' ? `Use your own ${label} conversation. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
+          mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
           ...(status ? [status.progress, 'Decisions in a saved plan take precedence. To change the plan, review it with your agent.'] : []),
-          '', 'Approve the current plan and each Sandbox write in the agent.',
+          '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
+          'Returning to Wizard is optional. Companion won’t start automatically.',
         ], items: [
-          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : 'Check skills and agent' },
+          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
           { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
           { label: 'Discard draft and go Home' },
         ]
@@ -354,23 +379,28 @@ export class Workspace extends Prompter {
       for (; ;) {
         const result = await this.check({ ...opts, env }, answers);
         if (!result) break;
-        const failure = result.kind === 'failed' ? clean(result.reason) : mode === 'auto' && !result.state.version
-          ? `Wizard couldn’t run ${label}. Check your PATH or go back and choose Use existing session.`
-          : mode === 'auto' && result.state.loggedIn === false ? `Sign in to ${label} in another terminal, then retry.` : null;
+        const failure = result.kind === 'failed' ? clean(result.reason) : mode === 'auto' && !result.state?.version
+          ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
+          : mode === 'auto' && client !== 'existing' && result.state?.loggedIn === false
+            ? `Sign in with ${LOGIN_COMMAND[client]} in another terminal, then retry.` : null;
         if (failure || result.kind === 'failed') {
           const recover = await this.show(this.page({
             kind: 'menu', title: 'Readiness check failed', lines: [failure!],
-            items: [{ label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' }]
+            items: [
+              { label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' },
+              ...(mode === 'auto' ? [{ label: 'Use existing session' }] : []),
+            ],
           }));
           if (recover.kind === 'choose' && recover.index === 0) continue;
           if (recover.kind === 'choose' && recover.index === 2) draft.jump('client');
+          if (recover.kind === 'choose' && recover.index === 3) draft.choose('mode', 0);
           break;
         }
         const proceed = await this.show(this.page({
           kind: 'menu', title: `Continue with ${label}?`, lines: [
             `First: ${first}.`,
             ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
-            `Straddle skills v${result.bundle.pluginVersion} · ${mode === 'manual' ? 'Use existing session' : `${label} ${clean(result.state.version!)}`}`,
+            `Straddle skills v${result.bundle.pluginVersion} · ${mode === 'manual' ? 'Use existing session' : `${label} ${clean(result.state!.version!)}`}`,
             saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
             'Wizard asks before installing a plugin or starting an agent.', ...result.lines.map(clean),
           ], items: [{ label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' }, { label: 'Back to draft' }],

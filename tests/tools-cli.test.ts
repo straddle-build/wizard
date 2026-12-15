@@ -188,6 +188,32 @@ test('wizard mcp tutorial refuses Production environment in plain and JSON modes
   assert.deepEqual(snapshotTree(repo), before);
 });
 
+test('plugin commands for session-only clients explain how to load skills without downloading or writing files', async () => {
+  const repo = nextRepo();
+  const before = snapshotTree(repo);
+  for (const [command, client, hint] of [
+    ['install', 'opencode', /OPENCODE_CONFIG_CONTENT/], ['update', 'pi', /--skill/], ['remove', 'omp', /--plugin-dir/],
+  ] as const) {
+    const result = await runWizard([command, '--client', client, '--yes'], { cwd: repo, env: { PATH: '', STRADDLE_WIZARD_BUNDLE: '/missing' } });
+    assert.equal(result.code, 1);
+    assert.match(result.stdout, hint);
+    assert.match(result.stdout, /install-portable-skills/);
+    assert.deepEqual(snapshotTree(repo), before);
+  }
+});
+
+test('review --json refuses agents without isolated read-only review and does not expose unknown client values', async () => {
+  const repo = nextRepo();
+  const before = snapshotTree(repo);
+  for (const client of ['opencode', 'pi', 'omp', 'antigravity', 'sk_test_privatevalue']) {
+    const result = await runWizard(['review', '--base', 'HEAD', '--client', client, '--json'], { cwd: repo, env: { PATH: '' } });
+    assert.equal(result.code, 2);
+    assert.match(JSON.parse(result.stdout).reason, /read-only|Unknown client/);
+    assert.doesNotMatch(result.stdout + result.stderr, /privatevalue/);
+    assert.deepEqual(snapshotTree(repo), before);
+  }
+});
+
 test('wizard doctor and wizard mcp tutorial enforce exact options and positional arguments', async () => {
   const repo = nextRepo();
   const env = isolatedHomeEnv();

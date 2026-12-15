@@ -135,10 +135,9 @@ test('client launch argument construction covers claude, codex, and cursor for f
 
   for (const client of CLIENT_NAMES) {
     const handoffResult = manualHandoff({ client, skill: 'straddle-webhooks', repo: '/repo', context, cliDir: null, platform: 'linux' });
-    assert.equal(handoffResult.prompt, launchCommand({ ...base, client, resume: null }).args.at(-1));
+    assert.equal(handoffResult.prompt, `${client === 'claude' ? '/straddle:straddle-webhooks' : 'Use the straddle-webhooks skill.'}\nSelected project: /repo\n${context}`);
   }
 
-  // Read-only payment review command isolation on claude and codex, and null on cursor.
   const reviewLine = 'Straddle Wizard program: straddle-payment-review. Start at straddle-payment-review.';
   assert.deepEqual(
     reviewCommand({ client: 'claude', repo: '/repo', settingsPath: '/run/r.json', pluginDir: '/bundle', line: reviewLine, codexConfig: [] }),
@@ -162,10 +161,9 @@ test('client launch argument construction covers claude, codex, and cursor for f
       ],
     },
   );
-  assert.equal(
-    reviewCommand({ client: 'cursor', repo: '/repo', settingsPath: '/run/r.json', pluginDir: '/bundle', line: reviewLine, codexConfig: [] }),
-    null,
-  );
+  for (const client of ['cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
+    assert.equal(reviewCommand({ client, repo: '/repo', settingsPath: '/run/r.json', pluginDir: '/bundle', line: reviewLine, codexConfig: [] }), null);
+  }
 });
 
 test('the catalog gives runnable commands for skills named list and run', async () => {
@@ -261,7 +259,7 @@ test('CLI: unknown skill and bare skill exit non-zero and list available names w
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
-test('CLI: payment review refuses Manual and Cursor without a handoff or launch', async () => {
+test('CLI: payment review refuses Manual and unsupported agents without a handoff or launch', async () => {
   const repo = nextRepo();
   const fake = fakeClients('not logged in');
   for (const args of [
@@ -270,6 +268,7 @@ test('CLI: payment review refuses Manual and Cursor without a handoff or launch'
     ['--client', 'cursor', '--mode', 'manual'],
     ['--client', 'cursor', '--mode', 'auto'],
     ['--client', 'cursor'],
+    ...['opencode', 'pi', 'omp', 'antigravity'].map(client => ['--client', client]),
   ]) {
     const result = await runWizard(['skill', 'straddle-payment-review', ...args], {
       cwd: repo, env: { ...fake.env, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE },

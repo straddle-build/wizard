@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
-import { type Item } from './integration-draft.ts';
+import { fields, type Item } from './integration-draft.ts';
 import { discardPending } from './terminal.ts';
 import { markdown, sanitize } from './tui.ts';
 
@@ -48,6 +48,20 @@ export interface Screen {
 
 export function clean(value: string): string {
   return sanitize(value).replaceAll('\n', ' ');
+}
+
+export function searchable(page: Page) {
+  return page.kind === 'edit' || (page.kind === 'menu' && page.keyIndex === undefined);
+}
+
+export function matchingItems(items: Item[], query: string) {
+  const term = clean(query).trim().normalize().toLowerCase();
+  const indices: number[] = [];
+  items.forEach(({ label, hint }, index) => {
+    if (!term || clean(label).normalize().toLowerCase().includes(term) ||
+      (hint && clean(hint).normalize().toLowerCase().includes(term))) indices.push(index);
+  });
+  return indices;
 }
 
 export function formatBody(
@@ -99,10 +113,14 @@ export class Numbered implements Screen {
     }
     const columns = stdout.columns ?? 0;
     formatBody(page.blocks ?? page.lines, Math.min(columns > 0 ? columns : 80, 100)).forEach(say);
-    page.items.forEach((item, index) => {
+    const filterable = page.kind === 'menu' && searchable(page);
+    let matches: number[] | undefined;
+    const option = (item: Item, index: number) => {
       say(`  ${index + 1}) ${item.label}${item.tag ? ` (${item.tag})` : ''}${page.selected === index ? ' [in draft]' : ''}`);
-      if (item.hint && (!short || page.kind !== 'edit')) say(`     ${item.hint}`);
-    });
+      if (item.hint && (!short || page.kind !== 'edit' || page.field === fields.indexOf('client'))) say(`     ${item.hint}`);
+    };
+    page.items.forEach(option);
+    if (filterable) say('/query Filter · / Clear');
     if (short && page.kind === 'edit') say(`Preview: ${page.items[page.index]!.label}`);
     if (page.notice) say(page.notice);
     if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}`);
@@ -184,6 +202,15 @@ export class Numbered implements Screen {
       if (hidden) return send({ kind: 'input', value: answer });
       if (page.kind === 'input') return send({ kind: 'input', value: clean(answer) });
       if (answer === '0' || page.kind === 'info') return send({ kind: 'back' });
+      if (filterable && answer.startsWith('/')) {
+        matches = answer === '/' ? undefined : matchingItems(page.items, answer.slice(1));
+        if (!matches) page.items.forEach(option);
+        else if (!matches.length) say('No matches. Enter / to clear the filter.');
+        else matches.forEach((index, i) => option(page.items[index]!, i));
+        rl.setPrompt(matches ? `Choose${matches.length ? ' [1]' : ''} · 0 Back: ` : prompt);
+        rl.prompt();
+        return;
+      }
       if (page.home && answer && !/^\d+$/.test(answer)) return send({ kind: 'input', value: clean(answer) });
       if (page.editable && answer.toLowerCase() === 's') return send({ kind: 'sandbox' });
       if (page.editable && answer === 'g') {
@@ -198,8 +225,9 @@ export class Numbered implements Screen {
         const option = Number(answer.slice(1)) - 1;
         if (page.kind === 'edit' && page.items[option]) return send({ kind: 'help', option });
       }
-      const index = answer ? Number(answer) - 1 : page.index;
-      if (page.items[index]) return send({ kind: 'choose', index });
+      const row = answer ? Number(answer) - 1 : matches ? 0 : page.index;
+      const index = matches ? matches[row] : row;
+      if (index !== undefined && page.items[index]) return send({ kind: 'choose', index });
       rl.prompt();
     });
   }

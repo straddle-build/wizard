@@ -348,6 +348,22 @@ test('wrong_environment envelope and Node < 22.18 fail with targeted remediation
   assert.ok(!out.text().includes(secret));
 });
 
+test('doctor distinguishes the Antigravity desktop app and gives setup advice for session-only clients', () => {
+  const cli = writeStubCliJson({ version: '1.2.0' });
+  const env = isolatedEnv({ ANTIGRAVITY_APP_PATH: tempDir('desktop-app') });
+  const app = runDoctor({ cli, env });
+  assert.deepEqual(app.clients.installed, []);
+  assert.match(app.hints.join('\n'), /Google Antigravity app detected.*--mode manual.*`agy`/);
+  for (const [name, hint] of [['pi', /no native MCP/], ['omp', /--plugin-dir/], ['opencode', /wizard mcp add --client opencode/]] as const) {
+    const bin = tempDir('doctor-agent');
+    writeFileSync(join(bin, name), '#!/bin/sh\n[ "$1" = --version ] && echo 1.2.3\n', { mode: 0o755 });
+    const report = runDoctor({ cli, env: isolatedEnv({ PATH: bin }) });
+    assert.deepEqual(report.clients.installed, [name]);
+    assert.match(report.hints.join('\n'), hint);
+    assert.doesNotMatch(report.hints.join('\n'), /wizard install --client/);
+  }
+});
+
 test('client installation vs MCP registration stay distinct across installed-unregistered, config-only, and misconfigured MCP files', () => {
   const okCli = writeStubCliJson({
     version: '1.2.0',

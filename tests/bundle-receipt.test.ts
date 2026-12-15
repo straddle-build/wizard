@@ -111,6 +111,38 @@ test('a receipt left running by a Wizard that no longer exists loads as aborted'
   assert.match(loaded.receipt.stateReason, /the Wizard stopped while your agent was running/);
 });
 
+test('portable handoffs and native IDs round-trip without adopting unrelated hook events after a crash', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'plan', pid: 99_999_999 });
+  receipt.mode = 'manual';
+  const session = {
+    startedAt: '2026-10-03T10:00:00.000Z', endedAt: null, exit: null,
+    changedFiles: [], evidenceLimits: [], checklist: [],
+  };
+  receipt.sessions.push({ ...session, skills: ['straddle-plan'], client: null, sessionId: null });
+  saveReceipt(receipt);
+  const manual = loadReceipt(repo);
+  assert.equal(manual.kind, 'found');
+  assert.equal(manual.receipt.sessions[0]?.client, null);
+  receipt.mode = 'auto';
+  receipt.state = 'running';
+  receipt.client = 'opencode';
+  receipt.sessions.push({ ...session, skills: ['straddle-plan'], client: 'opencode', sessionId: null });
+  saveReceipt(receipt);
+  writeFiles(repo, { '.straddle-wizard/events.jsonl': `${JSON.stringify({ kind: 'session-start', session: 'other-session', at: '2026-10-03T10:00:01.000Z' })}\n` });
+  const crashed = loadReceipt(repo);
+  assert.equal(crashed.kind, 'found');
+  assert.equal(crashed.receipt.state, 'aborted');
+  assert.equal(crashed.receipt.sessions.at(-1)?.sessionId, null);
+  for (const id of ['ses_kF4x1_012345', '../outside', 'ses_bad.name', 'ses_bad name', 'ses_bad;sh']) {
+    receipt.sessions[1]!.sessionId = id;
+    saveReceipt(receipt);
+    const loaded = loadReceipt(repo);
+    assert.equal(loaded.kind, id === 'ses_kF4x1_012345' ? 'found' : 'invalid', id);
+    if (loaded.kind === 'found') assert.equal(loaded.receipt.sessions.at(-1)?.sessionId, id);
+  }
+});
+
 test('an unreadable receipt is reported, not silently replaced', () => {
   const repo = nextRepo();
   mkdirSync(join(repo, '.straddle-wizard'));

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { API_MCP_URL, DOCS_MCP_URL, type McpOnlyClientName } from '../src/clients.ts';
+import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_NAMES, type FileMcpClientName } from '../src/clients.ts';
 import { fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
 const FAKE_SECRET = 'sk_sandbox_secret_do_not_write';
@@ -22,7 +22,7 @@ function statusClients(raw: string): Record<string, unknown>[] {
   return clients.map(asRecord);
 }
 interface ClientSpec {
-  name: McpOnlyClientName;
+  name: FileMcpClientName;
   label: string;
   previewPrefix: string;
   configPath: (home: string) => string;
@@ -324,9 +324,9 @@ test('wizard status and status --json report vscode, copilot, and opencode acros
   const emptyClients = statusClients(emptyJsonRes.stdout);
   assert.deepEqual(
     emptyClients.map((c) => c.name),
-    ['claude', 'codex', 'cursor', 'vscode', 'copilot', 'opencode'],
+    MCP_CLIENT_NAMES,
   );
-  for (const guidedName of ['claude', 'codex', 'cursor']) {
+  for (const guidedName of CLIENT_NAMES) {
     const entry = emptyClients.find((c) => c.name === guidedName)!;
     assert.equal('mcpOnly' in entry, false);
     assert.ok('plugin' in entry);
@@ -348,7 +348,9 @@ test('wizard status and status --json report vscode, copilot, and opencode acros
       },
       apiMcp: 'not registered',
       docsMcp: 'not registered',
-      mcpOnly: true,
+      ...(spec.name === 'opencode'
+        ? { loggedIn: null, plugin: { state: 'missing', version: null, verified: false }, eventSurface: 'unsupported' }
+        : { mcpOnly: true }),
     });
   }
 
@@ -440,7 +442,7 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
   assert.ok(claudeDry.stdout.includes("Dry run: I didn't change anything."), claudeDry.stdout);
   assert.equal(claude.calls().some((line) => line.includes('mcp add')), false, `expected no claude mcp add calls: ${claude.calls().join(', ')}`);
 
-  for (const client of ['vscode', 'copilot', 'opencode'] as const) {
+  for (const client of ['vscode', 'copilot'] as const) {
     for (const args of [
       ['install', '--client', client],
       ['remove', '--client', client],
@@ -480,10 +482,10 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
 
   const unknown = await runWizard(['mcp', 'add', '--client', 'bogus'], { cwd: repo, env });
   assert.equal(unknown.code, 2);
-  assert.match(unknown.stderr, /vscode.*copilot.*opencode/);
+  for (const name of MCP_CLIENT_NAMES) assert.ok(unknown.stderr.includes(name), unknown.stderr);
 
   const help = await runWizard(['--help'], { cwd: repo, env });
   assert.equal(help.code, 0);
-  assert.ok(help.stdout.includes('claude|codex|cursor|vscode|copilot|opencode'), help.stdout);
+  assert.ok(help.stdout.includes(MCP_CLIENT_NAMES.join('|')), help.stdout);
   assert.ok(help.stdout.includes('--dry-run'), help.stdout);
 });

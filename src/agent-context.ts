@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { DEFAULT_AUDIT_SKILL } from './audit.ts';
 import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
-import { CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_NAMES } from './clients.ts';
+import { CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS } from './clients.ts';
 import { PLAYBOOKS } from './playbooks.ts';
 import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
@@ -50,7 +50,7 @@ function action(spec: ActionSpec) {
 }
 
 const client = { name: '--client', required: false, choices: CLIENT_NAMES };
-const reviewClient = { ...client, choices: ['claude', 'codex'] };
+const reviewClient = { ...client, choices: REVIEW_CLIENTS };
 const mode = { name: '--mode', required: false, choices: ['auto', 'manual'] };
 const reviewMode = { ...mode, choices: ['auto'] };
 const reviewBase = { name: '--base', required: false, value: 'Git ref for payment review only (default: HEAD^)' };
@@ -66,7 +66,7 @@ const journeyEffects = [
 ];
 const journey = {
   inputs: [client, mode], flags: journeyFlags, output: 'interactive',
-  handoff: 'Give the command to the developer to choose the project, direct the agent and approve changes. --yes accepts plugin downloads, not plans or Sandbox writes.',
+  handoff: 'Let the developer choose the project and approve changes. Use --mode manual without --client to copy the handoff into any compatible agent. Neither copying nor --yes approves plans or Sandbox writes.',
 } as const;
 const project = ['Project directory', 'Coding agent in Auto or Manual mode'];
 const existing = [...project, 'Existing Straddle integration'];
@@ -199,7 +199,7 @@ function toolActions() {
     ...(['install', 'update', 'remove'] as const).map(command => action({
       ...config, id: command, title: { install: 'Install', update: 'Update', remove: 'Remove' }[command] + ' the Straddle plugin',
       summary: command === 'update' ? 'Refresh the skills and update the selected client or all installed copies.' : 'Change the plugin in the selected coding client.',
-      argv: ['wizard', command], inputs: [client], flags: ['--client', '--bundle', '--plain', '--yes'],
+      argv: ['wizard', command], inputs: [{ ...client, choices: PLUGIN_INSTALL_CLIENTS }], flags: ['--client', '--bundle', '--plain', '--yes'],
       effects: command === 'remove' ? ['client_check', 'client_configuration'] : [...pluginEffects, 'client_check', 'client_configuration'],
       approval: command === 'remove' ? config.approval : 'Confirm any plugin download, then the proposed client changes, or pass --yes.',
     })),

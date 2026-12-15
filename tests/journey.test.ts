@@ -240,15 +240,14 @@ test('first run downloads the newest release after confirmation, verifies it, an
   assert.deepEqual(server.requests.filter((path) => path.endsWith('.zip')), ['/v0.1.0/straddle-plugin-0.1.0.zip']);
 });
 
-test('--client picks the agent for a guided run instead of asking; then the Wizard asks Auto or Manual, defaults to Manual for an agent not installed here, and saves the answer', async () => {
+test('--client skips the picker and defaults to Use existing session when the CLI is missing', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
 
-  // The choices; no agent question; Enter at Auto or Manual; then stop at the handoff.
   const r = await runWizard(['plan', '--client', 'cursor'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOICES, '', '2'] });
 
-  assert.doesNotMatch(r.stdout, /Which coding agent should do the work\?/);
-  assert.match(r.stdout, /How do you want to run the setup\?\n\s+1\) Auto\s+I start Cursor here and it works through the steps\n\s+2\) Manual\s+I set everything up and tell you what to paste into your own agent\n\s+3\) Cancel\nChoose \[2\]/);
+  assert.doesNotMatch(r.stdout, /Where do you want to work\?/);
+  assert.match(r.stdout, /1\) Launch agent.*\n\s+2\) Use existing session.*\n\s+3\) Cancel\nChoose \[2\]/);
   const receipt = readReceipt(repo);
   assert.equal(receipt.client, 'cursor');
   assert.equal(receipt.mode, 'manual');
@@ -266,7 +265,8 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.match(r.stdout, /Straddle plugin\s+loaded into the Wizard's session from that bundle/);
   assert.doesNotMatch(r.stdout, /claude plugin install/);
   assert.match(r.stdout, /Your session in Claude Code: Setup → Plan → Integrate → Test → Go Live/);
-  assert.match(r.stdout, /Starting isn't approval of anything\./);
+  assert.match(r.stdout, /Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent/);
+  assert.match(r.stdout, /Returning to Wizard is optional\. Companion won’t start automatically/);
   assert.match(r.stdout, /Blocked an edit before the plan existed: src\/early\.ts/);
   assert.match(r.stdout, /✓ Setup\s+straddle-setup\.md: Status: complete · reported ready_with_warnings · 5 of \d+ step files opened/);
   assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved, and the plan is unchanged since · reported draft · 6 of \d+ step files opened/);
@@ -791,7 +791,7 @@ test('with Straddle files already here, the Wizard asks to start fresh or resume
   assert.equal(readFileSync(join(repo, 'straddle-setup.md'), 'utf8'), SETUP_FILE);
 });
 
-test('without a Sandbox configuration the session starts at Plan, since Setup stops at the missing key, and resume runs Setup and then the rest', async () => {
+test('missing Sandbox credentials do not silently bypass Setup, and resume starts there again', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
   claude.sessions(DEFAULT_SESSIONS);
@@ -802,17 +802,15 @@ test('without a Sandbox configuration the session starts at Plan, since Setup st
 
   assert.equal(first.code, 1, first.stdout);
   assert.match(first.stdout, /Configuration error: STRADDLE_API_KEY is not set; no environment is declared \(STRADDLE_ENVIRONMENT=sandbox\)\./);
-  assert.match(first.stdout, /Setup stops at this error, so I'll leave it until you've fixed it\./);
-  assert.match(first.stdout, /Plan sends no Straddle request, so I'll start the session there and list only Plan\./);
+  assert.match(first.stdout, /Setup and Plan send no Straddle request/);
   assert.match(first.stdout, /zero Straddle requests are sent/);
   assert.doesNotMatch(first.stdout, /end the session/);
-  assert.equal(setupRanFirst, false, 'Setup waits for the key instead of running and stopping the session');
+  assert.equal(setupRanFirst, true);
   const [one, two] = launches(claude);
-  assert.equal(statusLines(claude)[0], 'Straddle: Setup · Plan ▶ 0/n · Integrate · Test · Go Live', 'a session that skips Setup marks Plan, not Setup');
-  assert.ok(one!.at(-1)!.startsWith('/straddle:straddle-plan\nStraddle Wizard program: straddle-plan. Start at straddle-plan.\n'), one!.at(-1));
+  assert.match(statusLines(claude)[0]!, /Setup ▶ 0\/n · Plan/);
+  assert.match(one!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-plan\. Start at straddle-setup\./);
   assert.equal(resumed.code, 0, resumed.stdout);
-  // Plan finished in the first session, so it isn't listed again.
-  assert.ok(two!.at(-1)!.startsWith('/straddle:straddle-setup\nStraddle Wizard program: straddle-setup → straddle-integrate → straddle-test → straddle-go-live. Start at straddle-setup.\n'), two!.at(-1));
+  assert.match(two!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-integrate → straddle-test → straddle-go-live\. Start at straddle-setup\./);
   assert.equal(readReceipt(repo).state, 'completed');
 
   // `wizard setup` on its own still runs Setup, which reports the missing key.
@@ -868,12 +866,12 @@ test('a run keeps the Migrate step it started with after Migrate replaces the Pl
   writeFiles(repo, { 'src/plaid.ts': 'await plaid.linkTokenCreate(request);\nawait straddle.charges.create(charge);\n' });
 
   const status = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, env: fake.env })).stdout);
-  // Resume at Plan, then stop at the handoff.
+  // Resume at Setup, then stop at the handoff.
   const resumed = await runWizard(['resume'], { cwd: repo, env: fake.env, input: ['1', '2'] });
 
   assert.match(status.run.progress, /Plan · Migrate · Integrate/);
-  assert.match(status.run.paste, /Straddle Wizard program: straddle-plan → straddle-migrate\. Start at straddle-plan\./);
-  assert.match(resumed.stdout, /Straddle Wizard program: straddle-plan → straddle-migrate\. Start at straddle-plan\./);
+  assert.match(status.run.paste, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-migrate\. Start at straddle-setup\./);
+  assert.match(resumed.stdout, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-migrate\. Start at straddle-setup\./);
 });
 
 test('a run saved before the Wizard recorded Plaid facts keeps the Migrate step it started with and gets Plaid Link from the repo, the same in status as in resume', async () => {
@@ -1145,14 +1143,10 @@ test('resume finishes cancelled upfront choices, applies new exclusions before i
   assert.equal(readReceipt(repo).mode, 'auto');
   assert.match(resumed.stdout, /Never opened\s+src\/private-data\.txt/);
   assert.equal(resumed.code, 0, resumed.stdout);
-  assert.equal(launches(claude)[0]!.at(-1), [
-    '/straddle:straddle-plan',
-    'Straddle Wizard program: straddle-plan. Start at straddle-plan.',
-    // N2: the skills run only the listed steps (wizard-program.md), so the prompt says "the next listed step".
-    "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
-    'Repository context confirmed in the Straddle Wizard: language TypeScript (detected); framework CUSTOM_FRAMEWORK (corrected by the developer). '
-    + 'Developer choices from the Straddle Wizard: products charges; integration type marketplace; SDK TypeScript; notification path webhook endpoint.',
-  ].join('\n'));
+  const prompt = launches(claude)[0]!.at(-1)!;
+  assert.match(prompt, /^\/straddle:straddle-plan\nStraddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+  assert.match(prompt, /Repository context confirmed in the Straddle Wizard: language TypeScript \(detected\); framework CUSTOM_FRAMEWORK \(corrected by the developer\)/);
+  assert.match(prompt, /products charges; integration type marketplace; SDK TypeScript; notification path webhook endpoint/);
   const receipt = readReceipt(repo);
   assert.deepEqual(receipt.exclude, ['src/private-data.txt']);
   assert.deepEqual(receipt.sessions[0]?.changedFiles, ['straddle-integration-plan.md']);
@@ -1319,12 +1313,12 @@ test('mcp add registers only Straddle servers through native commands and skips 
   assert.deepEqual(Object.keys(state.mcp), []);
 });
 
-test('Manual starts no agent process for any client: it prints the paste text, and status and resume say what to paste next from the files', async () => {
-  for (const client of ['claude', 'codex', 'cursor'] as const) {
+test('Use existing session starts no agent and status and resume say what to paste next from the files', async () => {
+  for (const client of ['claude', 'codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
     const repo = nextRepo();
     const fake = fakeClients('✓ Logged in as dev@example.com');
     const env = { ...CONFIGURED, ...fake.env };
-    const paste = new RegExp(`Paste this as your message to the ${CLIENT_LABEL[client]} agent:\\n\\s+${client === 'claude' ? '/straddle:straddle-setup' : 'Use the straddle-setup skill\\.'}\\n\\s+Straddle Wizard program: straddle-setup\\. Start at straddle-setup\\.\\n`);
+    const paste = new RegExp(`${client === 'claude' ? '/straddle:straddle-setup' : 'Use the straddle-setup skill\\.'}\\n\\s+Selected project: [^\\n]+\\n\\s+Straddle Wizard program: straddle-setup\\. Start at straddle-setup\\.\\n`);
 
     // The choices, Manual, then "I'm back" with nothing written.
     const r = await runWizard(['setup', '--client', client], { cwd: repo, env, input: [...CHOICES, '2', '1'] });
@@ -1333,13 +1327,14 @@ test('Manual starts no agent process for any client: it prints the paste text, a
     const resumed = await runWizard(['resume'], { cwd: repo, env, input: ['1', '2'] });
 
     assert.equal(r.code, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /Manual: I start no agent\. Here's the handoff:/);
+    assert.ok(r.stdout.includes(`Use an existing ${CLIENT_LABEL[client]} session`));
     assert.match(r.stdout, paste);
     assert.match(r.stdout, /Setup\s+straddle-setup\.md: not written yet · no handoff reported · progress not observable/);
     assert.match(r.stdout, /Next: run `wizard resume` and I'll read the files and tell you what to paste at Setup\./);
     assert.equal(readReceipt(repo).mode, 'manual', client);
-    assert.match(status.stdout, new RegExp(`Paste next\\s+${paste.source}`), client);
-    assert.match(resumed.stdout, /Mode\s+Manual \(I tell you what to paste\)/);
+    assert.match(status.stdout, /Paste next/);
+    assert.match(status.stdout, paste, client);
+    assert.match(resumed.stdout, /Mode\s+Use existing session/);
     assert.match(resumed.stdout, paste);
     // Every call a fake recorded is an inspection: no agent ran.
     for (const call of fake.calls()) assert.match(call, /^(claude|codex|cursor-agent) (--version|status( --format json)?|auth status --json|login status|plugin (marketplace )?list --json|mcp list --json)$/, `${client}: ${call}`);
@@ -1555,10 +1550,10 @@ test('Workbench View full report renders Setup report tables within narrow and w
   assert.ok(widths[0]! > widths[1]!, `expected wider layout at 68 (${widths[0]}) than 41 (${widths[1]})`);
 });
 
-test('Manual without a Sandbox configuration: status pastes what the run and resume hand off, from Plan, and nothing when the next step is blocked', async () => {
+test('without credentials status and resume still hand off Setup, and nothing when the next step is blocked', async () => {
   const repo = nextRepo();
   const fake = fakeClients('✓ Logged in as dev@example.com');
-  const paste = /Use the straddle-plan skill\.\n\s+Straddle Wizard program: straddle-plan\. Start at straddle-plan\.\n/;
+  const paste = /Use the straddle-setup skill\.\n\s+Selected project: [^\n]+\n\s+Straddle Wizard program: straddle-setup → straddle-plan\. Start at straddle-setup\.\n/;
 
   // No STRADDLE_API_KEY. The choices, then stop at the handoff.
   const r = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: fake.env, input: [...CHOICES, '2'] });
@@ -1568,7 +1563,8 @@ test('Manual without a Sandbox configuration: status pastes what the run and res
 
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.match(r.stdout, paste);
-  assert.match(status.stdout, new RegExp(`Paste next\\s+Paste this as your message to the Codex agent:\\n\\s+${paste.source}`));
+  assert.match(status.stdout, /Paste next/);
+  assert.match(status.stdout, paste);
   assert.match(resumed.stdout, paste);
 
   // Setup and Plan on file: Integrate sends Straddle requests, so there is nothing to paste until the key is set.
@@ -1582,18 +1578,122 @@ test('Manual without a Sandbox configuration: status pastes what the run and res
   assert.equal(readReceipt(repo).stateReason, 'configuration error: STRADDLE_API_KEY is not set; no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
 });
 
-test('the agent menu offers every supported agent, installed or not: `wizard --mode manual` hands off to one with nothing on PATH', async () => {
+test('plain mode without a CLI offers portable handoff first, browses setup and resumes from the files', async () => {
   const repo = nextRepo();
-
-  // The choices, Claude Code, then stop at the handoff.
-  const r = await runWizard(['--mode', 'manual'], { cwd: repo, env: { ...CONFIGURED, PATH: '/usr/bin:/bin' }, input: [...CHOICES, '1', '2'] });
-
+  const env = { ...CONFIGURED, PATH: '/usr/bin:/bin' };
+  const r = await runWizard(['--plain'], { cwd: repo, env, input: [...CHOICES, '2', '/opencode', '1', '0', '0', '', '2'] });
   assert.equal(r.code, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /Which coding agent should do the work\?\n\s+1\) Claude Code \(not installed here\).*\n\s+2\) Codex \(not installed here\).*\n\s+3\) Cursor \(not installed here\).*\n\s+4\) Cancel/);
-  assert.match(r.stdout, /Paste this as your message to the Claude Code agent:\n\s+\/straddle:straddle-setup\n/);
+  assert.match(r.stdout, /Where do you want to work\?\n\s+1\) Use an existing agent.*\n\s+2\) Install or configure an agent/);
+  assert.match(r.stdout, /opencode auth login/);
+  assert.doesNotMatch(r.stdout, /How do you want to run the setup|sk_test_value_in_test_env|undefined/);
+  assert.match(r.stdout, /Use an existing coding agent/);
+  assert.match(r.stdout, /install-portable-skills/);
+  assert.ok(r.stdout.includes(`Selected project: ${repo}`));
+  assert.ok(r.stdout.includes(PROGRAM_LINE));
   const receipt = readReceipt(repo);
-  assert.equal(receipt.client, 'claude');
+  assert.equal(receipt.client, null);
+  assert.equal(receipt.sessions[0]?.client, null);
   assert.equal(receipt.mode, 'manual');
+  assert.equal(receipt.pluginLoad, 'manual');
+  assert.equal(receipt.state, 'ready');
+  const status = await runWizard(['status', '--json'], { cwd: repo, env });
+  assert.ok(JSON.parse(status.stdout).run.paste.includes(PROGRAM_LINE));
+  writeFiles(repo, { 'straddle-setup.md': SETUP_FILE });
+  const resumed = await runWizard(['resume', '--plain'], { cwd: repo, env, input: ['1', '1'] });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.doesNotMatch(resumed.stdout, /Where do you want to work|sk_test_value_in_test_env/);
+  assert.match(resumed.stdout, /Use the straddle-plan skill\./);
+  assert.equal(readReceipt(repo).stateReason, 'next: Plan');
+});
+
+test('missing and logged-out CLIs can hand off without losing the selected project or draft', async () => {
+  for (const [client, answer] of [['pi', '1'], ['cursor', '3']] as const) {
+    const repo = nextRepo();
+    const fake = fakeClients('Not logged in');
+    const r = await runWizard(['--plain', '--mode', 'auto', '--client', client], {
+      cwd: repo, env: { ...CONFIGURED, ...fake.env }, input: [...CHOICES, answer, '2'],
+    });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /Switch to Use existing session/);
+    assert.ok(r.stdout.includes(`Selected project: ${repo}`));
+    assert.match(r.stdout, /products charges; integration type marketplace/);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.mode, 'manual');
+    assert.equal(receipt.pluginLoad, 'manual');
+    assert.equal(receipt.client, client);
+    assert.equal(receipt.sessions[0]?.exit, null);
+  }
+});
+
+for (const client of ['pi', 'omp', 'opencode', 'antigravity'] as const) {
+  test(`${CLIENT_LABEL[client]} starts in the selected project and resumes the same session without replaying Setup`, async () => {
+    const repo = nextRepo();
+    const bin = tempDir('native');
+    const file = join(bin, client === 'antigravity' ? 'agy' : client);
+    const id = client === 'opencode' ? 'ses_sampleTest123' : 'ad72dfaa-a7ec-4c2d-804a-d9db0958afdb';
+    writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const calls = ${JSON.stringify(join(bin, 'calls'))};
+const launched = fs.existsSync(calls);
+switch (args[0]) {
+  case '--version': console.log('1.0.0'); break;
+  case 'models': case '--list-models': console.log('test/model'); break;
+  case 'plugin': console.log(JSON.stringify([{name:'straddle', path:process.env.STRADDLE_WIZARD_BUNDLE, version:'${SKILLS_PLUGIN_VERSION}', enabled:true}])); break;
+  case 'session': console.log(JSON.stringify(launched ? [{id:'${id}', directory:process.cwd(), created:1}] : [])); break;
+  case 'conversations': if (launched) console.log('${id}'); break;
+  default:
+    if (!args.at(-1)?.includes('Straddle Wizard program:')) break;
+    fs.appendFileSync(calls, JSON.stringify({args, cwd:process.cwd(), config:process.env.OPENCODE_CONFIG_CONTENT}) + '\\n');
+    if (!launched) fs.writeFileSync('straddle-setup.md', ${JSON.stringify(SETUP_FILE)});
+}
+`);
+    chmodSync(file, 0o755);
+    const env = { ...CONFIGURED, PATH: `${bin}:/usr/bin:/bin`, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, OPENCODE_CONFIG_CONTENT: '{"model":"test/model"}' };
+    const run = await runWizard(['--client', client, '--mode', 'auto'], { cwd: repo, env, input: [...CHOICES, '1'] });
+    assert.equal(run.code, 0, run.stdout + run.stderr);
+    assert.ok(run.stdout.includes(`Your session in ${CLIENT_LABEL[client]}: Setup`));
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.pluginLoad, client === 'antigravity' ? 'installed' : 'session');
+    const saved = receipt.sessions[0]!.sessionId;
+    if (client === 'pi' || client === 'omp') assert.match(saved!, /^[\da-f-]{36}$/);
+    else assert.equal(saved, id);
+    const resume = await runWizard(['resume'], { cwd: repo, env, input: ['1', '1'] });
+    assert.equal(resume.code, 0, resume.stdout + resume.stderr);
+    const [first, second] = readFileSync(join(bin, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(first.cwd, realpathSync(repo));
+    assert.ok(first.args.at(-1).includes(PROGRAM_LINE));
+    assert.doesNotMatch(first.args.at(-1), /sk_test_value_in_test_env/);
+    assert.ok(second.args.includes(saved));
+    assert.match(second.args.at(-1), /Start at straddle-plan\./);
+    assert.ok(second.args.at(-1).includes(REOPENED));
+    if (client === 'opencode') {
+      const config = JSON.parse(first.config);
+      assert.equal(config.model, 'test/model');
+      assert.ok(config.skills.paths.includes(join(SKILLS_SOURCE, 'skills')));
+    }
+  });
+}
+
+test('a failed launch can switch to a copyable handoff at the first unfinished step', async () => {
+  const repo = nextRepo();
+  const bin = tempDir('failed-omp');
+  writeFileSync(join(bin, 'omp'), `#!${process.execPath}
+if (process.argv[2] === '--version') console.log('1.0.0');
+else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SETUP_FILE)}); process.exit(7); }
+`);
+  chmodSync(join(bin, 'omp'), 0o755);
+  const r = await runWizard(['--client', 'omp', '--mode', 'auto'], {
+    cwd: repo, env: { ...CONFIGURED, PATH: `${bin}:/usr/bin:/bin` }, input: [...CHOICES, '1', '1', '2'],
+  });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /exited with code 7/);
+  assert.match(r.stdout, /Switch to Use existing session \(copy handoff\)/);
+  assert.match(r.stdout, /Use the straddle-plan skill\./);
+  const receipt = readReceipt(repo);
+  assert.equal(receipt.sessions[0]?.exit?.code, 7);
+  assert.equal(receipt.mode, 'manual');
+  assert.equal(receipt.sessions[1]?.skills[0], 'straddle-plan');
 });
 
 test('Cancel at Auto or Manual stops the run as aborted and moves nothing, on a fresh run and on resume', async () => {
@@ -1607,7 +1707,7 @@ test('Cancel at Auto or Manual stops the run as aborted and moves nothing, on a 
   assert.equal(fresh.code, 130, fresh.stdout);
   assert.match(fresh.stdout, /Cancelled\. Your earlier Straddle files stay where they were\./);
   assert.equal(readReceipt(repo).state, 'aborted');
-  assert.equal(readReceipt(repo).stateReason, 'you cancelled at the Auto or Manual choice');
+  assert.equal(readReceipt(repo).stateReason, 'you cancelled at the handoff choice');
   assert.equal(readFileSync(join(repo, 'straddle-setup.md'), 'utf8'), SETUP_FILE);
   assert.deepEqual(readdirSync(repo).filter((f) => f.includes('.previous-')), []);
 
@@ -1620,7 +1720,7 @@ test('Cancel at Auto or Manual stops the run as aborted and moves nothing, on a 
   assert.equal(resumed.code, 130, resumed.stdout);
   assert.match(resumed.stdout, /How do you want to run the setup\?/);
   assert.equal(readReceipt(repo).state, 'aborted');
-  assert.equal(readReceipt(repo).stateReason, 'you cancelled at the Auto or Manual choice');
+  assert.equal(readReceipt(repo).stateReason, 'you cancelled at the handoff choice');
   assert.equal(readReceipt(repo).sessions.length, 0);
   assert.deepEqual(readdirSync(repo).filter((f) => f.includes('.previous-')), []);
 });
@@ -1922,7 +2022,10 @@ test('a failed or signaled session over an existing valid contract file never re
 test('aborting Plan when STRADDLE_API_KEY is unset reports Plan abort rather than a configuration error', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
-  claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"stopped during discovery"}' } });
+  claude.sessions({
+    'straddle-setup': { ...DEFAULT_SESSIONS['straddle-setup'], withoutKey: undefined },
+    'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"stopped during discovery"}' },
+  });
 
   const r = await runWizard([], { cwd: repo, claude, env: {}, input: [...CHOOSE_CONTEXT, '1'] });
 
@@ -2121,7 +2224,7 @@ test('empty --dir or --bundle and --json on interactive commands exit with code 
   }
 });
 
-test('startup client inspection runs once per client across chooseClient, chooseMode, and ensureReady', async () => {
+test('browsing detected clients and taking a portable handoff never installs a plugin or starts an agent', async () => {
   const repo = nextRepo();
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const env = { ...CONFIGURED, ...fake.env };
@@ -2129,9 +2232,12 @@ test('startup client inspection runs once per client across chooseClient, choose
   mkdirSync(localPlugin, { recursive: true });
   writeFileSync(join(localPlugin, 'plugin.json'), JSON.stringify({ name: 'straddle' }));
 
-  // Choices, Cursor (3), Manual (2), then Stop here (2).
-  const r = await runWizard(['setup'], { cwd: repo, env, input: [...CHOICES, '3', '2', '2'] });
+  const r = await runWizard(['setup'], { cwd: repo, env, input: [...CHOICES, '5', '/cursor', '1', '0', '0', '4', '2'] });
   assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Cursor.*Can start here/);
+  assert.match(r.stdout, /Codex.*Needs setup/);
+  assert.equal(readReceipt(repo).client, null);
+  assert.ok(!fake.calls().some(line => /--workspace|--settings|plugin install/.test(line)));
 
   const calls = fake.calls();
   assert.equal(calls.filter((c) => c === 'claude --version').length, 1, calls.join('\n'));
@@ -4402,7 +4508,7 @@ test('Manual add checks prior contracts on immediate and deferred returns and fi
   assert.match(back.stdout, /Warning: prior contract files changed[^\n]*straddle-test-evidence\.md/);
   assert.match(back.stdout, /Payment review skipped \(in-session payment review runs in Manual Claude Code, not Manual Codex\)/);
   assert.equal(readReceipt(repo).state, 'completed');
-  assert.doesNotMatch(back.stdout, /Here's the handoff/);
+  assert.doesNotMatch(back.stdout, /Use an existing Codex session/);
 });
 
 test('receiptless add reuses the target, but approval for a different capability never opens the build', async () => {
@@ -4930,7 +5036,7 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     const output = Object.assign(new PassThrough(), {
       write: (chunk: string) => {
         screen += chunk;
-        if (chunk.includes("Here's the upgrade handoff:")) {
+        if (chunk.includes('Use the straddle-best-practices skill.')) {
           writeFiles(manualRepo, {
             'package.json': JSON.stringify({ name: 'shop', dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.1.0' } }),
             'straddle-integration-plan.md': '# Mutated outside Claude hooks\n',

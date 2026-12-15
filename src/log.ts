@@ -549,7 +549,7 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[],
         && (session.endedAt === null || typeof session.endedAt === 'string')) {
         claudeWindows.push({ start: Date.parse(session.startedAt), end: session.endedAt === null ? Date.now() : Date.parse(session.endedAt) });
       }
-      if (session.sessionId && SESSION_ID.test(session.sessionId)) {
+      if (session.client && session.sessionId && SESSION_ID.test(session.sessionId)) {
         let clients = recordedSessions.get(session.sessionId);
         if (!clients) { clients = new Set(); recordedSessions.set(session.sessionId, clients); }
         clients.add(session.client);
@@ -646,7 +646,7 @@ function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly St
   }
   if (loaded.kind === 'found') {
     const { receipt } = loaded;
-    const client = receipt.client ?? ([...new Set(receipt.sessions.map((s) => s.client))].join(', ') || null);
+    const client = receipt.client ?? ([...new Set(receipt.sessions.map((s) => s.client).filter((c): c is ClientName => c !== null))].join(', ') || null);
     return {
       program: receipt.program,
       outcome: receipt.state,
