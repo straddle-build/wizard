@@ -339,7 +339,7 @@ test('Ask explains how to supply a question when only terminal controls were pas
   const f = fixture(t);
   const result = await runWizard(['ask', '\x1b[31m'], { cwd: f.project, env: f.env });
   assert.equal(result.code, 2);
-  assert.match(result.stderr, /question.*wizard ask/);
+  assert.match(result.stderr, /question.*straddle-wizard ask/);
   assert.doesNotMatch(result.stderr, /\x1b/);
   assert.equal(result.stdout, '');
 });

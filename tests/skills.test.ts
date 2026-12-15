@@ -258,7 +258,7 @@ test('CLI: unknown skill and bare skill exit non-zero and list available names w
 
   const bare = await runWizard(['skill'], { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
   assert.equal(bare.code, 2);
-  assert.match(bare.stderr, /wizard skill <name>/);
+  assert.match(bare.stderr, /straddle-wizard skill <name>/);
 
   assert.deepEqual(claude.calls(), []);
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);

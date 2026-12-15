@@ -345,6 +345,7 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
     assert.equal(error.ok, false);
     assert.ok(['invalid_arguments', 'unsupported_option'].includes(error.error.code));
     assert.ok(error.error.message);
+    if (error.error.code === 'unsupported_option') assert.match(error.error.message, /straddle-wizard agent-context/);
   }
 });
 
@@ -401,7 +402,7 @@ test('the plain summary explains scope and the JSON catalog covers every public 
   assert.doesNotMatch(plain.stdout, /\x1b|\{\"schema_version\"/);
   const help = runDiscovery(['--help'], cwd, env);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /wizard agent-context \[--json\]/);
+  assert.match(help.stdout, /straddle-wizard agent-context \[--json\]/);
   const json = runDiscovery(['agent-context', '--json'], cwd, env);
   assert.equal(json.status, 0, json.stderr);
   const { actions }: typeof catalog = JSON.parse(json.stdout);

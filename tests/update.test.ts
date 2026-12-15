@@ -1,4 +1,4 @@
-// `wizard update` and the guided run's plugin download from an older or edited release on this machine, against a
+// `straddle-wizard update` and the guided run's plugin download from an older or edited release on this machine, against a
 // local fixture server that answers like the GitHub releases and compare APIs. No real tag or release is used.
 import assert from 'node:assert/strict';
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -72,6 +72,7 @@ test('update on an old install downloads the newest release and shows what chang
   assert.doesNotMatch(r.stdout, /docs: revise setup/);
   assert.match(r.stdout, /Verified straddle-plugin-0\.1\.2\.zip against the v0\.1\.2 SHA256SUMS\./);
   assert.match(r.stdout, /No agent here has the Straddle plugin installed/);
+  assert.match(r.stdout, /`straddle-wizard install --client <name>`/);
   assert.equal(recorded(cache).version, '0.1.2');
   assert.deepEqual(keptCopies(cache), []);
 });

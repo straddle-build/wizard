@@ -314,7 +314,7 @@ test('invalid input and unsupported options return a single sanitized argument e
   const plain = runDiscovery(['which', '--unknown-' + secret], cwd, env);
   assert.equal(plain.status, 2);
   assert.equal(plain.stdout, '');
-  assert.match(plain.stderr, /wizard which/);
+  assert.match(plain.stderr, /straddle-wizard which/);
   assert.doesNotMatch(plain.stderr, /sk_test_/);
 });
 

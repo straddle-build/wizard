@@ -60,7 +60,7 @@ test('no session recorded: wizard log says so and exits 1 instead of opening an 
   const repo = realpathSync(tempDir('log-empty'));
   const r = await runWizard(['log'], { cwd: repo });
   assert.equal(r.code, 1);
-  assert.equal(r.stderr, `No Wizard session is recorded in ${repo}: .straddle-wizard/events.jsonl is missing or empty. Run \`wizard\` first.\n`);
+  assert.equal(r.stderr, `No Wizard session is recorded in ${repo}: .straddle-wizard/events.jsonl is missing or empty. Run \`straddle-wizard\` first.\n`);
 });
 
 // Each step's heading and its rows as `who: text`, read the way a reader scans the page: a tool call's one-line summary

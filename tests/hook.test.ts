@@ -392,7 +392,7 @@ test('prior contracts stay read-only in both additive phases; only denied edits 
     [...CONTRACT_FILES, INTEGRATION_PLAN].map((file) => ['edit-denied', file])));
 });
 
-test('wizard upgrade gate unlocks code edits only with a regular upgrade report while protecting prior and additive contracts', () => {
+test('straddle-wizard upgrade gate unlocks code edits only with a regular upgrade report while protecting prior and additive contracts', () => {
   const repo = nextRepo();
   const events = join(tempDir('hook-upgrade-protect'), 'events.jsonl');
   const protectedAll = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES];
@@ -425,7 +425,7 @@ test('wizard upgrade gate unlocks code edits only with a regular upgrade report 
   for (const file of [...protectedAll, 'add-shortcut.md']) {
     const denied = pre2(file);
     assert.equal(denied.decision, 'deny', file);
-    assert.ok(denied.reason.includes('wizard upgrade'), denied.reason);
+    assert.ok(denied.reason.includes('straddle-wizard upgrade'), denied.reason);
     assert.ok(denied.reason.includes(UPGRADE_REPORT), denied.reason);
   }
 });

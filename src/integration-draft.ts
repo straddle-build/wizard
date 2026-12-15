@@ -1,4 +1,4 @@
-import { BINARY, CLIENT_LABEL, SETUP_CATALOG, type ClientName, type PickerDetection } from './clients.ts';
+import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerDetection } from './clients.ts';
 import { CHOICE_VALUES, type Choices, type Mode } from './receipt.ts';
 import { modelMatches, type Access } from './sandbox.ts';
 
@@ -50,8 +50,8 @@ export function agentPicker({ agents, antigravityApp }: PickerDetection, current
   return { title: 'Where do you want to work?', items, selected, index: Math.max(0, selected) };
 }
 
-export function setupCatalog({ agents, antigravityApp }: PickerDetection) {
-  const items = SETUP_CATALOG.map(entry => {
+export function setupCatalog({ agents, antigravityApp }: PickerDetection, env?: NodeJS.ProcessEnv) {
+  const items = clientSetupCatalog(env).map(entry => {
     const agent = agents.find(a => a.name === entry.id);
     const tag = entry.kind === 'app' ? antigravityApp.detected ? 'Detected' : 'Not detected'
       : entry.kind === 'portable' ? 'Handoff' : statusLabel[agent?.status ?? 'not-found'];

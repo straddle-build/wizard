@@ -813,11 +813,11 @@ test('CLI: --fix is accepted only for full wizard audit and rejected on other co
   const repo = nextRepo();
   const planFix = await runWizard(['plan', '--fix'], { cwd: repo, claude: fakeClaude() });
   assert.equal(planFix.code, 2, planFix.stdout + planFix.stderr);
-  assert.match(planFix.stderr, /`--fix` is only supported with `wizard audit`/);
+  assert.match(planFix.stderr, /`--fix` is only supported with `straddle-wizard audit`/);
 
   const reviewFix = await runWizard(['review', '--base', 'HEAD^', '--fix'], { cwd: repo, claude: fakeClaude() });
   assert.equal(reviewFix.code, 2, reviewFix.stdout + reviewFix.stderr);
-  assert.match(reviewFix.stderr, /`--fix` is only supported with `wizard audit`/);
+  assert.match(reviewFix.stderr, /`--fix` is only supported with `straddle-wizard audit`/);
 
   const dir = copyBundle();
   setAuditArea(dir, 'straddle-payment-review', 'audit-area: review');
@@ -825,7 +825,7 @@ test('CLI: --fix is accepted only for full wizard audit and rejected on other co
 
   const auditReviewFix = await runWizard(['audit', 'review', '--fix', '--bundle', dir, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude() });
   assert.equal(auditReviewFix.code, 2, auditReviewFix.stdout + auditReviewFix.stderr);
-  assert.match(auditReviewFix.stderr, /`--fix` is only supported with `wizard audit`/);
+  assert.match(auditReviewFix.stderr, /`--fix` is only supported with `straddle-wizard audit`/);
 
   const auditAreaFix = await runWizard(['audit', 'webhooks', '--fix', '--bundle', dir, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude() });
   assert.equal(auditAreaFix.code, 2, auditAreaFix.stdout + auditAreaFix.stderr);

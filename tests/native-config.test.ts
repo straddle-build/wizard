@@ -32,7 +32,7 @@ test('Codex: install, plugin MCP registration, client-level MCP removal, and plu
   const install = await runWizard(['install', '--client', 'codex', '--yes'], { cwd: repo, env });
   const listed = JSON.parse(execFileSync('codex', ['mcp', 'list', '--json'], { env: { ...process.env, ...env }, encoding: 'utf8' }));
   const remove = await runWizard(['remove', '--client', 'codex', '--yes'], { cwd: repo, env });
-  // Seed a legacy client-level straddle-api server to verify `wizard mcp remove` cleans it up while preserving unrelated.
+  // Seed a legacy client-level straddle-api server to verify `straddle-wizard mcp remove` cleans it up while preserving unrelated.
   execFileSync('codex', ['mcp', 'add', 'straddle-api', '--url', 'https://mcp.straddle.com/mcp', '--bearer-token-env-var', 'STRADDLE_API_KEY'], { env: { ...process.env, ...env } });
   const mcpRemove = await runWizard(['mcp', 'remove', '--client', 'codex', '--yes'], { cwd: repo, env });
   const config = readFileSync(join(env.CODEX_HOME, 'config.toml'), 'utf8');
@@ -70,6 +70,7 @@ test('Codex: a same-version installed copy that differs from the bundle is repor
   assert.match(repaired.stdout, new RegExp(`Straddle plugin in Codex: installed ${SKILLS_PLUGIN_VERSION}, matches the Wizard's bundle`));
   assert.equal(foreign.code, 1, foreign.stdout);
   assert.match(foreign.stdout, /Codex already has a marketplace named "straddle" at .*, not the verified .*\. I won't replace it\./);
+  assert.match(foreign.stdout, /run `straddle-wizard install` again/);
 });
 
 test('Claude Code: install, update and removal keep unrelated MCP servers', { skip: !claudeDir }, async () => {

@@ -278,7 +278,7 @@ test('Companion options stay local and discovery describes the interactive comma
   ]) {
     const result = spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 2, result.stderr);
-    assert.match(result.stderr, /^(Use wizard companion|Invalid Companion arguments|Unknown option)/);
+    assert.match(result.stderr, /^(Use straddle-wizard companion|Invalid Companion arguments|Unknown option)/);
   }
   const block = `data:text/javascript,${encodeURIComponent(`
     import { registerHooks } from 'node:module';

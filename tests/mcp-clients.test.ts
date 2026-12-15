@@ -453,19 +453,19 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
     ]) {
       const r = await runWizard(args, { cwd: repo, env });
       assert.equal(r.code, 2, `expected exit 2 for ${args.join(' ')}`);
-      assert.match(r.stderr, /wizard mcp add.*wizard mcp remove.*wizard status/);
+      assert.match(r.stderr, /straddle-wizard mcp add.*straddle-wizard mcp remove.*straddle-wizard status/);
     }
 
     const reviewPlain = await runWizard(['review', '--base', 'HEAD', '--client', client], { cwd: repo, env });
     assert.equal(reviewPlain.code, 2);
-    assert.match(reviewPlain.stderr, /wizard mcp add.*wizard mcp remove.*wizard status/);
+    assert.match(reviewPlain.stderr, /straddle-wizard mcp add.*straddle-wizard mcp remove.*straddle-wizard status/);
 
     const reviewJson = await runWizard(['review', '--base', 'HEAD', '--client', client, '--json'], { cwd: repo, env });
     assert.equal(reviewJson.code, 2);
     const parsed = parseJsonObject(reviewJson.stdout);
     assert.equal(parsed.ok, false);
     assert.equal(parsed.exitCode, 2);
-    assert.match(String(parsed.reason), /wizard mcp add.*wizard mcp remove.*wizard status/);
+    assert.match(String(parsed.reason), /straddle-wizard mcp add.*straddle-wizard mcp remove.*straddle-wizard status/);
   }
 
   for (const args of [['status', '--dry-run'], ['install', '--dry-run'], ['review', '--base', 'HEAD', '--dry-run']]) {
@@ -523,10 +523,11 @@ test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only
     const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
     writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') printf '%s\\n' 'straddle-api http enabled ${API_MCP_URL}' 'straddle-docs http enabled ${DOCS_MCP_URL}' ;;\n  'mcp remove '*) echo "$*" >> '${log}' ;;\n  *) exit 1 ;;\nesac\n`);
     chmodSync(join(bin, 'agy'), 0o755);
-    const r = await runWizard(['mcp', 'remove', '--client', 'antigravity', '--yes'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin }) });
+    const r = await runWizard(['mcp', 'remove', '--client', 'antigravity', '--yes'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin, STRADDLE_WIZARD_COMMAND: 'straddle wizard' }) });
     assert.equal(r.code, 0, r.stdout + r.stderr);
     const removed = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
     assert.deepEqual(removed, removes ? ['mcp remove straddle-api', 'mcp remove straddle-docs'] : [], r.stdout);
     assert.equal(r.stdout.includes('The Straddle plugin manages these servers'), !removes, r.stdout);
+    assert.equal(r.stdout.includes('`straddle wizard remove --client antigravity`'), !removes, r.stdout);
   }
 });
