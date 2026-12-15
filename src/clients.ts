@@ -1263,7 +1263,7 @@ function foreignMcpLine(client: 'claude' | 'codex' | 'antigravity', name: Stradd
 export function mcpRemovePlan(state: McpClientState): McpConfigPlan {
   if (isExtraMcpClientState(state) || state.name === 'opencode') return fileMcpRemovePlan(state);
   if (state.name === 'pi' || state.name === 'omp') return sessionMcpPlan(state.name);
-  if (state.name === 'antigravity' && state.plugin.state === 'installed') {
+  if (state.name === 'antigravity' && state.plugin.verified) {
     return { kind: 'nothing', note: 'The Straddle plugin manages these servers. Use `wizard remove --client antigravity` to remove the plugin.' };
   }
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Remove straddle-api and straddle-docs in Cursor (Settings > MCP) or from ~/.cursor/mcp.json.'] };

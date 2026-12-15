@@ -514,3 +514,19 @@ test('wizard mcp add leaves Google Antigravity CLI servers to its plugin only wh
     assert.equal(r.stdout.includes('The Straddle plugin already declares both MCP servers'), !registers, r.stdout);
   }
 });
+
+test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
+  const repo = nextRepo();
+  for (const [path, removes] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+    const bin = tempDir('agy-bin');
+    const log = join(bin, 'calls.log');
+    const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
+    writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') printf '%s\\n' 'straddle-api http enabled ${API_MCP_URL}' 'straddle-docs http enabled ${DOCS_MCP_URL}' ;;\n  'mcp remove '*) echo "$*" >> '${log}' ;;\n  *) exit 1 ;;\nesac\n`);
+    chmodSync(join(bin, 'agy'), 0o755);
+    const r = await runWizard(['mcp', 'remove', '--client', 'antigravity', '--yes'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin }) });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const removed = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+    assert.deepEqual(removed, removes ? ['mcp remove straddle-api', 'mcp remove straddle-docs'] : [], r.stdout);
+    assert.equal(r.stdout.includes('The Straddle plugin manages these servers'), !removes, r.stdout);
+  }
+});
