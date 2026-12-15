@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
   renameSync, unlinkSync, watch, writeFileSync, type FSWatcher, type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -8,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { bundleSupportsCompanion, loadLocalBundle } from './bundle.ts';
-import { CLIENT_LABEL, SESSION_ID, isCompanionClient, type CompanionClientName } from './clients.ts';
+import { CLIENT_LABEL, COMPANION_CAPABILITY, SESSION_ID, isClientName, isCompanionClient, type CompanionClientName } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { COMPANION_RUN_ID, launchTerminalPane } from './companion-launcher.ts';
 import type {
@@ -121,10 +122,61 @@ function alive(pid: number): boolean {
   try { return process.kill(pid, 0); } catch { return false; }
 }
 
-function owner(env: NodeJS.ProcessEnv, client: string): Owner {
+const codexBinary = (name: string) => name === 'codex' || name === 'codex.exe';
+
+function codexAncestor(): number | null {
+  const seen = new Set<number>();
+  let pid = process.ppid;
+  while (pid > 1 && seen.size < 32 && !seen.has(pid)) {
+    seen.add(pid);
+    let parent: number;
+    if (process.platform === 'linux') {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ', 2)[1]);
+        if (codexBinary(readFileSync(`/proc/${pid}/comm`, 'utf8').replace(/\n$/, ''))) return pid;
+        const executable = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0', 1)[0]!;
+        if (isAbsolute(executable) && codexBinary(basename(executable)) && realpathSync(executable) === realpathSync(`/proc/${pid}/exe`)) return pid;
+      } catch { return null; }
+    } else {
+      if (process.platform === 'win32') return null;
+      const ps = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=', '-o', 'comm='], {
+        encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
+      });
+      const match = ps.status === 0 && /^\s*(\d+)\s+(.+)$/.exec(ps.stdout.trim());
+      if (!match) return null;
+      parent = Number(match[1]);
+      if (codexBinary(basename(match[2]!))) return pid;
+    }
+    pid = parent;
+  }
+  return null;
+}
+
+function owner({ env, resolveCodexPid = codexAncestor }: AgentOptions, client?: string): Owner {
+  if (client === undefined) {
+    const claude = env.CLAUDE_CODE_SESSION_ID !== undefined || env.CLAUDE_PID !== undefined;
+    const codex = env.CODEX_THREAD_ID !== undefined || env.CODEX_SESSION_ID !== undefined;
+    requireValid(claude || codex, 'Run Companion from a live Claude Code or Codex session.');
+    requireValid(!(claude && codex), 'Both sessions are present. Specify --client claude or --client codex.');
+    client = claude ? 'claude' : 'codex';
+  }
+  if (!isCompanionClient(client)) {
+    const limit = isClientName(client) ? COMPANION_CAPABILITY[client] : null;
+    throw new CompanionError('Companion supports Claude Code and Codex.' + (limit ? ` ${limit.wake} ${limit.fallback}` : ''));
+  }
+  if (client === 'codex') {
+    const { CODEX_THREAD_ID: thread, CODEX_SESSION_ID: session } = env;
+    requireValid(thread === undefined || session === undefined || thread === session, 'Codex thread and session IDs do not match.');
+    const sessionId = thread ?? session;
+    requireValid(sessionId && SESSION_ID.test(sessionId), 'Run Companion from a live Codex session.');
+    const agentPid = resolveCodexPid();
+    requireValid(validPid(agentPid) && alive(agentPid),
+      'Run Companion from a live Codex session outside the sandbox. Approve access when Codex prompts.');
+    return { client, sessionId, agentPid };
+  }
   const sessionId = env.CLAUDE_CODE_SESSION_ID;
   const pid = env.CLAUDE_PID;
-  requireValid(isCompanionClient(client), 'Companion currently supports Claude Code only.');
   requireValid(sessionId && SESSION_ID.test(sessionId) && pid && /^[1-9]\d*$/.test(pid) && validPid(Number(pid)) && alive(Number(pid)),
     'Run Companion from a live Claude Code session.');
   return { client, sessionId, agentPid: Number(pid) };
@@ -558,6 +610,7 @@ interface AgentOptions {
   stdout?: NodeJS.WritableStream;
   stderr?: NodeJS.WritableStream;
   cliEntrypoint?: string;
+  resolveCodexPid?: () => number | null;
 }
 
 function argumentsFor(args: readonly string[]) {
@@ -591,7 +644,7 @@ export async function runCompanionAgentCommand(args: readonly string[], opts: Ag
   }
   const { verb, runId, revision, values, timeoutMs } = command;
   try {
-    const agent = owner(env, values.client ?? 'claude');
+    const agent = owner(opts, values.client);
     const repo = realpathSync(resolve(cwd, values.dir ?? '.'));
     requireValid(lstatSync(repo).isDirectory(), 'Select a project directory.');
     if (verb === 'open') {

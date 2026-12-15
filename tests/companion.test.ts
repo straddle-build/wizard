@@ -16,7 +16,7 @@ import {
 } from '../src/companion.ts';
 import { approvalHash } from '../src/progress.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from '../src/programs.ts';
-import { ROOT, guard, tempDir, writeFiles } from './helpers.ts';
+import { CLI, ROOT, guard, tempDir, writeFiles } from './helpers.ts';
 
 const question = {
   id: 'question-2', number: 'Q2', title: 'Connect a bank', prompt: 'Which bank flow?', recommendedOptionId: 'bridge',
@@ -39,7 +39,9 @@ const plan = `# Straddle integration plan
 | 2 | Bank connection | open (round 1) | open | awaiting answer |
 `;
 
-function fixture(t: TestContext) {
+const codex = { CODEX_THREAD_ID: 'test-thread-1' };
+
+function fixture(t: TestContext, session: NodeJS.ProcessEnv = { CLAUDE_CODE_SESSION_ID: 'test-session-1', CLAUDE_PID: String(process.pid) }) {
   const root = tempDir('companion');
   let closePane: (() => void) | undefined;
   t.after(() => {
@@ -52,12 +54,14 @@ function fixture(t: TestContext) {
   const dir = join(state, 'straddle-wizard', 'companion');
   const key = createHash('sha256').update(realpathSync(repo)).digest('hex').slice(0, 32);
   const file = join(dir, `${key}.json`);
-  const env = { STRADDLE_WIZARD_STATE_DIR: state, CLAUDE_CODE_SESSION_ID: 'test-session-1', CLAUDE_PID: String(process.pid) };
-  async function call(args: string[], payload?: unknown, override: NodeJS.ProcessEnv = {}) {
+  const env = { STRADDLE_WIZARD_STATE_DIR: state, ...session };
+  async function call(args: string[], payload?: unknown, override: NodeJS.ProcessEnv = {}, codexPid: number | null = process.pid) {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const stdin = payload instanceof Readable ? payload : Readable.from(payload === undefined ? [] : [JSON.stringify(payload)]);
-    const code = await runCompanionAgentCommand(args, { env: { ...env, ...override }, cwd: repo, stdin, stdout, stderr });
+    const code = await runCompanionAgentCommand(args, {
+      env: { ...env, ...override }, cwd: repo, stdin, stdout, stderr, resolveCodexPid: () => codexPid,
+    });
     const out = stdout.read()?.toString() ?? '';
     const error = stderr.read()?.toString() ?? '';
     return { code, out, error, json: out && JSON.parse(out) };
@@ -136,6 +140,52 @@ test('all agent verbs require the actual owner session, live PID, repo and run I
   ['sync', id, '1', '--dir', root], ['receive', id, '--timeout-ms', '-1']]) {
     assert.notEqual((await call(args, { question })).code, 0);
   }
+});
+
+test('Codex requires an unambiguous session and explains unavailable clients', async t => {
+  const { call, state } = fixture(t, {});
+  const open = (env: NodeJS.ProcessEnv, ...args: string[]) => call(['open', '--no-launch', ...args], { question }, env);
+  assert.match((await open({})).error, /live Claude Code or Codex/);
+  assert.match((await open({ ...codex, CODEX_SESSION_ID: 'another-thread' })).error, /do not match/);
+  assert.match((await open({ CODEX_SESSION_ID: 'bad id!' })).error, /Codex session/);
+  const both = { ...codex, CLAUDE_PID: String(process.pid), CLAUDE_CODE_SESSION_ID: 'claude-session' };
+  assert.match((await open(both)).error, /--client/);
+  assert.match((await open(both, '--client', 'opencode')).error, /Claude Code and Codex.*OpenCode.*session ID/);
+  assert.equal(existsSync(state), false);
+  const { json } = await open(both, '--client', 'codex');
+  assert.ok(json.runId);
+  assert.equal((await open({ CODEX_SESSION_ID: codex.CODEX_THREAD_ID })).json.runId, json.runId);
+  assert.match((await open(both, '--client', 'claude')).error, /different session/);
+});
+
+test('all Companion verbs bind Codex to the original thread and live ancestor', async t => {
+  const { open, call, file } = fixture(t, codex);
+  const id = await open();
+  const before = readFileSync(file, 'utf8');
+  for (const args of [['open', '--no-launch'], ['sync', id, '1'], ['receive', id, '--once', '--timeout-ms', '100'], ['check', id, '1']]) {
+    assert.match((await call(args, { question }, { CODEX_PID: String(process.pid) }, null)).error, /outside the sandbox/);
+    assert.match((await call(args, { question }, { CODEX_THREAD_ID: 'foreign-thread' })).error, /different session/);
+    assert.match((await call(args, { question }, {}, process.ppid)).error, /different session/);
+    assert.match((await call(args, { question }, { CLAUDE_PID: '1' })).error, /--client/);
+  }
+  assert.equal(readFileSync(file, 'utf8'), before);
+});
+
+test('the CLI finds the Codex ancestor through a shell with a closing parenthesis in its name', { skip: process.platform !== 'linux' }, t => {
+  const { root, env, repo, file } = fixture(t, { ...codex, CODEX_SESSION_ID: codex.CODEX_THREAD_ID });
+  const binary = join(root, 'codex');
+  symlinkSync(process.execPath, binary);
+  const shell = `process.title = 'shell) child';
+    require('node:child_process').execFileSync(process.execPath, [${JSON.stringify(CLI)}, 'companion', 'open', '--no-launch'], { stdio: 'inherit' });`;
+  const result = spawnSync(binary, ['-e', `
+    console.log(process.pid);
+    require('node:child_process').execFileSync(process.execPath, ['-e', ${JSON.stringify(shell)}], { stdio: 'inherit' });`],
+    { cwd: repo, env, encoding: 'utf8', input: JSON.stringify({ question }) });
+  assert.equal(result.status, 0, result.stderr);
+  const run = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(run.agentPid, Number(result.stdout.split('\n')[0]));
+  assert.equal(run.client, 'codex');
+  assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
 test('check and sync refuse a valid foreign session and a valid foreign run ID', async t => {
