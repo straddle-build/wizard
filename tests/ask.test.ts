@@ -200,18 +200,32 @@ test('no agent, no login, older skills and agent failures retain a safe question
     assert.match(output, reason);
     assert.match(output, /Why did a webhook repeat\?/);
     assert.match(output, /https:\/\/docs\.straddle\.com\/webhooks\//);
-    assert.match(output, /wizard (install|doctor|update)/);
+    assert.match(output, /`straddle-wizard (install|doctor|update)`/);
     assert.doesNotMatch(output, /sk_live_|private-credential|private123|never-print/);
   };
   await fallback(/install/i);
   f.agent('claude', 'process.exit(90)', false);
   await fallback(/sign in/i);
   f.agent('claude', `console.error('never-print'); process.exit(7);`);
-  await fallback(/straddle-ask[\s\S]*wizard update/);
+  await fallback(/straddle-ask[\s\S]*`straddle-wizard update`/);
   writeFiles(f.bundle, { 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
   await fallback(/Claude Code could not answer/);
   f.agent('claude', `console.log('{invalid-json');`);
   await fallback(/Claude Code could not answer/);
+});
+
+test('Ask uses the launch command for recovery without echoing unsafe overrides', async t => {
+  const f = fixture(t);
+  for (const [command, expected] of [
+    ['straddle wizard', '`straddle wizard doctor`'],
+    ['wizard; echo injected', '`straddle-wizard doctor`'],
+  ] as const) {
+    const env = { ...f.env, STRADDLE_WIZARD_COMMAND: command };
+    let output = '';
+    assert.equal(await runAsk({ question, env, write: chunk => { output += chunk; } }), 1);
+    assert.ok(output.includes(expected), output);
+    assert.doesNotMatch(output, /injected/);
+  }
 });
 
 test('a credential split across text deltas stays out of partial answers and errors', async t => {
@@ -325,7 +339,7 @@ test('Ask explains how to supply a question when only terminal controls were pas
   const f = fixture(t);
   const result = await runWizard(['ask', '\x1b[31m'], { cwd: f.project, env: f.env });
   assert.equal(result.code, 2);
-  assert.match(result.stderr, /question.*wizard ask/);
+  assert.match(result.stderr, /question.*straddle-wizard ask/);
   assert.doesNotMatch(result.stderr, /\x1b/);
   assert.equal(result.stdout, '');
 });

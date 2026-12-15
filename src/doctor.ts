@@ -21,6 +21,7 @@ import { safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { bundledCli, type StraddleCli } from './straddle-cli.ts';
 import { WIZARD_VERSION } from './version.ts';
+import { wizardCommandPrefix } from './command.ts';
 
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
@@ -117,13 +118,14 @@ function dedupe(items: readonly string[]): string[] {
   return out;
 }
 
-function checkNode(rawVersion: string): { node: DoctorReport['node']; hints: string[] } {
+function checkNode(rawVersion: string, prefix: string): { node: DoctorReport['node']; hints: string[] } {
+  const upgradeHint = `Upgrade Node.js to 22.18 or later and re-run \`${prefix} doctor\`.`;
   const cleaned = rawVersion.trim().replace(/^v/i, '');
   const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(cleaned);
   if (!match) {
     return {
       node: { status: 'fail', version: 'unknown', required: MIN_NODE_REQUIREMENT },
-      hints: ['Upgrade Node.js to 22.18 or later and re-run `wizard doctor`.'],
+      hints: [upgradeHint],
     };
   }
   const major = Number.parseInt(match[1]!, 10);
@@ -132,7 +134,7 @@ function checkNode(rawVersion: string): { node: DoctorReport['node']; hints: str
   const supported = major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
   return {
     node: { status: supported ? 'ok' : 'fail', version, required: MIN_NODE_REQUIREMENT },
-    hints: supported ? [] : ['Upgrade Node.js to 22.18 or later and re-run `wizard doctor`.'],
+    hints: supported ? [] : [upgradeHint],
   };
 }
 
@@ -154,7 +156,7 @@ function parseCapabilities(raw: unknown): DoctorCapabilities | null {
   };
 }
 
-function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport['cli']; hints: string[] } {
+function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): { cli: DoctorReport['cli']; hints: string[] } {
   const shellConfig = straddleConfiguration(env);
   if (cli.kind === 'missing') {
     const hints = [
@@ -186,7 +188,7 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
     const hint = unsupported
       ? 'Upgrade @straddlecom/wizard so the bundled @straddlecom/cli is 1.2.0 or later.'
       : timedOut
-        ? 'The bundled Straddle CLI health probe timed out. Check network connectivity and re-run `wizard doctor`.'
+        ? `The bundled Straddle CLI health probe timed out. Check network connectivity and re-run \`${prefix} doctor\`.`
         : 'Run `straddle doctor --verify-auth --json` to inspect the CLI failure, or reinstall with `--include=optional`.';
     return {
       cli: {
@@ -267,7 +269,7 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
     hints.push('Straddle rejected `STRADDLE_API_KEY`. Verify the key is active and belongs to the selected environment.');
   } else {
     auth = 'error';
-    hints.push('Credential verification failed. Check Straddle API connectivity and configuration, then re-run `wizard doctor`.');
+    hints.push(`Credential verification failed. Check Straddle API connectivity and configuration, then re-run \`${prefix} doctor\`.`);
   }
 
   const hasFailure = auth !== 'verified' || configError || environmentConflict || runtimeError || apiConfigError || run.status !== 0;
@@ -319,6 +321,7 @@ function classifyExtraMcp(state: ExtraMcpClientState): DoctorMcpState {
 function checkClients(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  prefix: string,
 ): { clients: DoctorReport['clients']; hints: string[] } {
   const items: DoctorClient[] = [
     ...CLIENT_NAMES.map((name): DoctorClient => {
@@ -370,13 +373,13 @@ function checkClients(
     }
     if (item.installed && item.plugin === 'disabled') {
       hasWarn = true;
-      const install = isClientName(item.name) && PLUGIN_INSTALL_CLIENTS.includes(item.name) ? ` or run \`wizard install --client ${item.name}\`` : '';
+      const install = isClientName(item.name) && PLUGIN_INSTALL_CLIENTS.includes(item.name) ? ` or run \`${prefix} install --client ${item.name}\`` : '';
       hints.push(`Enable the Straddle plugin in ${item.label}${install}.`);
     }
   }
 
   if (!installed.includes('antigravity') && detectAntigravityApp(env, platform).detected) {
-    hints.push('Google Antigravity app detected. Use `wizard integration --mode manual` to paste a handoff, or install Google Antigravity CLI (`agy`) to launch it from Wizard.');
+    hints.push(`Google Antigravity app detected. Use \`${prefix} integration --mode manual\` to paste a handoff, or install Google Antigravity CLI (\`agy\`) to launch it from Wizard.`);
   }
   if (installed.length === 0) {
     hasWarn = true;
@@ -391,11 +394,11 @@ function checkClients(
       else if (firstInstalled.name === 'omp') hints.push('Wizard loads both MCP servers for each OMP session with --plugin-dir.');
       else hints.push(
         isAgent
-          ? `Run \`wizard install --client ${firstInstalled.name}\` or \`wizard mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`
-          : `Run \`wizard mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`,
+          ? `Run \`${prefix} install --client ${firstInstalled.name}\` or \`${prefix} mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`
+          : `Run \`${prefix} mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`,
       );
     } else {
-      hints.push(`Run \`wizard mcp add --client <${MCP_CLIENT_NAMES.join('|')}>\` to register Straddle MCP.`);
+      hints.push(`Run \`${prefix} mcp add --client <${MCP_CLIENT_NAMES.join('|')}>\` to register Straddle MCP.`);
     }
   }
 
@@ -419,9 +422,10 @@ function worstStatus(statuses: readonly DoctorStatus[]): DoctorStatus {
 export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const nodeResult = checkNode(options.nodeVersion ?? process.versions.node);
-  const cliResult = checkCli(options.cli ?? bundledCli(), env);
-  const clientsResult = checkClients(env, platform);
+  const prefix = wizardCommandPrefix({ env });
+  const nodeResult = checkNode(options.nodeVersion ?? process.versions.node, prefix);
+  const cliResult = checkCli(options.cli ?? bundledCli(), env, prefix);
+  const clientsResult = checkClients(env, platform, prefix);
   const status = worstStatus([nodeResult.node.status, cliResult.cli.status, clientsResult.clients.status]);
   return {
     wizard: WIZARD_VERSION,

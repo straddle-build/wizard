@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
 import {
   API_MCP_URL, BINARY, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
-  PORTABLE_SKILLS_URL, SETUP_CATALOG, detectAntigravityApp, detectPickerAgents, displayCommand,
+  PORTABLE_SKILLS_URL, clientSetupCatalog, detectAntigravityApp, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, listAntigravityConversations, listOpenCodeSessions, updatePlan,
   applyFilePlan, codexMcpOff, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
   isClientName, isMcpClientName, isMcpOnlyClientName, launchCommand, manualHandoff, mcpAddPlan,
@@ -56,7 +56,20 @@ test('Manual handoffs name the selected project and preserve the program and con
     assert.match(steps[0]!, / Start it from a shell where you ran `export PATH='\/opt\/wizard cli\/vendor':\$PATH`, so the skills' `straddle` commands use the Wizard's Straddle CLI\.$/);
     const windows = manualHandoff({ client, skill: 'straddle-plan', repo: 'C:\\repo', context: CONTEXT, cliDir: "C:\\Users\\o'neil\\wizard\\vendor", platform: 'win32' });
     assert.ok(windows.steps[0]!.endsWith(" Start it from PowerShell where you ran `$env:Path = 'C:\\Users\\o''neil\\wizard\\vendor;' + $env:Path`, so the skills' `straddle` commands use the Wizard's Straddle CLI."), windows.steps[0]);
-    assert.match(steps.at(-1)!, /`wizard resume`/);
+    assert.match(steps.at(-1)!, /`straddle-wizard resume`/);
+  }
+});
+
+test('Manual handoffs use the launch command for plugin installation and returning to the project', () => {
+  for (const [env, prefix] of [
+    [{ STRADDLE_WIZARD_COMMAND: 'straddle wizard' }, 'straddle wizard'],
+    [{ npm_command: 'exec', npm_execpath: '/bin/npm' }, 'npx @straddlecom/wizard@latest'],
+  ] as const) {
+    const request = { client: 'claude', skill: 'straddle-plan', repo: '/repo', context: CONTEXT, cliDir: null, platform: 'linux', env } as const;
+    const { steps } = manualHandoff(request);
+    assert.ok(steps[0]!.includes(`\`${prefix} install --client claude\``));
+    assert.ok(steps.at(-1)!.includes(`\`${prefix} resume\``));
+    assert.ok(manualHandoff({ ...request, preview: true }).steps.at(-1)!.includes(`\`${prefix} --preview\``));
   }
 });
 
@@ -465,8 +478,10 @@ test('picker distinguishes an installed app from agy, and a broken CLI from an a
   assert.equal(result.antigravityApp.detected, false);
   assert.equal(result.agents.find(a => a.name === 'antigravity')?.status, 'needs-setup');
   assert.doesNotMatch(JSON.stringify(result), /ignore_this/);
-  assert.equal(SETUP_CATALOG.find(entry => entry.id === 'antigravity-app')?.supportedActions, 'Use existing session');
-  assert.ok(SETUP_CATALOG.find(entry => entry.id === 'other')?.installSteps.join(' ').includes(PORTABLE_SKILLS_URL));
+  const catalog = clientSetupCatalog({ STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  assert.ok(catalog.find(entry => entry.id === 'codex')?.installSteps.includes('Run `straddle wizard install --client codex`.'));
+  assert.equal(catalog.find(entry => entry.id === 'antigravity-app')?.supportedActions, 'Use existing session');
+  assert.ok(catalog.find(entry => entry.id === 'other')?.installSteps.join(' ').includes(PORTABLE_SKILLS_URL));
 });
 
 test('session-only agents give portable plugin instructions; Pi and OMP never change persistent MCP files', () => {

@@ -2,6 +2,7 @@ import { basename, extname } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
+import { wizardCommandPrefix } from './command.ts';
 import type { RepoFacts } from './discovery.ts';
 import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
@@ -207,8 +208,8 @@ export class Workspace extends Prompter {
     return action.index === 1;
   }
 
-  async browseSetup(detection: PickerDetection) {
-    const catalog = setupCatalog(detection);
+  async browseSetup(detection: PickerDetection, env: NodeJS.ProcessEnv) {
+    const catalog = setupCatalog(detection, env);
     const page = this.page({ ...catalog, kind: 'menu', notice: 'Read only. Nothing will be installed or changed.' });
     for (; ;) {
       const action = await this.show(page);
@@ -279,7 +280,7 @@ export class Workspace extends Prompter {
       client: opts.client ?? saved?.client ?? (saved?.mode === 'manual' && opts.mode !== 'auto' ? 'existing' : undefined),
       mode: opts.mode ?? saved?.mode ?? undefined,
     });
-    const status = saved && savedStatus(saved);
+    const status = saved && savedStatus(saved, opts.env);
     const env = sandboxEnv(opts.env);
     let connection: Connection | undefined;
     let changeConnection = true;
@@ -335,7 +336,7 @@ export class Workspace extends Prompter {
           else {
             const choice = clientPicker!.items[action.index]!.value;
             if (choice === 'catalog') {
-              await this.browseSetup(detection!);
+              await this.browseSetup(detection!, opts.env);
               // The developer may install an agent while browsing, so the picker detects again.
               detection = undefined;
             } else draft.chooseAgent(choice);
@@ -432,7 +433,7 @@ export class Workspace extends Prompter {
     }
   }
 
-  async result(code: number) {
+  async result(code: number, env: NodeJS.ProcessEnv = process.env) {
     if (this.printOnExit) {
       this.release();
       process.stdout.write(`\n${this.printOnExit}\n`);
@@ -457,9 +458,9 @@ export class Workspace extends Prompter {
       }
       const changed = saved.sessions.at(-1)?.changedFiles;
       if (!blocked) lines.push(clean(saved.stateReason));
-      lines.push(savedStatus(saved).progress,
+      lines.push(savedStatus(saved, env).progress,
         ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
-        ...(retry || saved.state === 'completed' ? [] : ['Run wizard to continue from the saved files.']));
+        ...(retry || saved.state === 'completed' ? [] : [`Run ${wizardCommandPrefix({ env })} to continue from the saved files.`]));
     }
     const items = [{ label: 'Exit to terminal' }];
     const hasReport = lines.length > 0 && report.length > 0;
@@ -489,7 +490,7 @@ export async function preview(opts: JourneyOptions, workspace: Workspace): Promi
     if (code === 130 && !workspace.checked) return code;
     const interrupt = () => { workspace.release(); process.exit(code); };
     process.prependOnceListener('SIGINT', interrupt);
-    reopen = await workspace.result(code);
+    reopen = await workspace.result(code, opts.env);
     process.off('SIGINT', interrupt);
     if (!reopen) return code;
   }

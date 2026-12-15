@@ -12,11 +12,11 @@ Use Node.js 22.18 or later, which includes npm and npx. Check the available comm
 npx @straddlecom/wizard@latest --help
 ```
 
-The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. To install the `wizard` command globally:
+The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. For npm release `0.2.1`, use npx. Releases after `0.2.1` provide the global `straddle-wizard` command:
 
 ```sh
 npm install -g @straddlecom/wizard
-wizard --version
+straddle-wizard --version
 ```
 
 Wizard includes the Straddle CLI on supported macOS, Linux, and Windows systems through npm's optional platform packages. Keep optional dependencies enabled. See [CLI installation and recovery](docs/usage.md#use-the-bundled-cli) if Wizard reports a missing binary.
@@ -79,12 +79,14 @@ Your agent uses its configured permissions. Wizard asks before running plugin or
 
 ## Resume work
 
-Check the saved run or continue from its first unfinished step:
+From the same project directory, check the saved run or continue from its first unfinished step:
 
 ```sh
 npx @straddlecom/wizard@latest status
 npx @straddlecom/wizard@latest resume
 ```
+
+In this checkout, follow-up commands match how you launched Wizard. For example, a global install suggests `straddle-wizard resume`. Wizard also recognizes `npx @straddlecom/wizard@latest`, `pnpm dlx @straddlecom/wizard@latest`, `bunx @straddlecom/wizard@latest`, and [wrappers configured as `straddle wizard`](docs/usage.md#use-the-same-command-to-continue).
 
 In Auto, Wizard reopens the previous session when its session ID is available. In Manual, it prints the next message to paste. The plan and report files determine where work resumes. Editing an approved plan requires approval again and makes reports for the earlier plan out of date.
 
@@ -98,32 +100,32 @@ See [Resume and inspect a run](docs/usage.md#resume-and-inspect-a-run) for compl
 
 ## Run one task
 
-Not sure which command to use? In a [source build](docs/usage.md#develop-and-test-wizard), try `node dist/cli.js which "investigate failed payments"`. It suggests `wizard playbook returns` without running it. [Search by task](docs/usage.md#find-an-action-by-task) to compare what each command does and which approvals it needs.
+Not sure which command to use? In a [source build](docs/usage.md#develop-and-test-wizard), try `node dist/cli.js which "investigate failed payments"`. It suggests `straddle-wizard playbook returns` without running it. [Search by task](docs/usage.md#find-an-action-by-task) to compare what each command does and which approvals it needs.
 
 Use a focused command when you already know the next step.
 
 | Task | Command |
 | --- | --- |
-| Check project setup | `wizard setup` |
-| Choose an integration approach | `wizard get-started` |
-| Write an integration plan | `wizard plan` |
-| Add Straddle beside another provider | `wizard migrate` |
-| Implement the approved plan | `wizard integrate` |
-| Test the integration in sandbox | `wizard test` |
-| Review production readiness | `wizard go-live` |
-| Review an existing integration | `wizard audit` (or `wizard audit <area>` for plugin-declared audit areas) |
-| Add a capability to an existing integration | `wizard add [capability]` (`charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, `returns`) |
-| Check SDK and changelog gaps | `wizard upgrade` (or `wizard upgrade --json` for read-only JSON output) |
+| Check project setup | `straddle-wizard setup` |
+| Choose an integration approach | `straddle-wizard get-started` |
+| Write an integration plan | `straddle-wizard plan` |
+| Add Straddle beside another provider | `straddle-wizard migrate` |
+| Implement the approved plan | `straddle-wizard integrate` |
+| Test the integration in sandbox | `straddle-wizard test` |
+| Review production readiness | `straddle-wizard go-live` |
+| Review an existing integration | `straddle-wizard audit` (or `straddle-wizard audit <area>` for plugin-declared audit areas) |
+| Add a capability to an existing integration | `straddle-wizard add [capability]` (`charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, `returns`) |
+| Check SDK and changelog gaps | `straddle-wizard upgrade` (or `straddle-wizard upgrade --json` for read-only JSON output) |
 
-The table assumes a global installation. With npx, replace `wizard` with `npx @straddlecom/wizard@latest`. For example:
+The table assumes a global installation. With npx, replace `straddle-wizard` with `npx @straddlecom/wizard@latest`. For example:
 
 ```sh
 npx @straddlecom/wizard@latest plan
 ```
 
-Use `wizard skill list` (or `wizard skill list --json`) to inspect every skill in the resolved bundle, and `wizard skill <name>` to launch any published skill directly (for example `wizard skill straddle-setup` or `wizard skill straddle-payment-review`; `wizard skill run <name>` remains supported as an alias). The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
+Use `straddle-wizard skill list` (or `straddle-wizard skill list --json`) to inspect every skill in the resolved bundle, and `straddle-wizard skill <name>` to launch any published skill directly (for example `straddle-wizard skill straddle-setup` or `straddle-wizard skill straddle-payment-review`; `straddle-wizard skill run <name>` remains supported as an alias). The [usage guide](docs/usage.md) covers command options, plugin updates, MCP configuration, and local bundle testing.
 
-To check local setup health without starting a coding agent, run `wizard doctor` (or `wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`). To compare an existing integration's installed SDK and usage against the latest Straddle SDK releases and changelog, run `wizard upgrade` (or `wizard upgrade --json`).
+To check local setup health without starting a coding agent, run `straddle-wizard doctor` (or `straddle-wizard doctor --json`). To verify read-only hosted Sandbox MCP connectivity without modifying repository files, run `straddle-wizard mcp tutorial` (or `straddle-wizard mcp tutorial --json`). To compare an existing integration's installed SDK and usage against the latest Straddle SDK releases and changelog, run `straddle-wizard upgrade` (or `straddle-wizard upgrade --json`).
 
 ## Ask a Straddle question
 

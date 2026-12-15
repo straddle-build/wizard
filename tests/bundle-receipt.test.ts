@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, cpSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { loadLocalBundle, matchesBundle, type Bundle } from '../src/bundle.ts';
+import { loadCachedRelease, loadLocalBundle, matchesBundle, type Bundle } from '../src/bundle.ts';
 import { MAX_PROVIDER_FILES, discover } from '../src/discovery.ts';
 import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir, writeFiles } from './helpers.ts';
@@ -18,6 +18,16 @@ function copyOf(filter = (src: string) => !src.includes('/.git') && !src.include
   cpSync(SKILLS_SOURCE, copy, { recursive: true, filter });
   return copy;
 }
+
+test('a missing release recommends installation through the launch command', () => {
+  const env = { XDG_CACHE_HOME: tempDir('empty-cache') };
+  const missing = loadCachedRelease(env);
+  assert.equal(missing.ok, false);
+  assert.match(missing.reason, /`straddle-wizard` or `straddle-wizard install`/);
+  const wrapped = loadCachedRelease({ ...env, STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  assert.equal(wrapped.ok, false);
+  assert.match(wrapped.reason, /`straddle wizard` or `straddle wizard install`/);
+});
 
 test('reads a local skills checkout as a local bundle with its plugin and skill versions', () => {
   const bundle = localBundle();

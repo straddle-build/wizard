@@ -9,6 +9,7 @@ import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import stripAnsi from 'strip-ansi';
 import { matchesBundle, type Bundle } from './bundle.ts';
+import { wizardCmd, wizardCommandPrefix } from './command.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
@@ -493,6 +494,7 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
   // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
   const installPath = text(field(entry, 'installPath')) ?? null;
   const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, installPath], bundle);
+  const prefix = wizardCommandPrefix({ env });
   return {
     name: 'claude',
     label: CLIENT_LABEL.claude,
@@ -507,8 +509,8 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
         ? apiAuthDescription(field(field(entry, 'mcpServers'), 'straddle-api'))
         : pluginApiAuth(text(field(entry, 'readFromFolder')) ?? installPath ?? marketplacePath, 'claude')}`
       : plugin.state === 'disabled'
-        ? 'Straddle plugin is installed but disabled (enable it, or run `wizard install --client claude` or `wizard mcp add --client claude`)'
-        : 'not declared (install the plugin, or `wizard mcp add --client claude`)',
+        ? `Straddle plugin is installed but disabled (enable it, or run \`${prefix} install --client claude\` or \`${prefix} mcp add --client claude\`)`
+        : `not declared (install the plugin, or \`${prefix} mcp add --client claude\`)`,
   };
 }
 
@@ -794,7 +796,7 @@ export function sessionPluginPlan(name: ClientName): ConfigPlan | null {
   return { kind: 'manual', steps: [SESSION_SETUP[name], `For other sessions, install or remove the portable Straddle skills yourself. See ${PORTABLE_SKILLS_URL}.`] };
 }
 
-export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
+export function installPlan(state: ClientState, bundle: Bundle, env?: NodeJS.ProcessEnv): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: [...CURSOR_PLUGIN_STEPS] };
   const manual = sessionPluginPlan(state.name);
   if (manual) return manual;
@@ -806,7 +808,7 @@ export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
   }
   // A "straddle" marketplace registered from another place is the developer's; the Wizard never replaces it.
   if (state.marketplacePath && !samePath(state.marketplacePath, bundle.path)) {
-    return { kind: 'manual', steps: [`${state.label} already has a marketplace named "straddle" at ${state.marketplacePath}, not the verified ${bundle.path}. I won't replace it. If it's stale, remove it with \`${state.name} plugin marketplace remove straddle\`, then run \`wizard install\` again.`] };
+    return { kind: 'manual', steps: [`${state.label} already has a marketplace named "straddle" at ${state.marketplacePath}, not the verified ${bundle.path}. I won't replace it. If it's stale, remove it with \`${state.name} plugin marketplace remove straddle\`, then run \`${wizardCmd('install', { env })}\` again.`] };
   }
   const commands: Command[] = [];
   if (!state.marketplacePath) commands.push({ bin: state.name, args: ['plugin', 'marketplace', 'add', bundle.path] });
@@ -823,9 +825,9 @@ export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
 }
 
 // Claude Code keeps an installed same-version copy as it is, so its update reinstalls; `codex plugin add` copies again.
-export function updatePlan(state: ClientState, bundle: Bundle): ConfigPlan {
+export function updatePlan(state: ClientState, bundle: Bundle, env?: NodeJS.ProcessEnv): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Update the "straddle" plugin from its team marketplace in Cursor.'] };
-  const install = installPlan(state, bundle);
+  const install = installPlan(state, bundle, env);
   if (install.kind !== 'commands' || state.name === 'antigravity') return install;
   if (state.name === 'codex') return { ...install, note: `Adding the plugin again copies the verified ${bundle.path} into Codex's plugin cache. ${install.note}` };
   return {
@@ -835,7 +837,7 @@ export function updatePlan(state: ClientState, bundle: Bundle): ConfigPlan {
   };
 }
 
-export function removePlan(state: ClientState, bundle: Bundle | null = null): ConfigPlan {
+export function removePlan(state: ClientState, bundle: Bundle | null = null, env?: NodeJS.ProcessEnv): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Uninstall the "straddle" plugin in Cursor and remove its team marketplace if you added it only for Straddle.'] };
   const manual = sessionPluginPlan(state.name);
   if (manual) return manual;
@@ -851,7 +853,8 @@ export function removePlan(state: ClientState, bundle: Bundle | null = null): Co
   const marketplaceCmd: Command = client === 'claude'
     ? { bin: 'claude', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not found/i }
     : { bin: 'codex', args: ['plugin', 'marketplace', 'remove', 'straddle'], already: /not (found|configured)|No marketplace/i };
-  const removeNote = 'Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with `wizard mcp add` stay until `wizard mcp remove`.';
+  const prefix = wizardCommandPrefix({ env });
+  const removeNote = `Only the Straddle plugin and its "straddle" marketplace are removed. Client-level MCP servers added with \`${prefix} mcp add\` stay until \`${prefix} mcp remove\`.`;
 
   if (state.marketplace.state === 'unverified') {
     return {
@@ -1210,10 +1213,10 @@ function sessionMcpPlan(name: 'pi' | 'omp'): ConfigPlan {
   };
 }
 
-function antigravityMcpAddPlan(state: ClientState): ConfigPlan {
+function antigravityMcpAddPlan(state: ClientState, env?: NodeJS.ProcessEnv): ConfigPlan {
   // An older plugin copy may declare servers agy can't load, so only a copy that matches the bundle makes registration redundant.
   if (state.plugin.verified) return { kind: 'nothing', note: 'The Straddle plugin already declares both MCP servers in Google Antigravity CLI.' };
-  if (state.mcpServers.state !== 'known') return { kind: 'manual', steps: ['Check `agy mcp list` before adding servers. I could not verify the current entries.'] };
+  if (state.mcpServers.state !== 'known') return { kind: 'manual', steps: [`I could not verify the current entries. Check \`agy mcp list\` before retrying \`${wizardCmd('mcp add --client antigravity', { env })}\`.`] };
   const { servers } = state.mcpServers;
   const foreign = STRADDLE_MCP_NAMES.filter(name => servers[name].state === 'foreign');
   if (foreign.length) return { kind: 'manual', steps: [`Check ${foreign.join(' and ')} in \`agy mcp list\`. I won't overwrite unverified entries.`] };
@@ -1223,10 +1226,10 @@ function antigravityMcpAddPlan(state: ClientState): ConfigPlan {
     : { kind: 'nothing', note: 'Google Antigravity CLI already has both Straddle servers.' };
 }
 
-export function mcpAddPlan(state: McpClientState): McpConfigPlan {
+export function mcpAddPlan(state: McpClientState, env?: NodeJS.ProcessEnv): McpConfigPlan {
   if (isExtraMcpClientState(state) || state.name === 'opencode') return fileMcpAddPlan(state);
   if (state.name === 'pi' || state.name === 'omp') return sessionMcpPlan(state.name);
-  if (state.name === 'antigravity') return antigravityMcpAddPlan(state);
+  if (state.name === 'antigravity') return antigravityMcpAddPlan(state, env);
   if (state.name === 'cursor') {
     return {
       kind: 'manual',
@@ -1267,11 +1270,11 @@ function foreignMcpLine(client: 'claude' | 'codex' | 'antigravity', name: Stradd
   return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). I left it untouched; remove it manually with \`${displayCommand(mcpRemoveCommand(client, name))}\` if desired.`;
 }
 
-export function mcpRemovePlan(state: McpClientState): McpConfigPlan {
+export function mcpRemovePlan(state: McpClientState, env?: NodeJS.ProcessEnv): McpConfigPlan {
   if (isExtraMcpClientState(state) || state.name === 'opencode') return fileMcpRemovePlan(state);
   if (state.name === 'pi' || state.name === 'omp') return sessionMcpPlan(state.name);
   if (state.name === 'antigravity' && state.plugin.verified) {
-    return { kind: 'nothing', note: 'The Straddle plugin manages these servers. Use `wizard remove --client antigravity` to remove the plugin.' };
+    return { kind: 'nothing', note: `The Straddle plugin manages these servers. Use \`${wizardCommandPrefix({ env })} remove --client antigravity\` to remove the plugin.` };
   }
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Remove straddle-api and straddle-docs in Cursor (Settings > MCP) or from ~/.cursor/mcp.json.'] };
   const client = state.name;
@@ -1302,7 +1305,7 @@ export function mcpRemovePlan(state: McpClientState): McpConfigPlan {
     };
   }
   const baseNote = client === 'claude'
-    ? 'Removes only the client-level Straddle servers. Servers the Straddle plugin declares go with `wizard remove`.'
+    ? `Removes only the client-level Straddle servers. Servers the Straddle plugin declares go with \`${wizardCommandPrefix({ env })} remove\`.`
     : 'Removes only the client-level Straddle servers.';
   const preservedNote = foreign.map(({ name, url }) => foreignMcpLine(client, name, url)).join(' ');
   return {
@@ -1559,11 +1562,12 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 // `cliDir`: the bundled Straddle CLI's directory, which the developer puts first on PATH themselves, since I start nothing.
 // `sandbox`: the session relies on a Sandbox selection made in Wizard. The skills count only an explicit selection in
 // the agent's own environment, and Wizard's process environment never reaches a session it doesn't start.
-export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean; sandbox?: boolean }): Handoff {
+export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean; sandbox?: boolean; env?: NodeJS.ProcessEnv }): Handoff {
+  const prefix = wizardCommandPrefix({ env: req.env });
   const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
   const install = req.client === 'cursor' ? `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the Straddle plugin.`
-    : req.client === 'claude' || req.client === 'codex' ? `Install the Straddle plugin with \`wizard install --client ${req.client}\` if needed.`
-      : req.client === 'antigravity' ? `Use \`wizard install --client antigravity\` for \`agy\`. For the desktop app, use the portable skills from ${PORTABLE_SKILLS_URL}.`
+    : req.client === 'claude' || req.client === 'codex' ? `Install the Straddle plugin with \`${prefix} install --client ${req.client}\` if needed.`
+      : req.client === 'antigravity' ? `Use \`${prefix} install --client antigravity\` for \`agy\`. For the desktop app, use the portable skills from ${PORTABLE_SKILLS_URL}.`
         : `If needed, install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`;
   const shell = req.platform === 'win32' ? 'PowerShell' : 'a shell';
   const path = req.cliDir ? ` Start it from ${shell} where you ran \`${prependPath(req.cliDir, req.platform)}\`, so the skills' \`straddle\` commands use the Wizard's Straddle CLI.` : '';
@@ -1576,8 +1580,8 @@ export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'conte
       'Review the visual plan in `straddle-plan-visual.html`. Approve or deny the plan, changes and each Sandbox write in your agent. Copying this message never completes a step or counts as approval.',
       'Companion does not start automatically. Returning to Wizard is optional.',
       req.preview
-        ? 'To check progress, choose “I’m back: read the files”. If you printed this handoff, run `wizard --preview` in the same project and resume the saved run.'
-        : 'To check progress, run `wizard resume` in the same project. Wizard reads the files the skills wrote.',
+        ? `To check progress, choose “I’m back: read the files”. If you printed this handoff, run \`${prefix} --preview\` in the same project and resume the saved run.`
+        : `To check progress, run \`${prefix} resume\` in the same project. Wizard reads the files the skills wrote.`,
     ],
   };
 }
@@ -1644,7 +1648,7 @@ export async function detectPickerAgents(
     if (!setupReason && list) {
       const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
       const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);
-      if (bundle ? !plugin.verified : plugin.state !== 'installed') setupReason = `Install the Straddle plugin with wizard install --client ${name}`;
+      if (bundle ? !plugin.verified : plugin.state !== 'installed') setupReason = `Install the Straddle plugin with ${wizardCmd('install', { env })} --client ${name}`;
     }
     return {
       name, label: CLIENT_LABEL[name], version, loggedIn, setupReason,
@@ -1674,30 +1678,33 @@ const CLI_SETUP: Record<ClientName, string> = {
   antigravity: 'Install Google Antigravity CLI (`agy`) from https://antigravity.google/. The desktop app is separate.',
 };
 
-export const SETUP_CATALOG: readonly SetupCatalogEntry[] = [
-  ...CLIENT_NAMES.map((id): SetupCatalogEntry => ({
-    id, label: CLIENT_LABEL[id], kind: 'cli', supportedActions: LAUNCH_ACTIONS,
-    summary: id === 'opencode' || id === 'pi' || id === 'omp' ? SESSION_SETUP[id]
-      : PLUGIN_LOAD_MODE[id] === 'installed' ? 'Wizard checks the installed Straddle plugin before launching.'
-        : 'Wizard loads the Straddle plugin for this session only.',
-    installSteps: [
-      CLI_SETUP[id], `Sign in using ${LOGIN_COMMAND[id]}.`,
-      ...(PLUGIN_LOAD_MODE[id] === 'installed' ? [`Run \`wizard install --client ${id}\`.`] : []),
-    ],
-    notes: [EVENT_SURFACE_NOTE[id], ...(id === 'cursor' ? [CURSOR_PLUGIN_STEPS[1]!] : [])],
-  })),
-  {
-    id: 'antigravity-app', label: 'Google Antigravity app', kind: 'app',
-    summary: 'The desktop app is separate from Google Antigravity CLI (`agy`).',
-    supportedActions: 'Use existing session',
-    installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in the app and paste the handoff.'],
-    notes: ['Wizard cannot launch the desktop app. Install `agy` to launch from Wizard.'],
-  },
-  {
-    id: 'other', label: 'Any other coding agent', kind: 'portable',
-    summary: 'Use an existing session with an agent that can read portable skills and work in your project.',
-    supportedActions: 'Use existing session',
-    installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in your agent and paste the handoff.'],
-    notes: ['Wizard starts no process and sends nothing automatically.'],
-  },
-];
+export function clientSetupCatalog(env?: NodeJS.ProcessEnv): readonly SetupCatalogEntry[] {
+  const install = wizardCmd('install', { env });
+  return [
+    ...CLIENT_NAMES.map((id): SetupCatalogEntry => ({
+      id, label: CLIENT_LABEL[id], kind: 'cli', supportedActions: LAUNCH_ACTIONS,
+      summary: id === 'opencode' || id === 'pi' || id === 'omp' ? SESSION_SETUP[id]
+        : PLUGIN_LOAD_MODE[id] === 'installed' ? 'Wizard checks the installed Straddle plugin before launching.'
+          : 'Wizard loads the Straddle plugin for this session only.',
+      installSteps: [
+        CLI_SETUP[id], `Sign in using ${LOGIN_COMMAND[id]}.`,
+        ...(PLUGIN_LOAD_MODE[id] === 'installed' ? [`Run \`${install} --client ${id}\`.`] : []),
+      ],
+      notes: [EVENT_SURFACE_NOTE[id], ...(id === 'cursor' ? [CURSOR_PLUGIN_STEPS[1]!] : [])],
+    })),
+    {
+      id: 'antigravity-app', label: 'Google Antigravity app', kind: 'app',
+      summary: 'The desktop app is separate from Google Antigravity CLI (`agy`).',
+      supportedActions: 'Use existing session',
+      installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in the app and paste the handoff.'],
+      notes: ['Wizard cannot launch the desktop app. Install `agy` to launch from Wizard.'],
+    },
+    {
+      id: 'other', label: 'Any other coding agent', kind: 'portable',
+      summary: 'Use an existing session with an agent that can read portable skills and work in your project.',
+      supportedActions: 'Use existing session',
+      installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in your agent and paste the handoff.'],
+      notes: ['Wizard starts no process and sends nothing automatically.'],
+    },
+  ];
+}

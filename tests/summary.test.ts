@@ -266,6 +266,13 @@ test('completed run with Go Live skipped marks Go Live skipped and never claims 
   assert.deepEqual(built.summary.sandboxIds.synthetic, ['straddle-test-evidence.md']);
   assert.match(built.summary.markdown, /Status: Complete \(Go Live skipped\)/);
   assert.match(built.summary.markdown, /offline synthetic upstream/);
+  assert.match(built.summary.markdown, /`straddle-wizard go-live`/);
+
+  const wrapped = generatePrSummary(repo, [], { STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  assert.equal(wrapped.ok, true);
+  assert.equal(wrapped.summary.goLive.state, 'skipped');
+  assert.match(wrapped.summary.goLive.detail, /`straddle wizard go-live`/);
+  assert.match(readFileSync(join(repo, PR_SUMMARY_FILE), 'utf8'), /`straddle wizard go-live`/);
 });
 
 test('incomplete run with edited-after-approval plan, Go Live gaps, and missing review lists passed vs open honestly', () => {
@@ -363,6 +370,7 @@ test('empty repo with neither receipt nor contract files fails cleanly', () => {
   const built = buildPrSummary(repo);
   assert.equal(built.ok, false);
   assert.match(built.reason, /No Straddle receipt or contract files found/);
+  assert.match(built.reason, /Run `straddle-wizard` first/);
 });
 
 test('hostile redaction suite strips all secret, PII, paykey, path, and ANSI canaries from markdown, JSON, and written file', () => {
@@ -526,13 +534,19 @@ test('writePrSummary refuses symlinks, directories, FIFOs, and --exclude matches
 
 test('wizard summary CLI prints redacted markdown, supports --dir/--exclude/--json, and exits 1 when missing or blocked', async () => {
   const emptyRepo = nextRepo();
-  const missing = await runWizard(['summary', '--dir', emptyRepo], { cwd: tempDir('summary-cwd') });
+  const env = { STRADDLE_WIZARD_COMMAND: 'wizard; echo injected' };
+  const missing = await runWizard(['summary', '--dir', emptyRepo], { cwd: tempDir('summary-cwd'), env });
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /No Straddle receipt or contract files found/);
+  assert.match(missing.stderr, /Run `straddle-wizard` first/);
+  assert.doesNotMatch(missing.stderr, /injected/);
 
-  const missingJson = await runWizard(['summary', '--dir', emptyRepo, '--json'], { cwd: tempDir('summary-cwd-json') });
+  const missingJson = await runWizard(['summary', '--dir', emptyRepo, '--json'], { cwd: tempDir('summary-cwd-json'), env });
   assert.equal(missingJson.code, 1);
-  assert.equal(JSON.parse(missingJson.stdout).ok, false);
+  const missingResult = JSON.parse(missingJson.stdout);
+  assert.equal(missingResult.ok, false);
+  assert.match(missingResult.error, /Run `straddle-wizard` first/);
+  assert.doesNotMatch(missingJson.stdout, /injected/);
 
   const repo = nextRepo();
   const plan = makePlan();
@@ -608,7 +622,7 @@ test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and
     input: ['1', '1', '1', '1', '1', '1'],
   });
   assert.equal(setupRun.code, 0, setupRun.stdout + setupRun.stderr);
-  assert.match(setupRun.stdout, /PR summary\s+straddle-pr-summary\.md \(run `wizard summary` to regenerate\)/);
+  assert.match(setupRun.stdout, /PR summary\s+straddle-pr-summary\.md \(run `straddle-wizard summary` to regenerate\)/);
   assert.equal(existsSync(join(setupRepo, PR_SUMMARY_FILE)), true);
   assert.match(readFileSync(join(setupRepo, PR_SUMMARY_FILE), 'utf8'), /# Straddle PR & Compliance Summary/);
 

@@ -354,13 +354,30 @@ test('doctor distinguishes the Antigravity desktop app and gives setup advice fo
   const app = runDoctor({ cli, env });
   assert.deepEqual(app.clients.installed, []);
   assert.match(app.hints.join('\n'), /Google Antigravity app detected.*--mode manual.*`agy`/);
-  for (const [name, hint] of [['pi', /no native MCP/], ['omp', /--plugin-dir/], ['opencode', /wizard mcp add --client opencode/]] as const) {
+  for (const [name, hint] of [['pi', /no native MCP/], ['omp', /--plugin-dir/], ['opencode', /`straddle-wizard mcp add --client opencode`/]] as const) {
     const bin = tempDir('doctor-agent');
     writeFileSync(join(bin, name), '#!/bin/sh\n[ "$1" = --version ] && echo 1.2.3\n', { mode: 0o755 });
     const report = runDoctor({ cli, env: isolatedEnv({ PATH: bin }) });
     assert.deepEqual(report.clients.installed, [name]);
     assert.match(report.hints.join('\n'), hint);
     assert.doesNotMatch(report.hints.join('\n'), /wizard install --client/);
+  }
+});
+
+test('doctor uses the same safe launch command for Node and client remediation', () => {
+  const cli = writeStubCliJson({ version: '1.2.0' });
+  for (const [command, prefix] of [
+    ['straddle wizard', 'straddle wizard'],
+    ['wizard; echo injected', 'straddle-wizard'],
+  ]) {
+    const env = isolatedEnv({ STRADDLE_WIZARD_COMMAND: command });
+    for (const json of [true, false]) {
+      const out = captureStream();
+      assert.equal(runDoctorCommand({ env, nodeVersion: '20.0.0', cli, json, stdout: out.stream }), 1);
+      assert.ok(out.text().includes(`\`${prefix} doctor\``), out.text());
+      assert.ok(out.text().includes(`\`${prefix} mcp add --client`), out.text());
+      assert.doesNotMatch(out.text(), /injected/);
+    }
   }
 });
 
@@ -385,7 +402,7 @@ test('client installation vs MCP registration stay distinct across installed-unr
   assert.equal(installedOnly.clients.status, 'warn');
   assert.deepEqual(installedOnly.clients.installed, ['claude']);
   assert.deepEqual(installedOnly.clients.mcpRegistered, []);
-  assert.ok(installedOnly.hints.some((hint) => hint.includes('wizard install --client claude')));
+  assert.ok(installedOnly.hints.some((hint) => hint.includes('`straddle-wizard install --client claude`')));
 
   const vscodeUserData = tempDir('vscode-user-data');
   writeFiles(vscodeUserData, {

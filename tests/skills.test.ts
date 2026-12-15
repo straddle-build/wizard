@@ -79,7 +79,7 @@ test('bundleSkillCatalog and resolveBundleSkill expose every published bundle sk
   const byName = new Map(catalog.map((entry) => [entry.name, entry]));
   for (const name of ['straddle-plan', 'straddle-best-practices', 'straddle-payment-review', 'straddle-webhooks']) {
     assert.equal(byName.get(name)?.runnable, true, name);
-    assert.equal(byName.get(name)?.command, `wizard skill ${name}`, name);
+    assert.equal(byName.get(name)?.command, `straddle-wizard skill ${name}`, name);
     assert.deepEqual(resolveBundleSkill(loaded.bundle, name), { ok: true, skill: name });
   }
   assert.equal(byName.get('straddle-webhooks')?.summary, 'Verify webhook signing and retry handling.');
@@ -94,11 +94,13 @@ test('bundleSkillCatalog and resolveBundleSkill expose every published bundle sk
     const formatted = formatSkillError(unknown, loaded.bundle);
     assert.match(formatted, /Available skills in the local bundle/);
     assert.match(formatted, /straddle-webhooks/);
+    assert.match(formatted, /`straddle-wizard skill list`/);
+    assert.match(formatSkillError(unknown, loaded.bundle, { STRADDLE_WIZARD_COMMAND: 'straddle wizard' }), /`straddle wizard skill list`/);
   }
 
   const plain = formatSkillList(loaded.bundle, catalog);
-  assert.match(plain, /straddle-webhooks\s+0\.2\.0\s+wizard skill straddle-webhooks/);
-  assert.match(plain, /straddle-best-practices\s+0\.1\.0\s+wizard skill straddle-best-practices/);
+  assert.match(plain, /straddle-webhooks\s+0\.2\.0\s+straddle-wizard skill straddle-webhooks/);
+  assert.match(plain, /straddle-best-practices\s+0\.1\.0\s+straddle-wizard skill straddle-best-practices/);
   assert.match(plain, /Verify webhook signing and retry handling\./);
 });
 
@@ -184,20 +186,23 @@ test('the catalog gives runnable commands for skills named list and run', async 
   }
 });
 
-test('CLI: wizard skill list prints all bundle skill names and one-line descriptions in plain and JSON modes', async () => {
+test('CLI: skill list prints runnable commands and one-line descriptions in plain and JSON modes', async () => {
   const bundleDir = bundleWithExtraSkill('straddle-webhooks', 'Configure and verify Straddle webhooks. Second sentence omitted from one-line summary.');
   const repo = nextRepo();
 
   const plain = await runWizard(['skill', 'list'], { cwd: repo, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
   assert.equal(plain.code, 0, plain.stdout + plain.stderr);
   assert.match(plain.stdout, /Skills in the local bundle /);
-  assert.match(plain.stdout, /straddle-payment-review\s+0\.1\.0\s+wizard skill straddle-payment-review/);
-  assert.match(plain.stdout, /straddle-best-practices\s+0\.1\.0\s+wizard skill straddle-best-practices/);
-  assert.match(plain.stdout, /straddle-webhooks\s+0\.2\.0\s+wizard skill straddle-webhooks/);
+  assert.match(plain.stdout, /straddle-payment-review\s+0\.1\.0\s+straddle-wizard skill straddle-payment-review/);
+  assert.match(plain.stdout, /straddle-best-practices\s+0\.1\.0\s+straddle-wizard skill straddle-best-practices/);
+  assert.match(plain.stdout, /straddle-webhooks\s+0\.2\.0\s+straddle-wizard skill straddle-webhooks/);
   assert.match(plain.stdout, /Configure and verify Straddle webhooks\./);
   assert.doesNotMatch(plain.stdout, /Second sentence omitted from one-line summary/);
 
-  const json = await runWizard(['skill', 'list', '--json'], { cwd: repo, env: { STRADDLE_WIZARD_BUNDLE: bundleDir } });
+  const json = await runWizard(['skill', 'list', '--json'], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: bundleDir, STRADDLE_WIZARD_COMMAND: 'straddle wizard' },
+  });
   assert.equal(json.code, 0, json.stdout + json.stderr);
   const parsed = JSON.parse(json.stdout) as {
     bundle: string;
@@ -209,7 +214,7 @@ test('CLI: wizard skill list prints all bundle skill names and one-line descript
     name: 'straddle-webhooks',
     version: '0.2.0',
     runnable: true,
-    command: 'wizard skill straddle-webhooks',
+    command: 'straddle wizard skill straddle-webhooks',
     summary: 'Configure and verify Straddle webhooks.',
     description: 'Configure and verify Straddle webhooks. Second sentence omitted from one-line summary.',
   });
@@ -253,7 +258,7 @@ test('CLI: unknown skill and bare skill exit non-zero and list available names w
 
   const bare = await runWizard(['skill'], { cwd: repo, claude, env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE } });
   assert.equal(bare.code, 2);
-  assert.match(bare.stderr, /wizard skill <name>/);
+  assert.match(bare.stderr, /straddle-wizard skill <name>/);
 
   assert.deepEqual(claude.calls(), []);
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);

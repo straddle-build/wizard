@@ -2,13 +2,26 @@
 
 Configure an agent, manage the Straddle plugin, and continue an integration from its saved plans and reports. For installation and a first run, start with the [README](../README.md).
 
-Examples use the global `wizard` command. With npx, replace it with `npx @straddlecom/wizard@latest`. The installed-package instructions apply to npm release `0.2.1`.
+Examples use the global `straddle-wizard` command from this checkout. For npm release `0.2.1`, use `npx @straddlecom/wizard@latest` instead. Features marked **source build** require a [source checkout](#develop-and-test-wizard).
+
+## Use the same command to continue
+
+In this checkout, help, handoffs, and prompts use your launch command. To continue in the same project directory, use the command for your installation:
+
+| Launch command | Resume command |
+| --- | --- |
+| `straddle-wizard` | `straddle-wizard resume` |
+| `npx @straddlecom/wizard@latest` | `npx @straddlecom/wizard@latest resume` |
+| `pnpm dlx @straddlecom/wizard@latest` | `pnpm dlx @straddlecom/wizard@latest resume` |
+| `bunx @straddlecom/wizard@latest` | `bunx @straddlecom/wizard@latest resume` |
+
+If you maintain a wrapper such as `straddle wizard`, set `STRADDLE_WIZARD_COMMAND` to `straddle wizard` when you launch Wizard. Wizard then uses that prefix in hints and in the `argv` arguments it gives agents. It doesn't install a wrapper or change how Wizard finds saved work.
 
 ## Use the interactive workspace
 
-The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `wizard` in these examples.
+The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `straddle-wizard` in these examples.
 
-Run `wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
+Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
 
 Type a question and press Enter. Choose Claude Code or Codex to answer from public docs. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows guide links and keeps your question in the field. Esc clears a draft before it exits Home.
 
@@ -16,7 +29,7 @@ Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to co
 
 Press Down or Enter with an empty question to browse tasks:
 
-- **Build an integration** starts a new integration, migration, or adoption. `wizard integration` goes straight to project review for the full journey. `wizard integrate` only implements an approved plan.
+- **Build an integration** starts a new integration, migration, or adoption. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
 - **Manage an integration** resumes saved work, adds a capability, or starts an audit, upgrade, or payment review.
 - **Investigate payments** opens seven offline guides. Each describes the evidence you need. No account requests run.
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
@@ -35,13 +48,13 @@ If you see **PgDn More**, press Page Down to read the rest of the question or ch
 
 The workspace needs Node.js 24 or later, the optional `tui` package, and an interactive terminal at least 40 columns wide and 12 rows tall. `NO_COLOR` turns off color without changing navigation.
 
-Use `wizard --plain` for numbered Home. In an interactive terminal, Wizard also uses numbered Home on Node.js 22, in a small window, or without `tui`. Enter a question or a menu number. Choose `0` to exit.
+Use `straddle-wizard --plain` for numbered Home. In an interactive terminal, Wizard also uses numbered Home on Node.js 22, in a small window, or without `tui`. Enter a question or a menu number. Choose `0` to exit.
 
-With redirected input or output, in CI, or with `TERM=dumb`, `wizard` skips Home and starts the integration prompts. Pipe one answer per line. Flags such as `--dir` or `--client` also start the integration directly.
+With redirected input or output, in CI, or with `TERM=dumb`, `straddle-wizard` skips Home and starts the integration prompts. Pipe one answer per line. Flags such as `--dir` or `--client` also start the integration directly.
 
 ## Configure sandbox requests
 
-In a [source build](#develop-and-test-wizard), `wizard integration`, `wizard add`, `wizard integrate`, `wizard test`, and `wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `wizard skill straddle-integrate` and `wizard skill straddle-test`.
+In a [source build](#develop-and-test-wizard), `straddle-wizard integration`, `straddle-wizard add`, `straddle-wizard integrate`, `straddle-wizard test`, and `straddle-wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `straddle-wizard skill straddle-integrate` and `straddle-wizard skill straddle-test`.
 
 If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` unset. Wizard asks the bundled CLI whether you're signed in. It doesn't read the key or verify the login with Straddle. Your agent must confirm the CLI uses Sandbox credentials and targets `https://sandbox.straddle.com` before sending requests. With **Use existing session**, the handoff asks you to set `STRADDLE_ENVIRONMENT=sandbox` in the shell that starts your agent, because the skills refuse Straddle requests until their environment selects Sandbox.
 
@@ -67,7 +80,7 @@ An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and 
 
 Claude Code settings can override your shell variables inside a session. Check your agent's environment before making requests.
 
-With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `wizard resume`.
+With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `straddle-wizard resume`.
 
 ### Connect in the workspace
 
@@ -83,7 +96,7 @@ If you aren't ready to connect, choose an unfinished step:
 - **Run Setup without a key** checks the project and tools. Review any blockers in `straddle-setup.md`.
 - **Plan without credentials** saves a plan without making Straddle API requests. It leaves unfinished Setup pending and stops before implementation, even if you approve the plan.
 
-Run `wizard resume` when you're ready to continue. To reopen the integration draft, run `wizard integration` or `wizard --preview integration` for numbered menus and choose the saved run.
+Run `straddle-wizard resume` when you're ready to continue. To reopen the integration draft, run `straddle-wizard integration` or `straddle-wizard --preview integration` for numbered menus and choose the saved run.
 
 ## Configure an agent
 
@@ -109,13 +122,13 @@ The Google Antigravity desktop app is separate from `agy`. To work in the app, c
 Install or update the plugin for a named client:
 
 ```sh
-wizard install --client codex
-wizard update --client codex
+straddle-wizard install --client codex
+straddle-wizard update --client codex
 ```
 
 Wizard prints the native commands before asking to run them. A successful install or update verifies the loaded plugin's content against the selected bundle. If a `straddle` marketplace already points elsewhere, Wizard reports the conflict and leaves that registration in place.
 
-`wizard remove --client codex` removes the Straddle plugin using the client's commands. The configuration commands act on the `straddle` plugin and marketplace, plus the two Straddle MCP servers.
+`straddle-wizard remove --client codex` removes the Straddle plugin using the client's commands. The configuration commands act on the `straddle` plugin and marketplace, plus the two Straddle MCP servers.
 
 ### Configure MCP servers
 
@@ -128,39 +141,39 @@ The plugin connects your agent to the following services.
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
 
-Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `wizard status` shows which mode your installed plugin uses when the client exposes it.
+Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 
 To configure Codex without the plugin, run:
 
 ```sh
-wizard mcp add --client codex
+straddle-wizard mcp add --client codex
 ```
 
-Cursor setup prints JSON for you to merge into its configuration (Cursor prompts for OAuth sign-in when `straddle-api` connects). `wizard mcp remove --client codex` removes the two named client-level Straddle servers.
+Cursor setup prints JSON for you to merge into its configuration (Cursor prompts for OAuth sign-in when `straddle-api` connects). `straddle-wizard mcp remove --client codex` removes the two named client-level Straddle servers.
 
-To verify live read-only Sandbox connectivity to `https://mcp.straddle.com/mcp` without editing repository files or launching a coding agent, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`).
+To verify live read-only Sandbox connectivity to `https://mcp.straddle.com/mcp` without editing repository files or launching a coding agent, run `straddle-wizard mcp tutorial` (or `straddle-wizard mcp tutorial --json`).
 
 ### Launch an agent or use an existing session
 
 Set the mode when starting or resuming a run:
 
 ```sh
-wizard --client claude --mode auto
-wizard resume --mode manual
+straddle-wizard --client claude --mode auto
+straddle-wizard resume --mode manual
 ```
 
 - **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
 - **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
 
-In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `wizard resume` to see what remains.
+In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `straddle-wizard resume` to see what remains.
 
 Program sessions use your client's permission and sandbox settings. For Claude Code, Wizard adds a checklist status line and progress hooks through session settings. That status line replaces your usual one for the session. If your Claude Code policy disables those hooks, Wizard uses the saved files when you return and starts a new session when a prior session ID is unavailable.
 
 ### Answer Plan questions in Companion
 
-In a [source build](#develop-and-test-wizard), ask Claude Code to open Companion during Plan. This requires a skills bundle with Companion support. Claude Code opens the Companion Workbench in a separate terminal pane. If no pane opens, run `wizard` in another terminal in the same project directory. Use `wizard --plain` for numbered prompts.
+In a [source build](#develop-and-test-wizard), ask Claude Code to open Companion during Plan. This requires a skills bundle with Companion support. Claude Code opens the Companion Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
 
-When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to Claude Code. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `wizard companion`.
+When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to Claude Code. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `straddle-wizard companion`.
 
 Use the arrow keys to preview a flow and press Enter to send your choice. In numbered mode, enter `p 2` to preview the second option or `2` to select it. Enter `q` to disconnect. Companion shows decisions and approval status from the saved plan. Selecting an answer doesn't approve the plan or authorize a Sandbox write.
 
@@ -173,9 +186,9 @@ node dist/cli.js which "investigate failed payments"
 node dist/cli.js which "add webhooks to this project" --json
 ```
 
-The first search suggests `wizard playbook returns`, an offline guide. The second suggests `wizard add webhooks`, which requires an existing integration, plan approval before code edits, and separate approval for each Sandbox write. Search works offline and never runs a match, reads your project, or checks your account.
+The first search suggests `straddle-wizard playbook returns`, an offline guide. The second suggests `straddle-wizard add webhooks`, which requires an existing integration, plan approval before code edits, and separate approval for each Sandbox write. Search works offline and never runs a match, reads your project, or checks your account.
 
-`wizard which` searches the [command catalog](#discover-commands-for-an-agent), including skills and audit areas from a verified cache or a plugin you select with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. For a question such as `how do webhooks work?`, Wizard suggests an action that answers questions or points you to the documentation instead of suggesting a code change.
+`straddle-wizard which` searches the [command catalog](#discover-commands-for-an-agent), including skills and audit areas from a verified cache or a plugin you select with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. For a question such as `how do webhooks work?`, Wizard suggests an action that answers questions or points you to the documentation instead of suggesting a code change.
 
 With `--json`, `matches` contains up to five ranked actions with separate `argv` arguments, `prerequisites`, `effects`, and `approval`. When you search with `--bundle`, commands for that plugin's skills and audit areas end with `--bundle <path>`. Replace `<path>` with the same plugin directory before you run one. When `ambiguous` is `true`, compare the alternatives or ask the developer which one they mean. No match is a successful search with `matches: []` and a next step in `recovery`. Search uses the same exit codes as `agent-context`.
 
@@ -191,9 +204,9 @@ Omit `--json` for a short summary. Discovery works offline. It doesn't read your
 
 The JSON document has `schema_version: 1`. Each entry in `actions` includes its `id`, separate `argv` arguments, `inputs`, and `flags`. Replace placeholders such as `<ref>` with the required input. Check `prerequisites`, `effects`, and `approval` before running a command. For `interactive_only` actions, give the developer the command and the `handoff` instructions. Discovery doesn't grant approval.
 
-`supported` describes this Wizard version. `availability` is `available`, `guide_only`, or `unknown`. Unknown means Wizard hasn't verified the requirements, not that the command is missing. For example, `wizard integration` guides the full integration, but `wizard integrate` only implements an approved `straddle-integration-plan.md`.
+`supported` describes this Wizard version. `availability` is `available`, `guide_only`, or `unknown`. Unknown means Wizard hasn't verified the requirements, not that the command is missing. For example, `straddle-wizard integration` guides the full integration, but `straddle-wizard integrate` only implements an approved `straddle-integration-plan.md`.
 
-`skills` and `audit_areas` describe a verified cached release or a local plugin selected with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. Missing metadata stays `unknown`. The `description` field reports whether a skill declares a description, without copying its text. To see the descriptions, run `wizard skill list` with the same `--bundle`. Without a local plugin, `wizard skill list` can download a plugin release.
+`skills` and `audit_areas` describe a verified cached release or a local plugin selected with `--bundle` or `STRADDLE_WIZARD_BUNDLE`. Missing metadata stays `unknown`. The `description` field reports whether a skill declares a description, without copying its text. To see the descriptions, run `straddle-wizard skill list` with the same `--bundle`. Without a local plugin, `straddle-wizard skill list` can download a plugin release.
 
 With `--json`, Wizard writes one document to standard output. Exit code `0` means success, `2` means invalid arguments or a `--bundle` directory that isn't a compatible plugin, and `1` means discovery failed. If `STRADDLE_WIZARD_BUNDLE` isn't a compatible plugin, discovery still exits `0` and reports `skills` and `audit_areas` as `unknown`. On error, check `error.code` and `error.message`.
 
@@ -205,19 +218,19 @@ Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before u
 
 The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice.
 
-`wizard status` reports the local cached bundle. To inspect all skills in the resolved plugin bundle or run any published skill directly without onboarding:
+`straddle-wizard status` reports the local cached bundle. To inspect all skills in the resolved plugin bundle or run any published skill directly without onboarding:
 
 ```sh
-wizard skill list
-wizard skill list --json
-wizard skill <name>
+straddle-wizard skill list
+straddle-wizard skill list --json
+straddle-wizard skill <name>
 ```
 
-`wizard skill <name>` validates the skill name against the same resolved bundle it passes to your client (including local `--bundle` directories and cached releases). Passing an unknown skill exits non-zero and prints the available skill names without starting an agent. `wizard skill run <name>` remains supported as an alias. Known workflow skills preserve their plan gates, configuration checks, confirmations, and resume behavior.
+`straddle-wizard skill <name>` validates the skill name against the same resolved bundle it passes to your client (including local `--bundle` directories and cached releases). Passing an unknown skill exits non-zero and prints the available skill names without starting an agent. `straddle-wizard skill run <name>` remains supported as an alias. Known workflow skills preserve their plan gates, configuration checks, confirmations, and resume behavior.
 
-`wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Only **Launch agent** with Claude Code or Codex can enforce this read-only review.
+`straddle-wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Only **Launch agent** with Claude Code or Codex can enforce this read-only review.
 
-`wizard audit` runs the default full integration audit declared by `metadata.audit-area: full` in the resolved plugin bundle, falling back to `straddle-audit` when reading older bundles without that metadata. Skills that declare another `metadata.audit-area` slug are exposed automatically as `wizard audit <area>` from the same resolved bundle without updating Wizard. Unknown audit areas exit non-zero and list declared areas without starting an agent.
+`straddle-wizard audit` runs the default full integration audit declared by `metadata.audit-area: full` in the resolved plugin bundle, falling back to `straddle-audit` when reading older bundles without that metadata. Skills that declare another `metadata.audit-area` slug are exposed automatically as `straddle-wizard audit <area>` from the same resolved bundle without updating Wizard. Unknown audit areas exit non-zero and list declared areas without starting an agent.
 
 `--yes` accepts plugin downloads and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
 
@@ -227,7 +240,7 @@ For a mirror, `STRADDLE_WIZARD_RELEASES` can point to a URL that serves the GitH
 
 Wizard depends optionally on `@straddlecom/cli`. npm selects the matching `@straddlecom/cli-<platform>-<arch>` binary package for macOS, Linux, or Windows on x64 or ARM64. These packages run no install scripts, so they can install with `--ignore-scripts`.
 
-With **Launch agent**, Wizard puts its bundled CLI directory first on the session's `PATH`. With **Use existing session**, the handoff prints the shell or PowerShell command to use the same binary. `wizard status` shows the resolved binary path and version.
+With **Launch agent**, Wizard puts its bundled CLI directory first on the session's `PATH`. With **Use existing session**, the handoff prints the shell or PowerShell command to use the same binary. `straddle-wizard status` shows the resolved binary path and version.
 
 If npm omits optional packages, Wizard reports the missing binary and a recovery step. This can happen with `--omit=optional`, an incomplete cross-platform lockfile, or an unsupported system. Reinstall with optional dependencies enabled, or use a [standalone CLI installation](https://github.com/straddle-build/straddle-cli#install). For an npx cache problem, Wizard identifies the specific cached installation to replace.
 
@@ -246,11 +259,11 @@ Wizard names the agent and streams one answer with sources. It uses Claude Code 
 
 Wizard doesn't start Cursor for a question, because Cursor can't limit a session to the public Docs MCP. In Cursor, or in any agent that has the Straddle plugin, use the `straddle-ask` skill in your own session.
 
-`wizard ask`, `wizard skill straddle-ask`, and `wizard skill run straddle-ask` use the same skill and public Docs MCP. Wizard starts the agent in an empty temporary directory without `STRADDLE_API_KEY`. It doesn't read your project, check your Straddle account, or save a run.
+`straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` use the same skill and public Docs MCP. Wizard starts the agent in an empty temporary directory without `STRADDLE_API_KEY`. It doesn't read your project, check your Straddle account, or save a run.
 
 Keep credentials out of your question. Your shell can save a question you pass as an argument in its history, so enter a sensitive question at the prompt instead. The agent sends your question to its own provider, and that agent's history settings apply.
 
-Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If the agent can't answer, Wizard prints your question with detected secrets removed, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `wizard update` or choose a bundle that includes it.
+Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If the agent can't answer, Wizard prints your question with detected secrets removed, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
 
 ## Browse payment playbooks offline
 
@@ -263,7 +276,7 @@ node dist/cli.js playbook returns
 
 Each guide lists the evidence you need, explains which dates matter, and links to the full procedure. For example, the Straddle CLI's `returns --days` filter uses the payment creation time (`created_at`), not the date the payment failed or was returned.
 
-`wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
+`straddle-wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
 
 For scripts, use `node dist/cli.js playbook list --json` or `node dist/cli.js playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
 
@@ -272,59 +285,59 @@ For scripts, use `node dist/cli.js playbook list --json` or `node dist/cli.js pl
 Run fast, deterministic diagnostics with zero LLM calls and no repository edits:
 
 ```sh
-wizard doctor
-wizard doctor --json
-wizard mcp tutorial
-wizard mcp tutorial --json
+straddle-wizard doctor
+straddle-wizard doctor --json
+straddle-wizard mcp tutorial
+straddle-wizard mcp tutorial --json
 ```
 
-`wizard doctor` checks Node.js (`>=22.18`), runs the bundled Straddle CLI (`@straddlecom/cli >=1.2.0`) with `straddle doctor --verify-auth --json` to verify live API reachability, credentials, environment alignment, and account capabilities, and reports installed coding clients separately from MCP registration status. It never prints credential values and exits `1` when any check fails.
+`straddle-wizard doctor` checks Node.js (`>=22.18`), runs the bundled Straddle CLI (`@straddlecom/cli >=1.2.0`) with `straddle doctor --verify-auth --json` to verify live API reachability, credentials, environment alignment, and account capabilities, and reports installed coding clients separately from MCP registration status. It never prints credential values and exits `1` when any check fails.
 
-`wizard mcp tutorial` performs one fixed read-only `straddle_get_account_context` call against `https://mcp.straddle.com/mcp` using Streamable HTTP, confirms the active environment is Sandbox, refuses Production or unverified responses, and prints actionable remediation when OAuth sign-in, bearer credentials, or network access is missing. It never modifies repository files or client configuration.
+`straddle-wizard mcp tutorial` performs one fixed read-only `straddle_get_account_context` call against `https://mcp.straddle.com/mcp` using Streamable HTTP, confirms the active environment is Sandbox, refuses Production or unverified responses, and prints actionable remediation when OAuth sign-in, bearer credentials, or network access is missing. It never modifies repository files or client configuration.
 
 ## Add a capability to an existing integration
 
-Use `wizard add` in a repository that already uses Straddle to add one capability without re-answering Day-0 setup questions:
+Use `straddle-wizard add` in a repository that already uses Straddle to add one capability without re-answering Day-0 setup questions:
 
 ```sh
-wizard add
-wizard add payouts
+straddle-wizard add
+straddle-wizard add payouts
 ```
 
-Supported capability slugs are `charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, and `returns` (common aliases such as `disbursements`, `webhook`, and `refunds` resolve to their canonical slug). Passing an unknown capability exits with code `2` and lists valid capabilities without starting an agent. Running `wizard add` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
+Supported capability slugs are `charges`, `payouts`, `bridge`, `paykeys`, `embed`, `webhooks`, and `returns` (common aliases such as `disbursements`, `webhook`, and `refunds` resolve to their canonical slug). Passing an unknown capability exits with code `2` and lists valid capabilities without starting an agent. Running `straddle-wizard add` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `straddle-wizard` for greenfield onboarding.
 
 When you omit `[capability]` or choose **Add a capability** from the existing-integration menu, Wizard lists capabilities not yet detected in your source files first (highlighting `webhooks` when polling is detected) and also lets you select an already-detected capability to extend.
 
-`wizard add` runs in two gated phases followed by an advisory payment review:
+`straddle-wizard add` runs in two gated phases followed by an advisory payment review:
 
 1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` without editing application code. Integrate and Test start only after Wizard verifies that the approved plan names your chosen capability and its SHA-256 hash matches.
 2. **Additive build and Sandbox test (`straddle-integrate` and `straddle-test`).** Starts only after `straddle-add-plan.md` is verified approved and Sandbox configuration passes. Wizard records a pre-implementation Git baseline, opens the edit gate to `straddle-add-plan.md`, requires a preview and approval for every Sandbox write, and writes `straddle-add-report.md` and `straddle-add-test-evidence.md`.
-3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. If the baseline, agent, or bundle can't support the [payment review](#review-payment-code-after-testing), Wizard prints the `wizard review --base <ref>` command to run after committing.
+3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. If the baseline, agent, or bundle can't support the [payment review](#review-payment-code-after-testing), Wizard prints the `straddle-wizard review --base <ref>` command to run after committing.
 
-**Start fresh** keeps only earlier `straddle-add-*` files aside. It leaves your existing integration plans and reports in place. When Wizard launches Claude Code, it blocks file-tool writes to those prior contracts in both phases. Other editing tools, agents, and existing sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
+**Start fresh** keeps only earlier `straddle-add-*` files aside. It leaves your existing integration plans and reports in place. When Wizard launches Claude Code, it blocks file-tool writes to those prior contracts in both phases. Other editing tools, agents, and existing sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `straddle-wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
 
-Run `wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `wizard resume` and `wizard summary`.
+Run `straddle-wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `straddle-wizard resume` and `straddle-wizard summary`.
 
 ## Upgrade the SDK and check changelog gaps
 
-Use `wizard upgrade` in a repository that already uses Straddle to compare your installed SDK version and active usage against the latest official SDK release and the Straddle changelog:
+Use `straddle-wizard upgrade` in a repository that already uses Straddle to compare your installed SDK version and active usage against the latest official SDK release and the Straddle changelog:
 
 ```sh
-wizard upgrade
-wizard upgrade --json
+straddle-wizard upgrade
+straddle-wizard upgrade --json
 ```
 
-`wizard upgrade --json` runs completely read-only with no startup splash, no repository file writes, and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
+`straddle-wizard upgrade --json` runs completely read-only with no startup splash, no repository file writes, and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
 
-Interactive `wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
+Interactive `straddle-wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
 
-1. **Apply guided SDK upgrade.** Shown when a newer SDK version, a legacy Go module path, or direct HTTP API migration to an official SDK is available. Wizard writes `straddle-upgrade-report.md`, refusing symlinks and excluded paths, and records a pre-upgrade Git baseline. The `straddle-best-practices` session updates the dependency manifest, inspects installed SDK types, updates affected call sites, and runs local tests. When Wizard launches Claude Code, it locks prior integration and additive contract files through `--protect`. In other sessions, Wizard warns if any protected contract changed. After a clean upgrade session, Wizard runs a read-only [payment review](#review-payment-code-after-testing) of the upgrade diff or prints `wizard review --base <ref>` instructions if review isn't available. The **Upgrade summary** shows the SDK version before and after the upgrade.
-2. **Add a missing feature (`wizard add`).** Shown when the gap report flags un-adopted capabilities (such as `webhooks`, `returns`, or `payouts`). Selecting a capability hands off directly into `wizard add <capability>` in the same process without re-asking Day-0 setup questions.
+1. **Apply guided SDK upgrade.** Shown when a newer SDK version, a legacy Go module path, or direct HTTP API migration to an official SDK is available. Wizard writes `straddle-upgrade-report.md`, refusing symlinks and excluded paths, and records a pre-upgrade Git baseline. The `straddle-best-practices` session updates the dependency manifest, inspects installed SDK types, updates affected call sites, and runs local tests. When Wizard launches Claude Code, it locks prior integration and additive contract files through `--protect`. In other sessions, Wizard warns if any protected contract changed. After a clean upgrade session, Wizard runs a read-only [payment review](#review-payment-code-after-testing) of the upgrade diff or prints `straddle-wizard review --base <ref>` instructions if review isn't available. The **Upgrade summary** shows the SDK version before and after the upgrade.
+2. **Add a missing feature (`straddle-wizard add`).** Shown when the gap report flags un-adopted capabilities (such as `webhooks`, `returns`, or `payouts`). Selecting a capability hands off directly into `straddle-wizard add <capability>` in the same process without re-asking Day-0 setup questions.
 3. **Done (leave repository unchanged).** Exits `0` without creating or modifying any repository files or starting an agent.
 
-If you stop a guided SDK upgrade, your edits stay in place. Run `wizard upgrade` again to check the current files. `wizard resume` and `wizard status` point you back to the upgrade instead of offering a generic skill session. A failed upgrade skips payment review. Both `wizard upgrade` and `wizard upgrade --json` keep the exclusions saved in the repository's receipt.
+If you stop a guided SDK upgrade, your edits stay in place. Run `straddle-wizard upgrade` again to check the current files. `straddle-wizard resume` and `straddle-wizard status` point you back to the upgrade instead of offering a generic skill session. A failed upgrade skips payment review. Both `straddle-wizard upgrade` and `straddle-wizard upgrade --json` keep the exclusions saved in the repository's receipt.
 
-Running `wizard upgrade` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `wizard` for greenfield onboarding.
+Running `straddle-wizard upgrade` in a repository with no detected Straddle SDK or API usage exits non-zero without changing files and directs you to `straddle-wizard` for greenfield onboarding.
 
 ### Offline and cache fallback
 
@@ -335,9 +348,9 @@ When live registry, release feed, or changelog lookups are unavailable, or when 
 Use the following commands to inspect progress and continue work:
 
 ```sh
-wizard status
-wizard status --json
-wizard resume
+straddle-wizard status
+straddle-wizard status --json
+straddle-wizard resume
 ```
 
 Wizard reads the skill files in program order. The first missing, incomplete, or outdated result determines the next step.
@@ -359,7 +372,7 @@ With **Launch agent**, Wizard reopens the saved session at the next step or star
 
 When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows its session log and serves a checklist at a local `127.0.0.1` browser address. For both clients, a completed checkbox requires agreement between the saved skill file and the agent's successful handoff.
 
-For all other agents and existing sessions, Wizard checks the saved files when the session ends or you return. `wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. For an existing session, `run.paste` contains the next prompt when the next step can start.
+For all other agents and existing sessions, Wizard checks the saved files when the session ends or you return. `straddle-wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. For an existing session, `run.paste` contains the next prompt when the next step can start.
 
 The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
@@ -367,13 +380,13 @@ The end-of-session report shows step evidence and the verification checklist. Wh
 
 ### Finish after testing
 
-When Test is complete for the approved plan and Go Live is the only unfinished step, Wizard offers **Finish here (skip Go Live)** if Go Live has not reported for that plan. Status then shows `Go Live skipped`. Editing the plan or replacing its test evidence makes Go Live pending again. Run `wizard go-live` to perform the readiness review separately.
+When Test is complete for the approved plan and Go Live is the only unfinished step, Wizard offers **Finish here (skip Go Live)** if Go Live has not reported for that plan. Status then shows `Go Live skipped`. Editing the plan or replacing its test evidence makes Go Live pending again. Run `straddle-wizard go-live` to perform the readiness review separately.
 
 ### Start fresh
 
 When Wizard finds a saved run or Straddle state files, it offers a fresh start or resume. A fresh integration keeps earlier skill files as `<file>.previous-<time>` and preserves the receipt and events with timestamped names.
 
-The receipt moves after you confirm context. Skill files and events move after you choose an agent and mode. Cancelling before those choices keeps the skill files in place. Single-step commands such as `wizard plan` run their skill without moving the integration's state files aside.
+The receipt moves after you confirm context. Skill files and events move after you choose an agent and mode. Cancelling before those choices keeps the skill files in place. Single-step commands such as `straddle-wizard plan` run their skill without moving the integration's state files aside.
 
 Ctrl-C exits an unsaved draft without writing it. If a run is already in progress, Ctrl-C at a Wizard prompt marks it aborted and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 
@@ -382,7 +395,7 @@ Ctrl-C exits an unsaved draft without writing it. If a run is already in progres
 Open the local log after a recorded session:
 
 ```sh
-wizard log
+straddle-wizard log
 ```
 
 Wizard writes `.straddle-wizard/session-log.html` with owner-only permissions, replacing the previous generated page. The page groups recorded tool calls and agent replies by step. A terminal opens it in your browser; piped output prints the path.
@@ -394,7 +407,7 @@ The log combines `.straddle-wizard/events.jsonl` with available Claude Code tran
 Select another project directory or exclude additional sensitive paths:
 
 ```sh
-wizard --dir ./my-app --exclude 'private/**' --exclude 'customer-data/**'
+straddle-wizard --dir ./my-app --exclude 'private/**' --exclude 'customer-data/**'
 ```
 
 `--exclude` is repeatable. `STRADDLE_WIZARD_EXCLUDE` accepts comma-separated patterns. Resume adds new exclusions to those already saved for the run.
@@ -436,10 +449,10 @@ The following behavior shipped in npm release `0.1.3`.
 
 ### Update the skills with one command
 
-Run `wizard update` without `--client` to bring a setup up to date:
+Run `straddle-wizard update` without `--client` to bring a setup up to date:
 
 ```sh
-wizard update
+straddle-wizard update
 ```
 
 Wizard selects the newest compatible plugin release. When the cached release is older, Wizard lists what changed since that version before asking to download:
@@ -449,7 +462,7 @@ Wizard selects the newest compatible plugin release. When the cached release is 
 
 If GitHub's compare API is unavailable, Wizard prints the comparison link instead of the commit list.
 
-After the download, Wizard updates the plugin in each agent that has it installed and doesn't already match the new release. Claude Code and Codex use the same native commands as `wizard update --client`. A local Cursor copy gets the manual step even when `cursor-agent` is not on `PATH`. With `--client`, only the named agent is updated.
+After the download, Wizard updates the plugin in each agent that has it installed and doesn't already match the new release. Claude Code and Codex use the same native commands as `straddle-wizard update --client`. A local Cursor copy gets the manual step even when `cursor-agent` is not on `PATH`. With `--client`, only the named agent is updated.
 
 If the cached release no longer matches the release Wizard verified, Wizard keeps that copy. Before installing the clean release, Wizard moves it to `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/edited/plugin-v<version>-<time>` and prints that path with each added, changed, or removed file, including files in permitted inert directories. The guided run uses the same backup when it downloads a release over an edited cache. Wizard never loads a kept copy, so carry over any edits you still need.
 
@@ -477,10 +490,10 @@ For an existing Claude Code session, Wizard gives you a command for a separate r
 
 ### Review a branch before merging
 
-Run `wizard review` outside a guided integration to review committed payment code. Specify the target branch or commit with `--base <ref>`. For example, to review your branch against `origin/main` with Codex:
+Run `straddle-wizard review` outside a guided integration to review committed payment code. Specify the target branch or commit with `--base <ref>`. For example, to review your branch against `origin/main` with Codex:
 
 ```sh
-wizard review --base origin/main --client codex
+straddle-wizard review --base origin/main --client codex
 ```
 
 The review compares committed changes through `HEAD`. Commit the edits you want reviewed and stash unrelated edits first; there is no `--staged` mode. Choose `--client claude` or `--client codex` for the read-only review. Repeat `--exclude <glob>` to leave paths out of the comparison.
@@ -498,11 +511,11 @@ Use `--ci` to run without prompts and `--json` for machine-readable results. Wiz
 
 A completed guided run writes `straddle-pr-summary.md` in the selected project, including when you finish after Test and skip Go Live. The summary brings together step outcomes, payment review findings, and Go Live evidence from the saved run. Wizard redacts the Markdown before writing it.
 
-Run `wizard summary` to regenerate the file and print its contents. Use `--dir <path>` to select the project and repeat `--exclude <glob>` to omit additional files. `--json` prints structured results and still writes the Markdown file.
+Run `straddle-wizard summary` to regenerate the file and print its contents. Use `--dir <path>` to select the project and repeat `--exclude <glob>` to omit additional files. `--json` prints structured results and still writes the Markdown file.
 
 ### Configure MCP for more clients
 
-`wizard mcp add` and `wizard mcp remove` accept `--client vscode` (VS Code), `--client copilot` (GitHub Copilot CLI), and `--client opencode` (OpenCode). For example, use `wizard mcp add --client vscode` to configure the Straddle servers, then `wizard status` to check their registration. VS Code and GitHub Copilot CLI support MCP only; Wizard doesn't start guided sessions in them.
+`straddle-wizard mcp add` and `straddle-wizard mcp remove` accept `--client vscode` (VS Code), `--client copilot` (GitHub Copilot CLI), and `--client opencode` (OpenCode). For example, use `straddle-wizard mcp add --client vscode` to configure the Straddle servers, then `straddle-wizard status` to check their registration. VS Code and GitHub Copilot CLI support MCP only; Wizard doesn't start guided sessions in them.
 
 ### Choose the app and migration path
 
@@ -512,28 +525,28 @@ When Wizard detects a payment provider to migrate from, choose its migration pat
 
 ### Find failures in the session log
 
-Use `wizard log` to open `.straddle-wizard/session-log.html`. The header summarizes the run outcome and links to failed or denied actions. Each link leads to the corresponding badge in the log. Print the page from your browser for a light-background copy.
+Use `straddle-wizard log` to open `.straddle-wizard/session-log.html`. The header summarizes the run outcome and links to failed or denied actions. Each link leads to the corresponding badge in the log. Print the page from your browser for a light-background copy.
 
 ## Added in 0.2.1
 
 ### Connect to hosted MCP with OAuth
 
-`wizard mcp add` configures `straddle-api` for OAuth sign-in without `STRADDLE_API_KEY` headers or bearer-token flags in Claude Code, Codex, VS Code, GitHub Copilot CLI, and OpenCode, and prints OAuth-only JSON instructions for Cursor. Your client prompts you to sign in when `straddle-api` connects.
+`straddle-wizard mcp add` configures `straddle-api` for OAuth sign-in without `STRADDLE_API_KEY` headers or bearer-token flags in Claude Code, Codex, VS Code, GitHub Copilot CLI, and OpenCode, and prints OAuth-only JSON instructions for Cursor. Your client prompts you to sign in when `straddle-api` connects.
 
-`wizard install --client codex` relies on the Straddle plugin to declare both MCP servers instead of adding a separate client-level `straddle-api` entry. When the plugin is already installed in Codex, `wizard mcp add --client codex` makes no changes; standalone Codex registration displays the client's sign-in output.
+`straddle-wizard install --client codex` relies on the Straddle plugin to declare both MCP servers instead of adding a separate client-level `straddle-api` entry. When the plugin is already installed in Codex, `straddle-wizard mcp add --client codex` makes no changes; standalone Codex registration displays the client's sign-in output.
 
-`wizard status` and session readiness inspect the installed plugin or client MCP configuration and report the authentication mode `straddle-api` uses, including OAuth, `STRADDLE_API_KEY` from older plugin bundles, configured headers, or a disabled Codex server.
+`straddle-wizard status` and session readiness inspect the installed plugin or client MCP configuration and report the authentication mode `straddle-api` uses, including OAuth, `STRADDLE_API_KEY` from older plugin bundles, configured headers, or a disabled Codex server.
 
 ### Resolve plugin releases through GitHub web endpoints
 
-When discovering plugin releases without `STRADDLE_WIZARD_RELEASES`, Wizard checks the `github.com/straddle-build/skills/releases` latest redirect and Atom feed before falling back to `api.github.com`. This avoids the unauthenticated GitHub API rate limit of 60 requests per hour during routine release lookups while keeping release notes for `wizard update`. Setting `STRADDLE_WIZARD_RELEASES` continues to read the GitHub releases JSON format directly from that URL.
+When discovering plugin releases without `STRADDLE_WIZARD_RELEASES`, Wizard checks the `github.com/straddle-build/skills/releases` latest redirect and Atom feed before falling back to `api.github.com`. This avoids the unauthenticated GitHub API rate limit of 60 requests per hour during routine release lookups while keeping release notes for `straddle-wizard update`. Setting `STRADDLE_WIZARD_RELEASES` continues to read the GitHub releases JSON format directly from that URL.
 
 ### Render session logs without external highlighter packages
 
-`wizard log` uses a built-in syntax and diff highlighter instead of `expressive-code`. The generated `.straddle-wizard/session-log.html` keeps syntax highlighting, diff framing, copy buttons, and single-file output without installing the external highlighter dependency tree.
+`straddle-wizard log` uses a built-in syntax and diff highlighter instead of `expressive-code`. The generated `.straddle-wizard/session-log.html` keeps syntax highlighting, diff framing, copy buttons, and single-file output without installing the external highlighter dependency tree.
 
 ### Clean up payment-review artifacts and tail Claude Code transcripts
 
-When an integration completes or you start fresh, Wizard removes obsolete payment-review snapshot refs under `refs/straddle-wizard/`, per-run `review-scope` directories, and stale baseline files owned by that app. Choosing **Finish here (skip Go Live)** keeps the current run's baseline so `wizard go-live` can still use it later.
+When an integration completes or you start fresh, Wizard removes obsolete payment-review snapshot refs under `refs/straddle-wizard/`, per-run `review-scope` directories, and stale baseline files owned by that app. Choosing **Finish here (skip Go Live)** keeps the current run's baseline so `straddle-wizard go-live` can still use it later.
 
 Claude Code progress hooks now read session transcripts incrementally from a saved byte offset instead of rereading the full transcript on each tool call.

@@ -9,6 +9,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
+import { wizardCmd } from './command.ts';
 import { STEP_FILES, appendEvents, sweepTranscriptMarkers, type ObservedEvent } from './events.ts';
 import { field, parseJson, text } from './json.ts';
 import { ADD_CONTRACT_FILES, SKILL_ARTIFACTS, UPGRADE_REPORT } from './programs.ts';
@@ -109,8 +110,8 @@ if (hookEvent === 'SessionStart') {
     if (protectedFile) {
       const protectsAdditive = ADD_CONTRACT_FILES.some((file) => protectedFiles.includes(file));
       const reason = protectsAdditive || gate.includes(UPGRADE_REPORT)
-        ? `Keep ${protectedFile} unchanged during wizard upgrade. Write upgrade notes to ${UPGRADE_REPORT} instead.`
-        : `Keep ${protectedFile} unchanged during wizard add. Write additive work to ${ADD_CONTRACT_FILES.join(', ')} instead.`;
+        ? `Keep ${protectedFile} unchanged during ${wizardCmd('upgrade')}. Write upgrade notes to ${UPGRADE_REPORT} instead.`
+        : `Keep ${protectedFile} unchanged during ${wizardCmd('add')}. Write additive work to ${ADD_CONTRACT_FILES.join(', ')} instead.`;
       deny(reason, protectedFile);
     } else if (target.kind === 'symlink-escape') {
       deny(`Refused to edit ${target.rel}: symlink target escapes the repository.`, target.rel);

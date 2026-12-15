@@ -1,4 +1,5 @@
 import { bundleLabel, type Bundle } from './bundle.ts';
+import { wizardCmd } from './command.ts';
 import { isSkillId, type SkillName } from './programs.ts';
 import { sanitize } from './tui.ts';
 
@@ -22,14 +23,15 @@ export function oneLineDescription(description: string): string {
   return sentenceEnd >= 0 ? singleLine.slice(0, sentenceEnd + 1) : singleLine;
 }
 
-export function bundleSkillCatalog(bundle: Bundle): SkillCatalogEntry[] {
+export function bundleSkillCatalog(bundle: Bundle, env?: NodeJS.ProcessEnv): SkillCatalogEntry[] {
+  const command = wizardCmd('skill', { env });
   return Object.entries(bundle.skills).map(([name, info]) => {
     const runnable = isSkillId(name);
     return {
       name,
       version: info.version,
       runnable,
-      command: runnable ? `wizard skill ${name === 'list' || name === 'run' ? 'run ' : ''}${name}` : null,
+      command: runnable ? `${command} ${name === 'list' || name === 'run' ? 'run ' : ''}${name}` : null,
       summary: oneLineDescription(info.description),
       description: info.description,
     };
@@ -67,7 +69,7 @@ export function resolveBundleSkill(bundle: Bundle, name: string): SkillResolutio
   return { ok: true, skill: name };
 }
 
-export function formatSkillError(error: Extract<SkillResolution, { ok: false }>, bundle: Bundle): string {
+export function formatSkillError(error: Extract<SkillResolution, { ok: false }>, bundle: Bundle, env?: NodeJS.ProcessEnv): string {
   const lines = [error.reason];
   if (error.available.length) {
     lines.push(`Available skills in the ${sanitize(bundleLabel(bundle))}:`);
@@ -75,6 +77,6 @@ export function formatSkillError(error: Extract<SkillResolution, { ok: false }>,
   } else {
     lines.push(`No runnable skills are available in the ${sanitize(bundleLabel(bundle))}.`);
   }
-  lines.push('Run `wizard skill list` for descriptions.');
+  lines.push(`Run \`${wizardCmd('skill list', { env })}\` for descriptions.`);
   return lines.join('\n');
 }

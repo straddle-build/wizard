@@ -26,7 +26,7 @@ test('payment questions and aliases lead to the published guide, never an invest
     assert.equal(guide.sourceUrl, `https://docs.straddle.com/playbooks/${slug}`);
     assert.equal(guide.availability, 'guide_only');
     assert.equal(guide.canRun, false);
-    assert.deepEqual(guide.argv, ['wizard', 'playbook', slug]);
+    assert.deepEqual(guide.argv, ['straddle-wizard', 'playbook', slug]);
     assert.equal(resolvePlaybook(` ${alias.toUpperCase()} `)?.slug, slug);
     for (const name of guide.aliases) assert.equal(resolvePlaybook(name)?.slug, slug);
   }
@@ -81,18 +81,18 @@ test('list and guide commands work offline without permission to read the projec
     assert.equal(guide.source_url, `https://docs.straddle.com/playbooks/${guide.slug}`);
     assert.equal(guide.availability, 'guide_only');
     assert.equal(guide.can_run, false);
-    assert.deepEqual(guide.argv, ['wizard', 'playbook', guide.slug]);
+    assert.deepEqual(guide.argv, ['straddle-wizard', 'playbook', guide.slug]);
     assert.ok(guide.evidence.length && guide.time_basis && guide.caveats.length);
     assert.match(guide.execution_note, /never.*investigation/i);
   }
   const list = await runWizard(['playbook', 'list', '--plain'], opts);
   assert.equal(list.code, 0, list.stderr);
-  const [header, ...entries] = list.stdout.split(/\n(?=wizard playbook )/);
+  const [header, ...entries] = list.stdout.split(/\n(?=straddle-wizard playbook )/);
   assert.match(header!, /guide only/i);
   assert.equal(entries.length, guides.length);
   for (const [index, [slug, , question]] of guides.entries()) {
     const entry = entries[index]!;
-    assert.ok(entry.startsWith(`wizard playbook ${slug}\n`), entry);
+    assert.ok(entry.startsWith(`straddle-wizard playbook ${slug}\n`), entry);
     assert.match(entry, question);
     assert.match(entry, /\n {2}Evidence: \S/);
     for (const item of catalog.playbooks[index].evidence) assert.ok(header!.includes(item) || entry.includes(item), `${slug}: ${item}`);
@@ -109,6 +109,16 @@ test('list and guide commands work offline without permission to read the projec
   assert.deepEqual(alias.playbook, catalog.playbooks.find((guide: { slug: string }) => guide.slug === 'returns'));
   assert.deepEqual(readdirSync(opts.cwd), []);
   assert.deepEqual(readdirSync(opts.env.HOME), []);
+});
+
+test('offline playbooks preserve the npx launcher in plain and JSON commands', async () => {
+  const { cwd, env } = offline();
+  const opts = { cwd, env: { ...env, npm_command: 'exec', npm_execpath: '/bin/npm' } };
+  const list = await runWizard(['playbook', 'list'], opts);
+  assert.equal(list.code, 0, list.stderr);
+  assert.match(list.stdout, /^npx @straddlecom\/wizard@latest playbook returns$/m);
+  const detail = readJson(await runWizard(['playbook', 'failed-payments', '--json'], opts), 0);
+  assert.deepEqual(detail.playbook.argv, ['npx', '@straddlecom/wizard@latest', 'playbook', 'returns']);
 });
 
 test('invalid names and argument counts offer all seven choices without repeating input', async () => {

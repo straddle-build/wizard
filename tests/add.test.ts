@@ -135,7 +135,7 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
     files: ['src/charges.ts'],
   };
   const webhookPlan = addPlanPrompt('webhooks', { usage: pollingUsage, hasPriorPlan: true });
-  assert.match(webhookPlan, /wizard add webhooks/);
+  assert.match(webhookPlan, /`straddle-wizard add webhooks`/);
   assert.match(webhookPlan, /straddle-add-plan\.md/);
   assert.match(webhookPlan, /- Plan origin: additive/);
   assert.match(webhookPlan, /- Target capability: webhooks/);
@@ -146,7 +146,7 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
   assert.match(webhookPlan, /references\/webhooks\.md/);
 
   const buildWithReview = addBuildPrompt('payouts', { hasPostReview: true });
-  assert.match(buildWithReview, /wizard add payouts/);
+  assert.match(buildWithReview, /`straddle-wizard add payouts`/);
   assert.match(buildWithReview, /straddle-add-plan\.md/);
   assert.match(buildWithReview, /straddle-add-report\.md/);
   assert.match(buildWithReview, /straddle-add-test-evidence\.md/);
@@ -156,4 +156,13 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
   const buildWithoutReview = addBuildPrompt('returns', { hasPostReview: false });
   assert.match(buildWithoutReview, /references\/returns-and-disputes\.md/);
   assert.doesNotMatch(buildWithoutReview, /isolated read-only payment review/);
+});
+
+test('add uses the wrapper in capability errors and both agent prompts', () => {
+  const env = { STRADDLE_WIZARD_COMMAND: 'straddle wizard' };
+  const unknown = resolveAddCapability('unknown');
+  assert.equal(unknown.ok, false);
+  assert.match(formatAddCapabilityError(unknown, env), /`straddle wizard add <capability>` or `straddle wizard add`/);
+  assert.match(addPlanPrompt('charges', { env }), /`straddle wizard add charges`/);
+  assert.match(addBuildPrompt('charges', { env }), /`straddle wizard add charges`/);
 });

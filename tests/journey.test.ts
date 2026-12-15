@@ -316,7 +316,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   for (const secret of [JSON.stringify(receipt), events]) assert.ok(!secret.includes('sk_test_value_in_test_env'), 'no record holds the key');
 
   // The report points at the session log, a pipe is never asked to open it, and `wizard log` replays this session.
-  assert.match(r.stdout, /Session log\s+wizard log\n/);
+  assert.match(r.stdout, /Session log\s+straddle-wizard log\n/);
   assert.doesNotMatch(r.stdout, /Open the session log\?/);
   const log = await runWizard(['log'], { cwd: repo, claude, env: CONFIGURED });
   assert.equal(log.code, 0, log.stderr);
@@ -423,7 +423,7 @@ test('payment review: one Ctrl-C ends the reviewer and its child, saves no repor
   const baseline = readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8');
   child.kill('SIGINT');
   assert.equal(await closed.promise, 1, stdout);
-  assert.match(stdout, /You cancelled the payment review\. I didn't start Go Live\. Run `wizard resume` to review again\./);
+  assert.match(stdout, /You cancelled the payment review\. I didn't start Go Live\. Run `straddle-wizard resume` to review again\./);
   assert.notEqual(spawnSync('pgrep', ['-f', marker]).status, 0, 'the reviewer\'s child is still running');
   assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
   assert.equal(readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8'), baseline);
@@ -533,7 +533,7 @@ test('interrupted mid-program: resume reopens the same session at the first unfi
     'straddle-integrate': { steps: ['01-begin', '02-sources', '03-code'], writes: [{ path: 'straddle-integration-report.md', content: report('partial (webhook route not written yet)') }], text: '', signal: 'SIGTERM' },
   });
 
-  const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+  const first = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, STRADDLE_WIZARD_COMMAND: 'straddle wizard' }, input: [...CHOOSE_CONTEXT, '1'] });
   const aborted = readReceipt(repo);
   claude.sessions(DEFAULT_SESSIONS);
   const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
@@ -541,6 +541,7 @@ test('interrupted mid-program: resume reopens the same session at the first unfi
   assert.equal(first.code, 130, first.stdout);
   assert.match(first.stdout, /Claude Code ended by signal SIGTERM during Integrate\./);
   assert.match(first.stdout, /Nothing is rolled back/);
+  assert.match(first.stdout, /Run `straddle wizard resume` and I'll reopen/);
   assert.match(first.stdout, /Integrate\s+straddle-integration-report\.md: Status: partial \(webhook route not written yet\) · no handoff reported · 3 of/);
   assert.equal(aborted.state, 'aborted');
   assert.equal(statusLines(claude).find((l) => l.includes('Integrate ▶ 3/n')), 'Straddle: Setup ✓ · Plan ✓ · Integrate ▶ 3/n · Test · Go Live');
@@ -595,7 +596,7 @@ test('resume trusts the files over the session: a finished report moves on to Te
 
   assert.equal(first.code, 0, first.stdout);
   assert.equal(readReceipt(repo).stateReason, 'next: Test');
-  assert.match(first.stdout, /Next: run `wizard resume` and I'll reopen the session at Test\./);
+  assert.match(first.stdout, /Next: run `straddle-wizard resume` and I'll reopen the session at Test\./);
   assert.match(toTest.stdout, /Resume at Test/);
   assert.match(toPlan.stdout, /Plan\s+straddle-integration-plan\.md: the plan changed after you approved it/);
   assert.match(toPlan.stdout, /Integrate\s+straddle-integration-report\.md: Status: complete, but straddle-integration-plan\.md is not approved as it stands/);
@@ -621,7 +622,7 @@ test('Test done, Go Live left: the exit summary offers finishing here, and finis
 
   assert.equal(first.code, 0, first.stdout);
   // Catches: the summary saying it will reopen Go Live no matter what you want.
-  assert.match(first.stdout, /Test is done, and Go Live is the only step left\. If you're not going to Production now, you can finish here\.\nNext\n\s+1\) Resume at Go Live later \(run `wizard resume`\)\n\s+2\) Finish here \(skip Go Live\)\n/);
+  assert.match(first.stdout, /Test is done, and Go Live is the only step left\. If you're not going to Production now, you can finish here\.\nNext\n\s+1\) Resume at Go Live later \(run `straddle-wizard resume`\)\n\s+2\) Finish here \(skip Go Live\)\n/);
   assert.doesNotMatch(first.stdout, /reopen the session at Go Live/);
   assert.match(first.stdout, /Finished, without Go Live\./);
   // Catches: status, its JSON and the status line still showing Go Live pending.
@@ -674,7 +675,7 @@ test('Test done, Go Live left: choosing resume keeps Go Live next, and `wizard r
   const afterGoLive = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED });
 
   assert.equal(first.code, 0, first.stdout);
-  assert.match(first.stdout, /2\) Finish here \(skip Go Live\)\nChoose \[1\]: \n\nNext: run `wizard resume` and I'll reopen the session at Go Live\.\n/);
+  assert.match(first.stdout, /2\) Finish here \(skip Go Live\)\nChoose \[1\]: \n\nNext: run `straddle-wizard resume` and I'll reopen the session at Go Live\.\n/);
   assert.equal(afterFirst.stateReason, 'next: Go Live');
   // Catches: resume losing its Go Live option, or offering no way to finish.
   assert.match(resumed.stdout, /Next\n\s+1\) Resume at Go Live\n\s+2\) Finish here \(skip Go Live\)\n\s+3\) Cancel\n/);
@@ -733,7 +734,7 @@ test('Test not complete: neither the exit summary, resume nor plain `wizard` off
   const plain = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
 
   // Catches: finishing offered while Test is unfinished.
-  assert.match(first.stdout, /Next: fix what stopped the run \(Test stopped at failed;[^\n]*\), then run `wizard resume` and I'll reopen the session at Test\./);
+  assert.match(first.stdout, /Next: fix what stopped the run \(Test stopped at failed;[^\n]*\), then run `straddle-wizard resume` and I'll reopen the session at Test\./);
   assert.match(resumed.stdout, /Next\n\s+1\) Resume at Test\n\s+2\) Cancel\n/);
   assert.match(plain.stdout, /Start fresh or resume\?\n\s+1\) Resume the integration run at Test\n\s+2\) Start fresh[^\n]*\n\s+3\) Cancel\n/);
   for (const out of [first.stdout, resumed.stdout, plain.stdout]) assert.doesNotMatch(out, /Finish here/);
@@ -752,7 +753,7 @@ test('Go Live already reported not ready for this plan: no finish is offered, so
   const plain = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
 
   // Catches: finishing offered after Go Live ran, which would turn its not-ready row into "skipped".
-  assert.match(first.stdout, /Next: fix what stopped the run \(Go Live stopped at not_ready;[^\n]*\), then run `wizard resume` and I'll reopen the session at Go Live\./);
+  assert.match(first.stdout, /Next: fix what stopped the run \(Go Live stopped at not_ready;[^\n]*\), then run `straddle-wizard resume` and I'll reopen the session at Go Live\./);
   assert.match(resumed.stdout, /Go Live\s+straddle-go-live-report\.md: Status: not ready \(no Production webhook secret\)[^\n]*\n[\s\S]*Next\n\s+1\) Resume at Go Live\n\s+2\) Cancel\n/);
   assert.match(plain.stdout, /Start fresh or resume\?\n\s+1\) Resume the integration run at Go Live\n\s+2\) Start fresh[^\n]*\n\s+3\) Cancel\n/);
   for (const out of [first.stdout, resumed.stdout, plain.stdout]) assert.doesNotMatch(out, /Finish here/);
@@ -920,7 +921,7 @@ test('Integrate never starts before the durable plan exists', async () => {
   const r = await runWizard(['integrate'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '1'] });
 
   assert.equal(r.code, 1);
-  assert.match(r.stdout, /Integrate needs straddle-integration-plan\.md\. Run `wizard plan` first/);
+  assert.match(r.stdout, /Integrate needs straddle-integration-plan\.md\. Run `straddle-wizard plan` first/);
   assert.equal(launches(claude).length, 0);
   assert.equal(readReceipt(repo).state, 'blocked');
 });
@@ -1058,11 +1059,12 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
 test('--yes does not collect credentials from a terminal or release a request handoff', { timeout: 5000 }, async () => {
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
-  const { opts, answer, text } = sandboxTerminal(repo, { HOME: tempDir('sandbox-yes') });
+  const { opts, answer, text } = sandboxTerminal(repo, { HOME: tempDir('sandbox-yes'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
   const done = start('test', { ...opts, yes: true });
   await answer('Choose [1]:', '1');
   assert.equal(await done, 1);
   assert.match(text(), /Configuration error: STRADDLE_API_KEY is not set/);
+  assert.match(text(), /Clear conflicting shell settings, then run `straddle wizard resume`/);
   assert.doesNotMatch(text(), /Enter a Sandbox key|Wizard program:/);
 });
 
@@ -1248,7 +1250,7 @@ test('Integrate stops with a configuration error when credentials are missing', 
   const claude = fakeClaude();
   claude.setState({ marketplace: '/b', installed: true });
 
-  const r = await runWizard(['integrate'], { cwd: repo, claude, env: {}, input: ['1', '1', '1'] });
+  const r = await runWizard(['integrate'], { cwd: repo, claude, env: { npm_command: 'exec', npm_execpath: '/bin/npm' }, input: ['1', '1', '1'] });
 
   assert.equal(r.code, 1);
   assert.match(r.stdout, /Configuration error: STRADDLE_API_KEY is not set/);
@@ -1257,7 +1259,7 @@ test('Integrate stops with a configuration error when credentials are missing', 
   assert.match(readReceipt(repo).stateReason, /configuration error/);
   // Integrate is the only step here, so the help promises no step that could continue.
   assert.match(r.stdout, /saved Straddle CLI login/i);
-  assert.match(r.stdout, /wizard resume/);
+  assert.match(r.stdout, /Clear conflicting shell settings, then run `npx @straddlecom\/wizard@latest resume`/);
   assert.doesNotMatch(r.stdout, /can run now|never into the Wizard|only these shell variables|Enter a Sandbox key/);
 });
 
@@ -1561,6 +1563,30 @@ test('mcp add registers only Straddle servers through native commands and skips 
   assert.deepEqual(Object.keys(state.mcp), []);
 });
 
+test('resume keeps the saved project when the launch command changes', async () => {
+  const cwd = nextRepo();
+  const env = { ...CONFIGURED, ...fakeClients('Logged in').env };
+  const start = await runWizard(['setup', '--client', 'claude', '--mode', 'manual'], {
+    cwd, env: { ...env, STRADDLE_WIZARD_COMMAND: 'straddle wizard' }, input: [...CHOICES, '1'],
+  });
+  assert.equal(start.code, 0, start.stdout + start.stderr);
+  assert.match(start.stdout, /Stop here \(resume later with `straddle wizard resume`\)/);
+  assert.match(start.stdout, /Next: run `straddle wizard resume`/);
+  const { runId } = readReceipt(cwd);
+  for (const [runner, prefix] of [
+    [{ npm_command: 'exec', npm_execpath: '/bin/npm' }, 'npx @straddlecom/wizard@latest'],
+    [{ STRADDLE_WIZARD_COMMAND: 'wizard; echo injected' }, 'straddle-wizard'],
+  ] as const) {
+    const result = await runWizard(['resume'], { cwd, env: { ...env, ...runner }, input: ['1', '1'] });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.equal(readReceipt(cwd).runId, runId);
+    assert.match(result.stdout, /Selected project: .*\n\s+Straddle Wizard program: straddle-setup\./);
+    assert.ok(result.stdout.includes(`Stop here (resume later with \`${prefix} resume\`)`));
+    assert.ok(result.stdout.includes(`Next: run \`${prefix} resume\``));
+    assert.doesNotMatch(result.stdout + result.stderr, /injected|straddle wizard resume/);
+  }
+});
+
 test('Use existing session starts no agent and status and resume say what to paste next from the files', async () => {
   for (const client of ['claude', 'codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
     const repo = nextRepo();
@@ -1578,7 +1604,7 @@ test('Use existing session starts no agent and status and resume say what to pas
     assert.ok(r.stdout.includes(`Use an existing ${CLIENT_LABEL[client]} session`));
     assert.match(r.stdout, paste);
     assert.match(r.stdout, /Setup\s+straddle-setup\.md: not written yet · no handoff reported · progress not observable/);
-    assert.match(r.stdout, /Next: run `wizard resume` and I'll read the files and tell you what to paste at Setup\./);
+    assert.match(r.stdout, /Next: run `straddle-wizard resume` and I'll read the files and tell you what to paste at Setup\./);
     assert.equal(readReceipt(repo).mode, 'manual', client);
     assert.match(status.stdout, /Paste next/);
     assert.match(status.stdout, paste, client);
@@ -1778,7 +1804,7 @@ test('Workbench View full report renders Setup report tables within narrow and w
     };
   });
   const code = await start('integration', { repo, env, workspace, io: workspace, bundlePath: SKILLS_SOURCE, exclude: [], offerLog: false });
-  await workspace.result(code);
+  await workspace.result(code, env);
   assert.ok(reportPage, 'expected Run report page');
   const widths: number[] = [];
   for (const width of [68, 41]) {
@@ -2041,7 +2067,7 @@ test('receipt removal is configuration loss the next run reports as a fresh star
   const r = await runWizard(['resume'], { cwd: repo, claude });
 
   assert.equal(r.code, 1);
-  assert.match(r.stdout, /There's no saved Wizard run in this repo\. Start one with `wizard`\./);
+  assert.match(r.stdout, /There's no saved Wizard run in this repo\. Start one with `straddle-wizard`\./);
 });
 
 // ME-919: a plan the developer revised and re-approved, written from the current Plan template.
@@ -3147,14 +3173,14 @@ test('non-interactive --yes mode refuses to guess on multi-app monorepos and pri
   claude.setState({ installed: true });
   claude.sessions(DEFAULT_SESSIONS);
 
-  const cases: Array<[string[], string]> = [
-    [['--yes'], 'wizard --dir apps/web'],
-    [['plan', '--yes'], 'wizard plan --dir apps/web'],
-    [['resume', '--yes'], 'wizard resume --dir apps/web'],
-    [['skill', 'run', 'straddle-plan', '--yes'], 'wizard skill run straddle-plan --dir apps/web'],
+  const cases: Array<[string[], string, Record<string, string>?]> = [
+    [['--yes'], 'straddle-wizard --dir apps/web'],
+    [['plan', '--yes'], 'straddle wizard plan --dir apps/web', { STRADDLE_WIZARD_COMMAND: 'straddle wizard' }],
+    [['resume', '--yes'], 'npx @straddlecom/wizard@latest resume --dir apps/web', { npm_command: 'exec', npm_execpath: '/bin/npm' }],
+    [['skill', 'run', 'straddle-plan', '--yes'], 'straddle-wizard skill run straddle-plan --dir apps/web'],
   ];
-  for (const [args, expectedHint] of cases) {
-    const r = await runWizard(args, { cwd: repo, claude, env: CONFIGURED });
+  for (const [args, expectedHint, runner] of cases) {
+    const r = await runWizard(args, { cwd: repo, claude, env: { ...CONFIGURED, ...runner } });
     assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /apps\/web\s+TypeScript, Next\.js/);
     assert.match(r.stdout, /services\/api\s+Python, FastAPI/);
@@ -3227,7 +3253,7 @@ test('workspace selection keeps wildcard exclusions scoped to the matching app',
 
   const hint = await runWizard(['--yes', '--exclude', 'apps/*/vault/**'], { cwd: repo });
   assert.equal(hint.code, 2);
-  assert.ok(hint.stdout.includes("wizard --dir apps/web --exclude 'apps/*/vault/**' --exclude 'vault/**'"));
+  assert.ok(hint.stdout.includes("straddle-wizard --dir apps/web --exclude 'apps/*/vault/**' --exclude 'vault/**'"));
 });
 
 test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints, and rejects symlink escapes', async () => {
@@ -3249,7 +3275,7 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   assert.doesNotMatch(yesRun.stdout, /apps\/linked/);
   assert.match(yesRun.stdout, /apps\/badapp +JavaScript, Express/);
   assert.ok(yesRun.stdout.includes('apps/my web'), yesRun.stdout);
-  assert.ok(yesRun.stdout.includes("wizard --dir 'apps/my web'"), yesRun.stdout);
+  assert.ok(yesRun.stdout.includes("straddle-wizard --dir 'apps/my web'"), yesRun.stdout);
 
   const interactiveHostile = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['1', '4'] });
   assert.equal(interactiveHostile.code, 130);
@@ -3266,7 +3292,7 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   });
   const spacedRun = await runWizard(['--yes'], { cwd: spaced, claude: fakeClaude() });
   assert.equal(spacedRun.code, 2);
-  assert.ok(spacedRun.stdout.includes("wizard --dir 'apps/a web'"), spacedRun.stdout);
+  assert.ok(spacedRun.stdout.includes("straddle-wizard --dir 'apps/a web'"), spacedRun.stdout);
 
   // Interactive picker also sanitizes hostile directory names and fails closed if a symlink swap occurs before selection.
   const swapRepo = multiAppMonorepo('picker-symlink-swap');
@@ -3370,7 +3396,7 @@ test('Existing Integration menu routes Audit, Adopt baseline, Add a capability, 
     assert.equal(receipt.context.existingGoal, 'adopt');
     const prompt = launches(claude)[0]!.at(-1)!;
     assert.match(prompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
-    assert.match(prompt, /Adopt baseline mode \(`wizard adopt`\)/);
+    assert.match(prompt, /Adopt baseline mode \(`straddle-wizard adopt`\)/);
     assert.match(prompt, /- Plan origin: adopted/);
   }
 
@@ -3419,7 +3445,7 @@ test('Existing Integration menu routes Audit, Adopt baseline, Add a capability, 
     assert.equal(launches(claude).length, 1);
     const prompt = launches(claude)[0]!.at(-1)!;
     assert.match(prompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
-    assert.match(prompt, /Additive capability mode \(`wizard add payouts`\)/);
+    assert.match(prompt, /Additive capability mode \(`straddle-wizard add payouts`\)/);
     assert.match(prompt, /Existing Straddle integration detected in the repo:/);
     assert.equal(existsSync(join(repo, 'src/payouts.ts')), false);
   }
@@ -3492,16 +3518,16 @@ test('direct HTTP Straddle usage without SDK opens Existing Integration menu, ha
   assert.equal(nonGit.code, 130);
   assert.match(nonGit.stdout, /Straddle SDK\s+none declared/);
   assert.match(nonGit.stdout, /Straddle usage\s+Charges; direct HTTP API; notifications: Polling; files: src\/pay\.ts/);
-  assert.match(nonGit.stdout, /not a Git repository.*wizard review --base <ref>/);
+  assert.match(nonGit.stdout, /not a Git repository.*straddle-wizard review --base <ref>/);
 
   // Manual mode & Cursor mode: Review local diff explains requirement and returns cleanly to menu.
   const manualRes = await runWizard(['--client', 'claude', '--mode', 'manual'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
   assert.equal(manualRes.code, 130);
-  assert.match(manualRes.stdout, /Manual mode cannot enforce it.*wizard review --base <ref>/);
+  assert.match(manualRes.stdout, /Manual mode cannot enforce it.*straddle-wizard review --base <ref>/);
 
   const cursorRes = await runWizard(['--client', 'cursor', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
   assert.equal(cursorRes.code, 130);
-  assert.match(cursorRes.stdout, /not Cursor.*wizard review --base <ref>/);
+  assert.match(cursorRes.stdout, /not Cursor.*straddle-wizard review --base <ref>/);
 
   // Git repo with clean diff against HEAD: Review local diff runs standalone review cleanly.
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: directRepo }).status, 0);
@@ -3607,7 +3633,7 @@ exec sleep 2
 test('wizard adopt keeps app code read-only even after plan creation, generates a safe draft visual fallback, and preserves a skill-written visual', async () => {
   const help = await runWizard(['--help'], { cwd: nextRepo() });
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /wizard adopt\s+Inspect an existing Straddle integration/);
+  assert.match(help.stdout, /straddle-wizard adopt\s+Inspect an existing Straddle integration/);
 
   const repo = existingStraddleRepo();
   const originalCharges = readFileSync(join(repo, 'src/charges.ts'), 'utf8');
@@ -3665,7 +3691,7 @@ test('wizard adopt keeps app code read-only even after plan creation, generates 
   assert.equal(readReceipt(repo).program, 'adopt');
   assert.equal(readReceipt(repo).state, 'ready');
   const prompt = launches(claude)[0]!.at(-1)!;
-  assert.match(prompt, /Adopt baseline mode \(`wizard adopt`\)/);
+  assert.match(prompt, /Adopt baseline mode \(`straddle-wizard adopt`\)/);
   assert.match(prompt, /Existing Straddle integration detected in the repo: SDK @straddlecom\/straddle \^1\.0\.4/);
   assert.match(prompt, /Only after blockers are resolved and the developer explicitly approves the current plan, follow straddle-plan step 6 to record approval/);
   // Application code edit is blocked even after straddle-integration-plan.md exists (editGate: []).
@@ -3742,7 +3768,7 @@ test('unapproved or modified adopted baselines block wizard test and wizard inte
   const skillRepo = existingStraddleRepo({ 'straddle-integration-plan.md': adoptedDraft });
   const skill = await runWizard(['skill', 'run', 'straddle-test', '--client', 'claude', '--mode', 'manual'], { cwd: skillRepo, env: CONFIGURED, input: ['1'] });
   assert.equal(skill.code, 1, skill.stdout + skill.stderr);
-  assert.match(skill.stdout, /then run `wizard skill run straddle-test` again/);
+  assert.match(skill.stdout, /then run `straddle-wizard skill run straddle-test` again/);
 
   const status = async () => JSON.parse((await runWizard(['status', '--json'], { cwd: skillRepo, env: CONFIGURED })).stdout).run;
   assert.equal((await status()).paste, null);
@@ -4083,8 +4109,8 @@ test('a failed audit remediation reports how to retry instead of suggesting a fi
   assert.equal(r.code, 1, r.stdout + r.stderr);
   assert.equal(readReceipt(repo).state, 'blocked');
   assert.match(r.stdout, /Payment review\s+skipped \(remediation Claude Code exited with code 3\)/);
-  assert.match(r.stdout, /^Next: .*`wizard audit --fix`/m);
-  assert.doesNotMatch(r.stdout, /^Next: .*`wizard resume`/m);
+  assert.match(r.stdout, /^Next: .*`straddle-wizard audit --fix`/m);
+  assert.doesNotMatch(r.stdout, /^Next: .*`straddle-wizard resume`/m);
 });
 
 test('skipping the manual post-remediation payment review completes the audit without saving a review', async () => {
@@ -4306,7 +4332,7 @@ const makeAddEvidence = (planHash: string, sandboxId = '22222222-3333-4444-8555-
 test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT_FILES byte-for-byte, and runs payment review bound to ADD_PLAN', async () => {
   const help = await runWizard(['--help'], { cwd: nextRepo() });
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /wizard add \[capability\]\s+Add one Straddle capability/);
+  assert.match(help.stdout, /straddle-wizard add \[capability\]\s+Add one Straddle capability/);
 
   const priorFiles: Record<string, string> = {
     'straddle-setup.md': SETUP_FILE,
@@ -4379,7 +4405,7 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
   assert.match(planLaunch!.at(-1)!, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
   assert.match(r.stdout, /Blocked an application code edit during additive planning: src\/payouts\.ts/);
   for (const name of ['straddle-integration-plan.md', 'straddle-integration-report.md', 'straddle-test-evidence.md']) {
-    assert.ok(r.stdout.includes(`Blocked an edit to a prior contract file during wizard add: ${name}`));
+    assert.ok(r.stdout.includes(`Blocked an edit to a prior contract file during straddle-wizard add: ${name}`));
   }
 
   // Phase 2: fresh session, --gate straddle-add-plan.md, builds and tests payouts.
@@ -4453,7 +4479,7 @@ test('wizard add validates CLI arguments and flags, refuses greenfield repos, an
   const greenRes = await runWizard(['add', 'payouts', '--client', 'claude', '--mode', 'auto'], { cwd: green, claude, env: CONFIGURED });
   assert.equal(greenRes.code, 1);
   assert.match(greenRes.stdout, /No existing Straddle integration was detected/);
-  assert.match(greenRes.stdout, /Run `wizard` for greenfield onboarding/);
+  assert.match(greenRes.stdout, /Run `straddle-wizard` for greenfield onboarding/);
   assert.equal(launches(claude).length, 0);
   assert.equal(existsSync(join(green, '.straddle-wizard')), false);
 
@@ -4627,7 +4653,7 @@ test('wizard add skips payment review gracefully on non-git repos and bundles wi
   assert.equal(nonGit.code, 0, nonGit.stdout + nonGit.stderr);
   assert.equal(launches(nonGitClaude).length, 2);
   assert.match(nonGit.stdout, /Payment review skipped/);
-  assert.match(nonGit.stdout, /wizard review --base <ref>/);
+  assert.match(nonGit.stdout, /straddle-wizard review --base <ref>/);
 
   // 2. Git repo with a bundle lacking straddle-payment-review also skips review cleanly with guidance.
   const noReviewRepo = realpathSync(existingStraddleRepo());
@@ -4663,7 +4689,7 @@ test('wizard add skips payment review gracefully on non-git repos and bundles wi
   assert.equal(noReviewRes.code, 0, noReviewRes.stdout + noReviewRes.stderr);
   assert.equal(launches(noReviewClaude).length, 2);
   assert.match(noReviewRes.stdout, /does not include straddle-payment-review/);
-  assert.match(noReviewRes.stdout, /wizard review --base <ref>/);
+  assert.match(noReviewRes.stdout, /straddle-wizard review --base <ref>/);
 
   // 3. Manual mode: status --json keeps Phase 1 paste while ADD_PLAN is Draft, withholds Phase 2 without Sandbox config, and emits Phase 2 once approved and configured.
   const manualRepo = existingStraddleRepo();
@@ -4996,7 +5022,7 @@ test('wizard upgrade --json, offline fallback, Done read-only exit, and non-Stra
   });
   assert.equal(greenRes.code, 1, greenRes.stdout + greenRes.stderr);
   assert.match(greenRes.stdout, /No existing Straddle integration was detected/);
-  assert.match(greenRes.stdout, /Run `wizard` for greenfield onboarding/);
+  assert.match(greenRes.stdout, /Run `straddle-wizard` for greenfield onboarding/);
   assert.equal(launches(claude).length, 0);
   assert.equal(existsSync(join(green, '.straddle-wizard')), false);
 });
@@ -5077,13 +5103,13 @@ test('wizard upgrade Manual Stop here leaves work in place and never offers a ge
   const status = await runWizard(['status', '--json'], opts);
   assert.equal(status.code, 0, status.stderr);
   assert.equal(JSON.parse(status.stdout).run.paste, null);
-  assert.match(JSON.parse(status.stdout).run.progress, /wizard upgrade/);
+  assert.match(JSON.parse(status.stdout).run.progress, /straddle-wizard upgrade/);
   const resume = await runWizard(['resume', '--mode', 'auto'], { ...opts, input: ['1'] });
   assert.equal(resume.code, 1, resume.stdout + resume.stderr);
-  assert.match(resume.stdout, /wizard upgrade/);
+  assert.match(resume.stdout, /straddle-wizard upgrade/);
   const start = await runWizard([], { ...opts, input: ['2'] });
   assert.equal(start.code, 130, start.stdout + start.stderr);
-  assert.match(start.stdout, /wizard upgrade/);
+  assert.match(start.stdout, /straddle-wizard upgrade/);
   assert.doesNotMatch(start.stdout, /Resume the skill:straddle-best-practices/);
   assert.deepEqual(readReceipt(repo), saved);
   assert.equal(launches(claude).length, 0);
@@ -5162,7 +5188,7 @@ test('wizard upgrade Apply guided SDK upgrade protects prior and additive contra
       assert.equal(readFileSync(join(repo, name), 'utf8'), expected, `${name} must remain untouched`);
     }
     for (const blocked of ['straddle-integration-plan.md', 'straddle-integration-report.md', 'straddle-add-plan.md', 'straddle-add-report.md']) {
-      assert.ok(r.stdout.includes(`Blocked an edit to a prior contract file during wizard upgrade: ${blocked}`), r.stdout);
+      assert.ok(r.stdout.includes(`Blocked an edit to a prior contract file during straddle-wizard upgrade: ${blocked}`), r.stdout);
     }
 
     // Upgrade summary reports before -> after SDK, upgrade report, changed files, and payment review.
@@ -5233,7 +5259,7 @@ test('wizard upgrade hands off a selected missing feature directly into wizard a
 
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /Straddle Upgrade Audit/);
-    assert.match(r.stdout, /Which missing feature do you want to add with `wizard add`\?/);
+    assert.match(r.stdout, /Which missing feature do you want to add with `straddle-wizard add`\?/);
     assert.doesNotMatch(r.stdout, /What do you want to build\?/);
     assert.equal(existsSync(join(repo, 'straddle-upgrade-report.md')), false);
     assert.equal(existsSync(join(repo, 'src/payouts.ts')), true);
@@ -5313,7 +5339,7 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(nonGit.code, 0, nonGit.stdout + nonGit.stderr);
     assert.equal(launches(nonGitClaude).length, 1);
     assert.match(nonGit.stdout, /Payment review skipped/);
-    assert.match(nonGit.stdout, /wizard review --base <ref>/);
+    assert.match(nonGit.stdout, /straddle-wizard review --base <ref>/);
     assert.match(nonGit.stdout, /SDK\s+@straddlecom\/straddle \^1\.0\.4 -> @straddlecom\/straddle \^1\.1\.0/);
 
     // 2. Manual mode (Codex) prints handoff, warns if a prior contract changes, and skips unsupported review.

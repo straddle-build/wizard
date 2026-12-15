@@ -9,6 +9,7 @@ import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
 import { sanitize } from './tui.ts';
+import { wizardCommandPrefix } from './command.ts';
 
 export interface AskOptions {
   question: string;
@@ -210,26 +211,27 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   if (chosen && !requested) {
     return fallback(`Wizard does not start ${CLIENT_LABEL[chosen]} for a public docs question. Only Claude Code and Codex can limit a headless session to the public Docs MCP. Your question was not sent to another agent. Use the straddle-ask skill in your agent, or choose --client claude or --client codex.`);
   }
-  let failure = 'Wizard could not start an agent in a temporary directory. Run `wizard doctor`.';
+  const prefix = wizardCommandPrefix({ env });
+  let failure = `Wizard could not start an agent in a temporary directory. Run \`${prefix} doctor\`.`;
   try {
     const selected = await withTemp(dir => selectClient(requested, opts, dir));
     if (signal?.aborted) return 130;
     if (typeof selected === 'number') return selected;
     if (!selected) {
       const name = chosen ? CLIENT_LABEL[chosen] : 'Claude Code or Codex';
-      return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`wizard doctor\`.`);
+      return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`${prefix} doctor\`.`);
     }
     const { client, bin } = selected;
     const label = CLIENT_LABEL[client];
     const path = opts.bundlePath ?? env.STRADDLE_WIZARD_BUNDLE;
-    failure = 'Wizard could not load the Straddle plugin. Check your connection and run `wizard install`.';
+    failure = `Wizard could not load the Straddle plugin. Check your connection and run \`${prefix} install\`.`;
     let check = path ? loadLocalBundle(path) : loadCachedRelease(env);
     if (!check.ok && !path) {
       if (/^(1|true|yes)$/i.test(env.STRADDLE_WIZARD_OFFLINE ?? '')) {
-        return fallback('Wizard is offline and has no verified plugin. Reconnect and run `wizard install`.');
+        return fallback(`Wizard is offline and has no verified plugin. Reconnect and run \`${prefix} install\`.`);
       }
       if (!opts.yes && !await opts.confirmDownload?.()) {
-        return fallback('No verified plugin is available. Run `wizard install` or use `--yes` to download it.');
+        return fallback(`No verified plugin is available. Run \`${prefix} install\` or use \`--yes\` to download it.`);
       }
       if (signal?.aborted) return 130;
       const release = pickRelease(await listReleases(env, {}, signal));
@@ -239,9 +241,9 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       if (signal?.aborted) return 130;
     }
     if (!check.ok) return fallback(failure);
-    if (!hasAskSkill(check.bundle)) return fallback('This plugin does not include straddle-ask. Run `wizard update` or choose a newer `--bundle`.');
+    if (!hasAskSkill(check.bundle)) return fallback(`This plugin does not include straddle-ask. Run \`${prefix} update\` or choose a newer \`--bundle\`.`);
     const pluginDir = check.bundle.path;
-    failure = `${label} could not answer. Check your connection and sign-in, then run \`wizard doctor\`.`;
+    failure = `${label} could not answer. Check your connection and sign-in, then run \`${prefix} doctor\`.`;
     return await withTemp(async configDir => {
       const workDir = join(configDir, 'work');
       mkdirSync(workDir, { mode: 0o700 });

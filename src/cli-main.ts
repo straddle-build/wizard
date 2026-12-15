@@ -14,6 +14,7 @@ import {
   isReviewClientName, removePlan, runCommands, sessionPluginPlan, updatePlan,
   type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
 } from './clients.ts';
+import { wizardCommandPrefix, wizardCommandTokens } from './command.ts';
 import type { CompanionDisclosureRequest } from './companion-view.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
@@ -37,37 +38,39 @@ import { WIZARD_VERSION } from './version.ts';
 import { findActions, formatWhich, isWhichQuery } from './which.ts';
 import { Numbered } from './workspace-screen.ts';
 
-const USAGE = `Straddle Wizard ${WIZARD_VERSION}
+function usage(env: NodeJS.ProcessEnv): string {
+  const prefix = wizardCommandPrefix({ env });
+  return `Straddle Wizard ${WIZARD_VERSION}
 
 Ask about Straddle, browse payment guides, or work on an integration with your coding agent.
 
-  wizard                       Open Wizard Home in an interactive terminal
-  wizard companion [--plain]   Connect to a pending Claude Code planning session
-  wizard agent-context [--json]  Describe supported commands and their effects without reading a project or starting an agent
-  wizard which <query> [--json]  Find ranked Wizard actions by describing a task without running them
-  wizard integration           Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
-  wizard resume                Pick up at the first unfinished step, from the files the skills wrote
-  wizard setup | plan | integrate | test
-  wizard adopt                 Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
-  wizard add [capability]      Add one Straddle capability to an existing integration (plan approval, Sandbox test, payment review)
-  wizard upgrade [--json]      Check installed SDK and changelog gaps, apply a guided SDK upgrade, or add missing features
-  wizard get-started | migrate | go-live
-  wizard audit [area] [--fix]  Run the full integration audit, or a targeted audit area declared in the plugin bundle
-  wizard review --base <ref> [--ci] [--json] [--client claude|codex]
-                               Run isolated read-only payment review on git diff from <ref> to HEAD
-  wizard playbook list [--json]    Browse payment guides offline without connecting an account
-  wizard playbook <name> [--json]  Show the evidence and time basis for a guide without running it
-  wizard ask <question>        Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
-  wizard skill list [--json]   List all skills in the resolved Straddle plugin bundle
-  wizard skill <name>          Run any published skill directly in your coding agent (alias: skill run <name>)
-  wizard update                Bring the Straddle skills up to date, show what changed, and update every agent that has them
-  wizard install | update | remove [--client ${PLUGIN_INSTALL_CLIENTS.join('|')}] [--yes]
-  wizard mcp add | mcp remove [--client ${MCP_CLIENT_NAMES.join('|')}] [--yes] [--dry-run]
-  wizard mcp tutorial [--json] Verify hosted Sandbox MCP connectivity in read-only mode without editing repo files
-  wizard doctor [--json]       Run local zero-agent setup diagnostics (Node, Straddle CLI auth/capabilities, clients, MCP)
-  wizard status [--json]
-  wizard log                   Open this repo's recorded sessions as a local page, grouped by step, secrets redacted
-  wizard summary [--json]      Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
+  ${prefix}                           Open Wizard Home in an interactive terminal
+  ${prefix} companion [--plain]       Connect to a pending Claude Code planning session
+  ${prefix} agent-context [--json]    Describe supported commands and their effects without reading a project or starting an agent
+  ${prefix} which <query> [--json]    Find ranked Wizard actions by describing a task without running them
+  ${prefix} integration               Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
+  ${prefix} resume                    Pick up at the first unfinished step, from the files the skills wrote
+  ${prefix} setup | plan | integrate | test
+  ${prefix} adopt                     Inspect an existing Straddle integration and draft a reviewable baseline plan (no code edits)
+  ${prefix} add [capability]          Add one Straddle capability to an existing integration (plan approval, Sandbox test, payment review)
+  ${prefix} upgrade [--json]          Check installed SDK and changelog gaps, apply a guided SDK upgrade, or add missing features
+  ${prefix} get-started | migrate | go-live
+  ${prefix} audit [area] [--fix]      Run the full integration audit, or a targeted audit area declared in the plugin bundle
+  ${prefix} review --base <ref> [--ci] [--json] [--client claude|codex]
+${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git diff from <ref> to HEAD
+  ${prefix} playbook list [--json]    Browse payment guides offline without connecting an account
+  ${prefix} playbook <name> [--json]  Show the evidence and time basis for a guide without running it
+  ${prefix} ask <question>            Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
+  ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
+  ${prefix} skill <name>              Run any published skill directly in your coding agent (alias: skill run <name>)
+  ${prefix} update                    Bring the Straddle skills up to date, show what changed, and update every agent that has them
+  ${prefix} install | update | remove [--client ${PLUGIN_INSTALL_CLIENTS.join('|')}] [--yes]
+  ${prefix} mcp add | mcp remove [--client ${MCP_CLIENT_NAMES.join('|')}] [--yes] [--dry-run]
+  ${prefix} mcp tutorial [--json]     Verify hosted Sandbox MCP connectivity in read-only mode without editing repo files
+  ${prefix} doctor [--json]           Run local zero-agent setup diagnostics (Node, Straddle CLI auth/capabilities, clients, MCP)
+  ${prefix} status [--json]
+  ${prefix} log                       Open this repo's recorded sessions as a local page, grouped by step, secrets redacted
+  ${prefix} summary [--json]          Generate a redaction-verified PR and compliance summary (straddle-pr-summary.md)
 
 Options
   --preview           Open Wizard Home, with numbered menus if the full-screen workspace isn't available
@@ -76,14 +79,15 @@ Options
   --client <name>     ${CLIENT_NAMES.join(', ')} (MCP also accepts ${MCP_ONLY_CLIENT_NAMES.join(', ')})
                       Ask and payment review support Claude Code and Codex only.
   --mode <mode>       auto (Launch agent) or manual (Use existing session). Omit --client in manual mode for any other agent.
-  --base <ref>        Git base for payment review (required for wizard review; skill defaults to HEAD^)
-  --ci                Run wizard review non-interactively without prompts
+  --base <ref>        Git base for payment review (required for ${prefix} review; skill defaults to HEAD^)
+  --ci                Run ${prefix} review non-interactively without prompts
   --fix               Remediate selected Critical/High audit findings, then run payment review. With closed piped input, select all.
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Download the skills and run install/update/remove/mcp commands without asking
-  --dry-run           Print the wizard mcp add/remove plan without modifying anything
+  --dry-run           Print the ${prefix} mcp add/remove plan without modifying anything
   --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, agent-context, and which`;
+}
 
 function fail(message: string, code = 2): never {
   process.stderr.write(`${message}\n`);
@@ -132,21 +136,21 @@ function readArgs() {
       if (!arg.startsWith('-')) { firstCommand = arg; break; }
     }
     if (firstCommand === 'agent-context') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard agent-context [--json] [--plain] [--bundle <path>].');
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} agent-context [--json] [--plain] [--bundle <path>].`);
     }
     if (firstCommand === 'which') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Use wizard which <query> [--json] [--plain] [--bundle <path>].');
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} which <query> [--json] [--plain] [--bundle <path>].`);
     }
     if (firstCommand === 'playbook') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', 'Invalid option. `wizard playbook` accepts only `--json` and `--plain`.');
+      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Invalid option. \`${prefix} playbook\` accepts only \`--json\` and \`--plain\`.`);
     }
     if (firstCommand === 'ask' || (firstCommand === 'skill' && rawArgs.includes(ASK_SKILL))) {
-      fail('Use wizard ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].');
+      fail(`Use ${prefix} ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].`);
     }
     if (firstCommand === 'review' && rawArgs.includes('--json')) {
       emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
     }
-    return fail(`${message}\n\n${USAGE}`);
+    return fail(`${message}\n\n${usage(env)}`);
   }
 }
 
@@ -177,7 +181,7 @@ async function companion(args: string[]) {
   if (args[0] && !args[0].startsWith('-')) {
     return runCompanionAgentCommand(args, { env, cwd: process.cwd(), cliEntrypoint: process.argv[1] });
   }
-  const usage = 'Use wizard companion [--run <id>] [--dir <path>] [--plain].';
+  const usage = `Use ${prefix} companion [--run <id>] [--dir <path>] [--plain].`;
   let values;
   try {
     ({ values } = parseArgs({ args, options: { run: { type: 'string' }, dir: { type: 'string' }, plain: { type: 'boolean' } } }));
@@ -192,6 +196,7 @@ async function companion(args: string[]) {
 }
 
 const env = process.env;
+const prefix = wizardCommandPrefix({ env });
 if (process.argv[2] === 'companion') {
   const code = await companion(process.argv.slice(3));
   await new Promise<void>(done => process.stdout.write('', () => done()));
@@ -205,20 +210,20 @@ if ((discovery === 'agent-context' || discovery === 'which') && (values.json || 
   const json = Boolean(values.json);
   const query = positionals[1];
   if (discovery === 'agent-context' && positionals.length !== 1) {
-    failDiscovery(json, 'invalid_arguments', 'wizard agent-context takes no positional arguments.');
+    failDiscovery(json, 'invalid_arguments', `${prefix} agent-context takes no positional arguments.`);
   }
   if (discovery === 'which' && (positionals.length !== 2 || !isWhichQuery(query))) {
-    failDiscovery(json, 'invalid_arguments', 'Use wizard which \"describe a task\". Supply one nonblank query of up to 256 characters without control characters.');
+    failDiscovery(json, 'invalid_arguments', `Use ${prefix} which \"describe a task\". Supply one nonblank query of up to 256 characters without control characters.`);
   }
   if (Object.keys(values).some(key => !['json', 'plain', 'bundle'].includes(key))) {
-    failDiscovery(json, 'unsupported_option', `wizard ${discovery} accepts only --json, --plain and --bundle <path>.`);
+    failDiscovery(json, 'unsupported_option', `${prefix} ${discovery} accepts only --json, --plain and --bundle <path>.`);
   }
   if (values.bundle !== undefined && !values.bundle.trim()) failDiscovery(json, 'invalid_arguments', '--bundle requires a non-empty path.');
   try {
     const { buildAgentContext, formatAgentContext, inspectAgentBundle } = await import('./agent-context.ts');
     const bundle = inspectAgentBundle(env, values.bundle);
     if (values.bundle && !bundle) failDiscovery(json, 'invalid_arguments', 'Choose a readable, compatible Straddle plugin directory for --bundle.');
-    const context = buildAgentContext(bundle);
+    const context = buildAgentContext(bundle, wizardCommandTokens({ env }));
     const output = query !== undefined ? formatWhich(findActions(query, context, values.bundle !== undefined), json)
       : json ? JSON.stringify(context, null, 2) : formatAgentContext(context);
     await new Promise<void>(resolve => process.stdout.write(`${output}\n`, () => resolve()));
@@ -231,17 +236,17 @@ if ((discovery === 'agent-context' || discovery === 'which') && (values.json || 
 if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.version))) {
   const json = Boolean(values.json);
   const unsupported = Object.keys(values).find((flag) => flag !== 'json' && flag !== 'plain');
-  if (unsupported) failDiscovery(json, 'unsupported_option', `\`--${unsupported}\` is not supported with \`wizard playbook\`.`);
+  if (unsupported) failDiscovery(json, 'unsupported_option', `\`--${unsupported}\` is not supported with \`${prefix} playbook\`.`);
   const name = positionals[1];
   if (name === undefined || positionals.length > 2) {
-    failDiscovery(json, 'invalid_arguments', 'Use `wizard playbook list` or `wizard playbook <name>`.', PLAYBOOK_SLUGS);
+    failDiscovery(json, 'invalid_arguments', `Use \`${prefix} playbook list\` or \`${prefix} playbook <name>\`.`, PLAYBOOK_SLUGS);
   }
   let output: string;
   if (name === 'list') {
     output = formatPlaybookList(json);
   } else {
     const guide = resolvePlaybook(name);
-    if (!guide) failDiscovery(json, 'unknown_playbook', 'Unknown playbook. Run `wizard playbook list` to see the guides.', PLAYBOOK_SLUGS);
+    if (!guide) failDiscovery(json, 'unknown_playbook', `Unknown playbook. Run \`${prefix} playbook list\` to see the guides.`, PLAYBOOK_SLUGS);
     output = formatPlaybook(guide, json);
   }
   await new Promise<void>((done) => process.stdout.write(`${output}\n`, () => done()));
@@ -249,14 +254,14 @@ if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.ve
 }
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }
-if (values.help || positionals[0] === 'help') { say(USAGE); process.exit(0); }
+if (values.help || positionals[0] === 'help') { say(usage(env)); process.exit(0); }
 
 const skillIndex = positionals[1] === 'run' ? 2 : 1;
 const askArgs = positionals[0] === 'ask' ? positionals.slice(1)
   : positionals[0] === 'skill' && positionals[skillIndex] === ASK_SKILL ? positionals.slice(skillIndex + 1) : undefined;
 if (askArgs) {
   const unsupported = Object.keys(values).find(key => !['client', 'bundle', 'plain', 'yes'].includes(key));
-  if (unsupported) fail(`\`--${unsupported}\` is not supported with \`wizard ask\`.`);
+  if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} ask\`.`);
   if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
   const client = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
   if (values.client !== undefined && !client) {
@@ -277,7 +282,7 @@ if (askArgs) {
       { label: 'Download', value: true }, { label: 'Cancel', value: false },
     ], 0) ?? false : undefined,
   });
-  if (code === 2) fail('Pass a question, for example: wizard ask "How do payment holds work?"');
+  if (code === 2) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
   await new Promise<void>(done => process.stdout.write('', () => done()));
   process.exit(code);
 }
@@ -302,7 +307,7 @@ function clientOption(): ClientName | undefined {
   if (values.client === undefined) return undefined;
   if (isClientName(values.client)) return values.client;
   if (isMcpOnlyClientName(values.client)) {
-    fail(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`wizard mcp add\`, \`wizard mcp remove\`, and \`wizard status\`. Use ${CLIENT_NAMES.join(', ')} for this command.`);
+    fail(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`${prefix} mcp add\`, \`${prefix} mcp remove\`, and \`${prefix} status\`. Use ${CLIENT_NAMES.join(', ')} for this command.`);
   }
   fail(`Unknown client. Use ${CLIENT_NAMES.join(', ')}.`);
 }
@@ -395,7 +400,7 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
   const bundle = localBundle?.ok ? localBundle.bundle : null;
   const state = inspectClient(client, env, bundle);
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }
-  if (kind === 'remove') return confirmAndRun(removePlan(state, bundle), `Remove the Straddle plugin from ${state.label}:`);
+  if (kind === 'remove') return confirmAndRun(removePlan(state, bundle, env), `Remove the Straddle plugin from ${state.label}:`);
   const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const pluginState: string = state.plugin.state;
@@ -410,7 +415,7 @@ async function configureMcp(action: 'add' | 'remove'): Promise<number> {
     say(`${state.label} isn't installed or isn't on your PATH.`);
     return 1;
   }
-  const plan = action === 'add' ? mcpAddPlan(state) : mcpRemovePlan(state);
+  const plan = action === 'add' ? mcpAddPlan(state, env) : mcpRemovePlan(state, env);
   const heading = action === 'add'
     ? `Register the Straddle API MCP and Docs MCP in ${state.label}:`
     : `Remove the Straddle MCP servers from ${state.label}:`;
@@ -418,7 +423,7 @@ async function configureMcp(action: 'add' | 'remove'): Promise<number> {
 }
 
 async function configurePlugin(kind: 'install' | 'update', state: ClientState, bundle: Bundle): Promise<number> {
-  const plan = kind === 'install' ? installPlan(state, bundle) : updatePlan(state, bundle);
+  const plan = kind === 'install' ? installPlan(state, bundle, env) : updatePlan(state, bundle, env);
   const code = await confirmAndRun(plan, `${kind === 'install' ? 'Install' : 'Update'} the Straddle plugin in ${state.label} from the ${bundleLabel(bundle)}:`);
   if (state.name === 'cursor' || code !== 0) return code;
   // Success means the copy the client loads is the Wizard's bundle, not only that the native commands exited 0.
@@ -448,7 +453,7 @@ async function update(): Promise<number> {
     return pluginState === 'installed' || pluginState === 'disabled';
   });
   if (!installed.length) {
-    say('No agent here has the Straddle plugin installed, so the skills are all up to date. `wizard` loads them into the sessions it starts; `wizard install --client <name>` installs them in an agent.');
+    say(`No agent here has the Straddle plugin installed, so the skills are all up to date. \`${prefix}\` loads them into the sessions it starts; \`${prefix} install --client <name>\` installs them in an agent.`);
     return 0;
   }
   let code = 0;
@@ -470,9 +475,9 @@ function status(): number {
   const mcpClients = MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env));
   const config = straddleConfiguration(env, repo);
   const cli = bundledCli();
-  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config) : null;
+  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
   const run = mergedReceipt
-    ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt), paste: handoff?.prompt ?? null }
+    ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt, env), paste: handoff?.prompt ?? null }
     : loaded.kind === 'invalid' ? { error: `unreadable receipt: ${loaded.reason}` } : null;
   const report = {
     wizard: WIZARD_VERSION,
@@ -533,7 +538,7 @@ async function skillList(): Promise<number> {
   const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const { bundle } = prepared;
-  const skills = bundleSkillCatalog(bundle);
+  const skills = bundleSkillCatalog(bundle, env);
   if (values.json) {
     say(JSON.stringify({ bundle: bundleLabel(bundle), path: bundle.path, skills }, null, 2));
     return 0;
@@ -549,7 +554,7 @@ async function runSkill(target: string, commandArgs: readonly string[]): Promise
   const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const resolved = resolveBundleSkill(prepared.bundle, target);
-  if (!resolved.ok) fail(formatSkillError(resolved, prepared.bundle), 2);
+  if (!resolved.ok) fail(formatSkillError(resolved, prepared.bundle, env), 2);
   if (resolved.skill === REVIEW_SKILL) return review(values.base ?? 'HEAD^', prepared.bundle);
   return journey((opts) => start(`skill:${resolved.skill}`, opts), { resolvedBundle: prepared.bundle, commandArgs });
 }
@@ -561,9 +566,9 @@ async function runAudit(area?: string): Promise<number> {
   const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const resolved = resolveAuditTarget(prepared.bundle, area);
-  if (!resolved.ok) fail(formatAuditError(resolved, prepared.bundle), 2);
+  if (!resolved.ok) fail(formatAuditError(resolved, prepared.bundle, env), 2);
   if (resolved.kind === 'review') {
-    if (values.fix) fail('`--fix` is only supported with `wizard audit` (not payment review).');
+    if (values.fix) fail(`\`--fix\` is only supported with \`${prefix} audit\` (not payment review).`);
     return review(values.base ?? 'HEAD^', prepared.bundle);
   }
   if (values.base !== undefined) fail('`--base` is only supported with payment review.');
@@ -577,7 +582,7 @@ async function runAdd(capability?: string): Promise<number> {
   modeOption();
   if (capability !== undefined) {
     const resolved = resolveAddCapability(capability);
-    if (!resolved.ok) fail(formatAddCapabilityError(resolved), 2);
+    if (!resolved.ok) fail(formatAddCapabilityError(resolved, env), 2);
     return journey((opts) => start('add', opts), { commandArgs: ['add', resolved.capability], addCapability: resolved.capability });
   }
   return journey((opts) => start('add', opts), { commandArgs: ['add'] });
@@ -606,7 +611,7 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
-  process.on('SIGINT', () => handleInterrupt(lines));
+  process.on('SIGINT', () => handleInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
   return run(opts);
@@ -615,14 +620,14 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
 // Built from the run record in this repo; a pipe gets the page's path instead of a browser.
 async function log(): Promise<number> {
   const path = await writeLog(repo);
-  if (!path) fail(`No Wizard session is recorded in ${repo}: ${WIZARD_DIR}/events.jsonl is missing or empty. Run \`wizard\` first.`, 1);
+  if (!path) fail(`No Wizard session is recorded in ${repo}: ${WIZARD_DIR}/events.jsonl is missing or empty. Run \`${prefix}\` first.`, 1);
   if (process.stdout.isTTY) openFile(path);
   say(`Session log: ${path}`);
   return 0;
 }
 
 function summary(): number {
-  const result = generatePrSummary(repo, exclude);
+  const result = generatePrSummary(repo, exclude, env);
   if (!result.ok) {
     if (values.json) {
       say(JSON.stringify({ ok: false, error: result.reason }, null, 2));
@@ -659,7 +664,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
     fail(reason, 2);
   };
 
-  if (base === undefined) return usageError('`wizard review` requires `--base <ref>`.');
+  if (base === undefined) return usageError(`\`${prefix} review\` requires \`--base <ref>\`.`);
   if (values.mode === 'manual') return usageError('Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.');
   const baseErr = validateBaseRef(base);
   if (baseErr) return usageError(baseErr);
@@ -670,10 +675,10 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
       return usageError(`Payment review is not supported in ${CLIENT_LABEL[values.client]}. Only Claude Code and Codex can enforce an isolated read-only review. Use --client claude or --client codex.`);
     }
     if (isMcpOnlyClientName(values.client)) {
-      return usageError(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`wizard mcp add\`, \`wizard mcp remove\`, and \`wizard status\`. Use --client claude or --client codex for wizard review.`);
+      return usageError(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`${prefix} mcp add\`, \`${prefix} mcp remove\`, and \`${prefix} status\`. Use --client claude or --client codex for ${prefix} review.`);
     }
     if (!isReviewClientName(values.client)) {
-      return usageError('Unknown client. Use claude or codex for wizard review.');
+      return usageError(`Unknown client. Use claude or codex for ${prefix} review.`);
     }
     explicitClient = values.client;
   }
@@ -701,7 +706,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
       const { client, state } = installed[0]!;
       if (resolvedBundle) {
         if (client === 'codex' && !state.plugin.verified) {
-          return { ok: false, reason: 'Codex must load the selected Straddle bundle. Run `wizard install --client codex` with the same bundle, then retry.', exitCode: 1 };
+          return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };
         }
         return { ok: true, client, bundle: resolvedBundle };
       }
@@ -751,10 +756,10 @@ async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (values.preview && values.plain) failOrReviewJson('Choose either `--preview` or `--plain`.');
   if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
-  if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
-  if (command === 'upgrade' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${USAGE}`);
+  if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${usage(env)}`);
+  if (command === 'upgrade' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${usage(env)}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
-  if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${USAGE}`);
+  if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${usage(env)}`);
   const isReview = command === 'review' && sub === undefined;
   const isDoctor = command === 'doctor' && sub === undefined;
   const isUpgrade = command === 'upgrade' && sub === undefined;
@@ -762,9 +767,9 @@ async function main(): Promise<number> {
   const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
   if (values.base !== undefined && !isReview && !isReviewSkill && command !== 'audit') fail('`--base` is only supported with payment review.');
-  if (values.ci && !isReview) fail('`--ci` is only supported with `wizard review`.');
-  if (values.fix && command !== 'audit') failOrReviewJson('`--fix` is only supported with `wizard audit`.');
-  if (values['dry-run'] && !isMcp) failOrReviewJson('`--dry-run` is only supported with `wizard mcp add` and `wizard mcp remove`.');
+  if (values.ci && !isReview) fail(`\`--ci\` is only supported with \`${prefix} review\`.`);
+  if (values.fix && command !== 'audit') failOrReviewJson(`\`--fix\` is only supported with \`${prefix} audit\`.`);
+  if (values['dry-run'] && !isMcp) failOrReviewJson(`\`--dry-run\` is only supported with \`${prefix} mcp add\` and \`${prefix} mcp remove\`.`);
   const supportsJson = (command === 'status' && sub === undefined)
     || isDoctor
     || isMcpTutorial
@@ -773,10 +778,11 @@ async function main(): Promise<number> {
     || isReview
     || isUpgrade;
   if (values.json && !supportsJson) {
-    fail('`--json` is only supported with `wizard status`, `wizard doctor`, `wizard mcp tutorial`, `wizard skill list`, `wizard playbook`, `wizard review`, `wizard summary`, `wizard upgrade`, `wizard agent-context`, and `wizard which`.');
+    const commands = ['status', 'doctor', 'mcp tutorial', 'skill list', 'playbook', 'review', 'summary', 'upgrade', 'agent-context', 'which'];
+    fail(`\`--json\` is only supported with ${commands.map(name => `\`${prefix} ${name}\``).join(', ')}.`);
   }
   if (isDoctor) {
-    rejectOptions('wizard doctor', [
+    rejectOptions(`${prefix} doctor`, [
       ['--dir', values.dir !== undefined],
       ['--client', values.client !== undefined],
       ['--mode', values.mode !== undefined],
@@ -787,7 +793,7 @@ async function main(): Promise<number> {
     return runDoctorCommand({ env, json: Boolean(values.json) });
   }
   if (isMcpTutorial) {
-    rejectOptions('wizard mcp tutorial', [
+    rejectOptions(`${prefix} mcp tutorial`, [
       ['--dir', values.dir !== undefined],
       ['--client', values.client !== undefined],
       ['--mode', values.mode !== undefined],
@@ -821,7 +827,7 @@ async function main(): Promise<number> {
   if (command === 'add') return runAdd(sub);
   if (isUpgrade) {
     if (values.json) {
-      rejectOptions('wizard upgrade --json', [
+      rejectOptions(`${prefix} upgrade --json`, [
         ['--client', values.client !== undefined],
         ['--mode', values.mode !== undefined],
         ['--yes', Boolean(values.yes)],
@@ -840,14 +846,14 @@ async function main(): Promise<number> {
   if (command === 'summary' && sub === undefined) return summary();
   if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub);
   if (command === 'skill') {
-    if (sub === undefined) fail('Name a skill: wizard skill <name>, or run `wizard skill list`.');
+    if (sub === undefined) fail(`Name a skill: ${prefix} skill <name>, or run \`${prefix} skill list\`.`);
     if (sub === 'list') return skillList();
     if (sub === 'run') {
-      if (!name) fail('Name the skill: wizard skill <name> (or wizard skill run <name>). See `wizard skill list`.');
+      if (!name) fail(`Name the skill: ${prefix} skill <name> (or ${prefix} skill run <name>). See \`${prefix} skill list\`.`);
       return runSkill(name, ['skill', 'run', name]);
     }
     return runSkill(sub, ['skill', sub]);
   }
-  fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
+  fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${usage(env)}`);
 }
 process.exitCode = await main().finally(() => workspace?.release());

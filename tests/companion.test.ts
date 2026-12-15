@@ -83,7 +83,7 @@ test('a manual attachment claims the pending run once, including through a canon
   const { code, json } = await call(['open', '--client', 'claude']);
   assert.equal(code, 0);
   assert.equal(json.status, 'fallback');
-  assert.equal(json.fallbackCommand, 'wizard');
+  assert.equal(json.fallbackCommand, 'straddle-wizard');
   const { runId } = json;
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
   if (process.platform !== 'win32') {
@@ -109,6 +109,17 @@ test('a manual attachment claims the pending run once, including through a canon
   assert.equal(repeat.json.runId, runId);
   assert.equal(host.refresh().question, null);
   assert.equal((await call(['open', '--no-launch'], undefined, { CLAUDE_CODE_SESSION_ID: 'other-session' })).code, 1);
+});
+
+test('Companion offers a manual connection with the current launcher and ignores unsafe overrides', async t => {
+  const { call } = fixture(t);
+  const open = (env: NodeJS.ProcessEnv) => call(['open', '--no-launch'], { question }, env);
+  const wrapped = await open({ STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  assert.equal(wrapped.json.fallbackCommand, 'straddle wizard');
+  const retry = await open({ STRADDLE_WIZARD_COMMAND: 'sk_test_secret; bad', npm_command: 'exec', npm_execpath: '/bin/npm' });
+  assert.equal(retry.json.runId, wrapped.json.runId);
+  assert.equal(retry.json.fallbackCommand, 'npx @straddlecom/wizard@latest');
+  assert.doesNotMatch(retry.out + retry.error, /sk_test_secret/);
 });
 
 test('all agent verbs require the actual owner session, live PID, repo and run ID', async t => {

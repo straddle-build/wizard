@@ -21,7 +21,7 @@ test('the versioned catalog covers the public programs, direct tools and command
   assert.equal(catalog.wizard_version, WIZARD_VERSION);
   assert.equal(byId.size, catalog.actions.length, 'action IDs must be unique');
   for (const action of catalog.actions) {
-    assert.equal(action.argv[0], 'wizard', action.id);
+    assert.equal(action.argv[0], 'straddle-wizard', action.id);
     assert.ok(action.argv.every(arg => arg && !/\s/.test(arg)), action.id);
     assert.equal(action.supported, true, action.id);
     assert.ok(['available', 'unknown', 'guide_only'].includes(action.availability), action.id);
@@ -43,30 +43,30 @@ test('the versioned catalog covers the public programs, direct tools and command
   }
   for (const name of Object.keys(PROGRAMS)) {
     const program = byId.get(name)!;
-    assert.deepEqual(program.argv, ['wizard', name]);
+    assert.deepEqual(program.argv, ['straddle-wizard', name]);
     assert.equal(program.interactive_only, true, name);
     assert.ok(program.effects.includes('project_read'), name);
     assert.notEqual(program.approval, 'none', name);
   }
   for (const cmd of ['resume', 'upgrade', 'log', 'summary', 'skill list', 'install', 'update', 'remove', 'mcp add', 'mcp remove', 'mcp tutorial', 'doctor', 'status', 'agent-context']) {
-    assert.deepEqual(byId.get(cmd.replace(' ', '.'))?.argv, ['wizard', ...cmd.split(' ')]);
+    assert.deepEqual(byId.get(cmd.replace(' ', '.'))?.argv, ['straddle-wizard', ...cmd.split(' ')]);
   }
-  assert.deepEqual(byId.get('home')?.argv, ['wizard']);
+  assert.deepEqual(byId.get('home')?.argv, ['straddle-wizard']);
   assert.deepEqual(byId.get('home')?.effects, []);
   assert.deepEqual(byId.get('home')?.prerequisites, ['Interactive terminal']);
   assert.ok(!byId.get('home')?.flags.includes('--dir'));
-  assert.deepEqual(byId.get('help')?.argv, ['wizard', '--help']);
-  assert.ok(byId.get('help')?.aliases.some(argv => argv.join(' ') === 'wizard help'));
-  assert.deepEqual(byId.get('version')?.argv, ['wizard', '--version']);
+  assert.deepEqual(byId.get('help')?.argv, ['straddle-wizard', '--help']);
+  assert.ok(byId.get('help')?.aliases.some(argv => argv.join(' ') === 'straddle-wizard help'));
+  assert.deepEqual(byId.get('version')?.argv, ['straddle-wizard', '--version']);
   const which = byId.get('which')!;
-  assert.deepEqual(which.argv, ['wizard', 'which', '<query>']);
+  assert.deepEqual(which.argv, ['straddle-wizard', 'which', '<query>']);
   assert.ok(which.inputs.some(input => input.name === 'query' && input.required));
   assert.deepEqual(which.effects, []);
   assert.equal(which.approval, 'none');
-  assert.deepEqual(byId.get('skill.run')?.argv, ['wizard', 'skill', '<name>']);
-  assert.deepEqual(byId.get('skill.run')?.aliases, [['wizard', 'skill', 'run', '<name>']]);
+  assert.deepEqual(byId.get('skill.run')?.argv, ['straddle-wizard', 'skill', '<name>']);
+  assert.deepEqual(byId.get('skill.run')?.aliases, [['straddle-wizard', 'skill', 'run', '<name>']]);
   assert.ok(byId.get('skill.run')?.inputs.some(input => input.name === 'name' && input.required));
-  assert.deepEqual(byId.get('audit.area')?.argv, ['wizard', 'audit', '<area>']);
+  assert.deepEqual(byId.get('audit.area')?.argv, ['straddle-wizard', 'audit', '<area>']);
   assert.ok(!byId.get('audit.area')?.flags.includes('--fix'));
   for (const id of ['skill.run', 'audit.area']) {
     const action = byId.get(id)!;
@@ -75,9 +75,10 @@ test('the versioned catalog covers the public programs, direct tools and command
     assert.deepEqual(choices(action, '--mode'), ['auto', 'manual'], id);
     assert.match(action.summary, /only .*review.*--base.*Claude Code or Codex in Auto mode/i);
   }
-  assert.deepEqual(byId.get('audit.fix')?.argv, ['wizard', 'audit', '--fix']);
+  assert.deepEqual(byId.get('audit.fix')?.argv, ['straddle-wizard', 'audit', '--fix']);
   assert.ok(byId.get('audit.fix')?.effects.includes('code_edit'));
   assert.ok(byId.get('audit.fix')?.effects.includes('sandbox_write'));
+  assert.ok(!byId.get('audit.fix')?.effects.includes('plan_write'));
   assert.match(byId.get('audit.fix')!.approval, /approve.*sandbox write/i);
   assert.ok(!byId.get('audit')?.effects.includes('code_edit'));
 });
@@ -95,13 +96,13 @@ test('full integration, implementation and additive changes expose different pre
   assert.doesNotMatch(integration.prerequisites.join(' '), /straddle-integration-plan/);
   assert.match(integrate.title, /implementation.*only/i);
   assert.match(integrate.prerequisites.join(' '), /approved straddle-integration-plan\.md/i);
-  assert.deepEqual(integrate.recovery?.argv, ['wizard', 'plan']);
+  assert.deepEqual(integrate.recovery?.argv, ['straddle-wizard', 'plan']);
   assert.ok(!byId.get('plan')?.effects.includes('code_edit'));
   assert.ok(!byId.get('adopt')?.effects.includes('sandbox_write'));
   for (const capability of ADD_CAPABILITIES) {
     const action = byId.get(`add.${capability}`)!;
-    assert.deepEqual(action.argv, ['wizard', 'add', capability]);
-    assert.deepEqual(action.aliases, ADD_CAPABILITY_SPECS[capability].aliases.map(alias => ['wizard', 'add', alias]));
+    assert.deepEqual(action.argv, ['straddle-wizard', 'add', capability]);
+    assert.deepEqual(action.aliases, ADD_CAPABILITY_SPECS[capability].aliases.map(alias => ['straddle-wizard', 'add', alias]));
     assert.match(action.prerequisites.join(' '), /existing Straddle integration/i);
     assert.ok(action.effects.includes('sandbox_write'));
     assert.match(action.approval, /plan.*each Sandbox write/i);
@@ -115,7 +116,7 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
     'playbook.list', ...PLAYBOOKS.map(guide => guide.id),
   ]));
   const review = byId.get('review')!;
-  assert.deepEqual(review.argv, ['wizard', 'review', '--base', '<ref>']);
+  assert.deepEqual(review.argv, ['straddle-wizard', 'review', '--base', '<ref>']);
   assert.ok(review.flags.includes('--ci'));
   assert.ok(review.inputs.some(input => input.name === '--base' && input.required));
   assert.deepEqual(choices(review, '--client'), ['claude', 'codex']);
@@ -134,7 +135,7 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
   assert.ok(byId.get('mcp.remove')?.flags.includes('--dry-run'));
   assert.equal(byId.get('upgrade')?.interactive_only, true);
   const check = byId.get('upgrade.json')!;
-  assert.deepEqual(check.argv, ['wizard', 'upgrade', '--json']);
+  assert.deepEqual(check.argv, ['straddle-wizard', 'upgrade', '--json']);
   assert.ok(check.effects.includes('project_read') && !check.effects.includes('code_edit'));
   assert.ok(!check.flags.includes('--client') && !check.flags.includes('--yes'));
   assert.deepEqual(byId.get('agent-context')?.effects, []);
@@ -142,8 +143,8 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
 
 test('Ask discloses a local agent session but needs no project, account or interactive handoff', () => {
   const ask = byId.get('ask')!;
-  assert.deepEqual(ask.argv, ['wizard', 'ask', '<question>']);
-  assert.deepEqual(ask.aliases, [['wizard', 'skill', 'straddle-ask'], ['wizard', 'skill', 'run', 'straddle-ask']]);
+  assert.deepEqual(ask.argv, ['straddle-wizard', 'ask', '<question>']);
+  assert.deepEqual(ask.aliases, [['straddle-wizard', 'skill', 'straddle-ask'], ['straddle-wizard', 'skill', 'run', 'straddle-ask']]);
   assert.deepEqual(ask.flags, ['--client', '--bundle', '--plain', '--yes']);
   assert.deepEqual(choices(ask, '--client'), ['claude', 'codex']);
   assert.ok(ask.inputs.some(input => input.name === 'question' && input.required));
@@ -151,7 +152,7 @@ test('Ask discloses a local agent session but needs no project, account or inter
   assert.equal(ask.handoff, null);
   assert.equal(ask.output, 'text');
   assert.match(ask.approval, /download.*--yes/);
-  assert.deepEqual(ask.recovery?.argv, ['wizard', 'doctor']);
+  assert.deepEqual(ask.recovery?.argv, ['straddle-wizard', 'doctor']);
 });
 
 function writeBundle(root: string) {
@@ -172,7 +173,7 @@ test('unverified bundles do not invent skills or audit areas and disclose the do
   for (const group of [catalog.skills, catalog.audit_areas]) {
     assert.equal(group.status, 'unknown');
     assert.deepEqual(group.items, []);
-    assert.deepEqual(group.recovery.argv, ['wizard', 'skill', 'list']);
+    assert.deepEqual(group.recovery.argv, ['straddle-wizard', 'skill', 'list']);
     assert.match(group.recovery.note, /download.*release/i);
   }
 });
@@ -193,12 +194,12 @@ test('the catalog uses declared audit areas, keeps missing fields unknown and do
   assert.equal(skills.get('future-skill')?.version, 'unknown');
   assert.equal(skills.get('future-skill')?.route, 'unknown');
   assert.equal(skills.get('future-skill')?.audit_area, 'unknown');
-  assert.deepEqual(skills.get('list')?.argv, ['wizard', 'skill', 'run', 'list']);
+  assert.deepEqual(skills.get('list')?.argv, ['straddle-wizard', 'skill', 'run', 'list']);
   assert.equal(result.audit_areas.status, 'available');
   assert.deepEqual(result.audit_areas.items.map(item => item.area), ['payments', 'signing']);
   const payments = result.audit_areas.items.find(item => item.area === 'payments')!;
   const signing = result.audit_areas.items.find(item => item.area === 'signing')!;
-  assert.deepEqual(payments.argv, ['wizard', 'audit', 'payments']);
+  assert.deepEqual(payments.argv, ['straddle-wizard', 'audit', 'payments']);
   assert.ok(payments.flags.includes('--base') && !payments.flags.includes('--fix'));
   assert.ok(!signing.flags.includes('--base'));
   for (const entry of [payments, skills.get('straddle-payment-review')!]) {
@@ -267,6 +268,35 @@ test('discovery works offline in an empty directory and never inspects even a po
   assert.deepEqual(readdirSync(cache), ['release.json.sqlite']);
 });
 
+test('offline discovery preserves the wrapper on actions, aliases, recoveries and bundle routes', () => {
+  const cwd = tempDir('wrapped-discovery');
+  const bundle = tempDir('wrapped-bundle');
+  writeBundle(bundle);
+  const env = { HOME: tempDir('wrapped-home'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' };
+  const json = runDiscovery(['agent-context', '--json', '--bundle', bundle], cwd, env, [bundle]);
+  assert.equal(json.status, 0, json.stderr);
+  const { actions, skills, audit_areas }: typeof catalog = JSON.parse(json.stdout);
+  const check = (argv: readonly string[]) => {
+    assert.deepEqual(argv.slice(0, 2), ['straddle', 'wizard']);
+    assert.ok(argv.every(arg => arg && !/\s/.test(arg)));
+  };
+  for (const action of actions) {
+    check(action.argv);
+    action.aliases.forEach(check);
+    if (action.recovery) check(action.recovery.argv);
+  }
+  for (const group of [skills, audit_areas]) {
+    check(group.recovery.argv);
+    for (const item of group.items) check(item.argv);
+  }
+  assert.deepEqual(actions.find(a => a.id === 'playbook.returns')?.argv, ['straddle', 'wizard', 'playbook', 'returns']);
+  assert.match(actions.find(a => a.id === 'companion')!.handoff!, /Run straddle wizard /);
+  const plain = runDiscovery(['agent-context'], cwd, env);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /straddle wizard integration.*straddle wizard integrate/);
+  assert.match(plain.stdout, /straddle wizard agent-context --json/);
+});
+
 test('a local bundle takes precedence over the cache without exposing the path or opening SQLite', () => {
   const cwd = tempDir('private-project-token');
   const env = { HOME: tempDir('private-home-token') };
@@ -316,6 +346,7 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
     assert.equal(error.ok, false);
     assert.ok(['invalid_arguments', 'unsupported_option'].includes(error.error.code));
     assert.ok(error.error.message);
+    if (error.error.code === 'unsupported_option') assert.match(error.error.message, /straddle-wizard agent-context/);
   }
 });
 
@@ -340,14 +371,14 @@ test('discovery lists every playbook and alias as an offline guide, not an execu
   const routes = new Map(actions.map(action => [action.id, action]));
   for (const id of ['home', 'agent-context']) assert.ok(routes.get(id)?.next.includes('playbook.list'), id);
   const list = routes.get('playbook.list')!;
-  assert.deepEqual(list.argv, ['wizard', 'playbook', 'list']);
+  assert.deepEqual(list.argv, ['straddle-wizard', 'playbook', 'list']);
   assert.deepEqual(list.next, PLAYBOOKS.map(guide => guide.id));
   for (const guide of PLAYBOOKS) {
     const action = routes.get(guide.id)!;
     assert.equal(action.title, guide.title);
     assert.equal(action.summary, guide.summary);
     assert.deepEqual(action.argv, guide.argv);
-    assert.deepEqual(action.aliases, guide.aliases.map(alias => ['wizard', 'playbook', alias]));
+    assert.deepEqual(action.aliases, guide.aliases.map(alias => ['straddle-wizard', 'playbook', alias]));
     assert.deepEqual(action.next, ['playbook.list']);
   }
   for (const id of [list.id, ...list.next]) {
@@ -372,19 +403,19 @@ test('the plain summary explains scope and the JSON catalog covers every public 
   assert.doesNotMatch(plain.stdout, /\x1b|\{\"schema_version\"/);
   const help = runDiscovery(['--help'], cwd, env);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /wizard agent-context \[--json\]/);
+  assert.match(help.stdout, /straddle-wizard agent-context \[--json\]/);
   const json = runDiscovery(['agent-context', '--json'], cwd, env);
   assert.equal(json.status, 0, json.stderr);
   const { actions }: typeof catalog = JSON.parse(json.stdout);
-  const commands = new Set(actions.map(action => action.argv.join(' ')));
-  for (const name of Object.keys(PROGRAMS)) assert.ok(commands.has(`wizard ${name}`), name);
-  for (const slug of ADD_CAPABILITIES) assert.ok(commands.has(`wizard add ${slug}`), slug);
-  for (const line of help.stdout.split('\n').filter(line => line.startsWith('  wizard'))) {
-    const usage = line.trim().split(/ {2,}/)[0]!;
+  const commands = new Set(actions.map(action => action.argv.slice(1).join(' ')));
+  for (const name of Object.keys(PROGRAMS)) assert.ok(commands.has(name), name);
+  for (const slug of ADD_CAPABILITIES) assert.ok(commands.has(`add ${slug}`), slug);
+  const prefix = help.stdout.match(/^  (\S+) agent-context \[--json\]/m)![1];
+  for (const line of help.stdout.split('\n').filter(line => line.startsWith(`  ${prefix}`))) {
+    const usage = line.trim().split(/ {2,}/)[0]!.slice(prefix.length).trim();
     for (const form of usage.split(' | ')) {
-      const cmd = form.replace(/ \[.*/, '');
-      const route = cmd.startsWith('wizard') ? cmd : `wizard ${cmd}`;
-      const routes = route === 'wizard playbook <name>' ? PLAYBOOKS.map(guide => guide.argv.join(' ')) : [route];
+      const route = form.replace(/ \[.*/, '');
+      const routes = route === 'playbook <name>' ? PLAYBOOKS.map(guide => `playbook ${guide.slug}`) : [route];
       for (const concrete of routes) assert.ok(commands.has(concrete), `Missing catalog route for ${concrete}`);
     }
   }

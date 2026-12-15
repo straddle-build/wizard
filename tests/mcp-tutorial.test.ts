@@ -296,7 +296,7 @@ test('keyless OAuth sends no Authorization header and fails with auth_required (
     assert.equal(result.authMode, 'oauth');
     assert.equal(result.httpStatus, 401);
     assert.match(result.summary, /OAuth challenge received/);
-    assert.match(result.remediation.join('\n'), /wizard mcp add/);
+    assert.match(result.remediation.join('\n'), /`straddle-wizard mcp add --client <client>`/);
     assert.match(result.remediation.join('\n'), /STRADDLE_API_KEY/);
     assert.ok(!raw.includes('remote body should never be printed'));
     assert.equal(server.requests.length, 1);
@@ -525,16 +525,27 @@ test('rejects unexpected Content-Type, JSON-RPC id mismatch, incomplete SSE, and
   }
 });
 
+test('MCP tutorial rejects unsafe command overrides before printing Sandbox remediation', async () => {
+  const env = { STRADDLE_ENVIRONMENT: 'production', STRADDLE_WIZARD_COMMAND: 'wizard; echo injected' };
+  for (const json of [true, false]) {
+    const { code, output } = await runCaptured({ env, json });
+    assert.equal(code, 1);
+    assert.match(output, /`straddle-wizard mcp tutorial`/);
+    assert.doesNotMatch(output, /injected/);
+  }
+});
+
 test('reports actionable offline remediation when endpoint is unreachable or times out', async () => {
   const unreachable = await runJson({
-    env: {},
+    env: { STRADDLE_WIZARD_COMMAND: 'straddle wizard' },
     fetch: hostedFetchRouter('http://127.0.0.1:9/mcp'),
     timeoutMs: 1_000,
   });
   assert.equal(unreachable.code, 1);
   assert.equal(unreachable.result.ok, false);
   assert.equal(unreachable.result.code, 'offline');
-  assert.match(unreachable.result.remediation.join('\n'), /wizard doctor/);
+  assert.match(unreachable.result.remediation.join('\n'), /`straddle wizard doctor`/);
+  assert.match(unreachable.result.remediation.join('\n'), /`straddle wizard mcp tutorial`/);
 
   const slowServer = await startFixtureServer((_req, _res) => {
     // Never responds so the request timeout triggers.
