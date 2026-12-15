@@ -10,6 +10,7 @@ import { PROGRAMS } from '../src/programs.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
 import { fakeClients, runDiscovery, tempDir, writeFiles } from './helpers.ts';
 
+const integrationClients = ['claude', 'codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'];
 const catalog = buildAgentContext();
 const byId = new Map(catalog.actions.map(action => [action.id, action]));
 const choices = (entry: { inputs: readonly { name: string; choices?: readonly string[] }[] }, flag: string) =>
@@ -70,7 +71,7 @@ test('the versioned catalog covers the public programs, direct tools and command
   for (const id of ['skill.run', 'audit.area']) {
     const action = byId.get(id)!;
     assert.ok(action.inputs.some(input => input.name === '--base' && !input.required), id);
-    assert.deepEqual(choices(action, '--client'), ['claude', 'codex', 'cursor'], id);
+    assert.deepEqual(choices(action, '--client'), integrationClients, id);
     assert.deepEqual(choices(action, '--mode'), ['auto', 'manual'], id);
     assert.match(action.summary, /only .*review.*--base.*Claude Code or Codex in Auto mode/i);
   }
@@ -84,6 +85,11 @@ test('the versioned catalog covers the public programs, direct tools and command
 test('full integration, implementation and additive changes expose different prerequisites and approvals', () => {
   const integration = byId.get('integration')!;
   const integrate = byId.get('integrate')!;
+  assert.deepEqual(choices(integration, '--client'), integrationClients);
+  assert.match(integration.handoff!, /--mode manual without --client/);
+  for (const id of ['install', 'update', 'remove']) {
+    assert.deepEqual(choices(byId.get(id)!, '--client'), ['claude', 'codex', 'cursor', 'antigravity']);
+  }
   assert.match(integration.title, /full integration/i);
   assert.match(integration.summary, /plan.*build.*test.*Go Live/i);
   assert.doesNotMatch(integration.prerequisites.join(' '), /straddle-integration-plan/);
@@ -201,7 +207,7 @@ test('the catalog uses declared audit areas, keeps missing fields unknown and do
     assert.ok(entry.inputs.some(input => input.name === '--base' && !input.required), entry.argv.join(' '));
   }
   for (const entry of [signing, skills.get('straddle-integrate')!]) {
-    assert.deepEqual(choices(entry, '--client'), ['claude', 'codex', 'cursor'], entry.argv.join(' '));
+    assert.deepEqual(choices(entry, '--client'), integrationClients, entry.argv.join(' '));
     assert.deepEqual(choices(entry, '--mode'), ['auto', 'manual'], entry.argv.join(' '));
   }
   for (const entry of [...result.skills.items, ...result.audit_areas.items]) {

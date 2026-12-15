@@ -15,7 +15,7 @@ test('a product detour keeps the SDK and previews FIFO without selecting it', ()
   draft.choose('products', 1);
   assert.equal(draft.active, 'notificationPath');
   assert.equal(draft.answers.sdk, 'TypeScript');
-  const editor = draft.editor('notificationPath', 'TypeScript', 'TypeScript', new Set());
+  const editor = draft.editor('notificationPath', 'TypeScript', 'TypeScript');
   const item = editor.items[editor.index]!;
   assert.equal(item.label, 'FIFO endpoint');
   assert.match(item.help!, /First in, first out/);
@@ -71,6 +71,38 @@ test('numbered input isolates paste, returns on Esc and restores raw mode on Ctr
   input.emit('data', '\x03');
   assert.equal(interrupted, true);
   assert.equal(input.isRaw, false);
+});
+
+test('numbered catalog search selects the original row, protects empty results and clears with /', t => {
+  const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const original = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+  Object.defineProperty(process, 'stdin', { configurable: true, value: input });
+  const screen = new Numbered();
+  t.after(() => { screen.release(); Object.defineProperty(process, 'stdin', original); });
+  let out = '';
+  t.mock.method(process.stdout, 'write', (s: string | Uint8Array) => { out += String(s); return true; });
+  const actions: Action[] = [];
+  const show = () => screen.show({
+    kind: 'menu', title: 'Install or configure an agent', project: '', stack: '', lines: [], index: 0,
+    items: [{ label: 'Pi' }, { label: 'Google Antigravity CLI', hint: 'Start with agy' }],
+  }, action => actions.push(action));
+  const line = (s: string) => { input.emit('data', s); input.emit('data', '\r'); };
+  show();
+  line('/other');
+  line('1');
+  assert.match(out, /No matches/);
+  assert.deepEqual(actions, []);
+  out = '';
+  line('/AGY');
+  assert.match(out, /1\) Google Antigravity CLI/);
+  assert.doesNotMatch(out, /1\) Pi/);
+  line('1');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+  show();
+  line('/agy');
+  line('/');
+  line('1');
+  assert.deepEqual(actions.at(-1), { kind: 'choose', index: 0 });
 });
 
 test('Numbered report screens and section workspaces lay out Markdown tables within terminal width and sanitize escapes', (t) => {

@@ -3,7 +3,7 @@ import {
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
 import { landscape } from './workspace-art.ts';
-import { clean, formatBody, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
+import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
 
@@ -40,10 +40,6 @@ function fresh(key: Key | null) {
 
 function tooSmall(rect: Rect) {
   return rect.columns < 40 || rect.rows < 12;
-}
-
-function searchable(page: Page) {
-  return page.kind === 'edit' || (page.kind === 'menu' && page.keyIndex === undefined);
 }
 
 export class Terminal implements Screen {
@@ -209,15 +205,10 @@ export class Terminal implements Screen {
     const page = this.page;
     const start = this.filter?.start ?? page.index;
     const query = clean(value);
-    const term = query.trim().normalize().toLowerCase();
-    const indices: number[] = [];
-    page.items.forEach(({ label, hint }, index) => {
-      if (!term || clean(label).normalize().toLowerCase().includes(term) ||
-        (hint && clean(hint).normalize().toLowerCase().includes(term))) indices.push(index);
-    });
+    const indices = matchingItems(page.items, query);
     this.filter = { query, start, indices };
     this.pager = undefined;
-    page.index = term ? indices[0] ?? start : start;
+    page.index = query.trim() ? indices[0] ?? start : start;
   }
 
   private key(key: Key, frame: Frame) {
@@ -333,7 +324,7 @@ export class Terminal implements Screen {
       let { label, tag } = items[index]!;
       const pointer = index === current ? '›' : ' ';
       const marker = rail ? `${pointer}${index + 1} ` : index === current ? '> ' : index === page.selected ? '● ' : '  ';
-      const badge = !rail && index === page.selected ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
+      const badge = !rail && index === page.selected && !tag ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
       const width = Math.max(1, rect.columns - 2);
       if (rail && widthOf(marker + label + badge) >= width) {
         if (label === 'Payment updates') label = 'Updates';

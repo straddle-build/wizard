@@ -8,7 +8,7 @@ export type CheckMessage =
   | { kind: 'confirm'; title: string; lines: string[]; options: string[] }
   | { kind: 'checking'; title: string }
   | { kind: 'failed'; reason: string }
-  | { kind: 'ready'; bundle: Bundle; state: ClientState; lines: string[] };
+  | { kind: 'ready'; bundle: Bundle; state?: ClientState; lines: string[] };
 
 // Client inspection calls synchronous native tools. Only the main thread may read the terminal.
 class CheckPrompter extends Prompter {
@@ -21,12 +21,12 @@ class CheckPrompter extends Prompter {
   }
 }
 
-const { bundlePath, client, label, yes }: { bundlePath?: string; client: ClientName; label: string; yes?: boolean } = workerData;
+const { bundlePath, client, label, yes }: { bundlePath?: string; client: ClientName | null; label: string; yes?: boolean } = workerData;
 const io = new CheckPrompter(process.stdin, process.stderr);
 const result = await prepareBundle(io, { env: process.env, override: bundlePath }, Boolean(yes));
 if (result?.ok) {
-  parentPort!.postMessage({ kind: 'checking', title: `Checking ${label}…` } satisfies CheckMessage);
-  const state = inspectClient(client, process.env, result.bundle);
+  if (client) parentPort!.postMessage({ kind: 'checking', title: `Checking ${label}…` } satisfies CheckMessage);
+  const state = client ? inspectClient(client, process.env, result.bundle) : undefined;
   parentPort!.postMessage({ kind: 'ready', bundle: result.bundle, state, lines: io.lines } satisfies CheckMessage);
 } else if (result) {
   parentPort!.postMessage({ kind: 'failed', reason: result.reason } satisfies CheckMessage);

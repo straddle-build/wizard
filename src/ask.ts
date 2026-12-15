@@ -13,7 +13,6 @@ import { sanitize } from './tui.ts';
 export interface AskOptions {
   question: string;
   env: NodeJS.ProcessEnv;
-  // Cursor is never started: it can't limit a session to the public Docs MCP. No other agent answers in its place.
   client?: ClientName;
   bundlePath?: string;
   yes?: boolean;
@@ -207,12 +206,13 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     return 1;
   };
   if (question.includes('[redacted]')) write('I removed sensitive data. Rotate any credentials you pasted.\n');
-  if (chosen === 'cursor') {
-    return fallback('Wizard does not start Cursor for a public docs question because Cursor cannot limit a session to the public Docs MCP. Your question was not sent to another agent. Use the straddle-ask skill in Cursor, or choose Claude Code or Codex (`--client claude` or `--client codex`).');
+  const requested = HEADLESS_ASK_CLIENTS.find(client => client === chosen);
+  if (chosen && !requested) {
+    return fallback(`Wizard does not start ${CLIENT_LABEL[chosen]} for a public docs question. Only Claude Code and Codex can limit a headless session to the public Docs MCP. Your question was not sent to another agent. Use the straddle-ask skill in your agent, or choose --client claude or --client codex.`);
   }
   let failure = 'Wizard could not start an agent in a temporary directory. Run `wizard doctor`.';
   try {
-    const selected = await withTemp(dir => selectClient(chosen, opts, dir));
+    const selected = await withTemp(dir => selectClient(requested, opts, dir));
     if (signal?.aborted) return 130;
     if (typeof selected === 'number') return selected;
     if (!selected) {

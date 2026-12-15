@@ -3,9 +3,14 @@ import {
   API_MCP_URL,
   CLIENT_NAMES,
   DOCS_MCP_URL,
+  MCP_CLIENT_LABEL,
+  MCP_CLIENT_NAMES,
   MCP_ONLY_CLIENT_NAMES,
+  PLUGIN_INSTALL_CLIENTS,
+  detectAntigravityApp,
   inspectClient,
   inspectExtraMcpClient,
+  isClientName,
   type ClientState,
   type ExtraMcpClientState,
   type McpClientName,
@@ -288,7 +293,7 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv): { cli: DoctorReport
 }
 
 function classifyAgentMcp(state: ClientState): DoctorMcpState {
-  if (state.name !== 'cursor' && state.version === null) return 'missing';
+  if (state.name !== 'cursor' && state.name !== 'opencode' && state.version === null) return 'missing';
   if (state.mcpServers.state === 'unverified') return 'unverified';
   const api = state.mcpServers.servers['straddle-api'];
   const docs = state.mcpServers.servers['straddle-docs'];
@@ -317,7 +322,7 @@ function checkClients(
 ): { clients: DoctorReport['clients']; hints: string[] } {
   const items: DoctorClient[] = [
     ...CLIENT_NAMES.map((name): DoctorClient => {
-      const state = inspectClient(name, env);
+      const state = inspectClient(name, env, null, platform);
       return {
         name: state.name,
         label: state.label,
@@ -365,26 +370,32 @@ function checkClients(
     }
     if (item.installed && item.plugin === 'disabled') {
       hasWarn = true;
-      hints.push(`Enable the Straddle plugin in ${item.label} or run \`wizard install --client ${item.name}\`.`);
+      const install = isClientName(item.name) && PLUGIN_INSTALL_CLIENTS.includes(item.name) ? ` or run \`wizard install --client ${item.name}\`` : '';
+      hints.push(`Enable the Straddle plugin in ${item.label}${install}.`);
     }
   }
 
+  if (!installed.includes('antigravity') && detectAntigravityApp(env, platform).detected) {
+    hints.push('Google Antigravity app detected. Use `wizard integration --mode manual` to paste a handoff, or install Google Antigravity CLI (`agy`) to launch it from Wizard.');
+  }
   if (installed.length === 0) {
     hasWarn = true;
-    hints.push('Install a supported client (Claude Code, Codex, Cursor, VS Code, GitHub Copilot CLI, or OpenCode) or add its CLI to PATH.');
+    hints.push(`Install a supported client (${MCP_CLIENT_NAMES.map(name => MCP_CLIENT_LABEL[name]).join(', ')}) or add its CLI to PATH.`);
   }
   if (mcpRegistered.length === 0 && !hasFail) {
     hasWarn = true;
     const firstInstalled = items.find((item) => item.installed);
     if (firstInstalled) {
-      const isAgent = (CLIENT_NAMES as readonly string[]).includes(firstInstalled.name);
-      hints.push(
+      const isAgent = isClientName(firstInstalled.name) && PLUGIN_INSTALL_CLIENTS.includes(firstInstalled.name);
+      if (firstInstalled.name === 'pi') hints.push('Pi has no native MCP configuration. Use the bundled `straddle` CLI or a Pi MCP extension.');
+      else if (firstInstalled.name === 'omp') hints.push('Wizard loads both MCP servers for each OMP session with --plugin-dir.');
+      else hints.push(
         isAgent
           ? `Run \`wizard install --client ${firstInstalled.name}\` or \`wizard mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`
           : `Run \`wizard mcp add --client ${firstInstalled.name}\` to register Straddle MCP.`,
       );
     } else {
-      hints.push('Run `wizard mcp add --client <claude|codex|cursor|vscode|copilot|opencode>` to register Straddle MCP.');
+      hints.push(`Run \`wizard mcp add --client <${MCP_CLIENT_NAMES.join('|')}>\` to register Straddle MCP.`);
     }
   }
 

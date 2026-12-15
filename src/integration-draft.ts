@@ -1,24 +1,70 @@
-import { CLIENT_LABEL, CLIENT_NAMES, type ClientName } from './clients.ts';
+import { BINARY, CLIENT_LABEL, SETUP_CATALOG, type ClientName, type PickerDetection } from './clients.ts';
 import { CHOICE_VALUES, type Choices, type Mode } from './receipt.ts';
 import { modelMatches, type Access } from './sandbox.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
 export type Field = typeof fields[number];
-export type Answers = Choices & { client: ClientName; mode: Mode };
+export type AgentChoice = ClientName | 'existing';
+export type Answers = Choices & { client: AgentChoice; mode: Mode };
 export const labels: Readonly<Record<Field, string>> = {
   products: 'Products', integrationType: 'Business model', sdk: 'SDK', notificationPath: 'Payment updates',
   client: 'Coding agent', mode: 'Handoff',
 };
-const values = { ...CHOICE_VALUES, client: CLIENT_NAMES, mode: ['manual', 'auto'] } as const;
+const values: { [K in Exclude<Field, 'client'>]: readonly Answers[K][] } = { ...CHOICE_VALUES, mode: ['manual', 'auto'] };
 export const names: Readonly<Record<Answers[Field], string>> = {
   charges: 'Charges', payouts: 'Payouts only', 'charges and payouts': 'Charges and payouts', 'not decided': 'Decide with my agent',
   direct: 'Direct', SaaS: 'SaaS platform', marketplace: 'Marketplace',
   TypeScript: 'TypeScript', Python: 'Python', Ruby: 'Ruby', 'C#': 'C#', Go: 'Go',
   'webhook endpoint': 'Webhook endpoint', 'FIFO endpoint': 'FIFO endpoint', 'polling endpoint': 'Polling endpoint',
-  ...CLIENT_LABEL, auto: 'Launch agent', manual: 'Use existing session',
+  ...CLIENT_LABEL, existing: 'Existing agent', auto: 'Launch agent', manual: 'Use existing session',
 };
 
 export interface Item { label: string; hint?: string; detail?: string; help?: string; tag?: string }
+
+const statusLabel = { ready: 'Can start here', 'needs-setup': 'Needs setup', 'not-found': 'Not found' };
+const setupTitle = 'Install or configure an agent';
+
+export function agentPicker({ agents, antigravityApp }: PickerDetection, current?: AgentChoice) {
+  const items: (Item & { value: AgentChoice | 'catalog' })[] = [];
+  for (const status of ['ready', 'needs-setup'] as const) {
+    for (const agent of agents) {
+      if (agent.status !== status) continue;
+      items.push({
+        value: agent.name, label: agent.label, tag: statusLabel[status],
+        hint: agent.actionsHint, detail: agent.setupReason ?? undefined,
+      });
+    }
+  }
+  items.push({
+    value: 'existing', label: 'Use an existing agent',
+    hint: antigravityApp.detected
+      ? 'Google Antigravity app detected. Paste the handoff there or in another agent. Launch requires the agy CLI.'
+      : 'Copy the handoff to any compatible coding agent. Wizard starts nothing.',
+  }, {
+    value: 'catalog', label: setupTitle,
+    hint: 'Search setup instructions. Browsing makes no changes.',
+  });
+  const missing = agents.find(a => a.name === current && a.status === 'not-found');
+  if (missing) items.push({ value: missing.name, label: missing.label, tag: statusLabel[missing.status], hint: missing.actionsHint });
+  const selected = items.findIndex(item => item.value === current);
+  return { title: 'Where do you want to work?', items, selected, index: Math.max(0, selected) };
+}
+
+export function setupCatalog({ agents, antigravityApp }: PickerDetection) {
+  const items = SETUP_CATALOG.map(entry => {
+    const agent = agents.find(a => a.name === entry.id);
+    const tag = entry.kind === 'app' ? antigravityApp.detected ? 'Detected' : 'Not detected'
+      : entry.kind === 'portable' ? 'Handoff' : statusLabel[agent?.status ?? 'not-found'];
+    const detail = entry.kind === 'app' ? antigravityApp.detail : agent?.setupReason;
+    const lines = [
+      [tag, agent?.version, detail].filter(Boolean).join(' · '),
+      entry.summary, entry.supportedActions, '', ...entry.installSteps, ...entry.notes,
+    ];
+    const hint = agent ? `${BINARY[agent.name]} · ${entry.summary}` : entry.summary;
+    return { label: entry.label, tag, hint, lines };
+  });
+  return { title: setupTitle, items };
+}
 
 export class IntegrationDraft {
   readonly answers: { -readonly [K in keyof Answers]?: Answers[K] };
@@ -66,11 +112,26 @@ export class IntegrationDraft {
     return true;
   }
 
-  choose<K extends Field>(key: K, index: number) {
-    const choices: readonly Answers[K][] = values[key] as readonly Answers[K][];
-    const answer = choices[index];
+  chooseAgent(client: AgentChoice) {
+    if (client === 'existing') {
+      this.answers.mode = 'manual';
+      delete this.highlights.mode;
+      if (this.origin === 'mode') this.origin = undefined;
+    } else if (this.answers.client === 'existing') {
+      delete this.answers.mode;
+    }
+    this.answers.client = client;
+    if (!this.back()) this.active = this.next();
+  }
+
+  choose<K extends keyof typeof values>(key: K, index: number) {
+    const answer = values[key][index];
     if (!answer) return;
     if (key === 'integrationType') this.detectedDirect = false;
+    if (key === 'mode' && answer === 'auto' && this.answers.client === 'existing') {
+      delete this.answers.client;
+      delete this.highlights.client;
+    }
     this.answers[key] = answer;
     this.highlights[key] = index;
     if (!this.back()) this.active = this.next();
@@ -90,16 +151,16 @@ export class IntegrationDraft {
       ? { products, integrationType, sdk, notificationPath, client, mode } : null;
   }
 
-  editor(key: Field, language: string, suggested: Choices['sdk'] | undefined, installed: ReadonlySet<ClientName>, access?: Access) {
+  editor(key: keyof typeof values, language: string, suggested: Choices['sdk'] | undefined, access?: Access) {
     const { products, client, sdk } = this.answers;
     const subject = products === 'charges' ? 'charge' : products === 'payouts' ? 'payout' : 'payment';
     const events = subject === 'payment' ? products === 'charges and payouts' ? 'charge.event.v1 and payout.event.v1' : 'Payment events'
       : `${subject}.created.v1 and ${subject}.event.v1`;
-    const agent = client ? names[client] : 'your coding agent';
-    const titles: Record<Field, string> = {
+    const agent = client && client !== 'existing' ? names[client] : 'your coding agent';
+    const titles: Record<keyof typeof values, string> = {
       products: 'Which payments will you support?', integrationType: 'Whose payments will you handle?',
       sdk: 'Which SDK will your app use?', notificationPath: `How will your app get ${subject} updates?`,
-      client: 'Where do you want to work?', mode: `How will you use ${agent}?`,
+      mode: `How will you use ${agent}?`,
     };
     const items = values[key].map((value): Item => {
       const label = names[value];
@@ -126,13 +187,8 @@ export class IntegrationDraft {
           label, hint: 'Your app fetches ordered batches. No public URL needed.', detail: events,
           help: 'Use polling when your app can make outbound requests but can’t receive webhooks. Commit the offset after storing a batch. Don’t poll individual payments.',
         };
-        case 'claude': case 'codex': case 'cursor': return {
-          label, tag: installed.has(value) ? 'On PATH' : 'Not on PATH',
-          hint: installed.has(value) ? `Open ${label} here or work in an existing session.` : `Paste the handoff into an existing ${label} session.`,
-          detail: 'Next, choose how to hand off your draft. Selecting an agent doesn’t launch it.',
-        };
-        case 'manual': return { label, hint: `Copy the handoff into your own conversation with ${agent}.`, detail: 'Wizard starts no session. When you return, it checks the files your agent saved.' };
-        case 'auto': return { label, hint: `Start ${agent} in this terminal after review.`, detail: 'Exit the agent to return to Wizard. You still approve the plan and each Sandbox write.' };
+        case 'manual': return { label, hint: `Copy the handoff into your conversation with ${agent}.`, detail: 'Wizard starts no session. Return if you want Wizard to check the saved files.' };
+        case 'auto': return { label, hint: client === 'existing' ? 'Choose an agent to launch in this terminal.' : `Start ${agent} in this terminal after review.`, detail: 'You still approve the plan and each Sandbox write in the agent.' };
         default: return {
           label, tag: value === suggested ? 'Suggested' : undefined,
           hint: value === suggested ? `Matches the ${language} project you reviewed.` : `Use the ${label} SDK for the service that handles payments.`,

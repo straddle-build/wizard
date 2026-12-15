@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
@@ -6,27 +6,41 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
+import { promisify } from 'node:util';
+import stripAnsi from 'strip-ansi';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
+import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
 
-export type ClientName = 'claude' | 'codex' | 'cursor';
-export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor'];
-// Ask promises the public Docs MCP and nothing else. Claude Code and Codex can limit one process to it. cursor-agent
-// has no flag to leave out the plugin's straddle-api server or the developer's own MCP servers, so Ask never starts it.
+export type ClientName = 'claude' | 'codex' | 'cursor' | 'opencode' | 'pi' | 'omp' | 'antigravity';
+export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'];
+export const PLUGIN_INSTALL_CLIENTS: readonly ClientName[] = ['claude', 'codex', 'cursor', 'antigravity'];
+export const CLIENT_LABEL: Record<ClientName, string> = {
+  claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', opencode: 'OpenCode',
+  pi: 'Pi', omp: 'OMP', antigravity: 'Google Antigravity CLI',
+};
+
+// Ask and payment review need process-only restrictions on tools and MCP servers.
 export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
-export const CLIENT_LABEL: Record<ClientName, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor' };
-export type McpOnlyClientName = 'vscode' | 'copilot' | 'opencode';
+export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
+export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
+
+export function isReviewClientName(value: string | null | undefined): value is ReviewClientName {
+  return REVIEW_CLIENTS.some(name => name === value);
+}
+
+export type McpOnlyClientName = 'vscode' | 'copilot';
+export type FileMcpClientName = McpOnlyClientName | 'opencode';
 export type McpClientName = ClientName | McpOnlyClientName;
-export const MCP_ONLY_CLIENT_NAMES: readonly McpOnlyClientName[] = ['vscode', 'copilot', 'opencode'];
+export const MCP_ONLY_CLIENT_NAMES: readonly McpOnlyClientName[] = ['vscode', 'copilot'];
 export const MCP_CLIENT_NAMES: readonly McpClientName[] = [...CLIENT_NAMES, ...MCP_ONLY_CLIENT_NAMES];
 export const MCP_CLIENT_LABEL: Record<McpClientName, string> = {
   ...CLIENT_LABEL,
   vscode: 'VS Code',
   copilot: 'GitHub Copilot CLI',
-  opencode: 'OpenCode',
 };
 
 export function isClientName(value: string): value is ClientName {
@@ -46,18 +60,38 @@ export const DOCS_MCP_URL = 'https://mcp.straddle.com/docs';
 export const CONNECT_MCP_GUIDE = 'https://straddle-build-straddle-openapi.apidocumentation.com/connect-mcp';
 const PLUGIN_ID = 'straddle@straddle';
 const SKILLS_REPOSITORY_URL = 'https://github.com/straddle-build/skills';
+export const PORTABLE_SKILLS_URL = `${SKILLS_REPOSITORY_URL}#install-portable-skills`;
+export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$/;
 const NATIVE_TIMEOUT_MS = 60_000;
 
-// How the Wizard learns what happens inside a session: Claude Code hooks, the Codex session log, or nothing for Cursor.
-export const EVENT_SURFACE: Record<ClientName, 'observed' | 'unsupported'> = { claude: 'observed', codex: 'observed', cursor: 'unsupported' };
+export const EVENT_SURFACE: Record<ClientName, 'observed' | 'unsupported'> = {
+  claude: 'observed', codex: 'observed', cursor: 'unsupported', opencode: 'unsupported',
+  pi: 'unsupported', omp: 'unsupported', antigravity: 'unsupported',
+};
+const FILE_PROGRESS = 'no live checklist: I read the files the skills write when it stops';
 export const EVENT_SURFACE_NOTE: Record<ClientName, string> = {
   claude: 'live checklist in its status line, from Claude Code hooks',
   codex: 'live checklist on a local page, from its session log',
-  cursor: 'no live checklist: I read the files the skills write when it stops',
+  cursor: FILE_PROGRESS, opencode: FILE_PROGRESS, pi: FILE_PROGRESS, antigravity: FILE_PROGRESS,
+  omp: 'OMP has no live checklist. Wizard reads the files the skills write when the session ends.',
 };
 
-export const BINARY: Record<ClientName, string> = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
-const MCP_ONLY_BINARY: Record<McpOnlyClientName, string> = { vscode: 'code', copilot: 'copilot', opencode: 'opencode' };
+export const BINARY: Record<ClientName, string> = {
+  claude: 'claude', codex: 'codex', cursor: 'cursor-agent', opencode: 'opencode', pi: 'pi', omp: 'omp', antigravity: 'agy',
+};
+export const MCP_BINARY: Record<McpClientName, string> = { ...BINARY, vscode: 'code', copilot: 'copilot' };
+export const PLUGIN_LOAD_MODE: Record<ClientName, 'session' | 'installed'> = {
+  claude: 'session', codex: 'installed', cursor: 'session', opencode: 'session',
+  pi: 'session', omp: 'session', antigravity: 'installed',
+};
+export const LOGIN_COMMAND: Record<ClientName, string> = {
+  claude: 'claude auth login', codex: 'codex login', cursor: 'cursor-agent login', opencode: 'opencode auth login',
+  pi: 'pi (or configure a model provider API key)', omp: 'omp login', antigravity: 'agy login',
+};
+export const EXIT_HINT: Record<ClientName, string> = {
+  claude: '/exit', codex: 'Ctrl-C twice', cursor: '/exit', opencode: 'Ctrl-C twice or /exit',
+  pi: 'Ctrl-C twice or /quit', omp: 'Ctrl-C twice or /quit', antigravity: '/exit or Ctrl-C',
+};
 
 export interface Command {
   bin: string;
@@ -66,6 +100,7 @@ export interface Command {
   already?: RegExp;
   // A native OAuth flow needs to show its browser link before the command exits.
   showSignIn?: boolean;
+  env?: Record<string, string>;
 }
 
 export interface CommandResult { command: Command; outcome: 'ok' | 'already' | 'failed'; output: string }
@@ -94,9 +129,9 @@ function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn 
 export function runCommands(commands: readonly Command[], env: NodeJS.ProcessEnv): CommandResult[] {
   const results: CommandResult[] = [];
   for (const command of commands) {
-    const r = native(command.bin, command.args, env, command.showSignIn);
+    const r = native(command.bin, command.args, command.env ? { ...env, ...command.env } : env, command.showSignIn);
     const outcome = command.already?.test(r.out) ? 'already' : r.status === 0 ? 'ok' : 'failed';
-    results.push({ command, outcome, output: r.out });
+    results.push({ command, outcome, output: outcome === 'failed' ? redact(r.out) : r.out });
     if (outcome === 'failed') break;
   }
   return results;
@@ -127,8 +162,7 @@ const STRADDLE_MCP_URLS: Record<StraddleMcpName, string> = {
 };
 const STRADDLE_MCP_NAMES: readonly StraddleMcpName[] = ['straddle-api', 'straddle-docs'];
 
-export interface ClientState {
-  name: ClientName;
+export type ClientState = {
   label: string;
   version: string | null;
   loggedIn: boolean | null;
@@ -137,10 +171,10 @@ export interface ClientState {
   marketplace: MarketplaceState;
   mcpServers: McpServersState;
   apiMcp: string;
-}
+} & ({ name: Exclude<ClientName, 'opencode'> } | { name: 'opencode'; configPath: string; docsMcp: string });
 
-export interface ExtraMcpClientState {
-  name: McpOnlyClientName;
+export interface ExtraMcpClientState<Name extends FileMcpClientName = McpOnlyClientName> {
+  name: Name;
   label: string;
   version: string | null;
   configPath: string;
@@ -207,7 +241,7 @@ function joinForPlatform(platform: NodeJS.Platform, base: string, ...segments: s
   return paths.join(base, ...segments);
 }
 
-export function mcpConfigPath(name: McpOnlyClientName, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
+export function mcpConfigPath(name: FileMcpClientName, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
   const home = (platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
   if (name === 'vscode') {
     if (env.VSCODE_USER_DATA_DIR) return joinForPlatform(platform, env.VSCODE_USER_DATA_DIR, 'User', 'mcp.json');
@@ -298,7 +332,7 @@ export function pluginApiAuth(dir: string | null, client: ClientName): string {
 }
 
 function extractMcpServersMap(
-  name: McpOnlyClientName,
+  name: FileMcpClientName,
   root: Record<string, unknown>,
   path: string,
 ): { ok: true; layout: McpConfigLayout; serversMap: Record<string, unknown> } | { ok: false; reason: string } {
@@ -328,7 +362,7 @@ function extractMcpServersMap(
   return { ok: true, layout: 'opencode-v1', serversMap: mcp };
 }
 
-function readMcpConfigFile(name: McpOnlyClientName, path: string): McpConfigRead {
+function readMcpConfigFile(name: FileMcpClientName, path: string): McpConfigRead {
   const read = readRegularUtf8NoFollow(path);
   if (read.kind === 'missing') return { kind: 'missing', path };
   if (read.kind === 'error') return { kind: 'unverified', path, reason: read.reason };
@@ -418,14 +452,26 @@ function pluginState(listed: boolean, entry: unknown, loadedFrom: ReadonlyArray<
   return { state: 'installed', version, verified: bundle !== null && paths.length > 0 && paths.every((p) => matchesBundle(p, bundle)) };
 }
 
-export const LOGIN_ARGS: Record<ClientName, string[]> = {
+export const LOGIN_ARGS: Record<Exclude<ClientName, 'omp'>, string[]> = {
   claude: ['auth', 'status', '--json'],
   codex: ['login', 'status'],
   cursor: ['status', '--format', 'json'],
+  opencode: ['models'],
+  pi: ['--list-models'],
+  antigravity: ['login', '--status'],
 };
 
-export function clientLogin(client: AskClientName, status: number | null, stdout: string): boolean | null {
-  if (client === 'codex') return status === null ? null : status === 0;
+export function clientLogin(client: Exclude<ClientName, 'omp'>, status: number | null, stdout: string): boolean | null {
+  if (status === null) return null;
+  if (client === 'antigravity') return status === 0 ? true : status === 1 ? false : null;
+  if (client === 'opencode') return status === 0 ? /^\s*[\w.-]+\/\S+\s*$/m.test(stripAnsi(stdout)) : null;
+  if (client === 'pi') {
+    if (status !== 0) return null;
+    return stripAnsi(stdout).split(/\r?\n/).some(line =>
+      /^(?!provider\s|no\s|available\s)[\w.-]+(?:\s+|\/)[\w.-]+/i.test(line.trim()));
+  }
+  if (client === 'cursor') return parseCursorLogin(stdout);
+  if (client === 'codex') return status === 0;
   const loggedIn = field(parseJson(stdout), 'loggedIn');
   return typeof loggedIn === 'boolean' ? loggedIn : null;
 }
@@ -459,12 +505,18 @@ function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle |
   };
 }
 
+function codexPlugin(listed: unknown, env: NodeJS.ProcessEnv, bundle: Bundle | null): PluginState {
+  const installed = field(listed, 'installed');
+  const entry = Array.isArray(installed) ? installed.find((p) => field(p, 'pluginId') === PLUGIN_ID) : undefined;
+  const version = text(field(entry, 'version'));
+  const cached = version ? join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'plugins', 'cache', 'straddle', 'straddle', version) : null;
+  return pluginState(Array.isArray(installed), entry, [cached], bundle);
+}
+
 function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
   const login = native('codex', LOGIN_ARGS.codex, env);
   const pluginList = native('codex', ['plugin', 'list', '--json'], env);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
-  const installed = field(listed, 'installed');
-  const entry = Array.isArray(installed) ? installed.find((p) => field(p, 'pluginId') === PLUGIN_ID) : undefined;
   const marketList = native('codex', ['plugin', 'marketplace', 'list', '--json'], env);
   const markets = marketList.status === 0 ? field(parseJson(marketList.stdout), 'marketplaces') : undefined;
   const market = Array.isArray(markets) ? markets.find((m) => field(m, 'name') === 'straddle') : undefined;
@@ -474,9 +526,6 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
       ? { state: 'present', path: text(field(market, 'root')) ?? null }
       : { state: 'missing' };
   const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
-  // Codex loads the copy `codex plugin add` makes in its plugin cache, not the marketplace directory.
-  const pluginVersion = text(field(entry, 'version'));
-  const cached = pluginVersion ? join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'plugins', 'cache', 'straddle', 'straddle', pluginVersion) : null;
   const mcpList = native('codex', ['mcp', 'list', '--json'], env);
   const servers = mcpList.status === 0 ? parseJson(mcpList.stdout) : undefined;
   const api = Array.isArray(servers) ? servers.find((s) => field(s, 'name') === 'straddle-api') : undefined;
@@ -490,7 +539,7 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
     label: CLIENT_LABEL.codex,
     version,
     loggedIn: clientLogin('codex', login.status, login.stdout),
-    plugin: pluginState(Array.isArray(installed), entry, [cached], bundle),
+    plugin: codexPlugin(listed, env, bundle),
     marketplacePath,
     marketplace,
     mcpServers,
@@ -584,18 +633,61 @@ function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: B
   };
 }
 
+function versionFrom(stdout: string): string | null {
+  const clean = stripAnsi(stdout);
+  const version = /\d+\.\d+\.\d+(?:[-+][\w.-]+)?/.exec(clean)?.[0];
+  if (version) return version;
+  for (const line of clean.split('\n')) {
+    const label = line.trim();
+    if (label && !label.startsWith('[')) return redact(label);
+  }
+  return null;
+}
+
 function probeVersion(bin: string, env: NodeJS.ProcessEnv): string | null {
   const probe = native(bin, ['--version'], env);
-  if (probe.status !== 0) return null;
-  const firstLine = probe.stdout.split(/\r?\n/, 1)[0]?.trim() ?? '';
-  if (!firstLine) return null;
-  return /(\d+\.\d+\.\d+\S*)/.exec(firstLine)?.[1] ?? firstLine;
+  return probe.status === 0 ? versionFrom(probe.stdout) : null;
+}
+
+function listedPlugin(listed: unknown, bundle: Bundle | null): PluginState {
+  const entries = Array.isArray(listed) ? listed : field(listed, 'plugins');
+  const matches = Array.isArray(entries) ? entries.filter(p => field(p, 'name') === 'straddle') : [];
+  const entry = matches[0];
+  const path = text(field(entry, 'path'));
+  const enabled = field(entry, 'enabled');
+  return pluginState(Array.isArray(entries) && matches.length <= 1, entry, [path ?? null],
+    enabled === true && path && field(entry, 'version') === bundle?.pluginVersion ? bundle : null);
+}
+
+function antigravityMcp(env: NodeJS.ProcessEnv): McpServersState {
+  const list = native('agy', ['mcp', 'list'], env);
+  if (list.status !== 0) return { state: 'unverified', reason: '`agy mcp list` failed' };
+  const servers: Record<StraddleMcpName, McpServerOwnership> = {
+    'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' },
+  };
+  for (const line of stripAnsi(list.stdout).split(/\r?\n/)) {
+    const [name, type, status, url] = line.trim().split(/\s+/);
+    if (name !== 'straddle-api' && name !== 'straddle-docs') continue;
+    servers[name] = servers[name].state === 'missing' && type === 'http' && (status === 'enabled' || status === 'disabled')
+      ? classifyMcpEntry(name, { type, url })
+      : { state: 'foreign', url: null };
+  }
+  return { state: 'known', servers };
 }
 
 // `bundle`: the bundle the Wizard is using, which an installed plugin must match to count as verified.
-export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null = null): ClientState {
-  const probe = native(BINARY[name], ['--version'], env);
-  const version = probe.status === 0 ? (/(\d+\.\d+\.\d+\S*)/.exec(probe.stdout)?.[1] ?? probe.stdout) : null;
+export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null = null, platform: NodeJS.Platform = process.platform): ClientState {
+  if (name === 'opencode') {
+    const state = inspectExtraMcpClient('opencode', env, platform);
+    const models = state.version ? native('opencode', LOGIN_ARGS.opencode, env) : null;
+    return {
+      ...state,
+      loggedIn: models ? clientLogin(name, models.status, models.stdout) : null,
+      plugin: { state: 'missing', version: null, verified: false },
+      marketplace: { state: 'missing' }, marketplacePath: null,
+    };
+  }
+  const version = probeVersion(BINARY[name], env);
   if (name === 'cursor') return inspectCursor(env, version, bundle);
   if (version === null) {
     return {
@@ -610,15 +702,29 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
       apiMcp: 'unverified',
     };
   }
-  return name === 'claude' ? inspectClaude(env, version, bundle) : inspectCodex(env, version, bundle);
+  if (name === 'claude') return inspectClaude(env, version, bundle);
+  if (name === 'codex') return inspectCodex(env, version, bundle);
+  const login = name === 'omp' ? null : native(BINARY[name], LOGIN_ARGS[name], env);
+  const list = name === 'pi' ? null : native(BINARY[name], ['plugin', 'list', '--json'], env);
+  const plugin = listedPlugin(list?.status === 0 ? parseJson(list.stdout) : undefined, bundle);
+  const mcpServers: McpServersState = name === 'antigravity' ? antigravityMcp(env)
+    : { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } };
+  return {
+    name, label: CLIENT_LABEL[name], version,
+    loggedIn: name !== 'omp' && login ? clientLogin(name, login.status, login.stdout) : null,
+    marketplace: { state: 'missing' }, marketplacePath: null, plugin, mcpServers,
+    apiMcp: name === 'pi' ? 'no native MCP support; use the Straddle CLI or a Pi MCP extension'
+      : plugin.state === 'installed' ? 'declared by the Straddle plugin'
+        : name === 'omp' ? 'loaded per session with --plugin-dir' : formatFileMcpStatus('straddle-api', mcpServers, 'agy mcp'),
+  };
 }
 
-export function inspectExtraMcpClient(
-  name: McpOnlyClientName,
+export function inspectExtraMcpClient<Name extends FileMcpClientName>(
+  name: Name,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
-): ExtraMcpClientState {
-  const version = probeVersion(MCP_ONLY_BINARY[name], env);
+): ExtraMcpClientState<Name> {
+  const version = probeVersion(MCP_BINARY[name], env);
   const configPath = mcpConfigPath(name, env, platform);
   const read = readMcpConfigFile(name, configPath);
   const mcpServers: McpServersState = read.kind === 'missing'
@@ -647,7 +753,7 @@ export function inspectMcpClient(
   platform: NodeJS.Platform = process.platform,
 ): McpClientState {
   if (isMcpOnlyClientName(name)) return inspectExtraMcpClient(name, env, platform);
-  return inspectClient(name, env, bundle);
+  return inspectClient(name, env, bundle, platform);
 }
 
 export type ConfigPlan = { kind: 'commands'; commands: Command[]; note: string } | { kind: 'manual'; steps: string[] } | { kind: 'nothing'; note: string };
@@ -670,8 +776,27 @@ const CURSOR_PLUGIN_STEPS = [
   'Sign in if Cursor prompts for OAuth. If the marketplace supplies an older header-auth plugin, set STRADDLE_API_KEY in the client environment instead. Never paste a key into the Wizard.',
 ];
 
+const SESSION_SETUP = {
+  opencode: 'Wizard loads the skills and both MCP servers for this session with OPENCODE_CONFIG_CONTENT. It leaves opencode.json unchanged.',
+  pi: 'Wizard loads the skills for this session with `pi --skill <bundle>/skills`.',
+  omp: 'Wizard runs `omp --plugin-dir <bundle> --skill <bundle>/skills`. OMP loads the Agent Plugins 1.0.0 bundle with skills and both MCP servers for this session. Sign in with OAuth when prompted.',
+};
+
+export function sessionPluginPlan(name: ClientName): ConfigPlan | null {
+  if (name !== 'opencode' && name !== 'pi' && name !== 'omp') return null;
+  return { kind: 'manual', steps: [SESSION_SETUP[name], `For other sessions, install or remove the portable Straddle skills yourself. See ${PORTABLE_SKILLS_URL}.`] };
+}
+
 export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: [...CURSOR_PLUGIN_STEPS] };
+  const manual = sessionPluginPlan(state.name);
+  if (manual) return manual;
+  if (state.name === 'antigravity') {
+    return {
+      kind: 'commands', commands: [{ bin: 'agy', args: ['plugin', 'install', bundle.path] }],
+      note: 'Installs the Straddle plugin in Google Antigravity CLI, not the desktop app. Restart the CLI to load it.',
+    };
+  }
   // A "straddle" marketplace registered from another place is the developer's; the Wizard never replaces it.
   if (state.marketplacePath && !samePath(state.marketplacePath, bundle.path)) {
     return { kind: 'manual', steps: [`${state.label} already has a marketplace named "straddle" at ${state.marketplacePath}, not the verified ${bundle.path}. I won't replace it. If it's stale, remove it with \`${state.name} plugin marketplace remove straddle\`, then run \`wizard install\` again.`] };
@@ -694,7 +819,7 @@ export function installPlan(state: ClientState, bundle: Bundle): ConfigPlan {
 export function updatePlan(state: ClientState, bundle: Bundle): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Update the "straddle" plugin from its team marketplace in Cursor.'] };
   const install = installPlan(state, bundle);
-  if (install.kind !== 'commands') return install;
+  if (install.kind !== 'commands' || state.name === 'antigravity') return install;
   if (state.name === 'codex') return { ...install, note: `Adding the plugin again copies the verified ${bundle.path} into Codex's plugin cache. ${install.note}` };
   return {
     kind: 'commands',
@@ -705,6 +830,13 @@ export function updatePlan(state: ClientState, bundle: Bundle): ConfigPlan {
 
 export function removePlan(state: ClientState, bundle: Bundle | null = null): ConfigPlan {
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Uninstall the "straddle" plugin in Cursor and remove its team marketplace if you added it only for Straddle.'] };
+  const manual = sessionPluginPlan(state.name);
+  if (manual) return manual;
+  if (state.name === 'antigravity') {
+    if (state.plugin.state === 'missing') return { kind: 'nothing', note: 'No Straddle plugin is installed in Google Antigravity CLI.' };
+    if (!state.plugin.verified) return { kind: 'manual', steps: ['I could not verify the installed plugin against the Wizard bundle. Check `agy plugin list --json` before removing it manually.'] };
+    return { kind: 'commands', commands: [{ bin: 'agy', args: ['plugin', 'uninstall', 'straddle'] }], note: 'Removes only the verified Straddle plugin from Google Antigravity CLI.' };
+  }
   const client = state.name;
   const uninstallCmd: Command = client === 'claude'
     ? { bin: 'claude', args: ['plugin', 'uninstall', PLUGIN_ID], already: /not_installed|not found in installed plugins/ }
@@ -773,7 +905,7 @@ export function removePlan(state: ClientState, bundle: Bundle | null = null): Co
   };
 }
 
-const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Record<string, unknown>>> = {
+const MCP_SERVER_TEMPLATES: Record<FileMcpClientName, Record<StraddleMcpName, Record<string, unknown>>> = {
   vscode: {
     'straddle-api': {
       type: 'http',
@@ -808,7 +940,7 @@ const MCP_SERVER_TEMPLATES: Record<McpOnlyClientName, Record<StraddleMcpName, Re
   },
 };
 
-const DEFAULT_MCP_LAYOUT: Record<McpOnlyClientName, McpConfigLayout> = {
+const DEFAULT_MCP_LAYOUT: Record<FileMcpClientName, McpConfigLayout> = {
   vscode: 'vscode',
   copilot: 'copilot',
   opencode: 'opencode-v2',
@@ -821,7 +953,7 @@ const MCP_CONTAINER_PATH: Record<McpConfigLayout, string> = {
   'opencode-v2': 'mcp.servers',
 };
 
-function expectedMcpEntry(client: McpOnlyClientName, name: StraddleMcpName): Record<string, unknown> {
+function expectedMcpEntry(client: FileMcpClientName, name: StraddleMcpName): Record<string, unknown> {
   return structuredClone(MCP_SERVER_TEMPLATES[client][name]);
 }
 
@@ -856,7 +988,7 @@ function foreignFileMcpLine(configPath: string, name: StraddleMcpName, url: stri
   return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). ${action} ${configPath} manually if desired.`;
 }
 
-function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
+function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfigPlan {
   const read = readMcpConfigFile(state.name, state.configPath);
   if (read.kind === 'unverified') {
     const snippet = JSON.stringify(buildMcpContainerDoc(DEFAULT_MCP_LAYOUT[state.name], {}, {
@@ -952,7 +1084,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState): McpConfigPlan {
   };
 }
 
-function fileMcpRemovePlan(state: ExtraMcpClientState): McpConfigPlan {
+function fileMcpRemovePlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfigPlan {
   const read = readMcpConfigFile(state.name, state.configPath);
   if (read.kind === 'missing') {
     return { kind: 'nothing', note: `No Straddle MCP servers are registered in ${state.label} (${state.configPath} does not exist). Nothing to remove.` };
@@ -1064,11 +1196,30 @@ export function isExtraMcpClientState(state: McpClientState): state is ExtraMcpC
   return isMcpOnlyClientName(state.name);
 }
 
-export function mcpAddPlan(state: ClientState): ConfigPlan;
-export function mcpAddPlan(state: ExtraMcpClientState): McpConfigPlan;
-export function mcpAddPlan(state: McpClientState): McpConfigPlan;
+function sessionMcpPlan(name: 'pi' | 'omp'): ConfigPlan {
+  return {
+    kind: 'manual', steps: [name === 'omp' ? SESSION_SETUP.omp
+      : 'Pi has no native MCP configuration. Use the bundled `straddle` CLI or manage servers with a Pi MCP extension.']
+  };
+}
+
+function antigravityMcpAddPlan(state: ClientState): ConfigPlan {
+  // An older plugin copy may declare servers agy can't load, so only a copy that matches the bundle makes registration redundant.
+  if (state.plugin.verified) return { kind: 'nothing', note: 'The Straddle plugin already declares both MCP servers in Google Antigravity CLI.' };
+  if (state.mcpServers.state !== 'known') return { kind: 'manual', steps: ['Check `agy mcp list` before adding servers. I could not verify the current entries.'] };
+  const { servers } = state.mcpServers;
+  const foreign = STRADDLE_MCP_NAMES.filter(name => servers[name].state === 'foreign');
+  if (foreign.length) return { kind: 'manual', steps: [`Check ${foreign.join(' and ')} in \`agy mcp list\`. I won't overwrite unverified entries.`] };
+  const commands = STRADDLE_MCP_NAMES.filter(name => servers[name].state === 'missing')
+    .map(name => ({ bin: 'agy', args: ['mcp', 'add', name, STRADDLE_MCP_URLS[name]] }));
+  return commands.length ? { kind: 'commands', commands, note: 'Adds only missing Straddle servers to Google Antigravity CLI.' }
+    : { kind: 'nothing', note: 'Google Antigravity CLI already has both Straddle servers.' };
+}
+
 export function mcpAddPlan(state: McpClientState): McpConfigPlan {
-  if (isExtraMcpClientState(state)) return fileMcpAddPlan(state);
+  if (isExtraMcpClientState(state) || state.name === 'opencode') return fileMcpAddPlan(state);
+  if (state.name === 'pi' || state.name === 'omp') return sessionMcpPlan(state.name);
+  if (state.name === 'antigravity') return antigravityMcpAddPlan(state);
   if (state.name === 'cursor') {
     return {
       kind: 'manual',
@@ -1098,22 +1249,23 @@ export function mcpAddPlan(state: McpClientState): McpConfigPlan {
   return { kind: 'commands', commands, note: 'straddle-api uses OAuth; Codex prompts you to sign in when it connects. Other MCP servers stay as they are.' };
 }
 
-function mcpRemoveCommand(client: 'claude' | 'codex', name: StraddleMcpName): Command {
+function mcpRemoveCommand(client: 'claude' | 'codex' | 'antigravity', name: StraddleMcpName): Command {
   return client === 'claude'
     ? { bin: 'claude', args: ['mcp', 'remove', '-s', 'user', name], already: /No MCP server named/ }
-    : { bin: 'codex', args: ['mcp', 'remove', name], already: /No MCP server named/ };
+    : { bin: BINARY[client], args: ['mcp', 'remove', name], already: /No MCP server named/ };
 }
 
-function foreignMcpLine(client: 'claude' | 'codex', name: StraddleMcpName, url: string | null): string {
+function foreignMcpLine(client: 'claude' | 'codex' | 'antigravity', name: StraddleMcpName, url: string | null): string {
   const target = url ? `points to ${url}` : 'is not configured with Straddle\'s URL';
   return `${name} ${target} (expected ${STRADDLE_MCP_URLS[name]}). I left it untouched; remove it manually with \`${displayCommand(mcpRemoveCommand(client, name))}\` if desired.`;
 }
 
-export function mcpRemovePlan(state: ClientState): ConfigPlan;
-export function mcpRemovePlan(state: ExtraMcpClientState): McpConfigPlan;
-export function mcpRemovePlan(state: McpClientState): McpConfigPlan;
 export function mcpRemovePlan(state: McpClientState): McpConfigPlan {
-  if (isExtraMcpClientState(state)) return fileMcpRemovePlan(state);
+  if (isExtraMcpClientState(state) || state.name === 'opencode') return fileMcpRemovePlan(state);
+  if (state.name === 'pi' || state.name === 'omp') return sessionMcpPlan(state.name);
+  if (state.name === 'antigravity' && state.plugin.verified) {
+    return { kind: 'nothing', note: 'The Straddle plugin manages these servers. Use `wizard remove --client antigravity` to remove the plugin.' };
+  }
   if (state.name === 'cursor') return { kind: 'manual', steps: ['Remove straddle-api and straddle-docs in Cursor (Settings > MCP) or from ~/.cursor/mcp.json.'] };
   const client = state.name;
   if (state.mcpServers.state === 'unverified') {
@@ -1163,13 +1315,28 @@ export interface LaunchRequest {
   pluginDir: string;
   // The native session to reopen, or null for a new one.
   resume: string | null;
+  sessionId?: string | null;
+  env?: NodeJS.ProcessEnv;
 }
 
 // The first message for the agent: the skill's start on the first line, then the context on its own lines, so its
 // `Straddle Wizard program:` line begins a line, as wizard-program.md says. Everything the skill does comes from the
 // versioned bundle. Auto passes it on the command line; Manual prints it to paste.
-function startPrompt(client: ClientName, skill: string, context: string): string {
+function startPrompt(client: ClientName | null, skill: string, context: string): string {
   return [client === 'claude' ? `/straddle:${skill}` : `Use the ${skill} skill.`, context].filter(Boolean).join('\n');
+}
+
+function openCodeConfig(req: LaunchRequest): string {
+  const parsed = parseJson(req.env?.OPENCODE_CONFIG_CONTENT ?? '');
+  const config = isPlainObject(parsed) ? parsed : {};
+  const skills = isPlainObject(config.skills) ? config.skills : {};
+  const paths = Array.isArray(skills.paths) ? skills.paths : [];
+  const mcp = isPlainObject(config.mcp) ? config.mcp : {};
+  return JSON.stringify({
+    ...config,
+    skills: { ...skills, paths: [...new Set([...paths, join(req.pluginDir, 'skills')])] },
+    mcp: { ...mcp, ...MCP_SERVER_TEMPLATES.opencode },
+  });
 }
 
 // The agent runs with the developer's own settings, permission mode, sandbox and approval policy; the Wizard never
@@ -1183,7 +1350,74 @@ export function launchCommand(req: LaunchRequest): Command {
   if (req.client === 'cursor') {
     return { bin: 'cursor-agent', args: ['--workspace', req.repo, '--plugin-dir', req.pluginDir, ...(req.resume ? [`--resume=${req.resume}`] : []), prompt] };
   }
+  if (req.client === 'opencode') {
+    return {
+      bin: 'opencode', args: [req.repo, ...(req.resume ? ['--session', req.resume] : []), '--prompt', prompt],
+      env: { OPENCODE_CONFIG_CONTENT: openCodeConfig(req) },
+    };
+  }
+  if (req.client === 'pi' || req.client === 'omp') {
+    const id = req.resume ?? req.sessionId;
+    const plugin = req.client === 'omp' ? ['--cwd', req.repo, '--plugin-dir', req.pluginDir] : [];
+    return { bin: req.client, args: [...plugin, '--skill', join(req.pluginDir, 'skills'), ...(id ? ['--session-id', id] : []), '--', prompt] };
+  }
+  if (req.client === 'antigravity') return { bin: 'agy', args: [...(req.resume ? ['--resume', req.resume] : []), '-i', prompt] };
   return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
+}
+
+export function listOpenCodeSessions(env: NodeJS.ProcessEnv, repo: string): Map<string, number> {
+  const sessions = new Map<string, number>();
+  const list = native('opencode', ['session', 'list', '--format', 'json', '-n', '50'], safeSubprocessEnv(env, { cwd: repo }));
+  if (list.status !== 0) return Object.assign(sessions, { unavailable: true });
+  const start = list.stdout.search(/^\s*\[\s*(?:\{|\])/m);
+  const entries = start < 0 ? undefined : parseJson(list.stdout.slice(start));
+  if (!Array.isArray(entries)) return Object.assign(sessions, { unavailable: true });
+  for (const entry of entries) {
+    const id = text(field(entry, 'id'));
+    const dir = text(field(entry, 'directory'));
+    if (!id || !SESSION_ID.test(id) || !dir || !samePath(dir, repo)) continue;
+    const created = field(entry, 'created') ?? field(field(entry, 'time'), 'created') ?? field(entry, 'updated');
+    sessions.set(id, typeof created === 'number' ? created : 0);
+  }
+  return sessions;
+}
+
+export function findOpenCodeSession(env: NodeJS.ProcessEnv, repo: string, resumed: string | null, before: ReadonlyMap<string, number>): string | null {
+  if (resumed && SESSION_ID.test(resumed)) return resumed;
+  if ('unavailable' in before) return null;
+  let first: string | null = null;
+  let earliest = Infinity;
+  for (const [id, created] of listOpenCodeSessions(env, repo)) {
+    if (!before.has(id) && created < earliest) {
+      first = id;
+      earliest = created;
+    }
+  }
+  return first;
+}
+
+export function listAntigravityConversations(env: NodeJS.ProcessEnv): Set<string> {
+  const list = native('agy', ['conversations', 'list', '--sort', 'age', '--limit', '0'], env);
+  const ids = new Set<string>();
+  if (list.status !== 0) return Object.assign(ids, { unavailable: true });
+  for (const line of stripAnsi(list.stdout).split(/\r?\n/)) {
+    const id = /\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/i.exec(line)?.[0];
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+// `agy conversations list` spans every project, so with two new conversations the launched one is unknown.
+export function findAntigravityConversation(env: NodeJS.ProcessEnv, resumed: string | null, before: ReadonlySet<string>): string | null {
+  if (resumed && SESSION_ID.test(resumed)) return resumed;
+  if ('unavailable' in before) return null;
+  let fresh: string | null = null;
+  for (const id of listAntigravityConversations(env)) {
+    if (before.has(id)) continue;
+    if (fresh) return null;
+    fresh = id;
+  }
+  return fresh;
 }
 
 // Codex merges MCP tables with user settings, including auth headers. Ignore the user config
@@ -1239,7 +1473,6 @@ export function askCommand(req: { client: AskClientName; question: string; plugi
 // client's, not a tool, so it still works. Codex: the read-only sandbox (no writes, no network for commands), which a
 // `--sandbox` flag applies over any profile in the developer's config, with no approval prompt, web search, apps and
 // hooks off, and every MCP server the developer configured disabled for this process only (`codexMcpOff`).
-// Cursor isn't supported: null, so the review stays incomplete.
 export function reviewCommand(req: { client: ClientName; repo: string; settingsPath: string; pluginDir: string; line: string; codexConfig: readonly string[]; nonInteractive?: boolean }): Command | null {
   const prompt = startPrompt(req.client, 'straddle-payment-review', req.line);
   if (req.client === 'claude') {
@@ -1306,7 +1539,6 @@ export function reviewSettings(hooks: Record<string, unknown>): Record<string, u
 
 // Manual mode: what the developer pastes into their own agent and the few steps around it. The Wizard starts no process.
 export interface Handoff {
-  // Exactly what Auto would send as the first message.
   prompt: string;
   steps: string[];
 }
@@ -1318,19 +1550,144 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 }
 
 // `cliDir`: the bundled Straddle CLI's directory, which the developer puts first on PATH themselves, since I start nothing.
-export function manualHandoff(req: Pick<LaunchRequest, 'client' | 'skill' | 'repo' | 'context'> & { cliDir: string | null; platform: NodeJS.Platform; preview?: boolean }): Handoff {
-  const label = CLIENT_LABEL[req.client];
+export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean }): Handoff {
+  const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
+  const install = req.client === 'cursor' ? `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the Straddle plugin.`
+    : req.client === 'claude' || req.client === 'codex' ? `Install the Straddle plugin with \`wizard install --client ${req.client}\` if needed.`
+      : req.client === 'antigravity' ? `Use \`wizard install --client antigravity\` for \`agy\`. For the desktop app, use the portable skills from ${PORTABLE_SKILLS_URL}.`
+        : `If needed, install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`;
   const shell = req.platform === 'win32' ? 'PowerShell' : 'a shell';
   const path = req.cliDir ? ` Start it from ${shell} where you ran \`${prependPath(req.cliDir, req.platform)}\`, so the skills' \`straddle\` commands use the Wizard's Straddle CLI.` : '';
   return {
-    prompt: startPrompt(req.client, req.skill, req.context),
+    prompt: startPrompt(req.client, req.skill, `Selected project: ${req.repo.replace(/[\r\n]/g, ' ')}\n${redact(req.context, { prose: true })}`),
     steps: [
-      `Open ${req.repo} in ${label} with the Straddle plugin installed${req.client === 'cursor' ? ' from its team marketplace' : ''}.${path}`,
-      `Paste this as your message to the ${label} agent:`,
-      `Answer its questions there, and approve or deny each change and each Sandbox request. Nothing here counts as approval.`,
+      `Open ${req.repo} in ${label}. ${install}${path}`,
+      'Wizard starts no process and sends nothing automatically. Paste this message in your existing session:',
+      'Review the visual plan in `straddle-plan-visual.html`. Approve or deny the plan, changes and each Sandbox write in your agent. Copying this message never completes a step or counts as approval.',
+      'Companion does not start automatically. Returning to Wizard is optional.',
       req.preview
-        ? 'When the agent stops, return to Wizard and choose “I’m back: read the files”. If you printed this handoff, run `wizard --preview` in the same project and resume the saved run.'
-        : "When it stops, run `wizard resume`: I read the files the skills wrote and tell you what to paste next.",
+        ? 'To check progress, choose “I’m back: read the files”. If you printed this handoff, run `wizard --preview` in the same project and resume the saved run.'
+        : 'To check progress, run `wizard resume` in the same project. Wizard reads the files the skills wrote.',
     ],
   };
 }
+
+export interface AntigravityAppDetection {
+  detected: boolean;
+  detail: string | null;
+}
+
+export function detectAntigravityApp(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): AntigravityAppDetection {
+  const paths = [env.ANTIGRAVITY_APP_PATH];
+  if (platform === 'darwin') paths.push('/Applications/Antigravity.app', join(env.HOME || homedir(), 'Applications', 'Antigravity.app'));
+  const detail = paths.find(path => path && existsSync(path))
+    ?? (resolveExecutable('agy', env, { platform }) ? null : resolveExecutable('antigravity', env, { platform }));
+  return { detected: detail !== null, detail };
+}
+
+export type PickerClientStatus = 'ready' | 'needs-setup' | 'not-found';
+export interface DetectedAgent {
+  name: ClientName;
+  label: string;
+  status: PickerClientStatus;
+  version: string | null;
+  loggedIn: boolean | null;
+  setupReason: string | null;
+  actionsHint: string;
+}
+export interface PickerDetection {
+  agents: DetectedAgent[];
+  antigravityApp: AntigravityAppDetection;
+}
+
+const exec = promisify(execFile);
+const LAUNCH_ACTIONS = 'Launch agent or use existing session';
+
+export async function detectPickerAgents(
+  env: NodeJS.ProcessEnv, repo: string, bundle: Bundle | null = null, platform: NodeJS.Platform = process.platform,
+): Promise<PickerDetection> {
+  const safe = safeSubprocessEnv(env, { cwd: repo, platform });
+  const agents = await Promise.all(CLIENT_NAMES.map(async (name): Promise<DetectedAgent> => {
+    const bin = resolveExecutable(BINARY[name], safe, { cwd: repo, platform });
+    if (!bin) return {
+      name, label: CLIENT_LABEL[name], status: 'not-found', version: null, loggedIn: null,
+      setupReason: `${BINARY[name]} not found on PATH`, actionsHint: 'Use existing session or see setup',
+    };
+    const probe = async (args: string[]) => {
+      try {
+        const { stdout } = await exec(bin, args, { cwd: repo, env: safe, encoding: 'utf8', timeout: 5000 });
+        return { status: 0, stdout };
+      } catch (error) {
+        const code = field(error, 'code');
+        return { status: typeof code === 'number' ? code : null, stdout: text(field(error, 'stdout')) ?? '' };
+      }
+    };
+    const [versionResult, auth, list] = await Promise.all([
+      probe(['--version']),
+      name === 'omp' ? null : probe(LOGIN_ARGS[name]),
+      PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
+    ]);
+    const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
+    const loggedIn = name !== 'omp' && auth ? clientLogin(name, auth.status, auth.stdout) : null;
+    let setupReason = !version ? `Check ${BINARY[name]} --version`
+      : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}` : null;
+    if (!setupReason && list) {
+      const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
+      const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);
+      if (bundle ? !plugin.verified : plugin.state !== 'installed') setupReason = `Install the Straddle plugin with wizard install --client ${name}`;
+    }
+    return {
+      name, label: CLIENT_LABEL[name], version, loggedIn, setupReason,
+      status: setupReason ? 'needs-setup' : 'ready', actionsHint: LAUNCH_ACTIONS,
+    };
+  }));
+  return { agents, antigravityApp: detectAntigravityApp(safe, platform) };
+}
+
+export interface SetupCatalogEntry {
+  id: ClientName | 'antigravity-app' | 'other';
+  label: string;
+  kind: 'cli' | 'app' | 'portable';
+  summary: string;
+  supportedActions: string;
+  installSteps: string[];
+  notes: string[];
+}
+
+const CLI_SETUP: Record<ClientName, string> = {
+  claude: 'Install Claude Code from https://code.claude.com/docs/en/setup.',
+  codex: 'Install Codex with `npm install -g @openai/codex`.',
+  cursor: 'Install Cursor CLI from https://cursor.com/cli.',
+  opencode: 'Install OpenCode with `npm install -g opencode-ai`.',
+  pi: 'Install Pi with `npm install -g @mariozechner/pi-coding-agent`.',
+  omp: 'Install OMP from https://github.com/can1357/oh-my-pi.',
+  antigravity: 'Install Google Antigravity CLI (`agy`) from https://antigravity.google/. The desktop app is separate.',
+};
+
+export const SETUP_CATALOG: readonly SetupCatalogEntry[] = [
+  ...CLIENT_NAMES.map((id): SetupCatalogEntry => ({
+    id, label: CLIENT_LABEL[id], kind: 'cli', supportedActions: LAUNCH_ACTIONS,
+    summary: id === 'opencode' || id === 'pi' || id === 'omp' ? SESSION_SETUP[id]
+      : PLUGIN_LOAD_MODE[id] === 'installed' ? 'Wizard checks the installed Straddle plugin before launching.'
+        : 'Wizard loads the Straddle plugin for this session only.',
+    installSteps: [
+      CLI_SETUP[id], `Sign in using ${LOGIN_COMMAND[id]}.`,
+      ...(PLUGIN_LOAD_MODE[id] === 'installed' ? [`Run \`wizard install --client ${id}\`.`] : []),
+    ],
+    notes: [EVENT_SURFACE_NOTE[id], ...(id === 'cursor' ? [CURSOR_PLUGIN_STEPS[1]!] : [])],
+  })),
+  {
+    id: 'antigravity-app', label: 'Google Antigravity app', kind: 'app',
+    summary: 'The desktop app is separate from Google Antigravity CLI (`agy`).',
+    supportedActions: 'Use existing session',
+    installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in the app and paste the handoff.'],
+    notes: ['Wizard cannot launch the desktop app. Install `agy` to launch from Wizard.'],
+  },
+  {
+    id: 'other', label: 'Any other coding agent', kind: 'portable',
+    summary: 'Use an existing session with an agent that can read portable skills and work in your project.',
+    supportedActions: 'Use existing session',
+    installSteps: [`Install the portable Straddle skills from ${PORTABLE_SKILLS_URL}.`, 'Open the project in your agent and paste the handoff.'],
+    notes: ['Wizard starts no process and sends nothing automatically.'],
+  },
+];

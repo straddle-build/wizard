@@ -3,7 +3,7 @@ import { basename, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
-import { CLIENT_LABEL, CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, type AskClientName, type McpClientName } from './clients.ts';
+import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS, type AskClientName, type McpClientName } from './clients.ts';
 import { savedStatus } from './journey.ts';
 import { redact } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
@@ -62,11 +62,11 @@ const tools = [
   { value: 'reference', label: 'Docs, CLI and SDK reference' },
 ];
 const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
-  install: CLIENT_NAMES,
-  remove: CLIENT_NAMES,
+  install: PLUGIN_INSTALL_CLIENTS,
+  remove: PLUGIN_INSTALL_CLIENTS,
   'mcp.add': MCP_CLIENT_NAMES,
   'mcp.remove': MCP_CLIENT_NAMES,
-  review: HEADLESS_ASK_CLIENTS,
+  review: REVIEW_CLIENTS,
 };
 const catalog = buildAgentContext();
 const warning = 'Remove the credential or payment ID before asking.';

@@ -14,7 +14,7 @@ import { newReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { Numbered, type Page } from '../src/workspace-screen.ts';
 import type { Terminal } from '../src/workspace-tui.ts';
-import { readReceipt, tempDir, writeFiles } from './helpers.ts';
+import { SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
 
 function fixture(t: TestContext) {
   const root = tempDir('choice-ask');
@@ -31,9 +31,13 @@ function fixture(t: TestContext) {
     const file = join(root, name);
     writeFileSync(file, `#!${process.execPath}
 const fs = require('node:fs');
-fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
+if (['--version', 'status', 'plugin', 'login', 'mcp'].includes(process.argv[2])) {
+  console.log('1.0.0');
+  process.exit(0);
+}
 if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
 else {
+  fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.at(-1)) + '\\n');
   ${reply}
 }
@@ -530,6 +534,7 @@ test('a draft that chose Cursor shows guide links and never starts Claude Code o
   const ui = await interview(t, true);
   ui.agent();
   ui.agent(undefined, 'codex');
+  ui.agent(undefined, 'cursor-agent');
   for (const field of [0, 1, 2, 3]) {
     assert.equal((await ui.next('edit')).field, field);
     ui.line('1');
@@ -559,6 +564,66 @@ test('a draft that chose Cursor shows guide links and never starts Claude Code o
   await ui.next('menu');
   ui.line('2');
   assert.equal(await ui.done, null);
+});
+
+test('a numbered setup detour preserves the draft, detects an agent installed meanwhile, and an unlisted agent skips the mode question', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  const picker = await ui.next('edit');
+  assert.equal(picker.title, 'Where do you want to work?');
+  assert.deepEqual(picker.items.map(i => i.label), ['Use an existing agent', 'Install or configure an agent']);
+  ui.line('2');
+  await ui.next('menu');
+  ui.line('/opencode');
+  ui.line('1');
+  const entry = await ui.next('info');
+  assert.match(entry.title, /OpenCode/);
+  assert.match(entry.lines.join('\n'), /opencode auth login/);
+  ui.line('0');
+  await ui.next('menu');
+  ui.agent();
+  ui.line('0');
+  const restored = await ui.next('edit');
+  assert.deepEqual(restored.summary, picker.summary);
+  assert.deepEqual(restored.items.map(i => i.label), ['Claude Code', 'Use an existing agent', 'Install or configure an agent']);
+  ui.line('2');
+  const review = await ui.next('review');
+  assert.match(review.summary![5]!.tag!, /Use existing session/);
+  assert.match(review.lines.join('\n'), /straddle-plan-visual\.html/);
+  assert.doesNotMatch(review.lines.join('\n'), /private-key|undefined/);
+  ui.line('3');
+  assert.equal(await ui.done, null);
+  assert.equal(ui.launched(), false);
+});
+
+test('a missing CLI at the readiness check switches the draft to an existing agent instead of keeping that CLI', { timeout: 10000 }, async t => {
+  const ui = await rig(t, true);
+  const context = newReceipt({ repo: ui.repo, program: 'integration', pid: process.pid }).context;
+  const done = ui.workspace.configure(context, {
+    repo: ui.repo, env: ui.env, io: ui.workspace, exclude: [], offerLog: false,
+    client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
+  }, {});
+  const setup = await ui.next('menu');
+  ui.line(String(setup.items.length));
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  assert.equal((await ui.next('review')).items[0]!.label, 'Check skills and agent');
+  ui.line('1');
+  await ui.next('busy');
+  await ui.next('busy');
+  const failed = await ui.next('menu');
+  assert.match(failed.lines.join('\n'), /couldn’t run Claude Code/);
+  ui.line('4');
+  const review = await ui.next('review');
+  assert.deepEqual(review.summary!.slice(4).map(item => item.tag), ['Existing agent', 'Use existing session']);
+  assert.equal(review.items[0]!.label, 'Check skills');
+  ui.line('3');
+  assert.equal(await done, null);
 });
 
 test('plain Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {

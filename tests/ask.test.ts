@@ -330,13 +330,19 @@ test('Ask explains how to supply a question when only terminal controls were pas
   assert.equal(result.stdout, '');
 });
 
-test('Ask refuses Cursor, which cannot be limited to the public Docs server, and names what to use instead', async t => {
+test('Ask refuses agents without Docs-only isolation and never falls back to another installed agent', async t => {
   const f = fixture(t);
-  f.agent('cursor-agent', 'process.exit(91)');
-  const r = await runWizard(['ask', question, '--client', 'cursor'], { cwd: f.project, env: f.env });
-  assert.equal(r.code, 2);
-  assert.match(r.stderr, /Cursor can't limit.*public Docs MCP.*--client claude.*--client codex.*straddle-ask/);
-  assert.equal(r.stdout, '');
+  f.agent('claude', 'process.exit(90)');
+  for (const client of ['cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
+    f.agent(client === 'cursor' ? 'cursor-agent' : client === 'antigravity' ? 'agy' : client, 'process.exit(91)');
+    const r = await runWizard(['ask', question, '--client', client], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /can't limit.*public Docs MCP.*--client claude.*--client codex.*straddle-ask/);
+    assert.equal(r.stdout, '');
+    f.chunks.length = 0;
+    assert.equal(await runAsk({ question, env: f.env, write: f.write, client }), 1);
+    assert.match(f.chunks.join(''), /public Docs MCP.*not sent to another agent/);
+  }
   assert.throws(f.launch, /ENOENT/);
 });
 

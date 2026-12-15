@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { isAddCapability, type AddCapability } from './add.ts';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
-import { CLIENT_NAMES, type ClientName } from './clients.ts';
+import { CLIENT_NAMES, EVENT_SURFACE, SESSION_ID, type ClientName } from './clients.ts';
 import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_STRADDLE_FILES, PROVIDER_NAMES, STRADDLE_CAPABILITIES, STRADDLE_NOTIFICATIONS, isProviderName, isProviderPackage, isProviderPath, isStraddleCapability, isStraddleNotification, isStraddleSdkVersion, type BankLink, type ProviderDetection, type StraddleSdk, type StraddleUsage } from './discovery.ts';
 import { field } from './json.ts';
 import { redact } from './log.ts';
@@ -33,7 +33,7 @@ export type ExistingIntegrationGoal = (typeof EXISTING_INTEGRATION_GOALS)[number
 
 // One agent session the Wizard opened. Progress lives in the contract files and events.jsonl, not here.
 export interface SessionRun {
-  client: ClientName;
+  client: ClientName | null;
   // The client's own session id, so `wizard resume` can reopen it. Null when the client exposed none.
   sessionId: string | null;
   // The program steps this session was asked to run, in order.
@@ -163,8 +163,7 @@ export function receiptExcludes(loaded: LoadedReceipt, requested: string[]): str
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// Claude Code, Codex and Cursor session ids. The id becomes a command argument and part of a file name lookup.
-export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
+export { SESSION_ID };
 const RUN_STATES: Record<string, true> = { ready: true, running: true, blocked: true, aborted: true, completed: true };
 const PLUGIN_LOADS: Record<string, true> = { installed: true, session: true, manual: true };
 function isBoundedUniqueList(value: unknown, max: number, valid: (item: unknown) => item is string): boolean {
@@ -258,7 +257,8 @@ function receiptProblem(r: unknown): string | null {
   const sessions = field(r, 'sessions');
   if (!Array.isArray(sessions)) return 'missing sessions';
   for (const session of sessions) {
-    if (!(CLIENT_NAMES as readonly unknown[]).includes(field(session, 'client'))) return 'unknown session client';
+    const sessionClient = field(session, 'client');
+    if (sessionClient !== null && !(CLIENT_NAMES as readonly unknown[]).includes(sessionClient)) return 'unknown session client';
     const id = field(session, 'sessionId');
     if (id !== null && !(typeof id === 'string' && SESSION_ID.test(id))) return 'invalid session id';
     const skills = field(session, 'skills');
@@ -304,7 +304,7 @@ export function loadReceipt(repo: string): LoadedReceipt {
     receipt.stateReason = 'the Wizard stopped while your agent was running; the work already done stays';
     const last = receipt.sessions.at(-1);
     if (last && last.endedAt === null) {
-      if (last.sessionId === null && last.role !== 'review' && last.client !== 'cursor') {
+      if (last.sessionId === null && last.role !== 'review' && last.client !== null && EVENT_SURFACE[last.client] === 'observed') {
         const started = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events.findLast((e) =>
           e.kind === 'session-start' && e.at >= last.startedAt && typeof e.session === 'string' && SESSION_ID.test(e.session));
         if (started?.kind === 'session-start' && started.session) last.sessionId = started.session;

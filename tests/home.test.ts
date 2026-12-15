@@ -315,10 +315,11 @@ test('Developer tools distinguish account checks from local setup and project sk
 
 test('Home prompts only for supported clients and never starts a cancelled action', async t => {
   const cwd = directory(t);
-  const plugin = ['Claude Code', 'Codex', 'Cursor'];
-  const mcp = [...plugin, 'VS Code', 'GitHub Copilot CLI', 'OpenCode'];
+  const plugin = ['Claude Code', 'Codex', 'Cursor', 'Google Antigravity CLI'];
+  const mcp = ['Claude Code', 'Codex', 'Cursor', 'OpenCode', 'Pi', 'OMP', 'Google Antigravity CLI', 'VS Code', 'GitHub Copilot CLI'];
   for (const [path, clients, pick, args] of [
     [['Developer tools', 'Install'], plugin, 'Cursor', ['install', '--client', 'cursor']],
+    [['Developer tools', 'Install'], plugin, 'Google Antigravity CLI', ['install', '--client', 'antigravity']],
     [['Developer tools', 'Remove the Straddle plugin'], plugin, 'Claude Code', ['remove', '--client', 'claude']],
     [['Developer tools', 'Add MCP'], mcp, 'OpenCode', ['mcp', 'add', '--client', 'opencode']],
     [['Developer tools', 'Remove MCP'], mcp, 'GitHub Copilot CLI', ['mcp', 'remove', '--client', 'copilot']],

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { runHome } from '../src/home.ts';
-import { IntegrationDraft } from '../src/integration-draft.ts';
+import { agentPicker, IntegrationDraft, setupCatalog } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import type { Action, Page, View } from '../src/workspace-screen.ts';
@@ -85,7 +85,7 @@ test('a draft filter keeps shortcuts as text until Escape, without changing the 
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { app, actions, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript', new Set()),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
   });
   assert.match(screen(), /\/ Filter/);
   app.type('/s1?');
@@ -97,6 +97,40 @@ test('a draft filter keeps shortcuts as text until Escape, without changing the 
   assert.match(screen(), /> TypeScript/);
   app.press('enter');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+});
+
+test('the agent picker and setup catalog stay searchable in a narrow terminal', rich, async t => {
+  const detected = {
+    agents: [
+      { name: 'codex', label: 'Codex', status: 'needs-setup', actionsHint: 'Use existing session', setupReason: 'Sign in', version: '1', loggedIn: false },
+      { name: 'antigravity', label: 'Google Antigravity CLI', status: 'ready', actionsHint: 'Launch agent or use existing session', setupReason: null, version: '1', loggedIn: true },
+    ],
+    antigravityApp: { detected: true, detail: null },
+  } satisfies import('../src/clients.ts').PickerDetection;
+  const { app, actions, screen, resize, terminal: ui, output } = await terminal(t, {
+    kind: 'edit', ...agentPicker(detected),
+  });
+  for (const [columns, rows] of [[50, 18], [60, 20]] as const) {
+    resize(columns, rows);
+    assert.match(screen(), /> Google Antigravity CLI\s+Can start here/);
+    assert.match(screen(), /Codex\s+Needs setup/);
+    assert.match(screen(), /Use an existing agent/);
+    assert.match(screen(), /Install or configure an agent/);
+  }
+  app.press('end');
+  app.press('enter');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 3 }]);
+  const catalog = setupCatalog(detected);
+  ui.show({ ...catalog, kind: 'menu', index: 0, lines: [], project: '', stack: '' }, a => actions.push(a));
+  while (!screen().includes('Claude Code')) await once(output, 'data', { signal: t.signal });
+  app.type('/antigravity');
+  assert.match(screen(), /Google Antigravity (?:desktop )?app/);
+  assert.match(screen(), /Google Antigravity CLI/);
+  assert.doesNotMatch(screen(), /Claude Code/);
+  app.press('escape');
+  assert.match(screen(), /Claude Code/);
+  app.press('escape');
+  assert.deepEqual(actions.at(-1), { kind: 'back' });
 });
 
 test('only a fresh Enter on the new screen can approve the next action', rich, async t => {

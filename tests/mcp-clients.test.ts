@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { API_MCP_URL, DOCS_MCP_URL, type McpOnlyClientName } from '../src/clients.ts';
-import { fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
+import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_NAMES, type FileMcpClientName } from '../src/clients.ts';
+import { BUNDLE_WITHOUT_REVIEW, SKILLS_PLUGIN_VERSION, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
 const FAKE_SECRET = 'sk_sandbox_secret_do_not_write';
 
@@ -22,7 +22,7 @@ function statusClients(raw: string): Record<string, unknown>[] {
   return clients.map(asRecord);
 }
 interface ClientSpec {
-  name: McpOnlyClientName;
+  name: FileMcpClientName;
   label: string;
   previewPrefix: string;
   configPath: (home: string) => string;
@@ -324,9 +324,9 @@ test('wizard status and status --json report vscode, copilot, and opencode acros
   const emptyClients = statusClients(emptyJsonRes.stdout);
   assert.deepEqual(
     emptyClients.map((c) => c.name),
-    ['claude', 'codex', 'cursor', 'vscode', 'copilot', 'opencode'],
+    MCP_CLIENT_NAMES,
   );
-  for (const guidedName of ['claude', 'codex', 'cursor']) {
+  for (const guidedName of CLIENT_NAMES) {
     const entry = emptyClients.find((c) => c.name === guidedName)!;
     assert.equal('mcpOnly' in entry, false);
     assert.ok('plugin' in entry);
@@ -348,7 +348,9 @@ test('wizard status and status --json report vscode, copilot, and opencode acros
       },
       apiMcp: 'not registered',
       docsMcp: 'not registered',
-      mcpOnly: true,
+      ...(spec.name === 'opencode'
+        ? { loggedIn: null, plugin: { state: 'missing', version: null, verified: false }, eventSurface: 'unsupported' }
+        : { mcpOnly: true }),
     });
   }
 
@@ -440,7 +442,7 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
   assert.ok(claudeDry.stdout.includes("Dry run: I didn't change anything."), claudeDry.stdout);
   assert.equal(claude.calls().some((line) => line.includes('mcp add')), false, `expected no claude mcp add calls: ${claude.calls().join(', ')}`);
 
-  for (const client of ['vscode', 'copilot', 'opencode'] as const) {
+  for (const client of ['vscode', 'copilot'] as const) {
     for (const args of [
       ['install', '--client', client],
       ['remove', '--client', client],
@@ -480,10 +482,51 @@ test('wizard mcp --dry-run works for claude command plans, rejects unsupported f
 
   const unknown = await runWizard(['mcp', 'add', '--client', 'bogus'], { cwd: repo, env });
   assert.equal(unknown.code, 2);
-  assert.match(unknown.stderr, /vscode.*copilot.*opencode/);
+  for (const name of MCP_CLIENT_NAMES) assert.ok(unknown.stderr.includes(name), unknown.stderr);
 
   const help = await runWizard(['--help'], { cwd: repo, env });
   assert.equal(help.code, 0);
-  assert.ok(help.stdout.includes('claude|codex|cursor|vscode|copilot|opencode'), help.stdout);
+  assert.ok(help.stdout.includes(MCP_CLIENT_NAMES.join('|')), help.stdout);
   assert.ok(help.stdout.includes('--dry-run'), help.stdout);
+});
+
+test('wizard mcp add picks Claude Code automatically when Pi and OMP, which keep no MCP settings, are also on PATH', async () => {
+  const claude = fakeClaude();
+  claude.setState({ installed: false });
+  symlinkSync(process.execPath, join(claude.bin, 'node'));
+  const env = isolatedEnv(tempDir('mcp-pick'), { PATH: `${claude.bin}:${fakeBins({ pi: '1.0.0', omp: '1.0.0' })}` });
+  const r = await runWizard(['mcp', 'add', '--dry-run'], { cwd: nextRepo(), claude, env });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Register the Straddle API MCP and Docs MCP in Claude Code:/);
+  assert.match(r.stdout, /claude mcp add --transport http -s user straddle-api/);
+});
+
+test('wizard mcp add leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
+  const repo = nextRepo();
+  for (const [path, registers] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+    const bin = tempDir('agy-bin');
+    const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
+    writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') echo 'No MCP servers configured.' ;;\n  *) exit 1 ;;\nesac\n`);
+    chmodSync(join(bin, 'agy'), 0o755);
+    const r = await runWizard(['mcp', 'add', '--client', 'antigravity', '--dry-run'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin }) });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(r.stdout.includes(`agy mcp add straddle-api ${API_MCP_URL}`), registers, r.stdout);
+    assert.equal(r.stdout.includes('The Straddle plugin already declares both MCP servers'), !registers, r.stdout);
+  }
+});
+
+test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
+  const repo = nextRepo();
+  for (const [path, removes] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+    const bin = tempDir('agy-bin');
+    const log = join(bin, 'calls.log');
+    const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
+    writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') printf '%s\\n' 'straddle-api http enabled ${API_MCP_URL}' 'straddle-docs http enabled ${DOCS_MCP_URL}' ;;\n  'mcp remove '*) echo "$*" >> '${log}' ;;\n  *) exit 1 ;;\nesac\n`);
+    chmodSync(join(bin, 'agy'), 0o755);
+    const r = await runWizard(['mcp', 'remove', '--client', 'antigravity', '--yes'], { cwd: repo, env: isolatedEnv(tempDir('mcp-agy'), { PATH: bin }) });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const removed = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+    assert.deepEqual(removed, removes ? ['mcp remove straddle-api', 'mcp remove straddle-docs'] : [], r.stdout);
+    assert.equal(r.stdout.includes('The Straddle plugin manages these servers'), !removes, r.stdout);
+  }
 });
