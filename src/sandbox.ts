@@ -82,8 +82,9 @@ export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{
 
 // Use the CLI's normal per-user store, never a project path or a redirected config.
 // Only the bundled CLI sees the file contents. Its output never reaches the terminal.
-export function cliStore(repo: string, env: NodeJS.ProcessEnv) {
-  const home = env.HOME ?? homedir();
+// The CLI resolves the store with Go's os.UserHomeDir: USERPROFILE on Windows, HOME elsewhere.
+export function cliStore(repo: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const config = join(home, '.config', 'straddle', 'config.toml');
   const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG override.';
   if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { reason: unsafe };

@@ -2079,6 +2079,7 @@ function handoffFor(receipt: Receipt, run: readonly SkillName[], hasPostReview =
   return manualHandoff({
     client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, false, hasPostReview, sandbox),
     cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview,
+    sandbox: sandbox?.kind === 'saved' || sandbox?.kind === 'connected',
   });
 }
 
@@ -2261,7 +2262,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   if (leftOut) io.say(`  I left out ${leftOut === 1 ? "1 row that doesn't" : `${leftOut} rows that don't`} look like a Sandbox resource record.`);
   for (const file of synthetic) io.say(`  ${file} records an offline synthetic target, so I list none of its records as Sandbox IDs.`);
   io.say(io.bold('Checks'));
-  io.say('  I sent no Straddle request and ran no test. The checks your agent reports running are its own.');
+  io.say('  I ran no test and sent no Straddle request beyond any Sandbox access check you approved. The checks your agent reports running are its own.');
   io.say();
   const printed = receipt.sessions.findLast((s) => s.checklist.length);
   // Else the skill's own checklist, for the last step this run's sessions covered that the files say finished, or

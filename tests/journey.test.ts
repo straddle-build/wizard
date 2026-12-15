@@ -1051,7 +1051,8 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
   assert.equal(existsSync(config), false);
   assert.equal(input.isRaw, false);
   assert.equal(input.listenerCount('data'), 0);
-  assert.doesNotMatch(text() + JSON.stringify(readReceipt(repo)), /sk_(?:live|test)_private|padded|two.lines|Wizard program:/i);
+  assert.match(text(), /2\) Back without checking/);
+  assert.doesNotMatch(text() + JSON.stringify(readReceipt(repo)), /sk_(?:live|test)_private|padded|two.lines|Wizard program:|Skip verification/i);
 });
 
 test('--yes does not collect credentials from a terminal or release a request handoff', { timeout: 5000 }, async () => {
@@ -1079,12 +1080,14 @@ test('numbered Integrate saves only with consent and reuses the CLI login withou
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');
   await answer('Choose [2]:', '1');
-  await answer('Choose [1]:', '2');
+  await answer('Choose [1]:', '1');
   assert.equal(await done, 0, text());
   assert.equal(request.mock.callCount(), 1);
   assert.equal(input.listenerCount('data'), 0);
   assert.equal(input.isRaw, false);
   assert.match(text(), /Wizard verified Embed access and saved the key/);
+  assert.match(text(), /`export STRADDLE_ENVIRONMENT=sandbox`/);
+  assert.match(text(), /sent no Straddle request beyond any Sandbox access check you approved/);
   assert.doesNotMatch(text() + JSON.stringify(readReceipt(repo)), /sk_test_private|Run Setup without|Plan without credentials|--preview/);
   const next = sandboxTerminal(repo, env, false);
   const resumed = resume(next.opts);
@@ -1138,6 +1141,8 @@ test('Auto add honors Plan only even if the agent approves the plan', { timeout:
   assert.equal(readReceipt(repo).state, 'ready');
 });
 
+const SAVED_LOGIN_GUARD = /Wizard found a saved Straddle CLI login but did not verify it\. Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https:\/\/sandbox\.straddle\.com\. Stop on a mismatch\./;
+
 test('plain integration, status and resume use the saved Straddle CLI login without exposing the key', async () => {
   const cwd = nextRepo();
   const env = savedLogin();
@@ -1150,10 +1155,18 @@ test('plain integration, status and resume use the saved Straddle CLI login with
   assert.equal(report.credentials.STRADDLE_API_KEY, 'missing');
   assert.deepEqual(report.configurationErrors, []);
   assert.match(report.run.paste, /program: straddle-integrate → straddle-test/);
+  assert.match(report.run.paste, SAVED_LOGIN_GUARD);
+  const summary = await runWizard(['status'], { cwd, env });
+  assert.match(summary.stdout, /Straddle key\s+Saved Straddle CLI login \(not verified\)/);
   const resumed = await runWizard(['resume'], { cwd, env, input: ['1', '2'] });
   assert.equal(resumed.code, 0, resumed.stdout);
   assert.match(resumed.stdout, /program: straddle-integrate → straddle-test/);
-  for (const result of [first, status, resumed]) {
+  for (const handoff of [first, resumed]) {
+    assert.match(handoff.stdout, /Straddle key\s+Saved Straddle CLI login \(not verified\)/);
+    assert.match(handoff.stdout, SAVED_LOGIN_GUARD);
+    assert.match(handoff.stdout, /`export STRADDLE_ENVIRONMENT=sandbox`/);
+  }
+  for (const result of [first, status, summary, resumed]) {
     assert.match(result.stdout, /saved Straddle CLI login/i);
     assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(readReceipt(cwd)), /sk_test_saved_fixture|STRADDLE_API_KEY is not set/);
   }
@@ -1207,6 +1220,7 @@ test('add advances from an approved plan with a saved login and a Sandbox-only a
   const sessions = launches(claude);
   assert.equal(sessions.length, 2, result.stdout);
   assert.match(sessions[1]!.at(-1)!, /program: straddle-integrate → straddle-test/);
+  assert.match(sessions[1]!.at(-1)!, SAVED_LOGIN_GUARD);
   assert.doesNotMatch(JSON.stringify(sessions) + result.stdout + result.stderr, /sk_test_saved_fixture/);
   assert.deepEqual(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')), {
     keyPresent: false, sandbox: true,

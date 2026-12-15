@@ -43,7 +43,7 @@ With redirected input or output, in CI, or with `TERM=dumb`, `wizard` skips Home
 
 In a [source build](#develop-and-test-wizard), `wizard integration`, `wizard add`, `wizard integrate`, `wizard test`, and `wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `wizard skill straddle-integrate` and `wizard skill straddle-test`.
 
-If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` unset. Wizard asks the bundled CLI whether you're signed in. It doesn't read the key or verify the login with Straddle. Your agent must confirm the CLI uses Sandbox credentials and targets `https://sandbox.straddle.com` before sending requests.
+If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` unset. Wizard asks the bundled CLI whether you're signed in. It doesn't read the key or verify the login with Straddle. Your agent must confirm the CLI uses Sandbox credentials and targets `https://sandbox.straddle.com` before sending requests. With **Use existing session**, the handoff asks you to set `STRADDLE_ENVIRONMENT=sandbox` in the shell that starts your agent, because the skills refuse Straddle requests until their environment selects Sandbox.
 
 Wizard only uses the default CLI config at `~/.config/straddle/config.toml`, outside your project and without symlinks. Unset `STRADDLE_CONFIG` to use it. A shell key takes precedence. Wizard rejects live keys and conflicting environment or host settings instead of falling back to a saved login.
 
@@ -76,7 +76,7 @@ After project review, Wizard offers Sandbox setup if you need credentials, inclu
 1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
 2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
 
-You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model**. With Embed access, choose SaaS or Marketplace.
+You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model** if you haven't chosen one. With Embed access, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
 
 If you aren't ready to connect, choose an unfinished step:
 

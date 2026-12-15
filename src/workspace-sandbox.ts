@@ -21,7 +21,7 @@ async function verify(show: Show, key: string, store: ReturnType<typeof cliStore
     kind: 'menu', title: 'Check Sandbox access?', lines: [
       '••••••••  Sandbox key',
       'Wizard will read up to one account or customer from sandbox.straddle.com. It won’t save the key or any records.',
-    ], index: 1, items: [{ label: 'Verify access' }, { label: 'Skip verification' }, { label: 'Change key' }],
+    ], index: 1, items: [{ label: 'Verify access' }, { label: defer ? 'Skip verification' : 'Back without checking' }, { label: 'Change key' }],
   });
   if (consent.kind !== 'choose' || consent.index === 2) return null;
   if (consent.index === 1) return defer;

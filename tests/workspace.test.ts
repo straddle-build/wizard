@@ -30,6 +30,7 @@ test('Sandbox verification needs consent and does not authorize a save', async (
       if (page.keyIndex !== undefined) return { kind: 'input', value: 'fixture-key' };
       if (page.title === 'Check Sandbox access?') {
         assert.equal(request.mock.callCount(), 0);
+        assert.equal(page.items?.[1]?.label, 'Skip verification');
         return { kind: 'choose', index: verify ? 0 : 1 };
       }
       if (page.kind === 'busy') return new Promise<never>(() => { });
