@@ -8,7 +8,7 @@ Examples use the global `wizard` command. With npx, replace it with `npx @stradd
 
 The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `wizard` in these examples.
 
-Run `wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Wizard doesn't inspect your directory, check credentials, or download anything when you open Home.
+Run `wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
 
 Type a question and press Enter. Choose Claude Code or Codex to answer from public docs. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows guide links and keeps your question in the field. Esc clears a draft before it exits Home.
 
@@ -144,9 +144,17 @@ wizard resume --mode manual
 - **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
 - **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
 
-In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Companion doesn't start automatically. Returning to Wizard is optional. Choose **I'm back: read the files** or run `wizard resume` to see what remains.
+In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `wizard resume` to see what remains.
 
 Program sessions use your client's permission and sandbox settings. For Claude Code, Wizard adds a checklist status line and progress hooks through session settings. That status line replaces your usual one for the session. If your Claude Code policy disables those hooks, Wizard uses the saved files when you return and starts a new session when a prior session ID is unavailable.
+
+### Answer Plan questions in Companion
+
+In a [source build](#develop-and-test-wizard), ask Claude Code to open Companion during Plan. This requires a skills bundle with Companion support. Claude Code opens the Companion Workbench in a separate terminal pane. If no pane opens, run `wizard` in another terminal in the same project directory. Use `wizard --plain` for numbered prompts.
+
+When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to Claude Code. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `wizard companion`.
+
+Use the arrow keys to preview a flow and press Enter to send your choice. In numbered mode, enter `p 2` to preview the second option or `2` to select it. Enter `q` to disconnect. Companion shows decisions and approval status from the saved plan. Selecting an answer doesn't approve the plan or authorize a Sandbox write.
 
 ## Find an action by task
 

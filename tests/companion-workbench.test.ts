@@ -1,0 +1,405 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { test, type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import type { CompanionViewSnapshot, CompanionWorkbenchHost } from '../src/companion-view.ts';
+import { openCompanionTerminal, runCompanionDisclosure, runCompanionWorkbench } from '../src/companion-workbench.ts';
+import { cells } from '../src/tui.ts';
+
+const rich = { skip: Number.parseInt(process.versions.node) < 24, timeout: 3000 };
+try {
+  import.meta.resolve('tui');
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
+  rich.skip = true;
+}
+
+const request = {
+  runId: 'run-1', client: 'claude', clientLabel: 'Claude Code', sessionShort: '8d6c21',
+  repoPath: '/work/shop', repoName: 'shop',
+};
+
+function session() {
+  let snapshot: CompanionViewSnapshot = {
+    ...request, connection: 'connected', revision: 7, previewOptionId: null, previewSeq: 0,
+    pendingSelection: null, notice: null,
+    question: {
+      id: 'checkout', number: '2', title: 'Checkout', prompt: 'How should buyers pay?', recommendedOptionId: 'a',
+      options: [
+        {
+          id: 'a', label: 'Hosted checkout', steps: [
+            { id: 'start', title: 'Redirect buyer', detail: 'Choose a bank', object: 'bridge_token' },
+            { id: 'return', title: 'Return to cart', detail: 'Show the receipt' },
+          ]
+        },
+        { id: 'b', label: 'Embedded form', steps: [{ id: 'link', title: 'Open inline form', detail: 'Stay on site' }] },
+      ],
+    },
+    plan: {
+      state: 'draft', label: 'Draft', detail: '', approvalHash: null, planPath: 'straddle-plan.md',
+      visualPath: 'straddle-plan-visual.html', visualExists: true,
+    },
+    decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', status: 'Confirmed' }],
+  };
+  let listener: ((next: CompanionViewSnapshot) => void) | undefined;
+  const send = (patch: Partial<CompanionViewSnapshot>) => {
+    snapshot = { ...snapshot, ...patch };
+    listener?.(snapshot);
+  };
+  const answers: [number, string][] = [];
+  let disconnects = 0;
+  const host: CompanionWorkbenchHost = {
+    initialSnapshot: () => snapshot,
+    subscribe(receive) { listener = receive; return () => { listener = undefined; }; },
+    select(revision, optionId) {
+      answers.push([revision, optionId]);
+      if (revision !== snapshot.revision) return { accepted: false, reason: 'Question changed. Choose again.', snapshot };
+      const question = snapshot.question!;
+      const optionLabel = question.options.find(option => option.id === optionId)!.label;
+      send({ pendingSelection: { revision, optionId, questionId: question.id, optionLabel } });
+      return { accepted: true, revision, optionId };
+    },
+    refresh: () => ({ ...snapshot, notice: 'Checked disk' }),
+    disconnect() { disconnects++; },
+  };
+  return {
+    host, answers, send, get snapshot() { return snapshot; }, get disconnects() { return disconnects; },
+    get listening() { return !!listener; }
+  };
+}
+
+function streams(t: TestContext, tty = true, noColor = false) {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: noColor ? '1' : '' };
+  t.after(() => { process.env = env; });
+  const input = Object.assign(new PassThrough(), {
+    isTTY: tty, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: tty, columns: 80, rows: 24 });
+  let bytes = '';
+  output.on('data', chunk => { bytes += chunk; });
+  async function see(text: string) {
+    while (!bytes.includes(text)) await once(output, 'data', { signal: t.signal });
+  }
+  return { input, output, bytes: () => bytes, see };
+}
+
+async function terminal(t: TestContext, s = session(), noColor = false) {
+  const io = streams(t, true, noColor);
+  const ui = await openCompanionTerminal(s.host, io);
+  assert.ok(ui);
+  const { app, done } = ui;
+  t.after(() => { if (io.input.isRaw) app.stop(); });
+  const screen = () => {
+    const lines = app.screen();
+    assert.equal(lines.length, io.output.rows);
+    for (const line of lines) assert.ok(cells(line) <= io.output.columns, line);
+    return lines.join('\n');
+  };
+  function resize(columns: number, rows: number) {
+    Object.assign(io.output, { columns, rows });
+    io.output.emit('resize');
+    return screen();
+  }
+  return { ...io, s, app, done, screen, resize };
+}
+
+for (const noColor of [false, true]) {
+  test(`stacked, rail and comparison layouts keep both flow borders visible (NO_COLOR=${noColor})`, rich, async t => {
+    const { screen, resize, app, bytes } = await terminal(t, session(), noColor);
+    for (const [width, height] of [[80, 24], [120, 36], [160, 44]]) {
+      const frame = resize(width!, height!);
+      assert.match(frame, /Straddle Wizard · Companion/);
+      assert.match(frame, /Connected · Claude Code/);
+      assert.match(frame, /Draft/);
+      assert.match(frame, /How should buyers pay\?/);
+      assert.match(frame, /> .*Hosted checkout/);
+      assert.match(frame, /Marketplace/);
+      assert.match(frame, /straddle-plan-visual\.html/);
+      assert.match(frame, /│ Redirect buyer +│/);
+      if (width === 80) assert.ok(frame.indexOf('Embedded form') < frame.indexOf('┌'));
+      else assert.match(frame, /(?:Checkout|buyers|Hosted checkout).*┌─+┐/);
+      if (width === 160) {
+        assert.match(frame, /┌─+┐ +┌─+┐/);
+        assert.match(frame, /│ Redirect buyer +│ +│ Open inline form +│/);
+        assert.match(frame, /│ Return to cart +│/);
+      } else assert.doesNotMatch(frame, /Open inline form/);
+    }
+    app.press('c');
+    assert.doesNotMatch(screen(), /Open inline form/);
+    app.press('c');
+    assert.match(screen(), /Open inline form/);
+    if (noColor) assert.doesNotMatch(bytes(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  });
+}
+
+test('local and agent previews never answer, preserve focus on resize and only fresh Enter sends', rich, async t => {
+  const { app, screen, resize, input, s } = await terminal(t);
+  input.write('\x1b[B');
+  assert.match(screen(), /Open inline form/);
+  assert.match(resize(120, 36), /> .*Embedded form/);
+  assert.match(resize(36, 8), /Resize to 40×12/);
+  app.press('up');
+  app.press('enter');
+  assert.match(resize(80, 24), /Open inline form/);
+  s.send({ previewSeq: 1, previewOptionId: 'a' });
+  await setImmediate();
+  assert.match(screen(), /Redirect buyer/);
+  app.press('down');
+  s.send({ plan: { ...s.snapshot.plan, state: 'approved', label: 'Approved', approvalHash: '123456789abcdef0' } });
+  await setImmediate();
+  assert.match(screen(), /Approved.*12345678/);
+  assert.match(screen(), /Open inline form/);
+  s.send({ plan: { ...s.snapshot.plan, state: 'modified-after-approval', label: 'Modified after approval' } });
+  await setImmediate();
+  assert.match(screen(), /Modified after approval/);
+  assert.doesNotMatch(screen(), /12345678/);
+  input.write('\x1b[13;1:2u');
+  input.write('\r\r');
+  input.write('\x1b[200~\r');
+  input.write('\r\x1b[201~');
+  app.press('shift+enter');
+  assert.deepEqual(s.answers, []);
+  input.write('\r');
+  input.write('\r');
+  assert.deepEqual(s.answers, [[7, 'b']]);
+  assert.match(screen(), /Sent.*Embedded form/);
+});
+
+test('a queued revision cannot change what Enter sends before the new question is painted', rich, async t => {
+  const { screen, input, output, s, app } = await terminal(t);
+  app.press('down');
+  assert.match(screen(), /Open inline form/);
+  s.send({
+    revision: 8, question: {
+      ...s.snapshot.question!, id: 'next', title: 'Next question', options: [
+        { id: 'x', label: 'Use existing orders', steps: [] },
+      ]
+    }
+  });
+  output.columns = 120;
+  output.emit('resize');
+  input.write('\r');
+  await setImmediate();
+  assert.deepEqual(s.answers, [[7, 'b']]);
+  assert.match(screen(), /Next question/);
+  assert.match(screen(), /Question changed\. Choose again\./);
+  app.press('enter');
+  assert.deepEqual(s.answers, [[7, 'b'], [8, 'x']]);
+});
+
+test('long labels and unequal flows remain readable through scrolling and resizing', rich, async t => {
+  const s = session();
+  const title = '確認e\u0301\u{1f469}\u200d\u{1f4bb}';
+  const question = s.snapshot.question!;
+  s.send({
+    question: {
+      ...question, options: [{
+        ...question.options[0]!, label: `${title.repeat(24)}LAST`,
+        steps: Array.from({ length: 14 }, (_, i) => ({ id: String(i), title: `${title} Step ${i}`, detail: 'Z'.repeat(142) + 'END' })),
+      }, question.options[1]!]
+    }
+  });
+  const { app, screen, resize } = await terminal(t, s);
+  for (const [width, height] of [[80, 24], [120, 36], [160, 44]] as const) {
+    resize(width, height);
+    app.press('home');
+    assert.ok(screen().includes(title));
+    assert.match(screen(), /LAST/);
+    assert.match(screen(), /Step 0 +│/);
+    if (width === 160) assert.match(screen(), /Step 0 +│ +│ Open inline form +│/);
+    app.press('pagedown');
+    assert.doesNotMatch(screen(), /Step 0 /);
+    app.press('end');
+    assert.match(screen(), /Step 13 +│/);
+    assert.match(screen(), /END +│/);
+    app.press('pageup');
+    assert.doesNotMatch(screen(), /Step 13 /);
+  }
+  assert.deepEqual(s.answers, []);
+});
+
+test('Tab scrolls a long flow and reaches decisions when the question also overflows', rich, async t => {
+  const s = session();
+  const question = s.snapshot.question!;
+  const steps = Array.from({ length: 8 }, (_, i) => ({ id: String(i), title: `Stage ${i}`, detail: 'Process order' }));
+  s.send({ question: { ...question, options: [{ ...question.options[0]!, steps }] } });
+  const { app, screen } = await terminal(t, s);
+  assert.match(screen(), /Stage 0/);
+  app.press('tab');
+  assert.doesNotMatch(screen(), /Stage 0/);
+  s.send({ decisions: Array.from({ length: 16 }, (_, i) => ({ ...s.snapshot.decisions[0]!, choice: `Choice ${i}` })) });
+  await setImmediate();
+  app.press('tab');
+  app.press('end');
+  assert.match(screen(), /Choice 15/);
+  assert.deepEqual(s.answers, []);
+});
+
+test('no question means no answer even when a question is queued', rich, async t => {
+  const s = session();
+  const question = s.snapshot.question;
+  s.send({ question: null });
+  const { app, screen, input } = await terminal(t, s);
+  assert.match(screen(), /Waiting for a question/);
+  s.send({ question, revision: 8 });
+  input.write('\r');
+  await setImmediate();
+  assert.deepEqual(s.answers, []);
+  assert.match(screen(), /Redirect buyer/);
+  app.press('enter');
+  assert.deepEqual(s.answers, [[8, 'a']]);
+});
+
+test('refresh, disconnect and exit preserve context and release the terminal', rich, async t => {
+  const { app, done, input, output, s, screen } = await terminal(t);
+  app.press('r');
+  assert.match(screen(), /Checked disk/);
+  s.send({ connection: 'disconnected', question: null, disconnectedBy: 'agent', disconnectReason: 'Agent stopped' });
+  input.write('\r');
+  await setImmediate();
+  assert.match(screen(), /Disconnected.*agent.*Agent stopped/s);
+  assert.match(screen(), /Marketplace/);
+  assert.match(screen(), /How should buyers pay\?/);
+  assert.match(screen(), /Draft/);
+  app.press('enter');
+  assert.deepEqual(s.answers, []);
+  input.write('q');
+  assert.equal(await done, 0);
+  assert.equal(s.disconnects, 1);
+  assert.equal(s.listening, false);
+  assert.equal(input.isRaw, false);
+  assert.equal(output.listenerCount('resize'), 0);
+});
+
+test('Ctrl+C ends the full-screen Workbench without interrupting the process', rich, async t => {
+  const io = streams(t);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, io);
+  await io.see('Checkout');
+  io.input.write('\x03');
+  assert.equal(await result, 0);
+  assert.equal(s.disconnects, 1);
+  assert.equal(io.input.isRaw, false);
+});
+
+test('numbered mode previews locally, accepts a number, follows changes and disconnects', { timeout: 3000 }, async t => {
+  const io = streams(t, false);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  await io.see('Redirect buyer');
+  assert.match(io.bytes(), /\+---.*\n +v\n/s);
+  io.input.write('p 2\n');
+  await io.see('Open inline form');
+  assert.deepEqual(s.answers, []);
+  s.send({ revision: 9, previewSeq: 1, previewOptionId: 'a', notice: 'Agent preview' });
+  await io.see('Agent preview');
+  io.input.write('r\n');
+  await io.see('Checked disk');
+  io.input.write('2\n');
+  await io.see('Sent');
+  s.send({ connection: 'disconnected', disconnectedBy: 'process-exited', disconnectReason: 'Session ended' });
+  await io.see('Session ended');
+  io.input.end('1\nq\n');
+  assert.equal(await result, 0);
+  assert.deepEqual(s.answers, [[9, 'b']]);
+  assert.equal(s.disconnects, 1);
+  assert.equal(s.listening, false);
+  assert.doesNotMatch(io.bytes(), /\x1b/);
+});
+
+test('numbered mode lists only settled decisions as confirmed, before and after a disconnect', { timeout: 3000 }, async t => {
+  const io = streams(t, false);
+  const s = session();
+  const open = { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', status: 'open' };
+  s.send({ decisions: [open] });
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  await io.see('Redirect buyer');
+  s.send({ decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', status: 'settled' }, open] });
+  await io.see('Marketplace');
+  s.send({ connection: 'disconnected', question: null, disconnectedBy: 'agent' });
+  await io.see('Disconnected by agent');
+  io.input.end('q\n');
+  assert.equal(await result, 0);
+  const [pending, connected, disconnected, ...rest] = io.bytes().split('Straddle Wizard · Companion').slice(1);
+  assert.deepEqual(rest, []);
+  assert.doesNotMatch(pending!, /Confirmed decisions/);
+  for (const frame of [connected!, disconnected!]) assert.match(frame, /\n\nConfirmed decisions\n1\. Business model: Marketplace\nVisual: /);
+  assert.doesNotMatch(io.bytes(), /Bank connection/);
+});
+
+test('a numbered terminal accepts Ctrl+C without turning a paste into an answer', { timeout: 3000 }, async t => {
+  const io = streams(t);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: !rich.skip });
+  while (!io.input.isRaw || !io.bytes().endsWith('> ')) await once(io.output, 'data', { signal: t.signal });
+  io.input.write('\x1b[200~1\r\x1b[201~');
+  io.input.write('\x03');
+  assert.equal(await result, 0);
+  assert.deepEqual(s.answers, []);
+  assert.equal(s.disconnects, 1);
+  assert.equal(io.input.isRaw, false);
+});
+
+test('a numbered answer stays bound to the question shown when it was typed', { timeout: 3000 }, async t => {
+  const io = streams(t);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  const prompt = async () => {
+    while (!io.input.isRaw || !io.bytes().endsWith('> ')) await once(io.output, 'data', { signal: t.signal });
+  };
+  const press = async (key: string) => {
+    const before = io.bytes().length;
+    io.input.write(key);
+    while (io.bytes().length === before) await once(io.output, 'data', { signal: t.signal });
+  };
+  const publish = async (revision: number, title: string, ids: [string, string]) => {
+    const options = ids.map(id => ({ id, label: `Option ${id}`, steps: [] }));
+    s.send({ revision, question: { ...s.snapshot.question!, id: title, title, recommendedOptionId: undefined, options } });
+    await io.see(title);
+  };
+  await prompt();
+  await press('2');
+  await publish(8, 'Orders', ['x', 'y']);
+  io.input.write('\r');
+  await prompt();
+  assert.deepEqual(s.answers, [[7, 'b']]);
+  assert.match(io.bytes(), /Question changed\. Choose again\./);
+  await press('2');
+  await press('\x7f');
+  await publish(9, 'Refunds', ['m', 'n']);
+  await press('2');
+  io.input.write('\r');
+  await prompt();
+  assert.deepEqual(s.answers, [[7, 'b'], [9, 'n']]);
+  assert.match(io.bytes(), /Sent: Option n/);
+  io.input.write('\x03');
+  assert.equal(await result, 0);
+});
+
+for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {
+  test(`disclosure requires an explicit ${choice} in numbered mode`, { timeout: 3000 }, async t => {
+    const io = streams(t, false);
+    const result = runCompanionDisclosure(request, { ...io, plain: true });
+    io.input.end(`\n3\n${number}\n`);
+    assert.equal(await result, choice);
+    const copy = io.bytes().replace(/\s+/g, ' ');
+    for (const text of ['Claude Code', '8d6c21', '/work/shop', 'active question', 'flow steps', 'confirmed decisions',
+      'plan approval status', 'credentials', 'raw keystrokes', 'full transcripts', 'Allow', 'Decline']) assert.ok(copy.includes(text), copy);
+  });
+
+  test(`disclosure accepts ${choice} only on a fresh choice`, rich, async t => {
+    const io = streams(t);
+    const result = runCompanionDisclosure(request, io);
+    await io.see('Decline');
+    io.input.write('\x1b[200~1\r\x1b[201~');
+    io.input.write('\x1b[13;1:2u');
+    io.input.write('\r');
+    io.input.write(number);
+    assert.equal(await result, choice);
+    assert.match(io.bytes(), /Claude Code/);
+    assert.match(io.bytes(), /8d6c21/);
+    assert.equal(io.input.isRaw, false);
+  });
+}

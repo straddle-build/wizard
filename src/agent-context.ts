@@ -177,6 +177,15 @@ function toolActions() {
     })),
     ask,
     action({
+      id: 'companion', title: 'Open Companion', summary: 'Compare flows and answer the current planning question in Claude Code.',
+      argv: ['wizard', 'companion'], flags: ['--dir', '--plain'], output: 'interactive',
+      prerequisites: ['Interactive terminal', 'Pending Claude Code Companion request for this project'],
+      effects: ['project_read', 'companion_state_write', 'answer_share'],
+      approval: 'Confirm the connection. Selecting an answer does not approve a plan or a Sandbox write.',
+      handoff: 'Run wizard in the project directory. Check the session and choose Allow or Decline.',
+      next: ['status', 'resume'],
+    }),
+    action({
       id: 'status', title: 'Check project status', summary: 'Inspect local tools, configuration and saved progress. Output can include paths and handoff text.',
       argv: ['wizard', 'status'], flags: [...projectFlags, ...jsonFlags], effects: ['project_read', 'client_check', 'cli_check'],
       approval: 'none', output: 'report', prerequisites: ['Project directory'], next: ['resume', 'doctor'],
