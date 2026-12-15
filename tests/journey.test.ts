@@ -2269,12 +2269,15 @@ test('browsing detected clients and taking a portable handoff never installs a p
   assert.match(r.stdout, /Cursor.*Can start here/);
   assert.match(r.stdout, /Codex.*Needs setup/);
   assert.equal(readReceipt(repo).client, null);
-  assert.ok(!fake.calls().some(line => /--workspace|--settings|plugin install/.test(line)));
-
   const calls = fake.calls();
-  assert.equal(calls.filter((c) => c === 'claude --version').length, 1, calls.join('\n'));
-  assert.equal(calls.filter((c) => c === 'codex --version').length, 1, calls.join('\n'));
-  assert.equal(calls.filter((c) => c === 'cursor-agent --version').length, 1, calls.join('\n'));
+  assert.ok(!calls.some(line => /--workspace|--settings|plugin install/.test(line)));
+  assert.ok(
+    calls.every(line => /^(claude|codex|cursor-agent) (--version|auth status( --json)?|login status|plugin list( --json)?|status --format json)$/.test(line)),
+    calls.join('\n'),
+  );
+  assert.equal(calls.filter((c) => c === 'claude --version').length, 2, calls.join('\n'));
+  assert.equal(calls.filter((c) => c === 'codex --version').length, 2, calls.join('\n'));
+  assert.equal(calls.filter((c) => c === 'cursor-agent --version').length, 2, calls.join('\n'));
 });
 
 test('Ctrl-C at Finish here preserves the ready receipt', async () => {
@@ -2568,62 +2571,62 @@ test('detected providers route to a provider-aware migration choice on the start
     expectedPackage: string;
     expectedManifest: string;
   }> = [
-    {
-      slug: 'stripe',
-      label: 'Stripe',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/checkout.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+      {
+        slug: 'stripe',
+        label: 'Stripe',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/checkout.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+        },
+        expectedFile: 'src/checkout.ts',
+        expectedPackage: 'stripe',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/checkout.ts',
-      expectedPackage: 'stripe',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'plaid',
-      label: 'Plaid',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/transfer.ts': 'await plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+      {
+        slug: 'plaid',
+        label: 'Plaid',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/transfer.ts': 'await plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+        },
+        expectedFile: 'src/transfer.ts',
+        expectedPackage: 'plaid',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/transfer.ts',
-      expectedPackage: 'plaid',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'dwolla',
-      label: 'Dwolla',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'dwolla-v2': '3.4.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/dwolla.ts': "import dwolla from 'dwolla-v2';\nconst url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+      {
+        slug: 'dwolla',
+        label: 'Dwolla',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'dwolla-v2': '3.4.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/dwolla.ts': "import dwolla from 'dwolla-v2';\nconst url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+        },
+        expectedFile: 'src/dwolla.ts',
+        expectedPackage: 'dwolla-v2',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/dwolla.ts',
-      expectedPackage: 'dwolla-v2',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'modern-treasury',
-      label: 'Modern Treasury',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'modern-treasury': '2.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/mt.ts': "import ModernTreasury from 'modern-treasury';\nawait mt.paymentOrders.create({ originating_account_id: 'a' });\n",
+      {
+        slug: 'modern-treasury',
+        label: 'Modern Treasury',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'modern-treasury': '2.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/mt.ts': "import ModernTreasury from 'modern-treasury';\nawait mt.paymentOrders.create({ originating_account_id: 'a' });\n",
+        },
+        expectedFile: 'src/mt.ts',
+        expectedPackage: 'modern-treasury',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/mt.ts',
-      expectedPackage: 'modern-treasury',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'moov',
-      label: 'Moov',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@moovio/sdk': '1.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+      {
+        slug: 'moov',
+        label: 'Moov',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@moovio/sdk': '1.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+        },
+        expectedFile: 'src/moov.ts',
+        expectedPackage: '@moovio/sdk',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/moov.ts',
-      expectedPackage: '@moovio/sdk',
-      expectedManifest: 'package.json',
-    },
-  ];
+    ];
 
   for (const c of cases) {
     const repo = nextRepo();
@@ -3334,7 +3337,8 @@ test('Ctrl-C during a local diff review reports cancellation and removes the tem
   git('-c', 'user.name=Dev', '-c', 'user.email=dev@example.com', 'commit', '-qm', 'change');
 
   const bin = tempDir('interrupt-review');
-  writeFiles(bin, { claude: `#!/bin/sh
+  writeFiles(bin, {
+    claude: `#!/bin/sh
 case "$1" in
   --version) echo "2.1.283 (Claude Code)"; exit 0;;
   auth) echo '{"loggedIn":true}'; exit 0;;
@@ -4517,13 +4521,15 @@ test('Manual add checks prior contracts on immediate and deferred returns and fi
   const plan = makeAddPlan('returns', 'src/returns.ts', true);
   const env = { ...WITH_REVIEW, HOME: repo, PATH: dirname(process.execPath), STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' };
   let screen = '';
-  const output = Object.assign(new PassThrough(), { write: (chunk: string) => {
-    screen += chunk;
-    if (chunk.includes('Straddle Wizard program: straddle-plan.')) {
-      writeFiles(repo, { 'straddle-add-plan.md': plan.text, 'straddle-integration-plan.md': '# Changed during planning' });
+  const output = Object.assign(new PassThrough(), {
+    write: (chunk: string) => {
+      screen += chunk;
+      if (chunk.includes('Straddle Wizard program: straddle-plan.')) {
+        writeFiles(repo, { 'straddle-add-plan.md': plan.text, 'straddle-integration-plan.md': '# Changed during planning' });
+      }
+      return true;
     }
-    return true;
-  } });
+  });
   const answers = new PassThrough();
   answers.end('1\n1\n2\n'); // Confirm, return from planning, then leave the build handoff open.
   const code = await start('add', { repo, env, io: new Prompter(answers, output), bundlePath: SKILLS_SOURCE, client: 'codex', mode: 'manual', exclude: [], addCapability: 'returns', offerLog: false });
