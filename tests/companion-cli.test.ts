@@ -293,6 +293,7 @@ test('Companion options stay local and discovery describes the interactive comma
     const catalog = JSON.parse(result.stdout);
     const action = (catalog.actions ?? catalog.matches).find((item: { id: string }) => item.id === 'companion');
     assert.equal(action.interactive_only, true);
+    assert.match(action.prerequisites.join(' '), /Claude Code or Codex/);
     assert.deepEqual(action.argv, ['straddle-wizard', 'companion']);
   }
   assert.equal(existsSync(state), false);

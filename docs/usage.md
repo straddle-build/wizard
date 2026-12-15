@@ -171,11 +171,29 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 ### Answer Plan questions in Companion
 
-In a [source build](#develop-and-test-wizard), ask Claude Code to open Companion during Plan. This requires a skills bundle with Companion support. Claude Code opens the Companion Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
+In a [source build](#develop-and-test-wizard), ask Claude Code or Codex to open Companion during Plan. You need a skills bundle that supports Companion. Your agent tries to open the Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
 
-When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to Claude Code. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `straddle-wizard companion`.
+In Codex, approve the request to run Companion outside the sandbox if you want to connect. Wizard needs to find the running Codex process and use a private mailbox outside the project. If you prefer to stay in the sandbox, answer in chat. Companion doesn't change your global agent settings.
+
+When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to your agent. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `straddle-wizard companion`.
 
 Use the arrow keys to preview a flow and press Enter to send your choice. In numbered mode, enter `p 2` to preview the second option or `2` to select it. Enter `q` to disconnect. Companion shows decisions and approval status from the saved plan. Selecting an answer doesn't approve the plan or authorize a Sandbox write.
+
+If Wizard can't wake Codex, leave the pane open and ask Codex to check Companion. Wizard saves your choice before it sends the notification. If the plan or question changes, your agent must check the current question before using your answer.
+
+#### Companion support by agent
+
+Installing skills or configuring MCP servers doesn't enable Companion. Only verified agents can connect. For an unverified or unsupported agent, continue Plan in chat or choose **Use an existing agent** for a Wizard handoff. The following table shows how each agent can receive an answer while idle:
+
+| Agent | Companion support | How the agent receives an answer |
+| --- | --- | --- |
+| Claude Code | Verified | `Monitor` streams events. A background Bash receiver can notify Claude Code instead. |
+| Codex CLI 0.156.1 | Verified | `codex queue` wakes the original thread without replacing your draft. Background shell commands and subagents don't wake an idle session. |
+| OpenCode 1.18.32 | Unsupported | The shell exposes a process ID but no session ID. Synchronous commands can't wake an idle session. |
+| Oh My Pi (OMP) 19.4.9 | Unverified | OMP exposes the session and terminal owner IDs. Its background shell can notify on matching output lines, but we haven't verified the full exchange. |
+| Pi 0.87.1 | Unsupported | Pi exposes a session ID, but its built-in tools run synchronously and can't wake an idle session. |
+| Cursor (`cursor-agent` 2026.09.28-64d2043) | Unverified | We couldn't verify session identity or idle notifications. Attaching to a persistent session doesn't establish either. |
+| Google Antigravity CLI (`agy` 1.5.30) | Unverified | `agy` exposes a conversation ID. It notifies only when a non-daemon command exits, so each event needs a new `receive --once` command. This doesn't cover the desktop app. |
 
 ## Find an action by task
 
