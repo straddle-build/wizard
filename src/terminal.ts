@@ -22,7 +22,10 @@ export async function discardPending(input: Input) {
 
 // Decode keys separately from readline's editor. A whole paste, even one split over
 // several reads, can only edit this answer. Only an Enter read on its own can finish it.
-export async function numberedLine(input: Input, output: Output, question: string, cancelOnInterrupt = false): Promise<string | null> {
+// onEdit receives the line after each edit, so a caller can tell when an answer was begun.
+export async function numberedLine(
+  input: Input, output: Output, question: string, cancelOnInterrupt = false, onEdit?: (line: string) => void,
+): Promise<string | null> {
   await discardPending(input);
   if (!input.readable) return null;
   const keys = new PassThrough();
@@ -61,6 +64,7 @@ export async function numberedLine(input: Input, output: Output, question: strin
       if (key.name === 'paste-end') {
         editor.write(sanitize(paste).replaceAll('\n', ' '));
         paste = undefined;
+        onEdit?.(editor.line);
       } else paste += key.sequence ?? '';
     } else if (key.name === 'paste-start') paste = '';
     else if (key.name === 'return' || key.name === 'enter') {
@@ -69,7 +73,10 @@ export async function numberedLine(input: Input, output: Output, question: strin
       if (cancelOnInterrupt) cancel();
       else process.emit('SIGINT', 'SIGINT');
     } else if (key.name === 'escape' || (key.ctrl && key.name === 'd' && !editor.line)) cancel();
-    else editor.write(s, key);
+    else {
+      editor.write(s, key);
+      onEdit?.(editor.line);
+    }
   });
   process.once('exit', restore);
   if (!process.listenerCount('SIGINT')) process.once('SIGINT', interrupt);

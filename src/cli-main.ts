@@ -14,6 +14,7 @@ import {
   isReviewClientName, removePlan, runCommands, sessionPluginPlan, updatePlan,
   type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
 } from './clients.ts';
+import type { CompanionDisclosureRequest } from './companion-view.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
@@ -41,6 +42,7 @@ const USAGE = `Straddle Wizard ${WIZARD_VERSION}
 Ask about Straddle, browse payment guides, or work on an integration with your coding agent.
 
   wizard                       Open Wizard Home in an interactive terminal
+  wizard companion [--plain]   Connect to a pending Claude Code planning session
   wizard agent-context [--json]  Describe supported commands and their effects without reading a project or starting an agent
   wizard which <query> [--json]  Find ranked Wizard actions by describing a task without running them
   wizard integration           Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
@@ -147,8 +149,55 @@ function readArgs() {
     return fail(`${message}\n\n${USAGE}`);
   }
 }
-const { values, positionals } = readArgs();
+
+function exclusions(extra: readonly string[] = []) {
+  return [...extra, ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map(s => s.trim()).filter(Boolean) ?? [])];
+}
+
+async function runCompanionPane(
+  request: CompanionDisclosureRequest, source: 'home' | 'manual' | 'launched', plain = false, exclude = exclusions(),
+): Promise<number | undefined> {
+  const { attachCompanionRun, declineCompanionRun } = await import('./companion.ts');
+  const { runCompanionDisclosure, runCompanionWorkbench } = await import('./companion-workbench.ts');
+  const ui = { plain, noColor: Boolean(env.NO_COLOR) };
+  if (source !== 'launched' && await runCompanionDisclosure(request, ui) === 'decline') {
+    declineCompanionRun(request.runId, env);
+    return source === 'home' ? undefined : 0;
+  }
+  const pane = attachCompanionRun(request.runId, { env, exclude });
+  if (!pane.ok) {
+    process.stderr.write(`${pane.reason}\n`);
+    return source === 'home' ? undefined : 1;
+  }
+  return runCompanionWorkbench(pane.host, ui);
+}
+
+async function companion(args: string[]) {
+  const { resolveCompanionRunForPane, runCompanionAgentCommand } = await import('./companion.ts');
+  if (args[0] && !args[0].startsWith('-')) {
+    return runCompanionAgentCommand(args, { env, cwd: process.cwd(), cliEntrypoint: process.argv[1] });
+  }
+  const usage = 'Use wizard companion [--run <id>] [--dir <path>] [--plain].';
+  let values;
+  try {
+    ({ values } = parseArgs({ args, options: { run: { type: 'string' }, dir: { type: 'string' }, plain: { type: 'boolean' } } }));
+  } catch {
+    fail(usage);
+  }
+  const { COMPANION_RUN_ID } = await import('./companion-launcher.ts');
+  if (values.dir?.trim() === '' || (values.run !== undefined && !COMPANION_RUN_ID.test(values.run))) fail(usage);
+  const run = resolveCompanionRunForPane({ env, runId: values.run, repo: resolve(values.dir ?? '.') });
+  if (run.kind === 'none') fail(run.reason, 1);
+  return runCompanionPane(run.disclosure, run.needsDisclosure ? 'manual' : 'launched', values.plain);
+}
+
 const env = process.env;
+if (process.argv[2] === 'companion') {
+  const code = await companion(process.argv.slice(3));
+  await new Promise<void>(done => process.stdout.write('', () => done()));
+  process.exit(code);
+}
+const { values, positionals } = readArgs();
 const say = (line = '') => process.stdout.write(`${line}\n`);
 
 const discovery = positionals[0];
@@ -244,7 +293,7 @@ if (values.dir !== undefined && !values.dir.trim()) failOrReviewJson('--dir requ
 if (values.bundle !== undefined && !values.bundle.trim()) failOrReviewJson('--bundle requires a non-empty path.');
 const repo = resolve(values.dir ?? process.cwd());
 const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
-const exclude = [...(values.exclude ?? []), ...(env.STRADDLE_WIZARD_EXCLUDE?.split(',').map((s) => s.trim()).filter(Boolean) ?? [])];
+const exclude = exclusions(values.exclude);
 const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
 const bare = !positionals.length && Object.keys(values).every(key => key === 'plain' || key === 'preview');
 const openHome = bare && (values.plain ? new Prompter(process.stdin, process.stdout) : lines).display !== 'lines';
@@ -687,7 +736,7 @@ async function runFromHome(args: string[], project?: string) {
   try {
     // A project task never falls back to another directory.
     if (project && !found) throw new Error(`${project} is not a directory.`);
-    const child = spawnInteractive(process.execPath, [process.argv[1]!, ...flags, ...args], found ? dir : tmpdir(), env);
+    const child = spawnInteractive(process.execPath, [process.argv[1]!, ...args, ...flags], found ? dir : tmpdir(), env);
     const [code] = await once(child, 'close');
     if (interrupted || code === 130) return;
   } catch (error) {
@@ -751,6 +800,14 @@ async function main(): Promise<number> {
   if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
     const display = lines.display;
     if (openHome || display === 'tui' || (values.preview && (!command || command === 'integration') && display === 'numbered')) {
+      if (openHome) {
+        const { findPendingCompanionForHome } = await import('./companion.ts');
+        const pending = findPendingCompanionForHome(repo, env);
+        if (pending) {
+          const code = await runCompanionPane(pending, 'home', values.plain, exclude);
+          if (code !== undefined) return code;
+        }
+      }
       const screen = display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
       const section = openHome ? 'Home' : !command || command === 'integration' ? undefined
         : command === 'mcp' ? 'MCP' : command[0]!.toUpperCase() + command.slice(1).replaceAll('-', ' ');

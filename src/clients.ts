@@ -32,6 +32,13 @@ export function isReviewClientName(value: string | null | undefined): value is R
   return REVIEW_CLIENTS.some(name => name === value);
 }
 
+export const COMPANION_CLIENTS = ['claude'] as const;
+export type CompanionClientName = (typeof COMPANION_CLIENTS)[number];
+
+export function isCompanionClient(value: string | null | undefined): value is CompanionClientName {
+  return COMPANION_CLIENTS.some(name => name === value);
+}
+
 export type McpOnlyClientName = 'vscode' | 'copilot';
 export type FileMcpClientName = McpOnlyClientName | 'opencode';
 export type McpClientName = ClientName | McpOnlyClientName;
