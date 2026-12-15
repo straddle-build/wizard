@@ -23,7 +23,7 @@ import {
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan, type PickerDetection,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
-import { straddleConfiguration } from './configuration.ts';
+import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
@@ -33,7 +33,7 @@ import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaselin
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
-import { modelMatches, planModel, type SandboxSession } from './sandbox.ts';
+import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, table } from './tui.ts';
@@ -51,6 +51,7 @@ export interface JourneyOptions {
   io: Prompter;
   bundlePath: string | undefined;
   workspace?: Workspace;
+  sandbox?: SandboxSession;
   resolvedBundle?: Bundle;
   commandArgs?: readonly string[];
   client: ClientName | undefined;
@@ -280,15 +281,23 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
-function printEarlyConfigurationNotice(io: Prompter, env: NodeJS.ProcessEnv): void {
-  const config = straddleConfiguration(env);
+function prepareSandbox(opts: JourneyOptions, skills: readonly SkillName[], announce: boolean): JourneyOptions {
+  const { io, env } = opts;
+  const requests = skills.some(skill => skillRoute(skill).sendsStraddleRequests);
+  const config = straddleConfiguration(env, requests ? opts.repo : undefined);
+  if (config.savedLogin) {
+    io.say('Using your saved Straddle CLI login for Sandbox. Wizard hasn’t verified it.');
+    return { ...opts, env: sandboxEnv(env), sandbox: { kind: 'saved' } };
+  }
+  if (!announce) return opts;
   if (config.key === 'missing') {
-    io.say('Note: STRADDLE_API_KEY is not set in this shell. The Wizard does not read .env files; export STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your shell before steps that send Straddle requests.');
+    io.say('Note: STRADDLE_API_KEY is not set in this shell. Wizard doesn’t read .env files. Use a Sandbox key or a saved Straddle CLI login for steps that send requests.');
     io.say();
   } else if (config.liveKey) {
     io.say('Warning: STRADDLE_API_KEY looks like a live key (sk_live_). Use a Sandbox key for guided setup and testing.');
     io.say();
   }
+  return opts;
 }
 
 function printPrivacy(io: Prompter, facts: RepoFacts): void {
@@ -634,9 +643,10 @@ function printReadiness(io: Prompter, receipt: Receipt, bundle: Bundle, client: 
     if (client.name === 'codex' && receipt.mode !== 'manual') row(io, 'Session settings', "yours: I start Codex with your own sandbox, approval policy and configuration and don't change them.");
   }
   const override = receipt.pluginLoad === 'session' && client.name === 'claude' ? '; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there' : '';
-  row(io, 'Straddle key', sandbox ? sandbox.kind === 'connected' ? `Saved for the CLI · ${sandbox.access} access` : 'No key sent to the agent' : config.key === 'present'
-    ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'STRADDLE_API_KEY is set in your shell'
-    : 'STRADDLE_API_KEY is not set in your shell');
+  row(io, 'Straddle key', sandbox?.kind === 'saved' ? 'Saved Straddle CLI login (not verified)'
+    : sandbox ? sandbox.kind === 'connected' ? `Saved for the CLI · ${sandbox.access} access` : 'No key sent to the agent' : config.key === 'present'
+      ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'STRADDLE_API_KEY is set in your shell'
+      : 'STRADDLE_API_KEY is not set in your shell');
   row(io, 'Environment', sandbox ? 'Sandbox selected in Wizard. Check your agent’s own environment before making requests.' : `${config.environment} in your shell${override}`);
   io.say();
 }
@@ -680,7 +690,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   let repaired = false;
   for (; ;) {
     const client = inspect(name);
-    printReadiness(io, receipt, bundle, client, opts.env, opts.workspace?.sandbox);
+    printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox);
     // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
     if (manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified')) return { bundle };
     if (!client.version) {
@@ -1055,11 +1065,11 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, reopened: bo
     `Straddle Wizard program: ${run.join(' → ')}. Start at ${run[0]}.`,
     "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
     ...(sandbox?.kind === 'plan' ? ['The developer chose Plan without credentials. Use this repository and save the real plan. Make no Straddle API requests. Require completed Setup before implementation.'] : []),
-    ...(sandbox ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
+    ...(sandbox && receipt.context.choices ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
     ...(sandbox && sandbox.kind !== 'plan' ? [
       'The developer selected Sandbox. Stop on any Setup blocker. Continue to Plan only if listed and Setup is complete. Never ask for a key in chat.',
-      sandbox.kind === 'connected'
-        ? `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only. Before any request, check that the CLI uses saved credentials, not a shell override, and targets Sandbox. Stop on a mismatch. App and MCP credentials are separate.`
+      sandbox.kind === 'saved' || sandbox.kind === 'connected'
+        ? `${sandbox.kind === 'saved' ? 'Wizard found a saved Straddle CLI login but did not verify it.' : `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only.`} Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https://sandbox.straddle.com. Stop on a mismatch. App and MCP credentials are separate.`
         : `${sandbox.access ? `Wizard confirmed ${sandbox.access} access for a check only. ` : ''}The CLI connection is not verified. Skip optional Straddle API reads. Do not implement or make Sandbox writes.`,
     ] : []),
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
@@ -1089,11 +1099,12 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
   const titles = canRun.map((s) => skillRoute(s).title).join(' and ');
   if (titles) io.say(`  ${titles} ${canRun.length === 1 ? 'sends' : 'send'} no Straddle request, so I'll start the session there and list only ${titles}.`);
   io.say(`  ${skillRoute(stopsAt).title} can send Straddle requests, and the skill refuses every one until this is fixed, so ${titles ? 'it won\'t start' : 'I won\'t start it'}: zero Straddle requests are sent.`);
-  io.say(`  ${skillRoute(stopsAt).title} won't start until you fix this in your own shell and run \`wizard resume\`:`);
-  io.say('    export STRADDLE_API_KEY=<your Sandbox key>    # type it in your shell, never into the Wizard');
+  io.say('  Use a saved Straddle CLI login with the default config outside your project, or configure your shell:');
+  io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
   io.say('    export STRADDLE_ENVIRONMENT=sandbox');
   if (env.STRADDLE_BASE_URL) io.say('    unset STRADDLE_BASE_URL                       # or set it to https://sandbox.straddle.com');
-  io.say("  I check only these shell variables, not a saved Straddle CLI login.");
+  if (env.STRADDLE_CONFIG) io.say('    unset STRADDLE_CONFIG                         # to use the default CLI login');
+  io.say('  Clear conflicting shell settings, then run `wizard resume`.');
   io.say();
 }
 
@@ -1173,23 +1184,22 @@ const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and re
 // The steps one session runs from `start`: `start` and every unfinished step after it, never a finished one. When the
 // configuration isn't ready, the session ends before the first step that can send Straddle requests.
 // Only an explicit Plan without credentials choice defers Setup.
-function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, env: NodeJS.ProcessEnv, sandbox?: SandboxSession) {
+function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession) {
   const skills = items.map((p) => p.skill);
   let run = skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
   // The preview makes deferral explicit. Never include migration or implementation in an unverified handoff.
   if (sandbox?.kind === 'plan') run = run.filter((s) => s === 'straddle-plan');
   if (sandbox?.kind === 'setup') run = run.filter((s) => s === 'straddle-setup' || s === 'straddle-plan');
   if (!run.length) return null;
-  const config = straddleConfiguration(env);
   const firstRequest = run.findIndex((s) => skillRoute(s).sendsStraddleRequests);
-  const sends = !sandbox && config.errors.length ? firstRequest : -1;
+  const sends = config.errors.length && sandbox?.kind !== 'connected' ? firstRequest : -1;
   const planBlock = firstRequest < 0 ? null : planBlockForRequests(receipt, run[firstRequest]!);
   const firstReqs = skillRequiresFor(run[0]!, receipt.program);
   const missing = firstReqs.length && !firstReqs.some((f) => existsSync(join(receipt.repo, f))) ? firstReqs : null;
   const runnable = receipt.program === 'add' && run[0] === 'straddle-plan'
     ? ['straddle-plan' as SkillName]
     : firstRequest > 0 && (planBlock || sends > 0) ? run.slice(0, firstRequest) : run;
-  return { run, config, sends, missing, runnable, blockedPlan: firstRequest === 0 ? planBlock : null };
+  return { run, sends, missing, runnable, blockedPlan: firstRequest === 0 ? planBlock : null };
 }
 
 // The payment review (skills wizard-program.md, Payment review) applies to a program that writes code (Integrate or
@@ -1737,14 +1747,15 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const label = client ? CLIENT_LABEL[client] : 'your coding agent';
   const skills = steps.map((s) => s.skill);
   const atStart = currentProgress(receipt, steps).items;
-  const sandbox = opts.workspace?.sandbox;
-  const sessionPlan = sessionSteps(receipt, atStart, start, opts.env, sandbox);
+  const { sandbox } = opts;
+  const config = straddleConfiguration(opts.env, sandbox?.kind === 'saved' ? repo : undefined);
+  const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox);
   if (!sessionPlan) return finish(receipt, 'blocked', 'Review the saved steps and connect to Sandbox in wizard --preview.');
   if (sandbox?.kind === 'connected') {
     const model = planModel(planDecisions(receipt).integrationType) ?? receipt.context.choices!.integrationType;
     if (!modelMatches(sandbox.access, model)) return finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
   }
-  const { run: planned, config, sends, missing, runnable: run, blockedPlan } = sessionPlan;
+  const { run: planned, sends, missing, runnable: run, blockedPlan } = sessionPlan;
   const begin = run[0]!;
   const first = skillRoute(begin);
 
@@ -2049,7 +2060,7 @@ function handoffFor(receipt: Receipt, run: readonly SkillName[], hasPostReview =
   const cli = bundledCli();
   return manualHandoff({
     client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, false, hasPostReview, sandbox),
-    cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview: !!sandbox,
+    cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview: !!sandbox && sandbox.kind !== 'saved',
   });
 }
 
@@ -2072,7 +2083,7 @@ async function manualSession(
     session.priorContracts = priorContractSnapshot(receipt.repo);
     saveReceipt(receipt);
   }
-  const { prompt, steps: todo } = handoffFor(receipt, run, addBaseline.ready, opts.workspace?.sandbox);
+  const { prompt, steps: todo } = handoffFor(receipt, run, addBaseline.ready, opts.sandbox);
   const earlier = afterReview ? `Paste it into your earlier ${label} session, the one that ran Test, not the review session.` : '';
   let back: boolean | null;
   if (opts.workspace) {
@@ -2106,11 +2117,6 @@ async function manualSession(
       io.say();
       return printSessionReport(io, receipt, steps, now, ready, opts);
     }
-    const config = straddleConfiguration(env);
-    if (config.errors.length) {
-      finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
-      return printSessionReport(io, receipt, steps, now, ready, opts);
-    }
     finish(receipt, 'ready', 'next: Integrate');
     return runSession(io, receipt, steps, 'straddle-integrate', ready, opts);
   }
@@ -2119,7 +2125,7 @@ async function manualSession(
   if (next === null && isAddPhase2) {
     await finalizeAddPhase2(io, receipt, ready, opts, addBaseline.skipReason);
     io.say();
-  } else if (opts.workspace?.sandbox && setupBlocked(run, now.items)) {
+  } else if (opts.sandbox && setupBlocked(run, now.items)) {
     finish(receipt, 'blocked', SETUP_BLOCKED);
   } else if (cleanNoFileFinish) {
     for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
@@ -2535,7 +2541,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.context.choices = setup.choices;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
-    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env };
+    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
+  } else {
+    opts = prepareSandbox(opts, now.items.filter(item => !item.finished).map(item => item.skill), false);
   }
   active.receipt = receipt;
   receipt.wizardPid = process.pid;
@@ -2955,9 +2963,9 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     context.choices = setup.choices;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
-    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env };
+    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
   } else {
-    printEarlyConfigurationNotice(io, opts.env);
+    opts = prepareSandbox(opts, programFor(selectedProgram).skills, true);
   }
 
   const priorAdopted = loaded.kind === 'found'
@@ -3472,14 +3480,13 @@ export function savedStatus(receipt: Receipt): { progress: string; skippedSteps:
   return { progress: `${statusLine(now.items)}${now.skipped ? ` (${skippedNote(now.skipped)})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
 }
 
-// For `wizard status` on a Manual run: what `wizard resume` would hand off next, from the files and `env`; null when
-// nothing is left or the next session can't start.
-export function savedHandoff(saved: Receipt, env: NodeJS.ProcessEnv): Handoff | null {
+// Manual runs have no status handoff when the next session can't start.
+export function savedHandoff(saved: Receipt, config: StraddleConfiguration): Handoff | null {
   if (saved.mode !== 'manual' || isGuidedUpgrade(saved)) return null;
   const receipt = withRunFacts(saved);
   const now = savedProgress(receipt, receipt.context.providers!);
   const next = nextStep(now.items);
   if (!next) return null;
-  const { sends, missing, runnable, blockedPlan } = sessionSteps(receipt, now.items, next, env)!;
-  return sends === 0 || missing || blockedPlan ? null : handoffFor(receipt, runnable);
+  const { sends, missing, runnable, blockedPlan } = sessionSteps(receipt, now.items, next, config)!;
+  return sends === 0 || missing || blockedPlan ? null : handoffFor(receipt, runnable, false, config.savedLogin ? { kind: 'saved' } : undefined);
 }

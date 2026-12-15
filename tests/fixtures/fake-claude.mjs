@@ -25,7 +25,7 @@ if (cmd === 'auth status --json') { out(JSON.stringify({ loggedIn: state.loggedI
 if (cmd === 'plugin list --json') {
   let version = '0.1.0';
   if (state.marketplace) {
-    try { version = JSON.parse(readFileSync(join(state.marketplace, 'plugin.json'), 'utf8')).version ?? version; } catch {}
+    try { version = JSON.parse(readFileSync(join(state.marketplace, 'plugin.json'), 'utf8')).version ?? version; } catch { }
   }
   out(JSON.stringify(state.installed ? [{ id: 'straddle@straddle', version, enabled: true, installPath: state.marketplace, mcpServers: { 'straddle-api': {}, 'straddle-docs': {} } }] : []));
   process.exit(0);
@@ -95,6 +95,10 @@ mkdirSync(stateDir, { recursive: true });
 if (!existsSync(transcript)) writeFileSync(transcript, '');
 // The `straddle` a skill's shell command would run in this session, and its version.
 writeFileSync(join(stateDir, 'straddle.txt'), spawnSync('sh', ['-c', 'command -v straddle && straddle --version'], { encoding: 'utf8' }).stdout);
+writeFileSync(join(stateDir, 'sandbox.json'), JSON.stringify({
+  keyPresent: !!process.env.STRADDLE_API_KEY,
+  sandbox: process.env.STRADDLE_ENVIRONMENT === 'sandbox' && process.env.STRADDLE_BASE_URL === 'https://sandbox.straddle.com',
+}));
 
 function hook(event, payload) {
   for (const group of settings.hooks[event] ?? []) {
@@ -172,7 +176,7 @@ for (const skill of program.slice(program.indexOf(first))) {
     // `; :` keeps the shell from exec-ing sleep, so the marked process is the agent's child with a child of its own.
     spawn('sh', ['-c', 'sleep 300; :', script.hang], { stdio: 'ignore' });
     process.stdout.write('fake agent working\n');
-    await new Promise(() => {});
+    await new Promise(() => { });
   }
   hook('Stop', {});
   statusLine();

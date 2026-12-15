@@ -24,7 +24,7 @@ for (const [responses, expected] of [
 
 test('never sends a live or multiline key and never treats malformed success as Embed', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'not a list' }));
-  for (const value of ['sk_live_not_a_real_key', 'two\nlines', '']) {
+  for (const value of ['sk_live_not_a_real_key', 'SK_LIVE_fixture', 'two\nlines', ' padded ', '']) {
     assert.ok('reason' in await verifySandbox(value, new AbortController().signal));
   }
   assert.equal(fetch.mock.callCount(), 0);

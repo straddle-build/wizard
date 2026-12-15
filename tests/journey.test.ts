@@ -17,6 +17,7 @@ import { cursorProjectSlug, start, upgrade, type JourneyOptions } from '../src/j
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
 
@@ -980,6 +981,87 @@ test('an edit the developer denies in the agent is not reported as a change, and
   assert.ok(!readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8').includes('"kind":"edit"'));
 });
 
+function savedLogin() {
+  const env = { HOME: tempDir('cli-login') };
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const config = join(env.HOME, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], { env, input: 'sk_test_saved_fixture' }).status, 0);
+  return env;
+}
+
+test('plain integration, status and resume use the saved Straddle CLI login without exposing the key', async () => {
+  const cwd = nextRepo();
+  const env = savedLogin();
+  const first = await runWizard(['integration', '--plain', '--client', 'claude', '--mode', 'manual'], { cwd, env, input: [...CHOICES, '2'] });
+  assert.equal(first.code, 0, first.stdout);
+  assert.ok(first.stdout.includes(PROGRAM_LINE));
+  writeFiles(cwd, { 'straddle-setup.md': SETUP_FILE, 'straddle-integration-plan.md': APPROVED_PLAN });
+  const status = await runWizard(['status', '--json'], { cwd, env });
+  const report = JSON.parse(status.stdout);
+  assert.equal(report.credentials.STRADDLE_API_KEY, 'missing');
+  assert.deepEqual(report.configurationErrors, []);
+  assert.match(report.run.paste, /program: straddle-integrate → straddle-test/);
+  const resumed = await runWizard(['resume'], { cwd, env, input: ['1', '2'] });
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.match(resumed.stdout, /program: straddle-integrate → straddle-test/);
+  for (const result of [first, status, resumed]) {
+    assert.match(result.stdout, /saved Straddle CLI login/i);
+    assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(readReceipt(cwd)), /sk_test_saved_fixture|STRADDLE_API_KEY is not set/);
+  }
+});
+
+test('saved CLI login permits direct request steps and their skill aliases', async () => {
+  for (const command of [['integrate'], ['test'], ['skill', 'straddle-integrate'], ['skill', 'run', 'straddle-test']]) {
+    const cwd = nextRepo();
+    writeFiles(cwd, { 'straddle-integration-plan.md': APPROVED_PLAN });
+    const result = await runWizard([...command, '--client', 'claude', '--mode', 'manual', '--yes'], {
+      cwd, env: savedLogin(), input: ['1', '2'],
+    });
+    assert.equal(result.code, 0, result.stdout);
+    assert.match(result.stdout, /program: straddle-(integrate|test)\./);
+    assert.doesNotMatch(result.stdout, /sk_test_saved_fixture|Enter a Sandbox key|Configuration error/);
+  }
+});
+
+test('a saved login cannot override conflicting settings, unsafe credentials or a redirected config', async () => {
+  const cwd = nextRepo();
+  const home = savedLogin();
+  writeFiles(cwd, { 'straddle-integration-plan.md': APPROVED_PLAN });
+  for (const conflict of [
+    { STRADDLE_ENVIRONMENT: 'production' },
+    { STRADDLE_BASE_URL: 'https://production.straddle.com', STRADDLE_ENVIRONMENT: 'sandbox' },
+    { STRADDLE_BASE_URL: 'http://127.0.0.1:4010' },
+    { STRADDLE_CONFIG: 'local.toml' },
+    ...['sk_live_private', 'SK_LIVE_private', 'sK_LiVe_private', 'two\nlines', ' padded '].map(STRADDLE_API_KEY => ({
+      STRADDLE_API_KEY, STRADDLE_ENVIRONMENT: 'sandbox',
+    })),
+  ]) {
+    const result = await runWizard(['test', '--client', 'claude', '--mode', 'manual'], {
+      cwd, env: { ...home, ...conflict }, input: ['1', '1', '2'],
+    });
+    assert.equal(result.code, 1, result.stdout);
+    assert.match(result.stdout, /Configuration error/);
+    assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(readReceipt(cwd)), /sk_test_saved_fixture|private|padded|two\nlines|Wizard program:/);
+  }
+});
+
+test('add advances from an approved plan with a saved login and a Sandbox-only agent environment', async () => {
+  const cwd = existingStraddleRepo();
+  const env = savedLogin();
+  const claude = fakeClaude();
+  const plan = makeAddPlan('payouts', 'src/payouts.ts', true);
+  claude.sessions({ 'straddle-plan': { writes: [{ path: 'straddle-add-plan.md', content: plan.text }], text: handoff('straddle-plan', 'draft') } });
+  const result = await runWizard(['add', 'payouts', '--client', 'claude', '--mode', 'auto'], { cwd, env, claude, input: ['1', '1', '1'] });
+  const sessions = launches(claude);
+  assert.equal(sessions.length, 2, result.stdout);
+  assert.match(sessions[1]!.at(-1)!, /program: straddle-integrate → straddle-test/);
+  assert.doesNotMatch(JSON.stringify(sessions) + result.stdout + result.stderr, /sk_test_saved_fixture/);
+  assert.deepEqual(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')), {
+    keyPresent: false, sandbox: true,
+  });
+});
+
 test('a missing key or environment is an explicit configuration error before any Straddle-request step', async () => {
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
@@ -1009,8 +1091,9 @@ test('Integrate stops with a configuration error when credentials are missing', 
   assert.equal(launches(claude).length, 0);
   assert.match(readReceipt(repo).stateReason, /configuration error/);
   // Integrate is the only step here, so the help promises no step that could continue.
-  assert.match(r.stdout, /Integrate won't start until you fix this in your own shell/);
-  assert.doesNotMatch(r.stdout, /can run now/);
+  assert.match(r.stdout, /saved Straddle CLI login/i);
+  assert.match(r.stdout, /wizard resume/);
+  assert.doesNotMatch(r.stdout, /can run now|never into the Wizard|only these shell variables|Enter a Sandbox key/);
 });
 
 test('an explicit non-Sandbox base URL is a configuration error even when STRADDLE_ENVIRONMENT says sandbox', async () => {
@@ -1996,7 +2079,7 @@ test('straddleConfiguration trims whitespace keys, detects sk_live_ without stor
   const live = straddleConfiguration({ STRADDLE_API_KEY: `  ${secret}  `, STRADDLE_ENVIRONMENT: 'sandbox' });
   assert.equal(live.key, 'present');
   assert.equal(live.liveKey, true);
-  assert.deepEqual(live.errors, []);
+  assert.match(live.errors.join(' '), /live key/i);
   assert.ok(!JSON.stringify(live).includes(secret), 'key value must never appear in configuration state');
 
   const ipv6Port = straddleConfiguration({ STRADDLE_API_KEY: 'sk_test_1', STRADDLE_BASE_URL: 'http://[::1]:4010', STRADDLE_ENVIRONMENT: 'sandbox' });
