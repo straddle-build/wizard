@@ -41,7 +41,6 @@ export function sessionEnv(env: NodeJS.ProcessEnv, cli: StraddleCli, platform: N
   return { ...env, [key]: [cli.dir, env[key]].filter(Boolean).join(win32.delimiter) };
 }
 
-// One line for readiness and `wizard status`.
 export function cliSummary(cli: StraddleCli): string {
   return cli.kind === 'bundled'
     ? `straddle ${cli.version} at ${cli.path}, first on PATH in the agent session`

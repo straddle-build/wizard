@@ -613,6 +613,7 @@ describe('gap classification: required changes vs product-relevant optional feat
         assert.ok(pollingGap);
         assert.equal(pollingGap.kind, 'deprecation');
         assert.equal(pollingGap.severity, 'required');
+        assert.match(pollingGap.action, /`straddle-wizard add webhooks`/);
 
         const addSlugs = report.optionalFeatures
           .map((f) => f.addCapability)
@@ -624,11 +625,37 @@ describe('gap classification: required changes vs product-relevant optional feat
         for (const slug of addSlugs) {
           assert.ok((UPGRADE_ADD_CAPABILITIES as readonly string[]).includes(slug));
           const feat = report.optionalFeatures.find((f) => f.addCapability === slug);
-          assert.equal(feat?.command, `wizard add ${slug}`);
+          assert.equal(feat?.command, `straddle-wizard add ${slug}`);
         }
         assert.ok(report.optionalFeatures.some((f) => /balance_check/i.test(`${f.title} ${f.summary}`)));
       },
     );
+  });
+
+  it('keeps upgrade commands runnable across JSON, plain text, and Markdown reports', async () => {
+    const repo = makeTemp('upgrade-commands');
+    const cache = makeTemp('offline-cache');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'src/billing.ts': 'import Straddle from "@straddlecom/straddle"; setInterval(() => client.charges.get(id), 5000);',
+    });
+    const longPrefix = `team-${'x'.repeat(110)} wizard`;
+    for (const [command, prefix] of [
+      ['straddle wizard', 'straddle wizard'],
+      ['wizard; echo injected', 'straddle-wizard'],
+      [longPrefix, longPrefix],
+    ] as const) {
+      const env = { XDG_CACHE_HOME: cache, STRADDLE_WIZARD_COMMAND: command };
+      const report = await runUpgradeAudit({ repo, env, offline: true, bundle: null });
+      const expected = `${prefix} add webhooks`;
+      assert.equal(report.optionalFeatures.find(f => f.addCapability === 'webhooks')?.command, expected);
+      assert.ok(report.requiredChanges.find(g => g.id === 'deprecation-polling')?.action.includes(`\`${expected}\``));
+      const plain = formatUpgradeReportText(report);
+      const markdown = renderUpgradeReportMarkdown(report);
+      assert.ok(plain.includes(`[run: ${expected}]`), plain);
+      assert.ok(markdown.includes(`| \`${expected}\` |`), markdown);
+      assert.doesNotMatch(JSON.stringify(report) + plain + markdown, /injected/);
+    }
   });
 
   it('omits already-adopted capabilities for a Charges + Payouts + Webhooks + Returns repo', async () => {
