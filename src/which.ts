@@ -41,8 +41,9 @@ function words(text: string) {
     .map(word => word.replace(/(?<=[^su])s$/, ''));
 }
 
-function score(action: Match, terms: Set<string>, change: boolean) {
-  const names = words(`${action.id} ${action.title} ${action.argv.join(' ')} ${action.aliases.flat().join(' ')}`);
+function score(action: Match, terms: Set<string>, change: boolean, prefixLength: number) {
+  const route = (argv: readonly string[]) => argv.slice(prefixLength).join(' ');
+  const names = words(`${action.id} ${action.title} ${route(action.argv)} ${action.aliases.map(route).join(' ')}`);
   const summary = words(action.summary);
   let points = 0;
   for (const term of terms) {
@@ -50,12 +51,13 @@ function score(action: Match, terms: Set<string>, change: boolean) {
     else if (summary.includes(term)) points += 2;
   }
   if (terms.size === 1 && terms.has(action.id)) points++;
-  if (change && action.argv.includes('add') && points > (terms.has('add') ? 3 : 0)) points += 3;
+  if (change && action.argv.includes('add', prefixLength) && points > (terms.has('add') ? 3 : 0)) points += 3;
   return points;
 }
 
 export function findActions(query: string, catalog: Catalog, bundleFlag = false) {
   const actions = candidates(catalog);
+  const command = actions.get('home')!.argv;
   // Skills and audit areas exist only in the plugin that --bundle selected, so their commands must select it again.
   // The placeholder keeps the local path out of the output.
   const bundle = bundleFlag ? ['--bundle', '<path>'] : [];
@@ -71,7 +73,7 @@ export function findActions(query: string, catalog: Catalog, bundleFlag = false)
   const ranked = [];
   for (const action of actions.values()) {
     if (question && (action === ask || (!change && action.effects.length))) continue;
-    const points = score(action, terms, change);
+    const points = score(action, terms, change, command.length);
     // One summary word is too weak a match to answer a question, so Ask or the documentation answers it instead.
     if (points >= (question && !change ? 3 : 1)) ranked.push({ action, points });
   }
@@ -92,7 +94,7 @@ export function findActions(query: string, catalog: Catalog, bundleFlag = false)
   if (unrequested) matches.push(ask ?? actions.get('agent-context')!);
   const ambiguous = matches.length > 1 && (mixedIntent || unrequested || terms.size === 1 || tied);
   const recovery = !matches.length || ambiguous ? {
-    argv: ['wizard', 'agent-context', '--json', ...bundle],
+    argv: [...command, 'agent-context', '--json', ...bundle],
     note: question && !ask
       ? 'No Ask action is available locally. Visit docs.straddle.com for answers or browse the installed commands.'
       : 'Browse all installed actions or describe the task with a more specific verb.',

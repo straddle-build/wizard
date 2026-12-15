@@ -28,7 +28,7 @@ test('investigating failed payments finds the offline guide rather than a code c
   assert.equal(result.ambiguous, false);
   const guide = result.matches[0]!;
   assert.equal(guide.id, 'playbook.returns');
-  assert.deepEqual(guide.argv, ['wizard', 'playbook', 'returns']);
+  assert.deepEqual(guide.argv, ['straddle-wizard', 'playbook', 'returns']);
   assert.equal(guide.availability, 'guide_only');
   assert.deepEqual(guide.effects, []);
   assert.equal(guide.approval, 'none');
@@ -51,7 +51,7 @@ function questionCatalogs() {
   const withAsk = {
     ...local, actions: [...withoutAsk.actions, {
       ...catalog.actions.find(action => action.id === 'doctor')!, id: 'ask', title: 'Ask Straddle',
-      argv: ['wizard', 'ask', '<question>'] as const, effects: ['agent_session'],
+      argv: ['straddle-wizard', 'ask', '<question>'] as const, effects: ['agent_session'],
     }]
   };
   const offline = { ...catalog, actions: catalog.actions.filter(action => action.id !== 'ask') };
@@ -92,10 +92,10 @@ test('questions prefer the Ask command, then the local skill, but explicit chang
   const { offline, withoutAsk, withAsk } = questionCatalogs();
   for (const query of [...questions, 'how do payment holds work?']) {
     const skill = findActions(query, withoutAsk).matches[0]!;
-    assert.deepEqual(skill.argv, ['wizard', 'skill', 'straddle-ask'], query);
+    assert.deepEqual(skill.argv, ['straddle-wizard', 'skill', 'straddle-ask'], query);
     const result = findActions(query, withAsk);
     assert.equal(result.matches[0]?.id, 'ask', query);
-    assert.deepEqual(result.matches[0]?.argv, ['wizard', 'ask', '<question>']);
+    assert.deepEqual(result.matches[0]?.argv, ['straddle-wizard', 'ask', '<question>']);
     assert.ok(!result.matches.some(item => item.id === 'add.webhooks'));
   }
   for (const context of [offline, withoutAsk, withAsk]) {
@@ -104,7 +104,7 @@ test('questions prefer the Ask command, then the local skill, but explicit chang
       assert.equal(result.ambiguous, false, query);
       const change = result.matches[0]!;
       assert.equal(change.id, 'add.webhooks', query);
-      assert.deepEqual(change.argv, ['wizard', 'add', 'webhooks']);
+      assert.deepEqual(change.argv, ['straddle-wizard', 'add', 'webhooks']);
       assert.ok(change.effects.includes('code_edit') && change.effects.includes('sandbox_write'));
       assert.match(change.approval, /plan.*each Sandbox write/i);
       assert.match(change.prerequisites.join(' '), /existing Straddle integration/i);
@@ -131,7 +131,7 @@ test('a capability named without a change verb never returns Add as the only cho
       const result = findActions(query, context);
       assert.deepEqual(result.matches.map(match => match.id), ['add.webhooks', alternative], query);
       assert.equal(result.ambiguous, true, query);
-      assert.deepEqual(result.recovery?.argv, ['wizard', 'agent-context', '--json']);
+      assert.deepEqual(result.recovery?.argv, ['straddle-wizard', 'agent-context', '--json']);
     }
   }
 });
@@ -141,11 +141,11 @@ test('search uses catalog aliases, titles and summaries, including skills and au
   writeBundle(root, false);
   const local = buildAgentContext(inspectAgentBundle({}, root));
   for (const [query, expected] of [
-    ['reconciliation', ['wizard', 'playbook', 'reconcile-payments']],
-    ['register MCP servers', ['wizard', 'mcp', 'add']],
-    ['send money to bank accounts', ['wizard', 'add', 'payouts']],
-    ['skill verify signatures', ['wizard', 'skill', 'verify-signatures']],
-    ['audit signing', ['wizard', 'audit', 'signing']],
+    ['reconciliation', ['straddle-wizard', 'playbook', 'reconcile-payments']],
+    ['register MCP servers', ['straddle-wizard', 'mcp', 'add']],
+    ['send money to bank accounts', ['straddle-wizard', 'add', 'payouts']],
+    ['skill verify signatures', ['straddle-wizard', 'skill', 'verify-signatures']],
+    ['audit signing', ['straddle-wizard', 'audit', 'signing']],
   ] as const) {
     const result = findActions(query, local);
     assert.deepEqual(result.matches[0]?.argv, expected, query);
@@ -153,12 +153,12 @@ test('search uses catalog aliases, titles and summaries, including skills and au
   }
   const selected = findActions('audit', local, true);
   const argv = (id: string) => selected.matches.find(match => match.id === id)?.argv;
-  assert.deepEqual(argv('audit:signing'), ['wizard', 'audit', 'signing', '--bundle', '<path>']);
-  assert.deepEqual(argv('audit'), ['wizard', 'audit']);
-  assert.deepEqual(selected.recovery?.argv, ['wizard', 'agent-context', '--json', '--bundle', '<path>']);
-  assert.deepEqual(findActions('skill verify signatures', local, true).matches[0]?.argv, ['wizard', 'skill', 'verify-signatures', '--bundle', '<path>']);
+  assert.deepEqual(argv('audit:signing'), ['straddle-wizard', 'audit', 'signing', '--bundle', '<path>']);
+  assert.deepEqual(argv('audit'), ['straddle-wizard', 'audit']);
+  assert.deepEqual(selected.recovery?.argv, ['straddle-wizard', 'agent-context', '--json', '--bundle', '<path>']);
+  assert.deepEqual(findActions('skill verify signatures', local, true).matches[0]?.argv, ['straddle-wizard', 'skill', 'verify-signatures', '--bundle', '<path>']);
   const review = findActions('audit payments', local).matches[0]!;
-  assert.deepEqual(review.argv, ['wizard', 'audit', 'payments']);
+  assert.deepEqual(review.argv, ['straddle-wizard', 'audit', 'payments']);
   assert.ok(review.flags.includes('--base') && !review.flags.includes('--fix'));
   assert.deepEqual(review.inputs.find(input => input.name === '--client')?.choices, ['claude', 'codex']);
   assert.equal(review.json_supported, false);
@@ -171,9 +171,22 @@ test('unmatched queries include a usable offline recovery and never include the 
     assert.equal(result.ok, true);
     assert.deepEqual(result.matches, [], query);
     assert.equal(result.ambiguous, false);
-    assert.deepEqual(result.recovery?.argv, ['wizard', 'agent-context', '--json']);
+    assert.deepEqual(result.recovery?.argv, ['straddle-wizard', 'agent-context', '--json']);
     assert.ok(!JSON.stringify(result).includes(query));
   }
+});
+
+test('which uses the launch command for matches and recovery but not for ranking', () => {
+  const env = { HOME: tempDir('which-home'), npm_command: 'dlx', npm_config_user_agent: 'pnpm/10' };
+  const result = runDiscovery(['which', 'returns', '--json'], tempDir('which-wrapped'), env);
+  assert.equal(result.status, 0, result.stderr);
+  const { matches, recovery }: ReturnType<typeof findActions> = JSON.parse(result.stdout);
+  assert.deepEqual(matches.find(m => m.id === 'playbook.returns')?.argv, ['pnpm', 'dlx', '@straddlecom/wizard@latest', 'playbook', 'returns']);
+  assert.deepEqual(recovery?.argv, ['pnpm', 'dlx', '@straddlecom/wizard@latest', 'agent-context', '--json']);
+  const wrapped = buildAgentContext(undefined, ['custom', 'wrapper']);
+  const miss = findActions('wrapper', wrapped);
+  assert.deepEqual(miss.matches, []);
+  assert.deepEqual(miss.recovery?.argv, ['custom', 'wrapper', 'agent-context', '--json']);
 });
 
 test('queries must be a single nonblank line of at most 256 characters without control codes', () => {
@@ -244,7 +257,7 @@ test('which searches a verified cache or explicit bundle without copying private
   assert.equal(override.status, 0, override.stderr);
   assert.ok(!JSON.parse(override.stdout).matches.some((match: { id: string }) => match.id === 'straddle-ask'));
   const selected = runDiscovery(['which', 'audit signing', '--bundle', local], cwd, env, [local]);
-  assert.match(selected.stdout, /^1\. wizard audit signing --bundle <path> /m);
+  assert.match(selected.stdout, /^1\. straddle-wizard audit signing --bundle <path> /m);
   assert.doesNotMatch(selected.stdout, /private-bundle/);
 });
 
@@ -254,9 +267,9 @@ test('which reports ambiguous tasks, successful misses, and readable next steps 
   const plain = runDiscovery(['which', 'returns', '--plain'], cwd, env);
   assert.equal(plain.status, 0, plain.stderr);
   assert.match(plain.stdout, /^Several actions could fit\./);
-  assert.match(plain.stdout, /\nwizard agent-context --json\n$/);
-  assert.match(plain.stdout, /wizard playbook returns/);
-  assert.match(plain.stdout, /wizard add returns/);
+  assert.match(plain.stdout, /\nstraddle-wizard agent-context --json\n$/);
+  assert.match(plain.stdout, /straddle-wizard playbook returns/);
+  assert.match(plain.stdout, /straddle-wizard add returns/);
   assert.match(plain.stdout, /guide only/i);
   assert.match(plain.stdout, /existing Straddle integration/i);
   assert.match(plain.stdout, /plan.*Sandbox write/i);
@@ -268,12 +281,12 @@ test('which reports ambiguous tasks, successful misses, and readable next steps 
   const result = JSON.parse(missing.stdout);
   assert.equal(result.ok, true);
   assert.deepEqual(result.matches, []);
-  assert.deepEqual(result.recovery.argv, ['wizard', 'agent-context', '--json']);
+  assert.deepEqual(result.recovery.argv, ['straddle-wizard', 'agent-context', '--json']);
   assert.doesNotMatch(missing.stdout, /kubernetes/);
   const plainMiss = runDiscovery(['which', 'deploy kubernetes cluster'], cwd, env);
   assert.equal(plainMiss.status, 0, plainMiss.stderr);
   assert.match(plainMiss.stdout, /^No matching Wizard actions\./);
-  assert.match(plainMiss.stdout, /\nwizard agent-context --json\n$/);
+  assert.match(plainMiss.stdout, /\nstraddle-wizard agent-context --json\n$/);
   assert.doesNotMatch(plainMiss.stdout, /kubernetes/);
   const single = runDiscovery(['which', 'add webhooks'], cwd, env);
   assert.match(single.stdout, /^Matching Wizard actions\./);
