@@ -150,7 +150,7 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 ### Answer Plan questions in Companion
 
-In a [source build](#develop-and-test-wizard), Claude Code can open the Companion Workbench in a separate terminal pane during Plan. If no pane opens, run `wizard` in another terminal in the same project directory. Use `wizard --plain` for numbered prompts.
+In a [source build](#develop-and-test-wizard), ask Claude Code to open Companion during Plan. This requires a skills bundle with Companion support. Claude Code opens the Companion Workbench in a separate terminal pane. If no pane opens, run `wizard` in another terminal in the same project directory. Use `wizard --plain` for numbered prompts.
 
 When Wizard asks to connect, check the project, session, and what the two panes share. Choose **Allow** to see the current question, compare flows, and send your answer to Claude Code. Choose **Decline** to continue to Home and answer in chat. To look for a pending request without opening Home, run `wizard companion`.
 

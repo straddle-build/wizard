@@ -309,6 +309,26 @@ test('numbered mode previews locally, accepts a number, follows changes and disc
   assert.doesNotMatch(io.bytes(), /\x1b/);
 });
 
+test('numbered mode lists only settled decisions as confirmed, before and after a disconnect', { timeout: 3000 }, async t => {
+  const io = streams(t, false);
+  const s = session();
+  const open = { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', status: 'open' };
+  s.send({ decisions: [open] });
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  await io.see('Redirect buyer');
+  s.send({ decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', status: 'settled' }, open] });
+  await io.see('Marketplace');
+  s.send({ connection: 'disconnected', question: null, disconnectedBy: 'agent' });
+  await io.see('Disconnected by agent');
+  io.input.end('q\n');
+  assert.equal(await result, 0);
+  const [pending, connected, disconnected, ...rest] = io.bytes().split('Straddle Wizard · Companion').slice(1);
+  assert.deepEqual(rest, []);
+  assert.doesNotMatch(pending!, /Confirmed decisions/);
+  for (const frame of [connected!, disconnected!]) assert.match(frame, /\n\nConfirmed decisions\n1\. Business model: Marketplace\nVisual: /);
+  assert.doesNotMatch(io.bytes(), /Bank connection/);
+});
+
 test('a numbered terminal accepts Ctrl+C without turning a paste into an answer', { timeout: 3000 }, async t => {
   const io = streams(t);
   const s = session();
@@ -320,6 +340,42 @@ test('a numbered terminal accepts Ctrl+C without turning a paste into an answer'
   assert.deepEqual(s.answers, []);
   assert.equal(s.disconnects, 1);
   assert.equal(io.input.isRaw, false);
+});
+
+test('a numbered answer stays bound to the question shown when it was typed', { timeout: 3000 }, async t => {
+  const io = streams(t);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  const prompt = async () => {
+    while (!io.input.isRaw || !io.bytes().endsWith('> ')) await once(io.output, 'data', { signal: t.signal });
+  };
+  const press = async (key: string) => {
+    const before = io.bytes().length;
+    io.input.write(key);
+    while (io.bytes().length === before) await once(io.output, 'data', { signal: t.signal });
+  };
+  const publish = async (revision: number, title: string, ids: [string, string]) => {
+    const options = ids.map(id => ({ id, label: `Option ${id}`, steps: [] }));
+    s.send({ revision, question: { ...s.snapshot.question!, id: title, title, recommendedOptionId: undefined, options } });
+    await io.see(title);
+  };
+  await prompt();
+  await press('2');
+  await publish(8, 'Orders', ['x', 'y']);
+  io.input.write('\r');
+  await prompt();
+  assert.deepEqual(s.answers, [[7, 'b']]);
+  assert.match(io.bytes(), /Question changed\. Choose again\./);
+  await press('2');
+  await press('\x7f');
+  await publish(9, 'Refunds', ['m', 'n']);
+  await press('2');
+  io.input.write('\r');
+  await prompt();
+  assert.deepEqual(s.answers, [[7, 'b'], [9, 'n']]);
+  assert.match(io.bytes(), /Sent: Option n/);
+  io.input.write('\x03');
+  assert.equal(await result, 0);
 });
 
 for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {

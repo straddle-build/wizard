@@ -24,11 +24,11 @@ function display({ input = process.stdin, output = process.stdout, plain, noColo
   return { input, output, heldKeys: true, colors: noColor || process.env.NO_COLOR ? 'none' as const : undefined };
 }
 
-async function* commands({ input = process.stdin, output = process.stdout }: CompanionUiOptions) {
+async function* commands({ input = process.stdin, output = process.stdout }: CompanionUiOptions, onEdit?: (line: string) => void) {
   const stdin: Input = input;
   if (stdin.isTTY && stdin.setRawMode) {
     for (; ;) {
-      const line = await numberedLine(stdin, output, '> ', true);
+      const line = await numberedLine(stdin, output, '> ', true, onEdit);
       if (line === null) return;
       yield line;
     }
@@ -176,9 +176,10 @@ class Workbench {
         add(`${selected ? '>' : ' '} ${index + 1}. ${option.label}${tag}`);
       });
     } else add('Waiting for a question.');
-    if (decisions.length) {
+    const confirmed = decisions.filter(row => row.status !== 'open');
+    if (confirmed.length) {
       lines.push('', 'Confirmed decisions');
-      for (const row of decisions) add(`${row.number ? `${row.number}. ` : '• '}${row.topic}: ${row.choice}`);
+      for (const row of confirmed) add(`${row.number ? `${row.number}. ` : '• '}${row.topic}: ${row.choice}`);
     }
     if (plan.visualPath) add(`${plan.visualExists ? 'Visual' : 'Not yet saved'}: ${plan.visualPath}`);
     if (plan.detail) add(plan.detail);
@@ -340,17 +341,23 @@ export async function runCompanionWorkbench(host: CompanionWorkbenchHost, opts: 
     output.write(`${lines.join('\n')}\n`);
   }
   const unsubscribe = host.subscribe(next => { model.update(next); draw(); });
+  // A line answers what was on screen when its first character was typed, even if a newer question is drawn before Enter.
+  let typed: CompanionViewSnapshot | undefined;
   try {
     draw();
-    for await (const command of commands(opts)) {
+    for await (const command of commands(opts, line => { typed = line ? typed ?? model.snapshot : undefined; })) {
+      const shown = typed ?? model.snapshot;
+      typed = undefined;
       if (command === 'q') break;
       if (command === 'r') model.update(host.refresh());
       else {
         const match = /^(p\s+)?([1-9]\d*)$/.exec(command);
-        const option = match && model.snapshot.question?.options[Number(match[2]) - 1];
-        if (option && match[1]) model.focused = option;
-        else if (option && model.selectable) {
-          model.select(host, model.snapshot.revision, option.id);
+        const index = match ? Number(match[2]) - 1 : -1;
+        const option = shown.question?.options[index];
+        const current = shown.revision === model.snapshot.revision && model.snapshot.question?.options[index];
+        if (match?.[1] && current) model.focused = current;
+        else if (!match?.[1] && option && model.selectable) {
+          model.select(host, shown.revision, option.id);
           if (!model.rejection) continue;
         } else output.write('Choose an option shown above, refresh or exit.\n');
       }

@@ -55,7 +55,7 @@ export const guard = `data:text/javascript,${encodeURIComponent(`
   Socket.prototype.connect = () => forbidden('network');
   childProcess.ChildProcess.prototype.spawn = () => forbidden('spawn');
   childProcess.spawnSync = () => forbidden('spawnSync');
-  for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'accessSync']) {
+  for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'accessSync', 'realpathSync']) {
     const original = fs[name];
     fs[name] = (file, ...rest) => {
       if (typeof file !== 'number') {

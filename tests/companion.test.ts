@@ -9,13 +9,14 @@ import {
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   attachCompanionRun, declineCompanionRun, findPendingCompanionForHome, resolveCompanionRunForPane,
   runCompanionAgentCommand,
 } from '../src/companion.ts';
 import { approvalHash } from '../src/progress.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from '../src/programs.ts';
-import { ROOT, tempDir, writeFiles } from './helpers.ts';
+import { ROOT, guard, tempDir, writeFiles } from './helpers.ts';
 
 const question = {
   id: 'question-2', number: 'Q2', title: 'Connect a bank', prompt: 'Which bank flow?', recommendedOptionId: 'bridge',
@@ -124,6 +125,24 @@ test('all agent verbs require the actual owner session, live PID, repo and run I
   ['sync', id, '1', '--dir', root], ['receive', id, '--timeout-ms', '-1']]) {
     assert.notEqual((await call(args, { question })).code, 0);
   }
+});
+
+test('check and sync refuse a valid foreign session and a valid foreign run ID', async t => {
+  const { open, attach, call, file } = fixture(t);
+  const id = await open();
+  assert.equal(attach(id).select(1, 'bridge').accepted, true);
+  assert.equal((await call(['check', id, '1'])).json.valid, true);
+  const saved = readFileSync(file, 'utf8');
+  const session = await call(['check', id, '1'], undefined, { CLAUDE_CODE_SESSION_ID: 'other-session' });
+  assert.deepEqual([session.code, session.out], [1, '']);
+  assert.match(session.error, /different session/);
+  const foreign = 'f'.repeat(32);
+  for (const verb of ['sync', 'check']) {
+    const result = await call([verb, foreign, '1'], { question });
+    assert.deepEqual([result.code, result.out], [1, '']);
+    assert.match(result.error, /No matching Companion run/);
+  }
+  assert.equal(readFileSync(file, 'utf8'), saved);
 });
 
 test('a preview cannot answer, a preexisting selection is delivered, and a chat correction supersedes it', async t => {
@@ -362,6 +381,26 @@ test('closed input schemas reject untrusted fields, unknown choices, duplicates 
   assert.equal(readFileSync(file, 'utf8'), old);
 });
 
+test('prose that redaction grows past the field limit is refused and leaves the mailbox usable', async t => {
+  const { open, call, file } = fixture(t);
+  // The first prompt grows on the write. The second fits when written and grows when the saved text is redacted again on read.
+  const grown = ['12345678 '.repeat(455), 'Basic C:\\Users\\u*"a@b.co '.repeat(163)];
+  const refuse = async (args: string[], prompt: string) => {
+    assert.ok(prompt.length <= 4096);
+    const result = await call(args, { question: { ...question, prompt } });
+    assert.deepEqual([result.code, result.out], [1, '']);
+    assert.match(result.error, /Invalid Companion message/);
+  };
+  for (const prompt of grown) await refuse(['open', '--no-launch'], prompt);
+  assert.equal(existsSync(file), false);
+  const id = await open();
+  const saved = readFileSync(file, 'utf8');
+  for (const prompt of grown) await refuse(['sync', id, '1'], prompt);
+  assert.equal(readFileSync(file, 'utf8'), saved);
+  assert.equal((await call(['open', '--no-launch'])).json.runId, id);
+  assert.equal((await call(['sync', id, '1'], { question })).json.revision, 2);
+});
+
 test('stdin stops at the byte cap and an oversized mailbox is never loaded or replaced', async t => {
   const { call, file, open, repo, env } = fixture(t);
   const input = new PassThrough();
@@ -378,8 +417,8 @@ test('stdin stops at the byte cap and an oversized mailbox is never loaded or re
   assert.equal(lstatSync(file).size, 65537);
 });
 
-test('Home does not create state, import SQLite, follow a repo override or fail on permission denial', async t => {
-  const { repo, state, call, env, open } = fixture(t);
+test('Home does not create state, read the project, import SQLite, follow a repo override or fail on permission denial', async t => {
+  const { root, repo, state, call, env, open } = fixture(t);
   assert.equal(findPendingCompanionForHome(repo, env), null);
   assert.equal(existsSync(state), false);
   const local = join(repo, '.straddle-wizard', 'nested');
@@ -390,14 +429,22 @@ test('Home does not create state, import SQLite, follow a repo override or fail 
   const id = await open();
   const script = `import { registerHooks } from 'node:module';
     registerHooks({resolve(name, ctx, next) { if (name === 'node:sqlite') process.exit(42); return next(name, ctx); }});
-    const { findPendingCompanionForHome } = await import('./src/companion.ts');
+    const { findPendingCompanionForHome } = await import(${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'companion.ts')).href)});
     console.log(findPendingCompanionForHome(process.argv[1], process.env)?.runId ?? 'none');`;
-  for (const allowed of [false, true]) {
-    const result = spawnSync(process.execPath, ['--permission', `--allow-fs-read=${ROOT}`, `--allow-fs-read=${repo}`,
-      ...(allowed ? [`--allow-fs-read=${state}`] : []), '--input-type=module', '-e', script, repo], { env, cwd: ROOT, encoding: 'utf8' });
+  const home = (reads: string[], override: NodeJS.ProcessEnv = {}, sandbox: string[] = []) => {
+    const result = spawnSync(process.execPath, ['--permission', ...[ROOT, ...reads].map(path => `--allow-fs-read=${path}`),
+      ...sandbox, '--input-type=module', '-e', script, repo], { env: { ...env, ...override }, cwd: repo, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), allowed ? id : 'none');
-  }
+    return result.stdout.trim();
+  };
+  // The sandbox of tests/home.test.ts ends the process on any denied read, before a catch can turn it into "none".
+  const isolated = ['--import', guard];
+  assert.equal(home([], { HOME: repo, STRADDLE_WIZARD_STATE_DIR: '' }, isolated), 'none');
+  const unused = join(root, 'unused');
+  mkdirSync(unused);
+  assert.equal(home([unused], { STRADDLE_WIZARD_STATE_DIR: unused }, isolated), 'none');
+  assert.equal(home([repo]), 'none');
+  assert.equal(home([repo, state]), id);
 });
 
 test('private state rejects insecure modes, symlinks and non-regular files', { skip: process.platform === 'win32' }, async t => {

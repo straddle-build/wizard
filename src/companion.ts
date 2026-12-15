@@ -71,7 +71,7 @@ function slug(value: unknown): string {
 function prose(value: unknown): string {
   requireValid(typeof value === 'string' && value.length <= 4096);
   const text = display(value).trim();
-  requireValid(text.length > 0);
+  requireValid(text.length > 0 && text.length <= 4096);
   return text;
 }
 
@@ -173,13 +173,17 @@ function privateEntry(info: Stats, directory: boolean): void {
   if (process.platform !== 'win32') requireValid((info.mode & 0o077) === 0 && info.uid === process.getuid!(), PRIVATE);
 }
 
-function stateDirectory(env: NodeJS.ProcessEnv, repo?: string, create = false): string {
+function statePaths(env: NodeJS.ProcessEnv) {
   const home = env.HOME || homedir();
   const base = env.STRADDLE_WIZARD_STATE_DIR || (process.platform === 'win32'
     ? env.LOCALAPPDATA || join(home, 'AppData', 'Local') : env.XDG_STATE_HOME || join(home, '.local', 'state'));
   requireValid(isAbsolute(base), PRIVATE);
   const root = join(base, 'straddle-wizard');
-  const dir = join(root, 'companion');
+  return { base, root, dir: join(root, 'companion') };
+}
+
+function stateDirectory(env: NodeJS.ProcessEnv, repo?: string, create = false): string {
+  const { base, root, dir } = statePaths(env);
   if (repo) requireValid(outside(repo, dir), PRIVATE);
   if (create) {
     // Resolve the existing prefix before mkdir so even a redirected parent cannot create project files.
@@ -225,6 +229,8 @@ function readRun(path: string, runId?: string): Run {
 function saveRun(path: string, run: Run): Run {
   const text = JSON.stringify(run);
   requireValid(Buffer.byteLength(text) <= MAX_BYTES, TOO_LARGE);
+  // Redaction is not idempotent, so prove the next read accepts these bytes before they replace the mailbox.
+  parseRun(text);
   const temp = `${path}.${randomBytes(8).toString('hex')}`;
   const fd = openSync(temp, exclusive, 0o600);
   try {
@@ -268,6 +274,12 @@ function disclosure(run: Run): CompanionDisclosureRequest {
 
 export function findPendingCompanionForHome(repo: string, env: NodeJS.ProcessEnv): CompanionDisclosureRequest | null {
   try {
+    // Home must not touch the project, so its path is resolved only once Wizard's own state holds a mailbox directory.
+    const { dir } = statePaths(env);
+    if (!outside(resolve(repo), dir)) return null;
+    const info = lstatSync(dir, { throwIfNoEntry: false });
+    if (!info) return null;
+    privateEntry(info, true);
     const project = realpathSync(repo);
     const run = readRun(join(stateDirectory(env, project), `${repoKey(project)}.json`));
     return run.connection === 'pending' && run.repoPath === project ? disclosure(run) : null;
