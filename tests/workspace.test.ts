@@ -4,10 +4,12 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { cells } from '../src/tui.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
 import { Numbered, type Action } from '../src/workspace-screen.ts';
+import { nextRepo } from './helpers.ts';
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
   draft.highlights.notificationPath = 1;
@@ -21,6 +23,21 @@ test('a product detour keeps the SDK and previews FIFO without selecting it', ()
   assert.match(item.help!, /First in, first out/);
   assert.match(JSON.stringify(item), /payout.event.v1/);
   assert.equal(draft.answers.notificationPath, undefined);
+});
+
+test('the workspace result uses the current launch command to continue a saved run', async t => {
+  const repo = nextRepo();
+  saveReceipt(newReceipt({ repo, program: 'plan', pid: process.pid }));
+  const workspace = new Workspace({
+    show(page, send) {
+      assert.match(page.lines.join('\n'), /Run straddle wizard to continue from the saved files/);
+      send({ kind: 'choose', index: 0 });
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  await workspace.result(0, { STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
 });
 
 test('Sandbox verification needs consent and does not authorize a save', async (t) => {

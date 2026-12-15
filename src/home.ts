@@ -115,11 +115,11 @@ async function selectProject(show: Show, cwd: string, selected?: string) {
   }
 }
 
-function savedWork(project: string, prefix: string) {
+function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
   const saved = loadReceipt(project);
   if (saved.kind === 'none') return [];
   if (saved.kind === 'invalid') return [{ value: 'invalid', label: 'Saved receipt is unreadable', hint: 'Wizard left the file unchanged.' }];
-  const { progress } = savedStatus(saved.receipt);
+  const { progress } = savedStatus(saved.receipt, env);
   const label = saved.receipt.state === 'completed' ? 'Finished' : 'Continue';
   return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: `Check current files with ${prefix} resume` }];
 }
@@ -213,7 +213,7 @@ export async function runHome(opts: HomeOptions) {
     const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
     const items = [
       { label: 'Ask about public docs', value: 'ask' }, ...groups,
-      ...(project ? savedWork(project, prefix) : []), { label: 'Find an action', value: 'find' }, select, { label: 'Exit', value: 'exit' },
+      ...(project ? savedWork(project, prefix, opts.env) : []), { label: 'Find an action', value: 'find' }, select, { label: 'Exit', value: 'exit' },
     ];
     const action = await show({
       kind: 'home', title: 'Straddle Wizard', home, items,

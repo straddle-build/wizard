@@ -475,9 +475,9 @@ function status(): number {
   const mcpClients = MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env));
   const config = straddleConfiguration(env, repo);
   const cli = bundledCli();
-  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config) : null;
+  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
   const run = mergedReceipt
-    ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt), paste: handoff?.prompt ?? null }
+    ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt, env), paste: handoff?.prompt ?? null }
     : loaded.kind === 'invalid' ? { error: `unreadable receipt: ${loaded.reason}` } : null;
   const report = {
     wizard: WIZARD_VERSION,
@@ -611,7 +611,7 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
-  process.on('SIGINT', () => handleInterrupt(lines));
+  process.on('SIGINT', () => handleInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
   return run(opts);

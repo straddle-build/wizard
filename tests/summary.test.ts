@@ -622,7 +622,7 @@ test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and
     input: ['1', '1', '1', '1', '1', '1'],
   });
   assert.equal(setupRun.code, 0, setupRun.stdout + setupRun.stderr);
-  assert.match(setupRun.stdout, /PR summary\s+straddle-pr-summary\.md \(run `wizard summary` to regenerate\)/);
+  assert.match(setupRun.stdout, /PR summary\s+straddle-pr-summary\.md \(run `straddle-wizard summary` to regenerate\)/);
   assert.equal(existsSync(join(setupRepo, PR_SUMMARY_FILE)), true);
   assert.match(readFileSync(join(setupRepo, PR_SUMMARY_FILE), 'utf8'), /# Straddle PR & Compliance Summary/);
 
