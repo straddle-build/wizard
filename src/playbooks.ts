@@ -1,3 +1,5 @@
+import { wizardCommandTokens } from './command.ts';
+
 export const PLAYBOOKS_OVERVIEW_URL = 'https://docs.straddle.com/playbooks/overview';
 export const PLAYBOOK_SCHEMA_VERSION = 1;
 
@@ -27,7 +29,7 @@ export interface PlaybookGuide {
   readonly availability: 'guide_only';
   readonly canRun: false;
   readonly executionNote: string;
-  readonly argv: readonly ['wizard', 'playbook', PlaybookSlug];
+  readonly argv: readonly [...string[], 'playbook', PlaybookSlug];
 }
 
 const SCOPE = 'Environment, acting account, and time of the last complete sync.';
@@ -104,6 +106,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
   },
 };
 
+const command = wizardCommandTokens();
 export const PLAYBOOKS: readonly PlaybookGuide[] = PLAYBOOK_SLUGS.map((slug): PlaybookGuide => ({
   ...CONTENT[slug],
   id: `playbook.${slug}`,
@@ -112,7 +115,7 @@ export const PLAYBOOKS: readonly PlaybookGuide[] = PLAYBOOK_SLUGS.map((slug): Pl
   availability: 'guide_only',
   canRun: false,
   executionNote: GUIDE_ONLY,
-  argv: ['wizard', 'playbook', slug],
+  argv: [...command, 'playbook', slug],
 }));
 
 export function resolvePlaybook(raw: string): PlaybookGuide | undefined {

@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { bundleSupportsCompanion, loadLocalBundle } from './bundle.ts';
 import { CLIENT_LABEL, SESSION_ID, isCompanionClient, type CompanionClientName } from './clients.ts';
+import { wizardCommandPrefix } from './command.ts';
 import { COMPANION_RUN_ID, launchTerminalPane } from './companion-launcher.ts';
 import type {
   CompanionConnectionState, CompanionDecisionRow, CompanionDisclosureRequest, CompanionOption, CompanionPendingSelectionView,
@@ -632,7 +633,7 @@ export async function runCompanionAgentCommand(args: readonly string[], opts: Ag
       const connected = current.connection === 'connected';
       emit({
         status: connected ? 'connected' : 'fallback', runId: current.runId, revision: current.revision,
-        fallbackCommand: connected ? undefined : 'wizard', bundleSupportsCompanion: bundle ? true : undefined
+        fallbackCommand: connected ? undefined : wizardCommandPrefix({ env }), bundleSupportsCompanion: bundle ? true : undefined
       });
       return 0;
     }

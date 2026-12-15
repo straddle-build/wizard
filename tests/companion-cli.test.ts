@@ -90,7 +90,7 @@ function project(t: TestContext) {
   function open() {
     const run = agent(['open', '--no-launch'], { question });
     assert.equal(run.status, 'fallback');
-    assert.equal(run.fallbackCommand, 'wizard');
+    assert.equal(run.fallbackCommand, 'straddle-wizard');
     assert.equal(run.revision, 1);
     assert.equal(typeof run.runId, 'string');
     return run.runId;
@@ -293,7 +293,7 @@ test('Companion options stay local and discovery describes the interactive comma
     const catalog = JSON.parse(result.stdout);
     const action = (catalog.actions ?? catalog.matches).find((item: { id: string }) => item.id === 'companion');
     assert.equal(action.interactive_only, true);
-    assert.deepEqual(action.argv, ['wizard', 'companion']);
+    assert.deepEqual(action.argv, ['straddle-wizard', 'companion']);
   }
   assert.equal(existsSync(state), false);
 });

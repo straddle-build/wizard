@@ -13,17 +13,28 @@ function runWithNodeVersion(entry: string, version: string, args: string[]) {
 }
 
 test('CLI preflight rejects Node versions below 22.18 before loading runtime modules and allows 22.18+', () => {
-  const pkgRoot = tempDir('cli-pkg');
+  const pkgRoot = join(tempDir('cli-pkg'), '_npx', 'cache-key', 'node_modules', '@straddlecom', 'wizard');
+  mkdirSync(pkgRoot, { recursive: true });
   copyFileSync(join(ROOT, 'package.json'), join(pkgRoot, 'package.json'));
   symlinkSync(join(ROOT, 'node_modules'), join(pkgRoot, 'node_modules'));
   const outDir = join(pkgRoot, 'dist');
   execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(ROOT, 'tsconfig.json'), '--outDir', outDir], { cwd: ROOT });
-  const compiledCli = join(outDir, 'cli.js');
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
+  assert.deepEqual(pkg.bin, { 'straddle-wizard': 'dist/cli.js' });
+  const compiledCli = join(pkgRoot, pkg.bin['straddle-wizard']);
   const compiledMain = join(outDir, 'cli-main.js');
 
   const ok = spawnSync(process.execPath, [compiledCli, '--version'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(ok.stdout.trim(), WIZARD_VERSION);
+
+  const discovery = spawnSync(process.execPath, [compiledCli, 'agent-context', '--json'], {
+    cwd: pkgRoot, encoding: 'utf8', env: { HOME: pkgRoot, PATH: '' },
+  });
+  assert.equal(discovery.status, 0, discovery.stderr);
+  const resume = JSON.parse(discovery.stdout).actions.find((action: { id: string }) => action.id === 'resume');
+  assert.deepEqual(resume.argv, ['npx', '@straddlecom/wizard@latest', 'resume']);
+  assert.ok(!discovery.stdout.includes(pkgRoot));
 
   const srcOk = spawnSync(process.execPath, [CLI, '--version'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(srcOk.status, 0, srcOk.stderr);

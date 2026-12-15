@@ -9,7 +9,7 @@
   },
   "type": "module",
   "bin": {
-    "wizard": "dist/cli.js"
+    "straddle-wizard": "dist/cli.js"
   },
   "files": [
     "dist"
