@@ -52,7 +52,7 @@ export async function runCompanionDisclosure(
     `Repository: ${clean(request.repoPath)}`,
     '',
     'Share the active question, flow steps, your answer, confirmed decisions and the plan approval status on disk.',
-    'Never share credentials, raw keystrokes or full transcripts. Connecting does not approve the plan or any writes.',
+    'Never share credentials, raw keystrokes, full transcripts or approvals for plans or writes.',
   ];
   const terminal = display(opts);
   if (!terminal) {
@@ -70,6 +70,7 @@ export async function runCompanionDisclosure(
   let answer: 'allow' | 'decline' = 'decline';
   let choice = 0;
   let more = false;
+  let scroll: (key: Key) => boolean;
   const app = runApp({
     ...terminal,
     view(frame) {
@@ -79,7 +80,8 @@ export async function runCompanionDisclosure(
       const lines = copy.flatMap(line => line ? wrap(line, area.columns - 1) : ['']);
       text(frame, area.x, area.y, title, accent, area);
       const body = { ...area, y: area.y + 2, rows: area.rows - 5 };
-      ScrollArea.Root(frame, { id: 'disclosure', lines, style: base }, root => {
+      ScrollArea.Root(frame, { id: 'disclosure', lines, style: base, focusable: false }, root => {
+        scroll = root.api.scroll;
         ScrollArea.Viewport(root, body);
         more = !root.api.isAtEnd();
       });
@@ -91,11 +93,12 @@ export async function runCompanionDisclosure(
     },
     keys(key, frame) {
       if (key.ctrl && key.base === 'c' || key.name === 'escape') app.stop();
-      else if (tooSmall(frame.rect) || more || !fresh(key)) return true;
+      else if (tooSmall(frame.rect) || !fresh(key)) return true;
+      else if (more || key.name === 'pageup' || key.name === 'home') scroll(key);
       else if (key.name === 'up' || key.name === 'left') choice = 1;
       else if (key.name === 'down' || key.name === 'right') choice = 2;
       else if (key.text === '1' || key.text === '2' || (key.name === 'enter' && choice)) {
-        answer = (key.text ? Number(key.text) : choice) === 1 ? 'allow' : 'decline';
+        answer = (key.name === 'enter' ? choice : Number(key.text)) === 1 ? 'allow' : 'decline';
         app.stop();
       }
       return true;
@@ -117,6 +120,7 @@ class Workbench {
 
   update(next: CompanionViewSnapshot) {
     const { question, previewSeq } = this.snapshot;
+    if (next.connection === 'disconnected' && !next.question && question) next = { ...next, question };
     const options = next.question?.options ?? [];
     const changed = question?.id !== next.question?.id || next.previewSeq !== previewSeq || !this.focused;
     const id = changed ? next.previewOptionId : this.focused?.id;
@@ -190,7 +194,8 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
   let scrollQuestion = false;
   let scroll: ((key: Key) => boolean) | undefined;
   let questionOffset = 0;
-  let follow = true;
+  let tab: () => void;
+  let queued: CompanionViewSnapshot | undefined;
   let rendered: { revision: number; optionId: string } | undefined;
 
   function update(next: CompanionViewSnapshot) {
@@ -198,10 +203,15 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     const question = model.snapshot.question?.id;
     model.update(next);
     if (question !== next.question?.id || before !== model.focused?.id) {
-      follow = true;
       scrollQuestion = false;
       questionOffset = 0;
     }
+  }
+
+  function receive() {
+    if (!queued) return;
+    update(queued);
+    queued = undefined;
   }
 
   function view(frame: Frame) {
@@ -222,7 +232,7 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     const head = [title, ...wrap(model.status, area.columns)];
     const notice = wrap(model.notice, area.columns);
     const keys = [option && '↑↓ Preview', model.selectable && 'Enter Select', canCompare && 'c Compare',
-      'Tab Scroll', 'PgUp/PgDn', 'r Refresh', 'q Exit'].filter(Boolean).join('  ');
+    scrollQuestion ? 'Tab Flow' : 'Tab Scroll', 'PgUp/PgDn', 'r Refresh', 'q Exit'].filter(Boolean).join('  ');
     const hints = wrap(keys, area.columns);
     const fixed = Math.min(notice.length, Math.max(1, area.rows - head.length - hints.length - 6));
     const [header, body, footer] = split(area, 'rows', [head.length + fixed, -1, hints.length], rows >= 28 ? 1 : 0);
@@ -233,17 +243,13 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     const rail = columns >= 104;
     const railWidth = rail ? Math.floor(area.columns / 3) : area.columns;
     const { lines, focus } = model.questionLines(railWidth - 3, wrap);
-    if (notice.length > fixed) lines.push(...notice.slice(fixed));
+    for (const line of notice.slice(fixed)) lines.push(...wrap(line, railWidth - 3));
     const [panel, diagram] = rail ? split(body!, 'columns', [railWidth, -1], 3)
       : split(body!, 'rows', [Math.min(lines.length, Math.ceil(body!.rows / 2)), -1], 1);
     paint(frame, panel!, side);
     const questions = inset(panel!, [0, 1]);
     if (lines.length <= questions.rows) scrollQuestion = false;
-    if (follow || questionOffset > lines.length - questions.rows) {
-      questionOffset = Math.max(0, Math.min(focus, lines.length - questions.rows));
-      if (focus < questions.rows) questionOffset = 0;
-      follow = false;
-    }
+    if (!scrollQuestion) questionOffset = focus < questions.rows ? 0 : Math.min(focus, lines.length - questions.rows);
     ScrollArea.Root(frame, {
       id: 'question', total: lines.length, style: side, focusable: false, offset: questionOffset,
       onOffsetChange: value => { questionOffset = value; },
@@ -262,6 +268,11 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
       id: `flow:${question?.id}:${option?.id}:${other?.id}`, lines: flow, style: base, focusable: false,
     }, root => {
       if (!scrollQuestion) scroll = root.api.scroll;
+      tab = () => {
+        if (lines.length > questions.rows) scrollQuestion = !scrollQuestion;
+        else if (root.api.isAtEnd()) root.api.scrollToStart();
+        else root.api.scrollTo(root.api.offset() + diagram!.rows);
+      };
       ScrollArea.Viewport(root, diagram!);
     });
     rendered = option && { revision, optionId: option.id };
@@ -270,6 +281,7 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
   const app = runApp({
     ...terminal, view,
     keys(key, frame) {
+      receive();
       if (key.ctrl && key.base === 'c' || fresh(key) && key.text === 'q') app.stop();
       else if (tooSmall(frame.rect)) return true;
       else if (key.name === 'up' || key.name === 'down') {
@@ -277,29 +289,34 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
         if (model.focused) {
           const index = options.indexOf(model.focused) + (key.name === 'up' ? -1 : 1);
           model.focused = options[(index + options.length) % options.length];
-          follow = true;
+          questionOffset = 0;
           scrollQuestion = false;
         }
       } else if (key.name === 'tab') {
-        scrollQuestion = !scrollQuestion;
+        tab();
       } else if (scroll?.(key)) return true;
       else if (!fresh(key)) return true;
-      else if (key.name === 'enter' && rendered) model.select(host, rendered.revision, rendered.optionId);
-      else if (key.text === 'r') update(host.refresh());
+      else if (key.name === 'enter' && rendered) {
+        model.select(host, rendered.revision, rendered.optionId);
+        receive();
+      } else if (key.text === 'r') update(host.refresh());
       else if (key.text === 'c' && frame.rect.columns >= 144) compare = !compare;
       return true;
     },
     onSignal: () => host.disconnect(),
   });
   const unsubscribe = host.subscribe(next => {
-    update(next);
+    // tui can compose a resize before dispatching Enter, without painting that frame.
+    queued = next;
     queueMicrotask(() => {
-      if (model.snapshot !== next) return;
+      if (queued !== next) return;
+      receive();
       app.redraw();
       app.settle();
     });
   });
   const done = app.done().finally(() => {
+    queued = undefined;
     unsubscribe();
     host.disconnect();
   });

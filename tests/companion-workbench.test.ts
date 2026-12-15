@@ -168,7 +168,7 @@ test('local and agent previews never answer, preserve focus on resize and only f
 });
 
 test('a queued revision cannot change what Enter sends before the new question is painted', rich, async t => {
-  const { screen, input, s, app } = await terminal(t);
+  const { screen, input, output, s, app } = await terminal(t);
   app.press('down');
   assert.match(screen(), /Open inline form/);
   s.send({
@@ -178,6 +178,8 @@ test('a queued revision cannot change what Enter sends before the new question i
       ]
     }
   });
+  output.columns = 120;
+  output.emit('resize');
   input.write('\r');
   await setImmediate();
   assert.deepEqual(s.answers, [[7, 'b']]);
@@ -218,11 +220,43 @@ test('long labels and unequal flows remain readable through scrolling and resizi
   assert.deepEqual(s.answers, []);
 });
 
+test('Tab scrolls a long flow and reaches decisions when the question also overflows', rich, async t => {
+  const s = session();
+  const question = s.snapshot.question!;
+  const steps = Array.from({ length: 8 }, (_, i) => ({ id: String(i), title: `Stage ${i}`, detail: 'Process order' }));
+  s.send({ question: { ...question, options: [{ ...question.options[0]!, steps }] } });
+  const { app, screen } = await terminal(t, s);
+  assert.match(screen(), /Stage 0/);
+  app.press('tab');
+  assert.doesNotMatch(screen(), /Stage 0/);
+  s.send({ decisions: Array.from({ length: 16 }, (_, i) => ({ ...s.snapshot.decisions[0]!, choice: `Choice ${i}` })) });
+  await setImmediate();
+  app.press('tab');
+  app.press('end');
+  assert.match(screen(), /Choice 15/);
+  assert.deepEqual(s.answers, []);
+});
+
+test('no question means no answer even when a question is queued', rich, async t => {
+  const s = session();
+  const question = s.snapshot.question;
+  s.send({ question: null });
+  const { app, screen, input } = await terminal(t, s);
+  assert.match(screen(), /Waiting for a question/);
+  s.send({ question, revision: 8 });
+  input.write('\r');
+  await setImmediate();
+  assert.deepEqual(s.answers, []);
+  assert.match(screen(), /Redirect buyer/);
+  app.press('enter');
+  assert.deepEqual(s.answers, [[8, 'a']]);
+});
+
 test('refresh, disconnect and exit preserve context and release the terminal', rich, async t => {
   const { app, done, input, output, s, screen } = await terminal(t);
   app.press('r');
   assert.match(screen(), /Checked disk/);
-  s.send({ connection: 'disconnected', disconnectedBy: 'agent', disconnectReason: 'Agent stopped' });
+  s.send({ connection: 'disconnected', question: null, disconnectedBy: 'agent', disconnectReason: 'Agent stopped' });
   input.write('\r');
   await setImmediate();
   assert.match(screen(), /Disconnected.*agent.*Agent stopped/s);
@@ -273,6 +307,19 @@ test('numbered mode previews locally, accepts a number, follows changes and disc
   assert.equal(s.disconnects, 1);
   assert.equal(s.listening, false);
   assert.doesNotMatch(io.bytes(), /\x1b/);
+});
+
+test('a numbered terminal accepts Ctrl+C without turning a paste into an answer', { timeout: 3000 }, async t => {
+  const io = streams(t);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: !rich.skip });
+  while (!io.input.isRaw || !io.bytes().endsWith('> ')) await once(io.output, 'data', { signal: t.signal });
+  io.input.write('\x1b[200~1\r\x1b[201~');
+  io.input.write('\x03');
+  assert.equal(await result, 0);
+  assert.deepEqual(s.answers, []);
+  assert.equal(s.disconnects, 1);
+  assert.equal(io.input.isRaw, false);
 });
 
 for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {
