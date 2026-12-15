@@ -27,7 +27,7 @@ Use the Up and Down arrows to preview choices. Type part of a label or descripti
 
 When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
-If you passed `--client` or already chose a coding agent in the draft, your question goes only to that agent. Otherwise Wizard uses Claude Code if you're signed in, then Codex. Wizard doesn't start Cursor for a question, so with Cursor it shows guide links instead of asking another agent.
+If you passed `--client` or already chose an agent in the draft, Wizard sends your question only to that agent. Otherwise it tries Claude Code, then Codex. If the agent doesn't support questions, Wizard shows guide links instead of asking another agent.
 
 Ask a follow-up or press Enter on an empty line to return to the same choice. Esc or Ctrl+C also takes you back without ending the run, even while an answer is arriving. Asking doesn't select an option, save your draft, or approve any work.
 
@@ -59,7 +59,7 @@ $env:STRADDLE_ENVIRONMENT = "sandbox"
 
 An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and SDKs. For sandbox requests, remove that override or set it to `https://sandbox.straddle.com`. Wizard reports a configuration error when the two settings disagree or the target is outside sandbox.
 
-Without the key or sandbox environment, the guided run can proceed through planning. After setting them, use `wizard resume`; Setup runs first, followed by the remaining steps. A standalone `wizard setup` reports missing configuration. Manual status output supplies a handoff only when the next step can start.
+New integrations start with Setup unless you choose **Plan without credentials** in the workspace. Setup reports missing configuration in `straddle-setup.md`. Set the key and sandbox environment, then run `wizard resume` to continue. Wizard won't start a step that sends Straddle requests until you've configured sandbox access.
 
 Supply the key in Wizard's shell even if you saved it in the CLI. Claude Code's settings can also supply environment variables that override the shell inside its session. The skills check the environment again before sending requests.
 
@@ -79,15 +79,24 @@ To reopen a draft, run `wizard integration` (or `wizard --preview integration` f
 
 ## Configure an agent
 
-Choose the client with `--client claude`, `--client codex`, or `--client cursor`. Auto requires the client's command on `PATH` and a signed-in session. Manual provides the instructions to use in your own client, including app-only installations.
+At **Where do you want to work?**, Wizard lists the agents it found on `PATH`. **Can start here** appears before **Needs setup**. If Wizard finds no supported command, it offers **Use an existing agent** first.
 
-Wizard prepares the plugin differently for each client.
+- **Use an existing agent** gives you a message to paste into any compatible coding agent. Open the selected project there and [install the portable Straddle skills](https://github.com/straddle-build/skills#install-portable-skills) if needed. You don't need to name the agent or install its CLI.
+- **Install or configure an agent** opens read-only setup instructions. Type a name to search. At a numbered prompt, enter `/query` to filter or `/` to clear. Choose an entry for installation and sign-in steps. Press Esc or enter `0` to go back. Browsing doesn't change your draft, install anything, or start an agent.
 
-| Client and mode | How the agent loads the plugin |
-| --- | --- |
-| Claude Code or Cursor, Auto | Wizard passes the selected bundle with `--plugin-dir` for that session. |
-| Codex, Auto | Wizard checks the client's installed plugin against the selected bundle. |
-| Any client, Manual | Wizard checks the installed plugin when the client exposes it, or prints installation instructions. |
+To skip the picker, pass `--client` with a name from this table:
+
+| Agent | `--client` | How **Launch agent** loads the skills |
+| --- | --- | --- |
+| Claude Code | `claude` | Passes the bundle with `--plugin-dir` for this session. |
+| Codex | `codex` | Checks the installed plugin against the selected bundle. |
+| Cursor | `cursor` | Runs `cursor-agent` with the project and `--plugin-dir`. |
+| OpenCode | `opencode` | Adds the skills and MCP servers to `OPENCODE_CONFIG_CONTENT` for this session. |
+| Pi | `pi` | Passes the skills directory with `--skill`. |
+| OMP | `omp` | Passes the project, plugin directory, and skills directory. |
+| Google Antigravity CLI | `antigravity` | Runs `agy` with the verified installed plugin. |
+
+The Google Antigravity desktop app is separate from `agy`. To work in the app, choose **Use an existing agent** and paste the handoff there.
 
 Install or update the plugin for a named client:
 
@@ -123,7 +132,7 @@ Cursor setup prints JSON for you to merge into its configuration (Cursor prompts
 
 To verify live read-only Sandbox connectivity to `https://mcp.straddle.com/mcp` without editing repository files or launching a coding agent, run `wizard mcp tutorial` (or `wizard mcp tutorial --json`).
 
-### Choose Auto or Manual
+### Launch an agent or use an existing session
 
 Set the mode when starting or resuming a run:
 
@@ -132,11 +141,12 @@ wizard --client claude --mode auto
 wizard resume --mode manual
 ```
 
-Auto starts one agent session for the integration program. Manual prints the prompt and any preparation steps. When you return from a Manual session, Wizard reads the skill files to determine the next task. Manual can still run client version and plugin checks, plus configuration commands you approve; it does not require a successful login check.
+- **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
+- **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
+
+In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Companion doesn't start automatically. Returning to Wizard is optional. Choose **I'm back: read the files** or run `wizard resume` to see what remains.
 
 Program sessions use your client's permission and sandbox settings. For Claude Code, Wizard adds a checklist status line and progress hooks through session settings. That status line replaces your usual one for the session. If your Claude Code policy disables those hooks, Wizard uses the saved files when you return and starts a new session when a prior session ID is unavailable.
-
-Cursor Auto uses `cursor-agent` with the workspace and plugin directory. Resume adds the saved chat ID. Wizard leaves Cursor configuration changes to the instructions shown in Manual setup.
 
 ## Find an action by task
 
@@ -189,7 +199,7 @@ wizard skill <name>
 
 `wizard skill <name>` validates the skill name against the same resolved bundle it passes to your client (including local `--bundle` directories and cached releases). Passing an unknown skill exits non-zero and prints the available skill names without starting an agent. `wizard skill run <name>` remains supported as an alias. Known workflow skills preserve their plan gates, configuration checks, confirmations, and resume behavior.
 
-`wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Use Claude Code or Codex in Auto mode. Cursor and Manual mode cannot enforce the read-only review.
+`wizard skill straddle-payment-review` reviews the latest commit against its first parent (`HEAD^`) and saves `straddle-payment-review.md`. Pass `--base <ref>` to choose a different comparison. Only **Launch agent** with Claude Code or Codex can enforce this read-only review.
 
 `wizard audit` runs the default full integration audit declared by `metadata.audit-area: full` in the resolved plugin bundle, falling back to `straddle-audit` when reading older bundles without that metadata. Skills that declare another `metadata.audit-area` slug are exposed automatically as `wizard audit <area>` from the same resolved bundle without updating Wizard. Unknown audit areas exit non-zero and list declared areas without starting an agent.
 
@@ -201,7 +211,7 @@ For a mirror, `STRADDLE_WIZARD_RELEASES` can point to a URL that serves the GitH
 
 Wizard depends optionally on `@straddlecom/cli`. npm selects the matching `@straddlecom/cli-<platform>-<arch>` binary package for macOS, Linux, or Windows on x64 or ARM64. These packages run no install scripts, so they can install with `--ignore-scripts`.
 
-For Auto, Wizard puts its bundled CLI directory first on the agent session's `PATH`. For Manual, the handoff prints the shell or PowerShell command needed to use the same binary. `wizard status` shows the resolved binary path and version.
+With **Launch agent**, Wizard puts its bundled CLI directory first on the session's `PATH`. With **Use existing session**, the handoff prints the shell or PowerShell command to use the same binary. `wizard status` shows the resolved binary path and version.
 
 If npm omits optional packages, Wizard reports the missing binary and a recovery step. This can happen with `--omit=optional`, an incomplete cross-platform lockfile, or an unsupported system. Reinstall with optional dependencies enabled, or use a [standalone CLI installation](https://github.com/straddle-build/straddle-cli#install). For an npx cache problem, Wizard identifies the specific cached installation to replace.
 
@@ -273,9 +283,9 @@ When you omit `[capability]` or choose **Add a capability** from the existing-in
 
 1. **Additive plan (`straddle-plan`).** Inspects your existing Straddle client, auth, and repo conventions and drafts `straddle-add-plan.md` without editing application code. Integrate and Test start only after Wizard verifies that the approved plan names your chosen capability and its SHA-256 hash matches.
 2. **Additive build and Sandbox test (`straddle-integrate` and `straddle-test`).** Starts only after `straddle-add-plan.md` is verified approved and Sandbox configuration passes. Wizard records a pre-implementation Git baseline, opens the edit gate to `straddle-add-plan.md`, requires a preview and approval for every Sandbox write, and writes `straddle-add-report.md` and `straddle-add-test-evidence.md`.
-3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. When the baseline is unavailable, the client is Cursor or Manual Codex, or the bundle lacks the review skill, Wizard skips the review and prints the `wizard review --base <ref>` command to run after committing.
+3. **Post-add payment review (`straddle-payment-review`).** Runs a fresh read-only review scoped to the additive diff and bound to the additive plan's hash. If you recover at Test without the original Git baseline, Wizard does not take a new snapshot of already-built code. If the baseline, agent, or bundle can't support the [payment review](#review-payment-code-after-testing), Wizard prints the `wizard review --base <ref>` command to run after committing.
 
-**Start fresh** keeps only earlier `straddle-add-*` files aside; it leaves your existing integration plans and reports in place. Claude Code Auto blocks file-tool writes to those prior contracts in both phases. Other editing tools, Codex, Cursor, and Manual sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
+**Start fresh** keeps only earlier `straddle-add-*` files aside. It leaves your existing integration plans and reports in place. When Wizard launches Claude Code, it blocks file-tool writes to those prior contracts in both phases. Other editing tools, agents, and existing sessions use the agent's own permissions. Wizard warns if prior contracts changed when the session returns or you run `wizard resume`. Inspect the diff before continuing: Wizard does not undo edits.
 
 Run `wizard resume` to continue an interrupted, draft, or configuration-blocked run. Without a saved receipt, additive contract files take precedence over earlier integration files for both `wizard resume` and `wizard summary`.
 
@@ -292,7 +302,7 @@ wizard upgrade --json
 
 Interactive `wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
 
-1. **Apply guided SDK upgrade.** Shown when a newer SDK version, a legacy Go module path, or direct HTTP API migration to an official SDK is available. Wizard writes `straddle-upgrade-report.md` atomically (refusing symlinks and excluded paths), records a pre-upgrade Git baseline, and launches a focused upgrade session (`straddle-best-practices`) to update the dependency manifest, inspect installed SDK types, update affected call sites, and run local tests. Claude Code Auto locks prior integration and additive contract files (`straddle-integration-plan.md`, `straddle-add-plan.md`, and their reports) read-only through `--protect`; non-Claude clients and Manual sessions warn if any protected contract changed. After a clean upgrade session, Wizard runs an isolated read-only `straddle-payment-review` scoped to the upgrade diff (or skips with `wizard review --base <ref>` guidance on non-Git repos, Cursor, Manual Codex, or bundles without the review skill) and prints an **Upgrade summary** showing the SDK before and after version.
+1. **Apply guided SDK upgrade.** Shown when a newer SDK version, a legacy Go module path, or direct HTTP API migration to an official SDK is available. Wizard writes `straddle-upgrade-report.md`, refusing symlinks and excluded paths, and records a pre-upgrade Git baseline. The `straddle-best-practices` session updates the dependency manifest, inspects installed SDK types, updates affected call sites, and runs local tests. When Wizard launches Claude Code, it locks prior integration and additive contract files through `--protect`. In other sessions, Wizard warns if any protected contract changed. After a clean upgrade session, Wizard runs a read-only [payment review](#review-payment-code-after-testing) of the upgrade diff or prints `wizard review --base <ref>` instructions if review isn't available. The **Upgrade summary** shows the SDK version before and after the upgrade.
 2. **Add a missing feature (`wizard add`).** Shown when the gap report flags un-adopted capabilities (such as `webhooks`, `returns`, or `payouts`). Selecting a capability hands off directly into `wizard add <capability>` in the same process without re-asking Day-0 setup questions.
 3. **Done (leave repository unchanged).** Exits `0` without creating or modifying any repository files or starting an agent.
 
@@ -327,15 +337,15 @@ Wizard reads the skill files in program order. The first missing, incomplete, or
 
 The approval hash is the SHA-256 of the plan with its `- Plan state:` and `- Approval:` lines removed. Reports name their plan and its hash. Changing the plan invalidates the earlier approval and reports. A completed migration requires its report, even when the migration plan is already approved.
 
-In Auto, Wizard uses a saved session ID to reopen Claude Code, Codex, or Cursor at the next step. If no ID is available, it opens a new session there. Manual prints the next prompt. Without a run receipt, Wizard asks for context and resumes from the existing skill files.
+With **Launch agent**, Wizard reopens the saved session at the next step or starts a new session there if no ID is available. With **Use existing session**, it prints the next prompt. Without a run receipt, Wizard asks for context and resumes from the existing skill files.
 
 ### Read progress and reports
 
-Claude Code reports progress through session hooks and its status line. Codex Auto follows its session log and serves a checklist at a local `127.0.0.1` browser address. For both clients, a completed checkbox requires agreement between the saved skill file and the agent's successful handoff.
+When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows its session log and serves a checklist at a local `127.0.0.1` browser address. For both clients, a completed checkbox requires agreement between the saved skill file and the agent's successful handoff.
 
-Cursor and Manual runs use the saved files when the session ends or when you return. `wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. A Manual run can include the next prompt in `run.paste`.
+For all other agents and existing sessions, Wizard checks the saved files when the session ends or you return. `wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. For an existing session, `run.paste` contains the next prompt when the next step can start.
 
-The end-of-session report shows step evidence and the verification checklist. Auto also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
+The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
 `NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
 
@@ -373,7 +383,7 @@ wizard --dir ./my-app --exclude 'private/**' --exclude 'customer-data/**'
 
 `--exclude` is repeatable. `STRADDLE_WIZARD_EXCLUDE` accepts comma-separated patterns. Resume adds new exclusions to those already saved for the run.
 
-Discovery reads dependency manifests and filenames, and Auto hashes eligible project files to identify changes. It skips `.env*`, keys, certificates, credential and CLI configuration files, excluded paths, and symlinks. The same exclusions apply when reading plans and reports. Unreadable directories are skipped and named.
+Discovery reads dependency manifests and filenames. When Wizard launches an agent, it hashes eligible project files to identify changes. It skips `.env*`, keys, certificates, credential and CLI configuration files, excluded paths, and symlinks. The same exclusions apply when reading plans and reports. Wizard skips and names unreadable directories.
 
 For a project that declares Plaid, Wizard checks source for Transfer, Identity Verification, and Link usage. Transfer or Identity Verification adds the migration step. Link-only usage is recorded as a bank connection so planning can choose whether to keep Plaid tokens or use Straddle Bridge.
 
@@ -437,7 +447,7 @@ Wizard uses resolved choices from the integration plan's Decisions table in late
 
 ### Review payment code after testing
 
-When the selected skills bundle includes `straddle-payment-review`, Wizard runs an advisory payment review between Test and Go Live. It applies to Claude Code and Codex Auto, plus Claude Code Manual.
+When the selected skills bundle includes `straddle-payment-review`, Wizard runs an advisory payment review between Test and Go Live. It applies to Claude Code and Codex with **Launch agent**, and Claude Code with **Use existing session**.
 
 Before the first session changes files, Wizard saves the starting state under `refs/straddle-wizard/<run id>`. The comparison excludes existing edits, sensitive files, and paths supplied through `--exclude`. After Test, a fresh session reviews the run's changes. Go Live then resumes the original session.
 
@@ -445,7 +455,7 @@ The review process receives read-only permissions: Claude Code has no shell, and
 
 Open Critical or High findings appear as warnings in Go Live. The readiness review can still report ready, so read the findings before proceeding. Fixes return to Integrate after approval. An incomplete review also produces a warning. Ctrl-C stops review without saving a report, and resume tries again. A saved report is reused only when its plan and code hashes still match.
 
-Claude Code Manual receives a command for a separate review session. Codex Manual and Cursor continue with the standard program. The full review contract lives in the selected skills bundle's `wizard-program.md` reference.
+For an existing Claude Code session, Wizard gives you a command for a separate review session. Other existing sessions and agents without review support continue with the standard program. The full review contract lives in the selected skills bundle's `wizard-program.md` reference.
 
 ## Added in 0.2.0
 
