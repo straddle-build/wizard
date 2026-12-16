@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
-import { runAsk } from '../src/ask.ts';
+import { loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
+import { askPermissionNotice, runAsk } from '../src/ask.ts';
 import stripAnsi from 'strip-ansi';
 import { askAboutChoice, inlineAnswer } from '../src/choice-ask.ts';
 import { start } from '../src/journey.ts';
@@ -14,8 +15,7 @@ import { newReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { Numbered, type Page } from '../src/workspace-screen.ts';
 import type { Terminal } from '../src/workspace-tui.ts';
-import { ASK_STREAM, SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
-
+import { ASK_STREAM, CODEX_ASK_STREAM, SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
 function fixture(t: TestContext) {
   const root = tempDir('choice-ask');
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -26,21 +26,51 @@ function fixture(t: TestContext) {
   const pid = join(root, 'pid');
   mkdirSync(repo);
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
-  const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key', STRADDLE_ENVIRONMENT: 'sandbox' };
-  const agent = (reply = `docs('webhooks/overview', 'An ordered batch of events.'); answer('An ordered batch of events.');`, name = 'claude') => {
+  const env: NodeJS.ProcessEnv = { HOME: root, XDG_CONFIG_HOME: join(root, '.config'), PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key', STRADDLE_ENVIRONMENT: 'sandbox' };
+  const agent = (reply = `docs('webhooks/overview', 'An ordered batch of events.'); answer('An ordered batch of events.');`, name = 'claude', opts: { loggedIn?: boolean } = {}) => {
+    const loggedIn = opts.loggedIn ?? true;
     const file = join(root, name);
+    if (name === 'codex') {
+      writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('codex-cli 0.140.0'); process.exit(0); }
+if (process.argv[2] === 'login') { console.log(${JSON.stringify(loggedIn ? 'Logged in using ChatGPT' : 'Not logged in')}); process.exit(${loggedIn ? 0 : 1}); }
+if (process.argv[2] === 'plugin') { console.log('[]'); process.exit(0); }
+if (process.argv[2] === 'exec' && process.argv[3] === '--help') { console.log('--sandbox --config --disable --cd --skip-git-repo-check --ephemeral --json'); process.exit(0); }
+if (process.argv.includes('mcp') && process.argv.includes('list')) {
+  console.log(process.argv.includes('-c') ? JSON.stringify([{ name: 'straddle-docs', enabled: true, transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/docs' } }]) : '[]');
+  process.exit(0);
+}
+if (process.argv[2] === 'exec') {
+  const prompt = fs.readFileSync(0, 'utf8');
+  fs.appendFileSync(${JSON.stringify(calls)}, 'codex\\n');
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(prompt) + '\\n');
+  ${CODEX_ASK_STREAM}
+  ${reply}
+  finish();
+}
+`);
+      chmodSync(file, 0o755);
+      return;
+    }
     writeFileSync(file, `#!${process.execPath}
 const fs = require('node:fs');
 if (process.argv[2] === '--help') {
   console.log('--no-session-persistence --restricted --setting-sources --strict-mcp-config --mcp-config --tools --disable-slash-commands --permission-mode --permission-prompts --allowedTools --settings --output-format --include-partial-messages --append-system-prompt[-file]');
   process.exit(0);
 }
-if (['--version', 'status', 'plugin', 'login', 'mcp'].includes(process.argv[2])) {
+if (process.argv[2] === 'status') {
+  console.log(${JSON.stringify(loggedIn ? 'Logged in as dev@example.com' : 'Not logged in')});
+  process.exit(${loggedIn ? 0 : 1});
+}
+if (['--version', 'plugin', 'login', 'mcp'].includes(process.argv[2])) {
   console.log('1.0.0');
   process.exit(0);
 }
-if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
-else {
+if (process.argv[2] === 'auth') {
+  console.log(JSON.stringify({ loggedIn: ${loggedIn} }));
+  process.exit(${loggedIn ? 0 : 1});
+} else {
   fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.at(-1)) + '\\n');
   ${ASK_STREAM}
@@ -50,8 +80,8 @@ else {
     chmodSync(file, 0o755);
   };
   const questions = (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
+  const called = (): string[] => existsSync(calls) ? readFileSync(calls, 'utf8').trimEnd().split('\n') : [];
   const launched = () => existsSync(calls);
-  // The rename publishes the process ID whole, so a reader never sees an empty file.
   const stall = `fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
   fs.renameSync(${JSON.stringify(`${pid}.tmp`)}, ${JSON.stringify(pid)});
   setTimeout(() => {}, 15000);`;
@@ -64,7 +94,7 @@ else {
     return id;
   };
   const stopped = (id: number) => assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
-  return { repo, env, agent, questions, launched, hang, hangProbe, running, stopped };
+  return { repo, env, agent, questions, called, launched, hang, hangProbe, running, stopped };
 }
 
 test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
@@ -539,45 +569,175 @@ for (const numbered of [false, true]) {
   });
 }
 
-for (const [label, bin] of [['Cursor', 'cursor-agent'], ['Codex', 'codex']] as const) {
-  test(`a draft that chose ${label} shows explicit handoff and guide links and never starts Claude Code or ${label}`, { timeout: 5000 }, async t => {
-    const ui = await interview(t, true);
-    ui.agent();
-    ui.agent(undefined, 'codex');
-    ui.agent(undefined, 'cursor-agent');
-    for (const field of [0, 1, 2, 3]) {
-      assert.equal((await ui.next('edit')).field, field);
-      ui.line('1');
-    }
-    const client = await ui.next('edit');
-    ui.line(String(client.items.findIndex(item => item.label === label) + 1));
-    await ui.next('edit');
-    ui.line('g4');
-    const updates = await ui.next('edit');
-    ui.line('?2');
-    await ui.next('input');
-    ui.line('Is private-key safe to send?');
-    await ui.next('busy');
-    const body = (await ui.next('input')).lines.join('\n');
-    assert.ok(body.includes(`${label} can't limit a headless Ask session`));
-    assert.match(body, /was not sent to another agent/);
-    assert.match(body, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
-    assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
-    assert.doesNotMatch(body, /private-key/);
-    assert.equal(ui.launched(), false);
-    ui.input.write('\x1b');
-    const restored = await ui.next('edit');
-    assert.equal(restored.field, 3);
-    assert.deepEqual(restored.summary, updates.summary);
-    ui.line('0');
-    assert.equal((await ui.next('edit')).field, 5);
-    ui.line('0');
-    await ui.next('menu');
-    ui.line('2');
-    assert.equal(await ui.done, null);
-    void bin;
-  });
-}
+test('choosing a default during a draft question fills Coding agent and skips the second picker', { timeout: 10000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(undefined, 'codex');
+  await ui.next('edit');
+  ui.line('?');
+  await ui.next('input');
+  ui.line('How do charges work?');
+  await ui.next('busy');
+  await ui.next('menu');
+  ui.line('2');
+  await ui.next('busy');
+  await ui.next('input');
+  ui.line('');
+  for (const field of [0, 1, 2, 3]) {
+    const page = await ui.next('edit');
+    assert.equal(page.field, field);
+    assert.equal(page.summary![4]!.tag, 'Codex');
+    ui.line('1');
+  }
+  assert.equal((await ui.next('edit')).field, 5);
+  assert.deepEqual(ui.called(), ['codex']);
+  assert.equal(loadAgentPreference(ui.env), 'codex');
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('a draft that chose Codex answers inline choices directly with Codex and its permission notice', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(`docs('webhooks/overview/polling', 'Codex answered FIFO details.'); answer('Codex answered FIFO details.');`, 'codex');
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  const client = await ui.next('edit');
+  ui.line(String(client.items.findIndex(item => item.label === 'Codex') + 1));
+  await ui.next('edit');
+  ui.line('g4');
+  const updates = await ui.next('edit');
+  ui.line('?2');
+  await ui.next('input');
+  ui.line('How does FIFO work?');
+  await ui.next('busy');
+  const body = (await ui.next('input')).lines.join('\n');
+  assert.match(body, /Codex answered FIFO details\./);
+  assert.ok(body.includes(askPermissionNotice('codex')));
+  assert.deepEqual(ui.called(), ['codex']);
+  ui.input.write('\x1b');
+  const restored = await ui.next('edit');
+  assert.equal(restored.field, 3);
+  assert.deepEqual(restored.summary, updates.summary);
+  ui.line('0');
+  assert.equal((await ui.next('edit')).field, 5);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('a draft that chose Cursor offers supported Ask choices before sending anything and preserves Cursor on Open in your agent', { timeout: 5000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(undefined, 'codex');
+  ui.agent(undefined, 'cursor-agent');
+  for (const field of [0, 1, 2, 3]) {
+    assert.equal((await ui.next('edit')).field, field);
+    ui.line('1');
+  }
+  const client = await ui.next('edit');
+  ui.line(String(client.items.findIndex(item => item.label === 'Cursor') + 1));
+  await ui.next('edit');
+  ui.line('g4');
+  const updates = await ui.next('edit');
+  ui.line('?2');
+  await ui.next('input');
+  ui.line('Is private-key safe to send?');
+  await ui.next('busy');
+  const choice = await ui.next('menu');
+  assert.match(choice.lines.join('\n'), /Cursor can't run Ask[\s\S]*not sent to another agent/);
+  assert.deepEqual(choice.items.map(i => i.label), ['Claude Code', 'Codex', 'Open in your agent']);
+  assert.equal(ui.launched(), false);
+  ui.line('3');
+  const body = (await ui.next('input')).lines.join('\n');
+  assert.match(body, /Cursor does not support headless Ask in Wizard/);
+  assert.match(body, /was not sent to another agent/);
+  assert.match(body, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
+  assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
+  assert.doesNotMatch(body, /private-key/);
+  assert.equal(ui.launched(), false);
+  ui.input.write('\x1b');
+  const restored = await ui.next('edit');
+  assert.equal(restored.field, 3);
+  assert.deepEqual(restored.summary, updates.summary);
+  ui.line('0');
+  assert.equal((await ui.next('edit')).field, 5);
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
+test('a choice question warns when its default cannot be saved and uses the pick for this detour', { timeout: 10000 }, async t => {
+  const { env, agent, called } = fixture(t);
+  agent();
+  agent(undefined, 'codex');
+  env.XDG_CONFIG_HOME = join(env.PATH!, 'claude');
+  const { input, output, line, see } = streams(t);
+  const done = new Prompter(input, output, true).askChoice('products', { env, client: undefined, bundlePath: undefined });
+  await see('Ask about these options');
+  line('How do charges work?');
+  await see('Choose:');
+  line('2');
+  assert.match(await see('Ask a follow-up'), /Could not save your agent preference.*Continuing with this session only/);
+  assert.deepEqual(called(), ['codex']);
+  line('');
+  await done;
+});
+
+test('plain integration choice Ask uses saved Codex directly and offers a choice when the saved agent is signed out', { timeout: 10000 }, async t => {
+  const { repo, env, agent, called } = fixture(t);
+  agent(`docs('guides/payments/overview', 'Claude answered plain choice.'); answer('Claude answered plain choice.');`, 'claude', { loggedIn: true });
+  agent(`docs('guides/payments/overview', 'Codex answered plain choice.'); answer('Codex answered plain choice.');`, 'codex', { loggedIn: true });
+  saveAgentPreference(env, 'codex');
+  writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
+  const { input, output, line, see } = streams(t);
+  const io = new Prompter(input, output, true);
+  const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
+  await see('Choose [1]:');
+  line('1');
+  await see('Choose:');
+  line('?');
+  await see('Ask about these options');
+  line('What are charges?');
+  const codexAnswer = await see('Ask a follow-up');
+  assert.match(codexAnswer, /Codex answered plain choice\./);
+  assert.ok(codexAnswer.includes(askPermissionNotice('codex')));
+  assert.deepEqual(called(), ['codex']);
+  agent(undefined, 'codex', { loggedIn: false });
+  line('How does that affect a refund?');
+  const expired = await see('Choose:');
+  assert.match(expired, /Codex is not signed in[\s\S]*not sent to another agent[\s\S]*1\) Claude Code/);
+  assert.deepEqual(called(), ['codex']);
+  line('1');
+  assert.match(await see('Ask a follow-up'), /Claude answered plain choice\./);
+  assert.deepEqual(called(), ['codex', 'claude']);
+  assert.equal(loadAgentPreference(env), 'codex');
+  line('');
+  await see('Choose:');
+  line('1');
+  await see('Choose:');
+  line('?');
+  await see('Ask about these options');
+  line('What is Direct?');
+  const blocked = await see('Choose:');
+  assert.match(blocked, /Codex: Sign in with codex login[\s\S]*not sent to another agent[\s\S]*1\) Claude Code/);
+  line('1');
+  const claudeAnswer = await see('Ask a follow-up');
+  assert.match(claudeAnswer, /Claude answered plain choice\./);
+  assert.ok(claudeAnswer.includes(askPermissionNotice('claude')));
+  assert.deepEqual(called(), ['codex', 'claude', 'claude']);
+  assert.equal(loadAgentPreference(env), 'codex');
+  line('');
+  await see('Choose:');
+  input.write('\x1b');
+  assert.equal(await done, 130);
+});
 
 test('a numbered setup detour preserves the draft, detects an agent installed meanwhile, and an unlisted agent skips the mode question', { timeout: 5000 }, async t => {
   const ui = await interview(t, true);

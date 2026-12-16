@@ -1,6 +1,9 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
-import { ASK_NOTICE, askAboutChoice, inlineAnswer, type InlineOptions } from './choice-ask.ts';
+import { saveAgentPreference } from './agent-choice.ts';
+import { askHandoffLines, askPermissionNotice } from './ask.ts';
+import { ASK_NOTICE, askAboutChoice, inlineAnswer, inlineNoAgentMessage, resolveInlineAsk, type InlineOptions } from './choice-ask.ts';
+import { CLIENT_LABEL, type AskClientName } from './clients.ts';
 import type { Choices } from './receipt.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
@@ -172,6 +175,7 @@ export class Prompter {
   }
 
   async askChoice(field: keyof Choices, opts: InlineOptions) {
+    let chosen: AskClientName | undefined;
     await askAboutChoice(field, undefined, (placeholder, answer) => {
       this.say(answer ?? ASK_NOTICE);
       return this.#line(`${placeholder} `, true);
@@ -196,14 +200,68 @@ export class Prompter {
       this.say('Asking… Esc to return.');
       listen();
       try {
-        return await inlineAnswer(question, opts, controller.signal, async () => {
+        if (!chosen) {
+          const resolved = await resolveInlineAsk(opts, controller.signal);
+          if (controller.signal.aborted || resolved.kind === 'pending') return null;
+          if (resolved.kind === 'active') {
+            chosen = resolved.name as AskClientName;
+          } else if (resolved.kind === 'choose') {
+            if (!this.isInteractive) {
+              return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
+            }
+            stop();
+            if (resolved.blocked) {
+              this.say(`${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`);
+              this.say('Your question was not sent to another agent.');
+            }
+            const pick = await this.choose<AskClientName | 'handoff'>(
+              resolved.blocked ? 'Choose an agent for Ask' : 'Choose your coding agent',
+              [
+                ...resolved.options.map(name => ({
+                  label: CLIENT_LABEL[name],
+                  value: name as AskClientName,
+                  hint: askPermissionNotice(name as AskClientName),
+                })),
+                { label: 'Open in your agent', value: 'handoff', hint: 'Show the straddle-ask message and docs links without starting an agent' },
+              ],
+            );
+            if (!pick) return null;
+            if (pick === 'handoff') {
+              return { text: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name).join('\n'), answered: false };
+            }
+            if (!resolved.blocked && !opts.client) {
+              try {
+                saveAgentPreference(opts.env, pick);
+              } catch (error) {
+                this.say(sanitize(error instanceof Error ? error.message : String(error)));
+              }
+            }
+            chosen = pick;
+            listen();
+          } else {
+            return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
+          }
+        }
+        const result = await inlineAnswer(question, { ...opts, client: chosen }, controller.signal, async () => {
           stop();
           const answer = await this.#line('Download the Straddle skills? [y/N] ', true);
           if (answer === null) controller.abort();
           if (!answer || !/^y(es)?$/i.test(answer)) return false;
           listen();
           return true;
-        });
+        }, undefined, this.isInteractive ? async (reason, alternative) => {
+          stop();
+          this.say(reason);
+          this.say('Your question was not sent to another agent.');
+          const useOther = await this.choose('Choose an agent for Ask', [
+            { label: CLIENT_LABEL[alternative], value: true, hint: askPermissionNotice(alternative) },
+            { label: 'Open in your agent', value: false, hint: 'Copy the message without starting an agent' },
+          ]);
+          if (useOther) listen();
+          return useOther;
+        } : undefined);
+        chosen = result?.switchedTo ?? chosen;
+        return result;
       } finally {
         stop();
       }

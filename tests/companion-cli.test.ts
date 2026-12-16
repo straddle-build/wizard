@@ -278,7 +278,8 @@ test('piped Wizard bypasses a pending disclosure and Home still works with HOME 
   assert.doesNotMatch(result.stdout, /Companion|Connect to Claude Code|No project selected/);
   assert.equal(open(), id);
   const home = terminal(t, repo, { HOME: repo, PATH: '', TERM: 'xterm-256color', NO_COLOR: '1' }, '--plain');
-  assert.match(await home.see('0 Exit:'), /No project selected/);
+  assert.match(await home.see('No agent ready'), /No project selected/);
+  await home.see('0 Exit:');
   await home.enter('0');
   await home.closed();
   assert.equal(existsSync(join(repo, '.local')), false);

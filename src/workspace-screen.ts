@@ -9,6 +9,7 @@ export type BodyLine = string | { readonly markdown: string };
 export interface HomePageState {
   draft: string;
   placeholder: string;
+  agent?: string;
   suggest: (draft: string) => { warning?: string; shortcuts?: string };
 }
 
@@ -36,11 +37,13 @@ export interface Page {
   spinner?: boolean;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
+export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
-  update?(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>): void;
+  update?(patch: PagePatch): void;
+  promptIfIdle?(action: Action): boolean;
   // Drops keys typed before the next page, for a screen whose show reads at once.
   discardInput?(): Promise<void>;
   release(): void;
@@ -90,6 +93,8 @@ export function formatBody(
 // field, but must never supply an answer to a menu, another prompt or a running child.
 export class Numbered implements Screen {
   private stop?: () => void;
+  private refreshHome?: (items: Item[]) => void;
+  private promptHome?: (action: Action) => boolean;
   private readonly streams: { stdin: Input; stdout: Output };
 
   constructor(streams: { stdin: Input; stdout: Output } = process) {
@@ -99,6 +104,16 @@ export class Numbered implements Screen {
   release() {
     this.stop?.();
     this.stop = undefined;
+    this.refreshHome = undefined;
+    this.promptHome = undefined;
+  }
+
+  update(patch: PagePatch) {
+    if (patch.items) this.refreshHome?.(patch.items);
+  }
+
+  promptIfIdle(action: Action) {
+    return this.promptHome?.(action) ?? false;
   }
 
   async discardInput() {
@@ -115,7 +130,10 @@ export class Numbered implements Screen {
     const say = (line: string) => stdout.write(`${sanitize(line)}\n`);
     const short = (stdout.rows ?? 24) <= 18;
     say(`\n${page.title}`);
-    if (page.home) say(page.project);
+    if (page.home) {
+      say(page.project);
+      if (page.home.agent) say(page.home.agent);
+    }
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }
@@ -191,7 +209,11 @@ export class Numbered implements Screen {
         input.write(value);
       },
     });
-    const receive = (chunk: Buffer | string) => framer.push(chunk);
+    let interacted = false;
+    const receive = (chunk: Buffer | string) => {
+      interacted = true;
+      framer.push(chunk);
+    };
     const end = () => send({ kind: 'back' });
     const onExit = () => this.release();
     const terminate = (signal: 'SIGTERM' | 'SIGHUP') => {
@@ -231,6 +253,20 @@ export class Numbered implements Screen {
       rl.setPrompt(prompt);
       rl.prompt();
       if (page.home?.draft) rl.write(page.home.draft);
+    }
+    if (page.home) {
+      const home = page.home;
+      this.refreshHome = items => {
+        page.items = items;
+        stdout.write('\n');
+        say(home.agent ?? '');
+        rl.prompt(true);
+      };
+      this.promptHome = action => {
+        if (interacted || rl.line || ('readableLength' in stdin && stdin.readableLength)) return false;
+        send(action);
+        return true;
+      };
     }
     rl.on('line', (line) => {
       if (hidden) return send({ kind: 'input', value: line });

@@ -1,7 +1,14 @@
 import { basename, extname } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
-import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
+} from './agent-choice.ts';
+import { askHandoffLines, askPermissionNotice } from './ask.ts';
+import {
+  ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
+  type InlineOptions,
+} from './choice-ask.ts';
+import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import type { RepoFacts } from './discovery.ts';
 import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
@@ -15,7 +22,7 @@ import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
-import { clean, formatBody, type Action, type BodyLine, type Page, type Screen, type View } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
@@ -92,42 +99,162 @@ export class Workspace extends Prompter {
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
 
-  update(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>) {
+  update(patch: PagePatch) {
     this.screen.update?.(patch);
   }
 
-  private async answer(question: string, opts: InlineOptions, title: string) {
-    const controller = new AbortController();
-    const busy = () => this.screen.show(this.page({
-      kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
-    }), () => controller.abort());
-    busy();
-    return inlineAnswer(question, opts, controller.signal, async () => {
-      const action = await this.show(this.page({
-        kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
-        items: [{ label: 'Download' }, { label: 'Skip download' }],
-      }));
-      if (action.kind !== 'choose') { controller.abort(); return false; }
-      if (action.index !== 0) return false;
-      busy();
-      return true;
-    }, text => this.update({ lines: text.split('\n') }));
+  private async answer(
+    question: string, opts: InlineOptions, title: string,
+    active?: { controller: AbortController; busy: () => void; streaming: () => boolean; setStreaming: (value: boolean) => void },
+  ) {
+    const controller = active?.controller ?? new AbortController();
+    let localStreaming = true;
+    const setStreaming = active?.setStreaming ?? ((value: boolean) => { localStreaming = value; });
+    const streaming = active?.streaming ?? (() => localStreaming);
+    const busy = active?.busy ?? (() => {
+      setStreaming(true);
+      this.screen.show(this.page({
+        kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
+      }), () => {
+        setStreaming(false);
+        controller.abort();
+      });
+    });
+    if (!active) busy();
+    try {
+      return await inlineAnswer(question, opts, controller.signal, async () => {
+        setStreaming(false);
+        const action = await this.show(this.page({
+          kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
+          items: [{ label: 'Download' }, { label: 'Skip download' }],
+        }));
+        if (action.kind !== 'choose') { controller.abort(); return false; }
+        if (action.index !== 0) return false;
+        busy();
+        return true;
+      }, text => { if (streaming() && !controller.signal.aborted) this.update({ lines: text.split('\n') }); }, async (reason, alternative) => {
+        setStreaming(false);
+        const action = await this.show(this.page({
+          kind: 'menu', title: 'Choose an agent for Ask', detour: true,
+          lines: [reason, 'Your question was not sent to another agent.'],
+          items: [
+            { label: CLIENT_LABEL[alternative], hint: askPermissionNotice(alternative) },
+            { label: 'Open in your agent', hint: 'Copy the message without starting an agent' },
+          ],
+        }));
+        if (action.kind !== 'choose') return null;
+        if (action.index !== 0) return false;
+        busy();
+        return true;
+      });
+    } finally {
+      setStreaming(false);
+    }
   }
 
   // Ask on pages of their own, so nothing typed there reaches the choice they return to.
   private async detour(field: keyof Choices, opts: InlineOptions, about: string[], index?: number, label = labels[field]) {
     const title = `Return to: ${label}`;
+    let chosen: AskClientName | undefined;
+    let pickedDefault: AskClientName | undefined;
     await askAboutChoice(field, index, async (placeholder, answer) => {
       const input = await this.show(this.page({
         kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
         lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],
       }));
       return input.kind === 'input' ? input.value : null;
-    }, question => this.answer(question, opts, title));
+    }, async question => {
+      if (chosen) {
+        const result = await this.answer(question, { ...opts, client: chosen }, title);
+        chosen = result?.switchedTo ?? chosen;
+        return result;
+      }
+      const controller = new AbortController();
+      let isStreaming = true;
+      const busy = () => {
+        isStreaming = true;
+        this.screen.show(this.page({
+          kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
+        }), () => {
+          isStreaming = false;
+          controller.abort();
+        });
+      };
+      busy();
+      const resolved = await resolveInlineAsk(opts, controller.signal);
+      if (controller.signal.aborted || resolved.kind === 'pending') return null;
+      if (resolved.kind === 'active') {
+        chosen = resolved.name as AskClientName;
+      } else if (resolved.kind === 'choose') {
+        isStreaming = false;
+        const lines = resolved.blocked
+          ? [`${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`, 'Your question was not sent to another agent.']
+          : ['Wizard will remember your choice for future launches.'];
+        const action = await this.show(this.page({
+          kind: 'menu',
+          title: resolved.blocked ? 'Choose an agent for Ask' : 'Choose your coding agent',
+          detour: true,
+          notice: this.summary && 'Your draft hasn’t changed.',
+          lines,
+          items: [
+            ...resolved.options.map(name => ({
+              label: CLIENT_LABEL[name],
+              hint: askPermissionNotice(name as AskClientName),
+            })),
+            { label: 'Open in your agent', hint: 'Show the straddle-ask message and docs links without starting an agent' },
+          ],
+        }));
+        if (action.kind !== 'choose') return null;
+        if (action.index >= resolved.options.length) {
+          return { text: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name).join('\n'), answered: false };
+        }
+        const picked = resolved.options[action.index]! as AskClientName;
+        if (!opts.client) pickedDefault = picked;
+        if (!resolved.blocked && !opts.client) {
+          try {
+            saveAgentPreference(opts.env, picked);
+          } catch (error) {
+            await this.show(this.page({
+              kind: 'info', title: 'Agent selected for this session', detour: true,
+              lines: [clean(error instanceof Error ? error.message : String(error))],
+            }));
+          }
+        }
+        chosen = picked;
+        busy();
+      } else {
+        return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
+      }
+      const result = await this.answer(question, { ...opts, client: chosen }, title, {
+        controller,
+        busy,
+        streaming: () => isStreaming,
+        setStreaming: value => { isStreaming = value; },
+      });
+      chosen = result?.switchedTo ?? chosen;
+      return result;
+    });
+    return pickedDefault;
   }
-
   override async askChoice(field: keyof Choices, opts: InlineOptions) {
     await this.detour(field, opts, optionNames(field));
+  }
+
+  private wait<T>(title: string, promise: Promise<T>): Promise<T | null> {
+    let settled = false;
+    return new Promise<T | null>(resolve => {
+      const finish = (value: T | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      this.screen.show(this.page({
+        kind: 'busy', title, spinner: true, detour: true,
+        lines: ['Your draft is kept. Press Esc to return.'],
+        notice: 'Esc to return',
+      }), () => finish(null));
+      void promise.then(finish, () => finish(null));
+    });
   }
 
   async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
@@ -135,6 +262,9 @@ export class Workspace extends Prompter {
     return runHome({
       cwd: opts.repo, env: opts.env, run,
       show: view => this.show(this.page(view)),
+      update: patch => this.update(patch),
+      promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
+      wait: (title, promise) => this.wait(title, promise),
       ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
     });
   }
@@ -274,17 +404,38 @@ export class Workspace extends Prompter {
 
   async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
     saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
+    const probeController = new AbortController();
+    try {
+      return await this.runConfigure(context, opts, sdkForLanguage, probeController.signal, saved, correct, fresh);
+    } finally {
+      probeController.abort();
+    }
+  }
+
+  private async runConfigure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
+    probeSignal: AbortSignal, saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
     let detection: PickerDetection | undefined;
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
     const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
     const savedModel = fresh ? undefined : planModel(planDecisions(scope).integrationType);
+    const launcher = launchingAgent(opts.env);
+    const savedPref = loadAgentPreference(opts.env);
+    const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
+    const fixedClient = opts.client
+      ?? (portableManual ? 'existing' as const : undefined)
+      ?? launcher
+      ?? (!savedPref ? saved?.client ?? undefined : undefined);
     const draft = new IntegrationDraft({
       ...context.choices,
       ...(savedModel ? { integrationType: savedModel } : {}),
-      client: opts.client ?? saved?.client ?? (saved?.mode === 'manual' && opts.mode !== 'auto' ? 'existing' : undefined),
+      client: fixedClient,
       mode: opts.mode ?? saved?.mode ?? undefined,
     });
+    const readinessPromise = fixedClient ? null : detectAgentReadiness(opts.env, probeSignal);
+    let readinessApplied = !readinessPromise;
+    let blockedNotice: string | undefined;
+    let saveWarning: string | undefined;
     const status = saved && savedStatus(saved, opts.env);
     const env = sandboxEnv(opts.env);
     let connection: Connection | undefined;
@@ -303,6 +454,21 @@ export class Workspace extends Prompter {
         changeConnection = false;
       }
       if (!connection) return null;
+      if (!readinessApplied && readinessPromise) {
+        readinessApplied = true;
+        const readiness = await readinessPromise;
+        const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: savedPref, readiness });
+        if (resolved.kind === 'active' && !draft.answers.client) {
+          draft.answers.client = resolved.name;
+          if (draft.active === 'client') draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
+          this.summary = draft.summary();
+        } else if ((resolved.kind === 'choose' || resolved.kind === 'none') && resolved.blocked) {
+          const label = CLIENT_LABEL[resolved.blocked.name];
+          blockedNotice = resolved.blocked.reason.startsWith(label)
+            ? resolved.blocked.reason
+            : `${label} isn't ready: ${resolved.blocked.reason}`;
+        }
+      }
       const { session } = connection;
       const { access } = session;
       this.notice = `S Change · ${connectionLabel(session)}${connection.save ? ' · pending' : ''}`;
@@ -313,17 +479,27 @@ export class Workspace extends Prompter {
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
         const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
-        const client = draft.answers.client;
+        let client = draft.answers.client;
+        const pageLines = [
+          ...(saveWarning ? [saveWarning] : []),
+          ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
+        ];
+        saveWarning = undefined;
         const page = this.page({
-          ...shared, ...editor, kind: 'edit', field: fields.indexOf(field),
+          ...shared, ...editor, kind: 'edit', field: fields.indexOf(field), lines: pageLines,
           index: draft.highlights[field] ?? editor.index, askable: client !== 'existing' && askableChoice(field),
         });
         let action = await this.show(page);
         while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
           const index = action.option === 'all' ? undefined : action.option ?? page.index;
           const item = index === undefined ? undefined : editor.items[index]!;
-          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
+          const picked = await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
             item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
+          if (picked && !client) {
+            draft.answers.client = client = picked;
+            page.summary = this.summary = draft.summary();
+            blockedNotice = undefined;
+          }
           action = await this.show(page);
         }
         draft.highlights[field] = page.index;
@@ -344,7 +520,18 @@ export class Workspace extends Prompter {
               await this.browseSetup(detection!, opts.env);
               // The developer may install an agent while browsing, so the picker detects again.
               detection = undefined;
-            } else draft.chooseAgent(choice);
+            } else {
+              draft.chooseAgent(choice);
+              blockedNotice = undefined;
+              if (choice !== 'existing') {
+                try {
+                  saveAgentPreference(opts.env, choice);
+                  saveWarning = undefined;
+                } catch (error) {
+                  saveWarning = clean(error instanceof Error ? error.message : String(error));
+                }
+              }
+            }
           }
         } else if (action.kind === 'correct') await correct?.();
         continue;
@@ -363,8 +550,11 @@ export class Workspace extends Prompter {
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
         : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
+      const warningLines = saveWarning ? [saveWarning] : [];
+      saveWarning = undefined;
       const review = this.page({
         ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
+          ...warningLines,
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,

@@ -4,7 +4,7 @@ import {
 } from 'tui';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
-import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
+import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type PagePatch, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
 
@@ -44,6 +44,7 @@ export class Terminal implements Screen {
   private readonly stdin: InputStream;
   private readonly stdout: Output;
   private page!: Page;
+  private pendingPage?: Page;
   private reply?: (action: Action) => void;
   private heldReturn?: string;
   private transition?: NodeJS.Immediate;
@@ -72,6 +73,7 @@ export class Terminal implements Screen {
   release() {
     clearImmediate(this.transition);
     clearInterval(this.spinner);
+    this.pendingPage = undefined;
     this.reply = undefined;
     this.heldReturn = undefined;
     if (!this.app) return;
@@ -87,10 +89,13 @@ export class Terminal implements Screen {
     if (this.app) {
       // A second read may still be queued in the terminal after synchronous project checks.
       this.reply = undefined;
+      this.pendingPage = page;
       clearImmediate(this.transition);
       this.transition = setImmediate(() => {
         this.transition = setImmediate(() => {
-          this.present(page, send);
+          const next = this.pendingPage ?? page;
+          this.pendingPage = undefined;
+          this.present(next, send);
           this.app?.redraw();
           this.app?.settle();
         });
@@ -119,10 +124,23 @@ export class Terminal implements Screen {
     return app;
   }
 
-  update(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>) {
-    Object.assign(this.page, patch);
-    this.cached = undefined;
-    this.app?.redraw();
+  update(patch: PagePatch) {
+    const target = this.pendingPage ?? this.page;
+    if (!target) return;
+    Object.assign(target, patch);
+    if (patch.items && target.index >= patch.items.length) {
+      target.index = Math.max(0, patch.items.length - 1);
+    }
+    if (!this.pendingPage) {
+      this.cached = undefined;
+      this.app?.redraw();
+    }
+  }
+
+  promptIfIdle(action: Action): boolean {
+    if (!this.reply || this.page.kind !== 'home' || this.page.index !== 0 || this.page.home?.draft) return false;
+    this.send(action);
+    return true;
   }
 
   private present(page: Page, send: (action: Action) => void) {
@@ -504,13 +522,21 @@ export class Terminal implements Screen {
     const illustrated = !process.env.NO_COLOR && frame.rect.columns >= 80 && rows >= 24;
     const spacious = rows >= 30 || (!illustrated && rows >= 18);
     const tasks = p.items.length - 1;
+    const agent = home.agent ? clean(home.agent) : '';
     let row = 0;
     if (illustrated) {
       row = Math.max(14, rows - 15);
       landscape(frame, { ...frame.rect, y: menu.y, rows: row }, night);
     } else {
       if (spacious) row = Math.max(0, Math.floor((rows - 16) / 2));
-      line(frame, menu, row++, p.title, accent);
+      const badge = agent.startsWith('Agent: ') && widthOf(p.title) + widthOf(agent) + 2 > columns ? agent.slice(7) : agent;
+      if (badge && widthOf(p.title) + widthOf(badge) + 2 <= columns) {
+        line(frame, menu, row, p.title, accent);
+        text(frame, menu.x + columns - widthOf(badge), menu.y + row, badge, muted, menu);
+        row++;
+      } else {
+        line(frame, menu, row++, pair(p.title, badge, columns), accent);
+      }
     }
     if (spacious) row++;
     const field = { ...menu, y: menu.y + row++, rows: 1 };
@@ -543,7 +569,8 @@ export class Terminal implements Screen {
     const count = Math.min(tasks, rows - row - 2 - (detail && spacious ? 2 : 0));
     this.list(frame, { ...menu, y: menu.y + row, rows: count }, p.items);
     if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, muted));
-    line(frame, menu, rows - 2, pair(p.project, 'No account access', columns), muted);
+    const statusRight = illustrated && agent ? `${agent} · No account needed` : 'No account needed';
+    line(frame, menu, rows - 2, pair(p.project, statusRight, columns), muted);
     const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
     const key = p.index ? 'Open' : 'Ask';
     const keys = columns < 64 ? `↵ ${key}  ↑↓  Ctrl+K Find  ${escape}`
@@ -586,6 +613,11 @@ export class Terminal implements Screen {
 
   private editor(frame: Frame, rect: Rect, compact: boolean) {
     const p = this.page;
+    if (p.lines.length) {
+      const warnings = linesFor(p.lines, rect.columns).slice(0, Math.max(0, rect.rows - 3));
+      warnings.forEach((text, i) => line(frame, rect, i, text, { bg: night, fg: gold }));
+      rect = { ...rect, y: rect.y + warnings.length, rows: rect.rows - warnings.length };
+    }
     const item = p.items[p.index]!;
     const pad = compact ? 0 : 2;
     const hint = linesFor([item.hint ?? ''], rect.columns - pad * 2);

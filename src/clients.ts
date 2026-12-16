@@ -21,9 +21,10 @@ export const CLIENT_LABEL: Record<ClientName, string> = {
   pi: 'Pi', omp: 'OMP', antigravity: 'Google Antigravity CLI',
 };
 
-// Headless Ask needs enforceable no-shell/no-file/Docs-MCP-only controls; payment review needs read-only isolation.
-export const HEADLESS_ASK_CLIENTS = ['claude'] as const;
+// Headless Ask runs Claude Code in a restricted Docs-only session or Codex in a read-only sandbox with public Docs MCP only.
+export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
+export const CODEX_ASK_PERMISSIONS = 'Read-only prevents edits. Wizard gives Codex no Straddle credentials or API tools. Codex can still read local files, including saved Straddle CLI credentials.';
 export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
 export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
 
@@ -1564,19 +1565,74 @@ export const CLAUDE_ASK_REQUIRED_FLAGS = [
   '--include-partial-messages',
 ] as const;
 
+export const CODEX_ASK_REQUIRED_FLAGS = [
+  '--sandbox',
+  '--config',
+  '--disable',
+  '--cd',
+  '--skip-git-repo-check',
+  '--ephemeral',
+  '--json',
+] as const;
+
+export const ASK_HELP_ARGS: Record<AskClientName, readonly string[]> = {
+  claude: ['--help'],
+  codex: ['exec', '--help'],
+};
+
 const CLAUDE_ASK_DENY = [
   'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
   'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Skill', 'mcp__straddle-api__*',
 ] as const;
 
 export function hasRequiredAskFlags(client: AskClientName, helpText: string): boolean {
-  if (client !== 'claude') return false;
   const hasFlag = (flag: string) => new RegExp(`(?:^|[\\s,])${flag}(?=$|[\\s,=<>\\[])`, 'm').test(helpText);
-  return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)
-    && /(?:^|[\s,])--append-system-prompt(?:-file|\[-file\])(?=$|[\s,=<>])/m.test(helpText);
+  if (client === 'claude') {
+    return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)
+      && /(?:^|[\s,])--append-system-prompt(?:-file|\[-file\])(?=$|[\s,=<>])/m.test(helpText);
+  }
+  if (client === 'codex') {
+    return CODEX_ASK_REQUIRED_FLAGS.every(hasFlag);
+  }
+  return false;
 }
 
-export function askCommand(req: { client: AskClientName; question: string; instructions: string; configDir: string }): Command {
+export interface AskCommand extends Command {
+  stdin?: string;
+}
+
+export type AskCommandRequest =
+  | { client: 'claude'; question: string; instructions: string; configDir: string }
+  | { client: 'codex'; question: string; instructions: string; workDir: string; codexConfig: readonly string[]; docsServer?: string };
+
+export function askCommand(req: AskCommandRequest): AskCommand {
+  if (req.client === 'codex') {
+    const server = req.docsServer ?? 'straddle-docs';
+    const stdin = [
+      req.instructions,
+      '',
+      `Before answering, call the public ${server} MCP search-documentation tool using the narrow terms from topic-routing.md to verify public docs passages alongside any supplied Best Practices excerpts. Return only Wizard [[verbatim passage]] lines or the listed handoff markers, with no prose or preamble outside the brackets. When quoting a list, include its lead-in and all preceding items inside one [[...]] block. Do not run shell commands, read files, or access a project or account.`,
+      req.question,
+    ].join('\n');
+    return {
+      bin: BINARY.codex,
+      args: [
+        'exec',
+        '--sandbox', 'read-only',
+        '-c', 'approval_policy="never"',
+        '-c', 'web_search="disabled"',
+        '--disable', 'apps',
+        '--disable', 'hooks',
+        ...req.codexConfig,
+        '--skip-git-repo-check',
+        '--ephemeral',
+        '--json',
+        '-C', req.workDir,
+        '-',
+      ],
+      stdin,
+    };
+  }
   const { client, question, instructions, configDir } = req;
   const mcp = join(configDir, 'mcp.json');
   const settings = join(configDir, 'settings.json');
@@ -1648,6 +1704,41 @@ export function reviewCommand(req: { client: ClientName; repo: string; settingsP
 // server still enabled, or a listing that fails, means no review. A server a plugin provides (the Straddle plugin's
 // straddle-api and straddle-docs) has no config entry to merge into, and Codex rejects an override without a transport,
 // so each entry restates the listed `url` or `command`. The developer's config files are only read.
+interface CodexMcpEntry {
+  name: string | undefined;
+  enabled: unknown;
+  url: string | undefined;
+  command: string | undefined;
+  transport: string | undefined;
+  hasExtraTransportConfig: boolean;
+}
+
+function hasNonEmptyConfig(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0;
+  return true;
+}
+
+function parseCodexMcpList(stdout: string): CodexMcpEntry[] | null {
+  const servers = parseJson(stdout);
+  if (!Array.isArray(servers)) return null;
+  return servers.map((s) => {
+    const transport = field(s, 'transport');
+    const url = text(field(transport, 'url'));
+    const command = text(field(transport, 'command'));
+    const hasExtraTransportConfig = typeof transport === 'object' && transport !== null
+      && Object.entries(transport as Record<string, unknown>).some(([key, value]) => key !== 'type' && key !== 'url' && hasNonEmptyConfig(value));
+    return {
+      name: text(field(s, 'name')),
+      enabled: field(s, 'enabled'),
+      url,
+      command,
+      transport: url !== undefined ? `url=${JSON.stringify(url)}` : command !== undefined ? `command=${JSON.stringify(command)}` : undefined,
+      hasExtraTransportConfig,
+    };
+  });
+}
+
 export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; config: string[] } | { ok: false; reason: string } {
   const safe = safeSubprocessEnv(env, { cwd: repo });
   const codex = resolveExecutable('codex', safe, { cwd: repo });
@@ -1660,13 +1751,7 @@ export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; c
       return null;
     }
     const r = spawnSync(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 30_000 });
-    const servers = r.status === 0 ? parseJson(r.stdout) : undefined;
-    return Array.isArray(servers) ? servers.map((s) => {
-      const transport = field(s, 'transport');
-      const url = text(field(transport, 'url'));
-      const command = text(field(transport, 'command'));
-      return { name: text(field(s, 'name')), enabled: field(s, 'enabled'), transport: url !== undefined ? `url=${JSON.stringify(url)}` : command !== undefined ? `command=${JSON.stringify(command)}` : undefined };
-    }) : null;
+    return r.status === 0 ? parseCodexMcpList(r.stdout) : null;
   };
   const servers = list([]);
   if (!servers || servers.some((s) => s.name === undefined || s.transport === undefined)) return { ok: false, reason: "Codex couldn't list its MCP servers, so I can't turn them off for the review" };
@@ -1676,6 +1761,62 @@ export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; c
   const left = after ? after.filter((s) => s.enabled !== false).map((s) => s.name) : null;
   if (!left || left.length) return { ok: false, reason: `Codex would still start MCP server${left?.length === 1 ? '' : 's'} ${left?.join(', ') ?? '(unlisted)'} in the review` };
   return { ok: true, config };
+}
+
+export type CodexAskMcpResult =
+  | { ok: true; config: string[]; docsServer: string }
+  | { ok: false; reason: string }
+  | { ok: false; interrupted: true };
+
+function pickCodexDocsServer(servers: readonly CodexMcpEntry[]): string {
+  const existing = servers.find((s) => s.name === 'straddle-docs');
+  if (!existing || (existing.url !== undefined && existing.command === undefined && !existing.hasExtraTransportConfig)) {
+    return 'straddle-docs';
+  }
+  const names = new Set(servers.map((s) => s.name));
+  if (!names.has('straddle-ask-docs')) return 'straddle-ask-docs';
+  for (let i = 1; ; i++) {
+    const candidate = `straddle-ask-docs-${i}`;
+    if (!names.has(candidate)) return candidate;
+  }
+}
+
+export async function codexAskMcp(
+  dir: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, bin?: string,
+): Promise<CodexAskMcpResult> {
+  if (signal?.aborted) return { ok: false, interrupted: true };
+  const safe = safeSubprocessEnv(env, { cwd: dir });
+  const codex = bin ?? resolveExecutable('codex', safe, { cwd: dir });
+  if (!codex) return { ok: false, reason: "Codex couldn't list its MCP servers, so Wizard could not isolate Ask to the public Docs MCP." };
+  const list = async (config: string[]) => {
+    const r = await runProbe(codex, [...config, 'mcp', 'list', '--json'], safe, 30_000, dir, process.platform, signal);
+    if (signal?.aborted) return 'interrupted' as const;
+    return r.status === 0 ? parseCodexMcpList(r.stdout) : null;
+  };
+  const servers = await list([]);
+  if (servers === 'interrupted') return { ok: false, interrupted: true };
+  if (!servers || servers.some((s) => s.name === undefined || s.transport === undefined)) {
+    return { ok: false, reason: "Codex couldn't list its MCP servers, so Wizard could not isolate Ask to the public Docs MCP." };
+  }
+  const docsServer = pickCodexDocsServer(servers);
+  const entries = [
+    ...servers.filter((s) => s.name !== docsServer).map((s) => `${JSON.stringify(s.name)}={${s.transport},enabled=false}`),
+    `${JSON.stringify(docsServer)}={url=${JSON.stringify(DOCS_MCP_URL)},enabled=true}`,
+  ];
+  const config = ['-c', 'features.plugins=false', '-c', `mcp_servers={${entries.join(',')}}`];
+  const after = await list(config);
+  if (after === 'interrupted') return { ok: false, interrupted: true };
+  if (!after) return { ok: false, reason: "Codex couldn't verify its MCP server overrides, so Wizard did not start Ask." };
+  const enabled = after.filter((s) => s.enabled !== false);
+  const active = enabled.length === 1 ? enabled[0] : undefined;
+  if (!active || active.name !== docsServer || active.url !== DOCS_MCP_URL || active.command !== undefined || active.hasExtraTransportConfig) {
+    const unexpected = enabled.filter((s) => s.name !== docsServer).map((s) => s.name ?? '(unlisted)');
+    if (unexpected.length) {
+      return { ok: false, reason: `Codex would still start MCP server${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')} during Ask.` };
+    }
+    return { ok: false, reason: 'Codex did not apply the public Docs MCP override cleanly, so Wizard did not start Ask.' };
+  }
+  return { ok: true, config, docsServer };
 }
 
 export function reviewSettings(hooks: Record<string, unknown>): Record<string, unknown> {
@@ -1763,6 +1904,90 @@ export interface PickerDetection {
 
 const LAUNCH_ACTIONS = 'Launch agent or use existing session';
 
+export interface BasicAgentProbe {
+  name: ClientName;
+  label: string;
+  bin: string | null;
+  launchable: boolean;
+  version: string | null;
+  loggedIn: boolean | null;
+  timedOut: boolean;
+  reason: string | null;
+}
+
+async function probeClientLogin(
+  name: ClientName,
+  probe: ClientProbe,
+): Promise<{ loggedIn: boolean | null; timedOut: boolean }> {
+  if (name === 'omp') return { loggedIn: null, timedOut: false };
+  let timedOut = false;
+  const tracked: ClientProbe = async (args) => {
+    const result = await probe(args);
+    if (result.timedOut) timedOut = true;
+    return result;
+  };
+  const loggedIn = name === 'cursor'
+    ? await cursorLoggedIn(tracked)
+    : await tracked(LOGIN_ARGS[name]).then(result => clientLogin(name, result.status, result.stdout));
+  return { loggedIn, timedOut };
+}
+
+function basicAgentReason(
+  name: ClientName,
+  bin: string,
+  launchable: boolean,
+  version: string | null,
+  versionTimedOut: boolean,
+  loggedIn: boolean | null,
+  loginTimedOut: boolean,
+  aborted: boolean,
+): string | null {
+  if (!launchable) return `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`;
+  if (aborted) return 'Detection cancelled';
+  if (versionTimedOut) return `${CLIENT_LABEL[name]} took too long to respond. Check ${BINARY[name]} --version`;
+  if (!version) return `Check ${BINARY[name]} --version`;
+  if (loginTimedOut) return `${CLIENT_LABEL[name]} sign-in check timed out. Check ${LOGIN_COMMAND[name]}`;
+  if (loggedIn === false) return `Sign in with ${LOGIN_COMMAND[name]}`;
+  if (loggedIn === null && (name === 'cursor' || name === 'claude' || name === 'codex')) return `Check ${LOGIN_COMMAND[name]}`;
+  return null;
+}
+
+export async function probeBasicAgent(
+  name: ClientName,
+  safeEnv: NodeJS.ProcessEnv,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  signal?: AbortSignal,
+): Promise<BasicAgentProbe> {
+  const label = CLIENT_LABEL[name];
+  if (signal?.aborted) {
+    return { name, label, bin: null, launchable: false, version: null, loggedIn: null, timedOut: false, reason: 'Detection cancelled' };
+  }
+  const bin = resolveExecutable(BINARY[name], safeEnv, { cwd, platform });
+  if (!bin) {
+    return {
+      name, label, bin: null, launchable: false, version: null, loggedIn: null, timedOut: false,
+      reason: `${label} isn't installed or isn't on your PATH.`,
+    };
+  }
+  const launchable = acceptsMultilineArgs(bin, platform);
+  if (!launchable) {
+    return {
+      name, label, bin, launchable: false, version: null, loggedIn: null, timedOut: false,
+      reason: `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${label} CLI`,
+    };
+  }
+  const probe = (args: string[]) => runProbe(bin, args, safeEnv, INSPECT_TIMEOUT_MS, cwd, platform, signal);
+  const [versionResult, login] = await Promise.all([
+    probe(['--version']),
+    probeClientLogin(name, probe),
+  ]);
+  const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
+  const timedOut = versionResult.timedOut || login.timedOut;
+  const reason = basicAgentReason(name, bin, launchable, version, versionResult.timedOut, login.loggedIn, login.timedOut, Boolean(signal?.aborted));
+  return { name, label, bin, launchable, version, loggedIn: login.loggedIn, timedOut, reason };
+}
+
 export async function detectPickerAgents(
   env: NodeJS.ProcessEnv, repo: string, bundle: Bundle | null = null, platform: NodeJS.Platform = process.platform,
 ): Promise<PickerDetection> {
@@ -1773,26 +1998,22 @@ export async function detectPickerAgents(
       name, label: CLIENT_LABEL[name], status: 'not-found', version: null, loggedIn: null,
       setupReason: `${BINARY[name]} not found on PATH`, actionsHint: 'Use existing session or see setup',
     };
+    const launchable = acceptsMultilineArgs(bin, platform);
     const probe = (args: string[]) => runProbe(bin, args, safe, INSPECT_TIMEOUT_MS, repo, platform);
-    const [versionResult, loggedIn, list] = await Promise.all([
+    const [versionResult, login, list] = await Promise.all([
       probe(['--version']),
-      name === 'omp' ? null : name === 'cursor' ? cursorLoggedIn(probe)
-        : probe(LOGIN_ARGS[name]).then(result => clientLogin(name, result.status, result.stdout)),
-      PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
+      probeClientLogin(name, probe),
+      launchable && PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
     ]);
     const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
-    const launchable = acceptsMultilineArgs(bin, platform);
-    let setupReason = !launchable ? `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`
-      : !version ? `Check ${BINARY[name]} --version`
-        : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}`
-          : name === 'cursor' && loggedIn === null ? `Check ${LOGIN_COMMAND[name]}` : null;
+    let setupReason = basicAgentReason(name, bin, launchable, version, versionResult.timedOut, login.loggedIn, login.timedOut, false);
     if (!setupReason && list) {
       const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
       const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);
       if (bundle ? !plugin.verified : plugin.state !== 'installed') setupReason = `Install the Straddle plugin with ${wizardCmd('install', { env })} --client ${name}`;
     }
     return {
-      name, label: CLIENT_LABEL[name], version, loggedIn, setupReason,
+      name, label: CLIENT_LABEL[name], version, loggedIn: login.loggedIn, setupReason,
       status: setupReason ? 'needs-setup' : 'ready', actionsHint: launchable ? LAUNCH_ACTIONS : 'Use existing session or see setup',
     };
   }));

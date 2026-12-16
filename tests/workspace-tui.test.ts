@@ -81,6 +81,18 @@ test('an empty search cannot select a hidden option and Backspace removes a whol
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
 });
 
+test('the full-screen editor shows why the saved agent was rejected alongside the choices', rich, async t => {
+  const { screen, resize } = await terminal(t, {
+    kind: 'edit', title: 'Where do you want to work?', field: 4, summary: new IntegrationDraft({}).summary(),
+    items: [{ label: 'Claude Code' }, { label: 'Use an existing agent' }],
+    lines: ["Codex isn't ready: Sign in with codex login"],
+  });
+  for (const [width, height] of [[40, 12], [120, 36]] as const) {
+    resize(width, height);
+    assert.match(screen(), /Codex isn't ready: Sign in with codex\s+login[\s\S]*Claude Code/);
+  }
+});
+
 test('a draft filter keeps shortcuts as text until Escape, without changing the saved answer', rich, async t => {
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { app, actions, screen } = await terminal(t, {
@@ -364,7 +376,7 @@ test('Home focuses the question first, keeps all groups visible and preserves th
     assert.match(screen(), /Straddle Wizard/);
     assert.match(screen(), /> Try "How do payment holds work\?"/);
     assert.match(screen(), /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
-    assert.match(screen(), /No project selected\s+No account access/);
+    assert.match(screen(), /No project selected\s+No account needed/);
     assert.match(screen(), /Ctrl\+K/);
   }
   assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
@@ -670,4 +682,68 @@ test('rich Home preserves a multilingual draft across shrink-below-minimum resiz
   input.write(Buffer.from('naïve 支払 платёж?', 'utf8'));
   input.write(Buffer.from('\r'));
   assert.deepEqual(actions, [{ kind: 'input', value: 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?' }]);
+});
+
+test('Home renders active agent across terminal sizes and NO_COLOR, updates live without losing draft, and preserves credential warnings', rich, async t => {
+  const home = {
+    draft: '',
+    placeholder: 'Try "How do payment holds work?"',
+    agent: 'Checking agents…',
+    suggest: (draft: string) => draft.includes('sk_test') ? { warning: 'Remove the credential or payment ID before asking.' } : {},
+  };
+  const items = [
+    { label: 'Ask about public docs' },
+    { label: 'Build an integration' },
+    { label: 'Manage an integration' },
+    { label: 'Investigate payments' },
+    { label: 'Developer tools' },
+    { label: 'Change agent', hint: 'Checking…' },
+  ];
+  const { app, terminal: ui, actions, resize, screen, written } = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', home, items,
+  });
+  for (const [cols, rows] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
+    resize(cols, rows);
+    assert.match(screen(), /Checking agents…/);
+  }
+  app.type('How do holds ');
+  home.agent = 'Agent: Codex';
+  ui.update({ items: [...items.slice(0, 5), { label: 'Change agent', hint: 'Codex' }] });
+  app.settle();
+  assert.match(screen(), /Agent: Codex/);
+  assert.match(screen(), /How do holds/);
+  assert.equal(ui.promptIfIdle({ kind: 'agent' }), false);
+  assert.deepEqual(actions, []);
+  resize(40, 12);
+  assert.match(screen(), /Agent: Codex/);
+  assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  delete process.env.NO_COLOR;
+  resize(80, 24);
+  assert.match(screen(), /Agent: Codex · No account needed/);
+  app.type('sk_test_123');
+  assert.match(screen(), /credential or payment ID/);
+  assert.match(screen(), /Agent: Codex/);
+});
+
+test('promptIfIdle fires only when Home is idle on an empty question field and never interrupts task browsing', rich, async t => {
+  const items = [
+    { label: 'Ask about public docs' },
+    { label: 'Build an integration' },
+    { label: 'Manage an integration' },
+  ];
+  const browsing = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', items,
+    home: { draft: '', placeholder: 'Try asking', agent: 'Checking agents…', suggest: () => ({}) },
+  });
+  browsing.app.press('down');
+  assert.equal(browsing.terminal.promptIfIdle({ kind: 'agent' }), false);
+  assert.deepEqual(browsing.actions, []);
+  browsing.terminal.release();
+
+  const idle = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', items,
+    home: { draft: '', placeholder: 'Try asking', agent: 'Checking agents…', suggest: () => ({}) },
+  });
+  assert.equal(idle.terminal.promptIfIdle({ kind: 'agent' }), true);
+  assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
 });

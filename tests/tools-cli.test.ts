@@ -71,8 +71,9 @@ test('straddle-wizard --help advertises doctor, mcp tutorial, --json support, an
   assert.match(r.stdout, /straddle-wizard doctor \[--json\]/);
   assert.match(r.stdout, /straddle-wizard mcp tutorial \[--json\]/);
   assert.match(r.stdout, /straddle-wizard skill list \[--json\]/);
-  assert.match(r.stdout, /straddle-wizard ask <question>.*local coding agent \(Claude Code\).*public Docs MCP/);
-  assert.match(r.stdout, /Ask supports Claude Code only; payment review supports Claude Code and Codex only\./);
+  assert.match(r.stdout, /straddle-wizard ask <question>.*local coding agent \(Claude Code or Codex\).*public Docs MCP/);
+  assert.match(r.stdout, /Codex runs in a read-only sandbox.*prevents edits.*no Straddle credentials or API tools.*read local files.*saved Straddle CLI credentials/);
+  assert.match(r.stdout, /Ask and payment review support Claude Code and Codex only\./);
   assert.match(r.stdout, /straddle-wizard skill <name>/);
   assert.match(r.stdout, /straddle-wizard playbook list \[--json\]/);
   assert.match(r.stdout, /straddle-wizard playbook <name> \[--json\]/);

@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import { DEFAULT_AUDIT_SKILL } from './audit.ts';
 import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
-import { CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS } from './clients.ts';
+import { CLIENT_NAMES, CODEX_ASK_PERMISSIONS, HEADLESS_ASK_CLIENTS, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS } from './clients.ts';
 import { wizardCommandTokens } from './command.ts';
 import { investigationChoices, investigationOptions } from './investigate.ts';
 import { PLAYBOOKS } from './playbooks.ts';
@@ -150,9 +150,9 @@ const askSpec = {
   id: 'ask', title: 'Ask a Straddle question', summary: 'Get a sourced answer from your local coding agent using public Docs MCP.',
   argv: ['ask', '<question>'], aliases: [['skill', ASK_SKILL], ['skill', 'run', ASK_SKILL]],
   inputs: [{ name: 'question', required: true }, { ...client, choices: HEADLESS_ASK_CLIENTS }], flags: ['--client', '--bundle', '--plain', '--yes'],
-  effects: ['client_check', ...pluginEffects, 'agent_session'], output: 'text',
-  approval: 'Confirm any plugin download unless using --yes. No project or account access.',
-  prerequisites: ['Installed and signed-in coding agent (Claude Code)', 'Straddle plugin bundle with straddle-ask'],
+  effects: ['client_check', 'preference_write', ...pluginEffects, 'agent_session'], output: 'text',
+  approval: `Confirm any plugin download unless using --yes. Wizard saves an interactive default agent choice. ${CODEX_ASK_PERMISSIONS}`,
+  prerequisites: ['Installed and signed-in coding agent (Claude Code or Codex)', 'Straddle plugin bundle with straddle-ask'],
   recovery: { argv: ['doctor'], note: 'Check installed coding agents or browse docs.straddle.com. Doctor also verifies configured Straddle credentials with Straddle.' },
   next: ['playbook.list', 'agent-context', 'which'],
 } satisfies ActionSpec;

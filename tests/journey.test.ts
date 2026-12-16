@@ -1997,7 +1997,13 @@ test('the agent picker detects a CLI installed while browsing the setup catalog'
     write: (chunk: string) => {
       printed += chunk;
       if (chunk.includes('0 to go back') && !existsSync(join(bin, 'claude'))) {
-        writeFileSync(join(bin, 'claude'), "#!/bin/sh\necho '2.1.283 (Claude Code)'\n");
+        writeFileSync(join(bin, 'claude'), `#!/bin/sh
+case "$*" in
+  --version) echo '2.1.283 (Claude Code)' ;;
+  "auth status --json") echo '{"loggedIn":true}' ;;
+  *) exit 1 ;;
+esac
+`);
         chmodSync(join(bin, 'claude'), 0o755);
         input.end('0\n');
       }

@@ -4,15 +4,19 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  type Blocked,
+} from './agent-choice.ts';
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
-  BINARY, CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, MCP_BINARY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES,
-  MCP_ONLY_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS,
+  BINARY, CLIENT_LABEL, CLIENT_NAMES, CODEX_ASK_PERMISSIONS, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, LOGIN_COMMAND, MCP_BINARY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES,
+  MCP_ONLY_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
   applyFilePlan, displayCommand, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
   isClientName, isExtraMcpClientState, isMcpClientName, isMcpOnlyClientName, mcpAddPlan, mcpRemovePlan,
   isReviewClientName, removePlan, runCommands, sessionPluginPlan, updatePlan,
-  type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
+  type AskClientName, type ClientName, type ClientState, type McpClientName, type McpConfigPlan,
 } from './clients.ts';
 import { wizardCommandPrefix, wizardCommandTokens } from './command.ts';
 import type { CompanionDisclosureRequest } from './companion-view.ts';
@@ -69,7 +73,8 @@ ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git di
       Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
       Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
       Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
-  ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code) and public Docs MCP (no project or account access)
+  ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code or Codex) and public Docs MCP
+      Codex runs in a read-only sandbox. ${CODEX_ASK_PERMISSIONS}
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
   ${prefix} skill <name>              Run any published skill directly in your coding agent (alias: skill run <name>)
   ${prefix} update                    Bring the Straddle skills up to date, show what changed, and update every agent that has them
@@ -86,7 +91,7 @@ Options
   --plain             Use numbered Home and prompts without the full-screen workspace
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     ${CLIENT_NAMES.join(', ')} (MCP also accepts ${MCP_ONLY_CLIENT_NAMES.join(', ')})
-                      Ask supports Claude Code only; payment review supports Claude Code and Codex only.
+                      Ask and payment review support Claude Code and Codex only.
   --mode <mode>       auto (Launch agent) or manual (Use existing session). Omit --client in manual mode for any other agent.
   --base <ref>        Git base for payment review (required for ${prefix} review; skill defaults to HEAD^)
   --ci                Run ${prefix} review non-interactively without prompts
@@ -164,7 +169,7 @@ function readArgs() {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Invalid option. \`${prefix} playbook\` accepts only \`--json\` and \`--plain\`.`);
     }
     if (firstCommand === 'ask' || (firstCommand === 'skill' && rawArgs.includes(ASK_SKILL))) {
-      fail(`Use ${prefix} ask <question> [--client claude] [--bundle <path>] [--plain] [--yes].`);
+      fail(`Use ${prefix} ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].`);
     }
     if (firstCommand === 'review' && rawArgs.includes('--json')) {
       emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
@@ -313,30 +318,101 @@ if (askArgs) {
   const unsupported = Object.keys(values).find(key => !['client', 'bundle', 'plain', 'yes'].includes(key));
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} ask\`.`);
   if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
-  const client = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
+  const flag = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
   let question = askArgs.join(' ').trim();
-  const { askHandoffLines, runAsk } = await import('./ask.ts');
-  if (values.client !== undefined && !client) {
+  const { askFallbackLines, askHandoffLines, askPermissionNotice, runAsk } = await import('./ask.ts');
+  if (values.client !== undefined && !flag) {
     if (question && isClientName(values.client)) {
       fail(askHandoffLines(question, env.STRADDLE_API_KEY, values.client).join('\n'));
     }
-    fail('Use --client claude for headless Ask, or copy your question into your own agent. No agent was started.');
+    fail('Use --client claude or --client codex for headless Ask, or copy your question into your own agent. No agent was started.');
   }
   const io = process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
   if (!question && io) {
     question = await io.ask('What would you like to know about Straddle? ') ?? '';
     if (!question) process.exit(130);
   }
+  if (!sanitize(question).trim()) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
+  const controller = new AbortController();
+  let interrupted: number | undefined;
+  const onInt = () => { interrupted = 130; controller.abort(); };
+  const onTerm = () => { interrupted = 143; controller.abort(); };
+  const launcher = launchingAgent(env);
+  const saved = loadAgentPreference(env);
+  let resolution = resolveAgent({ task: 'ask', flag, launcher, saved, readiness: null });
+  if (resolution.kind === 'pending') {
+    process.once('SIGINT', onInt);
+    process.once('SIGTERM', onTerm);
+    try {
+      const readiness = await detectAgentReadiness(env, controller.signal);
+      if (interrupted !== undefined) process.exit(interrupted);
+      resolution = resolveAgent({ task: 'ask', flag, launcher, saved, readiness });
+    } finally {
+      process.off('SIGINT', onInt);
+      process.off('SIGTERM', onTerm);
+    }
+  }
+  const formatBlocked = (blocked: { name: ClientName; reason: string }) => {
+    const label = CLIENT_LABEL[blocked.name];
+    const detail = blocked.reason.includes(label) ? blocked.reason : `${label}: ${blocked.reason}.`;
+    return `${detail} No other agent was started. Pass --client claude or --client codex to choose another agent for this run.`;
+  };
+  const writeAndExit = async (lines: string[], code: number): Promise<never> => {
+    await new Promise<void>(done => process.stdout.write(`${lines.join('\n')}\n`, () => done()));
+    process.exit(code);
+  };
+  let client: AskClientName | undefined;
+  if (resolution.kind === 'active') {
+    client = HEADLESS_ASK_CLIENTS.find(name => name === resolution.name);
+  } else if (resolution.kind === 'choose') {
+    const inCI = !['', 'false', '0'].includes(env.CI ?? '');
+    const canPrompt = Boolean(io && !values.yes && !inCI);
+    const askOptions = resolution.options.filter((name): name is AskClientName => HEADLESS_ASK_CLIENTS.some(c => c === name));
+    if (canPrompt) {
+      if (resolution.blocked) io!.say(formatBlocked(resolution.blocked));
+      const picked = await io!.choose<AskClientName | 'handoff'>(
+        'Choose an agent for Ask:',
+        [
+          ...askOptions.map(name => ({ label: CLIENT_LABEL[name], value: name, hint: askPermissionNotice(name) })),
+          { label: 'Open in your agent', value: 'handoff', hint: 'Copy the straddle-ask message without starting an agent' },
+        ],
+        0,
+      );
+      if (!picked) process.exit(130);
+      if (picked === 'handoff') {
+        await writeAndExit(askHandoffLines(question, env.STRADDLE_API_KEY), 1);
+      } else {
+        if (!resolution.blocked) {
+          try {
+            saveAgentPreference(env, picked);
+          } catch (error) {
+            process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+          }
+        }
+        client = picked;
+      }
+    } else if (resolution.blocked) {
+      await writeAndExit(askFallbackLines(question, formatBlocked(resolution.blocked), env.STRADDLE_API_KEY), 1);
+    } else {
+      client = HEADLESS_ASK_CLIENTS.find(name => askOptions.includes(name));
+    }
+  } else if (resolution.kind === 'none' && resolution.blocked) {
+    await writeAndExit(askFallbackLines(question, formatBlocked(resolution.blocked), env.STRADDLE_API_KEY), 1);
+  }
+  process.once('SIGINT', onInt);
+  process.once('SIGTERM', onTerm);
   const code = await runAsk({
-    question, env, client, bundlePath: values.bundle, yes: values.yes,
+    question, env, client, bundlePath: values.bundle, yes: values.yes, signal: controller.signal,
     write: chunk => process.stdout.write(chunk),
     confirmDownload: io ? async () => await io.choose('Download the Straddle skills?', [
       { label: 'Download', value: true }, { label: 'Cancel', value: false },
-    ], 0) ?? false : undefined,
+    ], 0, undefined, undefined, controller.signal) ?? false : undefined,
   });
+  process.off('SIGINT', onInt);
+  process.off('SIGTERM', onTerm);
   if (code === 2) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
   await new Promise<void>(done => process.stdout.write('', () => done()));
-  process.exit(code);
+  process.exit(interrupted ?? code);
 }
 
 const isReviewPositional = positionals[0] === 'review';
@@ -755,17 +831,72 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
     json,
     client: explicitClient,
     prepare: async (signal) => {
-      const names = explicitClient ? [explicitClient] : REVIEW_CLIENTS;
-      const states = await Promise.all(names.map(async client => ({ client, state: await inspectClient(client, env, resolvedBundle, process.platform, { signal }) })));
-      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
-      const installed = states.filter(({ state }) => state.version !== null);
-      if (!installed.length) {
-        const reason = explicitClient ? `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`
+      const formatBlocked = (blocked: Blocked) => {
+        const label = CLIENT_LABEL[blocked.name];
+        return blocked.reason.startsWith(label) ? blocked.reason : `${label} isn't ready: ${blocked.reason}`;
+      };
+      const inCiEnv = !['', 'false', '0'].includes(env.CI ?? '');
+      const interactiveReview = Boolean(workspace || lines.isInteractive) && !ci && !json && !values.yes && !inCiEnv;
+      const launcher = launchingAgent(env);
+      const savedPref = loadAgentPreference(env);
+      let readiness = null;
+      let resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness: null });
+      if (resolved.kind === 'pending') {
+        readiness = await detectAgentReadiness(env, signal);
+        if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+        resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness });
+      }
+
+      let client: ReviewClientName;
+      if (resolved.kind === 'active' && isReviewClientName(resolved.name)) {
+        client = resolved.name;
+      } else if (resolved.kind === 'none') {
+        if (resolved.blocked) return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
+        const reviewReadiness = (readiness ?? []).filter(entry => isReviewClientName(entry.name));
+        const anyInstalled = reviewReadiness.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
+        const reason = anyInstalled
+          ? `Neither Claude Code nor Codex is ready for payment review. ${reviewReadiness.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
           : 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
         return { ok: false, reason, exitCode: 1 };
+      } else if (resolved.kind === 'choose') {
+        const options = resolved.options.filter(isReviewClientName);
+        if (resolved.blocked && !interactiveReview) {
+          return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
+        }
+        if (!resolved.blocked && ci) {
+          client = options[0]!;
+        } else if (!resolved.blocked && !interactiveReview) {
+          return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
+        } else {
+          const io = workspace ?? lines;
+          if (resolved.blocked) io.say(sanitize(formatBlocked(resolved.blocked)));
+          const picked = await io.choose('Which agent should run the read-only payment review?', [
+            ...options.map(name => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
+            { label: 'Cancel', value: null },
+          ], 0);
+          if (!picked) {
+            workspace?.release();
+            return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+          }
+          client = picked;
+          if (!savedPref || supportsTask(savedPref, 'review')) {
+            try { saveAgentPreference(env, picked); } catch (error) {
+              io.say(sanitize(error instanceof Error ? error.message : String(error)));
+            }
+          }
+        }
+      } else {
+        return { ok: false, reason: 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.', exitCode: 1 };
       }
-      if (installed.length > 1 && !ci) return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
-      const { client, state } = installed[0]!;
+
+      const state = await inspectClient(client, env, resolvedBundle, process.platform, { signal });
+      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+      if (state.version === null) {
+        return { ok: false, reason: `${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
+      if (state.loggedIn === false) {
+        return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[client]}`, exitCode: 1 };
+      }
       if (resolvedBundle) {
         if (client === 'codex' && !state.plugin.verified) {
           return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };

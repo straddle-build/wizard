@@ -9,6 +9,10 @@ import {
   isCapabilityDetected, missingAddCapabilities, resolveAddCapability, type AddCapability,
 } from './add.ts';
 import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  type Blocked,
+} from './agent-choice.ts';
+import {
   actionableAuditFindings, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
   type AuditFinding, type AuditRemediationDiff,
 } from './audit.ts';
@@ -492,14 +496,80 @@ async function chooseClient(opts: JourneyOptions, bundle: Bundle, fix: boolean):
   }
 }
 
-async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector) {
+type HandoffStop =
+  | { kind: 'cancelled'; reason: string }
+  | { kind: 'blocked'; reason: string };
+
+const isCiEnv = (env: NodeJS.ProcessEnv): boolean => !['', 'false', '0'].includes(env.CI ?? '');
+
+function formatBlockedReason(blocked: Blocked): string {
+  const label = CLIENT_LABEL[blocked.name];
+  if (blocked.reason.startsWith(label)) return blocked.reason;
+  return `${label} isn't ready: ${blocked.reason}`;
+}
+
+function trySavePreference(env: NodeJS.ProcessEnv, io: Prompter, client: ClientName): void {
+  try {
+    saveAgentPreference(env, client);
+  } catch (error) {
+    io.say(sanitize(error instanceof Error ? error.message : String(error)));
+  }
+}
+
+async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
   const fix = !!opts.fix && receipt.program === 'audit' && opts.mode !== 'manual';
-  const saved = receipt.client ?? (receipt.mode === 'manual' && opts.mode !== 'auto' ? 'existing' : undefined);
-  const choice = opts.client ?? saved ?? await chooseClient(opts, bundle, fix);
-  if (!choice) return 'you cancelled at agent choice';
+  const interactive = Boolean(opts.workspace || opts.io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
+  let choice: AgentChoice | null = null;
+  let pickedInteractively = false;
+
+  if (opts.client) {
+    choice = opts.client;
+  } else if (receipt.client === null && receipt.mode === 'manual' && opts.mode !== 'auto') {
+    choice = 'existing';
+  } else {
+    const launcher = launchingAgent(opts.env);
+    const savedPref = loadAgentPreference(opts.env);
+    if (launcher) {
+      if (!interactive && opts.mode === 'auto' && (await inspect(launcher)).loggedIn === false) {
+        const reason = `${CLIENT_LABEL[launcher]} isn't ready: Sign in with ${LOGIN_COMMAND[launcher]}`;
+        opts.io.say(reason);
+        return { kind: 'blocked', reason };
+      }
+      const resolved = resolveAgent({ task: 'handoff', launcher, saved: savedPref, readiness: null });
+      if (resolved.kind === 'active') choice = resolved.name;
+    } else if (savedPref) {
+      const readiness = await detectAgentReadiness(opts.env);
+      const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: savedPref, readiness });
+      if (resolved.kind === 'active') {
+        choice = resolved.name;
+      } else if ((resolved.kind === 'choose' || resolved.kind === 'none') && resolved.blocked) {
+        const message = formatBlockedReason(resolved.blocked);
+        opts.io.say(sanitize(message));
+        if (!interactive) return { kind: 'blocked', reason: message };
+        choice = await chooseClient(opts, bundle, fix);
+        pickedInteractively = choice !== null && choice !== 'existing';
+      }
+    } else if (receipt.client) {
+      choice = receipt.client;
+    } else if (interactive) {
+      const readiness = await detectAgentReadiness(opts.env);
+      const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: null, readiness });
+      if (resolved.kind === 'active') {
+        choice = resolved.name;
+      } else {
+        choice = await chooseClient(opts, bundle, fix);
+        pickedInteractively = choice !== null && choice !== 'existing';
+      }
+    } else {
+      choice = await chooseClient(opts, bundle, fix);
+    }
+  }
+
+  if (!choice) return { kind: 'cancelled', reason: 'you cancelled at agent choice' };
+  if (pickedInteractively && choice !== 'existing') trySavePreference(opts.env, opts.io, choice);
   receipt.client = choice === 'existing' ? null : choice;
   receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix);
-  if (!receipt.mode) return 'you cancelled at the handoff choice';
+  if (!receipt.mode) return { kind: 'cancelled', reason: 'you cancelled at the handoff choice' };
   return null;
 }
 
@@ -2683,8 +2753,8 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
   }
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const cancelled = await chooseHandoff(receipt, opts, bundle, inspect);
-  if (cancelled) return finish(receipt, 'aborted', cancelled);
+  const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
+  if (stopped) return finish(receipt, stopped.kind === 'blocked' ? 'blocked' : 'aborted', stopped.reason);
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
   return runProgram(io, receipt, opts, providers, inspect, bundle);
@@ -2833,26 +2903,52 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
   }
   let chosenClient: ReviewClientName | undefined = opts.client;
   if (!chosenClient) {
-    const clients = ['claude', 'codex'] as const;
-    const states = await Promise.all(clients.map(name => inspectClient(name, opts.env)));
-    const installed = clients.filter((_, i) => states[i]!.version !== null);
-    if (!installed.length) {
-      io.say(`Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex, then run \`${prefix} review --base <ref>\`.`);
+    const interactive = Boolean(opts.workspace || io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
+    const launcher = launchingAgent(opts.env);
+    const savedPref = loadAgentPreference(opts.env);
+    let readiness = null;
+    let resolved = resolveAgent({ task: 'review', launcher, saved: savedPref, readiness: null });
+    if (resolved.kind === 'pending') {
+      readiness = await detectAgentReadiness(opts.env);
+      resolved = resolveAgent({ task: 'review', launcher, saved: savedPref, readiness });
+    }
+    if (resolved.kind === 'active' && isReviewClientName(resolved.name)) {
+      chosenClient = resolved.name;
+    } else if (resolved.kind === 'none') {
+      if (resolved.blocked) {
+        io.say(sanitize(formatBlockedReason(resolved.blocked)));
+        io.say();
+        return interactive ? null : 1;
+      }
+      const reviewReadiness = (readiness ?? []).filter(entry => isReviewClientName(entry.name));
+      const anyInstalled = reviewReadiness.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
+      io.say(anyInstalled
+        ? `Neither Claude Code nor Codex is ready for payment review. ${reviewReadiness.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
+        : `Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex, then run \`${prefix} review --base <ref>\`.`);
       io.say();
       return null;
-    }
-    if (installed.length === 1) {
-      chosenClient = installed[0]!;
-    } else {
+    } else if (resolved.kind === 'choose') {
+      const options = resolved.options.filter(isReviewClientName);
+      if (resolved.blocked) {
+        io.say(sanitize(formatBlockedReason(resolved.blocked)));
+        if (!interactive) {
+          io.say();
+          return 1;
+        }
+      }
       const picked = await io.choose('Which agent should run the read-only payment review?', [
-        ...installed.map((name) => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
+        ...options.map((name) => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
         { label: 'Back', value: null },
       ], 0);
       io.say();
       if (!picked) return null;
       chosenClient = picked;
+      if (interactive && (!savedPref || supportsTask(savedPref, 'review'))) {
+        trySavePreference(opts.env, io, picked);
+      }
     }
   }
+  if (!chosenClient) return null;
   // Standalone review owns interrupts through preparation, launch and cleanup.
   active.clientRunning = true;
   const result = await runStandaloneReview({
@@ -2875,6 +2971,9 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
       if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
       if (state.version === null) {
         return { ok: false, reason: `${CLIENT_LABEL[chosenClient]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
+      if (state.loggedIn === false) {
+        return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[chosenClient]}`, exitCode: 1 };
       }
       if (chosenClient === 'codex' && !state.plugin.verified) {
         return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };
@@ -3155,8 +3254,11 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);
   if (typeof bundle === 'number') return bundle;
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const cancelled = await chooseHandoff(receipt, opts, bundle, inspect);
-  if (cancelled) return cancel(cancelled);
+  const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
+  if (stopped) {
+    if (stopped.kind === 'blocked') return deferReceipt ? 1 : finish(receipt, 'blocked', stopped.reason);
+    return cancel(stopped.reason);
+  }
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   const keptNotes: string[] = [];
   saveReceipt(receipt, {
@@ -3257,7 +3359,9 @@ async function applyGuidedUpgrade(
 
   const inspect = createClientInspector(opts.env, bundle);
   const receipt = newReceipt({ repo, program: `skill:${UPGRADE_SKILL}`, pid: process.pid });
-  if (await chooseHandoff(receipt, opts, bundle, inspect)) {
+  const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
+  if (stopped) {
+    if (stopped.kind === 'blocked') return 1;
     io.say("Cancelled. I haven't saved or changed anything.");
     return 130;
   }

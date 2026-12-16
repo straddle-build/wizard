@@ -26,6 +26,24 @@ function answer(text) { console.log(JSON.stringify({ type: 'assistant', message:
 function guideAnswer(text) { docs('guides/payments/statuses', text); answer(text); }
 `;
 
+export const CODEX_ASK_STREAM = `
+let codexItemId = 0;
+console.log(JSON.stringify({ type: 'thread.started', thread_id: '019a0000-0000-7000-8000-000000000001' }));
+console.log(JSON.stringify({ type: 'turn.started' }));
+function docs(page, excerpt, server = 'straddle-docs', tool = 'search-documentation') {
+  const id = 'item_' + (codexItemId++);
+  const text = '[Guide: docs.straddle.com]\\nTitle: Docs\\nLink: https://docs.straddle.com/' + page + '\\nPage: ' + page + '\\nContent: ' + excerpt;
+  console.log(JSON.stringify({ type: 'item.started', item: { id, type: 'mcp_tool_call', server, tool, arguments: { question: 'docs' }, result: null, error: null, status: 'in_progress' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id, type: 'mcp_tool_call', server, tool, arguments: { question: 'docs' }, result: { content: [{ type: 'text', text }], structured_content: null }, error: null, status: 'completed' } }));
+}
+function answer(text) {
+  const id = 'item_' + (codexItemId++);
+  console.log(JSON.stringify({ type: 'item.completed', item: { id, type: 'agent_message', text: '[[' + text + ']]' } }));
+}
+function guideAnswer(text, server = 'straddle-docs') { docs('guides/payments/statuses', text, server); answer(text); }
+function finish() { console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 20 } })); }
+`;
+
 // A straddle-build/skills checkout: the local --bundle most tests use, and the content of the fixture plugin releases.
 export const SKILLS_SOURCE = process.env.STRADDLE_SKILLS_SOURCE ?? join(ROOT, '.straddle-skills');
 if (!existsSync(join(SKILLS_SOURCE, 'plugin.json'))) {
