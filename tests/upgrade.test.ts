@@ -648,6 +648,8 @@ describe('gap classification: required changes vs product-relevant optional feat
         assert.match(pollingGap.summary, /charge, payout, or paykey endpoints/);
         assert.match(pollingGap.summary, /Polling Endpoint/);
         assert.match(pollingGap.action, /`straddle-wizard add webhooks`/);
+        assert.match(pollingGap.action, /Polling Endpoint/);
+        assert.ok(pollingGap.action.replace('straddle-wizard add', 'npx @straddlecom/wizard@latest add').length <= 220, pollingGap.action);
 
         const addSlugs = report.optionalFeatures
           .map((f) => f.addCapability)

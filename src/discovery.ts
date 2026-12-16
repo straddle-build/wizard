@@ -628,12 +628,16 @@ const STRADDLE_POLLING_ENDPOINT = new RegExp([
 ].join('|'), 'i');
 
 const STRADDLE_STATUS_POLLER = new RegExp([
-  String.raw`\bpoll(?:ing)?(?:Straddle(?!Event)|Charge|Payout|Paykey|Payment|Status)[A-Za-z0-9_]*\b`,
-  String.raw`\bpoll_(?:straddle(?!_event)|charge|payout|paykey|payment|status)[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll(?:ing)?(?:Straddle)?(?:Charge|Payout|Paykey|Payment|Status)[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll_(?:straddle_)?(?:charge|payout|paykey|payment|status)[A-Za-z0-9_]*\b`,
 ].join('|'), 'i');
 
 const STRADDLE_SCHEDULED_STATUS_CHECK = /\b(?:setInterval|cron|schedule|while\s*\(?\s*true|time\.sleep|asyncio\.sleep)\b/i;
-const STRADDLE_STATUS_GET = /\.(?:charges|payouts|paykeys)\.(?:get|retrieve|list)\b|\/v1\/(?:charges|payouts|paykeys)\//i;
+// A single resource read: an SDK get/list, or a /v1/<resource>/<id> path (including "/v1/charges/" + id) that is not a write action.
+const STRADDLE_STATUS_GET = new RegExp([
+  String.raw`\.(?:charges|payouts|paykeys)\.(?:get|retrieve|list)\b`,
+  String.raw`\/v1\/(?:charges|payouts|paykeys)\/(?![^\n;]*\/(?:refund|resubmit|unblock|cancel|hold|release|authorization_proof)\b)(?:[^'"\s\x60?]|['"\x60]\s*\+)`,
+].join('|'), 'i');
 
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
 interface StraddleSourceScan {
@@ -692,10 +696,11 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
           if (pattern.test(live)) straddle.capabilities.add(capability);
         }
         if (STRADDLE_WEBHOOK_PATTERN.test(live)) straddle.notifications.add('webhook');
-        if (STRADDLE_POLLING_ENDPOINT.test(live)) straddle.notifications.add('polling_endpoint');
-        if (STRADDLE_STATUS_POLLER.test(live) || (STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live))) {
-          straddle.notifications.add('status_polling');
-        }
+        // A Polling Endpoint consumer's own timer loop is not status polling, so only an explicit poller counts there.
+        const endpoint = STRADDLE_POLLING_ENDPOINT.test(live);
+        if (endpoint) straddle.notifications.add('polling_endpoint');
+        const timedRead = !endpoint && STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live);
+        if (timedRead || STRADDLE_STATUS_POLLER.test(live)) straddle.notifications.add('status_polling');
       }
     } catch { if (hasPlaid) plaid.complete = false; } finally {
       closeSync(file.fd);

@@ -1328,17 +1328,34 @@ test('distinguishes Straddle event consumers from resource status loops and one-
     ['fetch(url + "?starting_position=earliest")', ['polling_endpoint']],
     ['setInterval(() => client.charges.get(id), 5000)', ['status_polling']],
     ['setInterval(() => fetch(`/v1/charges/${id}`), 5000)', ['status_polling']],
+    ['setInterval(() => fetch("/v1/charges/chg_123"), 5000)', ['status_polling']],
+    ['setInterval(() => fetch("/v1/charges/" + id), 5000)', ['status_polling']],
     ['cron.schedule("0 0 * * *", () => fetch("/v1/charges", { method: "POST" }))', []],
+    ['cron.schedule("0 0 * * *", () => fetch("/v1/charges/", { method: "POST" }))', []],
+    ['setInterval(() => fetch(`/v1/charges/${id}/resubmit`, { method: "POST" }), 5000)', []],
+    ['setInterval(() => fetch(`/v1/charges/${id}/refund`, { method: "POST" }), 5000)', []],
     ['poll_paykey_status()', ['status_polling']],
+    ['poll_straddle_status()', ['status_polling']],
+    ['pollStraddleCharge(id)', ['status_polling']],
     ['pollCharge(id)', ['status_polling']],
     ['client.charges.get(id)', []],
-    ['client.events.poll(); schedule(() => client.paykeys.retrieve(id))', ['polling_endpoint', 'status_polling']],
+    ['pollStraddleNotifications(process.env.STRADDLE_POLLING_URL)', ['polling_endpoint']],
+    ['pollStraddlePollingEndpoint(process.env.STRADDLE_POLLING_URL)', ['polling_endpoint']],
+    ['setInterval(() => client.events.poll(), 5000); const charge = await client.charges.get(id)', ['polling_endpoint']],
+    ['client.events.poll(); pollCharge(id)', ['polling_endpoint', 'status_polling']],
   ];
   for (const [code, expected] of cases) {
     const repo = tempDir('straddle-notifications');
     writeFiles(repo, { 'app.ts': `const client = new Straddle();\n${code}` });
     assert.deepEqual(discover(repo, []).straddleUsage?.notifications, expected, code);
   }
+
+  const mixed = tempDir('straddle-notifications-mixed');
+  writeFiles(mixed, {
+    'consumer.ts': 'const client = new Straddle();\nsetInterval(() => client.events.poll(), 5000); await client.charges.get(id);',
+    'status.ts': 'const client = new Straddle();\nschedule(() => client.paykeys.retrieve(id));',
+  });
+  assert.deepEqual(discover(mixed, []).straddleUsage?.notifications, ['polling_endpoint', 'status_polling']);
 });
 
 test('recognizes a standalone polling consumer without an API key or Straddle SDK', () => {

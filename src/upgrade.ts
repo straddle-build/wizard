@@ -1432,7 +1432,7 @@ function buildRequiredChanges(ctx: {
       severity: hasWebhooks ? 'recommended' : 'required',
       title: 'Replace status polling with signed webhooks',
       summary: 'Polling charge, payout, or paykey endpoints for routine status updates is deprecated. Use signed webhooks or, if you cannot expose a public URL, a Polling Endpoint.',
-      action: `Run \`${ctx.addCommand} webhooks\` to consume signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and remove status polling loops.`,
+      action: `Run \`${ctx.addCommand} webhooks\` for signed webhooks, or configure a Polling Endpoint, then remove status polling loops.`,
       source: bundleMeta ? 'bundle' : sources.changelog.source,
       url: STRADDLE_CHANGELOG_PAGE_URL,
     });
