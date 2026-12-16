@@ -56,6 +56,7 @@ function fixture(t: TestContext, session: NodeJS.ProcessEnv = { CLAUDE_CODE_SESS
   const key = createHash('sha256').update(realpathSync(repo)).digest('hex').slice(0, 32);
   const file = join(dir, `${key}.json`);
   const env = { STRADDLE_WIZARD_STATE_DIR: state, ...session };
+  const paneErr = new PassThrough();
   async function call(args: string[], payload?: unknown, override: NodeJS.ProcessEnv = {}, codexPid: number | null = process.pid) {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -75,12 +76,12 @@ function fixture(t: TestContext, session: NodeJS.ProcessEnv = { CLAUDE_CODE_SESS
     return result.json.runId as string;
   }
   function attach(runId: string, exclude?: string[], wizardPid?: number) {
-    const pane = attachCompanionRun(runId, { env, exclude, wizardPid });
+    const pane = attachCompanionRun(runId, { env, exclude, wizardPid, stderr: paneErr });
     assert.ok(pane.ok, pane.ok ? '' : pane.reason);
     closePane = pane.close;
     return pane.host;
   }
-  return { root, repo, state, dir, file, env, open, call, attach };
+  return { root, repo, state, dir, file, env, open, call, attach, paneErr };
 }
 
 test('a manual attachment claims the pending run once, including through a canonical repo alias', async t => {
@@ -190,8 +191,31 @@ test('the CLI finds the Codex ancestor through a shell with a closing parenthesi
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
+test('the CLI refuses a Codex thread without a Codex ancestor', { skip: process.platform === 'win32' || 'CODEX_THREAD_ID' in process.env }, t => {
+  const { env, repo, state } = fixture(t, codex);
+  const result = spawnSync(process.execPath, [CLI, 'companion', 'open', '--no-launch'],
+    { cwd: repo, env, encoding: 'utf8', input: JSON.stringify({ question }) });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /outside the sandbox/);
+  assert.equal(existsSync(state), false);
+});
+
+test('Codex Companion refuses native Windows with a platform message', async t => {
+  const { env, repo, state } = fixture(t, codex);
+  const stderr = new PassThrough();
+  const code = await runCompanionAgentCommand(['open', '--no-launch'], {
+    env, cwd: repo, stdin: Readable.from([JSON.stringify({ question })]), stdout: new PassThrough(), stderr,
+    platform: 'win32', resolveCodexPid: () => process.pid,
+  });
+  assert.equal(code, 1);
+  const error = stderr.read().toString();
+  assert.match(error, /not available on native Windows\. Answer in chat\./);
+  assert.doesNotMatch(error, /sandbox/);
+  assert.equal(existsSync(state), false);
+});
+
 test('Codex queues only fixed notices after saving the answer, disconnect and decline', { skip: process.platform === 'win32' }, async t => {
-  const { env, root, repo, file, open, call, attach } = fixture(t, codex);
+  const { env, root, repo, file, open, call, attach, paneErr } = fixture(t, codex);
   const bin = join(root, 'bin');
   const log = join(root, 'calls');
   const local = join(repo, 'node_modules', '.bin');
@@ -205,7 +229,7 @@ test('Codex queues only fixed notices after saving the answer, disconnect and de
     const run = JSON.parse(fs.readFileSync(${JSON.stringify(file)}, 'utf8'));
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([run.connection, run.pendingSelection, ...process.argv.slice(2)]) + '\\n');
   `, { mode: 0o700 });
-  Object.assign(env, { PATH: [repo, local, bin].join(':'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  Object.assign(env, { PATH: [repo, local, bin].join(':') });
   const id = await open();
   const host = attach(id);
   assert.equal((await call(['sync', id, '1'], { question })).json.revision, 2);
@@ -213,7 +237,10 @@ test('Codex queues only fixed notices after saving the answer, disconnect and de
   assert.equal(host.refresh().notice, null);
   host.disconnect('Do not queue this text');
   const next = await open();
-  assert.equal(declineCompanionRun(next, env), true);
+  const declineErr = new PassThrough();
+  assert.equal(declineCompanionRun(next, env, declineErr), true);
+  assert.equal(paneErr.read(), null);
+  assert.equal(declineErr.read(), null);
   const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(calls.map(row => row.slice(0, -1)), [
     ['connected', 'plaid', 'queue', '--thread', 'test-thread-1', '--message'],
@@ -221,7 +248,8 @@ test('Codex queues only fixed notices after saving the answer, disconnect and de
     ['declined', null, 'queue', '--thread', 'test-thread-1', '--message'],
   ]);
   const [selection, disconnected, declined] = calls.map(row => row.at(-1));
-  assert.ok(selection.includes(`straddle wizard companion check ${id} 2 --json`));
+  assert.ok(selection.includes(`With the Wizard command that opened Companion, run companion check ${id} 2 --json`));
+  assert.doesNotMatch(selection, /straddle-wizard/);
   assert.match(selection, /before editing straddle-integration-plan\.md.*does not approve the plan or any Sandbox write/i);
   assert.match(disconnected, new RegExp(`disconnected.*${id}`));
   assert.match(declined, new RegExp(`declined.*${next}`));
@@ -230,7 +258,7 @@ test('Codex queues only fixed notices after saving the answer, disconnect and de
 });
 
 test('a failed queue leaves a checkable answer and tells the developer how to continue', { skip: process.platform === 'win32' }, async t => {
-  const { root, env, open, attach, call } = fixture(t, codex);
+  const { root, env, file, open, attach, call, paneErr } = fixture(t, codex);
   writeFileSync(join(root, 'codex'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   Object.assign(env, { PATH: root });
   const id = await open();
@@ -242,6 +270,12 @@ test('a failed queue leaves a checkable answer and tells the developer how to co
   await runCompanionWorkbench(host, { plain: true, input: Readable.from(['q\n']), output });
   assert.match(output.read().toString().replace(/\s+/g, ' '), /Sent: Plaid Link\. Could not wake Codex.*check Companion or answer in chat/i);
   assert.equal((await call(['receive', id, '--once'])).json.disconnectedBy, 'wizard');
+  assert.match(paneErr.read().toString(), /Could not wake Codex automatically\. Tell Codex to check Companion or answer in chat\./);
+  const next = await open();
+  const declineErr = new PassThrough();
+  assert.equal(declineCompanionRun(next, env, declineErr), true);
+  assert.match(declineErr.read().toString(), /Could not wake Codex automatically/);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).connection, 'declined');
 });
 
 test('Codex rejects late answers after a plan edit or chat correction even without a queue binary', async t => {

@@ -144,7 +144,6 @@ function codexAncestor(): number | null {
         }
       } catch { return null; }
     } else {
-      if (process.platform === 'win32') return null;
       const ps = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'ppid=', '-o', 'comm='], {
         encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
       });
@@ -158,7 +157,7 @@ function codexAncestor(): number | null {
   return null;
 }
 
-function owner({ env, resolveCodexPid = codexAncestor }: AgentOptions, client?: string): Owner {
+function owner({ env, resolveCodexPid = codexAncestor, platform = process.platform }: AgentOptions, client?: string): Owner {
   if (client === undefined) {
     const claude = Boolean(env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_PID);
     const codex = Boolean(env.CODEX_THREAD_ID || env.CODEX_SESSION_ID);
@@ -175,6 +174,7 @@ function owner({ env, resolveCodexPid = codexAncestor }: AgentOptions, client?: 
     requireValid(thread === undefined || session === undefined || thread === session, 'Codex thread and session IDs do not match.');
     const sessionId = thread ?? session;
     requireValid(sessionId && SESSION_ID.test(sessionId), 'Run Companion from a live Codex session.');
+    requireValid(platform !== 'win32', 'Codex Companion is not available on native Windows. Answer in chat.');
     const agentPid = resolveCodexPid();
     requireValid(validPid(agentPid) && alive(agentPid),
       'Run Companion from a live Codex session outside the sandbox. Approve access when Codex prompts.');
@@ -359,11 +359,13 @@ export function resolveCompanionRunForPane(opts: { runId?: string; repo?: string
   } catch (error) { return { kind: 'none', reason: reason(error) }; }
 }
 
+const CODEX_WAKE_FAILED = `Could not wake Codex automatically. ${COMPANION_CAPABILITY.codex.fallback}`;
+
 function wakeCodex(run: Run, env: NodeJS.ProcessEnv): boolean {
   if (run.client !== 'codex') return true;
   const { runId, sessionId, revision, repoPath: cwd } = run;
   const notice = run.connection === 'connected'
-    ? `Run ${wizardCommandPrefix({ env })} companion check ${runId} ${revision} --json before editing ${INTEGRATION_PLAN}. `
+    ? `With the Wizard command that opened Companion, run companion check ${runId} ${revision} --json before editing ${INTEGRATION_PLAN}. `
     + 'Use only a valid selection. Selecting an option does not approve the plan or any Sandbox write.'
     : `Companion ${run.connection === 'declined' ? 'was declined' : 'disconnected'} for ${runId}. `
     + `Keep confirmed decisions in ${INTEGRATION_PLAN} and continue the current open question in chat without reopening Companion.`;
@@ -375,7 +377,7 @@ function wakeCodex(run: Run, env: NodeJS.ProcessEnv): boolean {
   }).status === 0;
 }
 
-export function declineCompanionRun(runId: string, env: NodeJS.ProcessEnv): boolean {
+export function declineCompanionRun(runId: string, env: NodeJS.ProcessEnv, stderr: NodeJS.WritableStream = process.stderr): boolean {
   try {
     const path = locate(runId, env);
     const declined = locked(path, () => {
@@ -384,7 +386,7 @@ export function declineCompanionRun(runId: string, env: NodeJS.ProcessEnv): bool
       return saveRun(path, { ...run, connection: 'declined' });
     });
     if (!declined) return false;
-    wakeCodex(declined, env);
+    if (!wakeCodex(declined, env)) stderr.write(`${CODEX_WAKE_FAILED}\n`);
     return true;
   } catch { return false; }
 }
@@ -466,7 +468,14 @@ function observe(files: string[], changed: () => void, reconcile: () => void): (
   return () => { clearInterval(interval); for (const watcher of watchers) watcher.close(); };
 }
 
-function createCompanionHost(path: string, initial: Run, exclude: readonly string[], env: NodeJS.ProcessEnv): CompanionWorkbenchHost {
+interface PaneOptions {
+  env: NodeJS.ProcessEnv;
+  exclude?: readonly string[];
+  wizardPid?: number;
+  stderr?: NodeJS.WritableStream;
+}
+
+function createCompanionHost(path: string, initial: Run, { env, exclude = [], stderr = process.stderr }: PaneOptions): CompanionWorkbenchHost {
   let view = snapshot(initial, exclude);
   const listeners = new Set<(snapshot: CompanionViewSnapshot) => void>();
   let stop: (() => void) | undefined;
@@ -515,15 +524,16 @@ function createCompanionHost(path: string, initial: Run, exclude: readonly strin
       } catch (error) { result = reason(error); }
       if (typeof result === 'string') return { accepted: false, reason: result, snapshot: refresh() };
       if (!wakeCodex(result, env)) {
-        const notice = `Could not wake Codex automatically. ${COMPANION_CAPABILITY.codex.fallback}`;
         try {
           locked(path, () => {
             const run = readRun(path, initial.runId);
-            if (run.revision === renderedRevision && run.pendingSelection === optionId) saveRun(path, { ...run, notice });
+            if (run.revision === renderedRevision && run.pendingSelection === optionId) saveRun(path, { ...run, notice: CODEX_WAKE_FAILED });
           });
         } catch {
           const current = refresh();
-          if (current.revision === renderedRevision && current.pendingSelection?.optionId === optionId) publish({ ...current, notice });
+          if (current.revision === renderedRevision && current.pendingSelection?.optionId === optionId) {
+            publish({ ...current, notice: CODEX_WAKE_FAILED });
+          }
           return { accepted: true, revision: renderedRevision, optionId };
         }
       }
@@ -540,7 +550,7 @@ function createCompanionHost(path: string, initial: Run, exclude: readonly strin
             return saveRun(path, disconnected(run, 'wizard', message ? prose(message) : undefined));
           }
         });
-        if (ended) wakeCodex(ended, env);
+        if (ended && !wakeCodex(ended, env)) stderr.write(`${CODEX_WAKE_FAILED}\n`);
       } catch (error) {
         if (refresh().connection === 'connected') throw error;
         return;
@@ -550,7 +560,7 @@ function createCompanionHost(path: string, initial: Run, exclude: readonly strin
   };
 }
 
-export function attachCompanionRun(runId: string, opts: { env: NodeJS.ProcessEnv; exclude?: readonly string[]; wizardPid?: number }):
+export function attachCompanionRun(runId: string, opts: PaneOptions):
   | { ok: true; host: CompanionWorkbenchHost; close: () => void }
   | { ok: false; reason: string } {
   try {
@@ -561,7 +571,7 @@ export function attachCompanionRun(runId: string, opts: { env: NodeJS.ProcessEnv
       const wizardPid = opts.wizardPid ?? process.pid;
       requireValid(validPid(wizardPid) && alive(wizardPid), 'Wizard is not running.');
       const attached: Run = { ...run, wizardPid, connection: 'connected' };
-      const host = createCompanionHost(path, attached, opts.exclude ?? [], opts.env);
+      const host = createCompanionHost(path, attached, opts);
       saveRun(path, attached);
       return host;
     });
@@ -648,6 +658,7 @@ interface AgentOptions {
   stderr?: NodeJS.WritableStream;
   cliEntrypoint?: string;
   resolveCodexPid?: () => number | null;
+  platform?: NodeJS.Platform;
 }
 
 function argumentsFor(args: readonly string[]) {

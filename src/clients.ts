@@ -46,7 +46,7 @@ export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
     fallback: 'Use a background Bash receiver or answer in chat.',
   },
   codex: {
-    support: 'verified', wake: 'codex queue wakes the owning thread. Companion needs access outside the sandbox.',
+    support: 'verified', wake: 'codex queue wakes the owning thread on macOS and Linux, not native Windows. Companion needs access outside the sandbox.',
     fallback: 'Tell Codex to check Companion or answer in chat.',
   },
   opencode: {
