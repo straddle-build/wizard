@@ -1,8 +1,8 @@
-import { runAsk, type AskOptions } from './ask.ts';
+import { askPermissionNotice, runAsk, type AskOptions } from './ask.ts';
+import { HEADLESS_ASK_CLIENTS } from './clients.ts';
 import { labels, names, type Field } from './integration-draft.ts';
 import type { JourneyOptions } from './journey.ts';
 import { CHOICE_VALUES, type Choices } from './receipt.ts';
-
 export const ASKABLE_CHOICE_FIELDS = ['products', 'integrationType', 'sdk', 'notificationPath'] as const;
 type ChoiceField = typeof ASKABLE_CHOICE_FIELDS[number];
 export type InlineOptions = Pick<JourneyOptions, 'env' | 'bundlePath' | 'client'>;
@@ -15,6 +15,18 @@ export function askableChoice(field: Field): field is ChoiceField {
 export function optionNames(field: ChoiceField): string[] {
   const options: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
   return options.map(value => names[value]);
+}
+
+export function stripAskPreamble(answer: string): string {
+  let body = answer.replace(/^Asking [^\n]+ \.\.\.\n/, '');
+  for (const client of HEADLESS_ASK_CLIENTS) {
+    const notice = `${askPermissionNotice(client)}\n`;
+    if (body.startsWith(notice)) {
+      body = body.slice(notice.length);
+      break;
+    }
+  }
+  return body.replace(/^Checking sources \.\.\.\n/, '');
 }
 
 export async function inlineAnswer(
@@ -55,7 +67,7 @@ export async function askAboutChoice(
     if (!result) return;
     answer = result.text;
     if (result.answered && question.length <= 1024) {
-      const body = answer.replace(/^Asking [^\n]+ \.\.\.\n(?:Checking sources \.\.\.\n)?/, '');
+      const body = stripAskPreamble(answer);
       history.push(`Q: ${question}\nA: ${body.slice(0, 4096)}`);
       if (history.length > 2) history.shift();
     }

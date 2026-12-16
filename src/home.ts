@@ -5,11 +5,11 @@ import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
   type AgentReadiness, type AgentResolution,
 } from './agent-choice.ts';
-import { askHandoffLines } from './ask.ts';
+import { askDocLinks, askHandoffLines, askPermissionNotice } from './ask.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
-import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
+import { ASK_NOTICE, stripAskPreamble, type inlineAnswer } from './choice-ask.ts';
 import {
-  CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS,
+  CLIENT_LABEL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
   clientSetupCatalog, type AskClientName, type ClientName, type McpClientName,
 } from './clients.ts';
 import { wizardCmd, wizardCommandTokens } from './command.ts';
@@ -79,7 +79,6 @@ const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
   remove: PLUGIN_INSTALL_CLIENTS,
   'mcp.add': MCP_CLIENT_NAMES,
   'mcp.remove': MCP_CLIENT_NAMES,
-  review: REVIEW_CLIENTS,
 };
 type Catalog = ReturnType<typeof buildAgentContext>;
 const warning = 'Remove the credential or payment ID before asking.';
@@ -207,7 +206,14 @@ async function browseAgentSetup(show: Show, env: NodeJS.ProcessEnv, readiness: r
   }
 }
 
-async function conversation(opts: HomeOptions, question: string) {
+interface HomeAskContext {
+  resolveAsk: () => AgentResolution;
+  waitForReady: () => Promise<boolean>;
+  remember: (name: ClientName) => Promise<void>;
+  browseSetup: (show: Show) => Promise<void>;
+}
+
+async function conversation(opts: HomeOptions, question: string, askCtx: HomeAskContext) {
   const show: Show = view => opts.show({ ...view, detour: true });
   if (!question) question = await input(show, 'Ask about public docs') ?? '';
   let client: AskClientName | undefined;
@@ -217,31 +223,73 @@ async function conversation(opts: HomeOptions, question: string) {
       question = await input(show, warning, ['Nothing was sent. Enter a new question without private details.']) ?? '';
       continue;
     }
-    const pick = client ?? await choose<AskClientName | 'handoff'>(show, 'Choose an agent', [
-      ...HEADLESS_ASK_CLIENTS.map(value => ({
-        value,
-        label: CLIENT_LABEL[value],
-        hint: 'Restricted headless session · Public Docs MCP only, no shell, file, or account access',
-      })),
-      {
-        value: 'handoff',
-        label: 'Open in your agent',
-        hint: 'Codex, Cursor, or another agent · Copy the straddle-ask message with no automatic send',
-      },
-    ], [ASK_NOTICE, question]);
-    if (!pick) return question;
-    if (pick === 'handoff') {
-      await show({ kind: 'info', title: 'Open in your agent', lines: askHandoffLines(question, opts.env.STRADDLE_API_KEY) });
-      return question;
+    if (!client) {
+      let resolved = askCtx.resolveAsk();
+      if (resolved.kind === 'pending') {
+        if (!await askCtx.waitForReady()) return question;
+        resolved = askCtx.resolveAsk();
+      }
+      if (resolved.kind === 'pending') return question;
+      if (resolved.kind === 'active') {
+        client = resolved.name as AskClientName;
+      } else if (resolved.kind === 'choose') {
+        const lines = resolved.blocked
+          ? [`${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`, 'Your question was not sent to another agent.', ASK_NOTICE, question]
+          : ['Wizard will remember your choice for future launches.', ASK_NOTICE, question];
+        const pick = await choose<AskClientName | 'handoff'>(
+          show,
+          resolved.blocked ? 'Choose an agent for Ask' : 'Choose your coding agent',
+          [
+            ...resolved.options.map(value => ({
+              value: value as AskClientName,
+              label: CLIENT_LABEL[value],
+              hint: askPermissionNotice(value as AskClientName),
+            })),
+            {
+              value: 'handoff',
+              label: 'Open in your agent',
+              hint: 'Copy the straddle-ask message with no automatic send',
+            },
+          ],
+          lines,
+        );
+        if (!pick) return question;
+        if (pick === 'handoff') {
+          await show({ kind: 'info', title: 'Open in your agent', lines: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name) });
+          return question;
+        }
+        if (!resolved.blocked) await askCtx.remember(pick);
+        client = pick;
+      } else {
+        const docs = askDocLinks(question, opts.env.STRADDLE_API_KEY);
+        const lines = resolved.blocked
+          ? [`${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`, 'Your question was not sent to another agent.', question, 'Relevant documentation:', ...docs]
+          : ['No coding agent is signed in to answer in Wizard.', question, 'Relevant documentation:', ...docs];
+        const next = await choose<'back' | 'handoff' | 'setup'>(
+          show,
+          resolved.blocked ? `${CLIENT_LABEL[resolved.blocked.name]} isn’t ready for Ask` : 'No agent ready for Ask',
+          [
+            { value: 'back', label: 'Return to Home', hint: 'Keep your question and continue browsing' },
+            { value: 'handoff', label: 'Open in your agent', hint: 'Copy the straddle-ask message with no automatic send' },
+            { value: 'setup', label: 'Install or configure an agent', hint: 'Read-only setup instructions. Nothing will be installed or changed.' },
+          ],
+          lines,
+        );
+        if (next === 'handoff') {
+          await show({ kind: 'info', title: 'Open in your agent', lines: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name) });
+        } else if (next === 'setup') {
+          await askCtx.browseSetup(show);
+        }
+        return question;
+      }
     }
-    client = pick;
     const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
     if (!answer) return question;
     if (!answer.answered) {
       await show({ kind: 'info', title: 'Ask about public docs', lines: answer.text.split('\n') });
       return question;
     }
-    history = `${history}\nQuestion: ${question}\nAnswer: ${answer.text}`.slice(-8192);
+    history = `${history}\nQuestion: ${question}\nAnswer: ${stripAskPreamble(answer.text)}`.slice(-8192);
     question = await input(show, 'Ask a follow-up or press Enter to return', answer.text.split('\n')) ?? '';
   }
   return '';
@@ -284,7 +332,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
       ...items,
       {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
-        hint: `${ask}\nRequires: Claude Code for a restricted session, or an agent with the Straddle plugin for a handoff.\nEffects: Search public docs or show a message to copy.\nApproval: Choose an agent and confirm any download.`
+        hint: `${ask}\nRequires: Claude Code or Codex for an answer in Wizard, or another agent for a handoff.\nEffects: Search public docs or show a message to copy.\nApproval: Uses your selected agent and asks before any download.`
       },
       ...(webhook ? [{ value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },
@@ -494,7 +542,15 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       args = id === 'audit.area' ? ['audit', target] : target === 'list' || target === 'run' ? ['skill', 'run', target] : ['skill', target];
     }
     if (id === 'ask') {
-      home.draft = await conversation(opts, home.draft);
+      home.draft = await conversation(opts, home.draft, {
+        resolveAsk: () => resolveAgent({ task: 'ask', launcher, saved, readiness }),
+        waitForReady: async () => Boolean(readiness !== null ? readiness : opts.wait ? await opts.wait('Checking coding agents…', detection) : await detection),
+        remember,
+        browseSetup: async targetShow => {
+          await browseAgentSetup(targetShow, opts.env, readiness);
+          startDetection();
+        },
+      });
       continue;
     }
     if (id === 'review') {
