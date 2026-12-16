@@ -133,6 +133,25 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });
 
+test('holding Return in Ghostty cannot approve the next screen before keyup', rich, async t => {
+  const { input, output, terminal: ui, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Continue?', items: [{ label: 'Back' }, { label: 'Continue' }],
+  });
+  input.write('\x1b[1;129:1B');
+  input.write('\x1b[1;129:3B');
+  input.write('\x1b[13;129u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+  ui.show({
+    kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
+  }, action => actions.push(action));
+  while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+  input.write('\x1b[13;129u');
+  input.write('\x1b[13;129u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+  input.write('\x1b[13;129:3u\x1b[13;129u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
+});
+
 test('only a fresh Enter on the new screen can approve the next action', rich, async t => {
   const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
     kind: 'menu', title: 'Continue?', items: [{ label: 'Continue' }],
@@ -145,13 +164,18 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   app.press('shift+enter');
   assert.equal(actions.length, 0);
   input.write('\r');
+  input.write('\x1b[13;129u');
   input.write('\r');
   ui.show({
     kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0,
     items: [{ label: 'Start' }, { label: 'Stop' }],
   }, action => actions.push(action));
   input.write('\r');
+  input.write('\x1b[13;129u');
   while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+  input.write('\x1b[13;129:2u');
+  input.write('\x1b[13;129:3u');
+  input.write('\n');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
   input.write('\x1b[B');
   input.write('\r');
@@ -161,6 +185,22 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   assert.equal(output.listenerCount('resize'), 0);
   assert.equal(input.isRaw, false);
   assert.equal(input.isPaused(), true);
+});
+
+test('only a fresh Enter reviews a masked key, preserving pasted bytes that look like Enter', rich, async t => {
+  const { input, actions, written } = await terminal(t, { kind: 'secret', title: 'Sandbox key' });
+  input.write('\x1b[20');
+  input.write('0~fixture');
+  input.write('\x1b[13;129u');
+  input.write('\x1b[201~');
+  input.write('\n');
+  input.write('\x1b[13;130u');
+  input.write('\x1b[13;129:2u');
+  input.write('\x1b[13;129:3u');
+  assert.deepEqual(actions, []);
+  assert.doesNotMatch(written(), /fixture/);
+  input.write('\x1b[13;193:1u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'fixture\x1b[13;129u' }]);
 });
 
 test('a masked Sandbox paste never becomes a search and Ctrl+C returns the terminal before interrupting', rich, async t => {
@@ -199,6 +239,42 @@ async function homeTerminal(t: TestContext) {
   });
   return terminal(t, home);
 }
+
+test('a split Return release lets the next Ghostty tap open the focused task', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  input.write('\x1b[1;193:3A');
+  input.write('\x1b[13;193u');
+  assert.match(screen(), /> Build an integration/);
+  input.write('\x1b[13;193:');
+  input.write('3u');
+  input.write('\x1b[13;193u\x1b[13;193:3u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('terminals without keyup reports can still tap Enter twice with Num Lock on', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  input.write('\x1b[13;129u');
+  assert.match(screen(), /> Build an integration/);
+  input.write('\x1b[13;129u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+test('Ghostty Enter with Num Lock submits the Home question', rich, async t => {
+  const { input, actions } = await homeTerminal(t);
+  input.write('what are charges?');
+  input.write('\x1b[13;129u');
+  input.write('\x1b[13;129:3u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
+});
+
+test('Ghostty Enter with Caps Lock opens the highlighted Home task even across reads', rich, async t => {
+  const { input, screen, actions } = await homeTerminal(t);
+  input.write('\x1b[B');
+  assert.match(screen(), /> Build an integration/);
+  input.write('\x1b[13;6');
+  input.write('5u\x1b[13;65:3u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
 
 test('Home focuses the question first, keeps all groups visible and preserves the selection across resize', rich, async t => {
   const { app, actions, screen, resize, written } = await homeTerminal(t);

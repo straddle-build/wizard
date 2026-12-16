@@ -6,6 +6,7 @@ import type {
 } from './companion-view.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, wrap } from './tui.ts';
+import { runTui } from './tui-app.ts';
 import { Prompter } from './ui.ts';
 
 const title = 'Straddle Wizard · Companion';
@@ -21,7 +22,7 @@ const fresh = (key: Key) => key.event === 'press' && key.alone && !key.ctrl && !
 
 function display({ input = process.stdin, output = process.stdout, plain, noColor }: CompanionUiOptions) {
   if (new Prompter(input, output, plain).display !== 'tui') return;
-  return { input, output, heldKeys: true, colors: noColor || process.env.NO_COLOR ? 'none' as const : undefined };
+  return { input, output, colors: noColor || process.env.NO_COLOR ? 'none' as const : undefined };
 }
 
 async function* commands({ input = process.stdin, output = process.stdout }: CompanionUiOptions, onEdit?: (line: string) => void) {
@@ -71,8 +72,9 @@ export async function runCompanionDisclosure(
   let answer: 'allow' | 'decline' = 'decline';
   let choice = 0;
   let more = false;
+  let chosen = false;
   let scroll: (key: Key) => boolean;
-  const app = runApp({
+  const app = runTui(runApp, {
     ...terminal,
     view(frame) {
       paint(frame, frame.rect, base);
@@ -94,13 +96,17 @@ export async function runCompanionDisclosure(
     },
     keys(key, frame) {
       if (key.ctrl && key.base === 'c' || key.name === 'escape') app.stop();
-      else if (tooSmall(frame.rect) || !fresh(key)) return true;
+      else if (chosen || tooSmall(frame.rect) || !fresh(key)) return true;
       else if (more || key.name === 'pageup' || key.name === 'home') scroll(key);
       else if (key.name === 'up' || key.name === 'left') choice = 1;
       else if (key.name === 'down' || key.name === 'right') choice = 2;
       else if (key.text === '1' || key.text === '2' || (key.name === 'enter' && choice)) {
-        answer = (key.name === 'enter' ? choice : Number(key.text)) === 1 ? 'allow' : 'decline';
-        app.stop();
+        const picked = (key.name === 'enter' ? choice : Number(key.text)) === 1 ? 'allow' : 'decline';
+        chosen = true;
+        app.afterReturn(() => {
+          answer = picked;
+          app.stop();
+        });
       }
       return true;
     },
@@ -295,7 +301,7 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     rendered = option && { revision, optionId: option.id };
   }
 
-  const app = runApp({
+  const app = runTui(runApp, {
     ...terminal, view,
     keys(key, frame) {
       receive();

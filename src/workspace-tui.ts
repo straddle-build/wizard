@@ -2,6 +2,7 @@ import {
   align, defaultTheme, Input, inset, Listbox, paint, runApp, ScrollArea, split, text, truncate, widthOf, wrap,
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
+import { runTui } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
 import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
@@ -107,8 +108,8 @@ export class Terminal implements Screen {
   // tui offers a key release to no handler and stops on a Ctrl+C one, even when the press only closed a detour.
   // Awaiting the end keeps tui from exiting the process, and the page continues in a new app.
   private run(): ReturnType<typeof runApp> {
-    const app = runApp({
-      input: this.stdin, output: this.stdout, heldKeys: true,
+    const app = runTui(runApp, {
+      input: this.stdin, output: this.stdout,
       view: frame => this.view(frame), keys: (key, frame) => this.key(key, frame),
       colors: process.env.NO_COLOR ? 'none' : undefined, mouse: { motion: false }, theme,
     });
