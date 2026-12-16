@@ -152,7 +152,7 @@ test('a plain batch wrapper is installed but needs setup for Auto, and its probe
   writeFileSync(join(dir, 'pi.cjs'), `console.log(process.argv[2] === '--version' ? 'pi 1.2.3' : 'model-a')`);
   writeFileSync(join(dir, 'pi.cmd'), `@"${process.execPath}" "%~dp0pi.cjs" %*\r\n`);
   const env = { PATH: dir, SystemRoot: process.env.SystemRoot };
-  assert.equal(inspectClient('pi', env).version, '1.2.3');
+  assert.equal((await inspectClient('pi', env)).version, '1.2.3');
   const pi = (await detectPickerAgents(env, repo)).agents.find(a => a.name === 'pi')!;
   assert.equal(pi.version, '1.2.3');
   assert.equal(pi.status, 'needs-setup');

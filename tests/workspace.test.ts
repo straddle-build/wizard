@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
@@ -65,7 +66,7 @@ test('CLI credentials cannot be saved inside the project or to an override', () 
   assert.equal(cliStore(process.cwd(), { STRADDLE_CONFIG: 'local.toml' }).save, undefined);
 });
 
-test('numbered input isolates paste, returns on Esc and restores raw mode on Ctrl+C', (t) => {
+test('numbered input isolates paste, returns on Esc and restores raw mode on Ctrl+C', async (t) => {
   const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
   const original = Object.getOwnPropertyDescriptor(process, 'stdin')!;
   Object.defineProperty(process, 'stdin', { configurable: true, value: input });
@@ -73,12 +74,20 @@ test('numbered input isolates paste, returns on Esc and restores raw mode on Ctr
   t.after(() => { screen.release(); Object.defineProperty(process, 'stdin', original); });
   const output = t.mock.method(process.stdout, 'write', () => true);
   const actions: Action[] = [];
+  let onAction: (() => void) | undefined;
+  const nextAction = () => new Promise<void>(resolve => { onAction = resolve; });
   const page = { kind: 'menu' as const, title: 'Choose', project: '', stack: '', lines: [], index: 0, items: [{ label: 'Continue' }] };
-  const send = (action: Action) => actions.push(action);
+  const send = (action: Action) => {
+    actions.push(action);
+    onAction?.();
+    onAction = undefined;
+  };
   screen.show(page, send);
   input.emit('data', '\x1b[200~1\r\x1b[201~');
   assert.deepEqual(actions, []);
+  const escaped = nextAction();
   input.emit('data', '\x1b');
+  await escaped;
   screen.show({ ...page, keyIndex: 0 }, send);
   input.emit('data', '\x1b[200~fixture-');
   input.emit('data', 'secret\x1b[201~');
@@ -89,6 +98,39 @@ test('numbered input isolates paste, returns on Esc and restores raw mode on Ctr
   input.emit('data', '\x03');
   assert.equal(interrupted, true);
   assert.equal(input.isRaw, false);
+});
+
+test('a split paste cannot approve a new confirmation across the readiness drain', async t => {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color' };
+  t.after(() => { process.env = env; });
+  const stdin = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const screen = new Numbered({ stdin, stdout: new PassThrough() });
+  t.after(() => screen.release());
+  const actions: Action[] = [];
+  const page = { title: 'Download?', project: '', stack: '', lines: [], index: 0, items: [{ label: 'Download' }] };
+  screen.show({ ...page, kind: 'busy' }, action => actions.push(action));
+  stdin.write('\x1b[20');
+  const draining = screen.discardInput();
+  stdin.write('0~');
+  await draining;
+  screen.show({ ...page, kind: 'menu' }, action => actions.push(action));
+  stdin.write('\r');
+  stdin.write('\x1b[201~');
+  stdin.write(Buffer.from([13, 0xe2]));
+  stdin.write(Buffer.from([0x82, 0xac]));
+  assert.deepEqual(actions, []);
+  stdin.write('\x15');
+  stdin.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
+
+  const next = screen.discardInput();
+  stdin.write('\x1b');
+  await next;
+  screen.show({ ...page, kind: 'menu', items: [...page.items, { label: 'Cancel' }] }, action => actions.push(action));
+  stdin.write('2');
+  stdin.write('\r');
+  assert.deepEqual(actions.at(-1), { kind: 'choose', index: 1 });
 });
 
 test('numbered catalog search selects the original row, protects empty results and clears with /', t => {
@@ -177,4 +219,147 @@ test('Numbered report screens and section workspaces lay out Markdown tables wit
   assert.match(out, /Audit report \(straddle-audit-report\.md\)/);
   assert.match(out, /☐ Configure Sandbox credentials/);
   assert.doesNotMatch(out, /unsafe|\x1b\]0;/);
+});
+
+test('Numbered preserves multilingual UTF-8 paste split at arbitrary bytes and bracket markers without auto-submitting', async (t) => {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color' };
+  const question = 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?';
+  const payload = Buffer.concat([Buffer.from('\x1b[200~'), Buffer.from(question, 'utf8'), Buffer.from('\x1b[201~')]);
+  const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 152, rows: 24 });
+  const screen = new Numbered({ stdin: input, stdout: output });
+  let sigints = 0;
+  const onSigint = () => { sigints++; };
+  process.on('SIGINT', onSigint);
+  t.after(() => { screen.release(); process.off('SIGINT', onSigint); process.env = env; });
+  const homePage = () => ({
+    kind: 'home' as const, title: 'Straddle Wizard', project: 'No project selected', stack: '', lines: [], index: 0,
+    items: [{ label: 'Ask' }, { label: 'Build an integration' }],
+    home: { draft: '', placeholder: '', suggest: () => ({}) },
+  });
+
+  for (const chunkSize of [7, 1]) {
+    const actions: Action[] = [];
+    screen.show(homePage(), action => actions.push(action));
+    for (let i = 0; i < payload.length; i += chunkSize) {
+      input.write(payload.subarray(i, i + chunkSize));
+      if (chunkSize === 1) await sleep(1);
+    }
+    await sleep(50);
+    assert.deepEqual(actions, [], `chunkSize=${chunkSize} auto-submitted`);
+    input.write(Buffer.from('\r'));
+    assert.deepEqual(actions, [{ kind: 'input', value: question }]);
+  }
+
+  const menuActions: Action[] = [];
+  screen.show({
+    kind: 'menu', title: 'Approve?', project: '', stack: '', lines: [], index: 0,
+    items: [{ label: 'Apply' }, { label: 'Cancel' }],
+  }, action => menuActions.push(action));
+  for (const part of [Buffer.from('\x1b'), Buffer.from('[20'), Buffer.from('0~1'), Buffer.from('\r'), Buffer.from('\x03'), Buffer.from('\x1b'), Buffer.from('[201~\r')]) {
+    input.write(part);
+    await sleep(5);
+  }
+  await sleep(50);
+  assert.deepEqual(menuActions, []);
+  assert.equal(sigints, 0);
+
+  const homeActions: Action[] = [];
+  screen.show(homePage(), action => homeActions.push(action));
+  input.write(Buffer.from('\n'));
+  input.write(Buffer.from('\r'));
+  input.write(Buffer.from('2\n'));
+  assert.deepEqual(homeActions, []);
+  input.write(Buffer.from('\x7f'));
+  input.write(Buffer.from('a\x1b[200~bc\x1b'));
+  await sleep(50);
+  input.write(Buffer.from('[201~d'));
+  await sleep(20);
+  assert.deepEqual(homeActions, []);
+  input.write(Buffer.from('\r'));
+  assert.deepEqual(homeActions, [{ kind: 'input', value: 'abcd' }]);
+
+  const secretActions: Action[] = [];
+  screen.show({
+    kind: 'secret', title: 'Sandbox API key', project: '', stack: '', lines: [], index: 0, items: [],
+  }, action => secretActions.push(action));
+  input.write(Buffer.from('\x1b[200~' + 'k'.repeat(5000) + '\x1b[20'));
+  await sleep(10);
+  input.write(Buffer.from('1~\r'));
+  await sleep(20);
+  assert.deepEqual(secretActions, []);
+  input.write(Buffer.from('\r'));
+  assert.equal(secretActions.length, 1);
+  assert.equal(secretActions[0]!.kind, 'input');
+  assert.ok(secretActions[0]!.kind === 'input' && secretActions[0]!.value.length > 4096);
+
+  const eofActions: Action[] = [];
+  screen.show(homePage(), action => eofActions.push(action));
+  input.write(Buffer.from('\x04'));
+  assert.deepEqual(eofActions, [{ kind: 'back' }]);
+  screen.release();
+  assert.equal(input.isRaw, false);
+});
+
+test('Workspace preserves startup typing on initial Home while discarding typeahead before decisions and after release', async (t) => {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color' };
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  const origIn = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+  Object.defineProperty(process, 'stdin', { configurable: true, value: input });
+  const screen = new Numbered({ stdin: input, stdout: output });
+  const workspace = new Workspace(screen, 'Home');
+  t.after(() => {
+    workspace.release();
+    Object.defineProperty(process, 'stdin', origIn);
+    process.env = env;
+  });
+
+  let out = '';
+  output.on('data', chunk => { out += String(chunk); });
+  input.write(Buffer.from('How do holds work?\n'));
+  const homeDone = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
+  while (!out.includes('How do holds work?')) await sleep(10);
+  assert.doesNotMatch(out, /Choose an agent/);
+  input.write(Buffer.from('\r'));
+  await setImmediate();
+  input.write(Buffer.from('1'));
+  input.write(Buffer.from('\r'));
+  while (!out.includes('Choose an agent')) await sleep(10);
+  await sleep(30);
+  assert.doesNotMatch(out, /Download the Straddle skills|No local agent/);
+  out = '';
+  input.write(Buffer.from('\x03'));
+  while (!out.includes('0 Exit:')) await sleep(10);
+  input.write(Buffer.from('\x1b'));
+  await sleep(50);
+  input.write(Buffer.from('\x1b'));
+  assert.equal(await homeDone, 0);
+
+  workspace.release();
+  out = '';
+  input.write(Buffer.from('stale'));
+  const reopened = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
+  while (!out.includes('0 Exit:')) await sleep(10);
+  await sleep(20);
+  assert.doesNotMatch(out, /stale/);
+  input.write(Buffer.from('\x1b'));
+  assert.equal(await reopened, 0);
+
+  const decisionScreen = new Numbered({ stdin: input, stdout: output });
+  const decisionWorkspace = new Workspace(decisionScreen, 'Build');
+  t.after(() => decisionWorkspace.release());
+  out = '';
+  input.write(Buffer.from('1\r'));
+  let picked: boolean | null | undefined;
+  const choice = decisionWorkspace.choose('Apply?', [{ label: 'Apply', value: true }, { label: 'Cancel', value: false }], 0)
+    .then(value => { picked = value; return value; });
+  while (!out.includes('Choose [1]')) await sleep(10);
+  await sleep(30);
+  assert.equal(picked, undefined, 'startup typeahead submitted an initial decision');
+  input.write(Buffer.from('2'));
+  input.write(Buffer.from('\r'));
+  assert.equal(await choice, false);
 });

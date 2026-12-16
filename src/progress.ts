@@ -59,7 +59,7 @@ export function splitTableRow(line: string): string[] {
       let ticks = 1;
       while (s[i + ticks] === '`') ticks++;
       let close = -1;
-      for (let j = i + ticks; j < s.length; ) {
+      for (let j = i + ticks; j < s.length;) {
         if (s[j] === '`') {
           let run = 1;
           while (s[j + run] === '`') run++;
@@ -176,7 +176,7 @@ export function planApprovalFromText(file: string, text: string, capability?: Ad
   if (recorded !== hash) {
     return { file, state: 'modified-after-approval', adopted, planState, hash: null, detail: 'the plan changed after you approved it' };
   }
-  return { file, state: 'approved', adopted, planState, hash, detail: 'Plan state: Approved, and the plan is unchanged since' };
+  return { file, state: 'approved', adopted, planState, hash, detail: 'Plan state: Approved. The plan is unchanged.' };
 }
 
 export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN, capability?: AddCapability): PlanApprovalStatus {

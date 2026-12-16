@@ -12,7 +12,7 @@ import {
   type DoctorReport,
 } from '../src/doctor.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
-import { fakeClaude, tempDir, writeFiles } from './helpers.ts';
+import { fakeClaude, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 type MockApiMode = 'embed' | 'direct' | 'unauth' | 'reachable';
 
@@ -161,7 +161,7 @@ test('real bundled @straddlecom/cli 1.2.0: healthy embed account with installed 
       STRADDLE_BASE_URL: api.baseUrl,
     });
 
-    const report = runDoctor({ env });
+    const report = await runDoctor({ env });
     const plain = formatDoctorReport(report);
     const json = JSON.stringify(report);
 
@@ -206,7 +206,7 @@ test('real bundled @straddlecom/cli 1.2.0: healthy direct account reports verifi
       STRADDLE_BASE_URL: api.baseUrl,
     });
 
-    const report = runDoctor({ env });
+    const report = await runDoctor({ env });
 
     assert.equal(report.status, 'ok');
     assert.equal(report.cli.status, 'ok');
@@ -226,7 +226,7 @@ test('real bundled @straddlecom/cli 1.2.0: healthy direct account reports verifi
 test('real bundled @straddlecom/cli 1.2.0: missing API key against reachable API reports missing_credentials distinct from offline', async () => {
   const api = await startChildMockApi('reachable');
   try {
-    const report = runDoctor({ env: isolatedEnv({ STRADDLE_BASE_URL: api.baseUrl }) });
+    const report = await runDoctor({ env: isolatedEnv({ STRADDLE_BASE_URL: api.baseUrl }) });
 
     assert.equal(report.status, 'fail');
     assert.equal(report.cli.status, 'fail');
@@ -243,7 +243,7 @@ test('real bundled @straddlecom/cli 1.2.0: rejected 401 key fails with invalid_c
     const secret = 'sk_test_invalid_key_secret_445566';
     const env = isolatedEnv({ STRADDLE_API_KEY: secret, STRADDLE_BASE_URL: api.baseUrl });
     const out = captureStream();
-    const code = runDoctorCommand({ env, json: true, stdout: out.stream });
+    const code = await runDoctorCommand({ env, json: true, stdout: out.stream });
     const report = JSON.parse(out.text()) as DoctorReport;
 
     assert.equal(code, 1);
@@ -260,7 +260,7 @@ test('real bundled @straddlecom/cli 1.2.0: rejected 401 key fails with invalid_c
 
 test('real bundled @straddlecom/cli 1.2.0: unreachable API reports offline distinct from auth failure', async () => {
   const closedUrl = await unusedLoopbackUrl();
-  const report = runDoctor({
+  const report = await runDoctor({
     env: isolatedEnv({ STRADDLE_API_KEY: 'sk_test_offline_secret_778899', STRADDLE_BASE_URL: closedUrl }),
   });
 
@@ -273,7 +273,7 @@ test('real bundled @straddlecom/cli 1.2.0: unreachable API reports offline disti
 test('real bundled @straddlecom/cli 1.2.0: conflicting STRADDLE_ENVIRONMENT and STRADDLE_BASE_URL flags environmentConflict', async () => {
   const api = await startChildMockApi('embed');
   try {
-    const report = runDoctor({
+    const report = await runDoctor({
       env: isolatedEnv({
         STRADDLE_API_KEY: 'sk_test_conflict_secret_112233',
         STRADDLE_ENVIRONMENT: 'production',
@@ -290,8 +290,8 @@ test('real bundled @straddlecom/cli 1.2.0: conflicting STRADDLE_ENVIRONMENT and 
   }
 });
 
-test('missing bundled CLI and older CLI without --verify-auth fail with actionable remediation', () => {
-  const missingReport = runDoctor({
+test('missing bundled CLI and older CLI without --verify-auth fail with actionable remediation', async () => {
+  const missingReport = await runDoctor({
     env: isolatedEnv(),
     cli: {
       kind: 'missing',
@@ -305,14 +305,14 @@ test('missing bundled CLI and older CLI without --verify-auth fail with actionab
   assert.ok(missingReport.hints.some((hint) => hint.includes('--include=optional')));
 
   const oldCli = writeStubCli('echo "Error: unknown flag: --verify-auth" >&2; exit 2', '1.1.1');
-  const oldReport = runDoctor({ env: isolatedEnv(), cli: oldCli });
+  const oldReport = await runDoctor({ env: isolatedEnv(), cli: oldCli });
   assert.equal(oldReport.status, 'fail');
   assert.equal(oldReport.cli.bundled, true);
   assert.equal(oldReport.cli.auth, 'unavailable');
   assert.ok(oldReport.hints.some((hint) => hint.includes('1.2.0')));
 });
 
-test('wrong_environment envelope and Node < 22.18 fail with targeted remediation and no raw upstream detail leak', () => {
+test('wrong_environment envelope and Node < 22.18 fail with targeted remediation and no raw upstream detail leak', async () => {
   const stub = writeStubCliJson({
     version: '1.2.0',
     config: 'ok',
@@ -329,7 +329,7 @@ test('wrong_environment envelope and Node < 22.18 fail with targeted remediation
   });
   const secret = 'sk_live_fake_wrong_env_999999';
   const out = captureStream();
-  const code = runDoctorCommand({
+  const code = await runDoctorCommand({
     env: isolatedEnv({ STRADDLE_API_KEY: secret }),
     nodeVersion: '22.17.9',
     cli: stub,
@@ -348,23 +348,23 @@ test('wrong_environment envelope and Node < 22.18 fail with targeted remediation
   assert.ok(!out.text().includes(secret));
 });
 
-test('doctor distinguishes the Antigravity desktop app and gives setup advice for session-only clients', () => {
+test('doctor distinguishes the Antigravity desktop app and gives setup advice for session-only clients', async () => {
   const cli = writeStubCliJson({ version: '1.2.0' });
   const env = isolatedEnv({ ANTIGRAVITY_APP_PATH: tempDir('desktop-app') });
-  const app = runDoctor({ cli, env });
+  const app = await runDoctor({ cli, env });
   assert.deepEqual(app.clients.installed, []);
   assert.match(app.hints.join('\n'), /Google Antigravity app detected.*--mode manual.*`agy`/);
   for (const [name, hint] of [['pi', /no native MCP/], ['omp', /--plugin-dir/], ['opencode', /`straddle-wizard mcp add --client opencode`/]] as const) {
     const bin = tempDir('doctor-agent');
     writeFileSync(join(bin, name), '#!/bin/sh\n[ "$1" = --version ] && echo 1.2.3\n', { mode: 0o755 });
-    const report = runDoctor({ cli, env: isolatedEnv({ PATH: bin }) });
+    const report = await runDoctor({ cli, env: isolatedEnv({ PATH: bin }) });
     assert.deepEqual(report.clients.installed, [name]);
     assert.match(report.hints.join('\n'), hint);
     assert.doesNotMatch(report.hints.join('\n'), /wizard install --client/);
   }
 });
 
-test('doctor uses the same safe launch command for Node and client remediation', () => {
+test('doctor uses the same safe launch command for Node and client remediation', async () => {
   const cli = writeStubCliJson({ version: '1.2.0' });
   for (const [command, prefix] of [
     ['straddle wizard', 'straddle wizard'],
@@ -373,7 +373,7 @@ test('doctor uses the same safe launch command for Node and client remediation',
     const env = isolatedEnv({ STRADDLE_WIZARD_COMMAND: command });
     for (const json of [true, false]) {
       const out = captureStream();
-      assert.equal(runDoctorCommand({ env, nodeVersion: '20.0.0', cli, json, stdout: out.stream }), 1);
+      assert.equal(await runDoctorCommand({ env, nodeVersion: '20.0.0', cli, json, stdout: out.stream }), 1);
       assert.ok(out.text().includes(`\`${prefix} doctor\``), out.text());
       assert.ok(out.text().includes(`\`${prefix} mcp add --client`), out.text());
       assert.doesNotMatch(out.text(), /injected/);
@@ -381,7 +381,7 @@ test('doctor uses the same safe launch command for Node and client remediation',
   }
 });
 
-test('client installation vs MCP registration stay distinct across installed-unregistered, config-only, and misconfigured MCP files', () => {
+test('client installation vs MCP registration stay distinct across installed-unregistered, config-only, and misconfigured MCP files', async () => {
   const okCli = writeStubCliJson({
     version: '1.2.0',
     config: 'ok',
@@ -394,7 +394,7 @@ test('client installation vs MCP registration stay distinct across installed-unr
 
   const claude = fakeClaude();
   claude.setState({ loggedIn: true, installed: false, marketplace: null, mcp: {} });
-  const installedOnly = runDoctor({
+  const installedOnly = await runDoctor({
     cli: okCli,
     env: isolatedEnv({ PATH: claude.bin, FAKE_CLAUDE_STATE: claude.state, STRADDLE_API_KEY: 'sk_test_case1_000000' }),
   });
@@ -413,7 +413,7 @@ test('client installation vs MCP registration stay distinct across installed-unr
       },
     }),
   });
-  const configOnly = runDoctor({
+  const configOnly = await runDoctor({
     cli: okCli,
     platform: 'linux',
     env: isolatedEnv({ VSCODE_USER_DATA_DIR: vscodeUserData, STRADDLE_API_KEY: 'sk_test_case2_000000' }),
@@ -439,7 +439,7 @@ test('client installation vs MCP registration stay distinct across installed-unr
   writeFileSync(badOpencodePath, '{ not valid json');
 
   const out = captureStream();
-  const code = runDoctorCommand({
+  const code = await runDoctorCommand({
     cli: okCli,
     platform: 'linux',
     env: isolatedEnv({ VSCODE_USER_DATA_DIR: badVscode, OPENCODE_CONFIG: badOpencodePath, STRADDLE_API_KEY: 'sk_test_case3_000000' }),
@@ -463,14 +463,14 @@ test('client installation vs MCP registration stay distinct across installed-unr
     ['{', 'unverified'],
   ] as const) {
     writeFiles(cursorHome, { 'mcp.json': config });
-    const cursor = runDoctor({ cli: okCli, env: cursorEnv }).clients;
+    const cursor = (await runDoctor({ cli: okCli, env: cursorEnv })).clients;
     assert.equal(cursor.items.find((item) => item.name === 'cursor')?.mcp, expected);
     assert.equal(cursor.mcpRegistered.includes('cursor'), expected === 'registered');
     if (expected !== 'registered') assert.equal(cursor.status, 'fail');
   }
 });
 
-test('runDoctorCommand output is deterministic in both JSON and plain formats', () => {
+test('runDoctorCommand output is deterministic in both JSON and plain formats', async () => {
   const okCli = writeStubCliJson({
     version: '1.2.0',
     config: 'ok',
@@ -484,15 +484,74 @@ test('runDoctorCommand output is deterministic in both JSON and plain formats', 
 
   const jsonA = captureStream();
   const jsonB = captureStream();
-  const codeA = runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: true, stdout: jsonA.stream });
-  const codeB = runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: true, stdout: jsonB.stream });
+  const codeA = await runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: true, stdout: jsonA.stream });
+  const codeB = await runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: true, stdout: jsonB.stream });
   assert.equal(codeA, 0);
   assert.equal(codeB, 0);
   assert.equal(jsonA.text(), jsonB.text());
 
   const plainA = captureStream();
   const plainB = captureStream();
-  runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: false, stdout: plainA.stream });
-  runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: false, stdout: plainB.stream });
+  await runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: false, stdout: plainA.stream });
+  await runDoctorCommand({ env, nodeVersion: '22.18.0', cli: okCli, json: false, stdout: plainB.stream });
   assert.equal(plainA.text(), plainB.text());
+});
+
+test('CLI: unfiltered status --json and doctor --json bound hanging client probes and emit valid JSON', async () => {
+  const bin = tempDir('cli-diag-hang-bin');
+  const codexStub = [
+    '#!/bin/sh',
+    'if [ "$1" = "--version" ]; then echo "codex 0.156.1"; exit 0; fi',
+    'trap "" TERM',
+    'sleep 30 & wait',
+    '',
+  ].join('\n');
+  const claudeStub = [
+    '#!/bin/sh',
+    'if [ "$1" = "--version" ]; then echo "2.1.347 (Claude Code)"; exit 0; fi',
+    'if [ "$1" = "plugin" ]; then echo "[]"; exit 0; fi',
+    'trap "" TERM',
+    'exec sleep 30',
+    '',
+  ].join('\n');
+  writeFileSync(join(bin, 'codex'), codexStub);
+  chmodSync(join(bin, 'codex'), 0o755);
+  writeFileSync(join(bin, 'claude'), claudeStub);
+  chmodSync(join(bin, 'claude'), 0o755);
+  writeFileSync(join(bin, 'pi'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+
+  const repo = nextRepo();
+  const unreachableUrl = await unusedLoopbackUrl();
+  const env = { PATH: `${bin}:/usr/bin:/bin`, STRADDLE_BASE_URL: unreachableUrl };
+
+  const started = Date.now();
+  const [statusRun, doctorRun] = await Promise.all([
+    runWizard(['status', '--json'], { cwd: repo, env }),
+    runWizard(['doctor', '--json'], { cwd: repo, env }),
+  ]);
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 15_000, `expected bounded CLI diagnostics < 15000ms, got ${elapsed}ms`);
+  assert.equal(statusRun.code, 0, statusRun.stdout + statusRun.stderr);
+  assert.ok(!statusRun.stdout.includes('\x1b['), 'status --json must not contain ANSI escapes');
+  const statusJson = JSON.parse(statusRun.stdout) as { clients: Array<{ name: string; version: string | null; timedOut?: boolean; loggedIn?: boolean | null; plugin?: { state: string } }> };
+  const statusCodex = statusJson.clients.find((c) => c.name === 'codex');
+  assert.equal(statusCodex?.version, '0.156.1');
+  assert.equal(statusCodex?.plugin?.state, 'unverified');
+  const statusClaude = statusJson.clients.find((c) => c.name === 'claude');
+  assert.equal(statusClaude?.version, '2.1.347');
+  assert.equal(statusClaude?.loggedIn, null);
+  assert.equal(statusJson.clients.find(c => c.name === 'pi')?.timedOut, true);
+
+  assert.equal(doctorRun.code, 1, doctorRun.stdout + doctorRun.stderr);
+  assert.ok(!doctorRun.stdout.includes('\x1b['), 'doctor --json must not contain ANSI escapes');
+  const doctorJson = JSON.parse(doctorRun.stdout) as DoctorReport;
+  const doctorCodex = doctorJson.clients.items.find((c) => c.name === 'codex');
+  assert.equal(doctorCodex?.installed, true);
+  assert.equal(doctorCodex?.plugin, 'unverified');
+  assert.equal(doctorCodex?.mcp, 'unverified');
+  assert.ok(doctorJson.hints.some(hint => hint.includes('Could not verify sign-in for Claude Code')));
+  assert.ok(doctorJson.hints.some(hint => /Codex timed out/.test(hint)));
+  assert.ok(!doctorJson.hints.some(hint => /invalid MCP configuration in Codex/.test(hint)));
+  assert.equal(doctorJson.clients.items.find(item => item.name === 'pi')?.timedOut, true);
 });

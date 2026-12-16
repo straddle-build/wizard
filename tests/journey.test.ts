@@ -16,7 +16,7 @@ import { appendEvents } from '../src/events.ts';
 import { claudeHook, claudeStatusLine, cursorProjectSlug, resume, start, upgrade, type JourneyOptions } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
-import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -287,7 +287,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.match(r.stdout, /Returning to Wizard is optional\. Companion won’t start automatically/);
   assert.match(r.stdout, /Blocked an edit before the plan existed: src\/early\.ts/);
   assert.match(r.stdout, /✓ Setup\s+straddle-setup\.md: Status: complete · reported ready_with_warnings · 5 of \d+ step files opened/);
-  assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved, and the plan is unchanged since · reported draft · 6 of \d+ step files opened/);
+  assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved\. The plan is unchanged\. · reported draft · 6 of \d+ step files opened/);
   assert.match(r.stdout, /✓ Test\s+straddle-test-evidence\.md: Status: complete, for the current approved plan · reported passed/);
   assert.match(r.stdout, /Changed files \(I compared them before and after each session\)\n\s+src\/straddle\.ts\n\s+straddle-go-live-report\.md\n\s+straddle-integration-plan\.md\n\s+straddle-integration-report\.md\n\s+straddle-setup\.md\n\s+straddle-test-evidence\.md\n/);
   assert.match(r.stdout, new RegExp(`Test charge\\s+https://dashboard\\.straddle\\.com/charges/${CHARGE}`));
@@ -1462,6 +1462,7 @@ test('a malformed line in events.jsonl is skipped with a note, and the start scr
 test('a corrupted receipt is reported on resume and left untouched', async () => {
   const repo = nextRepo();
   writeFiles(repo, { '.straddle-wizard/receipt.json': '{broken' });
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
 
   const r = await runWizard(['resume'], { cwd: repo, claude: fakeClaude() });
 
@@ -1997,6 +1998,92 @@ switch (args[0]) {
     }
   });
 }
+
+test('OpenCode discovers its first session ID from empty output and --dir in another directory, resumes the same ID, and refuses ambiguous sessions', async () => {
+  const makeFakeOpenCode = (opts: { createPerLaunch: number; unrelatedDir: string }) => {
+    const bin = tempDir('opencode-realish');
+    const dbFile = join(bin, 'sessions.json');
+    const callsFile = join(bin, 'calls.jsonl');
+    const unrelatedReal = realpathSync(opts.unrelatedDir);
+    writeFileSync(dbFile, JSON.stringify({
+      [unrelatedReal]: [{ id: 'ses_unrelated99', directory: unrelatedReal, created: 1 }],
+    }));
+    const file = join(bin, 'opencode');
+    writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const dbFile = ${JSON.stringify(dbFile)};
+const callsFile = ${JSON.stringify(callsFile)};
+const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+if (args[0] === '--version') { console.log('1.18.32'); process.exit(0); }
+if (args[0] === 'models') { console.log('test/model'); process.exit(0); }
+if (args[0] === 'session' && args[1] === 'list') {
+  const cwd = fs.realpathSync(process.cwd());
+  const rows = db[cwd] ?? [];
+  if (rows.length > 0) console.log(JSON.stringify(rows));
+  process.exit(0);
+}
+const target = fs.realpathSync(args[0]);
+const sessionFlag = args.indexOf('--session');
+const resumed = sessionFlag >= 0 ? args[sessionFlag + 1] : null;
+fs.appendFileSync(callsFile, JSON.stringify({ args, cwd: fs.realpathSync(process.cwd()), resumed }) + '\\n');
+const rows = db[target] ?? [];
+if (!resumed) {
+  for (let i = 0; i < ${opts.createPerLaunch}; i++) {
+    rows.push({ id: 'ses_created' + (rows.length + 1) + 'abc', directory: target, created: Date.now() + i });
+  }
+  db[target] = rows;
+  fs.writeFileSync(dbFile, JSON.stringify(db));
+}
+if (!fs.existsSync(path.join(target, 'straddle-setup.md'))) {
+  fs.writeFileSync(path.join(target, 'straddle-setup.md'), ${JSON.stringify(SETUP_FILE)});
+}
+`);
+    chmodSync(file, 0o755);
+    return { bin, dbFile, callsFile };
+  };
+
+  const repo = nextRepo();
+  const otherCwd = tempDir('opencode-caller');
+  const single = makeFakeOpenCode({ createPerLaunch: 1, unrelatedDir: otherCwd });
+  const env = { ...CONFIGURED, PATH: `${single.bin}:/usr/bin:/bin`, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
+
+  const firstRun = await runWizard(['--dir', repo, '--client', 'opencode', '--mode', 'auto'], {
+    cwd: otherCwd, env, input: [...CHOICES, '1'],
+  });
+  assert.equal(firstRun.code, 0, firstRun.stdout + firstRun.stderr);
+  const afterFirst = loadReceipt(repo);
+  assert.equal(afterFirst.kind, 'found');
+  const saved = afterFirst.receipt.sessions[0]?.sessionId;
+  assert.equal(saved, 'ses_created1abc');
+
+  const resumedRun = await runWizard(['resume', '--dir', repo], {
+    cwd: otherCwd, env, input: ['1', '1'],
+  });
+  assert.equal(resumedRun.code, 0, resumedRun.stdout + resumedRun.stderr);
+  const afterResume = loadReceipt(repo);
+  assert.equal(afterResume.kind, 'found');
+  assert.equal(afterResume.receipt.sessions[1]?.sessionId, saved);
+
+  const calls = readFileSync(single.callsFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].resumed, null);
+  assert.equal(calls[1].resumed, saved);
+  const dbAfter = JSON.parse(readFileSync(single.dbFile, 'utf8'));
+  assert.equal(dbAfter[realpathSync(repo)].length, 1);
+
+  const ambiguousRepo = nextRepo();
+  const ambiguous = makeFakeOpenCode({ createPerLaunch: 2, unrelatedDir: otherCwd });
+  const ambiguousEnv = { ...CONFIGURED, PATH: `${ambiguous.bin}:/usr/bin:/bin`, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
+  const ambiguousRun = await runWizard(['--dir', ambiguousRepo, '--client', 'opencode', '--mode', 'auto'], {
+    cwd: otherCwd, env: ambiguousEnv, input: [...CHOICES, '1'],
+  });
+  assert.equal(ambiguousRun.code, 0, ambiguousRun.stdout + ambiguousRun.stderr);
+  const afterAmbiguous = loadReceipt(ambiguousRepo);
+  assert.equal(afterAmbiguous.kind, 'found');
+  assert.equal(afterAmbiguous.receipt.sessions[0]?.sessionId, null);
+});
 
 test('a failed launch can switch to a copyable handoff at the first unfinished step', async () => {
   const repo = nextRepo();
@@ -3794,7 +3881,8 @@ test('unapproved or modified adopted baselines block wizard test and wizard inte
 
   // A combined handoff may review the draft, but it must stop before the first step that sends requests.
   writeFiles(skillRepo, { 'straddle-integration-plan.md': adoptedDraft });
-  const combined = newReceipt({ repo: skillRepo, program: 'integration', pid: process.pid });
+  const combined = readReceipt(skillRepo);
+  combined.program = 'integration';
   combined.client = 'claude';
   combined.mode = 'manual';
   saveReceipt(combined);

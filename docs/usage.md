@@ -17,13 +17,15 @@ In this checkout, help, handoffs, and prompts use your launch command. To contin
 
 If you maintain a wrapper such as `straddle wizard`, set `STRADDLE_WIZARD_COMMAND` to `straddle wizard` when you launch Wizard. Wizard then uses that prefix in hints and in the `argv` arguments it gives agents. It doesn't install a wrapper or change how Wizard finds saved work.
 
+If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` when you upgrade. The new package doesn't install the bare `wizard` command. A different program on your `PATH` might still use that name. Scripts that use `npx @straddlecom/wizard@latest` need no change.
+
 ## Use the interactive workspace
 
 The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `straddle-wizard` in these examples.
 
 Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
 
-Type a question and press Enter. Choose Claude Code or Codex to answer from public docs. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows guide links and keeps your question in the field. Esc clears a draft before it exits Home.
+Type a question and press Enter. Choose Claude Code for a restricted headless Docs-only session, or choose **Open in your agent** to copy the `straddle-ask` prompt for Codex, Cursor, or another agent without sending anything automatically. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows an explicit handoff message with guide links and keeps your question in the field. Esc clears a draft before it exits Home.
 
 Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
@@ -40,7 +42,7 @@ Use the Up and Down arrows to preview choices. Type part of a label or descripti
 
 When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
-If you passed `--client` or already chose an agent in the draft, Wizard sends your question only to that agent. Otherwise it tries Claude Code, then Codex. If the agent doesn't support questions, Wizard shows guide links instead of asking another agent.
+If you passed `--client` or already chose an agent in the draft, Wizard never substitutes another agent. If you chose Claude Code (or no agent yet), Wizard runs a restricted headless Claude Code session. If you chose Codex, Cursor, or another agent that can't enforce a Docs-only session without shell, file, or ambient tools, Wizard shows an explicit handoff message and guide links instead of starting an agent.
 
 Ask a follow-up or press Enter on an empty line to return to the same choice. Esc or Ctrl+C also takes you back without ending the run, even while an answer is arriving. Asking doesn't select an option, save your draft, or approve any work.
 
@@ -238,7 +240,7 @@ Wizard `0.2.1` accepts Straddle plugin releases in the `0.1.x` range. It selects
 
 Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
-The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice.
+The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice. Setting `STRADDLE_WIZARD_OFFLINE=1` disables release lookups and downloads and uses only an intact cached release or an explicit `--bundle` or `STRADDLE_WIZARD_BUNDLE`.
 
 `straddle-wizard status` reports the local cached bundle. To inspect all skills in the resolved plugin bundle or run any published skill directly without onboarding:
 
@@ -274,18 +276,20 @@ In a [source build](#develop-and-test-wizard), ask your coding agent about Strad
 
 ```sh
 node dist/cli.js ask "How do payment holds work?"
-node dist/cli.js ask --client codex "Why did a webhook repeat?"
+node dist/cli.js ask --client claude "Why did a webhook repeat?"
 ```
 
-Wizard names the agent and streams one answer with sources. It uses Claude Code if you're signed in, then Codex. To choose one, pass `--client claude` or `--client codex`. In a terminal, omit the question to enter it at a prompt.
+Wizard shows short excerpts from the public docs that Claude Code retrieves during the session and the Best Practices references in the selected bundle. Wizard adds the matching page link or the file name and section heading. It leaves out unmatched or ambiguous quotes and uses fixed messages for handoffs and source conflicts. When it can’t verify the requested SDK release, it directs you to the installed package rather than guessing at a code example.
 
-Wizard doesn't start Cursor for a question, because Cursor can't limit a session to the public Docs MCP. In Cursor, or in any agent that has the Straddle plugin, use the `straddle-ask` skill in your own session.
+Use `--client claude` for a headless session. Claude Code can search public Straddle docs but can’t run shell commands or read project files. In a terminal, omit the question to enter it at a prompt.
 
-`straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` use the same skill and public Docs MCP. Wizard starts the agent in an empty temporary directory without `STRADDLE_API_KEY`. It doesn't read your project, check your Straddle account, or save a run.
+Wizard doesn't start Codex, Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI for headless Ask, because those clients can't enforce a session limited to the public Docs MCP with no shell, file, or ambient tools. Passing another `--client` exits with `2` without starting any agent or falling back to Claude Code. In Home or a choice detour, Wizard shows an explicit **Open in your agent** handoff (`Use the straddle-ask skill.` plus your sanitized question, with no automatic send) and relevant public docs links.
+
+`straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` use the same grounded skill instructions and public Docs MCP. Wizard starts Claude Code in an empty temporary directory without `STRADDLE_API_KEY`, verifies the installed CLI supports the required isolation flags, and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. It doesn't read your project, check your Straddle account, or save a run.
 
 Keep credentials out of your question. Your shell can save a question you pass as an argument in its history, so enter a sensitive question at the prompt instead. The agent sends your question to its own provider, and that agent's history settings apply.
 
-Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If the agent can't answer, Wizard prints your question with detected secrets removed, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
+Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If Claude Code isn't ready, lacks the required isolation flags, or can't answer, Wizard prints your question with detected secrets removed, an explicit handoff message for your own agent, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
 
 ## Browse payment playbooks offline
 
@@ -424,9 +428,11 @@ When Test is complete for the approved plan and Go Live is the only unfinished s
 
 ### Start fresh
 
-When Wizard finds a saved run or Straddle state files, it offers a fresh start or resume. A fresh integration keeps earlier skill files as `<file>.previous-<time>` and preserves the receipt and events with timestamped names.
+When you choose **Start fresh**, Wizard waits until you confirm the agent and mode before replacing a saved run. It saves the old receipt beside the new one and gives the earlier events a timestamped name. A fresh integration also keeps earlier skill files as `<file>.previous-<time>`. Single-step commands such as `straddle-wizard plan` leave the integration files in place.
 
-The receipt moves after you confirm context. Skill files and events move after you choose an agent and mode. Cancelling before those choices keeps the skill files in place. Single-step commands such as `straddle-wizard plan` run their skill without moving the integration's state files aside.
+If another window changes the saved run, Wizard stops the older window from saving over it. Run `straddle-wizard resume` to see the latest choices. Close sessions that use older versions before upgrading. Those versions can still overwrite a newer run.
+
+If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `straddle-wizard` again.
 
 Ctrl-C exits an unsaved draft without writing it. If a run is already in progress, Ctrl-C at a Wizard prompt marks it aborted and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 

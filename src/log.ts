@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import stripAnsi from 'strip-ansi';
@@ -7,6 +8,7 @@ import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { globPattern, openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
+import { StateFileError } from './state-files.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { CONTRACT_FILES } from './programs.ts';
@@ -106,7 +108,7 @@ function redactNamed(text: string): string {
   let out = '';
   let copied = 0;
   LABEL.lastIndex = 0;
-  for (let m; (m = LABEL.exec(text)); ) {
+  for (let m; (m = LABEL.exec(text));) {
     let i = m.index + m[0].length;
     let quotedLabel = false;
     let j = i;
@@ -174,7 +176,7 @@ function redactAuthSchemes(text: string, prose: boolean): string {
   let out = '';
   let copied = 0;
   AUTH_SCHEME.lastIndex = 0;
-  for (let m; (m = AUTH_SCHEME.exec(text)); ) {
+  for (let m; (m = AUTH_SCHEME.exec(text));) {
     const p = m.index + m[0].length;
     if (text.startsWith('[redacted]', p)) continue;
     let k = 0;
@@ -298,10 +300,10 @@ function toolBlock(name: string, input: unknown, result: string): CodeBlock | nu
   const lang = (Object.hasOwn(LANG, ext) ? LANG[ext] : undefined) ?? 'txt';
   const block: CodeBlock | null =
     name === 'Bash' || ((name === 'shell' || name === 'exec_command') && shellCommand) ? { code: `$ ${shellCommand}\n${result}`, language: 'shellsession', props: { frame: 'terminal' } }
-    : name === 'Edit' ? { code: `${s('old_string').replace(/^/gm, '- ')}\n${s('new_string').replace(/^/gm, '+ ')}`, language: 'diff', diffLanguage: lang, props: { frame: 'code', title: target } }
-    : name === 'Write' ? { code: s('content'), language: lang, props: { frame: 'code', title: target } }
-    : result ? { code: result, language: /^\s*[[{]/.test(result) ? 'json' : 'txt', props: { frame: 'none' } }
-    : null;
+      : name === 'Edit' ? { code: `${s('old_string').replace(/^/gm, '- ')}\n${s('new_string').replace(/^/gm, '+ ')}`, language: 'diff', diffLanguage: lang, props: { frame: 'code', title: target } }
+        : name === 'Write' ? { code: s('content'), language: lang, props: { frame: 'code', title: target } }
+          : result ? { code: result, language: /^\s*[[{]/.test(result) ? 'json' : 'txt', props: { frame: 'none' } }
+            : null;
   if (!block) return null;
   return { ...block, code: clip(redact(block.code)), props: { ...block.props, ...(block.props.title === undefined ? {} : { title: redact(block.props.title) }) } };
 }
@@ -672,7 +674,8 @@ function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly St
 
 // Null when the Wizard recorded no session here.
 function sessionLog(repo: string): SessionLog | null {
-  const { events } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
+  const { events, problem } = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl'));
+  if (problem) throw new StateFileError(problem);
   if (!events.length) return null;
   const loaded = loadReceipt(repo);
   const transcripts = resolveBoundTranscripts(repo, events, loaded);
@@ -1106,10 +1109,15 @@ export async function writeLog(repo: string): Promise<string | null> {
   if (!log) return null;
   const html = renderLog(log, repo);
   const path = join(repo, WIZARD_DIR, 'session-log.html');
-  const tmp = `${path}.${process.pid}.tmp`;
-  rmSync(tmp, { force: true });
-  writeFileSync(tmp, html, { mode: 0o600, flag: 'wx' });
-  renameSync(tmp, path);
+  const dest = lstatSync(path, { throwIfNoEntry: false });
+  if (dest && !dest.isFile() && !dest.isSymbolicLink()) throw new StateFileError('session-log.html is not a regular file.');
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, html, { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return path;
 }
 
@@ -1122,7 +1130,7 @@ export function openFile(path: string): void {
   if (!bin) return;
   const args = process.platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-Command', 'Invoke-Item -LiteralPath $env:STRADDLE_WIZARD_LOG'] : [path];
   if (process.platform === 'win32') env.STRADDLE_WIZARD_LOG = path;
-  spawn(bin, args, { stdio: 'ignore', detached: true, env, windowsHide: true }).on('error', () => {}).unref();
+  spawn(bin, args, { stdio: 'ignore', detached: true, env, windowsHide: true }).on('error', () => { }).unref();
 }
 
 // End of a session in a terminal: offers the log when the session recorded anything. Only the event count decides;

@@ -29,7 +29,7 @@ function saveSessions(repo: string, sessions: Array<{ client: 'claude' | 'codex'
   saveReceipt(receipt);
 }
 // A recorded session: events.jsonl, and the Claude Code transcript it names unless `transcript` is null.
-function recorded(transcript: string | null): string {
+function recorded(transcript: string | null, extraSessions: string[] = []): string {
   // The CLI names the repo by its real path (macOS temp dirs sit under /private).
   const repo = realpathSync(tempDir('log-repo'));
   const dir = tempDir('log-transcript');
@@ -41,7 +41,7 @@ function recorded(transcript: string | null): string {
     { at: '2026-10-03T10:00:04.000Z', kind: 'edit', path: 'straddle-setup.md' },
     { at: '2026-10-03T10:00:06.000Z', kind: 'step-entered', skill: 'straddle-plan', step: '01-begin' },
   ];
-  saveSessions(repo, [{ client: 'claude', sessionId: session }]);
+  saveSessions(repo, [session, ...extraSessions].map(sessionId => ({ client: 'claude', sessionId })));
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.map((e) => JSON.stringify(e)).join('\n') + '\n' });
   if (transcript !== null) writeFiles(dir, { [`${session}.jsonl`]: transcript });
   return repo;
@@ -402,8 +402,7 @@ test('transcript moved: the page still shows the recorded steps and says the tra
 });
 
 test('a transcript path that is a directory or a FIFO: the page still shows the recorded events, says why, and never hangs', async () => {
-  const repo = recorded(null);
-  saveSessions(repo, [{ client: 'claude', sessionId: 'abc12345-0000' }, { client: 'claude', sessionId: 'abc12345-0001' }]);
+  const repo = recorded(null, ['abc12345-0001']);
   const fifo = join(tempDir('log-fifo'), 'abc12345-0001.jsonl');
   execFileSync('mkfifo', [fifo]);
   const dir = join(tempDir('log-dir-transcript'), 'abc12345-0000.jsonl');
@@ -848,9 +847,11 @@ test('wizard log renders both sides of /clear, but a hook timestamp alone cannot
   ];
   saveSessions(repo, [{ client: 'claude', sessionId: 'post-clear' }]);
   const events = rows.map(({ id, text, eventAt, timestamp, dir = projects, name = `${id}.jsonl`, sessionId = id, cwd = repo }) => {
-    writeFiles(dir, { [name]: JSON.stringify({
-      type: 'assistant', timestamp: timestamp ?? at, sessionId, cwd, message: { content: [{ type: 'text', text }] },
-    }) });
+    writeFiles(dir, {
+      [name]: JSON.stringify({
+        type: 'assistant', timestamp: timestamp ?? at, sessionId, cwd, message: { content: [{ type: 'text', text }] },
+      })
+    });
     return JSON.stringify({ at: eventAt ?? at, kind: 'session-start', session: id, transcript: join(dir, name) });
   });
   writeFiles(repo, { '.straddle-wizard/events.jsonl': events.join('\n') });
@@ -870,15 +871,19 @@ test('wizard log refuses mismatched Codex metadata and never crosses client tran
   const claude = '0199a0b1-c2d3-7e4f-8a9b-0c1d2e3f4a61';
   saveSessions(repo, [{ client: 'codex', sessionId: codex }, { client: 'claude', sessionId: claude }]);
   for (const [id, text] of [[codex, 'Wrong rollout identity'], [claude, 'Unexpected rollout lookup']] as const) {
-    writeFiles(home, { [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: [
-      { timestamp: at, type: 'session_meta', payload: { id: claude, cwd: repo } },
-      { timestamp: at, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
-    ].map((row) => JSON.stringify(row)).join('\n') });
+    writeFiles(home, {
+      [`sessions/2026/10/03/rollout-2026-10-03T10-00-00-${id}.jsonl`]: [
+        { timestamp: at, type: 'session_meta', payload: { id: claude, cwd: repo } },
+        { timestamp: at, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
+      ].map((row) => JSON.stringify(row)).join('\n')
+    });
   }
   writeFiles(home, { [`${codex}.jsonl`]: assistant(at, { type: 'text', text: 'Unexpected Claude transcript' }) });
-  writeFiles(repo, { '.straddle-wizard/events.jsonl': [
-    { session: codex }, { session: codex, transcript: join(home, `${codex}.jsonl`) }, { session: claude },
-  ].map((event) => JSON.stringify({ at, kind: 'session-start', ...event })).join('\n') });
+  writeFiles(repo, {
+    '.straddle-wizard/events.jsonl': [
+      { session: codex }, { session: codex, transcript: join(home, `${codex}.jsonl`) }, { session: claude },
+    ].map((event) => JSON.stringify({ at, kind: 'session-start', ...event })).join('\n')
+  });
   const run = await runWizard(['log'], { cwd: repo, env: { CODEX_HOME: home } });
   assert.equal(run.code, 0, run.stderr);
   const html = readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
@@ -1192,10 +1197,10 @@ test('copy button copies all lines and restores its label with either clipboard 
     const target = { closest: (s: string) => s === '.copy-btn' ? button : null };
     const document = {
       addEventListener: (type: string, listener: typeof click) => { if (type === 'click') click = listener; },
-      body: { appendChild() {}, removeChild() {} },
+      body: { appendChild() { }, removeChild() { } },
       createElement: (tag: string) => {
         assert.equal(tag, 'textarea');
-        return { value: '', style: {}, setAttribute() {}, select() { selection = this.value; } };
+        return { value: '', style: {}, setAttribute() { }, select() { selection = this.value; } };
       },
       execCommand: (cmd: string) => {
         if (api !== 'execCommand' || cmd !== 'copy') return false;
@@ -1206,7 +1211,7 @@ test('copy button copies all lines and restores its label with either clipboard 
     const clipboard = api === 'clipboard' ? { writeText: async (text: string) => { copied = text; } } : undefined;
     runInNewContext(script, {
       document, navigator: { clipboard },
-      setTimeout: (callback: () => void) => { reset = callback; }, clearTimeout() {},
+      setTimeout: (callback: () => void) => { reset = callback; }, clearTimeout() { },
     });
     click({ target });
     await new Promise<void>((resolve) => setImmediate(resolve));

@@ -92,6 +92,10 @@ export class Prompter {
     return this.reportLook;
   }
 
+  get pipedEof(): boolean {
+    return !this.#input.isTTY && this.#ended && !this.#lines.length;
+  }
+
   get isInteractive(): boolean {
     return Boolean(this.#input.isTTY && this.#output.isTTY);
   }

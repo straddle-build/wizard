@@ -27,6 +27,8 @@ import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
 import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
 import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
+import { ReceiptConflict } from './receipt-store.ts';
+import { StateFileError } from './state-files.ts';
 import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
@@ -67,7 +69,7 @@ ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git di
       Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
       Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
       Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
-  ${prefix} ask <question>            Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
+  ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code) and public Docs MCP (no project or account access)
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
   ${prefix} skill <name>              Run any published skill directly in your coding agent (alias: skill run <name>)
   ${prefix} update                    Bring the Straddle skills up to date, show what changed, and update every agent that has them
@@ -84,7 +86,7 @@ Options
   --plain             Use numbered Home and prompts without the full-screen workspace
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     ${CLIENT_NAMES.join(', ')} (MCP also accepts ${MCP_ONLY_CLIENT_NAMES.join(', ')})
-                      Ask and payment review support Claude Code and Codex only.
+                      Ask supports Claude Code only; payment review supports Claude Code and Codex only.
   --mode <mode>       auto (Launch agent) or manual (Use existing session). Omit --client in manual mode for any other agent.
   --base <ref>        Git base for payment review (required for ${prefix} review; skill defaults to HEAD^)
   --ci                Run ${prefix} review non-interactively without prompts
@@ -162,7 +164,7 @@ function readArgs() {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Invalid option. \`${prefix} playbook\` accepts only \`--json\` and \`--plain\`.`);
     }
     if (firstCommand === 'ask' || (firstCommand === 'skill' && rawArgs.includes(ASK_SKILL))) {
-      fail(`Use ${prefix} ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].`);
+      fail(`Use ${prefix} ask <question> [--client claude] [--bundle <path>] [--plain] [--yes].`);
     }
     if (firstCommand === 'review' && rawArgs.includes('--json')) {
       emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
@@ -194,19 +196,31 @@ async function runCompanionPane(
 }
 
 async function companion(args: string[]) {
-  const { resolveCompanionRunForPane, runCompanionAgentCommand } = await import('./companion.ts');
   if (args[0] && !args[0].startsWith('-')) {
+    const { runCompanionAgentCommand } = await import('./companion.ts');
     return runCompanionAgentCommand(args, { env, cwd: process.cwd(), cliEntrypoint: process.argv[1] });
   }
-  const usage = `Use ${prefix} companion [--run <id>] [--dir <path>] [--plain].`;
+  const companionUsage = `Use ${prefix} companion [--dir <path>] [--plain].`;
   let values;
   try {
-    ({ values } = parseArgs({ args, options: { run: { type: 'string' }, dir: { type: 'string' }, plain: { type: 'boolean' } } }));
+    ({ values } = parseArgs({
+      args,
+      options: {
+        run: { type: 'string' },
+        dir: { type: 'string' },
+        plain: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean', short: 'v' },
+      },
+    }));
   } catch {
-    fail(usage);
+    fail(companionUsage);
   }
+  if (values.version) { say(WIZARD_VERSION); return 0; }
+  if (values.help) { say(usage(env)); return 0; }
   const { COMPANION_RUN_ID } = await import('./companion-launcher.ts');
-  if (values.dir?.trim() === '' || (values.run !== undefined && !COMPANION_RUN_ID.test(values.run))) fail(usage);
+  if (values.dir?.trim() === '' || (values.run !== undefined && !COMPANION_RUN_ID.test(values.run))) fail(companionUsage);
+  const { resolveCompanionRunForPane } = await import('./companion.ts');
   const run = resolveCompanionRunForPane({ env, runId: values.run, repo: resolve(values.dir ?? '.') });
   if (run.kind === 'none') fail(run.reason, 1);
   return runCompanionPane(run.disclosure, run.needsDisclosure ? 'manual' : 'launched', values.plain);
@@ -214,16 +228,19 @@ async function companion(args: string[]) {
 
 const env = process.env;
 const prefix = wizardCommandPrefix({ env });
+const say = (line = '') => process.stdout.write(`${line}\n`);
 if (process.argv[2] === 'companion') {
   const code = await companion(process.argv.slice(3));
   await new Promise<void>(done => process.stdout.write('', () => done()));
   process.exit(code);
 }
 const { values, positionals } = readArgs();
-const say = (line = '') => process.stdout.write(`${line}\n`);
+
+if (values.version) { say(WIZARD_VERSION); process.exit(0); }
+if (values.help || positionals[0] === 'help') { say(usage(env)); process.exit(0); }
 
 const discovery = positionals[0];
-if ((discovery === 'agent-context' || discovery === 'which') && (values.json || (!values.help && !values.version))) {
+if (discovery === 'agent-context' || discovery === 'which') {
   const json = Boolean(values.json);
   const query = positionals[1];
   if (discovery === 'agent-context' && positionals.length !== 1) {
@@ -250,7 +267,7 @@ if ((discovery === 'agent-context' || discovery === 'which') && (values.json || 
   }
 }
 
-if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.version))) {
+if (positionals[0] === 'playbook') {
   const json = Boolean(values.json);
   const unsupported = Object.keys(values).find((flag) => flag !== 'json' && flag !== 'plain');
   if (unsupported) failDiscovery(json, 'unsupported_option', `\`--${unsupported}\` is not supported with \`${prefix} playbook\`.`);
@@ -271,28 +288,23 @@ if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.ve
 }
 
 if (positionals[0] === 'investigate') {
-  const unsupported = Object.keys(values).find(key => !['plain', 'help', 'version'].includes(key) && !Object.hasOwn(investigationOptions, key));
+  const unsupported = Object.keys(values).find(key => key !== 'plain' && !Object.hasOwn(investigationOptions, key));
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} investigate\`. Approve the preview interactively.`);
-  if (!values.help && !values.version) {
-    const io = new Prompter(process.stdin, process.stdout, values.plain);
-    const screen: Screen | undefined = !io.isInteractive || !process.stdin.setRawMode ? undefined
-      : io.display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
-    const result = await runInvestigation({
-      env, values, positionals: positionals.slice(1),
-      show: screen && (async view => {
-        await screen.discardInput?.();
-        return new Promise<Action>(resolve => screen.show({ project: '', stack: '', section: 'Investigate', lines: [], items: [], index: 0, ...view }, resolve));
-      }),
-    }).finally(() => screen?.release());
-    if (result.code) fail(result.lines.join('\n'), result.code);
-    if (result.lines.length) say(result.lines.join('\n'));
-    await new Promise<void>(done => process.stdout.write('', () => done()));
-    process.exit(0);
-  }
+  const io = new Prompter(process.stdin, process.stdout, values.plain);
+  const screen: Screen | undefined = !io.isInteractive || !process.stdin.setRawMode ? undefined
+    : io.display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
+  const result = await runInvestigation({
+    env, values, positionals: positionals.slice(1),
+    show: screen && (async view => {
+      await screen.discardInput?.();
+      return new Promise<Action>(resolve => screen.show({ project: '', stack: '', section: 'Investigate', lines: [], items: [], index: 0, ...view }, resolve));
+    }),
+  }).finally(() => screen?.release());
+  if (result.code) fail(result.lines.join('\n'), result.code);
+  if (result.lines.length) say(result.lines.join('\n'));
+  await new Promise<void>(done => process.stdout.write('', () => done()));
+  process.exit(0);
 }
-
-if (values.version) { say(WIZARD_VERSION); process.exit(0); }
-if (values.help || positionals[0] === 'help') { say(usage(env)); process.exit(0); }
 
 const skillIndex = positionals[1] === 'run' ? 2 : 1;
 const askArgs = positionals[0] === 'ask' ? positionals.slice(1)
@@ -304,7 +316,7 @@ if (askArgs) {
   const client = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
   if (values.client !== undefined && !client) {
     const name = isClientName(values.client) ? CLIENT_LABEL[values.client] : 'This client';
-    fail(`${name} can't limit a headless session to the public Docs MCP. Use --client claude or --client codex, or use the straddle-ask skill in your agent.`);
+    fail(`${name} can't limit a headless Ask session to the public Docs MCP without shell, file, or ambient tools. Use --client claude, or paste your question with the straddle-ask skill in your agent (no automatic send). Public docs: https://docs.straddle.com/guides/overview`);
   }
   const io = process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
   let question = askArgs.join(' ').trim();
@@ -381,17 +393,19 @@ function pickMcpClient(): McpClientName {
 
 let workspace: Workspace | undefined;
 
-async function preparedBundle(): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number }> {
+async function preparedBundle(): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number; reason: string }> {
   const targetIo = workspace ?? lines;
   const check = await prepareBundle(targetIo, { override: bundlePath, env }, Boolean(values.yes));
   workspace?.release();
   if (check === null) {
-    lines.say("Cancelled. I didn't download anything.");
-    return { ok: false, exitCode: 130 };
+    const reason = "Cancelled. I didn't download anything.";
+    lines.say(reason);
+    return { ok: false, exitCode: 130, reason };
   }
   if (!check.ok) {
-    lines.say(sanitize(check.reason));
-    return { ok: false, exitCode: 1 };
+    const reason = sanitize(check.reason);
+    lines.say(reason);
+    return { ok: false, exitCode: 1, reason };
   }
   return { ok: true, bundle: check.bundle, releaseListed: check.releaseListed };
 }
@@ -436,7 +450,7 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
     return 1;
   }
   const bundle = localBundle?.ok ? localBundle.bundle : null;
-  const state = inspectClient(client, env, bundle);
+  const state = await inspectClient(client, env, bundle);
   if (client !== 'cursor' && state.version === null) { say(`${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`); return 1; }
   if (kind === 'remove') return confirmAndRun(removePlan(state, bundle, env), `Remove the Straddle plugin from ${state.label}:`);
   const prepared = await preparedBundle();
@@ -448,7 +462,7 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
 async function configureMcp(action: 'add' | 'remove'): Promise<number> {
   const client = pickMcpClient();
   const local = findBundle({ override: bundlePath, env });
-  const state = inspectMcpClient(client, env, local.ok ? local.bundle : null);
+  const state = await inspectMcpClient(client, env, local.ok ? local.bundle : null);
   if (!isExtraMcpClientState(state) && (state.name === 'claude' || state.name === 'codex' || state.name === 'antigravity') && state.version === null) {
     say(`${state.label} isn't installed or isn't on your PATH.`);
     return 1;
@@ -465,7 +479,7 @@ async function configurePlugin(kind: 'install' | 'update', state: ClientState, b
   const code = await confirmAndRun(plan, `${kind === 'install' ? 'Install' : 'Update'} the Straddle plugin in ${state.label} from the ${bundleLabel(bundle)}:`);
   if (state.name === 'cursor' || code !== 0) return code;
   // Success means the copy the client loads is the Wizard's bundle, not only that the native commands exited 0.
-  const after = inspectClient(state.name, env, bundle);
+  const after = await inspectClient(state.name, env, bundle);
   say(`Straddle plugin in ${after.label}: ${after.plugin.state}${after.plugin.version ? ` ${after.plugin.version}` : ''}, ${after.plugin.verified ? "matches the Wizard's bundle" : "does not match the Wizard's bundle"}`);
   return after.plugin.verified ? 0 : 1;
 }
@@ -476,7 +490,7 @@ async function update(): Promise<number> {
   const named = clientOption();
   const manual = named && sessionPluginPlan(named);
   if (named && manual) return confirmAndRun(manual, `${CLIENT_LABEL[named]} loads the skills per session.`);
-  const namedState = named ? inspectClient(named, env) : null;
+  const namedState = named ? await inspectClient(named, env) : null;
   if (namedState && named !== 'cursor' && namedState.version === null) { say(`${CLIENT_LABEL[namedState.name]} isn't installed or isn't on your PATH.`); return 1; }
   const before = findBundle({ override: bundlePath, env });
   const prepared = await preparedBundle();
@@ -486,7 +500,8 @@ async function update(): Promise<number> {
     say(`The Straddle skills on this machine are already the newest ${PLUGIN_RELEASES.range} plugin release, v${bundle.pluginVersion}.`);
   }
   if (namedState) return configurePlugin('update', namedState, bundle);
-  const installed = PLUGIN_INSTALL_CLIENTS.map((name) => inspectClient(name, env, bundle)).filter((c) => {
+  const states = await Promise.all(PLUGIN_INSTALL_CLIENTS.map((name) => inspectClient(name, env, bundle)));
+  const installed = states.filter((c) => {
     const pluginState: string = c.plugin.state;
     return pluginState === 'installed' || pluginState === 'disabled';
   });
@@ -503,14 +518,16 @@ async function update(): Promise<number> {
   return code;
 }
 
-function status(): number {
+async function status(): Promise<number> {
   const loaded = loadReceipt(repo);
   const mergedReceipt = loaded.kind === 'found'
     ? { ...loaded.receipt, exclude: receiptExcludes(loaded, exclude) }
     : null;
   const check = findBundle({ override: bundlePath, env });
-  const clients = CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null));
-  const mcpClients = MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env));
+  const [clients, mcpClients] = await Promise.all([
+    Promise.all(CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null, process.platform, { diagnostic: true }))),
+    Promise.all(MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env, process.platform, { diagnostic: true }))),
+  ]);
   const config = straddleConfiguration(env, repo);
   const cli = bundledCli();
   const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
@@ -526,10 +543,11 @@ function status(): number {
     clients: [
       ...clients.map((c) => ({
         name: c.name, label: c.label, version: c.version, loggedIn: c.loggedIn, plugin: c.plugin,
+        timedOut: c.timedOut,
         apiMcp: c.apiMcp, eventSurface: EVENT_SURFACE[c.name],
         ...(c.name === 'opencode' ? { configPath: c.configPath, mcpServers: c.mcpServers, docsMcp: c.docsMcp } : {}),
       })),
-      ...mcpClients.map((c) => ({ name: c.name, label: c.label, version: c.version, configPath: c.configPath, mcpServers: c.mcpServers, apiMcp: c.apiMcp, docsMcp: c.docsMcp, mcpOnly: true as const })),
+      ...mcpClients.map((c) => ({ name: c.name, label: c.label, version: c.version, timedOut: c.timedOut, configPath: c.configPath, mcpServers: c.mcpServers, apiMcp: c.apiMcp, docsMcp: c.docsMcp, mcpOnly: true as const })),
     ],
     straddleCli: cli,
     credentials: { STRADDLE_API_KEY: config.key },
@@ -542,12 +560,13 @@ function status(): number {
   say(`  Repository     ${repo}`);
   say(`  Skill bundle   ${check.ok ? bundleLabel(check.bundle) : check.reason}`);
   for (const c of [...clients, ...mcpClients]) {
+    const version = c.timedOut ? `${c.version ? c.version + ', ' : ''}probe timed out` : c.version ?? 'not found';
     if ('configPath' in c) {
       const hasMcpInfo = c.mcpServers.state === 'unverified'
         || c.mcpServers.servers['straddle-api'].state !== 'missing'
         || c.mcpServers.servers['straddle-docs'].state !== 'missing';
       const detail = c.version !== null || hasMcpInfo ? `, API MCP ${c.apiMcp}, Docs MCP ${c.docsMcp}` : '';
-      say(sanitize(`  ${c.label.padEnd(20)}${c.version ?? 'not found'}${detail}`));
+      say(sanitize(`  ${c.label.padEnd(20)}${version}${detail}`));
       continue;
     }
     const pluginState: string = c.plugin.state;
@@ -557,7 +576,7 @@ function status(): number {
         ? `plugin ${c.plugin.version ? `${c.plugin.version} ` : ''}(disabled)`
         : `plugin ${c.plugin.state}`;
     const pluginInfo = c.name === 'pi' || c.name === 'omp' ? 'session skills' : plugin;
-    say(sanitize(`  ${c.label.padEnd(24)}${c.version ?? 'not found'}${c.version ? `, ${pluginInfo}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`));
+    say(sanitize(`  ${c.label.padEnd(24)}${version}${c.version ? `, ${pluginInfo}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`));
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
   say(`  Straddle key   ${config.savedLogin ? 'Saved Straddle CLI login (not verified)' : `STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is a live key. Use a Sandbox key' : 'is set') : 'is not set'}`}`);
@@ -574,7 +593,10 @@ function status(): number {
 
 async function skillList(): Promise<number> {
   const prepared = await preparedBundle();
-  if (!prepared.ok) return prepared.exitCode;
+  if (!prepared.ok) {
+    if (values.json) say(JSON.stringify({ ok: false, error: prepared.reason }, null, 2));
+    return prepared.exitCode;
+  }
   const { bundle } = prepared;
   const skills = bundleSkillCatalog(bundle, env);
   if (values.json) {
@@ -704,6 +726,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
 
   if (base === undefined) return usageError(`\`${prefix} review\` requires \`--base <ref>\`.`);
   if (values.mode === 'manual') return usageError('Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.');
+  if (values.mode !== undefined && values.mode !== 'auto') return usageError('Unknown mode. Use auto for payment review.');
   const baseErr = validateBaseRef(base);
   if (baseErr) return usageError(baseErr);
 
@@ -729,12 +752,11 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
     ci,
     json,
     client: explicitClient,
-    prepare: async () => {
+    prepare: async (signal) => {
       const names = explicitClient ? [explicitClient] : REVIEW_CLIENTS;
-      const installed = names.flatMap(client => {
-        const state = inspectClient(client, env, resolvedBundle);
-        return state.version === null ? [] : [{ client, state }];
-      });
+      const states = await Promise.all(names.map(async client => ({ client, state: await inspectClient(client, env, resolvedBundle, process.platform, { signal }) })));
+      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+      const installed = states.filter(({ state }) => state.version !== null);
       if (!installed.length) {
         const reason = explicitClient ? `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`
           : 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
@@ -748,7 +770,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
         }
         return { ok: true, client, bundle: resolvedBundle };
       }
-      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env }, Boolean(values.yes || ci));
+      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env, signal }, Boolean(values.yes || ci));
       workspace?.release();
       if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
       if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
@@ -758,12 +780,18 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
       return { ok: true, client, bundle: check.bundle };
     },
   });
+  workspace?.release();
+  if (result.status === 'cancelled') {
+    const line = json ? JSON.stringify(result, null, 2) : formatReviewSummary(result);
+    process.stdout.write(`${line}\n`, () => process.exit(result.exitCode));
+    return result.exitCode;
+  }
   return emit(result);
 }
 
-function rejectOptions(commandLabel: string, checks: ReadonlyArray<readonly [string, boolean]>): void {
-  for (const [flag, present] of checks) {
-    if (present) fail(`\`${flag}\` is not supported with \`${commandLabel}\`.`);
+function rejectUnsupportedOptions(commandLabel: string, allowed: readonly string[], onFail: (message: string) => never = fail): void {
+  for (const key of Object.keys(values)) {
+    if (!allowed.includes(key)) onFail(`\`--${key}\` is not supported with \`${commandLabel}\`.`);
   }
 }
 
@@ -794,13 +822,17 @@ async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (values.preview && values.plain) failOrReviewJson('Choose either `--preview` or `--plain`.');
   if (command === 'review' && sub !== undefined) failOrReviewJson(`Unexpected arguments: ${positionals.slice(1).join(' ')}`);
-  if (command === 'doctor' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${usage(env)}`);
-  if (command === 'upgrade' && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${usage(env)}`);
+  const noSubcommand = command === 'doctor' || command === 'upgrade' || command === 'status' || command === 'summary'
+    || command === 'log' || command === 'resume' || command === 'update' || command === 'install' || command === 'remove';
+  if (noSubcommand && sub !== undefined) fail(`Unexpected arguments: ${positionals.slice(1).join(' ')}\n\n${usage(env)}`);
   const extra = command === 'skill' && sub === 'run' ? rest : [name, ...rest].filter((a) => a !== undefined);
   if (extra.length) failOrReviewJson(`Unexpected arguments: ${extra.join(' ')}\n\n${usage(env)}`);
   const isReview = command === 'review' && sub === undefined;
   const isDoctor = command === 'doctor' && sub === undefined;
   const isUpgrade = command === 'upgrade' && sub === undefined;
+  const isStatus = command === 'status' && sub === undefined;
+  const isSummary = command === 'summary' && sub === undefined;
+  const isSkillList = command === 'skill' && sub === 'list';
   const isMcp = command === 'mcp' && (sub === 'add' || sub === 'remove');
   const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
@@ -808,38 +840,26 @@ async function main(): Promise<number> {
   if (values.ci && !isReview) fail(`\`--ci\` is only supported with \`${prefix} review\`.`);
   if (values.fix && command !== 'audit') failOrReviewJson(`\`--fix\` is only supported with \`${prefix} audit\`.`);
   if (values['dry-run'] && !isMcp) failOrReviewJson(`\`--dry-run\` is only supported with \`${prefix} mcp add\` and \`${prefix} mcp remove\`.`);
-  const supportsJson = (command === 'status' && sub === undefined)
-    || isDoctor
-    || isMcpTutorial
-    || (command === 'skill' && sub === 'list')
-    || (command === 'summary' && sub === undefined)
-    || isReview
-    || isUpgrade;
+  const supportsJson = isStatus || isDoctor || isMcpTutorial || isSkillList || isSummary || isReview || isUpgrade;
   if (values.json && !supportsJson) {
     const commands = ['status', 'doctor', 'mcp tutorial', 'skill list', 'playbook', 'review', 'summary', 'upgrade', 'agent-context', 'which'];
     fail(`\`--json\` is only supported with ${commands.map(name => `\`${prefix} ${name}\``).join(', ')}.`);
   }
   if (isDoctor) {
-    rejectOptions(`${prefix} doctor`, [
-      ['--dir', values.dir !== undefined],
-      ['--client', values.client !== undefined],
-      ['--mode', values.mode !== undefined],
-      ['--bundle', values.bundle !== undefined],
-      ['--exclude', (values.exclude?.length ?? 0) > 0],
-      ['--yes', Boolean(values.yes)],
-    ]);
+    rejectUnsupportedOptions(`${prefix} doctor`, ['json', 'plain']);
     return runDoctorCommand({ env, json: Boolean(values.json) });
   }
   if (isMcpTutorial) {
-    rejectOptions(`${prefix} mcp tutorial`, [
-      ['--dir', values.dir !== undefined],
-      ['--client', values.client !== undefined],
-      ['--mode', values.mode !== undefined],
-      ['--bundle', values.bundle !== undefined],
-      ['--exclude', (values.exclude?.length ?? 0) > 0],
-      ['--yes', Boolean(values.yes)],
-    ]);
+    rejectUnsupportedOptions(`${prefix} mcp tutorial`, ['json', 'plain']);
     return runMcpTutorial({ env, json: Boolean(values.json) });
+  }
+  if (isStatus) rejectUnsupportedOptions(`${prefix} status`, ['dir', 'exclude', 'bundle', 'json', 'plain']);
+  if (isSummary) rejectUnsupportedOptions(`${prefix} summary`, ['dir', 'exclude', 'json', 'plain']);
+  if (isSkillList) rejectUnsupportedOptions(`${prefix} skill list`, ['bundle', 'yes', 'json', 'plain']);
+  if (isReview) rejectUnsupportedOptions(`${prefix} review`, ['dir', 'exclude', 'bundle', 'client', 'mode', 'plain', 'yes', 'base', 'ci', 'json'], failOrReviewJson);
+  if (isUpgrade && values.json) {
+    rejectUnsupportedOptions(`${prefix} upgrade --json`, ['dir', 'exclude', 'bundle', 'json', 'plain']);
+    return runUpgradeJson();
   }
   if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
     const display = lines.display;
@@ -863,17 +883,7 @@ async function main(): Promise<number> {
   if (command === undefined) return journey((opts) => start('integration', opts));
   if (command === 'audit') return runAudit(sub);
   if (command === 'add') return runAdd(sub);
-  if (isUpgrade) {
-    if (values.json) {
-      rejectOptions(`${prefix} upgrade --json`, [
-        ['--client', values.client !== undefined],
-        ['--mode', values.mode !== undefined],
-        ['--yes', Boolean(values.yes)],
-      ]);
-      return runUpgradeJson();
-    }
-    return journey(upgrade, { commandArgs: ['upgrade'] });
-  }
+  if (isUpgrade) return journey(upgrade, { commandArgs: ['upgrade'] });
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
   if (command === 'review' && sub === undefined) return review();
@@ -894,4 +904,8 @@ async function main(): Promise<number> {
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${usage(env)}`);
 }
-process.exitCode = await main().finally(() => workspace?.release());
+process.exitCode = await main().finally(() => workspace?.release()).catch(error => {
+  if (!(error instanceof ReceiptConflict || error instanceof StateFileError)) throw error;
+  process.stderr.write(`${sanitize(error.message)}\n`);
+  return 1;
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -9,6 +9,7 @@ import {
 } from '../src/audit.ts';
 import { RUNTIME_PATHS, isAuditArea, loadLocalBundle, unpackRelease } from '../src/bundle.ts';
 import { REVIEW_SKILL, skillRoute } from '../src/programs.ts';
+import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, sha256, storedZip, tempDir } from './helpers.ts';
 function copyBundle(source = SKILLS_SOURCE): string {
   const dir = tempDir('audit-bundle');
@@ -830,4 +831,105 @@ test('CLI: --fix is accepted only for full wizard audit and rejected on other co
   const auditAreaFix = await runWizard(['audit', 'webhooks', '--fix', '--bundle', dir, '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude: fakeClaude() });
   assert.equal(auditAreaFix.code, 2, auditAreaFix.stdout + auditAreaFix.stderr);
   assert.match(auditAreaFix.stderr, /`--fix` is only supported with the full `straddle-audit` workflow/);
+});
+
+test('CLI: audit --fix with closed stdin writes no receipt and mutates nothing without a viable automated client', async () => {
+  const emptyBin = tempDir('audit-empty-bin');
+
+  const bareRepo = nextRepo();
+  const bare = await runWizard(['audit', '--fix'], { cwd: bareRepo, env: { PATH: emptyBin } });
+  assert.equal(bare.code, 130, bare.stdout + bare.stderr);
+  assert.match(bare.stdout, /No signed-in agent/);
+  assert.equal(existsSync(join(bareRepo, WIZARD_DIR)), false, 'no .straddle-wizard dir or aborted receipt should be written');
+
+  const priorRepo = nextRepo();
+  const prior = newReceipt({ repo: priorRepo, program: 'audit', pid: process.pid });
+  prior.state = 'completed';
+  prior.stateReason = 'done';
+  saveReceipt(prior);
+  const priorPath = join(priorRepo, WIZARD_DIR, 'receipt.json');
+  const priorRaw = readFileSync(priorPath, 'utf8');
+  const withPrior = await runWizard(['audit', '--fix'], { cwd: priorRepo, env: { PATH: emptyBin } });
+  assert.equal(withPrior.code, 130, withPrior.stdout + withPrior.stderr);
+  assert.equal(readFileSync(priorPath, 'utf8'), priorRaw, 'prior audit receipt must remain unchanged');
+
+  const loggedOutRepo = nextRepo();
+  const loggedOutClaude = fakeClaude();
+  loggedOutClaude.setState({ loggedIn: false });
+  const loggedOutAuto = await runWizard(['audit', '--fix'], { cwd: loggedOutRepo, claude: loggedOutClaude });
+  assert.equal(loggedOutAuto.code, 130, loggedOutAuto.stdout + loggedOutAuto.stderr);
+  assert.equal(existsSync(join(loggedOutRepo, WIZARD_DIR)), false);
+
+  const loggedOutExplicit = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], { cwd: loggedOutRepo, claude: loggedOutClaude });
+  assert.equal(loggedOutExplicit.code, 130, loggedOutExplicit.stdout + loggedOutExplicit.stderr);
+  assert.match(loggedOutExplicit.stdout, /claude auth login/);
+  assert.equal(existsSync(join(loggedOutRepo, WIZARD_DIR)), false);
+
+  const missingExplicitRepo = nextRepo();
+  const missingExplicit = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], { cwd: missingExplicitRepo, env: { PATH: emptyBin } });
+  assert.equal(missingExplicit.code, 130, missingExplicit.stdout + missingExplicit.stderr);
+  assert.equal(existsSync(join(missingExplicitRepo, WIZARD_DIR)), false);
+
+  const manualRepo = nextRepo();
+  const manual = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'manual'], { cwd: manualRepo, claude: fakeClaude() });
+  assert.equal(manual.code, 130, manual.stdout + manual.stderr);
+  assert.equal(existsSync(join(manualRepo, WIZARD_DIR)), false);
+});
+
+test('an expired sign-in between automatic choice and audit preflight leaves the project untouched', async () => {
+  const repo = nextRepo();
+  const bin = tempDir('expiring-auth');
+  const cli = join(bin, 'claude');
+  writeFileSync(cli, `#!/bin/sh
+case "$*" in
+  --version) echo '2.1.347 (Claude Code)' ;;
+  'auth status --json')
+    if [ -e '${bin}/seen' ]; then echo '{"loggedIn":false}'; exit 1; fi
+    : > '${bin}/seen'
+    echo '{"loggedIn":true}' ;;
+  *) echo '[]' ;;
+esac
+`);
+  chmodSync(cli, 0o755);
+  const result = await runWizard(['audit', '--fix'], { cwd: repo, env: { PATH: bin } });
+  assert.equal(result.code, 130, result.stdout + result.stderr);
+  assert.match(result.stdout, /claude auth login/);
+  assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
+});
+
+test('CLI: audit --fix with closed stdin runs automated remediation for an explicit working client', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  const reportBefore = [
+    '# Straddle Audit Report',
+    '',
+    '## Findings',
+    '',
+    '| # | Severity | Location | Finding | Recovery | Status |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| 1 | High | src/webhooks.ts:1 | Missing signature check | Verify webhook signatures | open |',
+    '',
+  ].join('\n');
+  const reportAfter = [
+    '# Straddle Audit Report',
+    '',
+    'Status: clean',
+    '',
+    '## Findings',
+    '',
+    '| # | Severity | Location | Finding | Recovery | Status |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| 1 | High | src/webhooks.ts:1 | Missing signature check | Verify webhook signatures | resolved |',
+    '',
+  ].join('\n');
+  claude.sessions({
+    'straddle-audit': [
+      { steps: ['05-report'], writes: [{ path: 'straddle-audit-report.md', content: reportBefore }], text: 'STRADDLE_HANDOFF {"skill":"straddle-audit","status":"findings","next":"done"}' },
+      { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: '// fixed\n' }, { path: 'straddle-audit-report.md', content: reportAfter }], text: 'STRADDLE_HANDOFF {"skill":"straddle-audit","status":"findings","next":"done"}' },
+    ],
+  });
+  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), '// fixed\n');
+  assert.equal(readReceipt(repo).state, 'completed');
 });

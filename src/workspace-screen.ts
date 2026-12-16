@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fields, type Item } from './integration-draft.ts';
-import { discardPending, type Input, type Output } from './terminal.ts';
+import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize } from './tui.ts';
 
 export type BodyLine = string | { readonly markdown: string };
@@ -140,55 +140,68 @@ export class Numbered implements Screen {
     const keyMenu = page.keyIndex !== undefined;
     const rl = createInterface({ input, output: hidden || keyMenu ? undefined : stdout, terminal: true, historySize: 0 });
     stdout.write('\x1b[?2004h');
-    let paste: string | undefined;
     let masked = false;
-    const receive = (chunk: Buffer | string) => {
-      const value = chunk.toString();
-      if (value === '\x03' && page.detour && !page.editable) return send({ kind: 'back' });
-      if (value === '\x03') { this.release(); process.emit('SIGINT', 'SIGINT'); return; }
-      if (hidden && !masked && value !== '\x1b') {
+    const maskSecret = () => {
+      if (hidden && !masked) {
         stdout.write('********');
         masked = true;
       }
-      const start = value.indexOf('\x1b[200~');
-      if (paste !== undefined || start >= 0) {
-        const text = paste === undefined ? value.slice(start + 6) : paste + value;
-        const end = text.indexOf('\x1b[201~');
-        if (end < 0) {
-          // Keep enough to reject an oversized key and recognize a split end marker.
-          paste = text.length > 4103 ? text.slice(0, 4097) + text.slice(-6) : text;
-          return;
-        }
-        paste = undefined;
-        const pasted = text.slice(0, end);
+    };
+    const framer = createPasteFramer(stdin, {
+      maxPaste: hidden || keyMenu ? 4097 : undefined,
+      onPaste: (pasted) => {
+        if (page.kind === 'busy') return;
+        maskSecret();
         if (page.keyIndex !== undefined) send({ kind: 'input', value: pasted });
         else if (page.kind === 'input' || page.home) rl.write(clean(pasted));
         else if (hidden) {
           rl.write(null, { ctrl: true, name: 'u' });
           rl.write(pasted.replace(/[\x00-\x1f\x7f]/g, ' '));
         }
-        return;
-      }
-      if (page.home && value === '\x0b') {
-        page.home.draft = clean(rl.line);
-        return send({ kind: 'find' });
-      }
-      if (page.home && value === '\x1b' && rl.line) {
-        page.home.draft = '';
-        rl.write(null, { ctrl: true, name: 'e' });
-        rl.write(null, { ctrl: true, name: 'u' });
-        return;
-      }
-      if (value === '\x1b') { send({ kind: 'back' }); return; }
-      if (page.kind === 'busy' || (value.length > 1 && /[\r\n]/.test(value))) return;
-      if (hidden && rl.line.length > 4096 && value.length > 1) return;
-      input.write(chunk);
-    };
+      },
+      onData: (value, alone) => {
+        if (value === '\x03' && page.detour && !page.editable) return send({ kind: 'back' });
+        if (value === '\x03') { this.release(); process.emit('SIGINT', 'SIGINT'); return; }
+        if (value !== '\x1b') maskSecret();
+        if (page.home && value === '\x0b') {
+          page.home.draft = clean(rl.line);
+          return send({ kind: 'find' });
+        }
+        if (page.home && value === '\x1b' && rl.line) {
+          page.home.draft = '';
+          rl.write(null, { ctrl: true, name: 'e' });
+          rl.write(null, { ctrl: true, name: 'u' });
+          return;
+        }
+        if (value === '\x1b' || (value === '\x04' && !rl.line)) { send({ kind: 'back' }); return; }
+        if (page.kind === 'busy') return;
+        if (value === '\r') {
+          if (alone) input.write('\r');
+          return;
+        }
+        if (value === '\n') return;
+        if (/[\r\n]/.test(value)) {
+          if (page.home || page.kind === 'input') {
+            const text = clean(value.replace(/^[\r\n]+|[\r\n]+$/g, ''));
+            if (text) rl.write(text);
+          }
+          return;
+        }
+        if (hidden && rl.line.length > 4096 && value.length > 1) return;
+        input.write(value);
+      },
+    });
+    const receive = (chunk: Buffer | string) => framer.push(chunk);
     const end = () => send({ kind: 'back' });
-    stdin.once('end', end);
-    stdin.on('data', receive);
-    stdin.resume();
+    const onExit = () => this.release();
+    const terminate = (signal: 'SIGTERM' | 'SIGHUP') => {
+      this.release();
+      if (!process.listenerCount(signal)) process.exit(signal === 'SIGHUP' ? 129 : 143);
+    };
+    const onTerm = () => terminate('SIGTERM');
+    const onHup = () => terminate('SIGHUP');
     this.stop = () => {
+      framer.dispose();
       stdin.off('data', receive);
       stdin.off('end', end);
       stdin.pause();
@@ -197,8 +210,19 @@ export class Numbered implements Screen {
       stdin.setRawMode?.(wasRaw);
       stdout.write('\x1b[?2004l');
       if (hidden) stdout.write('\n');
+      process.off('exit', onExit);
+      process.off('SIGTERM', onTerm);
+      process.off('SIGHUP', onHup);
     };
-    if (page.kind === 'busy') return;
+    const attach = () => {
+      stdin.once('end', end);
+      stdin.on('data', receive);
+      stdin.resume();
+    };
+    process.once('exit', onExit);
+    process.prependOnceListener('SIGTERM', onTerm);
+    process.prependOnceListener('SIGHUP', onHup);
+    if (page.kind === 'busy') { attach(); return; }
     const prompt = page.home ? 'Type a question or choose a number · 0 Exit: '
       : page.kind === 'input' ? '> ' : page.kind === 'info' ? 'Enter to return: ' : `Choose [${page.index + 1}] · 0 Back: `;
     if (hidden) stdout.write('Key (hidden) · Enter Continue · Esc Back: ');
@@ -213,6 +237,7 @@ export class Numbered implements Screen {
       const answer = line.trim();
       if (page.kind === 'input') return send({ kind: 'input', value: clean(answer) });
       if (answer === '0' || page.kind === 'info') return send({ kind: 'back' });
+      if (page.home && !answer) { rl.prompt(); return; }
       if (filterable && answer.startsWith('/')) {
         matches = answer === '/' ? undefined : matchingItems(page.items, answer.slice(1));
         if (!matches) page.items.forEach(option);
@@ -242,5 +267,6 @@ export class Numbered implements Screen {
       if (keyMenu) stdout.write(`\n${prompt}`);
       else rl.prompt();
     });
+    attach();
   }
 }

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 
@@ -194,6 +194,45 @@ export function prepareCommand(bin: string, args: string[], env: NodeJS.ProcessE
     bin: systemTool('cmd.exe', env), args: ['/v:off', '/d', '/s', '/c', line],
     options: { env, windowsVerbatimArguments: true },
   };
+}
+
+export interface ProbeResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export async function runProbe(
+  bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, cwd?: string, platform = process.platform, signal?: AbortSignal,
+): Promise<ProbeResult> {
+  let command;
+  try {
+    command = prepareCommand(bin, args, env, platform);
+  } catch {
+    return { status: null, stdout: '', stderr: '', timedOut: false };
+  }
+  if (signal?.aborted) return { status: null, stdout: '', stderr: '', timedOut: false };
+  return new Promise(resolve => {
+    let timedOut = false;
+    const child = execFile(command.bin, command.args, {
+      ...command.options, cwd, encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      const status = !error ? 0 : typeof error.code === 'number' ? error.code : null;
+      // A timed-out process can leave plausible but incomplete JSON in its pipe.
+      resolve(status === null
+        ? { status, stdout: '', stderr: '', timedOut }
+        : { status, stdout: stdout.trim(), stderr: stderr.trim(), timedOut: false });
+    });
+    const stop = () => {
+      if (child.pid && child.exitCode === null && child.signalCode === null) terminateProcessTree(child.pid, 'SIGKILL', env, platform);
+    };
+    const timer = setTimeout(() => { timedOut = true; stop(); }, timeout);
+    signal?.addEventListener('abort', stop, { once: true });
+    child.stdin?.end();
+  });
 }
 
 // Windows PowerShell 5.1 (and pwsh in Legacy mode) drops an empty native argument, doesn't escape quotes or a trailing

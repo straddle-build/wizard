@@ -5,7 +5,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ADD_CAPABILITIES, detectedAddCapabilities, isAddCapability, type AddCapability } from './add.ts';
-import { loadCachedRelease, loadLocalBundle, type Bundle } from './bundle.ts';
+import { isOffline, loadCachedRelease, loadLocalBundle, type Bundle } from './bundle.ts';
 import { discover, globPattern, isStraddleSdkVersion, openRegular, type RepoFacts, type StraddleNotification } from './discovery.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
@@ -400,13 +400,13 @@ async function fetchBoundedText(url: string, opts: { timeoutMs: number; maxBytes
 
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(opts.timeoutMs) });
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     throw new Error(`HTTP ${response.status} from ${cleanText(url, 120)}`);
   }
 
   const declaredSize = Number(response.headers.get('content-length') ?? NaN);
   if (Number.isFinite(declaredSize) && declaredSize > opts.maxBytes) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     throw new Error(`Response exceeded ${opts.maxBytes} byte limit from ${cleanText(url, 120)}`);
   }
 
@@ -415,12 +415,12 @@ async function fetchBoundedText(url: string, opts: { timeoutMs: number; maxBytes
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
       if (total > opts.maxBytes) {
-        await reader.cancel().catch(() => {});
+        await reader.cancel().catch(() => { });
         throw new Error(`Response exceeded ${opts.maxBytes} byte limit from ${cleanText(url, 120)}`);
       }
       chunks.push(value);
@@ -571,8 +571,8 @@ function summarizeReleaseLines(lines: readonly string[]): Pick<
       const heading = headingMatch[1]!.toLowerCase();
       section = /breaking\s+change|⚠/i.test(heading) ? 'breaking'
         : /deprecat/i.test(heading) ? 'deprecation'
-        : /feature|added|enhancement|new\b/i.test(heading) ? 'features'
-        : 'other';
+          : /feature|added|enhancement|new\b/i.test(heading) ? 'features'
+            : 'other';
       continue;
     }
     const bullet = rawLine.replace(/^[-*•]\s+/, '').trim();
@@ -660,7 +660,7 @@ export function parseSdkReleasesAtom(xml: string): UpgradeSdkReleaseNote[] {
     const isHtml = contentEl !== null && (contentEl.attrs.type === 'html' || contentEl.attrs.type === 'xhtml' || /&lt;\/?[a-z]/i.test(contentEl.content));
     const lines = !contentEl ? []
       : isHtml ? htmlToStructuredLines(contentEl.content)
-      : decodeEntities(contentEl.content).split(/\r?\n/).map((l) => cleanText(l, 300)).filter(Boolean);
+        : decodeEntities(contentEl.content).split(/\r?\n/).map((l) => cleanText(l, 300)).filter(Boolean);
 
     notes.push({
       version: extracted.version,
@@ -1075,7 +1075,7 @@ export async function runUpgradeAudit(opts: UpgradeAuditOptions): Promise<Upgrad
   const env = opts.env ?? process.env;
   const checkedAt = (opts.now ?? new Date()).toISOString();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const offline = opts.offline ?? ['1', 'true', 'yes'].includes((env.STRADDLE_WIZARD_OFFLINE ?? '').trim().toLowerCase());
+  const offline = opts.offline ?? isOffline(env);
 
   const facts = opts.facts ?? discover(repo, exclude);
   const { entry: sdkEntry, legacyPackage } = resolveSdkForFacts(facts);

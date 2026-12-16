@@ -425,3 +425,68 @@ for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {
     assert.equal(io.input.isRaw, false);
   });
 }
+
+test('approved view without a question uses the full panel in small terminals, scrolls directly and clears on tampering', rich, async t => {
+  const s = session();
+  s.send({
+    question: null,
+    plan: {
+      state: 'approved', label: 'Approved', approvalHash: 'b301617d2daf7726d2907551c863373f4886b939ceb74b53ae13170ccdda7db3',
+      detail: 'Plan state: Approved. The plan is unchanged.',
+      planPath: '/work/shop/straddle-integration-plan.md',
+      visualPath: '/work/shop/straddle-plan-visual.html', visualExists: true,
+    },
+    decisions: [
+      { number: 'Q1', topic: 'Integration type', choice: 'direct', source: 'developer', status: 'settled' },
+      { number: 'Q2', topic: 'Products', choice: 'Charges and payouts', source: 'developer', status: 'settled' },
+      { number: 'Q3', topic: 'Bank connection', choice: 'Plaid Link', source: 'developer', status: 'settled' },
+      { number: 'Q4', topic: 'Notification path', choice: 'Polling endpoint', source: 'developer', status: 'settled' },
+    ],
+  });
+  const { app, screen, resize } = await terminal(t, s);
+  const small = resize(40, 12);
+  assert.match(small, /Approved b301617d/);
+  assert.match(small, /PgUp\/PgDn  r Refresh  q Exit/);
+  assert.doesNotMatch(small, /Tab Scroll/);
+  app.press('pagedown');
+  assert.match(screen(), /Ready for Integrate or Test/);
+  app.press('home');
+  assert.match(screen(), /Waiting for a question/);
+  app.press('tab');
+  assert.match(screen(), /Ready for Integrate or Test/);
+
+  const medium = resize(60, 18);
+  assert.match(medium, /Approved b301617d/);
+  assert.match(medium, /Ready for Integrate or Test/);
+
+  const wide = resize(112, 44);
+  assert.match(wide, /Visual: \/work\/shop\/straddle-plan-visual\.html/);
+
+  s.send({
+    plan: {
+      ...s.snapshot.plan, state: 'modified-after-approval', label: 'Modified after approval',
+      approvalHash: null, detail: 'the plan changed after you approved it',
+    },
+  });
+  await setImmediate();
+  const tampered = resize(40, 12);
+  assert.match(tampered, /Modified after approval/);
+  assert.doesNotMatch(tampered, /b301617d/);
+  assert.doesNotMatch(tampered, /Ready for Integrate or Test/);
+});
+
+test('numbered mode moves preview focus to the selected option when choosing a different number', { timeout: 3000 }, async t => {
+  const io = streams(t, false);
+  const s = session();
+  const result = runCompanionWorkbench(s.host, { ...io, plain: true });
+  await io.see('Redirect buyer');
+  io.input.write('p 2\n');
+  await io.see('Open inline form');
+  io.input.write('1\n');
+  await io.see('Sent: Hosted checkout');
+  io.input.end('q\n');
+  assert.equal(await result, 0);
+  const lastFrame = io.bytes().split('Straddle Wizard · Companion').at(-1) ?? '';
+  assert.match(lastFrame, /> 1\. Hosted checkout/);
+  assert.doesNotMatch(lastFrame, /> 2\. Embedded form/);
+});

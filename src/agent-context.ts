@@ -152,7 +152,7 @@ const askSpec = {
   inputs: [{ name: 'question', required: true }, { ...client, choices: HEADLESS_ASK_CLIENTS }], flags: ['--client', '--bundle', '--plain', '--yes'],
   effects: ['client_check', ...pluginEffects, 'agent_session'], output: 'text',
   approval: 'Confirm any plugin download unless using --yes. No project or account access.',
-  prerequisites: ['Installed and signed-in coding agent (Claude Code or Codex)', 'Straddle plugin bundle with straddle-ask'],
+  prerequisites: ['Installed and signed-in coding agent (Claude Code)', 'Straddle plugin bundle with straddle-ask'],
   recovery: { argv: ['doctor'], note: 'Check installed coding agents or browse docs.straddle.com. Doctor also verifies configured Straddle credentials with Straddle.' },
   next: ['playbook.list', 'agent-context', 'which'],
 } satisfies ActionSpec;

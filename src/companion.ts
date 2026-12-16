@@ -265,7 +265,8 @@ function stateDirectory(env: NodeJS.ProcessEnv, repo?: string, create = false): 
   }
   for (const path of [base, root, dir]) {
     if (create) mkdirSync(path, { recursive: true, mode: 0o700 });
-    const info = lstatSync(path);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) throw new CompanionError(NOT_FOUND);
     requireValid(info.isDirectory(), PRIVATE);
     if (path === dir || (path === base && env.STRADDLE_WIZARD_STATE_DIR)) privateEntry(info, true);
   }
@@ -278,8 +279,12 @@ const repoKey = (repo: string) => createHash('sha256').update(repo).digest('hex'
 const exclusive = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW;
 
 function readRun(path: string, runId?: string): Run {
-  privateEntry(lstatSync(dirname(path)), true);
-  privateEntry(lstatSync(path), false);
+  const dirInfo = lstatSync(dirname(path), { throwIfNoEntry: false });
+  if (!dirInfo) throw new CompanionError(NOT_FOUND);
+  privateEntry(dirInfo, true);
+  const fileInfo = lstatSync(path, { throwIfNoEntry: false });
+  if (!fileInfo) throw new CompanionError(NOT_FOUND);
+  privateEntry(fileInfo, false);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
@@ -326,7 +331,14 @@ function locked<T>(path: string, action: () => T, mode: 'publish' | 'read' = 'pu
 function locate(runId: string, env: NodeJS.ProcessEnv): string {
   requireValid(COMPANION_RUN_ID.test(runId), NOT_FOUND);
   const dir = stateDirectory(env);
-  for (const name of readdirSync(dir)) {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch (error) {
+    if (field(error, 'code') === 'ENOENT') throw new CompanionError(NOT_FOUND);
+    throw error;
+  }
+  for (const name of entries) {
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
     const path = join(dir, name);
     try { if (readRun(path).runId === runId) return path; } catch { /* Unrelated projects may have inaccessible state. */ }
@@ -451,16 +463,20 @@ function fingerprint(file: RepoFile): string | null {
   return file.kind === 'read' ? file.sha256 : null;
 }
 
+const decisionNumber = (value: string) => value.replace(/^q(?=\d)/i, '').replace(/\.$/, '').toLowerCase();
+
+function isQuestionSettled(question: CompanionQuestion | null, file: RepoFile): boolean {
+  if (!question) return false;
+  const target = decisionNumber(question.number ?? question.id);
+  return target.length > 0 && decisions(file).some(row => row.number.length > 0 && decisionNumber(row.number) === target && row.status !== 'open');
+}
+
 function selectionProblem(run: Run, revision: number, exclude: readonly string[]): string | null {
   if (run.connection !== 'connected') return 'Companion is not connected.';
   if (!run.question || run.revision !== revision) return STALE;
   const file = readRepoFile(run.repoPath, INTEGRATION_PLAN, exclude);
   if (file.kind === 'skipped' || fingerprint(file) !== run.publishedPlanSha256) return 'The plan changed. Ask for an updated question.';
-  const number = (value: string) => value.replace(/^q(?=\d)/i, '').replace(/\.$/, '').toLowerCase();
-  const target = number(run.question.number ?? run.question.id);
-  if (target.length > 0 && decisions(file).some(row => row.number.length > 0 && number(row.number) === target && row.status !== 'open')) {
-    return 'This decision is no longer open.';
-  }
+  if (isQuestionSettled(run.question, file)) return 'This decision is no longer open.';
   return null;
 }
 
@@ -611,9 +627,9 @@ async function input(stream: NodeJS.ReadableStream, optional: boolean): Promise<
   return parseJson(Buffer.concat(chunks, bytes).toString('utf8'));
 }
 
-function publishQuestion(repo: string, payload: unknown) {
+function publishQuestion(file: RepoFile, payload: unknown) {
   const question = parseQuestion(record(payload, ['question']).question);
-  const publishedPlanSha256 = fingerprint(readRepoFile(repo, INTEGRATION_PLAN, []));
+  const publishedPlanSha256 = fingerprint(file);
   return { question, publishedPlanSha256, previewOptionId: null, pendingSelection: null };
 }
 
@@ -630,11 +646,14 @@ function sync(run: Run, revision: number, payload: unknown): Run {
       const message = record(payload, ['kind', 'reason']).reason;
       return disconnected(run, 'agent', message === undefined ? undefined : prose(message));
     }
-    default:
+    default: {
+      const file = readRepoFile(run.repoPath, INTEGRATION_PLAN, []);
+      const cleared = !!run.pendingSelection && !isQuestionSettled(run.question, file);
       return {
-        ...run, ...publishQuestion(run.repoPath, payload), revision: revision + 1,
-        notice: run.pendingSelection ? 'The conversation changed. The previous selection was cleared.' : null
+        ...run, ...publishQuestion(file, payload), revision: revision + 1,
+        notice: cleared ? 'The conversation changed. The previous selection was cleared.' : null
       };
+    }
   }
 }
 
@@ -737,7 +756,7 @@ export async function runCompanionAgentCommand(args: readonly string[], opts: Ag
         }
         const run = saveRun(path, {
           ...agent, runId: randomBytes(16).toString('hex'), repoPath: repo, connection: 'pending',
-          wizardPid: null, revision: 1, previewSeq: 0, notice: null, ...publishQuestion(repo, payload)
+          wizardPid: null, revision: 1, previewSeq: 0, notice: null, ...publishQuestion(readRepoFile(repo, INTEGRATION_PLAN, []), payload)
         });
         return { run, created: true };
       });

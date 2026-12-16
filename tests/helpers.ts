@@ -8,10 +8,23 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { RUNTIME_PATHS, releaseDir } from '../src/bundle.ts';
-import type { Receipt } from '../src/receipt.ts';
+import { loadReceipt, type Receipt } from '../src/receipt.ts';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const CLI = join(ROOT, 'src', 'cli.ts');
+
+export const ASK_STREAM = `
+console.log(JSON.stringify({
+  type: 'system', subtype: 'init', permissionMode: 'dontAsk', skills: [], slash_commands: [],
+  tools: ['mcp__straddle-docs__search-documentation'], mcp_servers: [{ name: 'straddle-docs', status: 'connected' }],
+}));
+function docs(page, excerpt) {
+  const text = '[Guide: docs.straddle.com]\\nTitle: Docs\\nLink: https://docs.straddle.com/' + page + '\\nPage: ' + page + '\\nContent: ' + excerpt;
+  console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text }] }] } }));
+}
+function answer(text) { console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '[[' + text + ']]\\n' }] } })); }
+function guideAnswer(text) { docs('guides/payments/statuses', text); answer(text); }
+`;
 
 // A straddle-build/skills checkout: the local --bundle most tests use, and the content of the fixture plugin releases.
 export const SKILLS_SOURCE = process.env.STRADDLE_SKILLS_SOURCE ?? join(ROOT, '.straddle-skills');
@@ -176,7 +189,7 @@ export function runWizard(args: string[], opts: { cwd: string; input?: string[];
     // Nothing listens here, so a test that forgets its fixture release server never reaches GitHub.
     STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
     // Never reach npm/PyPI/GitHub/docs.straddle.com unless a test explicitly points to local fixture servers.
-    STRADDLE_WIZARD_OFFLINE: '1',
+    STRADDLE_WIZARD_OFFLINE: opts.env?.STRADDLE_WIZARD_RELEASES ? '0' : '1',
     ...(opts.claude ? { FAKE_CLAUDE_STATE: opts.claude.state } : {}),
     ...opts.env,
   };
@@ -192,7 +205,9 @@ export function runWizard(args: string[], opts: { cwd: string; input?: string[];
 }
 
 export function readReceipt(repo: string): Receipt {
-  return JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')) as Receipt;
+  const loaded = loadReceipt(repo);
+  if (loaded.kind !== 'found') throw new Error(loaded.kind === 'invalid' ? loaded.reason : 'No receipt');
+  return loaded.receipt;
 }
 
 // A zip in kit-release's plugin archive layout: stored entries with Unix file modes, in the order given.

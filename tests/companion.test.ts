@@ -773,3 +773,46 @@ test('an explicit older bundle reports no Companion support without creating a p
   assert.equal(supported.json.bundleSupportsCompanion, true);
   assert.equal(supported.json.status, 'fallback');
 });
+
+test('sync omits the cleared-selection notice once the answered question is recorded on disk, and keeps it when superseded', async t => {
+  const { repo, open, attach, call } = fixture(t);
+  writeFiles(repo, { [INTEGRATION_PLAN]: plan });
+  const id = await open();
+  const host = attach(id);
+  assert.equal(host.select(1, 'plaid').accepted, true);
+  assert.equal((await call(['check', id, '1'])).json.valid, true);
+  const withQ2Settled = plan.replace('open (round 1) | open | awaiting answer', 'Plaid Link | developer | existing Link')
+    + '| 3 | Notifications | open | open | awaiting answer |\n';
+  writeFileSync(join(repo, INTEGRATION_PLAN), withQ2Settled);
+  const q3 = { ...question, id: 'question-3', number: 'Q3', title: 'Notifications', prompt: 'Webhooks or polling?' };
+  assert.equal((await call(['sync', id, '1'], { question: q3 })).json.revision, 2);
+  const afterQ2 = host.refresh();
+  assert.equal(afterQ2.pendingSelection, null);
+  assert.equal(afterQ2.notice, null);
+
+  assert.equal(host.select(2, 'bridge').accepted, true);
+  assert.equal((await call(['check', id, '2'])).json.valid, true);
+  writeFileSync(join(repo, INTEGRATION_PLAN), withQ2Settled.replace('| 3 | Notifications | open | open | awaiting answer |', '| 3 | Notifications | Webhooks | developer | public URL |'));
+  assert.equal((await call(['sync', id, '2'], { question: null })).json.revision, 3);
+  const afterQ3 = host.refresh();
+  assert.equal(afterQ3.question, null);
+  assert.equal(afterQ3.notice, null);
+
+  const withQ4Open = readFileSync(join(repo, INTEGRATION_PLAN), 'utf8') + '| 4 | Payouts | open | open | awaiting answer |\n';
+  writeFileSync(join(repo, INTEGRATION_PLAN), withQ4Open);
+  const q4 = { ...question, id: 'question-4', number: 'Q4', title: 'Payouts', prompt: 'Include payouts?' };
+  assert.equal((await call(['sync', id, '3'], { question: q4 })).json.revision, 4);
+  assert.equal(host.select(4, 'plaid').accepted, true);
+  assert.equal((await call(['sync', id, '4'], { question: null })).json.revision, 5);
+  assert.equal(host.refresh().notice, 'The conversation changed. The previous selection was cleared.');
+});
+
+test('missing Companion state directory reports no matching run instead of a permissions error', t => {
+  const { repo, env, state } = fixture(t);
+  assert.equal(existsSync(state), false);
+  assert.deepEqual(
+    resolveCompanionRunForPane({ runId: '0123456789abcdef0123456789abcdef', repo, env }),
+    { kind: 'none', reason: 'No matching Companion run is available.' },
+  );
+  assert.equal(existsSync(state), false);
+});

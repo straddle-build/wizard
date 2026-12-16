@@ -20,7 +20,7 @@ import { clean, formatBody, type Action, type BodyLine, type Page, type Screen, 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
   readonly section?: string;
-  private active = false;
+  private lifecycle: 'initial' | 'active' | 'released' = 'initial';
   private repo = '';
   private stack = '';
   private blocks: BodyLine[] = [];
@@ -45,7 +45,7 @@ export class Workspace extends Prompter {
 
   release() {
     this.screen.release();
-    this.active = false;
+    if (this.lifecycle === 'active') this.lifecycle = 'released';
     process.off('SIGINT', this.interrupt);
     if (this.section) {
       const text = this.printOnExit ?? formatBody(this.takeBlocks(), super.reportLook?.width ?? 80).join('\n');
@@ -82,10 +82,12 @@ export class Workspace extends Prompter {
   }
 
   private async show(page: Page): Promise<Action> {
-    if (!this.active) {
+    if (this.lifecycle !== 'active') {
       process.prependListener('SIGINT', this.interrupt);
-      await discardPending(process.stdin);
-      this.active = true;
+      if (!(this.lifecycle === 'initial' && page.kind === 'home')) await discardPending(process.stdin);
+      this.lifecycle = 'active';
+    } else {
+      await this.screen.discardInput?.();
     }
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
@@ -122,7 +124,6 @@ export class Workspace extends Prompter {
       }));
       return input.kind === 'input' ? input.value : null;
     }, question => this.answer(question, opts, title));
-    await this.screen.discardInput?.();
   }
 
   override async askChoice(field: keyof Choices, opts: InlineOptions) {
@@ -133,10 +134,7 @@ export class Workspace extends Prompter {
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, run,
-      show: async view => {
-        if (this.active && (view.home || view.detour)) await this.screen.discardInput?.();
-        return this.show(this.page(view));
-      },
+      show: view => this.show(this.page(view)),
       ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
     });
   }
@@ -241,13 +239,16 @@ export class Workspace extends Prompter {
           if (!current) return;
           if (message.kind === 'checking') { waiting(message.title); return; }
           if (message.kind === 'confirm') {
-            this.screen.show(this.page({
-              kind: 'menu', title: message.title, lines: message.lines.map(clean),
-              items: message.options.map((label) => ({ label }))
-            }), (action) => {
-              if (action.kind !== 'choose' || action.index !== 0) { resolve(null); return; }
-              waiting('Downloading and verifying skills…');
-              worker.postMessage(action.index);
+            void Promise.resolve(this.screen.discardInput?.()).then(() => {
+              if (!current) return;
+              this.screen.show(this.page({
+                kind: 'menu', title: message.title, lines: message.lines.map(clean),
+                items: message.options.map((label) => ({ label }))
+              }), (action) => {
+                if (action.kind !== 'choose' || action.index !== 0) { resolve(null); return; }
+                waiting('Downloading and verifying skills…');
+                worker.postMessage(action.index);
+              });
             });
             return;
           }

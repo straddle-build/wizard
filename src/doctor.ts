@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import {
   API_MCP_URL,
   CLIENT_NAMES,
@@ -17,7 +16,7 @@ import {
   type PluginState,
 } from './clients.ts';
 import { straddleConfiguration } from './configuration.ts';
-import { safeSubprocessEnv } from './exec-path.ts';
+import { runProbe, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { bundledCli, type StraddleCli } from './straddle-cli.ts';
 import { WIZARD_VERSION } from './version.ts';
@@ -27,7 +26,6 @@ const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
 const MIN_NODE_REQUIREMENT = '>=22.18';
 const CLI_DOCTOR_TIMEOUT_MS = 20_000;
-const MAX_CLI_OUTPUT_BYTES = 1_048_576;
 const MISSING_KEY_HINT = 'Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell. For instructions on obtaining a key, run `straddle auth setup`.';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
@@ -56,6 +54,7 @@ export interface DoctorClient {
   label: string;
   installed: boolean;
   version: string | null;
+  timedOut?: true;
   loggedIn?: boolean | null;
   plugin?: PluginState['state'];
   mcp: DoctorMcpState;
@@ -156,7 +155,7 @@ function parseCapabilities(raw: unknown): DoctorCapabilities | null {
   };
 }
 
-function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): { cli: DoctorReport['cli']; hints: string[] } {
+async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): Promise<{ cli: DoctorReport['cli']; hints: string[] }> {
   const shellConfig = straddleConfiguration(env);
   if (cli.kind === 'missing') {
     const hints = [
@@ -171,20 +170,11 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): { c
     };
   }
 
-  const run = spawnSync(cli.path, ['doctor', '--verify-auth', '--json'], {
-    env: safeSubprocessEnv(env),
-    encoding: 'utf8',
-    timeout: CLI_DOCTOR_TIMEOUT_MS,
-    maxBuffer: MAX_CLI_OUTPUT_BYTES,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  const stdout = run.stdout ?? '';
-  const stderr = run.stderr ?? '';
+  const run = await runProbe(cli.path, ['doctor', '--verify-auth', '--json'], safeSubprocessEnv(env), CLI_DOCTOR_TIMEOUT_MS);
+  const { stdout, stderr, timedOut } = run;
   const envelope = parseJson(stdout);
   if (!isPlainObject(envelope)) {
     const unsupported = /unknown flag:\s*--verify-auth/i.test(`${stderr}\n${stdout}`);
-    const timedOut = (run.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
     const hint = unsupported
       ? 'Upgrade @straddlecom/wizard so the bundled @straddlecom/cli is 1.2.0 or later.'
       : timedOut
@@ -295,6 +285,7 @@ function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): { c
 }
 
 function classifyAgentMcp(state: ClientState): DoctorMcpState {
+  if (state.timedOut && !state.version) return 'unverified';
   if (state.name !== 'cursor' && state.name !== 'opencode' && state.version === null) return 'missing';
   if (state.mcpServers.state === 'unverified') return 'unverified';
   const api = state.mcpServers.servers['straddle-api'];
@@ -318,35 +309,37 @@ function classifyExtraMcp(state: ExtraMcpClientState): DoctorMcpState {
   return 'missing';
 }
 
-function checkClients(
+async function checkClients(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   prefix: string,
-): { clients: DoctorReport['clients']; hints: string[] } {
-  const items: DoctorClient[] = [
-    ...CLIENT_NAMES.map((name): DoctorClient => {
-      const state = inspectClient(name, env, null, platform);
+): Promise<{ clients: DoctorReport['clients']; hints: string[] }> {
+  const items = await Promise.all([
+    ...CLIENT_NAMES.map(async (name): Promise<DoctorClient> => {
+      const state = await inspectClient(name, env, null, platform, { diagnostic: true });
       return {
         name: state.name,
         label: state.label,
         installed: state.version !== null,
         version: state.version,
+        timedOut: state.timedOut,
         loggedIn: state.loggedIn,
         plugin: state.plugin.state,
         mcp: classifyAgentMcp(state),
       };
     }),
-    ...MCP_ONLY_CLIENT_NAMES.map((name): DoctorClient => {
-      const state = inspectExtraMcpClient(name, env, platform);
+    ...MCP_ONLY_CLIENT_NAMES.map(async (name): Promise<DoctorClient> => {
+      const state = await inspectExtraMcpClient(name, env, platform, { diagnostic: true });
       return {
         name: state.name,
         label: state.label,
         installed: state.version !== null,
         version: state.version,
+        timedOut: state.timedOut,
         mcp: classifyExtraMcp(state),
       };
     }),
-  ];
+  ]);
 
   const installed = items.filter((item) => item.installed).map((item) => item.name);
   const mcpRegistered = items.filter((item) => item.mcp === 'registered').map((item) => item.name);
@@ -355,10 +348,14 @@ function checkClients(
   let hasWarn = false;
 
   for (const item of items) {
+    if (item.timedOut) {
+      hasWarn = true;
+      hints.push(`A check for ${item.label} timed out. Verify the agent responds and run doctor again.`);
+    }
     if (item.mcp === 'foreign') {
       hasFail = true;
       hints.push(`Fix the non-Straddle MCP entry in ${item.label} so straddle-api points to ${API_MCP_URL} and straddle-docs to ${DOCS_MCP_URL}.`);
-    } else if (item.mcp === 'unverified') {
+    } else if (item.mcp === 'unverified' && !item.timedOut) {
       hasFail = true;
       hints.push(`Fix the unreadable or invalid MCP configuration in ${item.label}.`);
     } else if (item.mcp === 'disabled') {
@@ -371,6 +368,10 @@ function checkClients(
       hasWarn = true;
       hints.push(`Sign in to ${item.label} before running automated Wizard sessions.`);
     }
+    if (item.installed && item.name !== 'omp' && item.loggedIn === null) {
+      hasWarn = true;
+      hints.push(`Could not verify sign-in for ${item.label}. Check the agent before launching it.`);
+    }
     if (item.installed && item.plugin === 'disabled') {
       hasWarn = true;
       const install = isClientName(item.name) && PLUGIN_INSTALL_CLIENTS.includes(item.name) ? ` or run \`${prefix} install --client ${item.name}\`` : '';
@@ -381,7 +382,7 @@ function checkClients(
   if (!installed.includes('antigravity') && detectAntigravityApp(env, platform).detected) {
     hints.push(`Google Antigravity app detected. Use \`${prefix} integration --mode manual\` to paste a handoff, or install Google Antigravity CLI (\`agy\`) to launch it from Wizard.`);
   }
-  if (installed.length === 0) {
+  if (installed.length === 0 && !items.some(item => item.timedOut)) {
     hasWarn = true;
     hints.push(`Install a supported client (${MCP_CLIENT_NAMES.map(name => MCP_CLIENT_LABEL[name]).join(', ')}) or add its CLI to PATH.`);
   }
@@ -419,13 +420,14 @@ function worstStatus(statuses: readonly DoctorStatus[]): DoctorStatus {
   return 'ok';
 }
 
-export function runDoctor(options: DoctorOptions = {}): DoctorReport {
+export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorReport> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const prefix = wizardCommandPrefix({ env });
   const nodeResult = checkNode(options.nodeVersion ?? process.versions.node, prefix);
-  const cliResult = checkCli(options.cli ?? bundledCli(), env, prefix);
-  const clientsResult = checkClients(env, platform, prefix);
+  const [cliResult, clientsResult] = await Promise.all([
+    checkCli(options.cli ?? bundledCli(), env, prefix), checkClients(env, platform, prefix),
+  ]);
   const status = worstStatus([nodeResult.node.status, cliResult.cli.status, clientsResult.clients.status]);
   return {
     wizard: WIZARD_VERSION,
@@ -482,7 +484,7 @@ export function formatDoctorReport(report: DoctorReport): string {
   );
 
   for (const item of report.clients.items) {
-    const installPart = item.installed ? `installed (${item.version ?? 'unknown'})` : 'not installed';
+    const installPart = item.installed ? `installed (${item.version ?? 'unknown'})` : item.timedOut ? 'version check timed out' : 'not installed';
     const loginPart = item.installed && item.loggedIn !== undefined && item.loggedIn !== null
       ? `, ${item.loggedIn ? 'signed in' : 'not signed in'}`
       : '';
@@ -499,8 +501,8 @@ export function formatDoctorReport(report: DoctorReport): string {
   return `${lines.join('\n')}\n`;
 }
 
-export function runDoctorCommand(options: RunDoctorCommandOptions = {}): number {
-  const report = runDoctor(options);
+export async function runDoctorCommand(options: RunDoctorCommandOptions = {}): Promise<number> {
+  const report = await runDoctor(options);
   const out = options.stdout ?? process.stdout;
   out.write(options.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorReport(report));
   return report.status === 'fail' ? 1 : 0;
