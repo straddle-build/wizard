@@ -9,7 +9,8 @@ import {
   isCapabilityDetected, missingAddCapabilities, resolveAddCapability, type AddCapability,
 } from './add.ts';
 import {
-  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, type Blocked,
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  type Blocked,
 } from './agent-choice.ts';
 import {
   actionableAuditFindings, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
@@ -2897,26 +2898,52 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
   }
   let chosenClient: ReviewClientName | undefined = opts.client;
   if (!chosenClient) {
-    const clients = ['claude', 'codex'] as const;
-    const states = await Promise.all(clients.map(name => inspectClient(name, opts.env)));
-    const installed = clients.filter((_, i) => states[i]!.version !== null);
-    if (!installed.length) {
-      io.say(`Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex, then run \`${prefix} review --base <ref>\`.`);
+    const interactive = Boolean(opts.workspace || io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
+    const launcher = launchingAgent(opts.env);
+    const savedPref = loadAgentPreference(opts.env);
+    let readiness = null;
+    let resolved = resolveAgent({ task: 'review', launcher, saved: savedPref, readiness: null });
+    if (resolved.kind === 'pending') {
+      readiness = await detectAgentReadiness(opts.env);
+      resolved = resolveAgent({ task: 'review', launcher, saved: savedPref, readiness });
+    }
+    if (resolved.kind === 'active' && isReviewClientName(resolved.name)) {
+      chosenClient = resolved.name;
+    } else if (resolved.kind === 'none') {
+      if (resolved.blocked) {
+        io.say(sanitize(formatBlockedReason(resolved.blocked)));
+        io.say();
+        return interactive ? null : 1;
+      }
+      const reviewReadiness = (readiness ?? []).filter(entry => isReviewClientName(entry.name));
+      const anyInstalled = reviewReadiness.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
+      io.say(anyInstalled
+        ? `Neither Claude Code nor Codex is ready for payment review. ${reviewReadiness.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
+        : `Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex, then run \`${prefix} review --base <ref>\`.`);
       io.say();
       return null;
-    }
-    if (installed.length === 1) {
-      chosenClient = installed[0]!;
-    } else {
+    } else if (resolved.kind === 'choose') {
+      const options = resolved.options.filter(isReviewClientName);
+      if (resolved.blocked) {
+        io.say(sanitize(formatBlockedReason(resolved.blocked)));
+        if (!interactive) {
+          io.say();
+          return 1;
+        }
+      }
       const picked = await io.choose('Which agent should run the read-only payment review?', [
-        ...installed.map((name) => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
+        ...options.map((name) => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
         { label: 'Back', value: null },
       ], 0);
       io.say();
       if (!picked) return null;
       chosenClient = picked;
+      if (interactive && (!savedPref || supportsTask(savedPref, 'review'))) {
+        trySavePreference(opts.env, io, picked);
+      }
     }
   }
+  if (!chosenClient) return null;
   // Standalone review owns interrupts through preparation, launch and cleanup.
   active.clientRunning = true;
   const result = await runStandaloneReview({

@@ -4,11 +4,15 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  type Blocked,
+} from './agent-choice.ts';
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
   BINARY, CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, MCP_BINARY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES,
-  MCP_ONLY_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS,
+  MCP_ONLY_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
   applyFilePlan, displayCommand, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
   isClientName, isExtraMcpClientState, isMcpClientName, isMcpOnlyClientName, mcpAddPlan, mcpRemovePlan,
   isReviewClientName, removePlan, runCommands, sessionPluginPlan, updatePlan,
@@ -821,17 +825,69 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
     json,
     client: explicitClient,
     prepare: async (signal) => {
-      const names = explicitClient ? [explicitClient] : REVIEW_CLIENTS;
-      const states = await Promise.all(names.map(async client => ({ client, state: await inspectClient(client, env, resolvedBundle, process.platform, { signal }) })));
-      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
-      const installed = states.filter(({ state }) => state.version !== null);
-      if (!installed.length) {
-        const reason = explicitClient ? `${CLIENT_LABEL[explicitClient]} isn't installed or isn't on your PATH.`
+      const formatBlocked = (blocked: Blocked) => {
+        const label = CLIENT_LABEL[blocked.name];
+        return blocked.reason.startsWith(label) ? blocked.reason : `${label} isn't ready: ${blocked.reason}`;
+      };
+      const inCiEnv = !['', 'false', '0'].includes(env.CI ?? '');
+      const interactiveReview = Boolean(workspace || lines.isInteractive) && !ci && !json && !values.yes && !inCiEnv;
+      const launcher = launchingAgent(env);
+      const savedPref = loadAgentPreference(env);
+      let readiness = null;
+      let resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness: null });
+      if (resolved.kind === 'pending') {
+        readiness = await detectAgentReadiness(env, signal);
+        if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+        resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness });
+      }
+
+      let client: ReviewClientName;
+      if (resolved.kind === 'active' && isReviewClientName(resolved.name)) {
+        client = resolved.name;
+      } else if (resolved.kind === 'none') {
+        if (resolved.blocked) return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
+        const reviewReadiness = (readiness ?? []).filter(entry => isReviewClientName(entry.name));
+        const anyInstalled = reviewReadiness.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
+        const reason = anyInstalled
+          ? `Neither Claude Code nor Codex is ready for payment review. ${reviewReadiness.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
           : 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
         return { ok: false, reason, exitCode: 1 };
+      } else if (resolved.kind === 'choose') {
+        const options = resolved.options.filter(isReviewClientName);
+        if (resolved.blocked && !interactiveReview) {
+          return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
+        }
+        if (!resolved.blocked && ci) {
+          client = options[0]!;
+        } else if (!resolved.blocked && !interactiveReview) {
+          return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
+        } else {
+          const io = workspace ?? lines;
+          if (resolved.blocked) io.say(sanitize(formatBlocked(resolved.blocked)));
+          const picked = await io.choose('Which agent should run the read-only payment review?', [
+            ...options.map(name => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
+            { label: 'Cancel', value: null },
+          ], 0);
+          if (!picked) {
+            workspace?.release();
+            return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+          }
+          client = picked;
+          if (!savedPref || supportsTask(savedPref, 'review')) {
+            try { saveAgentPreference(env, picked); } catch (error) {
+              io.say(sanitize(error instanceof Error ? error.message : String(error)));
+            }
+          }
+        }
+      } else {
+        return { ok: false, reason: 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.', exitCode: 1 };
       }
-      if (installed.length > 1 && !ci) return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
-      const { client, state } = installed[0]!;
+
+      const state = await inspectClient(client, env, resolvedBundle, process.platform, { signal });
+      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
+      if (state.version === null) {
+        return { ok: false, reason: `${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
       if (resolvedBundle) {
         if (client === 'codex' && !state.plugin.verified) {
           return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };
