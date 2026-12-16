@@ -393,6 +393,17 @@ test('discovery lists every playbook and alias as an offline guide, not an execu
   }
 });
 
+test('the Sandbox lookup advertises an interactive account read separately from offline playbooks', () => {
+  const action = byId.get('investigate.sandbox')!;
+  assert.deepEqual(action.argv, ['straddle-wizard', 'investigate']);
+  assert.equal(action.interactive_only, true);
+  assert.deepEqual(action.flags, ['--plain']);
+  assert.deepEqual(action.effects, ['cli_check', 'account_read']);
+  assert.match(action.approval, /preview.*account.*Cancel.*default.*--yes is not accepted/i);
+  assert.match(action.handoff!, /terminal/i);
+  assert.ok(!byId.get('playbook.list')!.next.includes(action.id));
+});
+
 test('the plain summary explains scope and the JSON catalog covers every public route', () => {
   const cwd = tempDir('plain');
   const env = { HOME: tempDir('plain-home') };

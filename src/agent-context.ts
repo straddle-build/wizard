@@ -184,6 +184,14 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
       ...playbook, id: guide.id, title: guide.title, summary: guide.summary, argv: ['playbook', guide.slug],
       aliases: guide.aliases.map(alias => ['playbook', alias]), availability: guide.availability, next: ['playbook.list'],
     })),
+    action({
+      id: 'investigate.sandbox', title: 'Check Sandbox payment status',
+      summary: 'Look up one Sandbox charge or payout by ID or search a bounded page of Sandbox payments after an explicit preview.',
+      argv: ['investigate'], flags: ['--plain'], output: 'interactive', effects: ['cli_check', 'account_read'],
+      approval: 'Preview Sandbox environment, integration type, account scope, CLI command, and filters, then approve interactively. Cancel is selected by default; --yes is not accepted.',
+      handoff: `Run ${prefix.join(' ')} investigate in a terminal. Review the target and scope before choosing Read once in Sandbox.`,
+      prerequisites: ['Interactive terminal', 'Bundled Straddle CLI with Sandbox credentials'], next: ['playbook.list', 'doctor'],
+    }),
     ask,
     action({
       id: 'companion', title: 'Open Companion', summary: 'Compare flows and answer the current planning question in Claude Code, Codex, or OMP.',

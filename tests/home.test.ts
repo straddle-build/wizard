@@ -302,6 +302,28 @@ test('seven offline guides show evidence and source links without selecting a pr
   }
 });
 
+test('all seven numbered payment guides stay offline with account and process access blocked', async t => {
+  const steps: [RegExp, string][] = [[/0 Exit:/, '4'], [/4/, '\r']];
+  for (let i = 1; i <= 7; i++) steps.push([/Choose \[1\]/, String(i)], [new RegExp(String(i)), '\r'], [/Enter to return:/, '\r']);
+  steps.push([/Choose \[1\]/, '\x1b'], [/0 Exit:/, '\x1b']);
+  const output = await interactive(directory(t), ['--plain'], steps, { isolated: true });
+  assert.equal(output.match(/Evidence for the investigation:/g)?.length, 7);
+  assert.doesNotMatch(output, /Preview Sandbox payment read/);
+});
+
+test('Find opens the Sandbox preview without sharing a payment ID with Ask or inspecting a project', async t => {
+  const cwd = directory(t);
+  const { questions, commands, projects } = await visit(cwd, [
+    'Ctrl+K', { type: 'check Sandbox payment status' }, 'Check Sandbox payment status', 'Payout by ID',
+    { type: 'pay_123' }, 'Direct', view => {
+      assert.match(view.lines!.join('\n'), /straddle payouts get pay_123/);
+      assert.equal(view.items?.[view.index!]?.label, 'Cancel');
+      return 'Cancel';
+    }, 'Exit',
+  ], 0, { HOME: cwd, USERPROFILE: cwd });
+  assert.deepEqual({ questions, commands, projects }, { questions: [], commands: [], projects: [] });
+});
+
 test('Developer tools distinguish account checks from local setup and project skills', async t => {
   const cwd = directory(t);
   const { commands, projects, screens } = await visit(cwd, [

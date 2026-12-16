@@ -5,6 +5,7 @@ import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
 import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS, type AskClientName, type McpClientName } from './clients.ts';
 import { wizardCmd, wizardCommandTokens } from './command.ts';
+import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
 import { redact } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
@@ -148,10 +149,19 @@ async function conversation(opts: HomeOptions, question: string) {
   return '';
 }
 
-async function investigate(show: Show, id?: string) {
-  const items = PLAYBOOKS.map(value => ({ value, label: value.answers, hint: value.title }));
+async function investigate({ show, env }: HomeOptions, id?: string) {
+  const items = [
+    ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
+    { value: 'investigate.sandbox', label: 'Check a Sandbox payment (live read)', hint: 'Preview scope and target before running one masked Sandbox CLI read' },
+  ];
   for (; ;) {
-    const guide = id ? PLAYBOOKS.find(g => g.id === id) : await choose(show, 'Investigate payments', items, ['Offline guides · No account access']);
+    const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the Sandbox lookup asks to read your account.']);
+    if (selected === 'investigate.sandbox') {
+      const result = await runInvestigation({ show, env });
+      if (result.lines.length) await show({ kind: 'info', title: result.code ? 'Check the Sandbox lookup' : 'Sandbox payment results', lines: result.lines, detour: true });
+      return;
+    }
+    const guide = PLAYBOOKS.find(g => g.id === selected);
     if (!guide) return;
     await show({ kind: 'info', title: guide.title, lines: formatPlaybook(guide, false).split('\n') });
     if (id) return;
@@ -242,8 +252,8 @@ export async function runHome(opts: HomeOptions) {
       await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Wizard left .straddle-wizard/receipt.json unchanged. Choose Resume saved work to check the project files.'] });
       continue;
     }
-    if (id === 'investigate' || id.startsWith('playbook.')) {
-      await investigate(show, id === 'investigate' || id === 'playbook.list' ? undefined : id);
+    if (id === 'investigate' || id === 'investigate.sandbox' || id.startsWith('playbook.')) {
+      await investigate(opts, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }
     if (id === 'reference') {

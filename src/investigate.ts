@@ -39,6 +39,11 @@ function argument(value: string, name: string) {
   return value;
 }
 
+function account(value: string) {
+  if (/\s/.test(value)) throw new InvalidInput('--account requires one embedded account ID without spaces.');
+  return argument(value, '--account');
+}
+
 function targetFor(positionals: string[], values: Values): Target | undefined {
   const [kind, id] = positionals;
   if (kind !== 'payments') {
@@ -115,6 +120,9 @@ function platformContext(env: NodeJS.ProcessEnv) {
     context.set(match[1]!, match[3]!);
   }
   const type = context.get('integration_type');
+  if (type && !['account', 'saas', 'marketplace'].includes(type)) {
+    throw new InvalidInput('Unknown integration type in platform.toml. Check `straddle setup`.');
+  }
   return { type: type === 'account' ? 'direct' : type, current: context.get('current_account') };
 }
 
@@ -143,10 +151,9 @@ async function chooseScope(show: Show, env: NodeJS.ProcessEnv, values: Values): 
   if (accountId === undefined) {
     const input = await show({ kind: 'input', title: `Enter the ${integrations[integrationType]} embedded account ID`, lines: ['This read requires an explicit --account.'] });
     if (input.kind !== 'input') return;
-    accountId = input.value;
+    accountId = account(input.value);
   }
-  if (/\s/.test(accountId)) throw new InvalidInput('--account requires one embedded account ID without spaces.');
-  return { integrationType, accountId: argument(accountId, '--account') };
+  return { integrationType, accountId };
 }
 
 function scopeLabel(scope: Scope) {
@@ -228,7 +235,7 @@ function formatResult(plan: InvestigationPlan, stdout: string, stderr: string) {
 }
 
 function failure(status: number | null, diagnostic: string) {
-  if (/\b404\b|not found/i.test(diagnostic)) return 'Sandbox returned 404. Check the payment ID and acting account.';
+  if (/\b404\b/i.test(diagnostic)) return 'Sandbox returned 404. Check the payment ID and acting account.';
   if (/\b403\b|forbidden/i.test(diagnostic)) return `Sandbox returned 403. Check account permissions. ${checkAuth}`;
   if (/\b401\b|unauthorized/i.test(diagnostic)) return `Sandbox returned 401. Check your credentials. ${checkAuth}`;
   if (status === 4 || /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(diagnostic)) return 'Set Sandbox credentials with `straddle auth set-token`.';
@@ -243,12 +250,13 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
 }) {
   try {
     const requested = targetFor(positionals, values);
+    if (values.account !== undefined) account(values.account);
     if (values['integration-type'] !== undefined && !Object.hasOwn(integrations, values['integration-type'])) {
       throw new InvalidInput('Use --integration-type direct, saas or marketplace.');
     }
     if (!show) {
       const command = requested?.kind === 'charge' ? 'straddle charges get <id>' : requested?.kind === 'payout' ? 'straddle payouts get <id>' : 'straddle payments';
-      throw new InvalidInput(`Sandbox reads require interactive approval in a terminal. For scripts, use ${command} --data-source live with Sandbox credentials and the correct account scope.`);
+      throw new InvalidInput(`Sandbox reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=sandbox STRADDLE_BASE_URL=https://sandbox.straddle.com ${command} --data-source live --no-cache --no-input with Sandbox credentials. Platforms must include --account <id>.`);
     }
     const child = childEnvironment(env);
     const cancelled = { code: 0, lines: [] };

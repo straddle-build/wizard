@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { runInvestigation } from '../src/investigate.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
-import { tempDir, writeFiles } from './helpers.ts';
+import { ROOT, tempDir, writeFiles } from './helpers.ts';
 
 const request = { api_request_id: 'req_sandbox', api_request_timestamp: '2026-09-02T12:30:00Z' };
 const charge = {
@@ -25,8 +28,7 @@ function fixture(t: TestContext, platform = "integration_type = 'account'\n") {
   const home = tempDir('investigation');
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const log = join(home, 'calls.jsonl');
-  const path = join(home, 'straddle');
-  const context = join(home, '.config', 'straddle', 'platform.toml');
+  const path = join(home, 'straddle.cjs');
   if (platform) writeFiles(home, { '.config/straddle/platform.toml': platform });
   const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '', STRADDLE_API_KEY: 'sk_test_synthetic' };
   const respond = (stdout: string, stderr = '', code = 0) => {
@@ -50,7 +52,7 @@ process.exitCode = ${code};
       return { kind: 'choose', index: 1 };
     },
   };
-  return { home, context, log, env, respond, calls, screens, options };
+  return { home, log, env, respond, calls, screens, options };
 }
 
 test('a direct charge preview runs only the displayed masked command and prints the evidence in the terminal', async t => {
@@ -190,6 +192,7 @@ test('empty or conflicting account scope never uses the sticky tenant or falls b
     ["integration_type = 'account'", { 'integration-type': 'saas', account: 'tenantA' }],
     ["integration_type = 'saas'", { 'integration-type': 'direct' }],
     ["current_account = 'tenantB'", { 'integration-type': 'direct' }],
+    ["integration_type = 'direct'\ncurrent_account = 'tenantB'", {}],
     ["integration_type = 'saas'\ncurrent_account = 'tenantB'", {}],
     ["integration_type = 'marketplace'\ncurrent_account = 'tenantB'", {}],
     ["integration_type = 'broken", {}],
@@ -280,6 +283,7 @@ test('a missing bundle and CLI failures explain recovery without exposing raw di
   assert.doesNotMatch(unavailable.lines.join('\n'), /private/);
   assert.equal(existsSync(missing.log), false);
   for (const [stdout, stderr, code, expected] of [
+    ['', 'Credentials not found', 4, /auth set-token/],
     ['', 'not authenticated', 4, /auth set-token/i],
     ['{"error":{"status":401}}', '', 1, /401.*auth/i],
     ['', '403 forbidden', 1, /403.*account/i],
@@ -312,4 +316,91 @@ test('incomplete live data names missing evidence and strips control sequences a
   assert.match(output, /request.*(?:not reported|unknown)/i);
   assert.match(output, /Declined/);
   assert.doesNotMatch(output, /private-value|\x1b|undefined|null/);
+});
+
+function installedWizard(t: TestContext, platform?: string) {
+  const f = fixture(t, platform);
+  const cli = join(f.home, 'src', 'cli.ts');
+  cpSync(join(ROOT, 'src'), join(f.home, 'src'), { recursive: true });
+  writeFiles(f.home, {
+    'package.json': '{"type":"module"}',
+    'node_modules/@straddlecom/cli/resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(f.options.cli.path)} };`,
+  });
+  symlinkSync(join(ROOT, 'node_modules', 'strip-ansi'), join(f.home, 'node_modules', 'strip-ansi'));
+  const options = { cwd: f.home, env: { ...f.env, TERM: 'xterm-256color', STRADDLE_WIZARD_OFFLINE: '1' }, timeout: 8000 };
+  const tty = `data:text/javascript,${encodeURIComponent(`
+    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; } });
+    Object.assign(process.stdout, { isTTY: true, columns: 80, rows: 24 });
+  `)}`;
+  const interactive = async (args: string[], steps: [RegExp, string][]) => {
+    const child = spawn(process.execPath, ['--import', tty, cli, ...args, '--plain'], options);
+    let output = '';
+    let screen = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      output += chunk;
+      screen += chunk;
+      if (steps[0]?.[0].test(stripAnsi(screen))) {
+        child.stdin.write(steps.shift()![1]);
+        screen = '';
+      }
+    });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 0, output);
+    assert.deepEqual(steps, [], output);
+    return stripAnsi(output);
+  };
+  return { ...f, interactive, run: (args: string[]) => spawnSync(process.execPath, [cli, ...args], { ...options, encoding: 'utf8', input: '2\n' }) };
+}
+
+test('investigate rejects unattended approval, unsupported options, and flag-shaped values without starting the bundled CLI', t => {
+  const f = installedWizard(t);
+  for (const args of [
+    ['--yes'], ['--ci'], ['--json'], ['--fix'], ['--dry-run'], ['--base', 'main'], ['--client', 'codex'], ['--mode', 'auto'],
+    ['--dir', '.'], ['--bundle', '.'], ['--exclude', '*'], ['--account', '--evil'], ['--account=--evil'],
+  ]) {
+    const result = f.run(['investigate', 'charge', 'chg_abc', ...args]);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /investigate|--account/i);
+    if (args[0] === '--yes') assert.match(result.stderr, /--yes.*not supported/);
+  }
+  const piped = f.run(['investigate', 'payout', 'pay_123', '--plain']);
+  assert.equal(piped.status, 2);
+  assert.match(piped.stderr, /interactive approval.*straddle payouts get/i);
+  assert.doesNotMatch(piped.stderr, /pay_123/);
+  assert.equal(existsSync(f.log), false);
+});
+
+test('Enter, Escape, and Ctrl+C at the actual preview never spawn a version check or payment command', async t => {
+  const f = installedWizard(t);
+  for (const key of ['\r', '\x1b', '\x03']) {
+    const output = await f.interactive(['investigate', 'charge', 'chg_abc'], [[/Choose \[1\]/, key]]);
+    assert.match(output, /straddle charges get chg_abc[\s\S]*1\) Cancel[\s\S]*2\) Read once in Sandbox/);
+    assert.equal(existsSync(f.log), false);
+  }
+});
+
+test('the payments command takes one explicit approval and starts only the bundled executable with the displayed filters', async t => {
+  const f = installedWizard(t, '');
+  f.respond(live([{ ...charge, payment_type: 'charge' }], { page_number: 1, total_pages: 2, total_items: 2 }));
+  const output = await f.interactive(['investigate', 'payments', '--integration-type', 'marketplace', '--account', 'tenantA',
+    '--external-id', 'order-7', '--limit', '1', '--payment-type', 'charge', '--payment-status', 'failed'],
+    [[/Choose \[1\]/, '2'], [/2/, '\r']]);
+  assert.match(output, /Marketplace.*tenantA[\s\S]*--page-size 1[\s\S]*Showing 1 of 2 matching payments[\s\S]*Partial page/);
+  assert.deepEqual(f.calls(), [{
+    args: ['payments', '--data-source', 'live', '--json', '--no-cache', '--no-input', '--page-size', '1',
+      '--external-id', 'order-7', '--payment-status', 'failed', '--payment-type', 'charge', '--account', 'tenantA'],
+    environment: 'sandbox', base: 'https://sandbox.straddle.com',
+  }]);
+});
+
+test('the eighth Home investigation opens the Sandbox picker and defaults to Cancel without starting the CLI', async t => {
+  const f = installedWizard(t);
+  const output = await f.interactive([], [
+    [/0 Exit:/, '4'], [/4/, '\r'], [/8\) Check a Sandbox payment \(live read\)[\s\S]*Choose/, '8'], [/8/, '\r'],
+    [/Charge by ID[\s\S]*Choose \[1\]/, '\r'], [/charge ID[\s\S]*> /, 'chg_abc'], [/chg_abc/, '\r'],
+    [/Read once in Sandbox[\s\S]*Choose \[1\]/, '\r'], [/0 Exit:/, '\x1b'],
+  ]);
+  assert.match(output, /straddle charges get chg_abc[\s\S]*1\) Cancel/);
+  assert.equal(existsSync(f.log), false);
 });
