@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { resolveExecutable } from '../src/exec-path.ts';
+import { spawnInteractive } from '../src/terminal.ts';
+import { tempDir } from './helpers.ts';
 
 const SCRIPT = process.platform === 'linux'
   ? resolveExecutable('script', process.env) ?? resolveExecutable('script', { PATH: '/usr/bin:/bin' })
@@ -17,6 +22,24 @@ function runInPty(code: string): string {
     env: { ...process.env, TERM: 'xterm-256color', NODE_BIN: process.execPath, PROBE_CODE: code },
   });
 }
+
+test('interactive Windows Node shim receives the full multiline prompt and developer PATH', async () => {
+  const dir = tempDir('interactive shim');
+  const bin = join(dir, 'claude.cmd');
+  writeFileSync(bin, 'node "%~dp0agent.cjs" %*');
+  writeFileSync(join(dir, 'agent.cjs'), `require('node:fs').writeFileSync('session', JSON.stringify([process.argv[2], process.env.PATH]))`);
+  const prompt = 'review\n"quoted" & %PATH%';
+  const path = 'C:\\app\\node_modules\\.bin;C:\\tools';
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    const child = spawnInteractive(bin, [prompt], dir, { PATH: path });
+    assert.deepEqual(await once(child, 'exit'), [0, null]);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'session'), 'utf8')), [prompt, path]);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
 
 test('spawnInteractive restores stty mode, visible cursor and paste mode after dirty child exit or signal', pty, () => {
   const out = runInPty(`

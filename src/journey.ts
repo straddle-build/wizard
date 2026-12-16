@@ -17,7 +17,7 @@ import {
   releaseCommits, releaseDir, releaseNotes, releasesSince, type Bundle, type BundleCheck, type EditedCopy, type KeptEdits, type Release,
 } from './bundle.ts';
 import {
-  CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, codexMcpOff, detectPickerAgents, displayCommand,
+  BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
   listAntigravityConversations, listOpenCodeSessions, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan, type PickerDetection,
@@ -27,7 +27,7 @@ import { wizardCmd, wizardCommandPrefix, wizardCommandTokens } from './command.t
 import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
-import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
+import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
 import { agentPicker, names, setupCatalog, type AgentChoice } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
@@ -86,11 +86,11 @@ let auditFollowUp = false;
 export function handleInterrupt(io: Prompter, env: NodeJS.ProcessEnv): void {
   if (active.reviewing) {
     if (active.reviewCancelled) {
-      if (active.reviewer?.pid) for (const pid of processTree(active.reviewer.pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+      if (active.reviewer?.pid) terminateProcessTree(active.reviewer.pid, 'SIGKILL', env);
       io.say('\nStopped. Forced exit of the payment review.');
       process.exit(130);
     }
-    if (active.reviewer?.pid) for (const pid of processTree(active.reviewer.pid)) { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
+    if (active.reviewer?.pid) terminateProcessTree(active.reviewer.pid, 'SIGTERM', env);
     active.reviewCancelled = true;
     io.say('\nStopping the payment review... Press Ctrl-C again to force exit.');
     return;
@@ -480,15 +480,17 @@ async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bun
   const choice = opts.client ?? saved ?? await chooseClient(opts, bundle, fix);
   if (!choice) return 'you cancelled at agent choice';
   receipt.client = choice === 'existing' ? null : choice;
-  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts.io, choice, inspect, fix);
+  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix);
   if (!receipt.mode) return 'you cancelled at the handoff choice';
   return null;
 }
 
-// Clients without a login probe can still open an interactive session.
-async function chooseMode(io: Prompter, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
+// Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
+// can't take Auto's multiline prompt, so Manual comes first for it.
+async function chooseMode({ io, env, repo }: JourneyOptions, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
   const state = inspect(client);
-  const ready = state.version !== null && state.loggedIn !== false;
+  const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
+  const ready = state.version !== null && state.loggedIn !== false && (!bin || acceptsMultilineArgs(bin));
   const picked = await io.choose('How do you want to run the setup?', [
     { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
     { label: names.manual, value: 'manual' as const, hint: 'Copy the handoff into your own conversation' },
@@ -1137,22 +1139,21 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
 
 interface ClientExit { code: number | null; signal: string | null; error: string | null }
 
-// The process and its descendants, read before any of them is signalled so none is reparented away first. A
-// descendant that already left the tree (a double-forked daemon) isn't found. Without `ps`, the process alone.
-function processTree(root: number): number[] {
-  let out = '';
-  const env = safeSubprocessEnv(process.env);
-  const ps = resolveExecutable('ps', env);
-  if (!ps) return [root];
-  try { out = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env }); } catch { return [root]; }
-  const children = new Map<number, number[]>();
-  for (const line of out.trim().split('\n')) {
-    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-    if (pid && ppid !== undefined) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-  }
-  const tree: number[] = [];
-  for (const stack = [root]; stack.length;) { const pid = stack.pop()!; tree.push(pid); stack.push(...(children.get(pid) ?? [])); }
-  return tree;
+export function claudeHook(eventsFile: string, repo: string, gate: string, protect: string[] = [], platform: NodeJS.Platform = process.platform) {
+  const command = shellCommand([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
+  // PowerShell exits 1 for any failed native command; the hook's own code (2 blocks the tool call) must reach Claude.
+  return [platform === 'win32' ? { type: 'command', shell: 'powershell', command: `${command}\nexit $LASTEXITCODE` } : { type: 'command', command }];
+}
+
+export function claudeStatusLine(argv: string[], platform: NodeJS.Platform = process.platform) {
+  const command = shellCommand(argv, platform);
+  // Unlike hooks, Claude can run the status line in either Git Bash or PowerShell, with no shell selector.
+  return {
+    type: 'command', padding: 0,
+    command: platform === 'win32'
+      ? `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(command, 'utf16le').toString('base64')}`
+      : command,
+  };
 }
 
 function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, onChild?: (child: ChildProcess) => void): Promise<ClientExit> {
@@ -1381,8 +1382,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const manual = receipt.mode === 'manual';
   const intro = reviewOpts.intro ?? 'Test is done.';
   const stopLabel = reviewOpts.stopLabel ?? `Stop here (resume later with \`${wizardCommandPrefix(opts)} resume\`)`;
-  const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', ''].map(quote).join(' ') }];
+  const hook = claudeHook(eventsFile, repo, '');
   const writeSettings = () => { if (client === 'claude') writeFileSync(settingsPath, JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2)); };
   const session: SessionRun = { client, sessionId: null, skills: [], role: 'review', startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
   io.say(io.bold(`Payment review in ${label}`));
@@ -1393,7 +1393,8 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     // Manual: the developer starts the reviewer, a new session with this review's own read-only settings file. Only
     // that file carries the Wizard's hooks, so the session that started from it after this point is the review's.
     writeSettings();
-    io.say(`  ${intro} Run this in a new terminal in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
+    const terminal = process.platform === 'win32' ? 'a new PowerShell window' : 'a new terminal';
+    io.say(`  ${intro} Run this in ${terminal} in ${sanitizeOneLine(repo)}. It starts a new ${label} session, not your earlier one, that reviews the code this run changed. It can't edit files, reach the network or change your settings, and it prints a report I save to ${REVIEW_REPORT}:`);
     io.say(sanitize(`    ${displayCommand(command)}`));
     io.say('  Come back here when it ends.');
     receipt.sessions.push(session);
@@ -1629,9 +1630,8 @@ async function maybeOfferAuditRemediation(
     mkdirSync(runDir, { recursive: true });
     const eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
-    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     // Only this explicitly approved follow-on remediation session unlocks source edits via straddle-audit-report.md.
-    const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', AUDIT_REPORT].map(quote).join(' ') }];
+    const hook = claudeHook(eventsFile, repo, AUDIT_REPORT);
     const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', 'straddle-audit', '--program', receipt.program, ...receipt.exclude.flatMap((e) => ['--exclude', e])];
     const hooks = {
       SessionStart: [{ hooks: hook }],
@@ -1642,7 +1642,7 @@ async function maybeOfferAuditRemediation(
     };
     if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
       hooks,
-      statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
+      statusLine: claudeStatusLine(statusCommand),
     }, null, 2));
 
     io.say(io.bold(`Audit remediation in ${label} (${selectedLabel})`));
@@ -1884,10 +1884,9 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     mkdirSync(runDir, { recursive: true });
     eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
-    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     const gate = [...new Set(leg.flatMap((s) => skillEditGateFor(s, receipt.program)))];
     const protect = receipt.program === 'add' ? ['--protect', CONTRACT_FILES.join(',')] : [];
-    const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(','), ...protect].map(quote).join(' ') }];
+    const hook = claudeHook(eventsFile, repo, gate.join(','), protect);
     const statusCommand = [process.execPath, STATUSLINE_SCRIPT, '--repo', repo, '--steps', steps.map((s) => `${s.skill}:${s.total}`).join(','), '--start', begin, '--program', receipt.program, ...(receipt.context.addCapability ? ['--capability', receipt.context.addCapability] : []), ...receipt.exclude.flatMap((e) => ['--exclude', e])];
     const hooks = {
       SessionStart: [{ hooks: hook }],
@@ -1901,7 +1900,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     // developer's own settings and keeps their permissions, default mode and env, which the Wizard never sets.
     if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
       hooks,
-      statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
+      statusLine: claudeStatusLine(statusCommand),
     }, null, 2));
 
     session = { client, sessionId: null, skills: leg, startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
@@ -3257,18 +3256,7 @@ async function applyGuidedUpgrade(
     mkdirSync(runDir, { recursive: true });
     const eventsFile = eventsPath(repo);
     const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
-    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const hook = [{
-      type: 'command',
-      command: [
-        process.execPath,
-        HOOK_SCRIPT,
-        '--events', eventsFile,
-        '--repo', repo,
-        '--gate', UPGRADE_REPORT,
-        '--protect', UPGRADE_PROTECTED_FILES.join(','),
-      ].map(quote).join(' '),
-    }];
+    const hook = claudeHook(eventsFile, repo, UPGRADE_REPORT, ['--protect', UPGRADE_PROTECTED_FILES.join(',')]);
     const steps = stepCounts(ready.bundle, [UPGRADE_SKILL]);
     const statusCommand = [
       process.execPath,
@@ -3288,7 +3276,7 @@ async function applyGuidedUpgrade(
     };
     if (client === 'claude') writeFileSync(settingsPath, JSON.stringify({
       hooks,
-      statusLine: { type: 'command', command: statusCommand.map(quote).join(' '), padding: 0 },
+      statusLine: claudeStatusLine(statusCommand),
     }, null, 2));
 
     io.say(io.bold(`Guided SDK upgrade in ${label}`));

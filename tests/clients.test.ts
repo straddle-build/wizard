@@ -288,7 +288,7 @@ test('checklistPage returns 500 text/plain when render throws and recovers on su
 
 test('checklistPage resolves null on bind failure instead of crashing the process', async () => {
   const originalListen = Server.prototype.listen;
-  Server.prototype.listen = function (this: Server) {
+  Server.prototype.listen = function(this: Server) {
     queueMicrotask(() => this.emit('error', Object.assign(new Error('listen EPERM 127.0.0.1'), { code: 'EPERM' })));
     return this;
   };
@@ -359,6 +359,69 @@ test('followCodex flushes trailing partial line on stop and unrefs its polling t
     { encoding: 'utf8', timeout: 5_000 },
   );
   assert.equal(child.status, 0, child.stderr || String(child.error));
+});
+
+test('Windows picker, configuration and Codex review use the installed Node shim instead of repo shims', async () => {
+  const repo = tempDir('repo');
+  const dir = tempDir('client tools');
+  const local = join(repo, 'node_modules', '.bin');
+  mkdirSync(local, { recursive: true });
+  writeFileSync(join(local, 'codex.cmd'), '@exit /b 1');
+  writeFileSync(join(dir, 'codex.cmd'), 'node "%~dp0client.cjs" %*');
+  writeFileSync(join(dir, 'client.cjs'), `
+    const args = process.argv.slice(2);
+    if (process.env.NoDefaultCurrentDirectoryInExePath !== '1' || process.env.PATH.includes('.bin')) process.exit(1);
+    if (args[0] === '--version') console.log('codex-cli 1.2.3');
+    else if (args.includes('mcp')) console.log(JSON.stringify([{
+      name: 'local', transport: { command: 'local tool' }, enabled: args[1] !== 'mcp_servers={"local"={command="local tool",enabled=false}}',
+    }]));
+    else console.log(JSON.stringify(args));
+  `);
+  const env = { PATH: `${local};${dir}` };
+  const detection = await detectPickerAgents(env, repo, null, 'win32');
+  assert.equal(detection.agents.find(a => a.name === 'codex')?.version, '1.2.3');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    const args = ['plugin', 'add', 'a & b\n%PATH%'];
+    const [result] = runCommands([{ bin: 'codex', args }], env);
+    assert.equal(result?.outcome, 'ok', result?.output);
+    assert.deepEqual(JSON.parse(result.output), args);
+    assert.deepEqual(codexMcpOff(repo, env), { ok: true, config: ['-c', 'mcp_servers={"local"={command="local tool",enabled=false}}'] });
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+test('Windows picker sends a client behind a plain batch wrapper to an existing session, not Auto', async () => {
+  const repo = tempDir('repo');
+  const dir = tempDir('wrapped tools');
+  writeFileSync(join(dir, 'codex.cmd'), '@"C:\\Program Files\\Codex\\codex.exe" %*');
+  writeFileSync(join(dir, 'pi.cmd'), 'node "%~dp0pi.cjs" %*');
+  writeFileSync(join(dir, 'pi.cjs'), `console.log('pi 1.0.0')`);
+  const { agents } = await detectPickerAgents({ PATH: dir }, repo, null, 'win32');
+  const codex = agents.find(a => a.name === 'codex')!;
+  assert.equal(codex.status, 'needs-setup');
+  assert.match(codex.setupReason!, /^Auto can't pass its multiline prompt through codex\.cmd\. Use an existing session/);
+  assert.equal(codex.actionsHint, 'Use existing session or see setup');
+  const pi = agents.find(a => a.name === 'pi')!;
+  assert.equal(pi.version, '1.0.0');
+  assert.equal(pi.actionsHint, 'Launch agent or use existing session');
+  assert.doesNotMatch(pi.setupReason ?? '', /multiline/);
+});
+
+test('Manual review displays a single PowerShell command on Windows and preserves POSIX shell quoting', () => {
+  const command = reviewCommand({
+    client: 'claude', repo: 'C:\\my repo', settingsPath: 'C:\\my repo\\settings.json', pluginDir: 'C:\\tools & plugins',
+    line: 'review "$HOME" %PATH%\nnext `line`', codexConfig: [],
+  })!;
+  const windows = displayCommand(command, 'win32');
+  assert.ok(windows.startsWith(`& { $PSNativeCommandArgumentPassing = 'Legacy'; & "claude" `));
+  assert.ok(windows.includes('"C:\\my repo\\settings.json"'));
+  assert.ok(windows.includes('"C:\\tools & plugins"'));
+  assert.ok(windows.includes('review `"`"`$HOME`"`" %PATH%`nnext ``line```""'));
+  assert.doesNotMatch(windows, /[\r\n]/);
+  assert.equal(displayCommand({ bin: 'tool', args: ['--a', 'a b', "a'b", '', '%x'] }, 'linux'), `tool --a 'a b' 'a'\\''b' '' %x`);
 });
 
 test('picker, inspectClient, runCommands, and codexMcpOff ignore shims in repo node_modules/.bin', async () => {
@@ -526,7 +589,7 @@ test('agy verifies the enabled installed copy before removal and skips MCP regis
       assert.equal(removal.kind, 'manual');
       const add = mcpAddPlan(state);
       assert.equal(add.kind, 'commands');
-      assert.deepEqual(add.commands.map(displayCommand), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
+      assert.deepEqual(add.commands.map(command => displayCommand(command)), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
     } else {
       assert.equal(removal.kind, 'commands');
       assert.deepEqual(removal.commands, [{ bin: 'agy', args: ['plugin', 'uninstall', 'straddle'] }]);
@@ -544,12 +607,12 @@ test('agy adds only missing MCP servers and removes only exact owned HTTP endpoi
   assert.equal(missing.loggedIn, false);
   const add = mcpAddPlan(missing);
   assert.equal(add.kind, 'commands');
-  assert.deepEqual(add.commands.map(displayCommand), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
+  assert.deepEqual(add.commands.map(command => displayCommand(command)), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
   const state = inspect(`NAME TYPE STATUS COMMAND/URL\nstraddle-api http enabled ${API_MCP_URL}\nstraddle-docs http enabled ${DOCS_MCP_URL}?key=sk_test_private`);
   assert.equal(mcpAddPlan(state).kind, 'manual');
   const remove = mcpRemovePlan(state);
   assert.equal(remove.kind, 'commands');
-  assert.deepEqual(remove.commands.map(displayCommand), ['agy mcp remove straddle-api']);
+  assert.deepEqual(remove.commands.map(command => displayCommand(command)), ['agy mcp remove straddle-api']);
   assert.doesNotMatch(JSON.stringify({ state, remove }), /private/);
   const unreadable = inspect({ status: 1 });
   assert.equal(mcpAddPlan(unreadable).kind, 'manual');
