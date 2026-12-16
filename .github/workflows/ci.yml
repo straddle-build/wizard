@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: straddle-build/skills
-          ref: ea34b5bb0636b4dabd115ae233508e7778124370
+          ref: e8602b8653c48a10479a6697945a346a2abde3e8
           path: .straddle-skills
 
       - uses: actions/setup-node@v5
@@ -43,16 +43,26 @@ jobs:
       - run: npm run build
       - run: npm pack --dry-run
 
-  # Real cmd.exe, PowerShell and taskkill behavior for Windows client launch, Claude settings and cancellation.
+  # Real cmd.exe, PowerShell and taskkill behavior for Windows client launch, Claude settings and cancellation, plus
+  # the payment review snapshot and the session-state contract on Windows paths.
   windows:
     name: windows
     runs-on: windows-latest
     steps:
+      # Keep LF endings: the review and contract tests hash checked-out bytes against the skills' own rules.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: straddle-build/skills
+          ref: e8602b8653c48a10479a6697945a346a2abde3e8
+          path: .straddle-skills
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: node --test tests/windows-native.test.ts
+      - run: node --test tests/windows-native.test.ts tests/review.test.ts tests/contract.test.ts
+        env:
+          STRADDLE_SKILLS_SOURCE: ${{ github.workspace }}/.straddle-skills

@@ -1599,6 +1599,12 @@ export function reviewSettings(hooks: Record<string, unknown>): Record<string, u
   };
 }
 
+export function claudeCommandHook(argv: string[], platform: NodeJS.Platform = process.platform) {
+  const command = shellCommand(argv, platform);
+  // PowerShell exits 1 for any failed native command; the hook's own code (2 blocks the tool call) must reach Claude.
+  return [platform === 'win32' ? { type: 'command', shell: 'powershell', command: `${command}\nexit $LASTEXITCODE` } : { type: 'command', command }];
+}
+
 // Manual mode: what the developer pastes into their own agent and the few steps around it. The Wizard starts no process.
 export interface Handoff {
   prompt: string;

@@ -3,15 +3,15 @@
 // Integrate step 1, not a copy. A template or hash format the Wizard can't read fails here, before a real run loops.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, DOCS_MCP_URL } from '../src/clients.ts';
 import { PROVIDER_NAMES, providerReference } from '../src/discovery.ts';
-import { PLAN_LABELS, RECORDED_IDS } from '../src/journey.ts';
+import { PLAN_LABELS, RECORDED_IDS, findBundle } from '../src/journey.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
-import { parseReport } from '../src/review.ts';
+import { codeHash, ensureBaseline, parseReport, writeReviewScope } from '../src/review.ts';
 import { cells, markdown, tableCells } from '../src/tui.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
@@ -65,7 +65,9 @@ function approvedPlan(repo: string, file: string, template: string, approvalLine
 
 const PROGRAM: SkillName[] = ['straddle-setup', 'straddle-plan', 'straddle-migrate', 'straddle-integrate', 'straddle-test', 'straddle-go-live'];
 
-test('state files written from the skills\' own templates carry the program through to the end, and only each step\'s finished status finishes it', () => {
+test('state files written from the skills\' own templates carry the program through to the end, and only each step\'s finished status finishes it', {
+  skip: process.platform === 'win32' && 'uses POSIX /bin/sh approval-hash command',
+}, () => {
   const repo = nextRepo();
 
   // Plans, approved in the format the approving step tells the agent to write: Integrate step 1's Recorded approval for
@@ -99,7 +101,9 @@ test('state files written from the skills\' own templates carry the program thro
   assert.equal(nextStep(items), null, items.map((p) => `${p.skill}: ${p.record?.detail}`).join('\n'));
 });
 
-test('the approval hash command in Integrate step 1 and the Wizard agree on plans with or without a final newline and with Windows line endings', () => {
+test('the approval hash command in Integrate step 1 and the Wizard agree on plans with or without a final newline and with Windows line endings', {
+  skip: process.platform === 'win32' && 'uses POSIX /bin/sh approval-hash command',
+}, () => {
   const repo = tempDir('hash');
   const plan = '# Straddle integration plan\n\n- Plan state: Approved\n- Approval: 2026-09-30, "yes", recorded by straddle-plan, sha256 x\n\n## File changes\n| a | b |\n';
   for (const variant of [plan, plan.trimEnd(), plan.replaceAll('\n', '\r\n')]) {
@@ -132,6 +136,76 @@ test('Wizard MCP URLs match mcp.json and .codex-plugin/plugin.json in the skills
     assert.equal(manifest.mcpServers?.['straddle-api']?.url, API_MCP_URL, `${rel}: straddle-api URL`);
     assert.equal(manifest.mcpServers?.['straddle-docs']?.url, DOCS_MCP_URL, `${rel}: straddle-docs URL`);
   }
+});
+
+// Go Live recomputes the review's code hash with the bundle's own session-state script, so the Wizard's snapshot tree,
+// hash and change lines must match that script byte for byte.
+const scripts = join(SKILLS_SOURCE, 'skills/straddle-payment-review/scripts');
+const nodeState = existsSync(join(scripts, 'session-state.mjs'));
+const posix = process.platform !== 'win32';
+const files = ['build', 'coverage', 'env/config.ts', 'venv/lib.py', 'python/env/pyvenv.cfg', 'python/env/x.py', 'vendor/pay/a',
+  'dist/x.js', 'node_modules/m/i.js', '.venv/p.py', 'private/猫.txt', 'private/𐀀.txt', 'docs/notes', 'spaced name.ts', '\ue000.ts',
+  '𐀀.ts', ...(posix ? ['a\tb '] : [])];
+
+function matchSessionState(command: readonly string[], generatedDirs: boolean, expected: readonly string[]): void {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok);
+  const root = tempDir('session-contract');
+  const repo = join(root, 'apps/shop');
+  const env = {
+    ...process.env, HOME: tempDir('session-home'), GIT_CONFIG_NOSYSTEM: '1', STRADDLE_NODE: process.execPath,
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
+  };
+  execFileSync('git', ['init', '-q'], { cwd: root, env });
+  const run = (...args: string[]) => execFileSync(command[0]!, [...command.slice(1), ...args], { cwd: repo, env, encoding: 'utf8' });
+  for (const file of files) {
+    mkdirSync(join(repo, file, '..'), { recursive: true });
+    writeFileSync(join(repo, file), `before ${file}\r\n`);
+  }
+  if (posix) symlinkSync('build', join(repo, 'link'));
+  execFileSync('git', ['add', 'coverage'], { cwd: repo, env });
+  const exclude = ['./private\\?.txt', 'docs/'];
+  const start = ensureBaseline(repo, 'contract', check.bundle, env, exclude, true);
+  assert.ok(start.ok, JSON.stringify(start));
+  const { snapshot } = start.baseline;
+  const skillSnapshot = run('snapshot').trim();
+  const tree = (sha: string) => execFileSync('git', ['rev-parse', `${sha}^{tree}`], { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(tree(skillSnapshot), tree(snapshot));
+  for (const file of files) writeFileSync(join(repo, file), 'changed\n');
+  rmSync(join(repo, 'build'));
+  if (generatedDirs) {
+    rmSync(join(repo, 'coverage'));
+    mkdirSync(join(repo, 'coverage'));
+    writeFileSync(join(repo, 'coverage', 'lcov.info'), 'generated\n');
+  }
+  writeFileSync(join(repo, 'new file'), 'added');
+  const dir = join(repo, '.straddle-wizard/scope');
+  const scope = writeReviewScope(repo, check.bundle, skillSnapshot, 'none', env, exclude, dir);
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.deepEqual(codeHash(repo, check.bundle, snapshot, env, exclude), scope);
+  const changes = readFileSync(join(dir, 'changes.txt'), 'utf8');
+  assert.equal(changes, `code-hash ${scope.hash}\n${expected.map((line) => `${line}\n`).join('')}`);
+  assert.equal(run('compare', snapshot), changes);
+}
+
+test('Wizard and the Node payment-review skill produce identical snapshot trees, hashes and change lines', {
+  skip: !nodeState && 'this skills release predates session-state.mjs',
+}, () => {
+  matchSessionState([process.execPath, join(scripts, 'session-state.mjs')], true, [
+    ...(posix ? ['modified a\tb '] : []), 'deleted build', 'deleted coverage', 'modified env/config.ts', 'added new file',
+    'modified private/𐀀.txt', 'modified spaced name.ts', 'modified \ue000.ts', 'modified 𐀀.ts',
+  ]);
+});
+
+test('Wizard and the Bash session-state of a 0.1.x skills release produce identical snapshot trees, hashes and change lines', {
+  skip: (nodeState && 'this skills release has session-state.mjs') || (!posix && 'the 0.1.x script needs Bash'),
+}, () => {
+  matchSessionState(['bash', join(scripts, 'session-state')], false, [
+    'modified .venv/p.py', 'modified a\tb ', 'deleted build', 'modified coverage', 'modified dist/x.js', 'modified env/config.ts',
+    'added new file', 'modified node_modules/m/i.js', 'modified private/𐀀.txt', 'modified python/env/pyvenv.cfg',
+    'modified python/env/x.py', 'modified spaced name.ts', 'modified vendor/pay/a', 'modified venv/lib.py', 'modified \ue000.ts',
+    'modified 𐀀.ts',
+  ]);
 });
 
 test('parseReport accepts every status alternative of the straddle-payment-review report template and rejects mismatched handoffs', () => {
@@ -176,6 +250,9 @@ test('parseReport accepts every status alternative of the straddle-payment-revie
       assert.equal(parsed.status, word);
       assert.equal(parsed.planHash, plan);
       assert.equal(parsed.codeHash, code === 'none' ? null : code);
+      const spaced = parseReport([begin, '', body, end, '', handoffLine].join('\n'));
+      assert.equal(spaced.ok && spaced.payload, `${body}\n`);
+      assert.equal(parseReport([begin, body, handoffLine, end, handoffLine].join('\n')).ok, false);
 
       const wrongWord = word === 'clean' ? 'findings' : 'clean';
       const mismatched = parseReport([begin, body, end, '', handoffLine.replace(`"status":"${word}"`, `"status":"${wrongWord}"`)].join('\n'));
