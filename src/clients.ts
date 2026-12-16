@@ -21,8 +21,8 @@ export const CLIENT_LABEL: Record<ClientName, string> = {
   pi: 'Pi', omp: 'OMP', antigravity: 'Google Antigravity CLI',
 };
 
-// Headless Ask needs enforceable no-shell/no-file/Docs-MCP-only controls; payment review needs read-only isolation.
-export const HEADLESS_ASK_CLIENTS = ['claude'] as const;
+// Headless Ask runs Claude Code in a restricted Docs-only session or Codex in a read-only sandbox with public Docs MCP only.
+export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
 export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
 export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
@@ -1564,19 +1564,74 @@ export const CLAUDE_ASK_REQUIRED_FLAGS = [
   '--include-partial-messages',
 ] as const;
 
+export const CODEX_ASK_REQUIRED_FLAGS = [
+  '--sandbox',
+  '--config',
+  '--disable',
+  '--cd',
+  '--skip-git-repo-check',
+  '--ephemeral',
+  '--json',
+] as const;
+
+export const ASK_HELP_ARGS: Record<AskClientName, readonly string[]> = {
+  claude: ['--help'],
+  codex: ['exec', '--help'],
+};
+
 const CLAUDE_ASK_DENY = [
   'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
   'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Skill', 'mcp__straddle-api__*',
 ] as const;
 
 export function hasRequiredAskFlags(client: AskClientName, helpText: string): boolean {
-  if (client !== 'claude') return false;
   const hasFlag = (flag: string) => new RegExp(`(?:^|[\\s,])${flag}(?=$|[\\s,=<>\\[])`, 'm').test(helpText);
-  return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)
-    && /(?:^|[\s,])--append-system-prompt(?:-file|\[-file\])(?=$|[\s,=<>])/m.test(helpText);
+  if (client === 'claude') {
+    return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)
+      && /(?:^|[\s,])--append-system-prompt(?:-file|\[-file\])(?=$|[\s,=<>])/m.test(helpText);
+  }
+  if (client === 'codex') {
+    return CODEX_ASK_REQUIRED_FLAGS.every(hasFlag);
+  }
+  return false;
 }
 
-export function askCommand(req: { client: AskClientName; question: string; instructions: string; configDir: string }): Command {
+export interface AskCommand extends Command {
+  stdin?: string;
+}
+
+export type AskCommandRequest =
+  | { client: 'claude'; question: string; instructions: string; configDir: string }
+  | { client: 'codex'; question: string; instructions: string; workDir: string; codexConfig: readonly string[]; docsServer?: string };
+
+export function askCommand(req: AskCommandRequest): AskCommand {
+  if (req.client === 'codex') {
+    const server = req.docsServer ?? 'straddle-docs';
+    const stdin = [
+      req.instructions,
+      '',
+      `Return only Wizard [[verbatim passage]] lines or the listed handoff markers. No prose outside the brackets. Use only the supplied skill instructions, supplied Best Practices excerpts, and public ${server} MCP. Do not run shell commands, read files, or access a project or account.`,
+      req.question,
+    ].join('\n');
+    return {
+      bin: BINARY.codex,
+      args: [
+        'exec',
+        '--sandbox', 'read-only',
+        '-c', 'approval_policy="never"',
+        '-c', 'web_search="disabled"',
+        '--disable', 'apps',
+        '--disable', 'hooks',
+        ...req.codexConfig,
+        '--skip-git-repo-check',
+        '--ephemeral',
+        '--json',
+        '-C', req.workDir,
+        '-',
+      ],
+      stdin,
+    };
+  }
   const { client, question, instructions, configDir } = req;
   const mcp = join(configDir, 'mcp.json');
   const settings = join(configDir, 'settings.json');
@@ -1648,6 +1703,41 @@ export function reviewCommand(req: { client: ClientName; repo: string; settingsP
 // server still enabled, or a listing that fails, means no review. A server a plugin provides (the Straddle plugin's
 // straddle-api and straddle-docs) has no config entry to merge into, and Codex rejects an override without a transport,
 // so each entry restates the listed `url` or `command`. The developer's config files are only read.
+interface CodexMcpEntry {
+  name: string | undefined;
+  enabled: unknown;
+  url: string | undefined;
+  command: string | undefined;
+  transport: string | undefined;
+  hasExtraTransportConfig: boolean;
+}
+
+function hasNonEmptyConfig(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0;
+  return true;
+}
+
+function parseCodexMcpList(stdout: string): CodexMcpEntry[] | null {
+  const servers = parseJson(stdout);
+  if (!Array.isArray(servers)) return null;
+  return servers.map((s) => {
+    const transport = field(s, 'transport');
+    const url = text(field(transport, 'url'));
+    const command = text(field(transport, 'command'));
+    const hasExtraTransportConfig = typeof transport === 'object' && transport !== null
+      && Object.entries(transport as Record<string, unknown>).some(([key, value]) => key !== 'type' && key !== 'url' && hasNonEmptyConfig(value));
+    return {
+      name: text(field(s, 'name')),
+      enabled: field(s, 'enabled'),
+      url,
+      command,
+      transport: url !== undefined ? `url=${JSON.stringify(url)}` : command !== undefined ? `command=${JSON.stringify(command)}` : undefined,
+      hasExtraTransportConfig,
+    };
+  });
+}
+
 export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; config: string[] } | { ok: false; reason: string } {
   const safe = safeSubprocessEnv(env, { cwd: repo });
   const codex = resolveExecutable('codex', safe, { cwd: repo });
@@ -1660,13 +1750,7 @@ export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; c
       return null;
     }
     const r = spawnSync(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 30_000 });
-    const servers = r.status === 0 ? parseJson(r.stdout) : undefined;
-    return Array.isArray(servers) ? servers.map((s) => {
-      const transport = field(s, 'transport');
-      const url = text(field(transport, 'url'));
-      const command = text(field(transport, 'command'));
-      return { name: text(field(s, 'name')), enabled: field(s, 'enabled'), transport: url !== undefined ? `url=${JSON.stringify(url)}` : command !== undefined ? `command=${JSON.stringify(command)}` : undefined };
-    }) : null;
+    return r.status === 0 ? parseCodexMcpList(r.stdout) : null;
   };
   const servers = list([]);
   if (!servers || servers.some((s) => s.name === undefined || s.transport === undefined)) return { ok: false, reason: "Codex couldn't list its MCP servers, so I can't turn them off for the review" };
@@ -1676,6 +1760,62 @@ export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; c
   const left = after ? after.filter((s) => s.enabled !== false).map((s) => s.name) : null;
   if (!left || left.length) return { ok: false, reason: `Codex would still start MCP server${left?.length === 1 ? '' : 's'} ${left?.join(', ') ?? '(unlisted)'} in the review` };
   return { ok: true, config };
+}
+
+export type CodexAskMcpResult =
+  | { ok: true; config: string[]; docsServer: string }
+  | { ok: false; reason: string }
+  | { ok: false; interrupted: true };
+
+function pickCodexDocsServer(servers: readonly CodexMcpEntry[]): string {
+  const existing = servers.find((s) => s.name === 'straddle-docs');
+  if (!existing || (existing.url !== undefined && existing.command === undefined && !existing.hasExtraTransportConfig)) {
+    return 'straddle-docs';
+  }
+  const names = new Set(servers.map((s) => s.name));
+  if (!names.has('straddle-ask-docs')) return 'straddle-ask-docs';
+  for (let i = 1; ; i++) {
+    const candidate = `straddle-ask-docs-${i}`;
+    if (!names.has(candidate)) return candidate;
+  }
+}
+
+export async function codexAskMcp(
+  dir: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, bin?: string,
+): Promise<CodexAskMcpResult> {
+  if (signal?.aborted) return { ok: false, interrupted: true };
+  const safe = safeSubprocessEnv(env, { cwd: dir });
+  const codex = bin ?? resolveExecutable('codex', safe, { cwd: dir });
+  if (!codex) return { ok: false, reason: "Codex couldn't list its MCP servers, so Wizard could not isolate Ask to the public Docs MCP." };
+  const list = async (config: string[]) => {
+    const r = await runProbe(codex, [...config, 'mcp', 'list', '--json'], safe, 30_000, dir, process.platform, signal);
+    if (signal?.aborted) return 'interrupted' as const;
+    return r.status === 0 ? parseCodexMcpList(r.stdout) : null;
+  };
+  const servers = await list([]);
+  if (servers === 'interrupted') return { ok: false, interrupted: true };
+  if (!servers || servers.some((s) => s.name === undefined || s.transport === undefined)) {
+    return { ok: false, reason: "Codex couldn't list its MCP servers, so Wizard could not isolate Ask to the public Docs MCP." };
+  }
+  const docsServer = pickCodexDocsServer(servers);
+  const entries = [
+    ...servers.filter((s) => s.name !== docsServer).map((s) => `${JSON.stringify(s.name)}={${s.transport},enabled=false}`),
+    `${JSON.stringify(docsServer)}={url=${JSON.stringify(DOCS_MCP_URL)},enabled=true}`,
+  ];
+  const config = ['-c', 'features.plugins=false', '-c', `mcp_servers={${entries.join(',')}}`];
+  const after = await list(config);
+  if (after === 'interrupted') return { ok: false, interrupted: true };
+  if (!after) return { ok: false, reason: "Codex couldn't verify its MCP server overrides, so Wizard did not start Ask." };
+  const enabled = after.filter((s) => s.enabled !== false);
+  const active = enabled.length === 1 ? enabled[0] : undefined;
+  if (!active || active.name !== docsServer || active.url !== DOCS_MCP_URL || active.command !== undefined || active.hasExtraTransportConfig) {
+    const unexpected = enabled.filter((s) => s.name !== docsServer).map((s) => s.name ?? '(unlisted)');
+    if (unexpected.length) {
+      return { ok: false, reason: `Codex would still start MCP server${unexpected.length === 1 ? '' : 's'} ${unexpected.join(', ')} during Ask.` };
+    }
+    return { ok: false, reason: 'Codex did not apply the public Docs MCP override cleanly, so Wizard did not start Ask.' };
+  }
+  return { ok: true, config, docsServer };
 }
 
 export function reviewSettings(hooks: Record<string, unknown>): Record<string, unknown> {
