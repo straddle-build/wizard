@@ -1,5 +1,8 @@
 import { basename, extname } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
+} from './agent-choice.ts';
 import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
@@ -311,162 +314,212 @@ export class Workspace extends Prompter {
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
     const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
     const savedModel = fresh ? undefined : planModel(planDecisions(scope).integrationType);
+    const launcher = launchingAgent(opts.env);
+    const savedPref = loadAgentPreference(opts.env);
+    const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
+    const fixedClient = opts.client
+      ?? (portableManual ? 'existing' as const : undefined)
+      ?? launcher
+      ?? (!savedPref ? saved?.client ?? undefined : undefined);
     const draft = new IntegrationDraft({
       ...context.choices,
       ...(savedModel ? { integrationType: savedModel } : {}),
-      client: opts.client ?? saved?.client ?? (saved?.mode === 'manual' && opts.mode !== 'auto' ? 'existing' : undefined),
+      client: fixedClient,
       mode: opts.mode ?? saved?.mode ?? undefined,
     });
+    const probeController = fixedClient ? null : new AbortController();
+    const readinessPromise = probeController ? detectAgentReadiness(opts.env, probeController.signal) : null;
+    let readinessApplied = !readinessPromise;
+    let blockedNotice: string | undefined;
+    let saveWarning: string | undefined;
     const status = saved && savedStatus(saved, opts.env);
     const env = sandboxEnv(opts.env);
     let connection: Connection | undefined;
     let changeConnection = true;
-    for (; ;) {
-      const language = context.language.value;
-      this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
-      this.summary = draft.summary();
-      if (changeConnection) {
-        const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
-        if (choice) {
-          connection = choice;
-          draft.setAccess(choice.session.access);
-          this.summary = draft.summary();
-        }
-        changeConnection = false;
-      }
-      if (!connection) return null;
-      const { session } = connection;
-      const { access } = session;
-      this.notice = `S Change · ${connectionLabel(session)}${connection.save ? ' · pending' : ''}`;
-      const shared = { editable: true, correct: !!correct, detour: !!draft.origin };
-      const field = draft.active;
-      if (field !== 'review') {
-        const clientPicker = field === 'client'
-          ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
-          : undefined;
-        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
-        const client = draft.answers.client;
-        const page = this.page({
-          ...shared, ...editor, kind: 'edit', field: fields.indexOf(field),
-          index: draft.highlights[field] ?? editor.index, askable: client !== 'existing' && askableChoice(field),
-        });
-        let action = await this.show(page);
-        while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
-          const index = action.option === 'all' ? undefined : action.option ?? page.index;
-          const item = index === undefined ? undefined : editor.items[index]!;
-          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
-            item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
-          action = await this.show(page);
-        }
-        draft.highlights[field] = page.index;
-        if (action.kind === 'back') {
-          if (draft.back()) continue;
-          const cancel = await this.show(this.page({
-            kind: 'menu', title: 'Leave this draft?', lines: ['No changes have been saved.'],
-            items: [{ label: 'Keep editing' }, { label: 'Discard and go Home' }]
-          }));
-          if (cancel.kind === 'choose' && cancel.index === 1) return null;
-        } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
-        else if (action.kind === 'sandbox') changeConnection = true;
-        else if (action.kind === 'choose') {
-          if (field !== 'client') draft.choose(field, action.index);
-          else {
-            const choice = clientPicker!.items[action.index]!.value;
-            if (choice === 'catalog') {
-              await this.browseSetup(detection!, opts.env);
-              // The developer may install an agent while browsing, so the picker detects again.
-              detection = undefined;
-            } else draft.chooseAgent(choice);
-          }
-        } else if (action.kind === 'correct') await correct?.();
-        continue;
-      }
-      const answers = draft.complete()!;
-      const { client, mode, ...choices } = answers;
-      const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
-      const model = savedModel ?? choices.integrationType;
-      const mismatch = access && !modelMatches(access, model);
-      const needKey = setupDone && planDone && session.kind !== 'connected' && session.kind !== 'saved';
-      const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan' : !setupDone ? 'straddle-setup' : 'the next unfinished step';
-      const handoff = session.kind === 'plan' ? `Plan only. ${setupDone ? 'Setup complete.' : 'Setup stays pending.'} No Straddle API requests.`
-        : session.kind === 'setup' ? 'Setup stops on blockers. Connect a verified CLI key before implementation.'
-          : session.kind === 'saved' ? 'Your agent must confirm the saved CLI login targets Sandbox before requests.'
-            : 'Wizard will ask before saving the verified key for the CLI.';
-      const conflict = model === 'not decided'
-        ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
-        : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
-      const review = this.page({
-        ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
-          ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
-          `Start with ${first}. ${handoff}`,
-          mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
-          ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
-          ...(status ? [status.progress, 'Decisions in a saved plan take precedence. To change the plan, review it with your agent.'] : []),
-          '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
-          'Returning to Wizard is optional. Companion won’t start automatically.',
-        ], items: [
-          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
-          { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
-          { label: 'Discard draft and go Home' },
-        ]
-      });
-      const action = await this.show(review);
-      if (action.kind === 'correct') { await correct?.(); continue; }
-      if (action.kind === 'jump') { draft.jump(fields[action.index]!); continue; }
-      if (action.kind === 'sandbox') { changeConnection = true; continue; }
-      if (action.kind === 'choose' && action.index === 2) return null;
-      if (action.kind === 'choose' && mismatch && !savedModel) {
-        if (action.index === 0) draft.jump('integrationType');
-        else changeConnection = true;
-        continue;
-      }
-      if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
-      if (mismatch || needKey) { changeConnection = true; continue; }
+    try {
       for (; ;) {
-        const result = await this.check({ ...opts, env }, answers);
-        if (!result) break;
-        const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
-        const failure = result.kind === 'failed' ? clean(result.reason) : missing
-          ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
-          : mode === 'auto' && client !== 'existing' && result.state?.loggedIn === false
-            ? `Sign in with ${LOGIN_COMMAND[client]} in another terminal, then retry.` : null;
-        if (failure || result.kind === 'failed') {
-          const recover = await this.show(this.page({
-            kind: 'menu', title: 'Readiness check failed', lines: [failure!],
-            items: [
-              { label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' },
-              ...(mode === 'auto' ? [{ label: 'Use existing session' }] : []),
-            ],
-          }));
-          if (recover.kind === 'choose' && recover.index === 0) continue;
-          if (recover.kind === 'choose' && recover.index === 2) draft.jump('client');
-          // A CLI that isn't installed can't hold the existing session, so the handoff names no agent.
-          if (recover.kind === 'choose' && recover.index === 3) {
-            if (missing) draft.chooseAgent('existing');
-            else draft.choose('mode', 0);
+        const language = context.language.value;
+        this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
+        this.summary = draft.summary();
+        if (changeConnection) {
+          const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
+          if (choice) {
+            connection = choice;
+            draft.setAccess(choice.session.access);
+            this.summary = draft.summary();
           }
-          break;
+          changeConnection = false;
         }
-        const proceed = await this.show(this.page({
-          kind: 'menu', title: `Continue with ${label}?`, lines: [
-            `First: ${first}.`,
-            ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
-            `Straddle skills v${result.bundle.pluginVersion} · ${mode === 'manual' ? 'Use existing session' : `${label} ${clean(result.state!.version!)}`}`,
-            saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
-            'Wizard asks before installing a plugin or starting an agent.', ...result.lines.map(clean),
-          ], items: [{ label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' }, { label: 'Back to draft' }],
-          index: connection.save ? 1 : 0,
-        }));
-        if (proceed.kind !== 'choose' || proceed.index !== 0) break;
-        if (connection.save && !connection.save()) {
-          await this.show(this.page({ kind: 'info', title: 'Couldn’t save the CLI key', lines: ['Check permissions on your Straddle CLI config. Retry from the draft or press S to change the connection.'] }));
-          break;
+        if (!connection) return null;
+        if (!readinessApplied && readinessPromise) {
+          readinessApplied = true;
+          const readiness = await readinessPromise;
+          const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: savedPref, readiness });
+          if (resolved.kind === 'active' && !draft.answers.client) {
+            draft.answers.client = resolved.name;
+            if (draft.active === 'client') draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
+            this.summary = draft.summary();
+          } else if ((resolved.kind === 'choose' || resolved.kind === 'none') && resolved.blocked) {
+            const label = CLIENT_LABEL[resolved.blocked.name];
+            blockedNotice = resolved.blocked.reason.startsWith(label)
+              ? resolved.blocked.reason
+              : `${label} isn't ready: ${resolved.blocked.reason}`;
+          }
         }
-        this.sandbox = session;
-        this.notice = connectionLabel(session);
-        this.checked = result.state;
-        return { client, mode, choices, bundle: result.bundle, env };
+        const { session } = connection;
+        const { access } = session;
+        this.notice = `S Change · ${connectionLabel(session)}${connection.save ? ' · pending' : ''}`;
+        const shared = { editable: true, correct: !!correct, detour: !!draft.origin };
+        const field = draft.active;
+        if (field !== 'review') {
+          const clientPicker = field === 'client'
+            ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
+            : undefined;
+          const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
+          const client = draft.answers.client;
+          const pageLines = [
+            ...(saveWarning ? [saveWarning] : []),
+            ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
+          ];
+          saveWarning = undefined;
+          const page = this.page({
+            ...shared, ...editor, kind: 'edit', field: fields.indexOf(field), lines: pageLines,
+            index: draft.highlights[field] ?? editor.index, askable: client !== 'existing' && askableChoice(field),
+          });
+          let action = await this.show(page);
+          while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
+            const index = action.option === 'all' ? undefined : action.option ?? page.index;
+            const item = index === undefined ? undefined : editor.items[index]!;
+            await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
+              item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
+            action = await this.show(page);
+          }
+          draft.highlights[field] = page.index;
+          if (action.kind === 'back') {
+            if (draft.back()) continue;
+            const cancel = await this.show(this.page({
+              kind: 'menu', title: 'Leave this draft?', lines: ['No changes have been saved.'],
+              items: [{ label: 'Keep editing' }, { label: 'Discard and go Home' }]
+            }));
+            if (cancel.kind === 'choose' && cancel.index === 1) return null;
+          } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
+          else if (action.kind === 'sandbox') changeConnection = true;
+          else if (action.kind === 'choose') {
+            if (field !== 'client') draft.choose(field, action.index);
+            else {
+              const choice = clientPicker!.items[action.index]!.value;
+              if (choice === 'catalog') {
+                await this.browseSetup(detection!, opts.env);
+                // The developer may install an agent while browsing, so the picker detects again.
+                detection = undefined;
+              } else {
+                draft.chooseAgent(choice);
+                blockedNotice = undefined;
+                if (choice !== 'existing') {
+                  try {
+                    saveAgentPreference(opts.env, choice);
+                    saveWarning = undefined;
+                  } catch (error) {
+                    saveWarning = clean(error instanceof Error ? error.message : String(error));
+                  }
+                }
+              }
+            }
+          } else if (action.kind === 'correct') await correct?.();
+          continue;
+        }
+        const answers = draft.complete()!;
+        const { client, mode, ...choices } = answers;
+        const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
+        const model = savedModel ?? choices.integrationType;
+        const mismatch = access && !modelMatches(access, model);
+        const needKey = setupDone && planDone && session.kind !== 'connected' && session.kind !== 'saved';
+        const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan' : !setupDone ? 'straddle-setup' : 'the next unfinished step';
+        const handoff = session.kind === 'plan' ? `Plan only. ${setupDone ? 'Setup complete.' : 'Setup stays pending.'} No Straddle API requests.`
+          : session.kind === 'setup' ? 'Setup stops on blockers. Connect a verified CLI key before implementation.'
+            : session.kind === 'saved' ? 'Your agent must confirm the saved CLI login targets Sandbox before requests.'
+              : 'Wizard will ask before saving the verified key for the CLI.';
+        const conflict = model === 'not decided'
+          ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
+          : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
+        const warningLines = saveWarning ? [saveWarning] : [];
+        saveWarning = undefined;
+        const review = this.page({
+          ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
+            ...warningLines,
+            ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
+            `Start with ${first}. ${handoff}`,
+            mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
+            ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
+            ...(status ? [status.progress, 'Decisions in a saved plan take precedence. To change the plan, review it with your agent.'] : []),
+            '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
+            'Returning to Wizard is optional. Companion won’t start automatically.',
+          ], items: [
+            { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
+            { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
+            { label: 'Discard draft and go Home' },
+          ]
+        });
+        const action = await this.show(review);
+        if (action.kind === 'correct') { await correct?.(); continue; }
+        if (action.kind === 'jump') { draft.jump(fields[action.index]!); continue; }
+        if (action.kind === 'sandbox') { changeConnection = true; continue; }
+        if (action.kind === 'choose' && action.index === 2) return null;
+        if (action.kind === 'choose' && mismatch && !savedModel) {
+          if (action.index === 0) draft.jump('integrationType');
+          else changeConnection = true;
+          continue;
+        }
+        if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
+        if (mismatch || needKey) { changeConnection = true; continue; }
+        for (; ;) {
+          const result = await this.check({ ...opts, env }, answers);
+          if (!result) break;
+          const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
+          const failure = result.kind === 'failed' ? clean(result.reason) : missing
+            ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
+            : mode === 'auto' && client !== 'existing' && result.state?.loggedIn === false
+              ? `Sign in with ${LOGIN_COMMAND[client]} in another terminal, then retry.` : null;
+          if (failure || result.kind === 'failed') {
+            const recover = await this.show(this.page({
+              kind: 'menu', title: 'Readiness check failed', lines: [failure!],
+              items: [
+                { label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' },
+                ...(mode === 'auto' ? [{ label: 'Use existing session' }] : []),
+              ],
+            }));
+            if (recover.kind === 'choose' && recover.index === 0) continue;
+            if (recover.kind === 'choose' && recover.index === 2) draft.jump('client');
+            // A CLI that isn't installed can't hold the existing session, so the handoff names no agent.
+            if (recover.kind === 'choose' && recover.index === 3) {
+              if (missing) draft.chooseAgent('existing');
+              else draft.choose('mode', 0);
+            }
+            break;
+          }
+          const proceed = await this.show(this.page({
+            kind: 'menu', title: `Continue with ${label}?`, lines: [
+              `First: ${first}.`,
+              ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
+              `Straddle skills v${result.bundle.pluginVersion} · ${mode === 'manual' ? 'Use existing session' : `${label} ${clean(result.state!.version!)}`}`,
+              saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
+              'Wizard asks before installing a plugin or starting an agent.', ...result.lines.map(clean),
+            ], items: [{ label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' }, { label: 'Back to draft' }],
+            index: connection.save ? 1 : 0,
+          }));
+          if (proceed.kind !== 'choose' || proceed.index !== 0) break;
+          if (connection.save && !connection.save()) {
+            await this.show(this.page({ kind: 'info', title: 'Couldn’t save the CLI key', lines: ['Check permissions on your Straddle CLI config. Retry from the draft or press S to change the connection.'] }));
+            break;
+          }
+          this.sandbox = session;
+          this.notice = connectionLabel(session);
+          this.checked = result.state;
+          return { client, mode, choices, bundle: result.bundle, env };
+        }
       }
+    } finally {
+      probeController?.abort();
     }
   }
 
