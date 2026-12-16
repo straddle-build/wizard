@@ -173,11 +173,15 @@ test('Companion sends only a single unmodified Enter with lock keys on', rich, a
   input.write('\x1b[13;66u');
   input.write('\x1b[13;131u');
   input.write('\x1b[13;197u');
+  input.write('\x1b[13;257u');
   input.write('\x1b[13;193:2u');
   input.write('\x1b[13;193:3u');
   input.write('\x1b[13;193u\x1b[13;193u');
   input.write('x\x1b[13;193u');
+  input.write('\x1b[13;19');
+  input.write('3ux');
   input.write('\x1b[200~\x1b[13;193u\x1b[201~');
+  input.write('\n');
   assert.deepEqual(s.answers, []);
   input.write('\x1b[13;193u');
   assert.deepEqual(s.answers, [[7, 'a']]);

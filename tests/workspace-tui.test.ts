@@ -145,15 +145,18 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   app.press('shift+enter');
   assert.equal(actions.length, 0);
   input.write('\r');
+  input.write('\x1b[13;129u');
   input.write('\r');
   ui.show({
     kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0,
     items: [{ label: 'Start' }, { label: 'Stop' }],
   }, action => actions.push(action));
   input.write('\r');
+  input.write('\x1b[13;129u');
   while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
   input.write('\x1b[13;129:2u');
   input.write('\x1b[13;129:3u');
+  input.write('\n');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
   input.write('\x1b[B');
   input.write('\r');

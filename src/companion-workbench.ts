@@ -6,6 +6,7 @@ import type {
 } from './companion-view.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, wrap } from './tui.ts';
+import { runTui } from './tui-app.ts';
 import { Prompter } from './ui.ts';
 
 const title = 'Straddle Wizard · Companion';
@@ -21,7 +22,7 @@ const fresh = (key: Key) => key.event === 'press' && key.alone && !key.ctrl && !
 
 function display({ input = process.stdin, output = process.stdout, plain, noColor }: CompanionUiOptions) {
   if (new Prompter(input, output, plain).display !== 'tui') return;
-  return { input, output, heldKeys: true, colors: noColor || process.env.NO_COLOR ? 'none' as const : undefined };
+  return { input, output, colors: noColor || process.env.NO_COLOR ? 'none' as const : undefined };
 }
 
 async function* commands({ input = process.stdin, output = process.stdout }: CompanionUiOptions, onEdit?: (line: string) => void) {
@@ -72,7 +73,7 @@ export async function runCompanionDisclosure(
   let choice = 0;
   let more = false;
   let scroll: (key: Key) => boolean;
-  const app = runApp({
+  const app = runTui(runApp, {
     ...terminal,
     view(frame) {
       paint(frame, frame.rect, base);
@@ -295,7 +296,7 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     rendered = option && { revision, optionId: option.id };
   }
 
-  const app = runApp({
+  const app = runTui(runApp, {
     ...terminal, view,
     keys(key, frame) {
       receive();
