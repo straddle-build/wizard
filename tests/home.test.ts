@@ -308,20 +308,44 @@ test('all seven numbered payment guides stay offline with account and process ac
   steps.push([/Choose \[1\]/, '\x1b'], [/0 Exit:/, '\x1b']);
   const output = await interactive(directory(t), ['--plain'], steps, { isolated: true });
   assert.equal(output.match(/Evidence for the investigation:/g)?.length, 7);
-  assert.doesNotMatch(output, /Preview Sandbox payment read/);
+  assert.doesNotMatch(output, /Which environment|Preview \w+ payment read/);
 });
 
-test('Find opens the Sandbox preview without sharing a payment ID with Ask or inspecting a project', async t => {
+test('Find opens the Production preview without sharing a payment ID with Ask or inspecting a project', async t => {
   const cwd = directory(t);
   const { questions, commands, projects } = await visit(cwd, [
-    'Ctrl+K', { type: 'check Sandbox payment status' }, 'Check Sandbox payment status', 'Payout by ID',
+    'Ctrl+K', { type: 'check payment status' }, 'Check payment status', 'Production', 'Payout by ID',
     { type: 'pay_123' }, 'Direct', view => {
-      assert.match(view.lines!.join('\n'), /straddle payouts get pay_123/);
+      assert.match(view.lines!.join('\n'), /Environment: PRODUCTION[\s\S]*straddle payouts get pay_123/);
       assert.equal(view.items?.[view.index!]?.label, 'Cancel');
       return 'Cancel';
     }, 'Exit',
   ], 0, { HOME: cwd, USERPROFILE: cwd });
   assert.deepEqual({ questions, commands, projects }, { questions: [], commands: [], projects: [] });
+});
+
+test('the live read is the eighth investigation, and leaving it returns to Investigate payments', async t => {
+  const cwd = directory(t);
+  const { commands } = await visit(cwd, [
+    'Investigate', view => {
+      assert.equal(view.items!.length, 8);
+      assert.equal(view.items![7]!.label, 'Check a payment (live read)');
+      return 'Check a payment';
+    }, 'Back',
+    view => {
+      assert.equal(view.title, 'Investigate payments');
+      return 'Check a payment';
+    }, 'Sandbox', 'Charge by ID', { type: '--not-an-id' },
+    view => {
+      assert.equal(view.title, 'Check the payment lookup');
+      return 'Back';
+    },
+    view => {
+      assert.equal(view.title, 'Investigate payments');
+      return 'Back';
+    }, 'Exit',
+  ], 0, { HOME: cwd, USERPROFILE: cwd });
+  assert.deepEqual(commands, []);
 });
 
 test('Developer tools distinguish account checks from local setup and project skills', async t => {

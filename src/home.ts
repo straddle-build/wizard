@@ -152,18 +152,18 @@ async function conversation(opts: HomeOptions, question: string) {
 async function investigate({ show, env }: HomeOptions, id?: string) {
   const items = [
     ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
-    { value: 'investigate.sandbox', label: 'Check a Sandbox payment (live read)', hint: 'Preview scope and target before running one masked Sandbox CLI read' },
+    { value: 'investigate.live', label: 'Check a payment (live read)', hint: 'Preview environment (Sandbox or Production), scope, and target before one masked CLI read' },
   ];
   for (; ;) {
-    const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the Sandbox lookup asks to read your account.']);
-    if (selected === 'investigate.sandbox') {
+    const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the live read asks to read your account.']);
+    if (selected === 'investigate.live') {
       const result = await runInvestigation({ show, env });
-      if (result.lines.length) await show({ kind: 'info', title: result.code ? 'Check the Sandbox lookup' : 'Sandbox payment results', lines: result.lines, detour: true });
-      return;
+      if (result.lines.length) await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
+    } else {
+      const guide = PLAYBOOKS.find(g => g.id === selected);
+      if (!guide) return;
+      await show({ kind: 'info', title: guide.title, lines: formatPlaybook(guide, false).split('\n') });
     }
-    const guide = PLAYBOOKS.find(g => g.id === selected);
-    if (!guide) return;
-    await show({ kind: 'info', title: guide.title, lines: formatPlaybook(guide, false).split('\n') });
     if (id) return;
   }
 }
@@ -252,7 +252,7 @@ export async function runHome(opts: HomeOptions) {
       await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Wizard left .straddle-wizard/receipt.json unchanged. Choose Resume saved work to check the project files.'] });
       continue;
     }
-    if (id === 'investigate' || id === 'investigate.sandbox' || id.startsWith('playbook.')) {
+    if (id === 'investigate' || id === 'investigate.live' || id.startsWith('playbook.')) {
       await investigate(opts, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }

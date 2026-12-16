@@ -31,7 +31,7 @@ Press Down or Enter with an empty question to browse tasks:
 
 - **Build an integration** starts a new integration, migration, or adoption. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
 - **Manage an integration** resumes saved work, adds a capability, or starts an audit, upgrade, or payment review.
-- **Investigate payments** opens seven offline guides. Each describes the evidence you need. No account requests run.
+- **Investigate payments** opens seven offline guides and one live read. Each guide describes the evidence you need and runs no account requests. **Check a payment (live read)** reads your account once after you approve a preview. See [Check a payment with a live read](#check-a-payment-with-a-live-read).
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
 
 For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
@@ -301,6 +301,24 @@ Each guide lists the evidence you need, explains which dates matter, and links t
 `straddle-wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
 
 For scripts, use `node dist/cli.js playbook list --json` or `node dist/cli.js playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
+
+## Check a payment with a live read
+
+`straddle-wizard investigate` reads one charge, one payout, or one page of the newest payments through the bundled Straddle CLI and prints the result in your terminal. In a [source build](#develop-and-test-wizard), run one of these commands:
+
+```sh
+node dist/cli.js investigate
+node dist/cli.js investigate charge <id> --env production
+node dist/cli.js investigate payments --payment-status failed --limit 5
+```
+
+Choose the environment with `--env sandbox` or `--env production`. With no arguments, Wizard asks for the environment and selects Sandbox first. A command that names a target without `--env` follows `STRADDLE_ENVIRONMENT` and defaults to Sandbox. Wizard pins the CLI to that environment's host and rejects a key issued for the other environment (`sk_live_` in Sandbox, `sk_test_` in Production) before it shows the preview.
+
+The preview names the environment, the account scope, the exact CLI command, and the fields Wizard prints. **Cancel** is selected first. Choose **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
+
+`investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
+
+The read needs an interactive terminal. Piped input and `--yes` exit with `2` without reading payments. Invalid input also exits with `2`, and a failed read exits with `1`.
 
 ## Diagnose setup without an agent
 

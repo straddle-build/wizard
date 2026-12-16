@@ -5,6 +5,7 @@ import { DEFAULT_AUDIT_SKILL } from './audit.ts';
 import { inspectCachedRelease, loadLocalBundle, releaseDir, type Bundle } from './bundle.ts';
 import { CLIENT_NAMES, HEADLESS_ASK_CLIENTS, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS } from './clients.ts';
 import { wizardCommandTokens } from './command.ts';
+import { investigationChoices, investigationOptions } from './investigate.ts';
 import { PLAYBOOKS } from './playbooks.ts';
 import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
@@ -185,12 +186,25 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
       aliases: guide.aliases.map(alias => ['playbook', alias]), availability: guide.availability, next: ['playbook.list'],
     })),
     action({
-      id: 'investigate.sandbox', title: 'Check Sandbox payment status',
-      summary: 'Look up one Sandbox charge or payout by ID or search a bounded page of Sandbox payments after an explicit preview.',
-      argv: ['investigate'], flags: ['--plain'], output: 'interactive', effects: ['cli_check', 'account_read'],
-      approval: 'Preview Sandbox environment, integration type, account scope, CLI command, and filters, then approve interactively. Cancel is selected by default; --yes is not accepted.',
-      handoff: `Run ${prefix.join(' ')} investigate in a terminal. Review the target and scope before choosing Read once in Sandbox.`,
-      prerequisites: ['Interactive terminal', 'Bundled Straddle CLI with Sandbox credentials'], next: ['playbook.list', 'doctor'],
+      id: 'investigate.live', title: 'Check payment status',
+      summary: 'Look up one charge or payout by ID or search a bounded page of the newest payments in Sandbox or Production after an explicit preview.',
+      argv: ['investigate'], output: 'interactive', effects: ['cli_check', 'account_read'],
+      flags: ['--plain', ...Object.keys(investigationOptions).map(option => `--${option}`)],
+      inputs: [
+        { name: 'target', required: false, choices: ['charge', 'payout', 'payments'] },
+        { name: 'id', required: false, value: 'charge or payout ID' },
+        { name: '--env', required: false, choices: investigationChoices.env },
+        { name: '--account', required: false, value: 'embedded account ID, required for SaaS and Marketplace' },
+        { name: '--integration-type', required: false, choices: investigationChoices['integration-type'] },
+        { name: '--limit', required: false, value: 'payments to list, 1 to 25 (default 10)' },
+        { name: '--external-id', required: false, value: 'payments filter' },
+        { name: '--customer-id', required: false, value: 'payments filter' },
+        { name: '--payment-status', required: false, choices: investigationChoices['payment-status'] },
+        { name: '--payment-type', required: false, choices: investigationChoices['payment-type'] },
+      ],
+      approval: 'Preview the environment (Sandbox or Production), integration type, account scope, CLI command, and filters, then approve interactively. Cancel is selected by default; --yes is not accepted.',
+      handoff: `Run ${prefix.join(' ')} investigate in a terminal. Review the environment, target and scope before choosing Read once in Sandbox or Read once in Production.`,
+      prerequisites: ['Interactive terminal', 'Bundled Straddle CLI with credentials for the chosen environment'], next: ['playbook.list', 'doctor'],
     }),
     ask,
     action({

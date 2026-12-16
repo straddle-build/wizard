@@ -61,10 +61,11 @@ Ask about Straddle, browse payment guides, or work on an integration with your c
 ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git diff from <ref> to HEAD
   ${prefix} playbook list [--json]    Browse payment guides offline without connecting an account
   ${prefix} playbook <name> [--json]  Show the evidence and time basis for a guide without running it
-  ${prefix} investigate [--plain]     Preview and approve one masked Sandbox payment read in your terminal
+  ${prefix} investigate [--plain]     Preview and approve one masked payment read in Sandbox or Production in your terminal
       investigate charge <id> | investigate payout <id> | investigate payments
+      Environment: --env sandbox|production. Without --env, a command with a target follows STRADDLE_ENVIRONMENT and defaults to sandbox.
       Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
-      Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10).
+      Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
       Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
   ${prefix} ask <question>            Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
@@ -140,6 +141,7 @@ function readArgs() {
   } catch (error) {
     const rawArgs = process.argv.slice(2);
     const valueFlags: Record<string, true> = { '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
+    for (const option of Object.keys(investigationOptions)) valueFlags[`--${option}`] = true;
     let firstCommand: string | undefined;
     for (let i = 0; i < rawArgs.length; i++) {
       const arg = rawArgs[i]!;
@@ -148,7 +150,7 @@ function readArgs() {
     }
     const message = error instanceof Error ? error.message : String(error);
     if (firstCommand === 'investigate') {
-      fail(`Invalid investigate arguments. Use ${prefix} investigate [charge <id> | payout <id> | payments] [--account <id>] [--plain]. See --help for filters.`);
+      fail(`Invalid investigate arguments. Use ${prefix} investigate [charge <id> | payout <id> | payments] [--env sandbox|production] [--account <id>] [--plain]. See --help for filters.`);
     }
     if (firstCommand === 'agent-context') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} agent-context [--json] [--plain] [--bundle <path>].`);

@@ -393,13 +393,19 @@ test('discovery lists every playbook and alias as an offline guide, not an execu
   }
 });
 
-test('the Sandbox lookup advertises an interactive account read separately from offline playbooks', () => {
-  const action = byId.get('investigate.sandbox')!;
+test('the live payment read advertises its environments, target and filters separately from offline playbooks', () => {
+  const action = byId.get('investigate.live')!;
   assert.deepEqual(action.argv, ['straddle-wizard', 'investigate']);
   assert.equal(action.interactive_only, true);
-  assert.deepEqual(action.flags, ['--plain']);
+  assert.deepEqual(action.flags, ['--plain', '--env', '--account', '--integration-type', '--limit', '--external-id', '--customer-id', '--payment-status', '--payment-type']);
+  for (const flag of action.flags.slice(1)) assert.ok(action.inputs.some(input => input.name === flag && !input.required), flag);
+  assert.deepEqual(choices(action, 'target'), ['charge', 'payout', 'payments']);
+  assert.deepEqual(choices(action, '--env'), ['sandbox', 'production']);
+  assert.deepEqual(choices(action, '--integration-type'), ['direct', 'saas', 'marketplace']);
+  assert.deepEqual(choices(action, '--payment-type'), ['charge', 'payout']);
+  assert.ok(choices(action, '--payment-status')?.includes('failed'));
   assert.deepEqual(action.effects, ['cli_check', 'account_read']);
-  assert.match(action.approval, /preview.*account.*Cancel.*default.*--yes is not accepted/i);
+  assert.match(action.approval, /preview.*Sandbox or Production.*account.*Cancel.*default.*--yes is not accepted/i);
   assert.match(action.handoff!, /terminal/i);
   assert.ok(!byId.get('playbook.list')!.next.includes(action.id));
 });
