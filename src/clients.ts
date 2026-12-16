@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import stripAnsi from 'strip-ansi';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
-import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
+import { prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
@@ -156,8 +156,9 @@ function shellQuote(arg: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-export function displayCommand(command: Command): string {
-  return [command.bin, ...command.args].map(shellQuote).join(' ');
+export function displayCommand(command: Command, platform: NodeJS.Platform = process.platform): string {
+  const argv = [command.bin, ...command.args];
+  return platform === 'win32' ? shellCommand(argv, platform) : argv.map(shellQuote).join(' ');
 }
 
 // `stdout` is what callers parse; `out` adds stderr, which clients use for warnings, and is only for showing or matching messages.
@@ -165,8 +166,14 @@ function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn 
   const safe = safeSubprocessEnv(env);
   const resolved = resolveExecutable(bin, safe);
   if (!resolved) return { status: null, stdout: '', out: `spawnSync ${bin} ENOENT` };
-  const r = spawnSync(resolved, args, {
-    env: safe, encoding: 'utf8', timeout: showSignIn ? 10 * 60_000 : NATIVE_TIMEOUT_MS,
+  let command;
+  try {
+    command = prepareCommand(resolved, args, safe);
+  } catch (error) {
+    return { status: null, stdout: '', out: error instanceof Error ? error.message : String(error) };
+  }
+  const r = spawnSync(command.bin, command.args, {
+    ...command.options, encoding: 'utf8', timeout: showSignIn ? 10 * 60_000 : NATIVE_TIMEOUT_MS,
     stdio: showSignIn ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
   });
   if (r.error) return { status: null, stdout: '', out: r.error.message };
@@ -1557,7 +1564,13 @@ export function codexMcpOff(repo: string, env: NodeJS.ProcessEnv): { ok: true; c
   const codex = resolveExecutable('codex', safe, { cwd: repo });
   if (!codex) return { ok: false, reason: "Codex couldn't list its MCP servers, so I can't turn them off for the review" };
   const list = (config: string[]) => {
-    const r = spawnSync(codex, [...config, 'mcp', 'list', '--json'], { cwd: repo, env: safe, encoding: 'utf8', timeout: 30_000 });
+    let command;
+    try {
+      command = prepareCommand(codex, [...config, 'mcp', 'list', '--json'], safe);
+    } catch {
+      return null;
+    }
+    const r = spawnSync(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 30_000 });
     const servers = r.status === 0 ? parseJson(r.stdout) : undefined;
     return Array.isArray(servers) ? servers.map((s) => {
       const transport = field(s, 'transport');
@@ -1668,7 +1681,8 @@ export async function detectPickerAgents(
     };
     const probe = async (args: string[]) => {
       try {
-        const { stdout } = await exec(bin, args, { cwd: repo, env: safe, encoding: 'utf8', timeout: 5000 });
+        const command = prepareCommand(bin, args, safe, platform);
+        const { stdout } = await exec(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 5000 });
         return { status: 0, stdout };
       } catch (error) {
         const code = field(error, 'code');

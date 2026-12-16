@@ -98,6 +98,22 @@ ${reply}
   return { env, agent, launch, project, home, root, tmp, bundle, chunks, write, run };
 }
 
+test('Ask signs in and passes the full question through a Windows Node shim', async t => {
+  const f = fixture(t);
+  f.agent('codex.cjs', `console.log('Holds delay processing.')`);
+  writeFileSync(join(f.env.PATH, 'codex.cmd'), 'node "%~dp0codex.cjs" %*');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    const prompt = 'What does "a & b" mean for %PATH%?';
+    assert.equal(await f.run(prompt), 0, f.chunks.join(''));
+    assert.ok(f.launch().args.at(-1).includes(prompt));
+    assert.match(f.chunks.join(''), /Holds delay processing/);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
 test('a Claude delta reaches the caller before exit, without metadata or duplicate assistant and result messages', async t => {
   const f = fixture(t);
   const ack = join(f.root, 'received');

@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface, emitKeypressEvents, type Key } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
-import { resolveExecutable } from './exec-path.ts';
+import { prepareCommand, resolveExecutable } from './exec-path.ts';
 import { sanitize } from './tui.ts';
 
 export type Input = NodeJS.ReadableStream & { isTTY?: boolean; isRaw?: boolean; setRawMode?(raw: boolean): unknown };
@@ -95,7 +95,8 @@ export function spawnInteractive(bin: string, args: string[], cwd: string, env: 
   const stty = stdin.isTTY && process.platform !== 'win32' ? resolveExecutable('stty', { PATH: '/usr/bin:/bin' }) : null;
   const mode = (arg: string) => spawnSync(stty!, [arg], { env: {}, stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8', timeout: 1000 });
   const saved = stty ? mode('-g').stdout?.trim() : undefined;
-  const child = spawn(bin, args, { cwd, env, stdio: 'inherit' });
+  const command = prepareCommand(bin, args, env);
+  const child = spawn(command.bin, command.args, { ...command.options, cwd, stdio: 'inherit' });
   if (child.pid && (stdin.isTTY || stdout.isTTY)) {
     const restore = () => {
       process.off('exit', restore);
