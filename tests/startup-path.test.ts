@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { resolveExecutable, safeSubprocessEnv } from '../src/exec-path.ts';
+import { prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
 import { BUNDLE_WITHOUT_REVIEW, CLI, ROOT, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
@@ -137,9 +137,120 @@ test('safeSubprocessEnv and resolveExecutable handle Windows Path, PATHEXT, and 
 
   const lookupEnv = { Path: [shimDir, npmDir, realDir].join(';'), PATHEXT: '.CMD;.BAT;.COM;.EXE' };
   assert.equal(resolveExecutable('codex', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'codex.exe'));
-  assert.equal(resolveExecutable('claude', lookupEnv, { cwd: repo, platform: 'win32' }), null);
-  assert.equal(resolveExecutable('claude.cmd', lookupEnv, { cwd: repo, platform: 'win32' }), null);
+  assert.equal(resolveExecutable('claude', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'claude.cmd'));
+  assert.equal(resolveExecutable('claude.cmd', lookupEnv, { cwd: repo, platform: 'win32' }), join(realDir, 'claude.cmd'));
+  writeFileSync(join(shimDir, 'claude.cmd'), '');
+  writeFileSync(join(repo, 'claude.bat'), '');
+  writeFileSync(join(npmDir, 'pi.BAT'), '');
+  const opts = { cwd: repo, platform: 'win32' } as const;
+  assert.equal(resolveExecutable('pi', lookupEnv, opts), join(npmDir, 'pi.BAT'));
+  assert.equal(resolveExecutable('codex', { Path: npmDir }, opts), join(npmDir, 'codex.cmd'));
+  assert.equal(resolveExecutable('codex.BAT', lookupEnv, opts), join(npmDir, 'codex.bat'));
+  assert.equal(resolveExecutable('claude', { Path: `${repo};${shimDir}` }, opts), null);
   assert.equal(resolveExecutable('claude', { Path: shimDir }, { cwd: repo, platform: 'win32' }), null);
+});
+
+test('npm and pnpm Windows shims pass multiline prompts and metacharacters directly to Node', () => {
+  const dir = realpathSync(tempDir('npm shim & tools'));
+  const entry = join(dir, 'node_modules', 'agent', 'cli.mjs');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, 'console.log(JSON.stringify(process.argv.slice(2)))');
+  const bin = join(dir, 'agent.cmd');
+  const args = ['first\nsecond\rthird', 'a & calc | echo pwn', '%PATH%', '!VAR!', '^', '"', 'C:\\path\\', ''];
+  for (const shim of [
+    String.raw`@ECHO off
+SET dp0=%~dp0
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+)
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\agent\cli.mjs" %*`,
+    String.raw`@echo off
+IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe" "%~dp0\node_modules\agent\cli.mjs" %*
+) ELSE (
+  node "%~dp0\node_modules\agent\cli.mjs" %*
+)`,
+  ]) {
+    writeFileSync(bin, shim.replaceAll('\n', '\r\n'));
+    const prepared = prepareCommand(bin, args, {}, 'win32');
+    assert.equal(prepared.bin, process.execPath);
+    assert.deepEqual(JSON.parse(execFileSync(prepared.bin, prepared.args, { ...prepared.options, encoding: 'utf8' })), args);
+  }
+});
+
+test('unverified, oversized, missing and escaping shim targets never get direct Node execution', () => {
+  const root = realpathSync(tempDir('shim-bounds'));
+  const dir = join(root, 'tools');
+  mkdirSync(dir);
+  writeFileSync(join(root, 'outside.js'), '');
+  symlinkSync(join(root, 'outside.js'), join(dir, 'link.js'));
+  writeFileSync(join(dir, 'real.cjs'), '');
+  const bin = join(dir, 'agent.cmd');
+  for (const shim of [
+    'node "%~dp0missing.js" %*', 'node "%~dp0link.js" %*', 'node "%~dp0..\\outside.js" %*',
+    'echo node "%~dp0real.cjs" %*', `${' '.repeat(65536)}\nnode "%~dp0real.cjs" %*`,
+  ]) {
+    writeFileSync(bin, shim);
+    assert.throws(() => prepareCommand(bin, ['a\nb'], {}, 'win32'), /multiline/);
+  }
+});
+
+test('batch launch protects both cmd parses, disables expansion and rejects command separators', () => {
+  const dir = realpathSync(tempDir('wrapper & tools'));
+  const env = { SystemRoot: dir };
+  for (const ext of ['CMD', 'bat']) {
+    const bin = join(dir, `agent %PATH%!.${ext}`);
+    writeFileSync(bin, '@tool.exe %*');
+    const args = ['& calc', '| echo pwn', '%PATH%', '!VAR!', '^', '">()<&', 'C:\\path\\', ''];
+    const command = prepareCommand(bin, args, env, 'win32');
+    assert.equal(command.bin, join(dir, 'System32', 'cmd.exe'));
+    assert.equal(command.options.windowsVerbatimArguments, true);
+    assert.deepEqual(command.args.slice(0, -1), ['/v:off', '/d', '/s', '/c']);
+    assert.equal(command.options.env.WIZARD_PERCENT, '%');
+    const line = command.args.at(-1)!;
+    assert.ok(line.startsWith(`""${join(dir, `agent %WIZARD_PERCENT%PATH%WIZARD_PERCENT%!.${ext}`)}" `));
+    assert.deepEqual(line.match(/%[^%]*%/g), Array(4).fill('%WIZARD_PERCENT%'));
+    assert.ok(line.includes('^^^&^^^ calc'));
+    assert.ok(line.includes('^^^|^^^ echo^^^ pwn'));
+    assert.ok(line.includes('^^^!VAR^^^!'));
+    assert.ok(line.includes('^^^^'));
+    assert.ok(line.includes('\\^^^"^^^>^^^(^^^)^^^<^^^&'));
+    assert.ok(line.endsWith('^^^"C:\\path\\\\^^^" ^^^"^^^""'));
+    for (const separator of ['\n', '\r', '\0']) {
+      assert.throws(() => prepareCommand(bin, [`foo${separator}bar`], env, 'win32'));
+      assert.throws(() => prepareCommand(`foo${separator}bar.${ext}`, [], env, 'win32'));
+    }
+  }
+  for (const [bin, platform] of [['tool.exe', 'win32'], ['tool.com', 'win32'], ['tool.cmd', 'linux']] as const) {
+    assert.deepEqual(prepareCommand(bin, ['a\nb'], env, platform), { bin, args: ['a\nb'], options: { env } });
+  }
+});
+
+test('shell commands preserve paths, empty gate, quotes and variables as argument data', () => {
+  const argv = ['C:\\Program Files\\node.exe', "o'neil $HOME %PATH% `x` \"a\"", '--gate', ''];
+  assert.equal(shellCommand(argv, 'win32'), '& "C:\\Program Files\\node.exe" "o\'neil `$HOME %PATH% ``x`` `"a`"" "--gate" ""');
+  assert.equal(shellCommand(argv, 'linux'), "'C:\\Program Files\\node.exe' 'o'\\''neil $HOME %PATH% `x` \"a\"' '--gate' ''");
+});
+
+test('tree cancellation uses system taskkill on Windows, falls back to kill and follows ps descendants on POSIX', t => {
+  const root = realpathSync(tempDir('cancel-tree'));
+  const env = { SystemRoot: root, PATH: root };
+  const log = join(root, 'args');
+  const killed: [number, string][] = [];
+  t.mock.method(process, 'kill', (pid: number, signal: string) => { killed.push([pid, signal]); return true; });
+  terminateProcessTree(100, 'SIGKILL', env, 'win32');
+  assert.deepEqual(killed, [[100, 'SIGKILL']]);
+  mkdirSync(join(root, 'System32'));
+  writeFileSync(join(root, 'System32', 'taskkill.exe'), `#!/bin/sh\necho "$@" > "${log}"\n`, { mode: 0o755 });
+  terminateProcessTree(101, 'SIGTERM', env, 'win32');
+  assert.equal(readFileSync(log, 'utf8').trim(), '/pid 101 /T /F');
+  assert.deepEqual(killed, [[100, 'SIGKILL']]);
+  writeFileSync(join(root, 'ps'), `#!/bin/sh\necho "$@" > "${log}"\nprintf '103 102\\n102 101\\n104 1\\n'\n`, { mode: 0o755 });
+  terminateProcessTree(101, 'SIGTERM', env, 'linux');
+  assert.equal(readFileSync(log, 'utf8').trim(), '-A -o pid=,ppid=');
+  assert.deepEqual(killed.slice(1), [[101, 'SIGTERM'], [102, 'SIGTERM'], [103, 'SIGTERM']]);
 });
 
 test('Wizard ignores repo node_modules/.bin shims on inspection and launch while keeping developer PATH in the agent', async () => {

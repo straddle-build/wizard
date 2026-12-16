@@ -1,5 +1,6 @@
-import { accessSync, constants, readdirSync, realpathSync, statSync } from 'node:fs';
-import { join, posix, win32 } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 
 export interface ExecPathOptions {
   cwd?: string;
@@ -75,10 +76,9 @@ function isPosixExecutable(candidate: string): boolean {
 }
 
 function windowsCandidates(bin: string): string[] {
-  // Shell-less Windows spawn searches native executables, not PATHEXT shell associations.
   const ext = win32.extname(bin).toLowerCase();
-  if (ext) return ext === '.com' || ext === '.exe' ? [bin] : [];
-  return [`${bin}.com`, `${bin}.exe`];
+  if (ext) return ['.com', '.exe', '.cmd', '.bat'].includes(ext) ? [bin] : [];
+  return [`${bin}.com`, `${bin}.exe`, `${bin}.cmd`, `${bin}.bat`];
 }
 
 export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv, opts: ExecPathOptions = {}): string | null {
@@ -102,6 +102,7 @@ export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv, opts: Exe
   }
 
   const candidates = windowsCandidates(bin);
+  let shim: string | null = null;
   for (const dir of dirs) {
     let entries: string[];
     try {
@@ -118,12 +119,110 @@ export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv, opts: Exe
       const match = byLower.get(candidate.toLowerCase());
       if (!match) continue;
       try {
-        if (!statSync(join(dir, match)).isFile()) continue;
-        return /^[A-Za-z]:[/\\]/.test(dir) || dir.startsWith('\\\\') || dir.includes('\\') ? win32.join(dir, match) : join(dir, match);
+        const path = join(dir, match);
+        if (!statSync(path).isFile()) continue;
+        if (!/\.(cmd|bat)$/i.test(match)) return path;
+        // Don't shadow a native executable that Wizard could already launch.
+        shim ??= path;
+        break;
       } catch {
         continue;
       }
     }
   }
-  return null;
+  return shim;
+}
+
+function nodeShim(bin: string): string | null {
+  try {
+    if (!lstatSync(bin).isFile()) return null;
+    const fd = openSync(bin, 'r');
+    let script: string;
+    try {
+      const { size } = fstatSync(fd);
+      if (size > 64 * 1024) return null;
+      const buffer = Buffer.alloc(size);
+      if (readSync(fd, buffer) !== size) return null;
+      script = buffer.toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    const target = /(?:^|&)[ \t]*@?(node(?:\.exe)?|"%~dp0[\\/]?node\.exe"|"%_prog%")[ \t]+"(%~dp0|%dp0%)[\\/]?([^"%\r\n]+\.[cm]?js)"[ \t]+%\*[ \t]*$/im.exec(script);
+    if (!target) return null;
+    if (target[1]!.toLowerCase() === '"%_prog%"' && !/^\s*set "_prog=node"\s*$/im.test(script)) return null;
+    if (target[2]!.toLowerCase() === '%dp0%' && !/^\s*set dp0=%~dp0\s*$/im.test(script)) return null;
+    const dir = realpathSync(dirname(bin));
+    const entry = realpathSync(resolve(dir, target[3]!.replaceAll('\\', '/')));
+    const path = relative(dir, entry);
+    if (isAbsolute(path) || path.startsWith(`..${sep}`) || !/\.[cm]?js$/i.test(entry) || !statSync(entry).isFile()) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function systemTool(name: string, env: NodeJS.ProcessEnv): string {
+  return join(env[envKey(env, 'SystemRoot', 'win32') ?? 'SystemRoot'] || 'C:\\Windows', 'System32', name);
+}
+
+function batchArgument(arg: string): string {
+  // Quote for the native argv parser, then escape both cmd's initial parse and the wrapper's %* expansion.
+  const quoted = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  return `"${quoted}"`.replace(/[()\[\]%!^"`<>&|;, *?\t]/g, '^^^$&');
+}
+
+export function prepareCommand(bin: string, args: string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { bin, args, options: { env } };
+  if (/[\r\n\0"]/.test(bin) || args.some(arg => arg.includes('\0'))) throw new Error('Invalid Windows batch command.');
+  const entry = nodeShim(bin);
+  if (entry) return { bin: process.execPath, args: [entry, ...args], options: { env } };
+  if (args.some(arg => /[\r\n]/.test(arg))) throw new Error('This Windows batch wrapper cannot accept a multiline argument. Use a native or Node.js client.');
+  let line = `""${bin}" ${args.map(batchArgument).join(' ')}"`;
+  // cmd expands %NAME% before interpreting carets. Substitute literal percent signs in that same pass.
+  if (line.includes('%')) {
+    env = { ...env, [envKey(env, 'WIZARD_PERCENT', platform) ?? 'WIZARD_PERCENT']: '%' };
+    line = line.replaceAll('%', '%WIZARD_PERCENT%');
+  }
+  return {
+    bin: systemTool('cmd.exe', env), args: ['/v:off', '/d', '/s', '/c', line],
+    options: { env, windowsVerbatimArguments: true },
+  };
+}
+
+export function shellCommand(argv: string[], platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return argv.map(s => `'${s.replace(/'/g, `'\\''`)}'`).join(' ');
+  const quote = (s: string) => `"${s.replace(/[`"$“”]/g, '`$&').replaceAll('\r', '`r').replaceAll('\n', '`n')}"`;
+  return `& ${argv.map(quote).join(' ')}`;
+}
+
+export function terminateProcessTree(root: number, signal: NodeJS.Signals, source = process.env, platform: NodeJS.Platform = process.platform): void {
+  const env = safeSubprocessEnv(source, { platform });
+  const pids = [root];
+  if (platform === 'win32') {
+    const result = spawnSync(systemTool('taskkill.exe', env), ['/pid', String(root), '/T', '/F'], {
+      env, stdio: 'ignore', windowsHide: true, timeout: 3000,
+    });
+    if (result.status === 0) return;
+  } else {
+    const ps = resolveExecutable('ps', env, { platform });
+    if (ps) {
+      const result = spawnSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env, timeout: 3000 });
+      const children = new Map<number, number[]>();
+      for (const line of result.stdout?.trim().split('\n') ?? []) {
+        const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+        if (!pid || ppid === undefined) continue;
+        const siblings = children.get(ppid);
+        if (siblings) siblings.push(pid);
+        else children.set(ppid, [pid]);
+      }
+      for (const pid of pids) {
+        const descendants = children.get(pid);
+        if (descendants) pids.push(...descendants);
+        children.delete(pid);
+      }
+    }
+  }
+  for (const pid of pids) {
+    try { process.kill(pid, signal); } catch { /* already gone */ }
+  }
 }
