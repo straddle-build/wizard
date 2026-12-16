@@ -26,7 +26,7 @@ export async function inlineAnswer(
   const code = await runAsk({
     question, env, bundlePath, client, signal, confirmDownload,
     write(chunk) {
-      if (text.length > limit) return;
+      if (signal.aborted || text.length > limit) return;
       text += chunk;
       if (text.length > limit) text = `${text.slice(0, limit)}\n[Answer truncated]`;
       update?.(text);

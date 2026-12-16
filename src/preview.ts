@@ -15,7 +15,7 @@ import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
-import { clean, formatBody, type Action, type BodyLine, type Page, type Screen, type View } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
@@ -92,26 +92,38 @@ export class Workspace extends Prompter {
     return new Promise((resolve) => this.screen.show(page, resolve));
   }
 
-  update(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>) {
+  update(patch: PagePatch) {
     this.screen.update?.(patch);
   }
 
   private async answer(question: string, opts: InlineOptions, title: string) {
     const controller = new AbortController();
-    const busy = () => this.screen.show(this.page({
-      kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
-    }), () => controller.abort());
+    let streaming = true;
+    const busy = () => {
+      streaming = true;
+      this.screen.show(this.page({
+        kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
+      }), () => {
+        streaming = false;
+        controller.abort();
+      });
+    };
     busy();
-    return inlineAnswer(question, opts, controller.signal, async () => {
-      const action = await this.show(this.page({
-        kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
-        items: [{ label: 'Download' }, { label: 'Skip download' }],
-      }));
-      if (action.kind !== 'choose') { controller.abort(); return false; }
-      if (action.index !== 0) return false;
-      busy();
-      return true;
-    }, text => this.update({ lines: text.split('\n') }));
+    try {
+      return await inlineAnswer(question, opts, controller.signal, async () => {
+        streaming = false;
+        const action = await this.show(this.page({
+          kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
+          items: [{ label: 'Download' }, { label: 'Skip download' }],
+        }));
+        if (action.kind !== 'choose') { controller.abort(); return false; }
+        if (action.index !== 0) return false;
+        busy();
+        return true;
+      }, text => { if (streaming && !controller.signal.aborted) this.update({ lines: text.split('\n') }); });
+    } finally {
+      streaming = false;
+    }
   }
 
   // Ask on pages of their own, so nothing typed there reaches the choice they return to.

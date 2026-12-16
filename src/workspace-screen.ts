@@ -9,6 +9,7 @@ export type BodyLine = string | { readonly markdown: string };
 export interface HomePageState {
   draft: string;
   placeholder: string;
+  agent?: string;
   suggest: (draft: string) => { warning?: string; shortcuts?: string };
 }
 
@@ -36,11 +37,13 @@ export interface Page {
   spinner?: boolean;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
+export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
-  update?(patch: Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice'>>): void;
+  update?(patch: PagePatch): void;
+  promptIfIdle?(action: Action): boolean;
   // Drops keys typed before the next page, for a screen whose show reads at once.
   discardInput?(): Promise<void>;
   release(): void;
@@ -115,7 +118,10 @@ export class Numbered implements Screen {
     const say = (line: string) => stdout.write(`${sanitize(line)}\n`);
     const short = (stdout.rows ?? 24) <= 18;
     say(`\n${page.title}`);
-    if (page.home) say(page.project);
+    if (page.home) {
+      say(page.project);
+      if (page.home.agent) say(page.home.agent);
+    }
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }
