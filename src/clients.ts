@@ -1610,7 +1610,7 @@ export function askCommand(req: AskCommandRequest): AskCommand {
     const stdin = [
       req.instructions,
       '',
-      `Return only Wizard [[verbatim passage]] lines or the listed handoff markers. No prose outside the brackets. Use only the supplied skill instructions, supplied Best Practices excerpts, and public ${server} MCP. Do not run shell commands, read files, or access a project or account.`,
+      `Before answering, call the public ${server} MCP search-documentation tool using the narrow terms from topic-routing.md to verify public docs passages alongside any supplied Best Practices excerpts. Return only Wizard [[verbatim passage]] lines or the listed handoff markers, with no prose or preamble outside the brackets. When quoting a list, include its lead-in and all preceding items inside one [[...]] block. Do not run shell commands, read files, or access a project or account.`,
       req.question,
     ].join('\n');
     return {

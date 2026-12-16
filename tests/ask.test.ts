@@ -822,6 +822,57 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: 'msg', type: 'a
   assert.match(out, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
 });
 
+test('Codex Ask preserves verbatim multi-line list passages inside [[...]] while still withholding partial lists and uncited text', async t => {
+  const f = fixture(t);
+  writeFiles(f.bundle, {
+    'skills/straddle-best-practices/references/charges.md': [
+      '# Charges',
+      '## States and transitions',
+      'The happy path is `created` → `scheduled` → `pending` → `paid`. `pending` is the point of no return: the charge is at the network and nothing stops it.',
+      '',
+      'Holds:',
+      '',
+      '- An `on_hold` charge with `source` `user_action` is yours to release or cancel.',
+      "- An `on_hold` charge with `source` `watchtower` is Straddle's. Straddle's docs say only Straddle releases it.",
+      '- `config.auto_hold` creates the charge on hold, with `reason` `auto_hold`, so you can release it after your own review.',
+      '',
+    ].join('\n'),
+  });
+  const multiLineHolds = [
+    '[[Holds:',
+    '',
+    '- An `on_hold` charge with `source` `user_action` is yours to release or cancel.',
+    "- An `on_hold` charge with `source` `watchtower` is Straddle's. Straddle's docs say only Straddle releases it.",
+    '- `config.auto_hold` creates the charge on hold, with `reason` `auto_hold`, so you can release it after your own review.]]',
+    '[[The happy path is `created` → `scheduled` → `pending` → `paid`. `pending` is the point of no return: the charge is at the network and nothing stops it.]]',
+  ].join('\n');
+  f.agent('codex', `
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: ${JSON.stringify(multiLineHolds)} } }));
+`);
+  assert.equal(await f.run(question, 'codex'), 0, f.chunks.join(''));
+  const out = f.chunks.join('');
+  assert.match(out, /Holds: - An `on_hold` charge with `source` `user_action`[\s\S]*`watchtower`[\s\S]*`config\.auto_hold`[\s\S]*Best Practices, charges\.md: States and transitions/);
+  assert.match(out, /The happy path is `created`[\s\S]*Best Practices, charges\.md: States and transitions/);
+  assert.doesNotMatch(out, /left out text/);
+
+  f.chunks.length = 0;
+  const adversarial = [
+    "[[An `on_hold` charge with `source` `watchtower` is Straddle's. Straddle's docs say only Straddle releases it.]]",
+    'WRONG [[Holds:\n- An `on_hold` charge with `source` `user_action` is yours to release or cancel.]]',
+    '[[Holds:\n- An `on_hold` charge with `source` `user_action` is yours to release or cancel.]] TRAILING UNVERIFIED',
+    '[[Unclosed block\nnever closes',
+    '[[The happy path is `created` → `scheduled` → `pending` → `paid`. `pending` is the point of no return: the charge is at the network and nothing stops it.]]',
+  ].join('\n');
+  f.agent('codex', `
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: ${JSON.stringify(adversarial)} } }));
+`);
+  assert.equal(await f.run(question, 'codex'), 0, f.chunks.join(''));
+  const advOut = f.chunks.join('');
+  assert.match(advOut, /The happy path is `created`/);
+  assert.match(advOut, /I left out text I couldn’t match to a source\./);
+  assert.doesNotMatch(advOut, /watchtower|WRONG|TRAILING UNVERIFIED|Unclosed block|never closes/);
+});
+
 test('Codex Ask handles conflicting sources regardless of marker order', async t => {
   for (const first of [true, false]) {
     const f = fixture(t);

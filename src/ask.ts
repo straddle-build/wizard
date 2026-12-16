@@ -261,8 +261,36 @@ function collectCodexDocs(item: unknown, docsServer: string, passages: Passage[]
   if (Array.isArray(content)) collectDocsTexts(content, passages);
 }
 
+function replyEntries(reply: string): string[] {
+  const entries: string[] = [];
+  const lines = reply.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    if (!trimmed.startsWith('[[') || trimmed.includes(']]')) {
+      entries.push(trimmed);
+      continue;
+    }
+    const block = [trimmed];
+    let closed = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!.trim();
+      if (!next) continue;
+      if (next.includes('[[')) break;
+      block.push(next);
+      if (next.includes(']]')) {
+        i = j;
+        closed = true;
+        break;
+      }
+    }
+    entries.push(closed ? block.join('\n') : trimmed);
+  }
+  return entries;
+}
+
 function citedLine(line: string, passages: readonly Passage[]): { citation: string } | { handoff: keyof typeof handoffs } | null {
-  const match = /^\[\[(.+?)\]\](: .*)?$/.exec(line);
+  const match = /^\[\[([\s\S]+?)\]\](: .*)?$/.exec(line);
   if (!match) return null;
   const quote = normalizeQuote(match[1]!);
   if (Object.hasOwn(handoffs, quote)) return { handoff: quote as keyof typeof handoffs };
@@ -657,9 +685,8 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       let answered = false;
       let handedOff = false;
       let withheld = false;
-      for (const line of reply.split('\n')) {
-        if (!line.trim()) continue;
-        const match = citedLine(line.trim(), passages);
+      for (const entry of replyEntries(reply)) {
+        const match = citedLine(entry, passages);
         if (!match) { withheld = true; continue; }
         if ('citation' in match) {
           answered = true;
