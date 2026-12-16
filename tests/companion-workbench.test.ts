@@ -457,29 +457,61 @@ test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, as
   assert.equal(io.input.isRaw, true);
   io.input.write('\x1b[13;129u');
   io.input.write('2');
+  assert.equal(io.input.isRaw, true);
+  io.input.write('\x1b[13;129:3u');
   assert.equal(await result, 'allow');
 });
 
-test('Return held through Allow answers the first question only after keyup and a fresh tap', rich, async t => {
+test('Return held on Allow keeps the disclosure until keyup, then only a fresh tap answers', rich, async t => {
   const io = streams(t);
   const s = session();
   const allowed = runCompanionDisclosure(request, io);
   await io.see('Decline');
   io.input.write('\x1b[1;193:1A');
   io.input.write('\x1b[1;193:3A');
-  io.input.write('\x1b[13;193u');
+  for (let report = 0; report < 10; report++) io.input.write('\x1b[13;193u');
+  io.input.write('\x1b[1;193:1B');
+  io.input.write('\x1b[1;193:3B');
+  io.input.write('2');
+  assert.equal(io.input.isRaw, true);
+  io.input.write('\x1b[13;193:');
+  io.input.write('3u');
   assert.equal(await allowed, 'allow');
   const ui = await openCompanionTerminal(s.host, io);
   assert.ok(ui);
   t.after(() => { if (io.input.isRaw) ui.app.stop(); });
   await io.see('Hosted checkout');
-  for (let repeat = 0; repeat < 9; repeat++) io.input.write('\x1b[13;193u');
-  io.input.write('\x1b[13;193:');
-  io.input.write('3u');
   assert.deepEqual(s.answers, []);
   io.input.write('\x1b[13;193u');
+  io.input.write('\x1b[13;193:3u');
   assert.deepEqual(s.answers, [[7, 'a']]);
 });
+
+for (const [kind, allow, down] of [
+  ['with', ['\x1b[1;129:1A', '\x1b[1;129:3A', '\x1b[13;129u', '\x1b[13;129:3u'], ['\x1b[1;129:1B', '\x1b[1;129:3B']],
+  ['without', ['\x1b[A', '\x1b[13;129u'], ['\x1b[B']],
+] as const) {
+  test(`a Num Lock tap allows sharing and the next tap answers in terminals ${kind} keyup reports`, rich, async t => {
+    const io = streams(t);
+    const s = session();
+    // Ghostty reports a keyup only while the app that saw the press still has key reporting on.
+    const key = (report: string) => {
+      const reporting = io.bytes().lastIndexOf('\x1b[>27u') > io.bytes().lastIndexOf('\x1b[<u');
+      if (reporting || !/:3[A-Za-z~]$/.test(report)) io.input.write(report);
+    };
+    const allowed = runCompanionDisclosure(request, io);
+    await io.see('Decline');
+    for (const report of allow) key(report);
+    assert.equal(await allowed, 'allow');
+    const ui = await openCompanionTerminal(s.host, io);
+    assert.ok(ui);
+    t.after(() => { if (io.input.isRaw) ui.app.stop(); });
+    await io.see('Hosted checkout');
+    for (const report of down) key(report);
+    key('\x1b[13;129u');
+    assert.deepEqual(s.answers, [[7, 'b']]);
+  });
+}
 
 test('approved view without a question uses the full panel in small terminals, scrolls directly and clears on tampering', rich, async t => {
   const s = session();
