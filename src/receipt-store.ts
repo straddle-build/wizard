@@ -27,7 +27,7 @@ export function pidAlive(pid: number, updatedAt: unknown): boolean {
   if (process.platform === 'win32') {
     const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const query = `([DateTimeOffset][Diagnostics.Process]::GetProcessById(${pid}).StartTime).ToUnixTimeMilliseconds()`;
-    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', timeout: 3000 });
+    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', timeout: 10_000 });
     const started = result.status === 0 ? Number(result.stdout.trim()) : NaN;
     return !(started > Date.parse(updatedAt) + 2000);
   }

@@ -2,7 +2,7 @@
 
 Configure an agent, manage the Straddle plugin, and continue an integration from its saved plans and reports. For installation and a first run, start with the [README](../README.md).
 
-Examples use the global `straddle-wizard` command from Wizard 0.3.0. To run without a global install, replace `straddle-wizard` with `npx @straddlecom/wizard@latest`.
+Examples use the global `straddle-wizard` command from Wizard 0.3.1. To run without a global install, replace `straddle-wizard` with `npx @straddlecom/wizard@latest`.
 
 ## Use the same command to continue
 
@@ -234,7 +234,7 @@ With `--json`, Wizard writes one document to standard output. Exit code `0` mean
 
 ## Select a plugin release
 
-Wizard `0.3.0` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
+Wizard `0.3.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
 Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
