@@ -320,19 +320,19 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   let out = '';
   output.on('data', chunk => { out += String(chunk); });
   input.write(Buffer.from('How do holds work?\n'));
-  const homeDone = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
+  const homeDone = workspace.home({ repo: process.cwd(), env: { PATH: '', HOME: process.cwd() }, bundlePath: undefined }, async () => { });
   const waitFor = async (text: string) => {
     while (!out.includes(text)) await sleep(10, undefined, { signal: t.signal });
   };
   await waitFor('How do holds work?');
-  assert.doesNotMatch(out, /Choose an agent/);
+  assert.doesNotMatch(out, /No agent ready for Ask/);
   input.write(Buffer.from('\r'));
   await setImmediate();
   input.write(Buffer.from('1'));
   input.write(Buffer.from('\r'));
-  await waitFor('Choose an agent');
+  await waitFor('No agent ready for Ask');
   await sleep(30);
-  assert.doesNotMatch(out, /Download the Straddle skills|No local agent/);
+  assert.doesNotMatch(out.slice(out.indexOf('No agent ready for Ask')), /0 Exit:/);
   out = '';
   input.write(Buffer.from('\x03'));
   await waitFor('0 Exit:');
@@ -344,7 +344,7 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   workspace.release();
   out = '';
   input.write(Buffer.from('stale'));
-  const reopened = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
+  const reopened = workspace.home({ repo: process.cwd(), env: { PATH: '', HOME: process.cwd() }, bundlePath: undefined }, async () => { });
   await waitFor('0 Exit:');
   await sleep(20);
   assert.doesNotMatch(out, /stale/);
