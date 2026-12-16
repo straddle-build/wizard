@@ -10,7 +10,7 @@ const HELPERS_URL = pathToFileURL(fileURLToPath(new URL('./helpers.ts', import.m
 
 function runInTmp(tmpDir: string, code: string) {
   return spawnSync(process.execPath, ['--input-type=module', '-e', code], {
-    env: { ...process.env, TMPDIR: tmpDir, TMP: tmpDir, TEMP: tmpDir },
+    env: { ...process.env, NODE_DISABLE_COMPILE_CACHE: '1', TMPDIR: tmpDir, TMP: tmpDir, TEMP: tmpDir },
     encoding: 'utf8',
   });
 }
@@ -47,7 +47,7 @@ test('tempDir and bundleWithoutReview clean up on exit including locked dirs wit
     const locked = join(dir, 'locked');
     mkdirSync(locked);
     writeFileSync(join(locked, 'file.txt'), 'locked');
-    symlinkSync(${JSON.stringify(outsideDir)}, join(dir, 'outside-link'), 'dir');
+    symlinkSync(${JSON.stringify(outsideDir)}, join(dir, 'outside-link'), process.platform === 'win32' ? 'junction' : 'dir');
     if (process.platform !== 'win32') chmodSync(locked, 0o000);
 
     const first = bundleWithoutReview();

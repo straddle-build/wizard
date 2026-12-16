@@ -85,7 +85,7 @@ function unlockTree(root: string): void {
 
 function removeTestDir(dir: string): void {
   try {
-    const cwd = resolve(process.cwd());
+    const cwd = realpathSync(process.cwd());
     const target = existsSync(dir) ? realpathSync(dir) : resolve(dir);
     if (cwd === target || cwd.startsWith(target + sep)) process.chdir(ROOT);
   } catch { }
