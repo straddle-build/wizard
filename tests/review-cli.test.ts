@@ -71,7 +71,8 @@ test('direct payment review uses the latest commit by default and reads the sele
   const { repo, baseSha, env } = reviewGitRepo('direct-review');
   commitChange(repo, env, 'src/checkout.ts', 'export const checkout = 1;\n', 'add checkout');
   const claude = fakeClaude();
-  claude.sessions({ 'straddle-payment-review': { text: makeReportText('{{SCOPE_HASH}}', 'clean', []) } });
+  const report = makeReportText('{{SCOPE_HASH}}', 'clean', []).replace(BEGIN, `${BEGIN}\n`);
+  claude.sessions({ 'straddle-payment-review': { text: report } });
   const server = await releaseServer([{ tag: 'v0.1.2' }]);
   t.after(() => server.close());
   const cache = tempDir('direct-review-cache');
@@ -81,7 +82,7 @@ test('direct payment review uses the latest commit by default and reads the sele
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.match(result.stdout, new RegExp(`HEAD\\^ \\(${baseSha.slice(0, 12)}\\)`));
   assert.match(result.stdout, /Files reviewed\s+1/);
-  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /Status: clean/);
+  assert.match(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), /^# Straddle payment review\n\nStatus: clean/);
   assert.equal(server.requests.filter(p => p === '/releases').length, 1);
   const launch = claude.calls().map(s => JSON.parse(s) as string[]).find(a => a.includes('--restricted'))!;
   assert.ok(launch.includes('--strict-mcp-config'));

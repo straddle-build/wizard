@@ -3,15 +3,15 @@
 // Integrate step 1, not a copy. A template or hash format the Wizard can't read fails here, before a real run loops.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, DOCS_MCP_URL } from '../src/clients.ts';
 import { PROVIDER_NAMES, providerReference } from '../src/discovery.ts';
-import { PLAN_LABELS, RECORDED_IDS } from '../src/journey.ts';
+import { PLAN_LABELS, RECORDED_IDS, findBundle } from '../src/journey.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
-import { parseReport } from '../src/review.ts';
+import { codeHash, ensureBaseline, parseReport, writeReviewScope } from '../src/review.ts';
 import { cells, markdown, tableCells } from '../src/tui.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
@@ -132,6 +132,43 @@ test('Wizard MCP URLs match mcp.json and .codex-plugin/plugin.json in the skills
     assert.equal(manifest.mcpServers?.['straddle-api']?.url, API_MCP_URL, `${rel}: straddle-api URL`);
     assert.equal(manifest.mcpServers?.['straddle-docs']?.url, DOCS_MCP_URL, `${rel}: straddle-docs URL`);
   }
+});
+
+const sessionState = join(SKILLS_SOURCE, 'skills/straddle-payment-review/scripts/session-state.mjs');
+test('Wizard and the Node payment-review skill produce identical snapshot trees, hashes and change lines', {
+  skip: !existsSync(sessionState) && 'this skills release predates session-state.mjs',
+}, () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok);
+  const root = tempDir('session-contract');
+  const repo = join(root, 'apps/shop');
+  const env = { ...process.env, HOME: tempDir('session-home'), GIT_CONFIG_NOSYSTEM: '1' };
+  execFileSync('git', ['init', '-q'], { cwd: root, env });
+  const run = (...args: string[]) => execFileSync(process.execPath, [sessionState, ...args], { cwd: repo, env, encoding: 'utf8' });
+  const files = ['build', 'env/config.ts', 'venv/lib.py', 'python/env/pyvenv.cfg', 'python/env/x.py', 'vendor/pay/a',
+    'private/猫.txt', 'private/𐀀.txt', 'docs/notes', 'a\tb ', '\ue000.ts', '𐀀.ts'];
+  for (const file of files) {
+    mkdirSync(join(repo, file, '..'), { recursive: true });
+    writeFileSync(join(repo, file), `before ${file}\r\n`);
+  }
+  symlinkSync('build', join(repo, 'link'));
+  const exclude = ['./private\\?.txt', 'docs/'];
+  const start = ensureBaseline(repo, 'contract', check.bundle, env, exclude, true);
+  assert.ok(start.ok, JSON.stringify(start));
+  const { snapshot } = start.baseline;
+  const skillSnapshot = run('snapshot').trim();
+  const tree = (sha: string) => execFileSync('git', ['rev-parse', `${sha}^{tree}`], { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(tree(skillSnapshot), tree(snapshot));
+  for (const file of files) writeFileSync(join(repo, file), 'changed\n');
+  rmSync(join(repo, 'build'));
+  writeFileSync(join(repo, 'new file'), 'added');
+  const dir = join(repo, '.straddle-wizard/scope');
+  const scope = writeReviewScope(repo, check.bundle, skillSnapshot, 'none', env, exclude, dir);
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.deepEqual(codeHash(repo, check.bundle, snapshot, env, exclude), scope);
+  const changes = readFileSync(join(dir, 'changes.txt'), 'utf8');
+  assert.equal(changes, `code-hash ${scope.hash}\nmodified a\tb \ndeleted build\nmodified env/config.ts\nadded new file\nmodified private/𐀀.txt\nmodified \ue000.ts\nmodified 𐀀.ts\n`);
+  assert.equal(run('compare', snapshot), changes);
 });
 
 test('parseReport accepts every status alternative of the straddle-payment-review report template and rejects mismatched handoffs', () => {

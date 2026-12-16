@@ -10,7 +10,7 @@ const MAX_DEPTH = 12;
 const MAX_HASH_BYTES = 5 * 1024 * 1024;
 
 // Generated or dependency trees: skipped silently, never secrets by themselves.
-const SKIPPED_DIRS: Record<string, true> = {
+export const SKIPPED_DIRS: Record<string, true> = {
   '.git': true, node_modules: true, '.straddle-wizard': true, dist: true, build: true, '.next': true, vendor: true, target: true,
   '.venv': true, venv: true, __pycache__: true, bin: true, obj: true, coverage: true, '.turbo': true, '.cache': true,
   '.direnv': true, '.pnpm-store': true, '.yarn': true,
@@ -27,7 +27,7 @@ export type ExclusionReason =
 
 export interface Exclusion { path: string; reason: ExclusionReason }
 
-function sensitiveReason(name: string): ExclusionReason | null {
+export function sensitiveReason(name: string): ExclusionReason | null {
   if (name.startsWith('.env')) return 'environment file';
   if (/\.(pem|key|p12|pfx|jks|keystore|crt|cer|der)$/i.test(name) || /^id_(rsa|dsa|ecdsa|ed25519)/.test(name)) return 'private key or certificate';
   if (/^\.(npmrc|pypirc|netrc|git-credentials|aws|ssh|gnupg|docker|kube|config|straddle.*)$/.test(name) || /secret|credential|\.tfvars$/i.test(name)) {
@@ -61,7 +61,7 @@ function globToRegExp(glob: string): RegExp {
 // `hidden`: excluded directories, and symlinks that may lead to one or to source, whose contents the walk never saw.
 interface Walk { files: string[]; excluded: Exclusion[]; hidden: string[]; truncated: boolean; rootError?: string }
 
-function isPythonVenvDir(abs: string): boolean {
+export function isPythonVenvDir(abs: string): boolean {
   try {
     return lstatSync(join(abs, 'pyvenv.cfg')).isFile();
   } catch {
