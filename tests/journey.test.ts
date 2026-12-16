@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { availableParallelism } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { describe, test } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
@@ -21,6 +21,23 @@ import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+
+function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
+  const repo = tempDir('existing-straddle');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({
+      name: 'shop',
+      dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' },
+      devDependencies: { typescript: '5.6.0' },
+    }),
+    'tsconfig.json': '{}',
+    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
+    'src/charges.ts': "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000 });\nexport const link = () => straddle.bridge.initialize({ customer_id: 'c_1' });\n",
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    ...extraFiles,
+  });
+  return repo;
+}
 
 // Boolean concurrency is unbounded inside a suite. Leave room for other files in npm test.
 describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => {
@@ -3363,23 +3380,6 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   assert.equal(existsSync(join(swapOutside, '.straddle-wizard')), false);
 });
 
-function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
-  const repo = tempDir('existing-straddle');
-  writeFiles(repo, {
-    'package.json': JSON.stringify({
-      name: 'shop',
-      dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' },
-      devDependencies: { typescript: '5.6.0' },
-    }),
-    'tsconfig.json': '{}',
-    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
-    'src/charges.ts': "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000 });\nexport const link = () => straddle.bridge.initialize({ customer_id: 'c_1' });\n",
-    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
-    ...extraFiles,
-  });
-  return repo;
-}
-
 test('existing Straddle repo with no prior receipt opens the Existing Integration start menu with capability summary and local scan disclosure', async () => {
   const repo = existingStraddleRepo();
 
@@ -5343,7 +5343,9 @@ test('wizard upgrade hands off a selected missing feature directly into wizard a
   assert.equal(readReceipt(menuRepo).context.existingGoal, 'upgrade-sdk');
 });
 
-test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', async t => {
+test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', upgradeEdgeCases);
+
+async function upgradeEdgeCases(t: TestContext) {
   t.after(await acquireRunner());
   const cacheHome = tempDir('upgrade-edge-cache');
 
@@ -5502,6 +5504,6 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(existsSync(join(ctrlcRepo, 'straddle-payment-review.md')), false);
     assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
   });
-});
+}
 
 });
