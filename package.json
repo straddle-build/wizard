@@ -21,7 +21,7 @@
     "preview": "node src/cli.ts --preview",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test --test-concurrency=1 tests/*.test.ts"
+    "test": "node --test tests/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.20.4",
