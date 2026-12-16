@@ -1763,6 +1763,90 @@ export interface PickerDetection {
 
 const LAUNCH_ACTIONS = 'Launch agent or use existing session';
 
+export interface BasicAgentProbe {
+  name: ClientName;
+  label: string;
+  bin: string | null;
+  launchable: boolean;
+  version: string | null;
+  loggedIn: boolean | null;
+  timedOut: boolean;
+  reason: string | null;
+}
+
+async function probeClientLogin(
+  name: ClientName,
+  probe: ClientProbe,
+): Promise<{ loggedIn: boolean | null; timedOut: boolean }> {
+  if (name === 'omp') return { loggedIn: null, timedOut: false };
+  let timedOut = false;
+  const tracked: ClientProbe = async (args) => {
+    const result = await probe(args);
+    if (result.timedOut) timedOut = true;
+    return result;
+  };
+  const loggedIn = name === 'cursor'
+    ? await cursorLoggedIn(tracked)
+    : await tracked(LOGIN_ARGS[name]).then(result => clientLogin(name, result.status, result.stdout));
+  return { loggedIn, timedOut };
+}
+
+function basicAgentReason(
+  name: ClientName,
+  bin: string,
+  launchable: boolean,
+  version: string | null,
+  versionTimedOut: boolean,
+  loggedIn: boolean | null,
+  loginTimedOut: boolean,
+  aborted: boolean,
+): string | null {
+  if (!launchable) return `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`;
+  if (aborted) return 'Detection cancelled';
+  if (versionTimedOut) return `${CLIENT_LABEL[name]} took too long to respond. Check ${BINARY[name]} --version`;
+  if (!version) return `Check ${BINARY[name]} --version`;
+  if (loginTimedOut) return `${CLIENT_LABEL[name]} sign-in check timed out. Check ${LOGIN_COMMAND[name]}`;
+  if (loggedIn === false) return `Sign in with ${LOGIN_COMMAND[name]}`;
+  if (name === 'cursor' && loggedIn === null) return `Check ${LOGIN_COMMAND[name]}`;
+  return null;
+}
+
+export async function probeBasicAgent(
+  name: ClientName,
+  safeEnv: NodeJS.ProcessEnv,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  signal?: AbortSignal,
+): Promise<BasicAgentProbe> {
+  const label = CLIENT_LABEL[name];
+  if (signal?.aborted) {
+    return { name, label, bin: null, launchable: false, version: null, loggedIn: null, timedOut: false, reason: 'Detection cancelled' };
+  }
+  const bin = resolveExecutable(BINARY[name], safeEnv, { cwd, platform });
+  if (!bin) {
+    return {
+      name, label, bin: null, launchable: false, version: null, loggedIn: null, timedOut: false,
+      reason: `${label} isn't installed or isn't on your PATH.`,
+    };
+  }
+  const launchable = acceptsMultilineArgs(bin, platform);
+  if (!launchable) {
+    return {
+      name, label, bin, launchable: false, version: null, loggedIn: null, timedOut: false,
+      reason: `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${label} CLI`,
+    };
+  }
+  const probe = (args: string[]) => runProbe(bin, args, safeEnv, INSPECT_TIMEOUT_MS, cwd, platform, signal);
+  const [versionResult, login] = await Promise.all([
+    probe(['--version']),
+    probeClientLogin(name, probe),
+  ]);
+  const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
+  const timedOut = versionResult.timedOut || login.timedOut;
+  const reason = basicAgentReason(name, bin, launchable, version, versionResult.timedOut, login.loggedIn, login.timedOut, Boolean(signal?.aborted));
+  return { name, label, bin, launchable, version, loggedIn: login.loggedIn, timedOut, reason };
+}
+
 export async function detectPickerAgents(
   env: NodeJS.ProcessEnv, repo: string, bundle: Bundle | null = null, platform: NodeJS.Platform = process.platform,
 ): Promise<PickerDetection> {
@@ -1773,27 +1857,28 @@ export async function detectPickerAgents(
       name, label: CLIENT_LABEL[name], status: 'not-found', version: null, loggedIn: null,
       setupReason: `${BINARY[name]} not found on PATH`, actionsHint: 'Use existing session or see setup',
     };
+    const launchable = acceptsMultilineArgs(bin, platform);
+    if (!launchable) return {
+      name, label: CLIENT_LABEL[name], status: 'needs-setup', version: null, loggedIn: null,
+      setupReason: `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`,
+      actionsHint: 'Use existing session or see setup',
+    };
     const probe = (args: string[]) => runProbe(bin, args, safe, INSPECT_TIMEOUT_MS, repo, platform);
-    const [versionResult, loggedIn, list] = await Promise.all([
+    const [versionResult, login, list] = await Promise.all([
       probe(['--version']),
-      name === 'omp' ? null : name === 'cursor' ? cursorLoggedIn(probe)
-        : probe(LOGIN_ARGS[name]).then(result => clientLogin(name, result.status, result.stdout)),
+      probeClientLogin(name, probe),
       PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
     ]);
     const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
-    const launchable = acceptsMultilineArgs(bin, platform);
-    let setupReason = !launchable ? `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`
-      : !version ? `Check ${BINARY[name]} --version`
-        : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}`
-          : name === 'cursor' && loggedIn === null ? `Check ${LOGIN_COMMAND[name]}` : null;
+    let setupReason = basicAgentReason(name, bin, launchable, version, versionResult.timedOut, login.loggedIn, login.timedOut, false);
     if (!setupReason && list) {
       const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
       const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);
       if (bundle ? !plugin.verified : plugin.state !== 'installed') setupReason = `Install the Straddle plugin with ${wizardCmd('install', { env })} --client ${name}`;
     }
     return {
-      name, label: CLIENT_LABEL[name], version, loggedIn, setupReason,
-      status: setupReason ? 'needs-setup' : 'ready', actionsHint: launchable ? LAUNCH_ACTIONS : 'Use existing session or see setup',
+      name, label: CLIENT_LABEL[name], version, loggedIn: login.loggedIn, setupReason,
+      status: setupReason ? 'needs-setup' : 'ready', actionsHint: LAUNCH_ACTIONS,
     };
   }));
   return { agents, antigravityApp: detectAntigravityApp(safe, platform) };
