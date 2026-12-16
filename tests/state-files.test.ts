@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { appendEvents, sweepTranscriptMarkers, transcriptCursorPath } from '../src/events.ts';
-import { WIZARD_DIR, loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
+import { approvalHash } from '../src/progress.ts';
+import { WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { PR_SUMMARY_FILE } from '../src/summary.ts';
-import { runWizard, tempDir, writeFiles } from './helpers.ts';
+import { CLI, SKILLS_SOURCE, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const skipUnix = process.platform === 'win32';
 
@@ -66,10 +67,23 @@ function approvedPlanText(): { text: string; planHash: string } {
     '| 4 | Notification path | webhook endpoint | developer | server route available |',
     '',
   ].join('\n');
-  const planHash = createHash('sha256').update(body).digest('hex');
+  const planHash = approvalHash(body);
   return {
     planHash,
-    text: `${body}Plan state: approved (sha256:${planHash})\n`,
+    text: `${body}- Plan state: Approved\n- Approval: 2026-10-03, "approved", sha256 ${planHash}\n`,
+  };
+}
+
+function readyForGoLiveFiles(): { files: Record<string, string>; planHash: string } {
+  const { text, planHash } = approvedPlanText();
+  return {
+    planHash,
+    files: {
+      'straddle-setup.md': '# Straddle setup\n\n- Status: complete\n',
+      'straddle-integration-plan.md': text,
+      'straddle-integration-report.md': `# Straddle integration report\n\n- Status: complete\n- Plan: straddle-integration-plan.md\n- Plan hash: ${planHash}\n`,
+      'straddle-test-evidence.md': `# Straddle test evidence\n\n- Status: complete\n- Plan: straddle-integration-plan.md\n- Plan hash: ${planHash}\n`,
+    },
   };
 }
 
@@ -124,8 +138,8 @@ test('summary uses the local plan when private state is inaccessible', { skip: s
 
 test('CLI summary with local contract files ignores external receipt and events behind symlinked .straddle-wizard', async () => {
   const repo = realpathSync(tempDir('cli-ext-dir-contracts'));
-  const { text, planHash } = approvedPlanText();
-  writeFiles(repo, { 'straddle-integration-plan.md': text });
+  const { files, planHash } = readyForGoLiveFiles();
+  writeFiles(repo, files);
   const ext = externalStateDir(repo, { planHash });
   symlinkSync(ext.outside, join(repo, WIZARD_DIR));
 
@@ -140,6 +154,14 @@ test('CLI summary with local contract files ignores external receipt and events 
   assert.ok(!sm.stdout.includes('EXTERNAL_EVIDENCE_LIMIT'));
   assert.equal(sha256(ext.receiptFile), ext.receiptHash);
   assert.equal(sha256(ext.eventsFile), ext.eventsHash);
+
+  // Control: the same fixture with a real state dir and regular events file reports goLiveSkipped: true.
+  rmSync(join(repo, WIZARD_DIR));
+  mkdirSync(join(repo, WIZARD_DIR), { mode: 0o700 });
+  writeFileSync(join(repo, WIZARD_DIR, 'events.jsonl'), readFileSync(ext.eventsFile), { mode: 0o600 });
+  const control = await runWizard(['summary', '--json'], { cwd: repo });
+  assert.equal(control.code, 0, control.stderr);
+  assert.equal((JSON.parse(control.stdout) as { goLiveSkipped: boolean }).goLiveSkipped, true);
 });
 
 test('CLI status, log, and summary refuse symlinked receipt.json and preserve external target and symlink', async () => {
@@ -177,8 +199,8 @@ test('CLI status, log, and summary refuse symlinked receipt.json and preserve ex
 
 test('CLI log, summary, and status refuse symlinked events.jsonl without reading external events or mutating receipt', async () => {
   const repo = realpathSync(tempDir('cli-sym-events'));
-  const { text, planHash } = approvedPlanText();
-  writeFiles(repo, { 'straddle-integration-plan.md': text });
+  const { files, planHash } = readyForGoLiveFiles();
+  writeFiles(repo, files);
   const receipt = newReceipt({ repo, program: 'integration', pid: 999_999_99 });
   receipt.client = 'claude';
   receipt.mode = 'auto';
@@ -215,10 +237,11 @@ test('CLI log, summary, and status refuse symlinked events.jsonl without reading
 
   const st = await runWizard(['status', '--json'], { cwd: repo });
   assert.equal(st.code, 0, st.stderr);
-  const stJson = JSON.parse(st.stdout) as { run: { state: string; skippedSteps: string[] } };
+  const stJson = JSON.parse(st.stdout) as { run: { state: string; progress: string; skippedSteps: string[] } };
   assert.equal(stJson.run.state, 'aborted');
   assert.deepEqual(stJson.run.skippedSteps, []);
-
+  assert.match(stJson.run.progress, /couldn't read \.straddle-wizard\/events\.jsonl \(events\.jsonl is a symlink, not a regular file\)/i);
+  assert.equal(stJson.run.progress.includes(ext.outside), false);
   const loaded = loadReceipt(repo);
   assert.equal(loaded.kind, 'found');
   if (loaded.kind === 'found') assert.equal(loaded.receipt.sessions[0]?.sessionId, null);
@@ -226,6 +249,18 @@ test('CLI log, summary, and status refuse symlinked events.jsonl without reading
   assert.equal(sha256(receiptFile), receiptBefore);
   assert.equal(sha256(ext.eventsFile), ext.eventsHash);
   assert.equal(lstatSync(eventsLink).isSymbolicLink(), true);
+
+  // Control: replacing the symlink with a regular events.jsonl makes both summary and status report the skip.
+  rmSync(eventsLink);
+  writeFileSync(eventsLink, readFileSync(ext.eventsFile), { mode: 0o600 });
+  const controlSm = await runWizard(['summary', '--json'], { cwd: repo });
+  assert.equal(controlSm.code, 0, controlSm.stderr);
+  assert.equal((JSON.parse(controlSm.stdout) as { goLiveSkipped: boolean }).goLiveSkipped, true);
+  const controlSt = await runWizard(['status', '--json'], { cwd: repo });
+  assert.equal(controlSt.code, 0, controlSt.stderr);
+  const controlStJson = JSON.parse(controlSt.stdout) as { run: { progress: string; skippedSteps: string[] } };
+  assert.deepEqual(controlStJson.run.skippedSteps, ['straddle-go-live']);
+  assert.doesNotMatch(controlStJson.run.progress, /couldn't read/i);
 });
 
 test('CLI handles non-directory .straddle-wizard, directory/FIFO state entries, and directory/FIFO session-log.html without blocking or mutating', async () => {
@@ -355,4 +390,69 @@ test('appendEvents and sweepTranscriptMarkers refuse symlinked parent, nested sy
     assert.throws(() => sweepTranscriptMarkers(realEvents, transcript, '2026-10-03T10:00:00.000Z'));
     assert.equal(lstatSync(realEvents).isFIFO(), true);
   }
+});
+
+test('Start fresh refuses symlinked or directory events.jsonl and leaves it and the prior receipt in place', async () => {
+  const repo = realpathSync(tempDir('cli-fresh-bad-events'));
+  const outside = realpathSync(tempDir('cli-fresh-bad-events-out'));
+  const extEvents = join(outside, 'events.jsonl');
+  writeFileSync(extEvents, 'external-events\n');
+  const prior = newReceipt({ repo, program: 'plan', pid: 999_999_99 });
+  prior.client = 'claude';
+  prior.mode = 'manual';
+  saveReceipt(prior);
+  const receiptFile = receiptPath(repo);
+  const priorRaw = readFileSync(receiptFile, 'utf8');
+  const eventsFile = join(repo, WIZARD_DIR, 'events.jsonl');
+  symlinkSync(extEvents, eventsFile);
+
+  const linked = await runWizard(['plan', '--client', 'claude', '--mode', 'manual'], { cwd: repo, input: ['2', '1', '1', '1', '1', '1'] });
+  assert.equal(linked.code, 1, linked.stdout + linked.stderr);
+  assert.match(linked.stderr, /events\.jsonl is a symlink, not a regular file/i);
+  assert.equal(lstatSync(eventsFile).isSymbolicLink(), true);
+  assert.equal(readFileSync(receiptFile, 'utf8'), priorRaw);
+  assert.deepEqual(readdirSync(join(repo, WIZARD_DIR)).filter((f) => f.startsWith('events.jsonl.')), []);
+
+  rmSync(eventsFile);
+  mkdirSync(eventsFile);
+  const dirRes = await runWizard(['plan', '--client', 'claude', '--mode', 'manual'], { cwd: repo, input: ['2', '1', '1', '1', '1', '1'] });
+  assert.equal(dirRes.code, 1, dirRes.stdout + dirRes.stderr);
+  assert.match(dirRes.stderr, /events\.jsonl is not a regular file/i);
+  assert.equal(lstatSync(eventsFile).isDirectory(), true);
+  assert.equal(readFileSync(receiptFile, 'utf8'), priorRaw);
+});
+
+test('Ctrl-C exits 130 cleanly without an uncaught stack trace when receipt.json becomes a symlink mid-prompt', { skip: skipUnix }, async () => {
+  const repo = realpathSync(tempDir('cli-sigint-symlink'));
+  const outside = realpathSync(tempDir('cli-sigint-symlink-out'));
+  const ext = join(outside, 'receipt.json');
+  writeFileSync(ext, 'KEEP_EXTERNAL\n');
+  const child = spawn(process.execPath, [CLI, 'plan', '--bundle', SKILLS_SOURCE], {
+    cwd: repo,
+    env: { ...process.env, NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let out = '';
+  let err = '';
+  let stage = 0;
+  const timer = setTimeout(() => child.kill('SIGKILL'), 8_000);
+  child.stdout.on('data', (chunk) => {
+    out += chunk.toString();
+    if (stage === 0 && out.includes('Choose [1]: ')) {
+      stage = 1;
+      child.stdin.write('1\n');
+    } else if (stage === 1 && out.includes('Choose: ')) {
+      stage = 2;
+      rmSync(receiptPath(repo));
+      symlinkSync(ext, receiptPath(repo));
+      child.kill('SIGINT');
+    }
+  });
+  child.stderr.on('data', (chunk) => { err += chunk.toString(); });
+  const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
+  clearTimeout(timer);
+  assert.equal(code, 130, `stdout:\n${out}\nstderr:\n${err}`);
+  assert.match(out, /receipt\.json is a symlink, not a regular file/i);
+  assert.equal(err, '');
+  assert.equal(readFileSync(ext, 'utf8'), 'KEEP_EXTERNAL\n');
 });

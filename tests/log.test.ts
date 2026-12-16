@@ -56,6 +56,25 @@ async function page(repo: string): Promise<string> {
   return readFileSync(join(repo, '.straddle-wizard', 'session-log.html'), 'utf8');
 }
 
+test('a later portable session does not hide the earlier Claude transcript or file evidence on downgrade', async () => {
+  const repo = recorded(assistant('2026-10-03T10:00:07.000Z', { type: 'text', text: 'Drafted the retry policy.' }));
+  const path = join(repo, '.straddle-wizard', 'receipt.json');
+  const receipt = JSON.parse(readFileSync(path, 'utf8'));
+  const first = receipt.sessions[0];
+  first.changedFiles = ['src/retries.ts'];
+  first.evidenceLimits = ['Skipped a large file'];
+  receipt.sessions.push({ ...first, client: 'pi', sessionId: 'session-pi-01', changedFiles: ['src/charges.ts'], checklist: ['Check retries'] });
+  writeFileSync(path, JSON.stringify(receipt));
+
+  assert.match(await page(repo), /Drafted the retry policy/);
+  const result = await runWizard(['summary', '--json'], { cwd: repo });
+  assert.equal(result.code, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.deepEqual(summary.scope.changedFiles.map((f: { file: string }) => f.file), ['src/charges.ts', 'src/retries.ts']);
+  assert.deepEqual(summary.scope.evidenceLimits, ['Skipped a large file']);
+  assert.deepEqual(summary.verifyChecklist, ['Check retries']);
+});
+
 test('no session recorded: wizard log says so and exits 1 instead of opening an empty page', async () => {
   const repo = realpathSync(tempDir('log-empty'));
   const r = await runWizard(['log'], { cwd: repo });

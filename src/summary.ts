@@ -13,7 +13,7 @@ import {
   PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds,
   header, progress, section, tableRows, type PlanDecisionKey, type SandboxIdRecord,
 } from './progress.ts';
-import { WIZARD_DIR, loadReceipt, type Choices, type Receipt, type RunState } from './receipt.ts';
+import { WIZARD_DIR, loadReceipt, recordedSessions, type Choices, type Receipt, type RunState } from './receipt.ts';
 import { REVIEW_REPORT, parseReviewFindings, type FindingCounts, type ReviewFinding } from './review.ts';
 import { sanitize } from './tui.ts';
 
@@ -311,7 +311,7 @@ function addFileEntry(
 
 function extractFileChanges(
   files: ReadonlyMap<string, RepoFile>,
-  receipt: Receipt | null,
+  sessions: ReturnType<typeof recordedSessions>,
 ): { changedFiles: ChangedFileSummary[]; plannedFiles: ChangedFileSummary[]; evidenceLimits: string[] } {
   const changedFiles: ChangedFileSummary[] = [];
   const seenChanged = new Set<string>();
@@ -330,14 +330,9 @@ function extractFileChanges(
     }
   }
 
-  const evidenceLimits = receipt
-    ? [...new Set(receipt.sessions.flatMap((s) => s.evidenceLimits).map(cleanOneLine).filter(Boolean))]
-    : [];
-
-  if (receipt) {
-    for (const file of [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort()) {
-      addFileEntry(changedFiles, seenChanged, file, undefined, 'session snapshot');
-    }
+  const evidenceLimits = [...new Set(sessions.flatMap((s) => s.evidenceLimits).map(cleanOneLine).filter(Boolean))];
+  for (const file of [...new Set(sessions.flatMap((s) => s.changedFiles))].sort()) {
+    addFileEntry(changedFiles, seenChanged, file, undefined, 'session snapshot');
   }
 
   const plannedFiles: ChangedFileSummary[] = [];
@@ -466,8 +461,8 @@ function extractGoLive(
   };
 }
 
-function extractVerifyChecklist(files: ReadonlyMap<string, RepoFile>, receipt: Receipt | null): string[] {
-  const fromReceipt = receipt?.sessions.findLast((s) => s.checklist.length)?.checklist ?? [];
+function extractVerifyChecklist(files: ReadonlyMap<string, RepoFile>, sessions: ReturnType<typeof recordedSessions>): string[] {
+  const fromReceipt = sessions.findLast((s) => s.checklist.length)?.checklist ?? [];
   const rawItems: string[] = [...fromReceipt];
   if (rawItems.length === 0) {
     for (const file of CHECKLIST_FILES) {
@@ -789,9 +784,10 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
     if (inspected.approvedFullHash) approvedFullHashes.set(MIGRATION_PLAN, inspected.approvedFullHash);
   }
 
+  const sessions = receipt ? recordedSessions(receipt) : [];
   const scope = {
     decisions: extractDecisions(files, receipt),
-    ...extractFileChanges(files, receipt),
+    ...extractFileChanges(files, sessions),
   };
 
   const sandbox = extractRecordedSandboxIds(repo, effectiveExclude);
@@ -809,7 +805,7 @@ function buildPrSummaryWithExcludes(repo: string, exclude: readonly string[]): {
 
   const paymentReview = extractPaymentReview(files.get(REVIEW_REPORT)!, approvedFullHashes.get(INTEGRATION_PLAN) ?? null);
   const goLive = extractGoLive(files.get('straddle-go-live-report.md')!, goLiveSkipped, approvedFullHashes);
-  const verifyChecklist = extractVerifyChecklist(files, receipt);
+  const verifyChecklist = extractVerifyChecklist(files, sessions);
 
   const base: Omit<PrSummary, 'markdown'> = {
     summaryFile: PR_SUMMARY_FILE,

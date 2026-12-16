@@ -70,6 +70,11 @@ export interface Receipt {
   state: RunState;
   stateReason: string;
   sessions: SessionRun[];
+  priorSessions?: (Omit<SessionRun, 'client'> & { client: ClientName | 'pi' | 'omp' | 'opencode' | 'antigravity' | null })[];
+}
+
+export function recordedSessions(receipt: Receipt) {
+  return receipt.priorSessions?.concat(receipt.sessions) ?? receipt.sessions;
 }
 
 export function newReceipt(opts: { repo: string; program: ProgramName; pid: number }): Receipt {
@@ -127,9 +132,7 @@ function persistStateReason(raw: string): string {
 
 export function saveReceipt(receipt: Receipt, handover?: Handover): void {
   const next = { ...receipt, stateReason: persistStateReason(receipt.stateReason), updatedAt: new Date().toISOString(), writerRevision: `${receipt.wizardPid}:${randomUUID()}` };
-  publishReceipt(receiptPath(receipt.repo), receipt, JSON.stringify(next, null, 2) + '\n', handover);
-  receipt.updatedAt = next.updatedAt;
-  receipt.writerRevision = next.writerRevision;
+  publishReceipt(receiptPath(receipt.repo), receipt, next, handover);
 }
 
 export type LoadedReceipt = { kind: 'none' } | { kind: 'invalid'; reason: string } | { kind: 'found'; receipt: Receipt };
@@ -238,12 +241,13 @@ export function loadReceipt(repo: string): LoadedReceipt {
     return { kind: 'invalid', reason: 'not valid JSON' };
   }
   if (parsed && Array.isArray(parsed.sessions)) {
-    if (parsed.client !== null && UNSUPPORTED_CLIENTS.has(parsed.client)) {
+    if (parsed.client !== null && UNSUPPORTED_CLIENTS.has(parsed.client)
+      && (parsed.selectedClient === undefined || (parsed.selectedClient !== null && UNSUPPORTED_CLIENTS.has(parsed.selectedClient)))) {
       parsed.selectedClient = parsed.client;
       parsed.client = null;
     }
     const archiveThrough = parsed.sessions.findLastIndex((s: unknown) => UNSUPPORTED_CLIENTS.has(field(s, 'client')));
-    if (archiveThrough >= 0) {
+    if (archiveThrough >= 0 && (parsed.priorSessions === undefined || Array.isArray(parsed.priorSessions))) {
       parsed.priorSessions = (parsed.priorSessions ?? []).concat(parsed.sessions.splice(0, archiveThrough + 1));
     }
   }

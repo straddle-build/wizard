@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { field, parseJson } from './json.ts';
@@ -23,7 +23,14 @@ export function pidAlive(pid: number, updatedAt: unknown): boolean {
   if (pid === process.pid || typeof updatedAt !== 'string') return true;
   const age = (Date.now() - Date.parse(updatedAt)) / 1000;
   if (age > uptime() + 2) return false;
-  if (!(age > 2) || process.platform === 'win32') return true;
+  if (!(age > 2)) return true;
+  if (process.platform === 'win32') {
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const query = `([DateTimeOffset][Diagnostics.Process]::GetProcessById(${pid}).StartTime).ToUnixTimeMilliseconds()`;
+    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', timeout: 3000 });
+    const started = result.status === 0 ? Number(result.stdout.trim()) : NaN;
+    return !(started > Date.parse(updatedAt) + 2000);
+  }
   const ps = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'etime='], { encoding: 'utf8', timeout: 1000, env: { LC_ALL: 'C' } });
   const elapsed = ps.status === 0 && /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(ps.stdout.trim());
   if (!elapsed) return true;
@@ -38,7 +45,7 @@ export function checkRunOwner(saved: unknown): void {
   const revision = field(saved, 'writerRevision');
   if (field(saved, 'state') !== 'running' && typeof revision === 'string' && revision.startsWith(`${pid}:`)) return;
   if (pidAlive(pid, field(saved, 'updatedAt'))) {
-    throw new ReceiptConflict(`Process ${pid} may still be using this run. Close the other Wizard before you resume or start fresh.`);
+    throw new ReceiptConflict(`Process ${pid} may still be using this run. Close the other Wizard before you resume or start fresh. If it’s another program, wait for it to exit and try again.`);
   }
 }
 
@@ -48,11 +55,15 @@ export interface Handover {
   afterSave?: () => void;
 }
 
-export function publishReceipt(path: string, receipt: Receipt, serialized: string, handover?: Handover): void {
+export function publishReceipt(path: string, receipt: Receipt, next: Receipt & { writerRevision: string }, handover?: Handover): void {
   const dir = dirname(path);
   const expected = handover?.previous ?? receipt;
-  if (expected.writerRevision === undefined) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  else if (!existsSync(dir)) throw new ReceiptConflict();
+  const hasDir = lstatSync(dir, { throwIfNoEntry: false });
+  if (expected.writerRevision === undefined) {
+    if (!hasDir) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } else if (!hasDir) {
+    throw new ReceiptConflict();
+  }
   const lock = join(dir, 'run-lock');
   withStateLock(path, lock, () => {
     const raw = readStateFile(path);
@@ -71,23 +82,29 @@ export function publishReceipt(path: string, receipt: Receipt, serialized: strin
     }
     const tmp = `${path}.${randomUUID()}.tmp`;
     const moved: { source: string; destination: string }[] = [];
+    let backup: string | null = null;
     try {
-      writeFileSync(tmp, serialized, { flag: 'wx', mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       handover?.prepare((source, destination) => {
-        if (existsSync(destination)) throw new ReceiptConflict('A backup with this name already exists. I left it untouched.');
+        if (lstatSync(destination, { throwIfNoEntry: false })) throw new ReceiptConflict('A backup with this name already exists. I left it untouched.');
         renameSync(source, destination);
         moved.push({ source, destination });
       });
       if (handover?.previous && raw !== undefined) {
-        writeFileSync(`${path}.${expected.state}-${receipt.runId}`, raw, { flag: 'wx', mode: 0o600 });
+        const backupPath = `${path}.${expected.state}-${receipt.runId}`;
+        writeFileSync(backupPath, raw, { flag: 'wx', mode: 0o600 });
+        backup = backupPath;
       }
       renameSync(tmp, path);
     } catch (error) {
       for (const { source, destination } of moved.reverse()) renameSync(destination, source);
+      if (backup) rmSync(backup, { force: true });
       throw error;
     } finally {
       rmSync(tmp, { force: true });
     }
+    receipt.updatedAt = next.updatedAt;
+    receipt.writerRevision = next.writerRevision;
     handover?.afterSave?.();
   });
 }

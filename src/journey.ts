@@ -20,8 +20,9 @@ import { offerLog } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, hasReview, parseReport, pruneReviewArtifacts, runRef, saveReport, writeReviewScope } from './review.ts';
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, recordedSessions, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
+import { StateFileError } from './state-files.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -76,7 +77,7 @@ export function handleInterrupt(io: Prompter): void {
     try {
       finish(active.receipt, 'aborted', 'you cancelled at a Wizard prompt');
     } catch (error) {
-      if (!(error instanceof ReceiptConflict)) throw error;
+      if (!(error instanceof ReceiptConflict || error instanceof StateFileError)) throw error;
       io.say(`\n${error.message}`);
       process.exit(130);
     }
@@ -95,12 +96,14 @@ function finish(receipt: Receipt, state: RunState, reason: string, options?: { k
       if (options?.skippedPlanHash) {
         appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash: options.skippedPlanHash }]);
       }
+    },
+    afterSave() {
       pruneReviewArtifacts(receipt.repo, {
         pruneRunIds: options?.keepReviewBaseline ? [] : [receipt.runId],
         keepRunId: options?.keepReviewBaseline ? receipt.runId : null,
         env: options?.env,
       });
-    }
+    },
   } : undefined);
   return EXIT_CODE[state];
 }
@@ -602,26 +605,32 @@ function stepCounts(bundle: Bundle | null, skills: readonly SkillName[]): Steps 
   });
 }
 
-// The steps as the files and recorded events show them, and how many event lines were skipped as unreadable.
-interface Progress { items: StepProgress[]; skipped: number }
+// The steps as the files and recorded events show them, and any unread/skipped event state.
+interface Progress { items: StepProgress[]; skipped: number; eventProblem?: string }
 
 // Claude Code and Codex in Auto show the Wizard the agent's handoffs; Cursor and Manual don't.
 const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
 
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
-  const { events, skipped } = readObservedEvents(eventsPath(receipt.repo));
+  const { events, skipped, problem: eventProblem } = readObservedEvents(eventsPath(receipt.repo));
   const observed = observedRun(receipt);
   const items = progress(receipt.repo, receipt.exclude, steps, events, observed);
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
     for (const item of items) if (!SKILLS[item.skill].record && !SKILLS[item.skill].report) Object.assign(item, { done: true, finished: true });
   }
-  return { items, skipped };
+  return { items, skipped, eventProblem };
 }
 
 const skippedNote = (skipped: number) =>
   `I skipped ${skipped} unreadable line${skipped === 1 ? '' : 's'} in ${WIZARD_DIR}/events.jsonl, so the checklist can miss some progress. The step files still decide where you resume.`;
 
+const eventNote = ({ skipped, eventProblem }: Pick<Progress, 'skipped' | 'eventProblem'>): string | null =>
+  eventProblem
+    ? `I couldn't read ${WIZARD_DIR}/events.jsonl (${sanitize(eventProblem)}), so progress can be incomplete. The step files still decide where you resume.`
+    : skipped
+      ? skippedNote(skipped)
+      : null;
 // One row per step: the tick, what its file says (read by the Wizard), what the agent reported, and what the client
 // showed of the step files the agent opened.
 function stepCells(items: readonly StepProgress[], observed: boolean): ['✓' | '▶' | ' ', string, string, string, string][] {
@@ -644,14 +653,15 @@ function stepRows(items: readonly StepProgress[], observed: boolean): string[] {
 // In a terminal the checklist is a table, its tick a status mark: green done, yellow under way, a dim dot not started.
 const MARK = { '✓': 'green', '▶': 'yellow', ' ': 'dim' } as const;
 
-function printSteps(io: Prompter, { items, skipped }: Progress, observed: boolean): void {
+function printSteps(io: Prompter, now: Progress, observed: boolean): void {
   const look = io.look;
   if (look) {
     // The File column quotes the step file's header, so it's sanitized like a report.
-    const rows = stepCells(items, observed).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
+    const rows = stepCells(now.items, observed).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
     io.say(table({ ...look, width: look.width - 2 }, ['', 'Step', 'File', 'Handoff', 'Progress'], rows).replace(/^/gm, '  '));
-  } else for (const line of stepRows(items, observed)) io.say(`  ${line}`);
-  if (skipped) io.say(`  ${skippedNote(skipped)}`);
+  } else for (const line of stepRows(now.items, observed)) io.say(`  ${line}`);
+  const note = eventNote(now);
+  if (note) io.say(`  ${note}`);
 }
 
 const LEGEND = "✓ means the file and your agent's handoff agree. I read each file myself; a handoff is what your agent reported.";
@@ -852,7 +862,7 @@ const reviewExcludes = (exclude: readonly string[]) => exclude.includes(PR_SUMMA
 
 function recordBaseline(io: Prompter, receipt: Receipt, skills: readonly SkillName[], bundle: Bundle, env: NodeJS.ProcessEnv): void {
   if (!hasReview(bundle) || !skills.includes('straddle-go-live') || !(skills.includes('straddle-integrate') || skills.includes('straddle-migrate'))) return;
-  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), receipt.sessions.length === 0);
+  const result = ensureBaseline(receipt.repo, receipt.runId, bundle, env, reviewExcludes(receipt.exclude), recordedSessions(receipt).length === 0);
   if (result.ok && result.created) io.say(`  I recorded this repo's starting state (${runRef(receipt.runId)}) for ${reviewApplies(receipt, skills, bundle) ? 'the payment review after Test' : "Go Live's payment review row; no review runs in this client"}.`);
   else if (!result.ok) io.say(`  The payment review can't scope this repo: ${result.reason}. Go Live will list that as a warning.`);
 }
@@ -876,8 +886,11 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const label = CLIENT_LABEL[client];
   const baseline = currentBaseline(repo, receipt.runId, opts.env);
   if (!baseline) return { ok: false, reason: "this run has no baseline from its first session, so the review can't tell its changes apart" };
-  receipt.state = 'running';
-  receipt.stateReason = `preparing payment review in ${label}`;
+  const manual = receipt.mode === 'manual';
+  if (!manual) {
+    receipt.state = 'running';
+    receipt.stateReason = `preparing payment review in ${label}`;
+  }
   saveReceipt(receipt);
   const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
   mkdirSync(runDir, { recursive: true });
@@ -886,12 +899,11 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const before = writeReviewScope(repo, ready.bundle, baseline.snapshot, planFile.kind === 'read' ? approvalHash(planFile.text) : 'none', opts.env, reviewExcludes(receipt.exclude), join(repo, scope));
   if (!before.ok) return { ok: false, reason: before.reason };
   const eventsFile = eventsPath(repo);
-  const settingsPath = join(runDir, `review-${receipt.sessions.length + 1}.settings.json`);
+  const settingsPath = join(runDir, `review-${recordedSessions(receipt).length + 1}.settings.json`);
   const mcp = client === 'codex' ? codexMcpOff(repo, opts.env) : { ok: true as const, config: [] };
   if (!mcp.ok) return { ok: false, reason: mcp.reason };
   const command = reviewCommand({ client, repo, settingsPath, pluginDir: ready.bundle.path, line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${scope}`, codexConfig: mcp.config });
   if (!command) return { ok: false, reason: `the payment review runs in Claude Code or Codex, not ${label}` };
-  const manual = receipt.mode === 'manual';
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', ''].map(quote).join(' ') }];
   const writeSettings = () => { if (client === 'claude') writeFileSync(settingsPath, JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2)); };
@@ -998,7 +1010,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const done = atStart.filter((p) => p.finished).map((p) => SKILLS[p.skill].title);
   const render = () => {
     const now = currentProgress(receipt, steps);
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true), ...(now.skipped ? [skippedNote(now.skipped)] : []), '', LEGEND].join('\n');
+    const note = eventNote(now);
+    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true), ...(note ? [note] : []), '', LEGEND].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -1038,7 +1051,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
     mkdirSync(runDir, { recursive: true });
     eventsFile = eventsPath(repo);
-    const settingsPath = join(runDir, `session-${receipt.sessions.length + 1}.settings.json`);
+    const settingsPath = join(runDir, `session-${recordedSessions(receipt).length + 1}.settings.json`);
     const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     const gate = [...new Set(leg.flatMap((s) => SKILLS[s].editGate))];
     const hook = [{ type: 'command', command: [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate.join(',')].map(quote).join(' ') }];
@@ -1287,10 +1300,11 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   printSteps(io, now, observed);
   io.say(`  ${observed ? LEGEND : FILE_LEGEND}`);
   io.say();
-  const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
+  const sessions = recordedSessions(receipt);
+  const changed = [...new Set(sessions.flatMap((s) => s.changedFiles))].sort();
   io.say(io.bold('Changed files (I compared them before and after each session)'));
   for (const file of changed.length ? changed : ['none']) io.say(`  ${file}`);
-  for (const limit of new Set(receipt.sessions.flatMap((s) => s.evidenceLimits))) io.say(`  Not a complete list: ${limit}`);
+  for (const limit of new Set(sessions.flatMap((s) => s.evidenceLimits))) io.say(`  Not a complete list: ${limit}`);
   io.say();
   io.say(io.bold('Server-side resources'));
   const { ids, leftOut, synthetic } = recordedSandboxIds(receipt);
@@ -1305,10 +1319,10 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
   io.say(io.bold('Checks'));
   io.say('  I sent no Straddle request and ran no test. The checks your agent reports running are its own.');
   io.say();
-  const printed = receipt.sessions.findLast((s) => s.checklist.length);
+  const printed = sessions.findLast((s) => s.checklist.length);
   // Else the skill's own checklist, for the last step this run's sessions covered that the files say finished, or
   // that has no file to say so (Audit, Get started): never a step that hasn't run.
-  const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && receipt.sessions.some((s) => s.skills.includes(p.skill)))?.skill;
+  const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && sessions.some((s) => s.skills.includes(p.skill)))?.skill;
   if (printed) {
     io.say(io.bold('Verify before merging (as your agent last printed it)'));
     if (look) io.say(markdown({ ...look, width: look.width - 2 }, printed.checklist.join('\n')).replace(/^(?=.)/gm, '  '));
@@ -1666,10 +1680,20 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.
-function keepAside(io: Prompter, move: (source: string, destination: string) => void, dir: string, names: readonly string[], suffix: string): void {
-  const kept = names.filter((n) => existsSync(join(dir, n)));
-  for (const n of kept) move(join(dir, n), join(dir, `${n}.${suffix}`));
-  if (kept.length) io.say(`I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.`);
+function keepAside(move: (source: string, destination: string) => void, dir: string, names: readonly string[], suffix: string, requireRegular = false): string | null {
+  const kept: string[] = [];
+  for (const n of names) {
+    const path = join(dir, n);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) continue;
+    if (!info.isFile()) {
+      if (requireRegular) throw new StateFileError(`${n} is ${info.isSymbolicLink() ? 'a symlink, ' : ''}not a regular file`);
+      continue;
+    }
+    move(path, join(dir, `${n}.${suffix}`));
+    kept.push(n);
+  }
+  return kept.length ? `I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.` : null;
 }
 
 // A new receipt after the context screen, choices and agent. `fresh` also sets the earlier run's files aside, once you've
@@ -1762,15 +1786,21 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   if (!receipt.client) return cancel('you cancelled at agent choice');
   receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, inspect);
   if (!receipt.mode) return cancel('you cancelled at the Auto or Manual choice');
+  const keptNotes: string[] = [];
   saveReceipt(receipt, {
     previous: loaded.kind === 'found' ? loaded.receipt : undefined,
     prepare(move) {
       if (!fresh) return;
       const stamp = Date.now();
-      keepAside(io, move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${stamp}`);
-      if (program === 'integration') keepAside(io, move, repo, CONTRACT_FILES, `previous-${stamp}`);
+      const eventsNote = keepAside(move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${stamp}`, true);
+      if (eventsNote) keptNotes.push(eventsNote);
+      if (program === 'integration') {
+        const contractNote = keepAside(move, repo, CONTRACT_FILES, `previous-${stamp}`);
+        if (contractNote) keptNotes.push(contractNote);
+      }
     },
     afterSave() {
+      for (const note of keptNotes) io.say(note);
       if (!fresh) return;
       pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
     },
@@ -1783,7 +1813,8 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
 // steps you chose to finish without.
 export function savedStatus(receipt: Receipt): { progress: string; skippedSteps: SkillName[] } {
   const now = savedProgress(receipt, withRunFacts(receipt).context.providers!);
-  return { progress: `${statusLine(now.items)}${now.skipped ? ` (${skippedNote(now.skipped)})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
+  const note = eventNote(now);
+  return { progress: `${statusLine(now.items)}${note ? ` (${note})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
 }
 
 // For `wizard status` on a Manual run: what `wizard resume` would hand off next, from the files and `env`; null when

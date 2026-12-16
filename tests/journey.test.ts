@@ -411,20 +411,32 @@ test('payment review, Manual with Claude Code: three handoffs, the program throu
   const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'resume'], { cwd: repo, env: { PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: repo, NO_COLOR: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases', FAKE_CLAUDE_STATE: claude.state, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '';
   const printed = Promise.withResolvers<void>();
-  child.stdout.on('data', (d) => { stdout += d; if (stdout.includes("I'm back: read the review")) printed.resolve(); });
+  const goLiveHandoff = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.includes("I'm back: read the review")) printed.resolve();
+    if (stdout.includes("I'm back: read the files")) goLiveHandoff.resolve();
+  });
   const closed = Promise.withResolvers<number | null>();
-  child.on('close', (code) => { printed.resolve(); closed.resolve(code); });
+  child.on('close', (code) => { printed.resolve(); goLiveHandoff.resolve(); closed.resolve(code); });
   child.stdin.write('1\n');
   await printed.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
   const settings = readdirSync(join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId)).find((f) => f.startsWith('review-'));
   const settingsPath = join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId, settings!);
   const prompt = "/straddle:straddle-payment-review\nStraddle Wizard review: print the report; don't write files.";
   const reviewFlags = ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', SKILLS_SOURCE];
   assert.ok(stdout.includes(`claude ${reviewFlags.join(' ')} --settings ${settingsPath} --plugin-dir ${SKILLS_SOURCE} '`), stdout);
   spawnSync(join(claude.bin, 'claude'), [...reviewFlags, '--settings', settingsPath, '--plugin-dir', SKILLS_SOURCE, prompt], { cwd: repo, env: { ...process.env, FAKE_CLAUDE_STATE: claude.state } });
-  child.stdin.end('1\n2\n');
+  child.stdin.write('1\n');
+  await goLiveHandoff.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
+  const liveStatus = await runWizard(['status', '--json'], { cwd: repo });
+  assert.equal(liveStatus.code, 0, liveStatus.stderr);
+  assert.equal(JSON.parse(liveStatus.stdout).run.state, 'ready');
+  child.stdin.end('2\n');
   assert.equal(await closed.promise, 0, stdout);
-
+  assert.equal(readReceipt(repo).state, 'ready');
   // Handoff 3: Go Live, to paste into the earlier session.
   assert.match(stdout, /Payment review: clean\. I saved it to straddle-payment-review\.md\./);
   assert.match(stdout, /Paste it into your earlier Claude Code session, the one that ran Test, not the review session\./);

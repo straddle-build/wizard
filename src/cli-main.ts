@@ -400,6 +400,7 @@ async function review(): Promise<number> {
   const baseErr = validateBaseRef(values.base);
   if (baseErr) return usageError(baseErr);
 
+  if (values.mode === 'manual') return usageError('Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.');
   if (values.mode !== undefined && values.mode !== 'auto') return usageError('Unknown mode. Use auto for payment review.');
   let explicitClient: ReviewClientName | undefined;
   if (values.client !== undefined) {

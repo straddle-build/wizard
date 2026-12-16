@@ -4,7 +4,6 @@ import { closeSync, existsSync, lstatSync, readSync, realpathSync, renameSync, r
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import stripAnsi from 'strip-ansi';
-import type { ClientName } from './clients.ts';
 import { findRollout } from './codex.ts';
 import { globPattern, openRegular } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
@@ -12,7 +11,7 @@ import { StateFileError } from './state-files.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { CONTRACT_FILES } from './programs.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt, type LoadedReceipt } from './receipt.ts';
+import { SESSION_ID, WIZARD_DIR, loadReceipt, recordedSessions, type LoadedReceipt } from './receipt.ts';
 import { REVIEW_REPORT } from './review.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -538,17 +537,17 @@ function transcriptBindingProblem(content: string, sessionId: string, repo: stri
 }
 
 function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[], loaded: LoadedReceipt): ({ text: string } | Unavailable)[] {
-  const recordedSessions = new Map<string, Set<ClientName>>();
+  const clientsById = new Map<string, Set<string | null>>();
   const claudeWindows: RunWindow[] = [];
   if (loaded.kind === 'found') {
-    for (const session of loaded.receipt.sessions) {
+    for (const session of recordedSessions(loaded.receipt)) {
       if (session.client === 'claude' && typeof session.startedAt === 'string'
         && (session.endedAt === null || typeof session.endedAt === 'string')) {
         claudeWindows.push({ start: Date.parse(session.startedAt), end: session.endedAt === null ? Date.now() : Date.parse(session.endedAt) });
       }
       if (session.sessionId && SESSION_ID.test(session.sessionId)) {
-        let clients = recordedSessions.get(session.sessionId);
-        if (!clients) { clients = new Set(); recordedSessions.set(session.sessionId, clients); }
+        let clients = clientsById.get(session.sessionId);
+        if (!clients) { clients = new Set(); clientsById.set(session.sessionId, clients); }
         clients.add(session.client);
       }
     }
@@ -561,7 +560,7 @@ function resolveBoundTranscripts(repo: string, events: readonly ObservedEvent[],
     const key = `${e.session ?? ''}\0${e.transcript ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const clients = e.session ? recordedSessions.get(e.session) : undefined;
+    const clients = e.session ? clientsById.get(e.session) : undefined;
     // /clear rotates the hook's ID; the receipt retains only the last one. For earlier IDs,
     // corroborate the event against the client-owned transcript, not just the event clock.
     const at = !clients && e.transcript ? Date.parse(e.at) : NaN;
@@ -643,7 +642,7 @@ function buildRunSummary(repo: string, loaded: LoadedReceipt, steps: readonly St
   }
   if (loaded.kind === 'found') {
     const { receipt } = loaded;
-    const client = receipt.client ?? ([...new Set(receipt.sessions.map((s) => s.client))].join(', ') || null);
+    const client = receipt.client ?? ([...new Set(recordedSessions(receipt).map((s) => s.client).filter(Boolean))].join(', ') || null);
     return {
       program: receipt.program,
       outcome: receipt.state,

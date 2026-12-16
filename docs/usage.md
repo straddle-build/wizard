@@ -159,11 +159,11 @@ When Test is complete for the approved plan and Go Live is the only unfinished s
 
 When you choose **Start fresh**, Wizard waits until you confirm the agent and mode before replacing a saved run. It saves the old receipt beside the new one and gives the earlier events a timestamped name. A fresh integration also keeps earlier skill files as `<file>.previous-<time>`. Single-step commands such as `wizard plan` leave the integration files in place.
 
-If another window changes the saved run, Wizard stops the older window from saving over it. Run `wizard resume` to see the latest choices. Close sessions that use older versions before upgrading. Those versions can still overwrite a newer run.
+Use one session per project until every open Wizard session and pinned script has upgraded. The original 0.2.1 can overwrite newer work, even when a newer version saved it. If sessions already overlap, back up the project and `.straddle-wizard` together before closing either window. After the upgrade, Wizard stops an older window from saving over a newer run. Run `wizard resume` to see the latest choices.
 
-If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `wizard` again.
+If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `wizard` again. If `.straddle-wizard` itself is a symbolic link, move the link instead. Leave its target in place.
 
-Ctrl-C at a Wizard prompt saves an aborted run and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
+Ctrl-C before you confirm the agent and mode leaves the saved run unchanged. Once a run is in progress, Ctrl-C at a Wizard prompt marks it aborted and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 
 ## Inspect the session log
 
@@ -273,6 +273,8 @@ wizard review --base origin/main --client codex
 
 The review compares committed changes through `HEAD`. Commit the edits you want reviewed and stash unrelated edits first; there is no `--staged` mode. Choose `--client claude` or `--client codex` for the read-only review. Repeat `--exclude <glob>` to leave paths out of the comparison.
 
+Review starts an isolated read-only agent. Omit `--mode` or use `--mode auto`. Earlier versions ignored `--mode manual` and started the agent anyway. Wizard now exits with `2` instead. Remove that flag from scripts that run reviews.
+
 Use `--ci` to run without prompts and `--json` for machine-readable results. Wizard saves the review report as `straddle-payment-review.md`. The exit codes apply both locally and in CI:
 
 | Exit code | Meaning |
@@ -280,7 +282,9 @@ Use `--ci` to run without prompts and `--json` for machine-readable results. Wiz
 | `0` | Review completed with no Critical or High findings. |
 | `1` | The review found a Critical or High issue, could not finish, or encountered an error. |
 | `2` | Invalid command usage, such as omitting `--base`. |
-| `130` | Review cancelled. |
+| `129` | The terminal disconnected (`SIGHUP`). |
+| `130` | You cancelled the review (Ctrl+C or `SIGINT`). |
+| `143` | The process received a termination request (`SIGTERM`). |
 
 ### Summarize a run for a pull request
 
