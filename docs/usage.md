@@ -21,9 +21,11 @@ If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` w
 
 ## Use the interactive workspace
 
-Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
+Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project without blocking typing or menu navigation. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Type a question and press Enter. Choose Claude Code for a restricted headless Docs-only session, or choose **Open in your agent** to copy the `straddle-ask` prompt for Codex, Cursor, or another agent without sending anything automatically. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If the agent can't answer, Wizard shows an explicit handoff message with guide links and keeps your question in the field. Esc clears a draft before it exits Home.
+Home shows the active agent and keeps **Change agent** available so you can switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it for that session. Otherwise, Home reuses your saved preference when it is ready, selects the only ready agent automatically, or asks once on Home when several agents are ready and saves your choice.
+
+Type a question and press Enter. With Claude Code or Codex resolved, Wizard sends the question straight to that agent with no extra prompt and displays the actual permissions for the agent that ran. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If your saved agent signed out or doesn't support Ask (such as Cursor), Wizard names why, keeps your question, and offers a supported choice or **Open in your agent** before sending anything. If no agent is ready, Wizard keeps your question, shows relevant documentation links, and shows read-only setup instructions only if you ask for them. Esc clears a draft before it exits Home.
 
 Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
@@ -40,7 +42,7 @@ Use the Up and Down arrows to preview choices. Type part of a label or descripti
 
 When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
-If you passed `--client` or already chose an agent in the draft, Wizard never substitutes another agent. If you chose Claude Code (or no agent yet), Wizard runs a restricted headless Claude Code session. If you chose Codex, Cursor, or another agent that can't enforce a Docs-only session without shell, file, or ambient tools, Wizard shows an explicit handoff message and guide links instead of starting an agent.
+With a resolved Claude Code or Codex agent (from `--client`, a launching agent, your integration draft, your saved preference, or the only ready Ask agent), pressing `?` sends the question straight to that agent without an extra agent prompt. Wizard never quietly substitutes another agent: if the selected or saved agent is signed out or doesn't support headless Ask (such as Cursor), Wizard names the blocker, keeps your draft, and offers a supported Ask agent or **Open in your agent** (with guide links) before sending anything.
 
 Ask a follow-up or press Enter on an empty line to return to the same choice. Esc or Ctrl+C also takes you back without ending the run, even while an answer is arriving. Asking doesn't select an option, save your draft, or approve any work.
 
@@ -100,12 +102,23 @@ Run `straddle-wizard resume` when you're ready to continue. To reopen the integr
 
 ## Configure an agent
 
+Wizard remembers an interactive agent pick from Home or a guided run in a user-level preference file (never inside your project): `${XDG_CONFIG_HOME:-~/.config}/straddle-wizard/preferences.json` on macOS and Linux, and `%APPDATA%\straddle-wizard\preferences.json` on Windows.
+
+Wizard resolves the agent in this order for Ask, Plan, Integrate, Test, and Review:
+
+1. Explicit `--client <name>` (applies to that run only; never saved).
+2. Recognized coding agent that launched Wizard, when it supports the task (applies to that session only; never saved).
+3. Saved preference, if it is ready and supports the task. If it signed out, is missing, or can't run the task, Wizard names why and asks before using another agent.
+4. Automatic selection when only one ready supported agent is installed (never saved). When several are ready interactively, Wizard asks once and saves your pick.
+
+Scripts and non-interactive runs (piped input, CI, `--yes`, `--json`) never show a new prompt. If the selected agent is blocked, they stop with the reason instead of switching to another agent.
+
 At **Where do you want to work?**, Wizard lists the agents it found on `PATH`. **Can start here** appears before **Needs setup**. If Wizard finds no supported command, it offers **Use an existing agent** first.
 
 - **Use an existing agent** gives you a message to paste into any compatible coding agent. Open the selected project there and [install the portable Straddle skills](https://github.com/straddle-build/skills#install-portable-skills) if needed. You don't need to name the agent or install its CLI.
 - **Install or configure an agent** opens read-only setup instructions. Type a name to search. At a numbered prompt, enter `/query` to filter or `/` to clear. Choose an entry for installation and sign-in steps. Press Esc or enter `0` to go back. Browsing doesn't change your draft, install anything, or start an agent.
 
-To skip the picker, pass `--client` with a name from this table:
+To skip the picker or override your saved preference for one run, pass `--client` with a name from this table:
 
 | Agent | `--client` | How **Launch agent** loads the skills |
 | --- | --- | --- |
@@ -275,21 +288,21 @@ Answers in Wizard require a plugin that includes `straddle-ask`. Plugin 0.1.6 do
 ```sh
 straddle-wizard ask "How do payment holds work?"
 straddle-wizard ask --client claude "Why did a webhook repeat?"
+straddle-wizard ask --client codex "How do payment holds work?"
 ```
 
 Wizard checks the whole reply before showing excerpts from public docs or the selected bundle's Best Practices references. Each excerpt includes the matching page link or the file name and section heading. Wizard leaves out unmatched or ambiguous quotes. If the sources conflict, Wizard withholds the disputed instructions. If it can't verify an SDK release, it directs you to the installed package. A conflict or a handoff without a verified answer exits with `1`.
 
-Use `--client claude` for a headless session. Claude Code can search public Straddle docs but can’t run shell commands or read project files. In a terminal, omit the question to enter it at a prompt.
+`straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` support **Claude Code** (`--client claude`) and **Codex** (`--client codex`) headlessly. Omit `--client` to use your resolved agent (launching agent, saved preference, or only ready Ask agent). In a terminal, omit the question to enter it at a prompt. Ask doesn't need a Straddle account or permission to change your project.
 
-If you name Codex, Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI with `--client`, Wizard exits with `2` without starting an agent. If you supplied a question, Wizard shows the **Open in your agent** message and related docs links. You can also choose this handoff in Home or while making a choice.
+- **Claude Code:** Runs in a restricted Docs-only session (`--restricted`, `--tools ""`, `--strict-mcp-config`, `--no-session-persistence`, `--permission-mode dontAsk`, hooks disabled) in an empty temporary directory without `STRADDLE_*` variables. Wizard verifies the installed CLI supports the required flags and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. Claude Code can search public Straddle docs, with no shell, file, or account access.
+- **Codex:** Runs `codex exec` in `--sandbox read-only` with `approval_policy="never"`, `web_search="disabled"`, `--disable apps`, `--disable hooks`, `-c features.plugins=false`, `--skip-git-repo-check`, `--ephemeral`, and `--json`, in a fresh empty temporary directory without `STRADDLE_*` variables. Wizard disables your configured MCP servers for that process only, enables public `https://mcp.straddle.com/docs`, and verifies the override with `codex mcp list --json`. Read-only prevents edits, but doesn't guarantee Codex can't read files.
 
-Review the message before you paste it. Wizard doesn't send it automatically. Your agent keeps its existing project, account, and tool permissions.
-
-`straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` use the same grounded skill instructions and public Docs MCP. Wizard starts Claude Code in an empty temporary directory without `STRADDLE_API_KEY`, verifies the installed CLI supports the required isolation flags, and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. It doesn't read your project, check your Straddle account, or save a run.
+If you pass `--client` with Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI, Wizard exits with `2` without starting an agent. If you supplied a question, Wizard prints the **Open in your agent** message and related docs links. Review the message before you paste it; Wizard doesn't send it automatically, and your agent keeps its existing project, account, and tool permissions.
 
 Keep credentials out of your question. Your shell can save a question you pass as an argument in its history, so enter a sensitive question at the prompt instead. The agent sends your question to its own provider, and that agent's history settings apply.
 
-Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If Claude Code isn't ready, lacks the required isolation flags, or can't answer, Wizard prints your question with detected secrets removed, an explicit handoff message for your own agent, links to relevant guides, and exits with `1`. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
+Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If Claude Code or Codex is missing, signed out, lacks required flags, or can't answer, Wizard prints the agent-specific reason, your question with detected secrets removed, an explicit handoff message for your own agent, and links to relevant guides, then exits with `1` without falling back to another agent. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
 
 ## Browse payment playbooks offline
 

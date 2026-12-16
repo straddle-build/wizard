@@ -1,8 +1,12 @@
-import { runAsk, type AskOptions } from './ask.ts';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, supportsTask,
+  type AgentResolution, type Blocked,
+} from './agent-choice.ts';
+import { askDocLinks, askHandoffLines, askPermissionNotice, runAsk, type AskOptions } from './ask.ts';
+import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS } from './clients.ts';
 import { labels, names, type Field } from './integration-draft.ts';
 import type { JourneyOptions } from './journey.ts';
 import { CHOICE_VALUES, type Choices } from './receipt.ts';
-
 export const ASKABLE_CHOICE_FIELDS = ['products', 'integrationType', 'sdk', 'notificationPath'] as const;
 type ChoiceField = typeof ASKABLE_CHOICE_FIELDS[number];
 export type InlineOptions = Pick<JourneyOptions, 'env' | 'bundlePath' | 'client'>;
@@ -17,6 +21,38 @@ export function optionNames(field: ChoiceField): string[] {
   return options.map(value => names[value]);
 }
 
+export function stripAskPreamble(answer: string): string {
+  let body = answer.replace(/^Asking [^\n]+ \.\.\.\n/, '');
+  for (const client of HEADLESS_ASK_CLIENTS) {
+    const notice = `${askPermissionNotice(client)}\n`;
+    if (body.startsWith(notice)) {
+      body = body.slice(notice.length);
+      break;
+    }
+  }
+  return body.replace(/^Checking sources \.\.\.\n/, '');
+}
+
+export async function resolveInlineAsk(opts: InlineOptions, signal?: AbortSignal): Promise<AgentResolution> {
+  const launcher = opts.client ? null : launchingAgent(opts.env);
+  const saved = opts.client ?? loadAgentPreference(opts.env);
+  const immediate = resolveAgent({ task: 'ask', launcher, saved, readiness: null });
+  if (immediate.kind !== 'pending') return immediate;
+  const readiness = await detectAgentReadiness(opts.env, signal).catch(() => []);
+  if (signal?.aborted) return { kind: 'pending' };
+  return resolveAgent({ task: 'ask', launcher, saved, readiness });
+}
+
+export function inlineNoAgentMessage(question: string, opts: InlineOptions, blocked: Blocked | null): string {
+  if (blocked && !supportsTask(blocked.name, 'ask')) {
+    return askHandoffLines(question, opts.env.STRADDLE_API_KEY, blocked.name).join('\n');
+  }
+  const lead = blocked
+    ? [`${CLIENT_LABEL[blocked.name]}: ${blocked.reason}`, 'Your question was not sent to another agent.']
+    : ['No local agent is ready.'];
+  return [...lead, ...askDocLinks(question, opts.env.STRADDLE_API_KEY)].join('\n');
+}
+
 export async function inlineAnswer(
   question: string, { env, bundlePath, client }: InlineOptions, signal: AbortSignal,
   confirmDownload: NonNullable<AskOptions['confirmDownload']>, update?: (text: string) => void,
@@ -26,7 +62,7 @@ export async function inlineAnswer(
   const code = await runAsk({
     question, env, bundlePath, client, signal, confirmDownload,
     write(chunk) {
-      if (text.length > limit) return;
+      if (signal.aborted || text.length > limit) return;
       text += chunk;
       if (text.length > limit) text = `${text.slice(0, limit)}\n[Answer truncated]`;
       update?.(text);
@@ -55,7 +91,7 @@ export async function askAboutChoice(
     if (!result) return;
     answer = result.text;
     if (result.answered && question.length <= 1024) {
-      const body = answer.replace(/^Asking [^\n]+ \.\.\.\n(?:Checking sources \.\.\.\n)?/, '');
+      const body = stripAskPreamble(answer);
       history.push(`Q: ${question}\nA: ${body.slice(0, 4096)}`);
       if (history.length > 2) history.shift();
     }
