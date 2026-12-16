@@ -240,6 +240,22 @@ async function homeTerminal(t: TestContext) {
   return terminal(t, home);
 }
 
+const numLockTap = '\x1b[13;129u\x1b[13;129:3u';
+
+test('Home submits the whole question when typing and Return arrive together', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  assert.match(screen(), /> Try/);
+  input.write(`what are charges?${numLockTap}`);
+  assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
+});
+
+test('Home opens the highlighted task when Down and Return arrive together', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  assert.match(screen(), /> Try/);
+  input.write(`\x1b[B${numLockTap}`);
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
 test('a split Return release lets the next Ghostty tap open the focused task', rich, async t => {
   const { input, actions, screen } = await homeTerminal(t);
   input.write('\x1b[1;193:3A');
