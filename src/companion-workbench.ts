@@ -6,7 +6,7 @@ import type {
 } from './companion-view.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, wrap } from './tui.ts';
-import { isEnter } from './tui-app.ts';
+import { heldReturnBase, isEnter } from './tui-app.ts';
 import { Prompter } from './ui.ts';
 
 const title = 'Straddle Wizard · Companion';
@@ -110,12 +110,9 @@ export async function runCompanionDisclosure(
       else if (key.name === 'down' || key.name === 'right') choice = 2;
       else if (isEnter(key) && choice) {
         answer = choice === 1 ? 'allow' : 'decline';
-        if (key.newline === 'cr') {
-          heldReturn = key.base;
-          return true;
-        }
+        heldReturn = heldReturnBase(key);
       } else if (key.name === 'char' && (key.text === '1' || key.text === '2')) answer = key.text === '1' ? 'allow' : 'decline';
-      if (answer) app.stop();
+      if (answer && !heldReturn) app.stop();
       return true;
     },
   });

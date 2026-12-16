@@ -71,7 +71,7 @@ function session() {
 
 function streams(t: TestContext, tty = true, noColor = false) {
   const env = process.env;
-  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: noColor ? '1' : '' };
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: noColor ? '1' : '' };
   t.after(() => { process.env = env; });
   const input = Object.assign(new PassThrough(), {
     isTTY: tty, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; },
@@ -457,27 +457,30 @@ test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, as
   assert.equal(await result, 'allow');
 });
 
-test('holding Ghostty Return on Allow never answers the first question', rich, async t => {
-  const io = streams(t);
-  const s = session();
-  const allowed = runCompanionDisclosure(request, io);
-  await io.see('Decline');
-  io.input.write('\x1b[1;193:1A\x1b[1;193:3A\x1b[13;193u');
-  for (let i = 0; i < 12; i++) io.input.write('\x1b[13;193u');
-  assert.equal(io.input.isRaw, true);
-  io.input.write('\x1b[13;193:');
-  io.input.write('3u');
-  assert.equal(await allowed, 'allow');
-  const ui = await openCompanionTerminal(s.host, io);
-  assert.ok(ui);
-  t.after(() => { if (io.input.isRaw) ui.app.stop(); });
-  await io.see('Hosted checkout');
-  io.input.write('\x1b[13;193:2u\x1b[13;193:3u');
-  assert.deepEqual(s.answers, []);
-  io.input.write('\x1b[13;193u');
-  io.input.write('\x1b[13;193:3u');
-  assert.deepEqual(s.answers, [[7, 'a']]);
-});
+for (const [locks, mod, press] of [['both locks', 193, '\x1b[13;193u'], ['no locks', 1, '\x1b[13u']] as const) {
+  test(`holding Ghostty Return with ${locks} on Allow never answers the first question`, rich, async t => {
+    const io = streams(t);
+    process.env.TERM_PROGRAM = 'ghostty';
+    const s = session();
+    const allowed = runCompanionDisclosure(request, io);
+    await io.see('Decline');
+    io.input.write(`\x1b[1;${mod}:1A\x1b[1;${mod}:3A${press}`);
+    for (let i = 0; i < 12; i++) io.input.write(press);
+    assert.equal(io.input.isRaw, true);
+    io.input.write(`\x1b[13;${mod}:`);
+    io.input.write('3u');
+    assert.equal(await allowed, 'allow');
+    const ui = await openCompanionTerminal(s.host, io);
+    assert.ok(ui);
+    t.after(() => { if (io.input.isRaw) ui.app.stop(); });
+    await io.see('Hosted checkout');
+    io.input.write(`\x1b[13;${mod}:2u\x1b[13;${mod}:3u`);
+    assert.deepEqual(s.answers, []);
+    io.input.write(press);
+    io.input.write(`\x1b[13;${mod}:3u`);
+    assert.deepEqual(s.answers, [[7, 'a']]);
+  });
+}
 
 for (const [kind, allow, down] of [
   ['with', ['\x1b[1;129:1A', '\x1b[1;129:3A', '\x1b[13;129u', '\x1b[13;129:3u'], ['\x1b[1;129:1B', '\x1b[1;129:3B']],

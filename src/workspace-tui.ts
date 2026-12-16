@@ -2,7 +2,7 @@ import {
   align, defaultTheme, Input, inset, Listbox, paint, runApp, ScrollArea, split, text, truncate, widthOf, wrap,
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
-import { isEnter } from './tui-app.ts';
+import { heldReturnBase, isEnter } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
 import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
@@ -154,11 +154,12 @@ export class Terminal implements Screen {
   }
 
   private send(action: Action, key?: Key) {
-    if (!this.reply || (key?.newline === 'cr' && this.heldReturn)) return;
+    const enter = heldReturnBase(key);
+    if (!this.reply || (enter && this.heldReturn)) return;
     if (this.pager && this.pager.current < this.pager.last && (action.kind === 'choose' || action.kind === 'input')) return;
     const reply = this.reply;
     this.reply = undefined;
-    this.heldReturn = key?.newline === 'cr' ? key.base : undefined;
+    this.heldReturn = enter;
     reply(action);
   }
 

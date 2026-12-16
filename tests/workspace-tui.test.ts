@@ -29,7 +29,7 @@ async function terminal(t: TestContext, view: View) {
   let bytes = '';
   output.on('data', chunk => { bytes += chunk; });
   const env = process.env;
-  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
   const terminal = new Terminal(input, output);
   t.after(() => { terminal.release(); process.env = env; });
   const actions: Action[] = [];
@@ -133,23 +133,26 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });
 
-test('a held Ghostty Return opens Build without answering its prompt', rich, async t => {
-  const { app, input, output, terminal: ui, actions, screen } = await homeTerminal(t);
-  input.write('\x1b[1;129:1B\x1b[1;129:3B\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-  ui.show({
-    kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
-  }, action => actions.push(action));
-  while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
-  input.write('\x1b[13;129:2u');
-  for (let i = 0; i < 12; i++) input.write('\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-  input.write('\x1b[13;129:3u');
-  app.redraw();
-  app.settle();
-  input.write('\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
-});
+for (const [locks, mod, press] of [['Num Lock', 129, '\x1b[13;129u'], ['no locks', 1, '\x1b[13u']] as const) {
+  test(`a held Ghostty Return with ${locks} opens Build without answering its prompt`, rich, async t => {
+    const { app, input, output, terminal: ui, actions, screen } = await homeTerminal(t);
+    process.env.TERM = 'xterm-ghostty';
+    input.write(`\x1b[1;${mod}:1B\x1b[1;${mod}:3B${press}`);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+    ui.show({
+      kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
+    }, action => actions.push(action));
+    while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+    input.write(`\x1b[13;${mod}:2u`);
+    for (let i = 0; i < 12; i++) input.write(press);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+    input.write(`\x1b[13;${mod}:3u`);
+    app.redraw();
+    app.settle();
+    input.write(press);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
+  });
+}
 
 test('only a fresh Enter on the new screen can approve the next action', rich, async t => {
   const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
