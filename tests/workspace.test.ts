@@ -302,7 +302,7 @@ test('Numbered preserves multilingual UTF-8 paste split at arbitrary bytes and b
   assert.equal(input.isRaw, false);
 });
 
-test('Workspace preserves startup typing on initial Home while discarding typeahead before decisions and after release', async (t) => {
+test('Workspace preserves startup typing on initial Home while discarding typeahead before decisions and after release', { timeout: 10000 }, async (t) => {
   const env = process.env;
   process.env = { ...env, TERM: 'xterm-256color' };
   const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
@@ -321,18 +321,21 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   output.on('data', chunk => { out += String(chunk); });
   input.write(Buffer.from('How do holds work?\n'));
   const homeDone = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
-  while (!out.includes('How do holds work?')) await sleep(10);
+  const waitFor = async (text: string) => {
+    while (!out.includes(text)) await sleep(10, undefined, { signal: t.signal });
+  };
+  await waitFor('How do holds work?');
   assert.doesNotMatch(out, /Choose an agent/);
   input.write(Buffer.from('\r'));
   await setImmediate();
   input.write(Buffer.from('1'));
   input.write(Buffer.from('\r'));
-  while (!out.includes('Choose an agent')) await sleep(10);
+  await waitFor('Choose an agent');
   await sleep(30);
   assert.doesNotMatch(out, /Download the Straddle skills|No local agent/);
   out = '';
   input.write(Buffer.from('\x03'));
-  while (!out.includes('0 Exit:')) await sleep(10);
+  await waitFor('0 Exit:');
   input.write(Buffer.from('\x1b'));
   await sleep(50);
   input.write(Buffer.from('\x1b'));
@@ -342,7 +345,7 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   out = '';
   input.write(Buffer.from('stale'));
   const reopened = workspace.home({ repo: process.cwd(), env: {}, bundlePath: undefined }, async () => { });
-  while (!out.includes('0 Exit:')) await sleep(10);
+  await waitFor('0 Exit:');
   await sleep(20);
   assert.doesNotMatch(out, /stale/);
   input.write(Buffer.from('\x1b'));
@@ -356,7 +359,7 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   let picked: boolean | null | undefined;
   const choice = decisionWorkspace.choose('Apply?', [{ label: 'Apply', value: true }, { label: 'Cancel', value: false }], 0)
     .then(value => { picked = value; return value; });
-  while (!out.includes('Choose [1]')) await sleep(10);
+  await waitFor('Choose [1]');
   await sleep(30);
   assert.equal(picked, undefined, 'startup typeahead submitted an initial decision');
   input.write(Buffer.from('2'));

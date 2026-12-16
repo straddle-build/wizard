@@ -35,6 +35,7 @@ import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
+import { StateFileError } from './state-files.ts';
 import { modelMatches, planModel, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
@@ -105,7 +106,7 @@ export function handleInterrupt(io: Prompter, env: NodeJS.ProcessEnv): void {
     try {
       finish(active.receipt, 'aborted', 'you cancelled at a Wizard prompt');
     } catch (error) {
-      if (!(error instanceof ReceiptConflict)) throw error;
+      if (!(error instanceof ReceiptConflict || error instanceof StateFileError)) throw error;
       io.say(`\n${error.message}`);
       process.exit(130);
     }
@@ -125,12 +126,14 @@ function finish(receipt: Receipt, state: RunState, reason: string, options?: { k
       if (options?.skippedPlanHash) {
         appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash: options.skippedPlanHash }]);
       }
+    },
+    afterSave() {
       pruneReviewArtifacts(receipt.repo, {
         pruneRunIds: options?.keepReviewBaseline ? [] : [receipt.runId],
         keepRunId: options?.keepReviewBaseline ? receipt.runId : null,
         env: options?.env,
       });
-    }
+    },
   } : undefined);
   return EXIT_CODE[state];
 }
@@ -509,6 +512,21 @@ function auditAgentIssue(agent: ClientState): string | null {
   return null;
 }
 
+async function auditFixBlocked(io: Prompter, receipt: Receipt, opts: JourneyOptions, inspect: ClientInspector): Promise<boolean> {
+  if (!(opts.fix && receipt.program === 'audit')) return false;
+  if (receipt.mode === 'auto' && receipt.client) {
+    const issue = auditAgentIssue(await inspect(receipt.client));
+    if (!issue) return false;
+    io.say(issue);
+    return true;
+  }
+  if (io.pipedEof) {
+    io.say('Manual remediation needs input. Run audit --fix in a terminal.');
+    return true;
+  }
+  return false;
+}
+
 // Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
 // can't take Auto's multiline prompt, so Manual comes first for it.
 async function chooseMode({ io, env, repo }: JourneyOptions, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
@@ -590,9 +608,10 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
   io.say(sanitize(`    GET ${release.archiveUrl}`));
   io.say(sanitize(`    GET ${release.sumsUrl}`));
   if (!yes) {
-    const go = await io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0);
+    const go = await io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0, undefined, undefined, req.signal);
+    if (req.signal?.aborted) return null;
     io.say();
-    if (!go || req.signal?.aborted) return null;
+    if (!go) return null;
   }
   const check = await downloadRelease(release, req.env, req.signal);
   if (req.signal?.aborted) return null;
@@ -832,26 +851,32 @@ function stepCounts(bundle: Bundle | null, skills: readonly SkillName[]): Steps 
   });
 }
 
-// The steps as the files and recorded events show them, and how many event lines were skipped as unreadable.
-interface Progress { items: StepProgress[]; skipped: number }
+// The steps as the files and recorded events show them, and any unread/skipped event state.
+interface Progress { items: StepProgress[]; skipped: number; eventProblem?: string }
 
 // Claude Code and Codex in Auto show the Wizard the agent's handoffs; Cursor and Manual don't.
 const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
 
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
-  const { events, skipped } = readObservedEvents(eventsPath(receipt.repo));
+  const { events, skipped, problem: eventProblem } = readObservedEvents(eventsPath(receipt.repo));
   const observed = observedRun(receipt);
   const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program, receipt.context.addCapability);
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
     for (const item of items) if (!skillRecordFor(item.skill, receipt.program) && !skillReportFor(item.skill, receipt.program)) Object.assign(item, { done: true, finished: true });
   }
-  return { items, skipped };
+  return { items, skipped, eventProblem };
 }
 
 const skippedNote = (skipped: number) =>
   `I skipped ${skipped} unreadable line${skipped === 1 ? '' : 's'} in ${WIZARD_DIR}/events.jsonl, so the checklist can miss some progress. The step files still decide where you resume.`;
 
+const eventNote = ({ skipped, eventProblem }: Pick<Progress, 'skipped' | 'eventProblem'>): string | null =>
+  eventProblem
+    ? `I couldn't read ${WIZARD_DIR}/events.jsonl (${sanitize(eventProblem)}), so progress can be incomplete. The step files still decide where you resume.`
+    : skipped
+      ? skippedNote(skipped)
+      : null;
 // One row per step: the tick, what its file says (read by the Wizard), what the agent reported, and what the client
 // showed of the step files the agent opened.
 function stepCells(items: readonly StepProgress[], observed: boolean, program?: ProgramName): ['✓' | '▶' | ' ', string, string, string, string][] {
@@ -875,14 +900,15 @@ function stepRows(items: readonly StepProgress[], observed: boolean, program?: P
 // In a terminal the checklist is a table, its tick a status mark: green done, yellow under way, a dim dot not started.
 const MARK = { '✓': 'green', '▶': 'yellow', ' ': 'dim' } as const;
 
-function printSteps(io: Prompter, { items, skipped }: Progress, observed: boolean, program?: ProgramName): void {
+function printSteps(io: Prompter, now: Progress, observed: boolean, program?: ProgramName): void {
   const look = io.look;
   if (look) {
     // The File column quotes the step file's header, so it's sanitized like a report.
-    const rows = stepCells(items, observed, program).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
+    const rows = stepCells(now.items, observed, program).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
     io.say(table({ ...look, width: look.width - 2 }, ['', 'Step', 'File', 'Handoff', 'Progress'], rows).replace(/^/gm, '  '));
-  } else for (const line of stepRows(items, observed, program)) io.say(`  ${line}`);
-  if (skipped) io.say(`  ${skippedNote(skipped)}`);
+  } else for (const line of stepRows(now.items, observed, program)) io.say(`  ${line}`);
+  const note = eventNote(now);
+  if (note) io.say(`  ${note}`);
 }
 
 const LEGEND = "✓ means the file and your agent's handoff agree. I read each file myself; a handoff is what your agent reported.";
@@ -1402,8 +1428,11 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const label = CLIENT_LABEL[client];
   const baseline = currentBaseline(repo, receipt.runId, opts.env);
   if (!baseline) return { ok: false, reason: "this run has no baseline from its first session, so the review can't tell its changes apart" };
-  receipt.state = 'running';
-  receipt.stateReason = `preparing payment review in ${label}`;
+  const manual = receipt.mode === 'manual';
+  if (!manual) {
+    receipt.state = 'running';
+    receipt.stateReason = `preparing payment review in ${label}`;
+  }
   saveReceipt(receipt);
   const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
   mkdirSync(runDir, { recursive: true });
@@ -1422,7 +1451,6 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   if (!mcp.ok) return { ok: false, reason: mcp.reason };
   const command = reviewCommand({ client, repo, settingsPath, pluginDir: ready.bundle.path, line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${scope}`, codexConfig: mcp.config });
   if (!command) return { ok: false, reason: `the payment review runs in Claude Code or Codex, not ${label}` };
-  const manual = receipt.mode === 'manual';
   const intro = reviewOpts.intro ?? 'Test is done.';
   const stopLabel = reviewOpts.stopLabel ?? `Stop here (resume later with \`${wizardCommandPrefix(opts)} resume\`)`;
   const hook = claudeHook(eventsFile, repo, '');
@@ -1620,8 +1648,10 @@ async function maybeOfferAuditRemediation(
   let baselineReady = false;
   let baselineReason: string | null = null;
   if (support.supported) {
-    receipt.state = 'running';
-    receipt.stateReason = 'preparing the audit fix';
+    if (!manual) {
+      receipt.state = 'running';
+      receipt.stateReason = 'preparing the audit fix';
+    }
     saveReceipt(receipt);
     const baseline = ensureBaseline(repo, receipt.runId, ready.bundle, opts.env, reviewExcludes(receipt.exclude), true);
     if (baseline.ok) {
@@ -1885,7 +1915,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const done = atStart.filter((p) => p.finished).map((p) => skillRoute(p.skill).title);
   const render = () => {
     const now = currentProgress(receipt, steps);
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true, receipt.program), ...(now.skipped ? [skippedNote(now.skipped)] : []), '', LEGEND].join('\n');
+    const note = eventNote(now);
+    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', LEGEND].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -2182,8 +2213,6 @@ async function manualSession(
   if (back || receipt.program !== 'add') session.endedAt = new Date().toISOString();
   if (!back) return finish(receipt, 'ready', `handed off to ${label ?? 'your coding agent'} at ${skillRoute(run[0]!).title}`);
   if (receipt.program === 'adopt' || receipt.program === 'add') {
-    receipt.state = 'running';
-    receipt.stateReason = 'checking the handoff files';
     saveReceipt(receipt);
   }
   if (receipt.program === 'adopt' && ensureAdoptDraftVisual(receipt.repo, receipt.exclude, env)) {
@@ -2656,6 +2685,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
   const cancelled = await chooseHandoff(receipt, opts, bundle, inspect);
   if (cancelled) return finish(receipt, 'aborted', cancelled);
+  if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
   return runProgram(io, receipt, opts, providers, inspect, bundle);
 }
@@ -2746,10 +2776,20 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.
-function keepAside(io: Prompter, move: (source: string, destination: string) => void, dir: string, names: readonly string[], suffix: string): void {
-  const kept = names.filter((n) => existsSync(join(dir, n)));
-  for (const n of kept) move(join(dir, n), join(dir, `${n}.${suffix}`));
-  if (kept.length) io.say(`I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.`);
+function keepAside(move: (source: string, destination: string) => void, dir: string, names: readonly string[], suffix: string, requireRegular = false): string | null {
+  const kept: string[] = [];
+  for (const n of names) {
+    const path = join(dir, n);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) continue;
+    if (!info.isFile()) {
+      if (requireRegular) throw new StateFileError(`${n} is ${info.isSymbolicLink() ? 'a symlink, ' : ''}not a regular file`);
+      continue;
+    }
+    move(path, join(dir, `${n}.${suffix}`));
+    kept.push(n);
+  }
+  return kept.length ? `I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.` : null;
 }
 
 function isGitWorkTree(repo: string, env: NodeJS.ProcessEnv): boolean {
@@ -2953,7 +2993,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         break;
       }
       if (pick === 'upgrade-sdk') {
-        return runUpgradeFlow({ ...opts, exclude, explicitDir: true }, { facts, exclude, context });
+        return runUpgradeFlow({ ...opts, exclude, explicitDir: true }, { facts, exclude, context, loaded });
       }
       if (pick === 'review-diff') {
         const reviewExit = await runExistingDiffReview(io, opts, exclude);
@@ -3117,27 +3157,25 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
   const cancelled = await chooseHandoff(receipt, opts, bundle, inspect);
   if (cancelled) return cancel(cancelled);
-  if (auditFix && io.pipedEof) {
-    if (receipt.mode !== 'auto' || !receipt.client) {
-      io.say('Manual remediation needs input. Run audit --fix in a terminal.');
-      return 130;
-    }
-    const issue = auditAgentIssue(await inspect(receipt.client));
-    if (issue) {
-      io.say(issue);
-      return 130;
-    }
-  }
+  if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
+  const keptNotes: string[] = [];
   saveReceipt(receipt, {
     previous: loaded.kind === 'found' ? loaded.receipt : undefined,
     prepare(move) {
       if (!fresh) return;
       const stamp = Date.now();
-      keepAside(io, move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${stamp}`);
-      if (selectedProgram === 'integration') keepAside(io, move, repo, CONTRACT_FILES, `previous-${stamp}`);
-      else if (selectedProgram === 'add') keepAside(io, move, repo, ADD_CONTRACT_FILES, `previous-${stamp}`);
+      const eventsNote = keepAside(move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${stamp}`, true);
+      if (eventsNote) keptNotes.push(eventsNote);
+      if (selectedProgram === 'integration') {
+        const contractNote = keepAside(move, repo, CONTRACT_FILES, `previous-${stamp}`);
+        if (contractNote) keptNotes.push(contractNote);
+      } else if (selectedProgram === 'add') {
+        const contractNote = keepAside(move, repo, ADD_CONTRACT_FILES, `previous-${stamp}`);
+        if (contractNote) keptNotes.push(contractNote);
+      }
     },
     afterSave() {
+      for (const note of keptNotes) io.say(note);
       if (!fresh) return;
       pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
     },
@@ -3203,11 +3241,11 @@ async function applyGuidedUpgrade(
   facts: RepoFacts,
   exclude: string[],
   report: UpgradeReport,
+  loaded: LoadedReceipt,
   preContext?: Receipt['context'],
 ): Promise<number> {
   const { io, repo } = opts;
   const prefix = wizardCommandPrefix(opts);
-  const loaded = loadReceipt(repo);
   if (loaded.kind === 'invalid') throw new ReceiptConflict(`I can't read the saved Wizard receipt (${loaded.reason}). I left it untouched.`);
   if (loaded.kind === 'found') checkRunOwner(loaded.receipt);
   const bundle = await journeyBundle(opts, null);
@@ -3237,12 +3275,15 @@ async function applyGuidedUpgrade(
   };
   receipt.exclude = exclude;
 
+  const keptNotes: string[] = [];
   saveReceipt(receipt, {
     previous: loaded.kind === 'found' ? loaded.receipt : undefined,
     prepare(move) {
-      keepAside(io, move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${Date.now()}`);
+      const eventsNote = keepAside(move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${Date.now()}`, true);
+      if (eventsNote) keptNotes.push(eventsNote);
     },
     afterSave() {
+      for (const note of keptNotes) io.say(note);
       pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
     },
   });
@@ -3480,7 +3521,7 @@ async function applyGuidedUpgrade(
 
 async function runUpgradeFlow(
   opts: JourneyOptions,
-  pre: { facts: RepoFacts; exclude: string[]; context?: Receipt['context'] },
+  pre: { facts: RepoFacts; exclude: string[]; context?: Receipt['context']; loaded: LoadedReceipt },
 ): Promise<number> {
   const { io, repo } = opts;
   const addCommand = wizardCmd('add', opts);
@@ -3575,7 +3616,7 @@ async function runUpgradeFlow(
         commandArgs: ['add', picked],
       });
     }
-    return applyGuidedUpgrade(opts, facts, exclude, report, pre.context);
+    return applyGuidedUpgrade(opts, facts, exclude, report, pre.loaded, pre.context);
   }
 }
 
@@ -3585,7 +3626,8 @@ export async function upgrade(opts: JourneyOptions): Promise<number> {
   if (typeof target === 'number') return target;
   opts = target;
   opts.workspace?.project(opts.repo);
-  const exclude = receiptExcludes(loadReceipt(opts.repo), opts.exclude);
+  const loaded = loadReceipt(opts.repo);
+  const exclude = receiptExcludes(loaded, opts.exclude);
   const facts = discover(opts.repo, exclude);
   if (!hasExistingStraddle(facts)) {
     opts.io.say('No existing Straddle integration was detected in this repository (no Straddle SDK declared in manifests and no active Straddle SDK or HTTP API usage found in non-test source files).');
@@ -3593,7 +3635,7 @@ export async function upgrade(opts: JourneyOptions): Promise<number> {
     opts.io.say(`Run \`${prefix}\` for greenfield onboarding, or run \`${prefix} upgrade\` inside a repository that already uses Straddle.`);
     return 1;
   }
-  return runUpgradeFlow(opts, { facts, exclude });
+  return runUpgradeFlow(opts, { facts, exclude, loaded });
 }
 
 // For status: the saved program as the status line shows it, from the files and recorded events, and the
@@ -3601,7 +3643,8 @@ export async function upgrade(opts: JourneyOptions): Promise<number> {
 export function savedStatus(receipt: Receipt, env: NodeJS.ProcessEnv = process.env): { progress: string; skippedSteps: SkillName[] } {
   if (isGuidedUpgrade(receipt)) return { progress: upgradeProgress(receipt, env), skippedSteps: [] };
   const now = savedProgress(receipt, withRunFacts(receipt).context.providers!);
-  return { progress: `${statusLine(now.items)}${now.skipped ? ` (${skippedNote(now.skipped)})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
+  const note = eventNote(now);
+  return { progress: `${statusLine(now.items)}${note ? ` (${note})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
 }
 
 // Manual runs have no status handoff when the next session can't start.

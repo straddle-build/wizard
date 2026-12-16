@@ -177,10 +177,11 @@ export async function discardPending(input: Input) {
 // several reads, can only edit this answer. Only an Enter read on its own can finish it.
 // onEdit receives the line after each edit, so a caller can tell when an answer was begun.
 export async function numberedLine(
-  input: Input, output: Output, question: string, cancelOnInterrupt = false, onEdit?: (line: string) => void,
+  input: Input, output: Output, question: string, cancelOnInterrupt = false, onEdit?: (line: string) => void, signal?: AbortSignal,
 ): Promise<string | null> {
+  if (signal?.aborted) return null;
   await discardPending(input);
-  if (!input.readable) return null;
+  if (signal?.aborted || !input.readable) return null;
   const keys = new PassThrough();
   const display = output.isTTY ? output : process.stderr.isTTY ? process.stderr : undefined;
   const editor = createInterface({ input: new PassThrough(), output: display, terminal: true, historySize: 0, escapeCodeTimeout: ESCAPE_TIMEOUT_MS });
@@ -189,7 +190,7 @@ export async function numberedLine(
   const { promise, resolve } = Promise.withResolvers<string | null>();
   const wasRaw = Boolean(input.isRaw);
   const framed = display && process.env.TERM !== 'dumb';
-  const cancel = () => resolve(null);
+  const cancel = () => { restore(); resolve(null); };
   const framer = createPasteFramer(input, {
     onPaste(text) {
       editor.write(sanitize(text).replaceAll('\n', ' '));
@@ -207,9 +208,11 @@ export async function numberedLine(
   });
   const receive = (chunk: Buffer | string) => framer.push(chunk);
   let restored = false;
+  const onAbort = () => cancel();
   const restore = () => {
     if (restored) return;
     restored = true;
+    signal?.removeEventListener('abort', onAbort);
     framer.dispose();
     input.pause();
     input.off('data', receive);
@@ -220,18 +223,15 @@ export async function numberedLine(
     editor.close();
     keys.destroy();
     process.off('exit', restore);
-    process.off('SIGINT', interrupt);
+    process.off('SIGINT', onInt);
     process.off('SIGTERM', onTerm);
     process.off('SIGHUP', onHup);
   };
-  const interrupt = () => {
-    restore();
-    process.exit(130);
+  const terminate = (sig: 'SIGINT' | 'SIGTERM' | 'SIGHUP') => {
+    cancel();
+    if (!process.listenerCount(sig)) process.exit(sig === 'SIGHUP' ? 129 : sig === 'SIGINT' ? 130 : 143);
   };
-  const terminate = (signal: 'SIGTERM' | 'SIGHUP') => {
-    restore();
-    if (!process.listenerCount(signal)) process.exit(signal === 'SIGHUP' ? 129 : 143);
-  };
+  const onInt = () => terminate('SIGINT');
   const onTerm = () => terminate('SIGTERM');
   const onHup = () => terminate('SIGHUP');
   keys.on('keypress', (s: string | undefined, key: Key) => {
@@ -246,9 +246,10 @@ export async function numberedLine(
     }
   });
   process.once('exit', restore);
-  if (!process.listenerCount('SIGINT')) process.once('SIGINT', interrupt);
+  process.prependOnceListener('SIGINT', onInt);
   process.prependOnceListener('SIGTERM', onTerm);
   process.prependOnceListener('SIGHUP', onHup);
+  signal?.addEventListener('abort', onAbort, { once: true });
   input.setRawMode?.(true);
   if (framed) display.write('\x1b[?2004h');
   input.on('data', receive);

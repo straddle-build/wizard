@@ -220,6 +220,9 @@ test('Cursor login detection parses structured JSON status, falls back to plain 
   const repo = tempDir('cursor-project');
   const picker = await detectPickerAgents(stale.env, repo);
   assert.equal(picker.agents.find(a => a.name === 'cursor')?.status, 'needs-setup');
+  const failed = scriptEnv(`case "$*" in --version) echo 2026.09.28;; "status --format json") echo '{"isAuthenticated":true,"message":"Logged in (unable to fetch user details)"}'; exit 1;; status) echo "Logged in as stale@example.com";; esac`);
+  assert.equal((await inspectClient('cursor', failed.env)).loggedIn, null);
+  assert.equal((await detectPickerAgents(failed.env, repo)).agents.find(a => a.name === 'cursor')?.status, 'needs-setup');
 
   const legacy = scriptEnv(`case "$*" in --version) echo 2025.01.01;; "status --format json") echo "error: unknown option '--format'" >&2; exit 2;; status) echo "✓ Logged in as dev@example.com";; esac`);
   assert.equal((await inspectClient('cursor', legacy.env)).loggedIn, true);
@@ -654,7 +657,7 @@ test('OpenCode captures one new session from empty or preamble output, ignores u
   assert.equal(findOpenCodeSession(oneNewEnv, repo, null, listOpenCodeSessions({ PATH: '' }, repo)), null);
   assert.equal(findOpenCodeSession({ PATH: '' }, repo, null, existingBefore), null);
 
-  for (const invalid of ['Error: database locked', '[opencode-exe-dev] local\nError: failed', '{}', '[{"id":', 'Session ID  Title\n---']) {
+  for (const invalid of ['Error: database locked', '[warn] could not enumerate sessions', '[opencode-exe-dev] local\nError: failed', '{}', '[{"id":', 'Session ID  Title\n---']) {
     const badBefore = listOpenCodeSessions(stubClientEnv('opencode', { [list]: invalid }).env, repo);
     const badAfterEnv = stubClientEnv('opencode', { [list]: invalid }).env;
     assert.equal(findOpenCodeSession(firstOnlyEnv, repo, null, badBefore), null);
@@ -806,10 +809,12 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
   const claudeMarketFail = stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',
     'auth status --json': JSON.stringify({ loggedIn: true }),
-    'plugin list --json': JSON.stringify([]),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
     'plugin marketplace list --json': { stdout: 'error', status: 1 },
   });
-  assert.equal(removePlan(await inspectClient('claude', claudeMarketFail.env, bundle), bundle).kind, 'manual');
+  const unverified = await inspectClient('claude', claudeMarketFail.env, bundle);
+  assert.equal(removePlan(unverified, bundle).kind, 'manual');
+  assert.equal(updatePlan(unverified, bundle).kind, 'manual');
 
   const claudePluginFail = stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',

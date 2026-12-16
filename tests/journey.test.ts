@@ -17,6 +17,7 @@ import { claudeHook, claudeStatusLine, cursorProjectSlug, resume, start, upgrade
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
 import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
+import { ReceiptConflict } from '../src/receipt-store.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -506,20 +507,32 @@ test('payment review, Manual with Claude Code: three handoffs, the program throu
   const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'resume'], { cwd: repo, env: { PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: repo, NO_COLOR: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases', FAKE_CLAUDE_STATE: claude.state, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '';
   const printed = Promise.withResolvers<void>();
-  child.stdout.on('data', (d) => { stdout += d; if (stdout.includes("I'm back: read the review")) printed.resolve(); });
+  const goLiveHandoff = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.includes("I'm back: read the review")) printed.resolve();
+    if (stdout.includes("I'm back: read the files")) goLiveHandoff.resolve();
+  });
   const closed = Promise.withResolvers<number | null>();
-  child.on('close', (code) => { printed.resolve(); closed.resolve(code); });
+  child.on('close', (code) => { printed.resolve(); goLiveHandoff.resolve(); closed.resolve(code); });
   child.stdin.write('1\n');
   await printed.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
   const settings = readdirSync(join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId)).find((f) => f.startsWith('review-'));
   const settingsPath = join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId, settings!);
   const prompt = "/straddle:straddle-payment-review\nStraddle Wizard review: print the report; don't write files.";
   const reviewFlags = ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', SKILLS_SOURCE];
   assert.ok(stdout.includes(`claude ${reviewFlags.join(' ')} --settings ${settingsPath} --plugin-dir ${SKILLS_SOURCE} '`), stdout);
   spawnSync(join(claude.bin, 'claude'), [...reviewFlags, '--settings', settingsPath, '--plugin-dir', SKILLS_SOURCE, prompt], { cwd: repo, env: { ...process.env, FAKE_CLAUDE_STATE: claude.state } });
-  child.stdin.end('1\n2\n');
+  child.stdin.write('1\n');
+  await goLiveHandoff.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
+  const liveStatus = await runWizard(['status', '--json'], { cwd: repo });
+  assert.equal(liveStatus.code, 0, liveStatus.stderr);
+  assert.equal(JSON.parse(liveStatus.stdout).run.state, 'ready');
+  child.stdin.end('2\n');
   assert.equal(await closed.promise, 0, stdout);
-
+  assert.equal(readReceipt(repo).state, 'ready');
   // Handoff 3: Go Live, to paste into the earlier session.
   assert.match(stdout, /Payment review: clean\. I saved it to straddle-payment-review\.md\./);
   assert.match(stdout, /Paste it into your earlier Claude Code session, the one that ran Test, not the review session\./);
@@ -5569,4 +5582,47 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(existsSync(join(ctrlcRepo, 'straddle-payment-review.md')), false);
     assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
   });
+});
+
+test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
+  for (const seedPrior of [false, true]) {
+    const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"0.1.0"}}' });
+    let prior: ReturnType<typeof newReceipt> | undefined;
+    if (seedPrior) {
+      prior = newReceipt({ repo, program: 'plan', pid: process.pid });
+      prior.context.choices = { products: 'charges', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+      saveReceipt(prior);
+    }
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    let injected = false;
+    let concurrentRaw = '';
+    output.on('data', (chunk) => {
+      out += chunk.toString();
+      if (!injected && out.includes('Choose [1]: ')) {
+        injected = true;
+        const other = newReceipt({ repo, program: 'plan', pid: process.pid });
+        other.context.choices = { products: 'payouts', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+        saveReceipt(other, prior ? { previous: prior, prepare() { } } : undefined);
+        concurrentRaw = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+        input.end('1\n');
+      }
+    });
+    await assert.rejects(
+      () => upgrade({
+        repo,
+        io: new Prompter(input, output, true),
+        exclude: [],
+        client: 'claude',
+        mode: 'manual',
+        env: { ...process.env, STRADDLE_WIZARD_OFFLINE: '1' },
+        bundlePath: SKILLS_SOURCE,
+        explicitDir: true,
+        offerLog: false,
+      }),
+      ReceiptConflict,
+    );
+    assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), concurrentRaw);
+  }
 });

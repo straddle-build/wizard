@@ -933,3 +933,68 @@ test('CLI: audit --fix with closed stdin runs automated remediation for an expli
   assert.equal(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), '// fixed\n');
   assert.equal(readReceipt(repo).state, 'completed');
 });
+
+test('CLI: audit --fix checks agent sign-in before saving even when piped input is still queued or resuming an audit', async () => {
+  const unknownAuthBin = tempDir('audit-unknown-auth');
+  const unknownClaude = join(unknownAuthBin, 'claude');
+  writeFileSync(unknownClaude, `#!/bin/sh
+case "$*" in
+  --version) echo '2.1.347 (Claude Code)' ;;
+  'auth status --json') echo 'not-json'; exit 1 ;;
+  *--plugin-dir*) echo 'unexpected-launch' >> '${unknownAuthBin}/launched'; exit 0 ;;
+  *) echo '[]' ;;
+esac
+`);
+  chmodSync(unknownClaude, 0o755);
+
+  const priorRepo = nextRepo();
+  writeFileSync(join(priorRepo, 'package.json'), JSON.stringify({ dependencies: { '@straddlecom/straddle': '0.1.0' } }));
+  const prior = newReceipt({ repo: priorRepo, program: 'plan', pid: process.pid });
+  prior.state = 'completed';
+  prior.stateReason = 'saved plan';
+  saveReceipt(prior);
+  const priorPath = join(priorRepo, WIZARD_DIR, 'receipt.json');
+  const priorRaw = readFileSync(priorPath, 'utf8');
+
+  // Queued piped input keeps io.pipedEof false at preflight; unknown sign-in must still stop before saveReceipt.
+  const unknownRes = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: priorRepo,
+    env: { PATH: unknownAuthBin },
+    input: ['2', '1', '1'],
+  });
+  assert.equal(unknownRes.code, 130, unknownRes.stdout + unknownRes.stderr);
+  assert.match(unknownRes.stdout, /claude auth login/);
+  assert.equal(readFileSync(priorPath, 'utf8'), priorRaw);
+  assert.equal(existsSync(join(unknownAuthBin, 'launched')), false);
+
+  // Logged-out client with queued piped input also stops before replacing the prior receipt.
+  const loggedOutClaude = fakeClaude();
+  loggedOutClaude.setState({ loggedIn: false });
+  const loggedOutRes = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: priorRepo,
+    claude: loggedOutClaude,
+    input: ['2', '1', '2'],
+  });
+  assert.equal(loggedOutRes.code, 130, loggedOutRes.stdout + loggedOutRes.stderr);
+  assert.match(loggedOutRes.stdout, /claude auth login/);
+  assert.equal(readFileSync(priorPath, 'utf8'), priorRaw);
+
+  // Choosing Resume on an existing unfinished audit with --fix also checks sign-in before saving.
+  const resumeRepo = nextRepo();
+  writeFileSync(join(resumeRepo, 'package.json'), JSON.stringify({ dependencies: { '@straddlecom/straddle': '0.1.0' } }));
+  const savedAudit = newReceipt({ repo: resumeRepo, program: 'audit', pid: process.pid });
+  savedAudit.state = 'ready';
+  savedAudit.stateReason = 'next: Audit';
+  saveReceipt(savedAudit);
+  const resumePath = join(resumeRepo, WIZARD_DIR, 'receipt.json');
+  const resumeRaw = readFileSync(resumePath, 'utf8');
+  const resumeRes = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: resumeRepo,
+    env: { PATH: unknownAuthBin },
+    input: ['1', '1'],
+  });
+  assert.equal(resumeRes.code, 130, resumeRes.stdout + resumeRes.stderr);
+  assert.match(resumeRes.stdout, /claude auth login/);
+  assert.equal(readFileSync(resumePath, 'utf8'), resumeRaw);
+  assert.equal(existsSync(join(unknownAuthBin, 'launched')), false);
+});

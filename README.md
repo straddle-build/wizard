@@ -27,7 +27,7 @@ In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.j
 
 In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js` to open Home. You don't need a project, an agent, or a Straddle account to browse. Opening Home doesn't inspect the current directory, check credentials, or download anything.
 
-Type a public question and press Enter to ask Claude Code in a restricted headless Docs-only session, or choose **Open in your agent** for an explicit handoff to Codex, Cursor, or another agent with no automatic send. To browse **Build an integration**, **Manage an integration**, **Investigate payments**, and **Developer tools**, press Down in the full-screen workspace or enter a menu number in numbered Home.
+Type a public question and press Enter. Choose **Claude Code** to search public docs in a restricted session, or **Open in your agent** to copy a message for Codex, Cursor, or another agent. Wizard doesn't send the message. Your agent keeps its existing permissions. To browse **Build an integration**, **Manage an integration**, **Investigate payments**, and **Developer tools**, press Down in the full-screen workspace or enter a menu number in numbered Home.
 
 Press Ctrl+K to [find an action](docs/usage.md#use-the-interactive-workspace) and review what it will do. Use `node dist/cli.js --plain` for numbered Home. Enter a question or a menu number.
 

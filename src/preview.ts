@@ -226,13 +226,17 @@ export class Workspace extends Prompter {
     });
     type Outcome = Extract<CheckMessage, { kind: 'ready' | 'failed' }> | null;
     let current = true;
+    const cancel = () => {
+      current = false;
+      worker.postMessage(null);
+    };
     try {
       return await new Promise<Outcome>((resolve) => {
         const waiting = (title: string) => this.screen.show(this.page({
           kind: 'busy', title,
           lines: ['Your draft is still here. Press Esc to go back without saving.']
         }), (action) => {
-          if (action.kind === 'back') resolve(null);
+          if (action.kind === 'back') cancel();
         });
         waiting('Checking Straddle skills…');
         worker.on('message', (message: CheckMessage) => {
@@ -245,7 +249,7 @@ export class Workspace extends Prompter {
                 kind: 'menu', title: message.title, lines: message.lines.map(clean),
                 items: message.options.map((label) => ({ label }))
               }), (action) => {
-                if (action.kind !== 'choose' || action.index !== 0) { resolve(null); return; }
+                if (action.kind !== 'choose' || action.index !== 0) { cancel(); return; }
                 waiting('Downloading and verifying skills…');
                 worker.postMessage(action.index);
               });
@@ -254,8 +258,8 @@ export class Workspace extends Prompter {
           }
           resolve(message);
         });
-        worker.once('error', (error) => resolve({ kind: 'failed', reason: error.message }));
-        worker.once('exit', (code) => resolve({ kind: 'failed', reason: `Readiness check stopped (exit ${code}).` }));
+        worker.once('error', (error) => resolve(current ? { kind: 'failed', reason: error.message } : null));
+        worker.once('exit', (code) => resolve(current ? { kind: 'failed', reason: `Readiness check stopped (exit ${code}).` } : null));
       });
     } finally {
       current = false;

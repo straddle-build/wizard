@@ -279,11 +279,13 @@ node dist/cli.js ask "How do payment holds work?"
 node dist/cli.js ask --client claude "Why did a webhook repeat?"
 ```
 
-Wizard shows short excerpts from the public docs that Claude Code retrieves during the session and the Best Practices references in the selected bundle. Wizard adds the matching page link or the file name and section heading. It leaves out unmatched or ambiguous quotes and uses fixed messages for handoffs and source conflicts. When it can’t verify the requested SDK release, it directs you to the installed package rather than guessing at a code example.
+Wizard checks the whole reply before showing excerpts from public docs or the selected bundle's Best Practices references. Each excerpt includes the matching page link or the file name and section heading. Wizard leaves out unmatched or ambiguous quotes. If the sources conflict, Wizard withholds the disputed instructions. If it can't verify an SDK release, it directs you to the installed package. A conflict or a handoff without a verified answer exits with `1`.
 
 Use `--client claude` for a headless session. Claude Code can search public Straddle docs but can’t run shell commands or read project files. In a terminal, omit the question to enter it at a prompt.
 
-Wizard doesn't start Codex, Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI for headless Ask, because those clients can't enforce a session limited to the public Docs MCP with no shell, file, or ambient tools. Passing another `--client` exits with `2` without starting any agent or falling back to Claude Code. In Home or a choice detour, Wizard shows an explicit **Open in your agent** handoff (`Use the straddle-ask skill.` plus your sanitized question, with no automatic send) and relevant public docs links.
+If you name Codex, Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI with `--client`, Wizard exits with `2` without starting an agent. If you supplied a question, Wizard shows the **Open in your agent** message and related docs links. You can also choose this handoff in Home or while making a choice.
+
+Review the message before you paste it. Wizard doesn't send it automatically. Your agent keeps its existing project, account, and tool permissions.
 
 `straddle-wizard ask`, `straddle-wizard skill straddle-ask`, and `straddle-wizard skill run straddle-ask` use the same grounded skill instructions and public Docs MCP. Wizard starts Claude Code in an empty temporary directory without `STRADDLE_API_KEY`, verifies the installed CLI supports the required isolation flags, and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. It doesn't read your project, check your Straddle account, or save a run.
 
@@ -430,9 +432,9 @@ When Test is complete for the approved plan and Go Live is the only unfinished s
 
 When you choose **Start fresh**, Wizard waits until you confirm the agent and mode before replacing a saved run. It saves the old receipt beside the new one and gives the earlier events a timestamped name. A fresh integration also keeps earlier skill files as `<file>.previous-<time>`. Single-step commands such as `straddle-wizard plan` leave the integration files in place.
 
-If another window changes the saved run, Wizard stops the older window from saving over it. Run `straddle-wizard resume` to see the latest choices. Close sessions that use older versions before upgrading. Those versions can still overwrite a newer run.
+Use one session per project until every open Wizard session and pinned script has upgraded. The original 0.2.1 can overwrite newer work, even when a newer version saved it. If sessions already overlap, back up the project and `.straddle-wizard` together before closing either window. After the upgrade, Wizard stops an older window from saving over a newer run. Run `straddle-wizard resume` to see the latest choices.
 
-If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `straddle-wizard` again.
+If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `straddle-wizard` again. If `.straddle-wizard` itself is a symbolic link, move the link instead. Leave its target in place.
 
 Ctrl-C exits an unsaved draft without writing it. If a run is already in progress, Ctrl-C at a Wizard prompt marks it aborted and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 
@@ -544,14 +546,16 @@ straddle-wizard review --base origin/main --client codex
 
 The review compares committed changes through `HEAD`. Commit the edits you want reviewed and stash unrelated edits first; there is no `--staged` mode. Choose `--client claude` or `--client codex` for the read-only review. Repeat `--exclude <glob>` to leave paths out of the comparison.
 
-Use `--ci` to run without prompts and `--json` for machine-readable results. Wizard saves the review report as `straddle-payment-review.md`. The exit codes apply both locally and in CI:
+Review starts an isolated read-only agent. Omit `--mode` or use `--mode auto`. `--mode manual` exits with `2` without starting an agent. Use `--ci` to run without prompts and `--json` for machine-readable results. Wizard saves the review report as `straddle-payment-review.md`. The exit codes apply both locally and in CI:
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Review completed with no Critical or High findings. |
 | `1` | The review found a Critical or High issue, could not finish, or encountered an error. |
 | `2` | Invalid command usage, such as omitting `--base`. |
-| `130` | Review cancelled. |
+| `129` | The terminal disconnected (`SIGHUP`). |
+| `130` | You cancelled the review (Ctrl+C or `SIGINT`). |
+| `143` | The process received a termination request (`SIGTERM`). |
 
 ### Summarize a run for a pull request
 

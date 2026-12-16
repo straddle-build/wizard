@@ -285,8 +285,9 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
 }
 
 function classifyAgentMcp(state: ClientState): DoctorMcpState {
-  if (state.timedOut && !state.version) return 'unverified';
-  if (state.name !== 'cursor' && state.name !== 'opencode' && state.version === null) return 'missing';
+  if (state.name !== 'cursor' && state.name !== 'opencode' && state.version === null) {
+    return state.timedOut ? 'unverified' : 'missing';
+  }
   if (state.mcpServers.state === 'unverified') return 'unverified';
   const api = state.mcpServers.servers['straddle-api'];
   const docs = state.mcpServers.servers['straddle-docs'];
@@ -348,6 +349,8 @@ async function checkClients(
   let hasWarn = false;
 
   for (const item of items) {
+    const fileConfig = item.name === 'cursor' || item.name === 'opencode' || !isClientName(item.name)
+      || (item.name === 'claude' && item.installed);
     if (item.timedOut) {
       hasWarn = true;
       hints.push(`A check for ${item.label} timed out. Verify the agent responds and run doctor again.`);
@@ -355,7 +358,7 @@ async function checkClients(
     if (item.mcp === 'foreign') {
       hasFail = true;
       hints.push(`Fix the non-Straddle MCP entry in ${item.label} so straddle-api points to ${API_MCP_URL} and straddle-docs to ${DOCS_MCP_URL}.`);
-    } else if (item.mcp === 'unverified' && !item.timedOut) {
+    } else if (item.mcp === 'unverified' && (!item.timedOut || fileConfig)) {
       hasFail = true;
       hints.push(`Fix the unreadable or invalid MCP configuration in ${item.label}.`);
     } else if (item.mcp === 'disabled') {

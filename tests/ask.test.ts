@@ -53,7 +53,7 @@ test('capability check accepts required Claude isolation flags and rejects older
     const partial = FULL_CLAUDE_HELP.replace(omitted, '');
     assert.equal(hasRequiredAskFlags('claude', partial), false, omitted);
   }
-  assert.equal(hasRequiredAskFlags('claude', CLAUDE_ASK_REQUIRED_FLAGS.join(' ')), false);
+  assert.equal(hasRequiredAskFlags('claude', `${CLAUDE_ASK_REQUIRED_FLAGS.join(' ')} --append-system-prompt`), false);
 });
 
 test('loadAskInstructions injects grounded skill and topic references without leaking host paths or following symlinks', t => {
@@ -149,7 +149,7 @@ test('Ask signs in and passes the full question through a Windows Node shim', as
   }
 });
 
-test('a Claude delta reaches the caller before exit, without metadata or duplicate assistant and result messages', async t => {
+test('Ask reports progress before exit and displays a checked answer once, without client metadata', async t => {
   const f = fixture(t);
   const ack = join(f.root, 'received');
   f.agent('claude', `
@@ -171,16 +171,67 @@ const wait = setInterval(() => {
   const code = await runAsk({
     question, env: f.env, write: part => {
       f.write(part);
-      if (part.includes('Holds delay')) writeFileSync(ack, '');
+      if (part.includes('Checking sources')) writeFileSync(ack, '');
     }
   });
   assert.equal(code, 0, f.chunks.join(''));
   const output = f.chunks.join('');
   assert.match(output, /Asking Claude Code[\s\S]+Holds delay processing until release\. https:\/\/docs\.straddle\.com/);
+  assert.match(output, /I haven’t read your account/);
   assert.equal(output.match(/Holds delay/g)?.length, 1);
   assert.doesNotMatch(output, /never-print|broken-line|stream_event/);
   assert.ok(f.launch().settings.permissions.allow.includes('mcp__straddle-docs__search-documentation'));
   assert.deepEqual(readdirSync(f.home), []);
+});
+
+test('a handoff alone is not an answer, and webhook instructions use the launch command', async t => {
+  const f = fixture(t);
+  f.agent('claude', `answer('unverified-sdk');`);
+  assert.equal(await f.run(), 1);
+  assert.match(f.chunks.join(''), /couldn’t verify that SDK release/);
+  f.agent('claude', `answer('add-webhooks');`);
+  const env = { ...f.env, STRADDLE_WIZARD_COMMAND: 'straddle wizard' };
+  assert.equal(await runAsk({ question, env, write: f.write }), 1);
+  assert.match(f.chunks.join(''), /straddle wizard add webhooks/);
+});
+
+test('a source conflict withholds payment instructions regardless of marker order', async t => {
+  for (const first of [true, false]) {
+    const f = fixture(t);
+    f.agent('claude', `
+if (${first}) answer('conflicting-sources');
+guideAnswer('Release this payout from hold.');
+if (!${first}) answer('conflicting-sources');`);
+    assert.equal(await f.run(), 1);
+    assert.match(f.chunks.join(''), /sources disagree/);
+    assert.doesNotMatch(f.chunks.join(''), /Release this payout/);
+  }
+});
+
+test('the long form of a conflict also withholds earlier instructions', async t => {
+  const f = fixture(t);
+  f.agent('claude', `guideAnswer('Release this payout from hold.'); answer(' The sources disagree.  Don’t rely on the disputed behavior. ');`);
+  assert.equal(await f.run(), 1);
+  assert.match(f.chunks.join(''), /sources disagree/);
+  assert.doesNotMatch(f.chunks.join(''), /Release this payout/);
+});
+
+test('a list item alone cannot drop a restriction on the entire list', async t => {
+  const f = fixture(t);
+  f.agent('claude', `
+docs('guides/overview', 'In Sandbox only:\\n- Send the sample payment.\\n- Retry the sample payment.');
+docs('guides/payments', 'For holds you placed:\\n\\n1. Release this charge.');
+answer('Send the sample payment.');
+answer('Retry the sample payment.');
+answer('Release this charge.');`);
+  assert.equal(await f.run(), 1);
+  assert.doesNotMatch(f.chunks.join(''), /sample payment|Release this charge/);
+  f.chunks.length = 0;
+  f.agent('claude', `
+docs('guides/overview', 'In Sandbox only:\\n\\n- Send the sample payment.');
+answer('In Sandbox only: - Send the sample payment.');`);
+  assert.equal(await f.run(), 0);
+  assert.match(f.chunks.join(''), /In Sandbox only: - Send the sample payment\. https:\/\/docs.straddle.com\/guides\/overview/);
 });
 
 test('Ask accepts a final assistant event without a newline and ignores raw client output', async t => {
@@ -191,6 +242,17 @@ test('Ask accepts a final assistant event without a newline and ignores raw clie
   f.agent('claude', `process.stdout.write('\\x1b[32mPlain text.\\x1b[0m');`);
   assert.equal(await f.run(), 1);
   assert.doesNotMatch(f.chunks.join(''), /Plain text/);
+});
+
+test('an assistant preamble before a lookup cannot swallow the SDK limitation', async t => {
+  const f = fixture(t);
+  f.agent('claude', `
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Checking the SDK.' }] } }));
+docs('guides/overview', 'Payments can be placed on hold.');
+answer('unverified-sdk');
+answer('Payments can be placed on hold.');`);
+  assert.equal(await f.run(), 0);
+  assert.match(f.chunks.join(''), /couldn’t verify that SDK release[\s\S]*Payments can be placed on hold\./);
 });
 
 test('an oversized Claude event is skipped without losing the next answer', async t => {
@@ -274,11 +336,14 @@ test('automatic selection skips signed-out Claude, never substitutes Codex or Cu
   assert.doesNotMatch(out, /sk_test_|private-credential/);
   assert.throws(f.launch, /ENOENT/);
   f.chunks.length = 0;
+  writeFiles(f.bundle, {
+    'skills/straddle-best-practices/references/charges.md': '# Example\nAPI_KEY=sk_test_bundle123 private-credential\n',
+  });
   f.agent('claude', `docs('guides/payments/statuses', 'Holds delay processing until release.'); answer('Holds delay processing until release.');`);
   assert.equal(await f.run(`${question} sk_test_private123 private-credential`), 0);
   const output = f.chunks.join('');
   assert.match(output, /Asking Claude Code/);
-  assert.doesNotMatch(output + JSON.stringify(f.launch()), /sk_test_|private-credential/);
+  assert.doesNotMatch(output + JSON.stringify(f.launch()), /sk_test_|private-credential|bundle123/);
   assert.match(f.launch().instructions, /Grounded file: skills\/straddle-ask\/SKILL\.md/);
   assert.deepEqual(readdirSync(f.home), []);
 });
@@ -412,13 +477,13 @@ for (const text of ${JSON.stringify(parts)}) {
   console.log(JSON.stringify({ type:'stream_event', event:{ type:'content_block_delta', delta:{ type:'text_delta', text } } }));
 }
 console.log(JSON.stringify({ type:'stream_event', event:{ type:'content_block_delta', delta:{ type:'text_delta', text:']]\\n' } } }));
-console.log(JSON.stringify({ type:'result', is_error:true, result:'private error' }));`);
-  assert.equal(await f.run(), 1);
+console.log(JSON.stringify({ type:'result', result:'private metadata' }));`);
+  assert.equal(await f.run(), 0);
   const output = f.chunks.join('');
   assert.match(output, /Do not share \[redacted\]/);
   assert.match(output, /Use `\[redacted\]` or STRADDLE_API_KEY=\[redacted\] or "\[redacted\]"/);
   assert.match(output, /Too long: \[redacted\] Safe text\./);
-  assert.doesNotMatch(output, /sk_live_|sk_test_|token123|12345|67890|abc123|private-credential|sensitive-suffix|private error/);
+  assert.doesNotMatch(output, /sk_live_|sk_test_|token123|12345|67890|abc123|private-credential|sensitive-suffix|private metadata/);
 });
 
 for (const [route, client, bin, label] of [
@@ -475,7 +540,7 @@ test('noninteractive Ask never reads stdin and needs explicit consent to downloa
   const f = fixture(t);
   f.agent('claude', `guideAnswer('Verified answer from Docs.');`);
   const server = await askRelease(t);
-  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url };
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_OFFLINE: ' yes ', STRADDLE_WIZARD_RELEASES: server.url };
   for (const [args, code, message] of [
     [[], 2, /question/i],
     [[question], 1, /offline/i],
@@ -522,10 +587,11 @@ test('Ask refuses Codex and other agents without Docs-only isolation and never f
   f.agent('claude', 'process.exit(90)');
   for (const client of ['codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
     f.agent(client === 'cursor' ? 'cursor-agent' : client === 'antigravity' ? 'agy' : client, 'process.exit(91)');
-    const r = await runWizard(['ask', question, '--client', client], { cwd: f.project, env: f.env });
+    const r = await runWizard(['ask', question, 'private-credential', '--client', client], { cwd: f.project, env: f.env });
     assert.equal(r.code, 2, client);
-    assert.match(r.stderr, /can't limit.*public Docs MCP.*--client claude.*straddle-ask/, client);
-    assert.doesNotMatch(r.stderr, /--client codex/, client);
+    assert.match(r.stderr, /can't limit.*public Docs MCP.*--client claude/, client);
+    assert.match(r.stderr, /Use the straddle-ask skill\.\nHow do payment holds work\?.*redacted[\s\S]*guides\/payments\/statuses/, client);
+    assert.doesNotMatch(r.stderr, /--client codex|private-credential/, client);
     assert.equal(r.stdout, '', client);
     f.chunks.length = 0;
     assert.equal(await runAsk({ question, env: f.env, write: f.write, client }), 1, client);
@@ -564,7 +630,7 @@ nested.on('spawn', () => guideAnswer('Ready for review.'));
     let output = '';
     child.stdout.on('data', chunk => {
       output += chunk;
-      if (output.includes('Ready')) child.kill(signal);
+      if (output.includes('Checking sources')) child.kill(signal);
     });
     const [code] = await once(child, 'close');
     assert.equal(code, signal === 'SIGINT' ? 130 : 143, output);

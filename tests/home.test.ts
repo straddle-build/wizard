@@ -88,7 +88,7 @@ test('plain and small terminals accept questions and open offline playbooks by n
   }
 });
 
-test('Home streams an answer and lets Esc or Ctrl+C cancel it without exiting', async t => {
+test('Home lets Esc or Ctrl+C cancel verification without showing a partial answer or exiting', async t => {
   const cwd = directory(t);
   const bin = directory(t);
   const bundle = join(bin, 'plugin');
@@ -105,11 +105,11 @@ else { ${ASK_STREAM} guideAnswer('Partial answer from Docs.'); setTimeout(() => 
     const output = await interactive(cwd, [...args], [
       [/Ctrl\+K|0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
       [/Open in your agent[\s\S]*(?:Esc Back|Choose \[1\])/, '\r'],
-      [tui ? /Partial answer/ : /Esc Back/, key],
+      [tui ? /Checking sources/ : /Esc Back/, key],
       [/Ctrl\+K|0 Exit:/, '\x1b'], [/Try "How|0 Exit:/, '\x1b'],
     ], { env: { PATH: bin, STRADDLE_WIZARD_BUNDLE: bundle } });
     if (tui) assert.match(output, /… Ask about public docs/);
-    assert.doesNotMatch(output, /Ask a follow-up|docs\.straddle\.com\/webhooks|guides\/overview/);
+    assert.doesNotMatch(output, /Partial answer|Ask a follow-up|docs\.straddle\.com\/webhooks|guides\/overview/);
   }
 });
 

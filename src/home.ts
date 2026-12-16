@@ -203,7 +203,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
       ...items,
       {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
-        hint: `${ask}\nRequires: Claude Code\nEffects: Start a public docs session. No project or account access.\nApproval: Choose an agent and confirm any download.`
+        hint: `${ask}\nRequires: Claude Code for a restricted session, or an agent with the Straddle plugin for a handoff.\nEffects: Search public docs or show a message to copy.\nApproval: Choose an agent and confirm any download.`
       },
       ...(webhook ? [{ value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },

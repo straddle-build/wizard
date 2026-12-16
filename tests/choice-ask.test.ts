@@ -52,9 +52,11 @@ else {
   const questions = (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
   const launched = () => existsSync(calls);
   // The rename publishes the process ID whole, so a reader never sees an empty file.
-  const hang = () => agent(`fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
+  const stall = `fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
   fs.renameSync(${JSON.stringify(`${pid}.tmp`)}, ${JSON.stringify(pid)});
-  setTimeout(() => {}, 7000);`);
+  setTimeout(() => {}, 15000);`;
+  const hang = () => agent(stall);
+  const hangProbe = () => writeFileSync(join(root, 'claude'), `#!${process.execPath}\nconst fs = require('node:fs');\n${stall}`, { mode: 0o755 });
   const running = async () => {
     while (!existsSync(pid)) await sleep(10, undefined, { signal: t.signal });
     const id = Number(readFileSync(pid, 'utf8'));
@@ -62,7 +64,7 @@ else {
     return id;
   };
   const stopped = (id: number) => assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
-  return { repo, env, agent, questions, launched, hang, running, stopped };
+  return { repo, env, agent, questions, launched, hang, hangProbe, running, stopped };
 }
 
 test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
@@ -93,7 +95,7 @@ test('abort stops the agent process group, releases listeners and removes the te
     env, question: 'What is FIFO?', signal: controller.signal,
     write(chunk) {
       output += chunk;
-      if (output.includes('Ready ')) controller.abort();
+      if (output.includes('Checking sources')) controller.abort();
     },
   });
   assert.equal(code, 130);
@@ -342,9 +344,9 @@ test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !
   const chunks = on(ui.events, 'update', { signal: t.signal });
   ui.line('Can I send money?');
   await ui.next('busy');
-  for await (const [text] of chunks) if (text.includes('Partial answer')) break;
+  for await (const [text] of chunks) if (text.includes('Checking sources')) break;
   await setImmediate();
-  assert.match(ui.screen(), /Partial answer/);
+  assert.doesNotMatch(ui.screen(), /Partial answer/);
   assert.match(ui.screen(), /… Return to: Payouts only/);
   ui.press('escape');
   const restored = await ui.next('edit');
@@ -557,7 +559,7 @@ for (const [label, bin] of [['Cursor', 'cursor-agent'], ['Codex', 'codex']] as c
     ui.line('Is private-key safe to send?');
     await ui.next('busy');
     const body = (await ui.next('input')).lines.join('\n');
-    assert.match(body, new RegExp(`does not start ${label}`));
+    assert.ok(body.includes(`${label} can't limit a headless Ask session`));
     assert.match(body, /was not sent to another agent/);
     assert.match(body, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
     assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
@@ -610,7 +612,7 @@ test('a numbered setup detour preserves the draft, detects an agent installed me
   assert.equal(ui.launched(), false);
 });
 
-test('a missing CLI at the readiness check switches the draft to an existing agent instead of keeping that CLI', { timeout: 10000 }, async t => {
+async function readiness(t: TestContext) {
   const ui = await rig(t, true);
   const context = newReceipt({ repo: ui.repo, program: 'integration', pid: process.pid }).context;
   const done = ui.workspace.configure(context, {
@@ -624,6 +626,25 @@ test('a missing CLI at the readiness check switches the draft to an existing age
     ui.line('1');
   }
   assert.equal((await ui.next('review')).items[0]!.label, 'Check skills and agent');
+  return { ...ui, done };
+}
+
+test('Esc stops the agent probe before returning to the draft', { timeout: 10000 }, async t => {
+  const ui = await readiness(t);
+  ui.hangProbe();
+  ui.line('1');
+  await ui.next('busy');
+  await ui.next('busy');
+  const pid = await ui.running();
+  ui.input.write('\x1b');
+  await ui.next('review');
+  ui.stopped(pid);
+  ui.line('3');
+  assert.equal(await ui.done, null);
+});
+
+test('a missing CLI at the readiness check switches the draft to an existing agent instead of keeping that CLI', { timeout: 10000 }, async t => {
+  const ui = await readiness(t);
   ui.line('1');
   await ui.next('busy');
   await ui.next('busy');
@@ -634,7 +655,7 @@ test('a missing CLI at the readiness check switches the draft to an existing age
   assert.deepEqual(review.summary!.slice(4).map(item => item.tag), ['Existing agent', 'Use existing session']);
   assert.equal(review.items[0]!.label, 'Check skills');
   ui.line('3');
-  assert.equal(await done, null);
+  assert.equal(await ui.done, null);
 });
 
 test('plain Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {

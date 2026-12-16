@@ -220,7 +220,7 @@ export async function runProbe(
     }, (error, stdout, stderr) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
-      const status = !error ? 0 : typeof error.code === 'number' ? error.code : null;
+      const status = timedOut || signal?.aborted ? null : !error ? 0 : typeof error.code === 'number' ? error.code : null;
       // A timed-out process can leave plausible but incomplete JSON in its pipe.
       resolve(status === null
         ? { status, stdout: '', stderr: '', timedOut }
@@ -228,6 +228,9 @@ export async function runProbe(
     });
     const stop = () => {
       if (child.pid && child.exitCode === null && child.signalCode === null) terminateProcessTree(child.pid, 'SIGKILL', env, platform);
+      // A wrapper can exit while its child still holds the output pipes open.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     };
     const timer = setTimeout(() => { timedOut = true; stop(); }, timeout);
     signal?.addEventListener('abort', stop, { once: true });

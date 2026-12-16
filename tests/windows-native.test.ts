@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { detectPickerAgents, displayCommand, inspectClient, reviewCommand } from '../src/clients.ts';
 import { prepareCommand, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { claudeHook, claudeStatusLine } from '../src/journey.ts';
+import { pidAlive } from '../src/receipt-store.ts';
 
 const skip = process.platform !== 'win32';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -47,6 +48,15 @@ function encoded(command: string): string {
 function runPowerShell(shell: string, command: string, env: NodeJS.ProcessEnv = process.env) {
   return spawnSync(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded(command)], { env, encoding: 'utf8' });
 }
+
+test('a live Windows process only blocks receipts it could have written', { skip }, async t => {
+  const prior = new Date(Date.now() - 60_000).toISOString();
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)']);
+  t.after(() => { child.kill(); });
+  await once(child, 'spawn');
+  assert.equal(pidAlive(child.pid!, prior), false);
+  assert.equal(pidAlive(child.pid!, new Date().toISOString()), true);
+});
 
 test('non-Node .cmd and .bat wrappers pass hostile arguments to the program exactly, with nothing executed', { skip }, () => {
   const dir = join(tempDir('batch'), 'tools & (x) ^ %PATH%');

@@ -314,17 +314,19 @@ if (askArgs) {
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} ask\`.`);
   if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
   const client = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
+  let question = askArgs.join(' ').trim();
+  const { askHandoffLines, runAsk } = await import('./ask.ts');
   if (values.client !== undefined && !client) {
-    const name = isClientName(values.client) ? CLIENT_LABEL[values.client] : 'This client';
-    fail(`${name} can't limit a headless Ask session to the public Docs MCP without shell, file, or ambient tools. Use --client claude, or paste your question with the straddle-ask skill in your agent (no automatic send). Public docs: https://docs.straddle.com/guides/overview`);
+    if (question && isClientName(values.client)) {
+      fail(askHandoffLines(question, env.STRADDLE_API_KEY, values.client).join('\n'));
+    }
+    fail('Use --client claude for headless Ask, or copy your question into your own agent. No agent was started.');
   }
   const io = process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
-  let question = askArgs.join(' ').trim();
   if (!question && io) {
     question = await io.ask('What would you like to know about Straddle? ') ?? '';
     if (!question) process.exit(130);
   }
-  const { runAsk } = await import('./ask.ts');
   const code = await runAsk({
     question, env, client, bundlePath: values.bundle, yes: values.yes,
     write: chunk => process.stdout.write(chunk),

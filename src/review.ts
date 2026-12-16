@@ -1106,6 +1106,7 @@ function worktreeDigest(
 type ReviewCancelSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP';
 
 const CANCEL_SIGNALS: readonly ReviewCancelSignal[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const CANCEL_ESCALATION_MS = 5000;
 
 const CANCEL_EXIT_CODE: Record<ReviewCancelSignal, number> = {
   SIGHUP: 129,
@@ -1175,12 +1176,13 @@ async function runReviewProcess(
   if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT`, cancelSignal: null, stdout: '', stderr: '' });
   const { promise, resolve } = Promise.withResolvers<ReviewProcessExit>();
   let child: ChildProcess;
+  const detached = capture && process.platform !== 'win32';
   try {
     const launch = capture ? prepareCommand(bin, command.args, env) : prepareInteractive(bin, command.args, cwd, env);
     const signal = await cancellation.flush();
     if (signal) return { code: null, signal, error: null, cancelSignal: signal, stdout: '', stderr: '' };
     child = typeof launch === 'function' ? launch()
-      : spawn(launch.bin, launch.args, { ...launch.options, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      : spawn(launch.bin, launch.args, { ...launch.options, cwd, detached, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (error) {
     return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelSignal: null, stdout: '', stderr: '' });
   }
@@ -1206,18 +1208,52 @@ async function runReviewProcess(
       stderr.push(slice);
     });
   }
-  const detachChild = cancellation.attachChild(signal => {
-    if (child.pid) terminateProcessTree(child.pid, signal);
-  });
-  child.on('error', (error) => {
+  let settled = false;
+  let escalateTimer: NodeJS.Timeout | undefined;
+  let closeTimer: NodeJS.Timeout | undefined;
+  const finish = (result: ReviewProcessExit) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(escalateTimer);
+    clearTimeout(closeTimer);
     detachChild();
-    const cancelSignal = cancellation.cancelledBy();
-    resolve({ code: null, signal: null, error: error.message, cancelSignal, stdout: '', stderr: '' });
+    resolve(result);
+  };
+  const killTree = (signal: NodeJS.Signals) => {
+    if (!child.pid) return;
+    if (child.exitCode === null && child.signalCode === null) terminateProcessTree(child.pid, signal);
+    if (detached) {
+      try { process.kill(-child.pid, signal); } catch { /* process group already gone */ }
+    }
+    if (signal === 'SIGKILL') {
+      clearTimeout(escalateTimer);
+      if (capture && !closeTimer) {
+        closeTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish({
+            code: child.exitCode,
+            signal: child.signalCode,
+            error: null,
+            cancelSignal: cancellation.cancelledBy(),
+            stdout: Buffer.concat(stdout).toString('utf8'),
+            stderr: Buffer.concat(stderr).toString('utf8'),
+          });
+        }, 250);
+        closeTimer.unref();
+      }
+    } else if (process.platform !== 'win32' && !escalateTimer) {
+      escalateTimer = setTimeout(() => killTree('SIGKILL'), CANCEL_ESCALATION_MS);
+      escalateTimer.unref();
+    }
+  };
+  const detachChild = cancellation.attachChild(killTree);
+  child.on('error', (error) => {
+    finish({ code: null, signal: null, error: error.message, cancelSignal: cancellation.cancelledBy(), stdout: '', stderr: '' });
   });
   child.on('close', (code, signal) => {
-    detachChild();
     const cancelSignal = cancellation.cancelledBy() ?? (signal === 'SIGINT' ? 'SIGINT' : null);
-    resolve({ code, signal, error: null, cancelSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
+    finish({ code, signal, error: null, cancelSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
   });
   return promise;
 }

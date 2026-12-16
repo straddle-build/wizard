@@ -150,10 +150,7 @@ function forDisk(receipt: Receipt) {
 }
 
 export function saveReceipt(receipt: Receipt, handover?: Handover): void {
-  const next = forDisk(receipt);
-  publishReceipt(receiptPath(receipt.repo), receipt, JSON.stringify(next, null, 2) + '\n', handover);
-  receipt.updatedAt = next.updatedAt;
-  receipt.writerRevision = next.writerRevision;
+  publishReceipt(receiptPath(receipt.repo), receipt, forDisk(receipt), handover);
 }
 
 export type LoadedReceipt = { kind: 'none' } | { kind: 'invalid'; reason: string } | { kind: 'found'; receipt: Receipt };
@@ -298,8 +295,13 @@ export function loadReceipt(repo: string): LoadedReceipt {
       parsed.sessions = parsed.priorSessions.concat(parsed.sessions);
       delete parsed.priorSessions;
     }
-    if (parsed.client === null && parsed.selectedClient !== undefined) parsed.client = parsed.selectedClient;
-    delete parsed.selectedClient;
+    if (parsed.selectedClient !== undefined) {
+      if (parsed.selectedClient === null || !(CLIENT_NAMES as readonly unknown[]).includes(parsed.selectedClient)) {
+        return { kind: 'invalid', reason: 'unknown selected client' };
+      }
+      if (parsed.client === null) parsed.client = parsed.selectedClient;
+      delete parsed.selectedClient;
+    }
   }
   const problem = receiptProblem(parsed);
   if (problem) return { kind: 'invalid', reason: problem };

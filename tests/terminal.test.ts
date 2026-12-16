@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveExecutable } from '../src/exec-path.ts';
 import { numberedLine, spawnInteractive } from '../src/terminal.ts';
+import { Prompter } from '../src/ui.ts';
 import { tempDir } from './helpers.ts';
 
 const SCRIPT = process.platform === 'linux'
@@ -153,7 +154,7 @@ test('numberedLine preserves multilingual UTF-8 paste split at arbitrary bytes a
       const { input, output } = ttyStreams();
       let settled = false;
       const pending = numberedLine(input, output, '> ').then(v => { settled = true; return v; });
-      await sleep(15);
+      await once(output, 'data');
       for (let i = 0; i < payload.length; i += chunkSize) {
         input.write(payload.subarray(i, i + chunkSize));
         if (chunkSize === 1) await sleep(1);
@@ -170,7 +171,7 @@ test('numberedLine preserves multilingual UTF-8 paste split at arbitrary bytes a
     const { input, output } = ttyStreams();
     let settled = false;
     const pending = numberedLine(input, output, '> ').then(v => { settled = true; return v; });
-    await sleep(15);
+    await once(output, 'data');
     input.write(Buffer.from('a\x1b'));
     await sleep(5);
     input.write(Buffer.from('[200~hello\r\n\x03\x04world\u2028one\u2029two\x1b'));
@@ -221,4 +222,77 @@ test('numberedLine restores stty mode and disables bracketed paste on SIGTERM', 
   assert.equal(result.same, true);
   assert.ok(out.includes('\x1b[?2004h'), 'bracketed paste was not enabled');
   assert.ok(out.lastIndexOf('\x1b[?2004l') > out.lastIndexOf('\x1b[?2004h'), 'bracketed paste was not disabled on SIGTERM');
+});
+
+test('numberedLine and Prompter.choose restore raw mode and resolve null on AbortSignal or Ctrl-C with a non-exiting SIGINT handler', async (t) => {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color' };
+  t.after(() => { process.env = env; });
+
+  // AbortSignal while waiting in numberedLine restores raw mode, disables bracketed paste, and pauses stdin.
+  {
+    const { input, output } = ttyStreams();
+    let out = '';
+    output.on('data', chunk => { out += chunk.toString('utf8'); });
+    const ac = new AbortController();
+    const pending = numberedLine(input, output, 'Download? ', false, undefined, ac.signal);
+    for (let i = 0; i < 100 && !out.includes('Download? '); i++) await sleep(5);
+    assert.equal(input.isRaw, true);
+    ac.abort('SIGINT');
+    assert.equal(await pending, null);
+    assert.equal(input.isRaw, false);
+    assert.equal(input.isPaused(), true);
+    assert.equal(input.listenerCount('data'), 0);
+    assert.ok(out.lastIndexOf('\x1b[?2004l') > out.lastIndexOf('\x1b[?2004h'));
+  }
+
+  // Already-aborted signal returns null immediately without toggling raw mode.
+  {
+    const { input, output } = ttyStreams();
+    const ac = new AbortController();
+    ac.abort('SIGINT');
+    assert.equal(await numberedLine(input, output, 'Download? ', false, undefined, ac.signal), null);
+    assert.equal(input.isRaw, false);
+  }
+
+  // Ctrl-C (\x03) with a non-exiting SIGINT handler (e.g. menu-launched runStandaloneReview) still restores raw mode and resolves null.
+  {
+    const { input, output } = ttyStreams();
+    let out = '';
+    output.on('data', chunk => { out += chunk.toString('utf8'); });
+    const ac = new AbortController();
+    let sigints = 0;
+    const onSigint = () => { sigints++; ac.abort('SIGINT'); };
+    process.on('SIGINT', onSigint);
+    try {
+      const io = new Prompter(input, output, true);
+      const pending = io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0, undefined, undefined, ac.signal);
+      for (let i = 0; i < 100 && !out.includes('Choose [1]: '); i++) await sleep(5);
+      assert.equal(input.isRaw, true);
+      input.write('\x03');
+      assert.equal(await pending, null);
+      assert.equal(sigints, 1);
+      assert.equal(input.isRaw, false);
+      assert.equal(input.isPaused(), true);
+      assert.equal(input.listenerCount('data'), 0);
+      assert.ok(out.lastIndexOf('\x1b[?2004l') > out.lastIndexOf('\x1b[?2004h'));
+    } finally {
+      process.off('SIGINT', onSigint);
+    }
+  }
+
+  // Non-TTY open pipe with AbortSignal returns null (never pipedEofValue) and pauses input so the process can exit.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', chunk => { out += chunk.toString('utf8'); });
+    const ac = new AbortController();
+    const io = new Prompter(input, output, true);
+    const pending = io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0, true, undefined, ac.signal);
+    for (let i = 0; i < 100 && !out.includes('Choose [1]: '); i++) await sleep(5);
+    ac.abort('SIGTERM');
+    assert.equal(await pending, null);
+    assert.equal(input.isPaused(), true);
+  }
 });

@@ -55,7 +55,7 @@ export async function askAboutChoice(
     if (!result) return;
     answer = result.text;
     if (result.answered && question.length <= 1024) {
-      const body = answer.replace(/^Asking [^\n]+ \.\.\.\n/, '');
+      const body = answer.replace(/^Asking [^\n]+ \.\.\.\n(?:Checking sources \.\.\.\n)?/, '');
       history.push(`Q: ${question}\nA: ${body.slice(0, 4096)}`);
       if (history.length > 2) history.shift();
     }

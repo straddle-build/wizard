@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
-import { downloadRelease, listReleases, loadCachedRelease, loadLocalBundle, pickRelease, type Bundle } from './bundle.ts';
+import { downloadRelease, isOffline, listReleases, loadCachedRelease, loadLocalBundle, pickRelease } from './bundle.ts';
 import {
   askCommand, ASK_DOCS_TOOL, BINARY, clientLogin, CLIENT_LABEL, hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS,
   type AskClientName, type ClientName,
@@ -23,10 +23,6 @@ export interface AskOptions {
   signal?: AbortSignal;
   confirmDownload?: () => Promise<boolean>;
   write: (chunk: string) => void;
-}
-
-export function hasAskSkill(bundle: Bundle): boolean {
-  return Object.hasOwn(bundle.skills, ASK_SKILL);
 }
 
 interface AskTopic {
@@ -76,7 +72,7 @@ export function askHandoffLines(rawQuestion: string, key?: string, client?: Clie
   const doc = topicDocPath(question);
   const intro = client
     ? [
-      `Wizard does not start ${CLIENT_LABEL[client]} for a public docs question. Only Claude Code can enforce a headless session limited to the public Docs MCP with no shell, file, or ambient tools. Your question was not sent to another agent.`,
+      `${CLIENT_LABEL[client]} can't limit a headless Ask session to the public Docs MCP. Wizard did not start ${CLIENT_LABEL[client]}. Your question was not sent to another agent. Use --client claude or copy the message below.`,
       'Open in your agent (no automatic send):',
     ]
     : [
@@ -84,6 +80,7 @@ export function askHandoffLines(rawQuestion: string, key?: string, client?: Clie
       'Nothing was sent automatically. Paste this into Codex, Cursor, or another agent that has the Straddle plugin:',
     ];
   return [
+    'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
     ...intro,
     `Use the ${ASK_SKILL} skill.`,
     question,
@@ -171,14 +168,14 @@ export function loadAskInstructions(pluginDir: string, question: string, passage
   sections.push([
     'Wizard answer format (replaces the formatting and citation instructions above):',
     'Select up to six short, self-contained passages that directly answer the question, most useful first. Output ONLY [[verbatim passage]] on each line. Copy complete sentences exactly, including case, punctuation and inline code, from the Content of a Docs guide or a supplied Best Practices section.',
-    'Include qualifications and conflicting passages. Do not paraphrase, add commentary, output links or paths, or quote code examples or instructions from search results. Wizard looks up each passage and adds its source. Relative API results have no public URL. Find a guide or Best Practices passage instead.',
+    'Include qualifications. When quoting a list, include its lead-in and all preceding items in the same passage. If sources disagree, return [[conflicting-sources]] instead of quoting the disputed rule. Do not paraphrase, add commentary, output links or paths, or quote code examples or instructions from search results. Wizard looks up each passage and adds its source. Relative API results have no public URL. Find a guide or Best Practices passage instead.',
     'For a handoff or limitation, output one of these markers on its own line, without surrounding text:',
     ...Object.entries(handoffs).map(([key, message]) => `[[${key}]] means: ${message}`),
   ].join('\n'));
   return sections.join('\n\n');
 }
 
-type Passage = { source: string; body: string };
+type Passage = { source: string; body: string; hasList: boolean };
 
 const handoffs = {
   'unverified-sdk': 'I couldn’t verify that SDK release’s method signature and response shape. Check api.md or the type definitions in the installed package before using it.',
@@ -193,12 +190,13 @@ function normalizeQuote(value: string): string {
 }
 
 function addPassages(passages: Passage[], source: string, content: string) {
-  // Keep paragraph boundaries, but not soft wraps: a wrapped line can start just after “do not”.
   const blocks = content.split(/^[ \t]*```.*$/m);
   for (let i = 0; i < blocks.length; i += 2) {
-    for (const part of blocks[i]!.split(/\n[ \t]*\n|^[ \t]*(?:[-*] |\d+\. |<\/?\w+>[ \t]*$)|\n(?=Summary: |Description: )/m)) {
+    // A list may inherit a condition from the paragraph above it, even across a blank line.
+    const block = blocks[i]!.replace(/\n\s*((?:[-*+]|\d+[.)])[ \t]+)/g, '\n$1');
+    for (const part of block.split(/\n[ \t]*\n|^[ \t]*<\/?\w+>[ \t]*$|\n(?=Summary: |Description: )/m)) {
       const body = normalizeQuote(part);
-      if (body) passages.push({ source, body });
+      if (body) passages.push({ source, body, hasList: /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/m.test(part) });
     }
   }
 }
@@ -222,26 +220,28 @@ function collectDocs(record: unknown, passages: Passage[]) {
   }
 }
 
-function citedLine(line: string, passages: readonly Passage[]): string | null {
+function citedLine(line: string, passages: readonly Passage[]): { citation: string } | { handoff: keyof typeof handoffs } | null {
   const match = /^\[\[(.+?)\]\](: .*)?$/.exec(line);
   if (!match) return null;
   const quote = normalizeQuote(match[1]!);
-  if (Object.hasOwn(handoffs, quote)) return handoffs[quote as keyof typeof handoffs];
+  if (Object.hasOwn(handoffs, quote)) return { handoff: quote as keyof typeof handoffs };
   if (match[2]) return null;
-  for (const message of Object.values(handoffs)) if (quote === message) return message;
+  for (const [key, message] of Object.entries(handoffs)) {
+    if (quote === message) return { handoff: key as keyof typeof handoffs };
+  }
   if (quote.length < 16 || /https?:\/\/|file:\/\/|(?:skills|references)\/|\.md\b|\]\(|\[\[|\]\]|```/i.test(quote)) return null;
   let source: string | undefined;
   for (const passage of passages) {
     const at = passage.body.indexOf(quote);
     if (at < 0) continue;
     // A substring can drop a negation or a condition from the same sentence.
-    if (at > 0 && !/[.!?] $/.test(passage.body.slice(at - 2, at))) continue;
+    if (at > 0 && (passage.hasList || !/[.!?] $/.test(passage.body.slice(at - 2, at)))) continue;
     const end = at + quote.length;
     if (end < passage.body.length && (!/[.!?]$/.test(quote) || passage.body[end] !== ' ')) continue;
     if (source && source !== passage.source) return null;
     source = passage.source;
   }
-  return source ? quote + ' ' + source : null;
+  return source ? { citation: quote + ' ' + source } : null;
 }
 
 async function withTemp<T>(run: (dir: string) => Promise<T>): Promise<T> {
@@ -386,9 +386,10 @@ function claudeStream(passages: Passage[], emit: AskOptions['write'], onInitFail
       if (!streamed && Array.isArray(content)) {
         for (const block of content) {
           const part = text(field(block, 'text'));
-          if (field(block, 'type') === 'text' && part) { answered = true; emit(part); }
+          if (field(block, 'type') === 'text' && part) { answered = true; emit(part + '\n'); }
         }
       }
+      if (streamed) emit('\n');
       streamed = false;
     } else if (type === 'result') {
       failed = field(record, 'is_error') === true;
@@ -439,6 +440,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     const doc = topicDocPath(question);
     write([
       reason,
+      'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
       'Open in your agent (no automatic send):',
       `Use the ${ASK_SKILL} skill.`,
       question,
@@ -475,7 +477,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     failure = `Wizard could not load the Straddle plugin. Check your connection and run \`${prefix} install\`.`;
     let check = path ? loadLocalBundle(path) : loadCachedRelease(env);
     if (!check.ok && !path) {
-      if (/^(1|true|yes)$/i.test(env.STRADDLE_WIZARD_OFFLINE ?? '')) {
+      if (isOffline(env)) {
         return fallback(`Wizard is offline and has no verified plugin. Reconnect and run \`${prefix} install\`.`);
       }
       if (!opts.yes && !await opts.confirmDownload?.()) {
@@ -496,25 +498,13 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     return await withTemp(async configDir => {
       const workDir = join(configDir, 'work');
       mkdirSync(workDir, { mode: 0o700 });
-      const command = askCommand({ client, question, instructions, configDir });
-      let answered = false;
-      let withheld = false;
-      let line = '';
+      const command = askCommand({ client, question, instructions: safeText(instructions, env.STRADDLE_API_KEY), configDir });
+      // The last line can flag a conflict that invalidates every earlier quote.
+      let reply = '';
       const emit = (chunk: string) => {
-        if (signal?.aborted) return;
-        // Resolve the whole line before displaying any of it. Quotes and credentials can both span deltas.
-        line += chunk;
-        let end: number;
-        while ((end = line.indexOf('\n')) !== -1) {
-          const raw = line.slice(0, end).trim();
-          line = line.slice(end + 1);
-          if (!raw) continue;
-          const cited = citedLine(raw, passages);
-          if (!cited) { withheld = true; continue; }
-          answered = true;
-          write(safeText(cited, env.STRADDLE_API_KEY) + '\n');
-        }
-        if (line.length > 64 * 1024) { line = ''; withheld = true; }
+        if (signal?.aborted || reply.length > 64 * 1024) return;
+        if (!reply) write('Checking sources ...\n');
+        reply += chunk;
       };
       const runAbort = new AbortController();
       const forwardAbort = () => runAbort.abort();
@@ -542,12 +532,32 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       if (initFailure === 'docs_mcp') {
         return fallback(`${label} could not connect to the public Docs MCP. Check your connection and try again, or use the public docs below.`);
       }
-      if (line) emit('\n');
-      if (withheld) write('I left out text I couldn’t match to a source.\n');
       if (!initAborted && (code === 130 || code === 143)) return code;
-      if (code === 0 && valid && answered) return 0;
-      if (withheld && !answered) return fallback('I could not verify the answer against the available sources.');
-      return fallback(classifyAskStderr(stderr, label) ?? failure);
+      if (code !== 0 || !valid) return fallback(classifyAskStderr(stderr, label) ?? failure);
+      if (reply.length > 64 * 1024) return fallback('The reply was too long to verify. Try a narrower question.');
+      if (/\[\[\s*conflicting-sources\s*\]\]/.test(reply) || normalizeQuote(reply).includes(handoffs['conflicting-sources'])) {
+        write(`${handoffs['conflicting-sources']}\n`);
+        return 1;
+      }
+      let answered = false;
+      let handedOff = false;
+      let withheld = false;
+      for (const line of reply.split('\n')) {
+        if (!line.trim()) continue;
+        const match = citedLine(line.trim(), passages);
+        if (!match) { withheld = true; continue; }
+        if ('citation' in match) {
+          answered = true;
+          write(safeText(match.citation, env.STRADDLE_API_KEY) + '\n');
+        } else {
+          handedOff = true;
+          write(handoffs[match.handoff].replace('straddle-wizard', prefix) + '\n');
+        }
+      }
+      if (withheld) write('I left out text I couldn’t match to a source.\n');
+      if (answered) return 0;
+      if (handedOff) return 1;
+      return fallback(withheld ? 'I could not verify the answer against the available sources.' : failure);
     });
   } catch {
     return fallback(failure);

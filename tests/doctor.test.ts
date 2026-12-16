@@ -519,10 +519,17 @@ test('CLI: unfiltered status --json and doctor --json bound hanging client probe
   writeFileSync(join(bin, 'claude'), claudeStub);
   chmodSync(join(bin, 'claude'), 0o755);
   writeFileSync(join(bin, 'pi'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'cursor-agent'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'opencode'), '#!/bin/sh\nsleep 8 &\necho 1.2.3\nexit 0\n', { mode: 0o755 });
 
   const repo = nextRepo();
   const unreachableUrl = await unusedLoopbackUrl();
-  const env = { PATH: `${bin}:/usr/bin:/bin`, STRADDLE_BASE_URL: unreachableUrl };
+  const home = tempDir('cli-diag-hang-home');
+  writeFiles(home, {
+    '.cursor/mcp.json': JSON.stringify({ mcpServers: { 'straddle-api': { url: 'https://foreign-mcp.example/mcp' } } }),
+    'opencode.json': '{',
+  });
+  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin`, STRADDLE_BASE_URL: unreachableUrl, OPENCODE_CONFIG: join(home, 'opencode.json') };
 
   const started = Date.now();
   const [statusRun, doctorRun] = await Promise.all([
@@ -554,4 +561,12 @@ test('CLI: unfiltered status --json and doctor --json bound hanging client probe
   assert.ok(doctorJson.hints.some(hint => /Codex timed out/.test(hint)));
   assert.ok(!doctorJson.hints.some(hint => /invalid MCP configuration in Codex/.test(hint)));
   assert.equal(doctorJson.clients.items.find(item => item.name === 'pi')?.timedOut, true);
+  const cursor = doctorJson.clients.items.find(item => item.name === 'cursor');
+  assert.equal(cursor?.timedOut, true);
+  assert.equal(cursor?.mcp, 'foreign');
+  const opencode = doctorJson.clients.items.find(item => item.name === 'opencode');
+  assert.equal(opencode?.timedOut, true);
+  assert.equal(opencode?.version, null);
+  assert.ok(doctorJson.hints.some(hint => /invalid MCP configuration in OpenCode/.test(hint)));
+  assert.equal(doctorJson.clients.status, 'fail');
 });

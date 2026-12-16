@@ -634,11 +634,11 @@ async function cursorLoggedIn(probe: ClientProbe): Promise<boolean | null> {
   const structured = await probe(LOGIN_ARGS.cursor);
   if (structured.status === null) return null;
   if (structured.status === 0) return parseCursorLogin(structured.stdout);
-  const fromJson = parseCursorJson(parseJson(structured.stdout));
-  if (fromJson !== null) return fromJson;
+  const parsed = parseJson(structured.stdout);
+  if (parsed && typeof parsed === 'object') return parseCursorJson(parsed) === false ? false : null;
+  if (!/(?:unknown|unrecognized|unsupported|invalid) (?:option|flag|argument)[^\n]*--format/i.test(structured.stderr + '\n' + structured.stdout)) return null;
   const plain = await probe(['status']);
-  if (plain.status === null) return null;
-  return parseCursorLogin(plain.stdout);
+  return plain.status === 0 ? parseCursorLogin(plain.stdout) : null;
 }
 
 async function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: Bundle | null, probe: ClientProbe): Promise<ClientState> {
@@ -920,6 +920,9 @@ export function updatePlan(state: ClientState, bundle: Bundle, env?: NodeJS.Proc
   const install = installPlan(state, bundle, env);
   if (install.kind !== 'commands' || state.name === 'antigravity') return install;
   if (state.name === 'codex') return { ...install, note: `Adding the plugin again copies the verified ${bundle.path} into Codex's plugin cache. ${install.note}` };
+  if (state.marketplace.state === 'unverified' || (state.marketplace.state === 'present' && !state.marketplacePath)) {
+    return { kind: 'manual', steps: ['Wizard couldn’t verify the Claude Code marketplace. The installed plugin is unchanged. Check `claude plugin marketplace list --json` before updating.'] };
+  }
   return {
     kind: 'commands',
     commands: [{ bin: 'claude', args: ['plugin', 'uninstall', PLUGIN_ID], already: /not_installed|not found in installed plugins/ }, ...install.commands],
@@ -1465,7 +1468,7 @@ export function launchCommand(req: LaunchRequest): Command {
   return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
 }
 
-const OPENCODE_PREAMBLE_LINE = /^\[[A-Za-z0-9_.:/@-]+\](?:\s|$)/;
+const OPENCODE_PREAMBLE_LINE = /^\[opencode-exe-dev\]\s+(?:configured|local)$/;
 
 export type OpenCodeSessionSnapshot =
   | { available: true; ids: ReadonlySet<string> }
@@ -1559,7 +1562,6 @@ export const CLAUDE_ASK_REQUIRED_FLAGS = [
   '--settings',
   '--output-format',
   '--include-partial-messages',
-  '--append-system-prompt',
 ] as const;
 
 const CLAUDE_ASK_DENY = [
