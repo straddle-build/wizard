@@ -6,7 +6,7 @@ import type {
 } from './companion-view.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, wrap } from './tui.ts';
-import { runTui } from './tui-app.ts';
+import { heldReturnBase, isEnter } from './tui-app.ts';
 import { Prompter } from './ui.ts';
 
 const title = 'Straddle Wizard · Companion';
@@ -18,7 +18,7 @@ const side = { ...base, bg: '#102036' } as const;
 const highlight = { ...accent, bg: '#164353' } as const;
 const clean = (value: string) => sanitize(value).replaceAll('\n', ' ');
 const tooSmall = ({ columns, rows }: Rect) => columns < 40 || rows < 12;
-const fresh = (key: Key) => key.event === 'press' && key.alone && !key.ctrl && !key.alt && !key.shift;
+const fresh = (key: Key) => key.event === 'press' && !key.ctrl && !key.alt && !key.shift;
 
 function display({ input = process.stdin, output = process.stdout, plain, noColor }: CompanionUiOptions) {
   if (new Prompter(input, output, plain).display !== 'tui') return;
@@ -69,14 +69,21 @@ export async function runCompanionDisclosure(
   }
 
   const { runApp, paint, text, align, inset, wrap, ScrollArea } = await import('tui');
-  let answer: 'allow' | 'decline' = 'decline';
+  let answer: 'allow' | 'decline' | undefined;
+  let heldReturn: string | undefined;
   let choice = 0;
   let more = false;
-  let chosen = false;
   let scroll: (key: Key) => boolean;
-  const app = runTui(runApp, {
-    ...terminal,
+  const app = runApp({
+    ...terminal, heldKeys: true,
     view(frame) {
+      if (heldReturn) {
+        if (frame.held(heldReturn)) frame.animate();
+        else {
+          heldReturn = undefined;
+          queueMicrotask(() => app.stop());
+        }
+      }
       paint(frame, frame.rect, base);
       if (tooSmall(frame.rect)) return text(frame, 0, 0, 'Resize to 40×12', accent, frame.rect);
       const area = align(inset(frame.rect, [0, 2]), { width: 74, height: 16, vertical: 'center', horizontal: 'center' });
@@ -95,24 +102,22 @@ export async function runCompanionDisclosure(
       text(frame, area.x, row + 1, 'Press 1 or 2, or use ↑↓ and Enter', muted, area);
     },
     keys(key, frame) {
-      if (key.ctrl && key.base === 'c' || key.name === 'escape') app.stop();
-      else if (chosen || tooSmall(frame.rect) || !fresh(key)) return true;
+      if (answer) return true;
+      if (key.ctrl && key.base === 'c' || key.name === 'escape') answer = 'decline';
+      else if (tooSmall(frame.rect) || !fresh(key)) return true;
       else if (more || key.name === 'pageup' || key.name === 'home') scroll(key);
       else if (key.name === 'up' || key.name === 'left') choice = 1;
       else if (key.name === 'down' || key.name === 'right') choice = 2;
-      else if (key.text === '1' || key.text === '2' || (key.name === 'enter' && choice)) {
-        const picked = (key.name === 'enter' ? choice : Number(key.text)) === 1 ? 'allow' : 'decline';
-        chosen = true;
-        app.afterReturn(() => {
-          answer = picked;
-          app.stop();
-        });
-      }
+      else if (isEnter(key) && choice) {
+        answer = choice === 1 ? 'allow' : 'decline';
+        heldReturn = heldReturnBase(key);
+      } else if (key.name === 'char' && (key.text === '1' || key.text === '2')) answer = key.text === '1' ? 'allow' : 'decline';
+      if (answer && !heldReturn) app.stop();
       return true;
     },
   });
   await app.done();
-  return answer;
+  return answer ?? 'decline';
 }
 
 class Workbench {
@@ -301,12 +306,12 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     rendered = option && { revision, optionId: option.id };
   }
 
-  const app = runTui(runApp, {
-    ...terminal, view,
+  const app = runApp({
+    ...terminal, view, heldKeys: true,
     keys(key, frame) {
       receive();
       if (key.ctrl && key.base === 'c') app.stop();
-      else if (fresh(key) && key.text === 'q') {
+      else if (fresh(key) && key.name === 'char' && key.text === 'q') {
         if (model.snapshot.connection === 'connected') {
           host.disconnect();
           receive();
@@ -326,11 +331,11 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
         tab();
       } else if (scroll?.(key)) return true;
       else if (!fresh(key)) return true;
-      else if (key.name === 'enter' && rendered) {
+      else if (isEnter(key) && rendered) {
         model.select(host, rendered.revision, rendered.optionId);
         receive();
-      } else if (key.text === 'r') update(host.refresh());
-      else if (key.text === 'c' && frame.rect.columns >= 144) compare = !compare;
+      } else if (key.name === 'char' && key.text === 'r') update(host.refresh());
+      else if (key.name === 'char' && key.text === 'c' && frame.rect.columns >= 144) compare = !compare;
       return true;
     },
     onSignal: () => host.disconnect(),

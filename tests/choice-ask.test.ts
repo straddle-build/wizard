@@ -144,7 +144,7 @@ function streams(t: TestContext) {
   });
   const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 36 });
   const env = process.env;
-  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
   t.after(() => { process.env = env; });
   let text = '';
   output.on('data', chunk => { text += chunk; });

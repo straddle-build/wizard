@@ -29,7 +29,7 @@ async function terminal(t: TestContext, view: View) {
   let bytes = '';
   output.on('data', chunk => { bytes += chunk; });
   const env = process.env;
-  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
   const terminal = new Terminal(input, output);
   t.after(() => { terminal.release(); process.env = env; });
   const actions: Action[] = [];
@@ -133,37 +133,39 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });
 
-test('holding Return in Ghostty cannot approve the next screen before keyup', rich, async t => {
-  const { input, output, terminal: ui, actions, screen } = await terminal(t, {
-    kind: 'menu', title: 'Continue?', items: [{ label: 'Back' }, { label: 'Continue' }],
+for (const [locks, mod, press] of [['Num Lock', 129, '\x1b[13;129u'], ['no locks', 1, '\x1b[13u']] as const) {
+  test(`a held Ghostty Return with ${locks} opens Build without answering its prompt`, rich, async t => {
+    const { app, input, output, terminal: ui, actions, screen } = await homeTerminal(t);
+    process.env.TERM = 'xterm-ghostty';
+    input.write(`\x1b[1;${mod}:1B\x1b[1;${mod}:3B${press}`);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+    ui.show({
+      kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
+    }, action => actions.push(action));
+    while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+    input.write(`\x1b[13;${mod}:2u`);
+    for (let i = 0; i < 12; i++) input.write(press);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+    input.write(`\x1b[13;${mod}:3u`);
+    app.redraw();
+    app.settle();
+    input.write(press);
+    assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
   });
-  input.write('\x1b[1;129:1B');
-  input.write('\x1b[1;129:3B');
-  input.write('\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-  ui.show({
-    kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
-  }, action => actions.push(action));
-  while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
-  input.write('\x1b[13;129u');
-  input.write('\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-  input.write('\x1b[13;129:3u\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
-});
+}
 
 test('only a fresh Enter on the new screen can approve the next action', rich, async t => {
   const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
     kind: 'menu', title: 'Continue?', items: [{ label: 'Continue' }],
   });
   input.write('\x1b[13;1:2u');
-  input.write('\r\r');
+  input.write('\n');
   input.write('\x1b[20');
   input.write('0~\r\r\x1b[20');
   input.write('1~');
   app.press('shift+enter');
   assert.equal(actions.length, 0);
-  input.write('\r');
+  input.write('\r\r');
   input.write('\x1b[13;129u');
   input.write('\r');
   ui.show({
@@ -185,6 +187,13 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   assert.equal(output.listenerCount('resize'), 0);
   assert.equal(input.isRaw, false);
   assert.equal(input.isPaused(), true);
+});
+
+test('a masked key typed with Return goes to review once without echoing the value', rich, async t => {
+  const { input, actions, written } = await terminal(t, { kind: 'secret', title: 'Sandbox key' });
+  input.write('fixture\x1b[13;65u\x1b[13;65:2u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'fixture' }]);
+  assert.doesNotMatch(written(), /fixture/);
 });
 
 test('only a fresh Enter reviews a masked key, preserving pasted bytes that look like Enter', rich, async t => {
@@ -229,6 +238,33 @@ test('a masked Sandbox paste never becomes a search and Ctrl+C returns the termi
   assert.deepEqual(actions, []);
 });
 
+test('Return on the masked key row asks for a key, then reviews a typed one without echoing it', rich, async t => {
+  const { input, actions, screen, written } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', keyIndex: 0, items: [
+      { label: 'Enter a key', hint: 'Check before saving.' },
+      { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  });
+  input.write('\x1b[13;129u\x1b[13;129:3u');
+  assert.deepEqual(actions, []);
+  assert.match(screen(), /Enter a key to continue/);
+  input.write('fixture\x1b[13;129u\x1b[13;129:3u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'fixture' }]);
+  assert.doesNotMatch(written(), /fixture/);
+});
+
+test('Return on the draft rail jumps to the highlighted field', rich, async t => {
+  const draft = new IntegrationDraft({ sdk: 'Python' });
+  const { input, actions, screen } = await terminal(t, {
+    kind: 'edit', field: 2, editable: true, summary: draft.summary(),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+  });
+  input.write('\t');
+  assert.match(screen(), /Enter Edit/);
+  input.write('\x1b[B\r');
+  assert.deepEqual(actions, [{ kind: 'jump', index: 3 }]);
+});
+
 async function homeTerminal(t: TestContext) {
   let home!: View;
   await runHome({
@@ -239,6 +275,51 @@ async function homeTerminal(t: TestContext) {
   });
   return terminal(t, home);
 }
+
+const numLockTap = '\x1b[13;129u\x1b[13;129:3u';
+
+test('Home submits the whole question when typing and Return arrive together', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  assert.match(screen(), /> Try/);
+  input.write(`what are charges?${numLockTap}`);
+  assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
+});
+
+test('Home opens the highlighted task when Down and Return arrive together', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  assert.match(screen(), /> Try/);
+  input.write(`\x1b[B${numLockTap}`);
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
+const ghosttyQuestion = 'what are charge\x1b[I\x1b[115;129;115u\x1b[115;129:3u\x1b[57441;130u\x1b[47;130;63u' +
+  `\x1b[57441;129:3u\x1b[47;129:3u${numLockTap}\x1b[8;24;80t`;
+
+for (const [description, bytes, expected] of [
+  ['a question', ghosttyQuestion, { kind: 'input', value: 'what are charges?' }],
+  ['a task', '\x1b[1;193:1B\x1b[1;193:3B\x1b[13;193u\x1b[13;193:3u', { kind: 'choose', index: 1 }],
+] as const) {
+  test(`Ghostty submits ${description} once regardless of where the reports split`, rich, async t => {
+    const release = bytes.lastIndexOf('\x1b[', bytes.indexOf('\x1b[13;') - 1);
+    for (const chunks of [[bytes], [...bytes], [bytes.slice(0, release), bytes.slice(release)]]) {
+      const { input, actions, terminal, screen } = await homeTerminal(t);
+      assert.match(screen(), /> Try/);
+      for (const chunk of chunks) input.write(chunk);
+      assert.deepEqual(actions, [expected]);
+      terminal.release();
+    }
+  });
+}
+
+test('Home accepts a plain Return after text and a lock-free Kitty Return after navigation', rich, async t => {
+  const question = await homeTerminal(t);
+  question.input.write('What is ACH?\r');
+  assert.deepEqual(question.actions, [{ kind: 'input', value: 'What is ACH?' }]);
+  question.terminal.release();
+  const task = await homeTerminal(t);
+  task.input.write('\x1b[B\x1b[13u\x1b[13;1:2u');
+  assert.deepEqual(task.actions, [{ kind: 'choose', index: 1 }]);
+});
 
 test('a split Return release lets the next Ghostty tap open the focused task', rich, async t => {
   const { input, actions, screen } = await homeTerminal(t);
@@ -309,7 +390,7 @@ test('a draft survives task browsing and resize and Enter always asks from the f
   assert.match(screen(), /> Build an integration/);
   app.press('up');
   input.write('\x1b[200~add webhooks\rnow\x1b[201~');
-  input.write('\r\r');
+  input.write('\n');
   input.write('\x1b[13;1:2u');
   assert.deepEqual(actions, []);
   resize(80, 24);
