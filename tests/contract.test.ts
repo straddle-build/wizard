@@ -65,7 +65,9 @@ function approvedPlan(repo: string, file: string, template: string, approvalLine
 
 const PROGRAM: SkillName[] = ['straddle-setup', 'straddle-plan', 'straddle-migrate', 'straddle-integrate', 'straddle-test', 'straddle-go-live'];
 
-test('state files written from the skills\' own templates carry the program through to the end, and only each step\'s finished status finishes it', () => {
+test('state files written from the skills\' own templates carry the program through to the end, and only each step\'s finished status finishes it', {
+  skip: process.platform === 'win32' && 'uses POSIX /bin/sh approval-hash command',
+}, () => {
   const repo = nextRepo();
 
   // Plans, approved in the format the approving step tells the agent to write: Integrate step 1's Recorded approval for
@@ -99,7 +101,9 @@ test('state files written from the skills\' own templates carry the program thro
   assert.equal(nextStep(items), null, items.map((p) => `${p.skill}: ${p.record?.detail}`).join('\n'));
 });
 
-test('the approval hash command in Integrate step 1 and the Wizard agree on plans with or without a final newline and with Windows line endings', () => {
+test('the approval hash command in Integrate step 1 and the Wizard agree on plans with or without a final newline and with Windows line endings', {
+  skip: process.platform === 'win32' && 'uses POSIX /bin/sh approval-hash command',
+}, () => {
   const repo = tempDir('hash');
   const plan = '# Straddle integration plan\n\n- Plan state: Approved\n- Approval: 2026-09-30, "yes", recorded by straddle-plan, sha256 x\n\n## File changes\n| a | b |\n';
   for (const variant of [plan, plan.trimEnd(), plan.replaceAll('\n', '\r\n')]) {
