@@ -46,15 +46,16 @@ function homeGuard(allowedBin: string) {
     Socket.prototype.connect = () => forbidden('network');
     const origSpawn = childProcess.ChildProcess.prototype.spawn;
     childProcess.ChildProcess.prototype.spawn = function (options) {
-      const file = resolve(String(options?.file ?? ''));
-      const args = Array.isArray(options?.args) ? options.args.slice(1).join(' ') : '';
+      const shim = process.platform === 'win32' && options.file === process.execPath;
+      const file = resolve(String(shim ? options.args[1] : options.file));
+      const args = options.args.slice(shim ? 2 : 1).join(' ');
       const cwd = resolve(String(options?.cwd ?? project));
       const envPairs = Array.isArray(options?.envPairs) ? options.envPairs : [];
       if (dirname(file) !== allowedBin) forbidden('spawn ' + file);
       if (!allowedArgs.has(args)) forbidden('spawn args ' + args);
       if (cwd === project || cwd.startsWith(project + sep)) forbidden('spawn cwd ' + cwd);
       if (envPairs.some(pair => /^STRADDLE_API_KEY=/i.test(pair))) forbidden('spawn STRADDLE_API_KEY');
-      console.error('HOME_PROBE:' + basename(file) + ':' + args);
+      console.error('HOME_PROBE:' + basename(file, '.cjs') + ':' + args);
       return origSpawn.call(this, options);
     };
     childProcess.spawnSync = () => forbidden('spawnSync');
@@ -76,7 +77,7 @@ function homeGuard(allowedBin: string) {
 }
 
 function writeFakeAgent(bin: string, name: 'claude' | 'codex' | 'cursor-agent', opts: {
-  loggedIn?: boolean; delayMs?: number; pidFile?: string; logFile?: string; extra?: string;
+  loggedIn?: boolean; delayMs?: number; pidFile?: string; extra?: string;
 } = {}) {
   const loggedIn = opts.loggedIn ?? true;
   const delayMs = opts.delayMs ?? 0;
@@ -91,9 +92,10 @@ function writeFakeAgent(bin: string, name: 'claude' | 'codex' | 'cursor-agent', 
     : name === 'codex'
       ? `process.argv[2] === 'login' && process.argv[3] === 'status'`
       : `process.argv[2] === 'status'`;
-  writeFileSync(join(bin, name), `#!${process.execPath}
+  const windows = process.platform === 'win32';
+  if (windows) writeFileSync(join(bin, `${name}.cmd`), `node "%~dp0${name}.cjs" %*`);
+  writeFileSync(join(bin, windows ? `${name}.cjs` : name), `#!${process.execPath}
 const fs = require('node:fs');
-${opts.logFile ? `fs.appendFileSync(${JSON.stringify(opts.logFile)}, JSON.stringify({ name: ${JSON.stringify(name)}, args: process.argv.slice(2), cwd: process.cwd(), hasKey: Boolean(process.env.STRADDLE_API_KEY) }) + '\\n');` : ''}
 if (process.argv[2] === '--version') { console.log(${JSON.stringify(version)}); process.exit(0); }
 if (${isLogin}) {
   ${opts.pidFile ? `fs.writeFileSync(${JSON.stringify(opts.pidFile + '.tmp')}, String(process.pid)); fs.renameSync(${JSON.stringify(opts.pidFile + '.tmp')}, ${JSON.stringify(opts.pidFile)});` : ''}
@@ -106,7 +108,7 @@ ${opts.extra ?? 'process.exit(1);'}
 `, { mode: 0o755 });
 }
 
-async function interactive(cwd: string, args: string[], steps: [RegExp, string | (() => string)][], options: {
+async function interactive(cwd: string, args: string[], steps: [RegExp, string | (() => string | Promise<string>)][], options: {
   columns?: number; isolated?: boolean | string; env?: NodeJS.ProcessEnv; exitCode?: number; homeDir?: string;
 } = {}) {
   const homeDir = options.homeDir ?? mkdtempSync(join(tmpdir(), 'wizard-home-cfg-'));
@@ -132,8 +134,9 @@ async function interactive(cwd: string, args: string[], steps: [RegExp, string |
     current += chunk;
     if (steps[0]?.[0].test(stripAnsi(current))) {
       const input = steps.shift()![1];
-      child.stdin.write(typeof input === 'string' ? input : input());
       current = '';
+      if (typeof input === 'string') child.stdin.write(input);
+      else void Promise.resolve(input()).then(value => child.stdin.write(value));
     }
   });
   try {
@@ -155,10 +158,10 @@ test('opening Home allows only neutral version and sign-in probes and never read
   for (const args of [[], ['--plain'], ['--preview']]) {
     const waitResolved = richHome && !args.length;
     const text = await interactive(cwd, args, [
-      [/No account access[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
+      [/No account needed[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
       [waitResolved ? /Agent: Claude Code/ : /webhook/i, '\x1b'],
       [/(?:Try "How|0 Exit:)/, '\x1b'],
-    ], { isolated: bin, env: { PATH: bin, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
+    ], { isolated: bin, env: { PATH: bin, TMPDIR: cwd, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
     assert.match(text, /No project selected/);
     assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
     assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
@@ -567,7 +570,7 @@ test('only a selected project shows progress, including finished and unreadable 
       'Select project', 'Choose another directory', { type: project }, 'Inspect',
       ...(state === 'invalid' ? [] : [state === 'ready' ? 'Continue' : 'Finished']), 'Switch', 'Clear', 'Exit',
     ]);
-    assert.match(screens[0]!, /No project selected[\s\S]*No account access/);
+    assert.match(screens[0]!, /No project selected[\s\S]*No account needed/);
     assert.ok(screens[4]!.includes(basename(project)));
     assert.match(screens[4]!, state === 'invalid' ? /receipt.*unreadable/i : state === 'ready' ? /Setup ▶/ : /Setup ✓/);
     assert.match(screens.at(-1)!, /No project selected/);
@@ -635,6 +638,43 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
 let richHome = Number.parseInt(process.versions.node) >= 24;
 try { import.meta.resolve('tui'); } catch { richHome = false; }
 
+test('numbered Home offers the idle picker once and refreshes the agent without another keystroke', async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'claude');
+  writeFakeAgent(bin, 'codex');
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  await interactive(cwd, ['--plain'], [
+    [/Choose your coding agent[\s\S]*2\) Codex[\s\S]*Choose \[1\]/, '2'], [/2/, '\r'],
+    [/Agent: Codex[\s\S]*0 Exit:/, '\x1b'],
+  ], { homeDir, env });
+  assert.equal(loadAgentPreference(env), 'codex');
+  const again = await interactive(cwd, ['--plain'], [[/Agent: Codex\s+Type a question/, '\x1b']], { homeDir, env });
+  assert.doesNotMatch(again, /Choose your coding agent/);
+});
+
+test('a Home pick supersedes the launcher for project tasks even when the preference cannot be saved', async t => {
+  const cwd = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'claude');
+  writeFakeAgent(bin, 'codex');
+  for (const writable of [true, false]) {
+    const config = writable ? directory(t) : join(bin, process.platform === 'win32' ? 'codex.cjs' : 'codex');
+    const env = { PATH: bin, HOME: directory(t), XDG_CONFIG_HOME: config, APPDATA: config, CLAUDE_CODE_SESSION_ID: 'session' };
+    const result = await visit(cwd, [
+      'Change agent', 'Codex', ...(writable ? [] : ['Back']),
+      'Build', 'Plan', 'Inspect', 'Build', 'Implement', 'Build', 'Test', 'Manage', 'Review payment', { type: '' },
+      { type: 'What are holds?' }, { type: '' }, 'Exit',
+    ], 0, env);
+    assert.deepEqual(result.commands, [
+      ['plan', '--client', 'codex'], ['integrate', '--client', 'codex'], ['test', '--client', 'codex'],
+      ['review', '--base', 'HEAD^', '--client', 'codex'],
+    ]);
+    assert.deepEqual(result.questions, ['codex: What are holds?']);
+  }
+});
+
 test('Home shows one-time picker when both Codex and Claude Code are ready, saves the pick, and skips the picker on second launch', { skip: !richHome }, async t => {
   const cwd = directory(t);
   const homeDir = directory(t);
@@ -694,16 +734,17 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   const output = await interactive(cwd, [], [
     [/Checking agents…[\s\S]*Ctrl\+K/, 'How do holds work?'],
     [/How do holds work\?/, '\x1b[B\x1b[B\x1b[B\r'],
-    [/Investigate payments/, '\x1b'],
+    [/Investigate payments/, async () => {
+      while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
+      return '\x1b';
+    }],
     [/How do holds work\?/, '\x1b'],
     [/Try "How/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
   assert.match(output, /Investigate payments/);
-  if (existsSync(pidFile)) {
-    const pid = Number(readFileSync(pidFile, 'utf8'));
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
-  }
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
 
 test('Change agent on Home keeps an existing draft and updates the saved preference in both TUI and numbered modes', async t => {
@@ -776,11 +817,11 @@ test('Home sends questions straight to the saved Codex agent with Codex permissi
 
   const output = await interactive(cwd, [], [
     [/Agent: Codex/, 'How do payment holds work?\r'],
-    [/Codex answered payment holds\./, '\r'],
+    [/Codex answered payment holds\.[\s\S]*Esc Return/, '\r'],
     [/Agent: Codex/, '\x1b[B'.repeat(7) + '\r'],
     [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
     [/Agent: Claude Code/, 'How do payment holds work?\r'],
-    [/Claude answered payment holds\./, '\r'],
+    [/Claude answered payment holds\.[\s\S]*Esc Return/, '\r'],
     [/Agent: Claude Code/, '\x1b'],
   ], { homeDir, env });
   const matchesWrapped = (text: string, phrase: string) =>
@@ -808,6 +849,27 @@ test('detection finishing after submitting a question still asks the resolved ag
   assert.match(output, /Codex answered payment holds\./);
   assert.ok(output.includes(askPermissionNotice('codex')));
   assert.doesNotMatch(output, /Choose your coding agent/);
+});
+
+test('Home keeps the draft after a live Ask refusal and waits for consent before switching', async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  const bundle = join(bin, 'plugin');
+  writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
+  writeAskReadyAgents(bin);
+  writeFakeAgent(bin, 'codex', { extra: `console.log('--json');` });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config'), STRADDLE_WIZARD_BUNDLE: bundle };
+  saveAgentPreference(env, 'codex');
+  const output = await interactive(cwd, ['--plain'], [
+    [/0 Exit:/, 'How do holds work?'], [/holds work\?/, '\r'],
+    [/required headless Ask read-only flags[\s\S]*Claude Code[\s\S]*Choose \[1\]/, '\x1b'],
+    [/0 Exit:[\s\S]*How do holds work\?/, '\r'],
+    [/Choose an agent for Ask[\s\S]*Choose \[1\]/, '\r'],
+    [/Claude answered payment holds[\s\S]*> /, '\r'], [/0 Exit:/, '\x1b'],
+  ], { homeDir, env });
+  assert.equal(output.match(/Claude answered payment holds/g)?.length, 1);
+  assert.equal(loadAgentPreference(env), 'codex');
 });
 
 test('a signed-out saved agent names the blocker, offers a supported choice, and preserves the draft', async t => {
@@ -891,7 +953,7 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
     [/Agent: Codex[\s\S]*How do holds work\?/, '\x1b[B'.repeat(7) + '\r'],
     [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
     [/Agent: Claude Code[\s\S]*How do holds work\?/, '\r'],
-    [/Fresh Claude answer\./, '\r'],
+    [/Fresh Claude answer\.[\s\S]*Esc Return/, '\r'],
     [/Agent: Claude Code/, '\x1b'],
   ], { homeDir, env });
   assert.doesNotMatch(output, /Partial Codex answer/);

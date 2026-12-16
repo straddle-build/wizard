@@ -289,6 +289,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
       await show({ kind: 'info', title: 'Ask about public docs', lines: answer.text.split('\n') });
       return question;
     }
+    client = answer.switchedTo ?? client;
     history = `${history}\nQuestion: ${question}\nAnswer: ${stripAskPreamble(answer.text)}`.slice(-8192);
     question = await input(show, 'Ask a follow-up or press Enter to return', answer.text.split('\n')) ?? '';
   }
@@ -377,7 +378,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   let saved: ClientName | null = loadAgentPreference(opts.env);
   let readiness: readonly AgentReadiness[] | null = null;
   let detection: Promise<readonly AgentReadiness[]> = Promise.resolve([]);
-  let onHome = false;
+  let refreshAgent: (() => void) | undefined;
+  let pickedOnHome = false;
+  let sessionOnly = false;
   let interacted = false;
   let pickerDismissed = false;
   const home = { draft: '', placeholder: 'Try "How do payment holds work?"', agent: '', suggest: (draft: string) => suggest(catalog, draft) };
@@ -401,8 +404,8 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       .then(result => {
         if (current.signal.aborted) return result;
         readiness = result;
-        if (onHome) {
-          opts.update?.({ items: buildItems() });
+        if (refreshAgent) {
+          refreshAgent();
           const resolved = resolveHome();
           if (!interacted && !pickerDismissed && resolved.kind === 'choose' && !resolved.blocked) {
             opts.promptIfIdle?.({ kind: 'agent' });
@@ -414,10 +417,13 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   const remember = async (name: ClientName) => {
     launcher = null;
     saved = name;
+    pickedOnHome = true;
     pickerDismissed = true;
     try {
       saveAgentPreference(opts.env, name);
+      sessionOnly = false;
     } catch (error) {
+      sessionOnly = true;
       await show({ kind: 'info', title: 'Agent selected for this session', lines: [error instanceof Error ? error.message : String(error)] });
     }
   };
@@ -475,12 +481,19 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   for (; ;) {
     const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
     const items = buildItems();
-    onHome = true;
+    refreshAgent = () => {
+      // Only the agent row changes. Keep task numbers stable even if a receipt appears.
+      const display = agentDisplay(resolveHome(), saved);
+      if (display.badge === home.agent) return;
+      home.agent = display.badge;
+      items[items.findIndex(item => item.value === 'agent')] = display.item;
+      opts.update?.({ items });
+    };
     const action = await show({
       kind: 'home', title: 'Straddle Wizard', home, items,
-      project: project ? clean(basename(project) || project) : 'No project selected', lines: ['No account access', home.placeholder]
+      project: project ? clean(basename(project) || project) : 'No project selected', lines: ['No account needed', home.placeholder]
     });
-    onHome = false;
+    refreshAgent = undefined;
     if (action.kind === 'agent') {
       await pickHomeAgent('auto');
       continue;
@@ -571,10 +584,27 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     // A project task runs in its directory, as the direct command would, so a monorepo root still asks which app.
     const scoped = command.flags.includes('--dir');
     if (scoped && !(project ??= await selectProject(show, cwd))) continue;
+    if (pickedOnHome && saved && scoped && command.flags.includes('--client')) {
+      // A child still inherits the original launcher. Forward the developer's newer choice.
+      if (id === 'review' && !supportsTask(saved, 'review')) {
+        if (!readiness) await detection;
+        const resolved = resolveAgent({ task: 'review', launcher: null, saved, readiness });
+        if (resolved.kind !== 'choose' || !resolved.blocked) {
+          await show({ kind: 'info', title: 'Payment review', lines: [`${CLIENT_LABEL[saved]} can't run payment review. Sign in to Claude Code or Codex.`] });
+          continue;
+        }
+        const client = await choose(show, 'Which agent should run the read-only payment review?',
+          resolved.options.map(value => ({ value, label: CLIENT_LABEL[value] })), [resolved.blocked.reason]);
+        if (!client) continue;
+        args.push('--client', client);
+      } else {
+        args.push('--client', saved);
+      }
+    }
     abort.current.abort();
     await run(args, scoped ? project : undefined);
     home.draft = '';
-    saved = loadAgentPreference(opts.env);
+    if (!sessionOnly) saved = loadAgentPreference(opts.env);
     startDetection();
   }
 }

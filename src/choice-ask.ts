@@ -3,14 +3,14 @@ import {
   type AgentResolution, type Blocked,
 } from './agent-choice.ts';
 import { askDocLinks, askHandoffLines, askPermissionNotice, runAsk, type AskOptions } from './ask.ts';
-import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS } from './clients.ts';
+import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, type AskClientName } from './clients.ts';
 import { labels, names, type Field } from './integration-draft.ts';
 import type { JourneyOptions } from './journey.ts';
 import { CHOICE_VALUES, type Choices } from './receipt.ts';
 export const ASKABLE_CHOICE_FIELDS = ['products', 'integrationType', 'sdk', 'notificationPath'] as const;
 type ChoiceField = typeof ASKABLE_CHOICE_FIELDS[number];
 export type InlineOptions = Pick<JourneyOptions, 'env' | 'bundlePath' | 'client'>;
-export const ASK_NOTICE = 'Public docs. Your question goes to your chosen agent. No project or account access.';
+export const ASK_NOTICE = `Public docs. Your question goes to your chosen agent. ${askPermissionNotice('codex')}`;
 
 export function askableChoice(field: Field): field is ChoiceField {
   return ASKABLE_CHOICE_FIELDS.some(choice => choice === field);
@@ -56,11 +56,18 @@ export function inlineNoAgentMessage(question: string, opts: InlineOptions, bloc
 export async function inlineAnswer(
   question: string, { env, bundlePath, client }: InlineOptions, signal: AbortSignal,
   confirmDownload: NonNullable<AskOptions['confirmDownload']>, update?: (text: string) => void,
-) {
+  chooseAlternative?: AskOptions['chooseAlternative'],
+): Promise<{ text: string; answered: boolean; switchedTo?: AskClientName } | null> {
   const limit = 64 * 1024;
   let text = '';
+  let switchedTo: AskClientName | undefined;
   const code = await runAsk({
     question, env, bundlePath, client, signal, confirmDownload,
+    chooseAlternative: chooseAlternative && (async (reason, alternative) => {
+      const accepted = await chooseAlternative(reason, alternative);
+      if (accepted) switchedTo = alternative;
+      return accepted;
+    }),
     write(chunk) {
       if (signal.aborted || text.length > limit) return;
       text += chunk;
@@ -69,7 +76,7 @@ export async function inlineAnswer(
     },
   });
   if (code === 130 || code === 143) return null;
-  return { text: text.trimEnd(), answered: code === 0 };
+  return { text: text.trimEnd(), answered: code === 0, switchedTo };
 }
 
 export async function askAboutChoice(

@@ -2,8 +2,8 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join, posix, win32 } from 'node:path';
+import { homedir, userInfo } from 'node:os';
+import { dirname, join, parse, posix, win32 } from 'node:path';
 import {
   CLIENT_LABEL, CLIENT_NAMES, HEADLESS_ASK_CLIENTS, REVIEW_CLIENTS, isClientName, isReviewClientName, probeBasicAgent,
   type ClientName,
@@ -146,7 +146,8 @@ export async function detectAgentReadiness(
       reason: 'Detection cancelled',
     }));
   }
-  const neutralDir = tmpdir();
+  // TMPDIR and the shell's working directory can both point inside the project.
+  const neutralDir = parse(process.execPath).root;
   const safe = safeSubprocessEnv(env, { cwd: neutralDir, platform });
   for (const key of Object.keys(safe)) {
     if (/^STRADDLE_|^(?:PWD|INIT_CWD|OLDPWD)$/i.test(key)) delete safe[key];
@@ -172,7 +173,8 @@ function isAbsoluteForPlatform(platform: NodeJS.Platform, value: string): boolea
 }
 
 export function agentPreferencePath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string {
-  const home = (platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+  const configured = (platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+  const home = isAbsoluteForPlatform(platform, configured) ? configured : userInfo().homedir;
   if (platform === 'win32') {
     const appData = env.APPDATA && isAbsoluteForPlatform(platform, env.APPDATA)
       ? env.APPDATA

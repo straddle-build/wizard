@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { downloadRelease, isOffline, listReleases, loadCachedRelease, loadLocalBundle, pickRelease } from './bundle.ts';
 import {
-  ASK_DOCS_TOOL, ASK_HELP_ARGS, askCommand, BINARY, clientLogin, CLIENT_LABEL, codexAskMcp,
+  ASK_DOCS_TOOL, ASK_HELP_ARGS, askCommand, BINARY, clientLogin, CLIENT_LABEL, CODEX_ASK_PERMISSIONS, codexAskMcp,
   hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, LOGIN_COMMAND,
   type AskClientName, type ClientName,
 } from './clients.ts';
@@ -23,6 +23,7 @@ export interface AskOptions {
   yes?: boolean;
   signal?: AbortSignal;
   confirmDownload?: () => Promise<boolean>;
+  chooseAlternative?: (reason: string, alternative: AskClientName) => Promise<boolean | null>;
   write: (chunk: string) => void;
 }
 
@@ -66,7 +67,7 @@ function safeText(raw: string, key: string | undefined): string {
 
 const ASK_PERMISSION_NOTICE: Record<AskClientName, string> = {
   claude: 'Claude Code runs in a restricted Docs-only session with no shell, file, or Straddle account access.',
-  codex: 'Codex runs in a read-only sandbox with public Docs MCP only. Read-only prevents edits, but doesn’t guarantee it can’t read files. No Straddle account access.',
+  codex: `Codex runs in a read-only sandbox with public Docs MCP only. ${CODEX_ASK_PERMISSIONS}`,
 };
 
 export function askPermissionNotice(client: AskClientName): string {
@@ -101,13 +102,13 @@ export function askFallbackLines(rawQuestion: string, reason: string, key?: stri
 
 export function askHandoffLines(rawQuestion: string, key?: string, client?: ClientName): string[] {
   const question = safeText(rawQuestion, key).trim();
-  const intro = client
+  const intro = client && !HEADLESS_ASK_CLIENTS.some(name => name === client)
     ? [
       `${CLIENT_LABEL[client]} does not support headless Ask in Wizard. Wizard did not start ${CLIENT_LABEL[client]}. Your question was not sent to another agent. Use --client claude or --client codex, or copy the message below.`,
       'Open in your agent (no automatic send):',
     ]
     : [
-      'Headless Ask in Wizard supports Claude Code (restricted Docs-only session) and Codex (read-only sandbox with public Docs MCP only).',
+      `Headless Ask in Wizard supports Claude Code (restricted Docs-only session) and Codex (read-only sandbox with public Docs MCP only). ${CODEX_ASK_PERMISSIONS}`,
       'Nothing was sent automatically. Paste this into Cursor or another agent that has the Straddle plugin:',
     ];
   return [
@@ -388,6 +389,7 @@ type ClientSelection =
   | { kind: 'ready'; client: AskClientName; bin: string }
   | { kind: 'unsupported_flags'; client: AskClientName }
   | { kind: 'signed_out'; client: AskClientName }
+  | { kind: 'check_failed'; client: AskClientName }
   | { kind: 'missing'; client?: AskClientName }
   | { kind: 'interrupted'; code: 130 | 143 };
 
@@ -403,7 +405,9 @@ async function selectClient(chosen: AskClientName | undefined, opts: AskOptions,
       if (stdout.length < 64 * 1024) stdout += chunk;
     }, opts.signal);
     if (code === 130 || code === 143) return { kind: 'interrupted', code };
-    if (code !== 0 || clientLogin(client, code, stdout) !== true) {
+    const login = clientLogin(client, code, stdout);
+    if (login === null) return { kind: 'check_failed', client };
+    if (code !== 0 || !login) {
       signedOut ??= client;
       continue;
     }
@@ -418,6 +422,21 @@ async function selectClient(chosen: AskClientName | undefined, opts: AskOptions,
   if (unsupported) return { kind: 'unsupported_flags', client: unsupported };
   if (signedOut) return { kind: 'signed_out', client: signedOut };
   return { kind: 'missing', client: chosen };
+}
+
+function selectionFailure(selected: Exclude<ClientSelection, { kind: 'ready' | 'interrupted' }>, prefix: string) {
+  if (!selected.client) return `No local agent is ready. Install and sign in to Claude Code or Codex, then run \`${prefix} doctor\`.`;
+  const name = CLIENT_LABEL[selected.client];
+  const login = LOGIN_COMMAND[selected.client];
+  switch (selected.kind) {
+    case 'unsupported_flags': {
+      const qualifier = selected.client === 'claude' ? 'isolation' : 'read-only';
+      return `${name} does not support the required headless Ask ${qualifier} flags. Update ${name}, or use the ${ASK_SKILL} skill in your own agent.`;
+    }
+    case 'signed_out': return `${name} is not signed in. Sign in to ${name} with \`${login}\`, then run \`${prefix} doctor\`.`;
+    case 'missing': return `${name} is not installed. Install ${name} and sign in with \`${login}\`, then run \`${prefix} doctor\`.`;
+    case 'check_failed': return `Wizard couldn't verify ${name} sign-in. Check \`${BINARY[selected.client]} ${LOGIN_ARGS[selected.client].join(' ')}\`, then run \`${prefix} doctor\`.`;
+  }
 }
 
 type InitFailure = 'isolation' | 'docs_mcp';
@@ -578,24 +597,23 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   const prefix = wizardCommandPrefix({ env });
   let failure = `Wizard could not start an agent in a temporary directory. Run \`${prefix} doctor\`.`;
   try {
-    const selected = await withTemp(dir => selectClient(requested, opts, dir));
+    let selected = await withTemp(dir => selectClient(requested, opts, dir));
     if (signal?.aborted) return 130;
     if (selected.kind === 'interrupted') return selected.code;
-    if (selected.kind === 'unsupported_flags') {
-      const name = CLIENT_LABEL[selected.client];
-      const qualifier = selected.client === 'claude' ? 'isolation ' : 'read-only ';
-      return fallback(`${name} does not support the required headless Ask ${qualifier}flags. Update ${name}, or use the ${ASK_SKILL} skill in your own agent.`);
-    }
-    if (selected.kind === 'signed_out') {
-      const name = CLIENT_LABEL[selected.client];
-      return fallback(`${name} is not signed in. Sign in to ${name} with \`${LOGIN_COMMAND[selected.client]}\`, then run \`${prefix} doctor\`.`);
-    }
-    if (selected.kind === 'missing') {
-      if (selected.client) {
-        const name = CLIENT_LABEL[selected.client];
-        return fallback(`${name} is not installed. Install ${name} and sign in with \`${LOGIN_COMMAND[selected.client]}\`, then run \`${prefix} doctor\`.`);
-      }
-      return fallback(`No local agent is ready. Install and sign in to Claude Code or Codex, then run \`${prefix} doctor\`.`);
+    if (selected.kind !== 'ready') {
+      const reason = selectionFailure(selected, prefix);
+      const other = requested && HEADLESS_ASK_CLIENTS.find(client => client !== requested);
+      if (!other) return fallback(reason);
+      // Check the other CLI without sending it the question or changing the default.
+      const alternative = await withTemp(dir => selectClient(other, opts, dir));
+      if (signal?.aborted) return 130;
+      if (alternative.kind === 'interrupted') return alternative.code;
+      if (alternative.kind !== 'ready') return fallback(reason);
+      if (!opts.chooseAlternative) return fallback(`${reason} To ask ${CLIENT_LABEL[other]} instead, pass --client ${other}.`);
+      const useOther = await opts.chooseAlternative(reason, other);
+      if (signal?.aborted || useOther === null) return 130;
+      if (!useOther) return fallback(reason);
+      selected = alternative;
     }
     const { client, bin } = selected;
     const label = CLIENT_LABEL[client];

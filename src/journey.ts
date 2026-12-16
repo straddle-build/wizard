@@ -530,6 +530,11 @@ async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bun
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
     if (launcher) {
+      if (!interactive && opts.mode === 'auto' && (await inspect(launcher)).loggedIn === false) {
+        const reason = `${CLIENT_LABEL[launcher]} isn't ready: Sign in with ${LOGIN_COMMAND[launcher]}`;
+        opts.io.say(reason);
+        return { kind: 'blocked', reason };
+      }
       const resolved = resolveAgent({ task: 'handoff', launcher, saved: savedPref, readiness: null });
       if (resolved.kind === 'active') choice = resolved.name;
     } else if (savedPref) {
@@ -2966,6 +2971,9 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
       if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
       if (state.version === null) {
         return { ok: false, reason: `${CLIENT_LABEL[chosenClient]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
+      if (state.loggedIn === false) {
+        return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[chosenClient]}`, exitCode: 1 };
       }
       if (chosenClient === 'codex' && !state.plugin.verified) {
         return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };

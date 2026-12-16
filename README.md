@@ -29,7 +29,7 @@ Run `straddle-wizard agent-context --json` to [discover commands and their appro
 
 Run `straddle-wizard` to open Home. You don't need a project, an agent, or a Straddle account to browse. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project while keeping typing and task selection usable. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Home shows your active agent. When one agent is signed in, Wizard selects it automatically. When several are signed in with no saved default, Home asks once and remembers your choice across launches. Choose **Change agent** on Home to switch without losing a typed draft. If no agent is signed in, Home stays browsable, keeps your question, shows relevant docs links, and opens setup instructions only when you ask for them or start a task that needs an agent.
+Home shows your active agent. Wizard uses the agent that launched it or your saved choice. If neither exists, Wizard selects the only signed-in agent automatically or asks once and remembers your choice when several are signed in. If your saved agent isn't ready, Wizard asks before using another one. Choose **Change agent** on Home to switch without losing a typed draft. If no agent is signed in, you can still browse Home. Wizard keeps your question, shows relevant docs links, and opens setup instructions only when you ask for them or start a task that needs an agent.
 
 Choose **Build an integration**, **Manage an integration**, **Investigate payments**, or **Developer tools**. Press Down in the full-screen workspace or enter a menu number in numbered Home. You can also type a public question and press Enter to ask with your active agent. Answers in Wizard require a plugin with `straddle-ask`. Plugin 0.1.6 doesn't include it.
 
@@ -133,7 +133,7 @@ To check local setup health without starting a coding agent, run `straddle-wizar
 
 ## Ask a Straddle question
 
-With a plugin that includes `straddle-ask`, run `straddle-wizard ask "How do payment holds work?"`. Wizard [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) using your installed Claude Code or Codex without needing a Straddle account or permission to change your project. Claude Code runs in a restricted Docs-only session with no shell or file access. Codex runs in a read-only sandbox with public Docs MCP only; read-only prevents edits, but doesn't guarantee Codex can't read files. For other agents, Wizard gives you a message to review and paste without sending it automatically.
+With a plugin that includes `straddle-ask`, run `straddle-wizard ask "How do payment holds work?"`. Wizard [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) using your installed Claude Code or Codex without needing a Straddle account or permission to change your project. Claude Code runs in a restricted Docs-only session with no shell or file access. Codex runs in a read-only sandbox with public Docs MCP only. Read-only prevents edits. Wizard gives Codex no Straddle credentials or API tools. Codex can still read local files, including saved Straddle CLI credentials. For other agents, Wizard gives you a message to review and paste without sending it automatically.
 
 ## Find a payment guide
 

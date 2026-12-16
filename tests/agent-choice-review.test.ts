@@ -113,6 +113,7 @@ if (cmd === 'plugin list --json') {
   console.log(JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: ${JSON.stringify(SKILLS_PLUGIN_VERSION)}, enabled: true }] }));
   process.exit(0);
 }
+if (cmd === 'plugin marketplace list --json') { console.log('{"marketplaces":[]}'); process.exit(0); }
 if (cmd.endsWith('mcp list --json')) { console.log('[]'); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ client: 'codex', args }) + '\\n');
 const timestamp = new Date().toISOString();
@@ -184,6 +185,7 @@ test('standalone review uses saved preference without --client, switches when pr
   const claudeRun = await runWizard(['review', '--base', baseSha, '--json'], { cwd: repo, env });
   assert.equal(claudeRun.code, 0, claudeRun.stdout + claudeRun.stderr);
   assert.equal(JSON.parse(claudeRun.stdout).client, 'claude');
+  assert.deepEqual(agents.launches().map(call => call.client), ['codex', 'claude', 'claude', 'codex', 'claude']);
 });
 
 test('non-interactive standalone review stops with reason and launches nothing when saved agent is signed out or unsupported', async () => {
@@ -206,6 +208,15 @@ test('non-interactive standalone review stops with reason and launches nothing w
   assert.equal(signedOutJson.ok, false);
   assert.match(signedOutJson.reason, /Codex isn't ready: Sign in with codex login/);
   assert.deepEqual(signedOutAgents.launches(), []);
+
+  for (const explicit of [true, false]) {
+    const result = await runWizard(['review', '--base', baseSha, '--json', ...(explicit ? ['--client', 'codex'] : [])], {
+      cwd: repo, env: explicit ? env : { ...env, CODEX_THREAD_ID: 'signed-out' },
+    });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(JSON.parse(result.stdout).reason, /Sign in with codex login/);
+    assert.deepEqual(signedOutAgents.launches(), []);
+  }
 
   // Saved omp cannot run review while claude IS signed in: stops with exit 1 and never runs claude.
   saveAgentPreference(env, 'omp');
@@ -339,5 +350,5 @@ test('interactive standalone review saves an explicit pick when no preference ex
   const roRun = await runInteractive({ ...env, XDG_CONFIG_HOME: blocker }, '2');
   assert.equal(roRun.code, 0, roRun.stdout + roRun.stderr);
   assert.match(roRun.stdout, /Could not save your agent preference.*Continuing with this session only\./);
-  assert.equal(agents.launches().at(-1)?.client, 'codex');
+  assert.deepEqual(agents.launches().map(call => call.client), ['codex', 'codex']);
 });

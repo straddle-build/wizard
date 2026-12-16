@@ -81,6 +81,18 @@ test('an empty search cannot select a hidden option and Backspace removes a whol
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
 });
 
+test('the full-screen editor shows why the saved agent was rejected alongside the choices', rich, async t => {
+  const { screen, resize } = await terminal(t, {
+    kind: 'edit', title: 'Where do you want to work?', field: 4, summary: new IntegrationDraft({}).summary(),
+    items: [{ label: 'Claude Code' }, { label: 'Use an existing agent' }],
+    lines: ["Codex isn't ready: Sign in with codex login"],
+  });
+  for (const [width, height] of [[40, 12], [120, 36]] as const) {
+    resize(width, height);
+    assert.match(screen(), /Codex isn't ready: Sign in with codex\s+login[\s\S]*Claude Code/);
+  }
+});
+
 test('a draft filter keeps shortcuts as text until Escape, without changing the saved answer', rich, async t => {
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { app, actions, screen } = await terminal(t, {
@@ -364,7 +376,7 @@ test('Home focuses the question first, keeps all groups visible and preserves th
     assert.match(screen(), /Straddle Wizard/);
     assert.match(screen(), /> Try "How do payment holds work\?"/);
     assert.match(screen(), /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
-    assert.match(screen(), /No project selected\s+No account access/);
+    assert.match(screen(), /No project selected\s+No account needed/);
     assert.match(screen(), /Ctrl\+K/);
   }
   assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
@@ -707,7 +719,7 @@ test('Home renders active agent across terminal sizes and NO_COLOR, updates live
   assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
   delete process.env.NO_COLOR;
   resize(80, 24);
-  assert.match(screen(), /Agent: Codex · No account access/);
+  assert.match(screen(), /Agent: Codex · No account needed/);
   app.type('sk_test_123');
   assert.match(screen(), /credential or payment ID/);
   assert.match(screen(), /Agent: Codex/);

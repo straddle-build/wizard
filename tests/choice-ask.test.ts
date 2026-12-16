@@ -569,6 +569,35 @@ for (const numbered of [false, true]) {
   });
 }
 
+test('choosing a default during a draft question fills Coding agent and skips the second picker', { timeout: 10000 }, async t => {
+  const ui = await interview(t, true);
+  ui.agent();
+  ui.agent(undefined, 'codex');
+  await ui.next('edit');
+  ui.line('?');
+  await ui.next('input');
+  ui.line('How do charges work?');
+  await ui.next('busy');
+  await ui.next('menu');
+  ui.line('2');
+  await ui.next('busy');
+  await ui.next('input');
+  ui.line('');
+  for (const field of [0, 1, 2, 3]) {
+    const page = await ui.next('edit');
+    assert.equal(page.field, field);
+    assert.equal(page.summary![4]!.tag, 'Codex');
+    ui.line('1');
+  }
+  assert.equal((await ui.next('edit')).field, 5);
+  assert.deepEqual(ui.called(), ['codex']);
+  assert.equal(loadAgentPreference(ui.env), 'codex');
+  ui.line('0');
+  await ui.next('menu');
+  ui.line('2');
+  assert.equal(await ui.done, null);
+});
+
 test('a draft that chose Codex answers inline choices directly with Codex and its permission notice', { timeout: 5000 }, async t => {
   const ui = await interview(t, true);
   ui.agent();
@@ -644,6 +673,23 @@ test('a draft that chose Cursor offers supported Ask choices before sending anyt
   assert.equal(await ui.done, null);
 });
 
+test('a choice question warns when its default cannot be saved and uses the pick for this detour', { timeout: 10000 }, async t => {
+  const { env, agent, called } = fixture(t);
+  agent();
+  agent(undefined, 'codex');
+  env.XDG_CONFIG_HOME = join(env.PATH!, 'claude');
+  const { input, output, line, see } = streams(t);
+  const done = new Prompter(input, output, true).askChoice('products', { env, client: undefined, bundlePath: undefined });
+  await see('Ask about these options');
+  line('How do charges work?');
+  await see('Choose:');
+  line('2');
+  assert.match(await see('Ask a follow-up'), /Could not save your agent preference.*Continuing with this session only/);
+  assert.deepEqual(called(), ['codex']);
+  line('');
+  await done;
+});
+
 test('plain integration choice Ask uses saved Codex directly and offers a choice when the saved agent is signed out', { timeout: 10000 }, async t => {
   const { repo, env, agent, called } = fixture(t);
   agent(`docs('guides/payments/overview', 'Claude answered plain choice.'); answer('Claude answered plain choice.');`, 'claude', { loggedIn: true });
@@ -663,11 +709,19 @@ test('plain integration choice Ask uses saved Codex directly and offers a choice
   assert.match(codexAnswer, /Codex answered plain choice\./);
   assert.ok(codexAnswer.includes(askPermissionNotice('codex')));
   assert.deepEqual(called(), ['codex']);
+  agent(undefined, 'codex', { loggedIn: false });
+  line('How does that affect a refund?');
+  const expired = await see('Choose:');
+  assert.match(expired, /Codex is not signed in[\s\S]*not sent to another agent[\s\S]*1\) Claude Code/);
+  assert.deepEqual(called(), ['codex']);
+  line('1');
+  assert.match(await see('Ask a follow-up'), /Claude answered plain choice\./);
+  assert.deepEqual(called(), ['codex', 'claude']);
+  assert.equal(loadAgentPreference(env), 'codex');
   line('');
   await see('Choose:');
   line('1');
   await see('Choose:');
-  agent(undefined, 'codex', { loggedIn: false });
   line('?');
   await see('Ask about these options');
   line('What is Direct?');
@@ -677,7 +731,7 @@ test('plain integration choice Ask uses saved Codex directly and offers a choice
   const claudeAnswer = await see('Ask a follow-up');
   assert.match(claudeAnswer, /Claude answered plain choice\./);
   assert.ok(claudeAnswer.includes(askPermissionNotice('claude')));
-  assert.deepEqual(called(), ['codex', 'claude']);
+  assert.deepEqual(called(), ['codex', 'claude', 'claude']);
   assert.equal(loadAgentPreference(env), 'codex');
   line('');
   await see('Choose:');

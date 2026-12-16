@@ -24,6 +24,7 @@ export const CLIENT_LABEL: Record<ClientName, string> = {
 // Headless Ask runs Claude Code in a restricted Docs-only session or Codex in a read-only sandbox with public Docs MCP only.
 export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
+export const CODEX_ASK_PERMISSIONS = 'Read-only prevents edits. Wizard gives Codex no Straddle credentials or API tools. Codex can still read local files, including saved Straddle CLI credentials.';
 export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
 export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
 
@@ -1947,7 +1948,7 @@ function basicAgentReason(
   if (!version) return `Check ${BINARY[name]} --version`;
   if (loginTimedOut) return `${CLIENT_LABEL[name]} sign-in check timed out. Check ${LOGIN_COMMAND[name]}`;
   if (loggedIn === false) return `Sign in with ${LOGIN_COMMAND[name]}`;
-  if (name === 'cursor' && loggedIn === null) return `Check ${LOGIN_COMMAND[name]}`;
+  if (loggedIn === null && (name === 'cursor' || name === 'claude' || name === 'codex')) return `Check ${LOGIN_COMMAND[name]}`;
   return null;
 }
 
@@ -1998,16 +1999,11 @@ export async function detectPickerAgents(
       setupReason: `${BINARY[name]} not found on PATH`, actionsHint: 'Use existing session or see setup',
     };
     const launchable = acceptsMultilineArgs(bin, platform);
-    if (!launchable) return {
-      name, label: CLIENT_LABEL[name], status: 'needs-setup', version: null, loggedIn: null,
-      setupReason: `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`,
-      actionsHint: 'Use existing session or see setup',
-    };
     const probe = (args: string[]) => runProbe(bin, args, safe, INSPECT_TIMEOUT_MS, repo, platform);
     const [versionResult, login, list] = await Promise.all([
       probe(['--version']),
       probeClientLogin(name, probe),
-      PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
+      launchable && PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
     ]);
     const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
     let setupReason = basicAgentReason(name, bin, launchable, version, versionResult.timedOut, login.loggedIn, login.timedOut, false);
@@ -2018,7 +2014,7 @@ export async function detectPickerAgents(
     }
     return {
       name, label: CLIENT_LABEL[name], version, loggedIn: login.loggedIn, setupReason,
-      status: setupReason ? 'needs-setup' : 'ready', actionsHint: LAUNCH_ACTIONS,
+      status: setupReason ? 'needs-setup' : 'ready', actionsHint: launchable ? LAUNCH_ACTIONS : 'Use existing session or see setup',
     };
   }));
   return { agents, antigravityApp: detectAntigravityApp(safe, platform) };

@@ -569,7 +569,7 @@ export class Terminal implements Screen {
     const count = Math.min(tasks, rows - row - 2 - (detail && spacious ? 2 : 0));
     this.list(frame, { ...menu, y: menu.y + row, rows: count }, p.items);
     if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, muted));
-    const statusRight = illustrated && agent ? `${agent} · No account access` : 'No account access';
+    const statusRight = illustrated && agent ? `${agent} · No account needed` : 'No account needed';
     line(frame, menu, rows - 2, pair(p.project, statusRight, columns), muted);
     const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
     const key = p.index ? 'Open' : 'Ask';
@@ -613,6 +613,11 @@ export class Terminal implements Screen {
 
   private editor(frame: Frame, rect: Rect, compact: boolean) {
     const p = this.page;
+    if (p.lines.length) {
+      const warnings = linesFor(p.lines, rect.columns).slice(0, Math.max(0, rect.rows - 3));
+      warnings.forEach((text, i) => line(frame, rect, i, text, { bg: night, fg: gold }));
+      rect = { ...rect, y: rect.y + warnings.length, rows: rect.rows - warnings.length };
+    }
     const item = p.items[p.index]!;
     const pad = compact ? 0 : 2;
     const hint = linesFor([item.hint ?? ''], rect.columns - pad * 2);

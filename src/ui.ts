@@ -230,7 +230,11 @@ export class Prompter {
               return { text: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name).join('\n'), answered: false };
             }
             if (!resolved.blocked && !opts.client) {
-              try { saveAgentPreference(opts.env, pick); } catch { /* continue with this session */ }
+              try {
+                saveAgentPreference(opts.env, pick);
+              } catch (error) {
+                this.say(sanitize(error instanceof Error ? error.message : String(error)));
+              }
             }
             chosen = pick;
             listen();
@@ -238,14 +242,26 @@ export class Prompter {
             return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
           }
         }
-        return await inlineAnswer(question, { ...opts, client: chosen }, controller.signal, async () => {
+        const result = await inlineAnswer(question, { ...opts, client: chosen }, controller.signal, async () => {
           stop();
           const answer = await this.#line('Download the Straddle skills? [y/N] ', true);
           if (answer === null) controller.abort();
           if (!answer || !/^y(es)?$/i.test(answer)) return false;
           listen();
           return true;
-        });
+        }, undefined, this.isInteractive ? async (reason, alternative) => {
+          stop();
+          this.say(reason);
+          this.say('Your question was not sent to another agent.');
+          const useOther = await this.choose('Choose an agent for Ask', [
+            { label: CLIENT_LABEL[alternative], value: true, hint: askPermissionNotice(alternative) },
+            { label: 'Open in your agent', value: false, hint: 'Copy the message without starting an agent' },
+          ]);
+          if (useOther) listen();
+          return useOther;
+        } : undefined);
+        chosen = result?.switchedTo ?? chosen;
+        return result;
       } finally {
         stop();
       }

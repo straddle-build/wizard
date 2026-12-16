@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import {
   chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -217,6 +216,9 @@ test('preference path respects HOME, XDG_CONFIG_HOME, and Windows APPDATA withou
     agentPreferencePath({ USERPROFILE: 'C:\\Users\\dev' }, 'win32'),
     'C:\\Users\\dev\\AppData\\Roaming\\straddle-wizard\\preferences.json',
   );
+  assert.equal(agentPreferencePath({ USERPROFILE: 'C:\\Users\\dev', APPDATA: 'relative' }, 'win32'),
+    'C:\\Users\\dev\\AppData\\Roaming\\straddle-wizard\\preferences.json');
+  assert.ok(agentPreferencePath({ HOME: '.' }, 'linux').startsWith('/'));
 });
 
 test('loadAgentPreference and saveAgentPreference roundtrip and handle invalid, unreadable, and unwritable states safely', () => {
@@ -300,7 +302,7 @@ test('loadAgentPreference and saveAgentPreference roundtrip and handle invalid, 
 
 test('two processes saving agent preferences concurrently never leave a torn file or leftover temp files', async () => {
   const xdg = tempDir('pref-race');
-  const env: NodeJS.ProcessEnv = { ...process.env, XDG_CONFIG_HOME: xdg };
+  const env: NodeJS.ProcessEnv = { XDG_CONFIG_HOME: xdg, APPDATA: xdg, SystemRoot: process.env.SystemRoot };
   const moduleUrl = new URL('../src/agent-choice.ts', import.meta.url).href;
   const worker = (client: ClientName) => `
     import { saveAgentPreference } from ${JSON.stringify(moduleUrl)};
@@ -383,14 +385,21 @@ else process.exit(99);
   const probes = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line) as {
     client: string; args: string[]; cwd: string; pwd: string | null; hasKey: boolean;
   });
-  const expectedCwd = realpathSync(tmpdir());
   for (const probe of probes) {
-    assert.equal(realpathSync(probe.cwd), expectedCwd, `${probe.client} must run in neutral tmpdir, not project`);
+    assert.ok(!realpathSync(probe.cwd).startsWith(realpathSync(projectDir) + '/'));
     assert.notEqual(realpathSync(probe.cwd), realpathSync(projectDir));
     assert.equal(probe.pwd, null);
     assert.equal(probe.hasKey, false);
     assert.doesNotMatch(probe.args.join(' '), /plugin|mcp|install/i);
   }
+});
+
+test('an unreadable Claude sign-in response is not a ready agent', async () => {
+  const bin = tempDir('bad-login');
+  writeExecutable(bin, 'claude', `#!${process.execPath}\nconsole.log(process.argv[2] === '--version' ? '2.1.347' : 'not JSON');`);
+  const [claude] = await detectAgentReadiness({ PATH: bin });
+  assert.equal(claude?.ready, false);
+  assert.match(claude?.reason ?? '', /Check claude/);
 });
 
 test('detectAgentReadiness matches detectPickerAgents on Windows .cmd shim launchability', async () => {

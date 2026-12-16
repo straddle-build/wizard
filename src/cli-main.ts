@@ -11,7 +11,7 @@ import {
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
 import {
-  BINARY, CLIENT_LABEL, CLIENT_NAMES, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, MCP_BINARY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES,
+  BINARY, CLIENT_LABEL, CLIENT_NAMES, CODEX_ASK_PERMISSIONS, EVENT_SURFACE, HEADLESS_ASK_CLIENTS, LOGIN_COMMAND, MCP_BINARY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES,
   MCP_ONLY_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
   applyFilePlan, displayCommand, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
   isClientName, isExtraMcpClientState, isMcpClientName, isMcpOnlyClientName, mcpAddPlan, mcpRemovePlan,
@@ -73,7 +73,8 @@ ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git di
       Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
       Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
       Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
-  ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code or Codex) and public Docs MCP (no project or account access)
+  ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code or Codex) and public Docs MCP
+      Codex runs in a read-only sandbox. ${CODEX_ASK_PERMISSIONS}
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
   ${prefix} skill <name>              Run any published skill directly in your coding agent (alias: skill run <name>)
   ${prefix} update                    Bring the Straddle skills up to date, show what changed, and update every agent that has them
@@ -332,15 +333,14 @@ if (askArgs) {
     if (!question) process.exit(130);
   }
   if (!sanitize(question).trim()) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
-  const { detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference } = await import('./agent-choice.ts');
+  const controller = new AbortController();
+  let interrupted: number | undefined;
+  const onInt = () => { interrupted = 130; controller.abort(); };
+  const onTerm = () => { interrupted = 143; controller.abort(); };
   const launcher = launchingAgent(env);
   const saved = loadAgentPreference(env);
   let resolution = resolveAgent({ task: 'ask', flag, launcher, saved, readiness: null });
   if (resolution.kind === 'pending') {
-    const controller = new AbortController();
-    let interrupted: number | undefined;
-    const onInt = () => { interrupted = 130; controller.abort(); };
-    const onTerm = () => { interrupted = 143; controller.abort(); };
     process.once('SIGINT', onInt);
     process.once('SIGTERM', onTerm);
     try {
@@ -382,10 +382,12 @@ if (askArgs) {
       if (picked === 'handoff') {
         await writeAndExit(askHandoffLines(question, env.STRADDLE_API_KEY), 1);
       } else {
-        try {
-          saveAgentPreference(env, picked);
-        } catch (error) {
-          process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+        if (!resolution.blocked) {
+          try {
+            saveAgentPreference(env, picked);
+          } catch (error) {
+            process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+          }
         }
         client = picked;
       }
@@ -397,16 +399,20 @@ if (askArgs) {
   } else if (resolution.kind === 'none' && resolution.blocked) {
     await writeAndExit(askFallbackLines(question, formatBlocked(resolution.blocked), env.STRADDLE_API_KEY), 1);
   }
+  process.once('SIGINT', onInt);
+  process.once('SIGTERM', onTerm);
   const code = await runAsk({
-    question, env, client, bundlePath: values.bundle, yes: values.yes,
+    question, env, client, bundlePath: values.bundle, yes: values.yes, signal: controller.signal,
     write: chunk => process.stdout.write(chunk),
     confirmDownload: io ? async () => await io.choose('Download the Straddle skills?', [
       { label: 'Download', value: true }, { label: 'Cancel', value: false },
-    ], 0) ?? false : undefined,
+    ], 0, undefined, undefined, controller.signal) ?? false : undefined,
   });
+  process.off('SIGINT', onInt);
+  process.off('SIGTERM', onTerm);
   if (code === 2) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
   await new Promise<void>(done => process.stdout.write('', () => done()));
-  process.exit(code);
+  process.exit(interrupted ?? code);
 }
 
 const isReviewPositional = positionals[0] === 'review';
@@ -887,6 +893,9 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
       if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
       if (state.version === null) {
         return { ok: false, reason: `${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+      }
+      if (state.loggedIn === false) {
+        return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[client]}`, exitCode: 1 };
       }
       if (resolvedBundle) {
         if (client === 'codex' && !state.plugin.verified) {

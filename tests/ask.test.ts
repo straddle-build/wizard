@@ -177,7 +177,7 @@ function fixture(t: TestContext, withAsk = true) {
     STRADDLE_API_KEY: 'private-credential', STRADDLE_ENVIRONMENT: 'production', STRADDLE_BASE_URL: 'https://private.invalid',
     STRADDLE_ACCOUNT_ID: 'acc_private', STRADDLE_CUSTOM: 'secret', INIT_CWD: project, OLDPWD: project, CODEX_HOME: join(home, '.codex'),
   };
-  function agent(name: string, reply: string, loggedIn = true, help = FULL_CLAUDE_HELP, init = true) {
+  function agent(name: string, reply: string, loggedIn = true, help = FULL_CLAUDE_HELP, init = true, mcpList = '') {
     const file = join(bin, name);
     const isCodex = /^codex(?:\.cjs)?$/.test(name);
     const defaultHelp = isCodex && help === FULL_CLAUDE_HELP ? FULL_CODEX_HELP : help;
@@ -205,6 +205,7 @@ if (args[0] === '--help' || (args[0] === 'exec' && args[1] === '--help')) {
 }
 if (${isCodex} && args.includes('mcp') && args.includes('list') && args.includes('--json')) {
   const mcpArg = args.find(arg => arg.startsWith('mcp_servers='));
+  ${mcpList}
   if (!mcpArg) {
     console.log(JSON.stringify([]));
     process.exit(0);
@@ -598,9 +599,9 @@ for (const [route, client, bin, label, permission] of [
   [['ask'], 'claude', 'claude', 'Claude Code', /restricted Docs-only session/],
   [['skill', 'straddle-ask'], 'claude', 'claude', 'Claude Code', /restricted Docs-only session/],
   [['skill', 'run', 'straddle-ask'], 'claude', 'claude', 'Claude Code', /restricted Docs-only session/],
-  [['ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*doesn’t guarantee it can’t read files/],
-  [['skill', 'straddle-ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*doesn’t guarantee it can’t read files/],
-  [['skill', 'run', 'straddle-ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*doesn’t guarantee it can’t read files/],
+  [['ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*read local files/],
+  [['skill', 'straddle-ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*read local files/],
+  [['skill', 'run', 'straddle-ask'], 'codex', 'codex', 'Codex', /read-only sandbox.*prevents edits.*read local files/],
 ] as const) {
   test(`${route.join(' ')} asks ${label} in an empty private directory and leaves no project or client state`, async t => {
     const f = fixture(t);
@@ -780,11 +781,57 @@ test('Ask still works when the shell directory disappears before command dispatc
 
 test('askPermissionNotice and askDocLinks report accurate per-agent permissions and topic docs', () => {
   assert.match(askPermissionNotice('claude'), /restricted Docs-only session.*no shell, file, or Straddle account access/);
-  assert.match(askPermissionNotice('codex'), /read-only sandbox.*public Docs MCP only.*prevents edits.*doesn’t guarantee it can’t read files.*No Straddle account access/);
+  assert.match(askPermissionNotice('codex'), /read-only sandbox.*public Docs MCP only.*prevents edits.*no Straddle credentials or API tools.*read local files.*saved Straddle CLI credentials/);
   assert.deepEqual(askDocLinks('Why did a webhook repeat? sk_test_secret123'), [
     'https://docs.straddle.com/webhooks/overview/101',
     'https://docs.straddle.com/guides/overview',
   ]);
+});
+
+test('Codex Ask refuses a private MCP server still enabled after overrides, before sending a prompt', async t => {
+  const f = fixture(t);
+  f.agent('codex', `guideAnswer('This must not run.')`, true, FULL_CODEX_HELP, true, `
+    const servers = [{ name: 'private_db', enabled: true, transport: { type: 'stdio', command: 'private' } }];
+    if (mcpArg) servers.push({ name: 'straddle-docs', enabled: true, transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/docs' } });
+    console.log(JSON.stringify(servers));
+    process.exit(0);
+  `);
+  assert.equal(await f.run(question, 'codex'), 1);
+  assert.match(f.chunks.join(''), /would still start MCP server private_db/);
+  assert.throws(f.launch, /ENOENT/);
+});
+
+test('interrupting the Codex MCP check cancels shell Ask and removes the private working directory', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  f.agent('codex', 'process.exit(91)', true, FULL_CODEX_HELP, true, `
+    process.kill(process.ppid, 'SIGINT');
+    setTimeout(() => process.exit(1), 3000);
+    return;
+  `);
+  const result = await runWizard(['ask', '--client', 'codex', question], { cwd: f.project, env: f.env });
+  assert.equal(result.code, 130, result.stderr + result.stdout);
+  assert.deepEqual(readdirSync(f.tmp), []);
+  assert.throws(f.launch, /ENOENT/);
+});
+
+test('an interrupted sign-in probe is not reported as a signed-out agent', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.env.PATH, 'codex'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 });
+  assert.equal(await f.run(question, 'codex'), 1);
+  assert.match(f.chunks.join(''), /couldn't verify Codex sign-in.*codex login status/);
+  assert.doesNotMatch(f.chunks.join(''), /is not signed in/);
+});
+
+test('shell Ask names a ready alternative without prompting or sending to it when the selected CLI lacks flags', async t => {
+  const f = fixture(t);
+  f.agent('codex', 'process.exit(91)', true, '--json');
+  f.agent('claude', 'process.exit(90)');
+  saveAgentPreference(f.env, 'codex');
+  const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /required headless Ask read-only flags.*--client claude[\s\S]*How do payment holds work/);
+  assert.doesNotMatch(r.stdout, /Choose an agent/);
+  assert.throws(f.launch, /ENOENT/);
 });
 
 test('Codex Ask prints cited Docs passages, withholds uncited text, and ignores non-Docs tool calls', async t => {
@@ -891,7 +938,7 @@ if (!${first}) answer('conflicting-sources');
 test('Codex Ask rejects incomplete or failed JSONL turns', async t => {
   for (const [label, body, init] of [
     ['missing turn.completed', `globalThis.__skipFinish = true; guideAnswer('Holds delay processing.');`, true],
-    ['turn.failed', `globalThis.__skipFinish = true; guideAnswer('Holds delay processing.'); console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'boom' } }));`, true],
+    ['turn.failed even with a later completion', `guideAnswer('Holds delay processing.'); console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'boom' } }));`, true],
     ['plain text without thread.started', `process.stdout.write('\\x1b[32mPlain Codex text.\\x1b[0m');`, false],
   ] as const) {
     const f = fixture(t);

@@ -132,7 +132,21 @@ export class Workspace extends Prompter {
         if (action.index !== 0) return false;
         busy();
         return true;
-      }, text => { if (streaming() && !controller.signal.aborted) this.update({ lines: text.split('\n') }); });
+      }, text => { if (streaming() && !controller.signal.aborted) this.update({ lines: text.split('\n') }); }, async (reason, alternative) => {
+        setStreaming(false);
+        const action = await this.show(this.page({
+          kind: 'menu', title: 'Choose an agent for Ask', detour: true,
+          lines: [reason, 'Your question was not sent to another agent.'],
+          items: [
+            { label: CLIENT_LABEL[alternative], hint: askPermissionNotice(alternative) },
+            { label: 'Open in your agent', hint: 'Copy the message without starting an agent' },
+          ],
+        }));
+        if (action.kind !== 'choose') return null;
+        if (action.index !== 0) return false;
+        busy();
+        return true;
+      });
     } finally {
       setStreaming(false);
     }
@@ -142,6 +156,7 @@ export class Workspace extends Prompter {
   private async detour(field: keyof Choices, opts: InlineOptions, about: string[], index?: number, label = labels[field]) {
     const title = `Return to: ${label}`;
     let chosen: AskClientName | undefined;
+    let pickedDefault: AskClientName | undefined;
     await askAboutChoice(field, index, async (placeholder, answer) => {
       const input = await this.show(this.page({
         kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
@@ -149,7 +164,11 @@ export class Workspace extends Prompter {
       }));
       return input.kind === 'input' ? input.value : null;
     }, async question => {
-      if (chosen) return this.answer(question, { ...opts, client: chosen }, title);
+      if (chosen) {
+        const result = await this.answer(question, { ...opts, client: chosen }, title);
+        chosen = result?.switchedTo ?? chosen;
+        return result;
+      }
       const controller = new AbortController();
       let isStreaming = true;
       const busy = () => {
@@ -190,21 +209,32 @@ export class Workspace extends Prompter {
           return { text: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name).join('\n'), answered: false };
         }
         const picked = resolved.options[action.index]! as AskClientName;
+        if (!opts.client) pickedDefault = picked;
         if (!resolved.blocked && !opts.client) {
-          try { saveAgentPreference(opts.env, picked); } catch { /* continue with this session */ }
+          try {
+            saveAgentPreference(opts.env, picked);
+          } catch (error) {
+            await this.show(this.page({
+              kind: 'info', title: 'Agent selected for this session', detour: true,
+              lines: [clean(error instanceof Error ? error.message : String(error))],
+            }));
+          }
         }
         chosen = picked;
         busy();
       } else {
         return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
       }
-      return this.answer(question, { ...opts, client: chosen }, title, {
+      const result = await this.answer(question, { ...opts, client: chosen }, title, {
         controller,
         busy,
         streaming: () => isStreaming,
         setStreaming: value => { isStreaming = value; },
       });
+      chosen = result?.switchedTo ?? chosen;
+      return result;
     });
+    return pickedDefault;
   }
   override async askChoice(field: keyof Choices, opts: InlineOptions) {
     await this.detour(field, opts, optionNames(field));
@@ -449,7 +479,7 @@ export class Workspace extends Prompter {
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
         const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
-        const client = draft.answers.client;
+        let client = draft.answers.client;
         const pageLines = [
           ...(saveWarning ? [saveWarning] : []),
           ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
@@ -463,8 +493,13 @@ export class Workspace extends Prompter {
         while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
           const index = action.option === 'all' ? undefined : action.option ?? page.index;
           const item = index === undefined ? undefined : editor.items[index]!;
-          await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
+          const picked = await this.detour(field, { env: opts.env, bundlePath: opts.bundlePath, client },
             item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
+          if (picked && !client) {
+            draft.answers.client = client = picked;
+            page.summary = this.summary = draft.summary();
+            blockedNotice = undefined;
+          }
           action = await this.show(page);
         }
         draft.highlights[field] = page.index;
