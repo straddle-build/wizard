@@ -1424,7 +1424,7 @@ function buildRequiredChanges(ctx: {
     });
   }
 
-  if (detectedNotifications.includes('polling')) {
+  if (detectedNotifications.includes('status_polling')) {
     const hasWebhooks = capSet.has('webhooks');
     items.push({
       id: 'deprecation-polling',
@@ -1517,7 +1517,7 @@ const CAPABILITY_RECOMMENDATIONS: readonly CapabilityRecommendationSpec[] = [
     title: 'Signed webhook notifications',
     summary: 'Receive real-time signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) with signature verification instead of polling.',
     relevance: (detected, notifications, directApi) => {
-      if (notifications.includes('polling')) return 'Recommended to replace detected status polling with event-driven webhooks.';
+      if (notifications.includes('status_polling')) return 'Recommended to replace detected status polling with event-driven webhooks.';
       if (detected.size > 0 || directApi) return 'Recommended for reliable async payment and paykey status tracking.';
       return null;
     },

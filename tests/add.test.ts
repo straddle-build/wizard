@@ -105,7 +105,7 @@ test('detectedAddCapabilities, missingAddCapabilities, and capabilityPickerHint 
 
   const pollingOnly: StraddleUsage = {
     capabilities: ['charges', 'bridge'],
-    notifications: ['polling'],
+    notifications: ['status_polling'],
     directApi: false,
     files: ['src/charges.ts', 'src/poll.ts'],
   };
@@ -130,7 +130,7 @@ test('detectedAddCapabilities, missingAddCapabilities, and capabilityPickerHint 
 test('addPlanPrompt and addBuildPrompt target additive contract files and preserve prior integration reports', () => {
   const pollingUsage: StraddleUsage = {
     capabilities: ['charges'],
-    notifications: ['polling'],
+    notifications: ['status_polling'],
     directApi: false,
     files: ['src/charges.ts'],
   };

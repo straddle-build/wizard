@@ -1231,7 +1231,7 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
       },
       expected: {
         capabilities: ['payouts', 'embed'],
-        notifications: ['polling'],
+        notifications: ['polling_endpoint'],
         directApi: false,
         files: ['app/payouts.py', 'app/sync.py'],
       },
@@ -1266,7 +1266,7 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
       },
       expected: {
         capabilities: ['charges', 'payouts'],
-        notifications: ['polling'],
+        notifications: ['polling_endpoint'],
         directApi: false,
         files: ['payments/straddle.go'],
       },
@@ -1319,6 +1319,48 @@ test('recognizes the versioned payment events a Straddle webhook consumes', () =
   });
 });
 
+test('distinguishes Straddle event consumers from resource status loops and one-off reads', () => {
+  const cases: [string, string[]][] = [
+    ['setInterval(() => client.events.list(), 5000)', ['polling_endpoint']],
+    ['pollStraddleEvents()', ['polling_endpoint']],
+    ['poll_straddle_event_batch()', ['polling_endpoint']],
+    ['fetch("/consumer/my-app/commit")', ['polling_endpoint']],
+    ['fetch(url + "?starting_position=earliest")', ['polling_endpoint']],
+    ['setInterval(() => client.charges.get(id), 5000)', ['status_polling']],
+    ['setInterval(() => fetch("/v1/payouts?limit=10"), 5000)', ['status_polling']],
+    ['poll_paykey_status()', ['status_polling']],
+    ['pollCharge(id)', ['status_polling']],
+    ['client.charges.get(id)', []],
+    ['client.events.poll(); schedule(() => client.paykeys.retrieve(id))', ['polling_endpoint', 'status_polling']],
+  ];
+  for (const [code, expected] of cases) {
+    const repo = tempDir('straddle-notifications');
+    writeFiles(repo, { 'app.ts': `const client = new Straddle();\n${code}` });
+    assert.deepEqual(discover(repo, []).straddleUsage?.notifications, expected, code);
+  }
+});
+
+test('recognizes a standalone polling consumer without an API key or Straddle SDK', () => {
+  const repo = tempDir('straddle-consumer');
+  writeFiles(repo, {
+    'consumer.py': `
+import os, requests, time
+url = os.environ["STRADDLE_POLLING_URL"] + "/consumer/my-app"
+headers = {"Authorization": "Bearer " + os.environ["STRADDLE_POLLING_TOKEN"]}
+while True:
+    batch = requests.get(url, headers=headers).json()["data"]
+    for item in batch:
+        if item["eventType"] == "charge.event.v1":
+            store(item["payload"])
+    if batch:
+        requests.post(url + "/commit", headers=headers, json={"offset": batch[-1]["offset"]})
+    time.sleep(5)
+` });
+  assert.deepEqual(discover(repo, []).straddleUsage, {
+    capabilities: ['charges'], notifications: ['polling_endpoint'], directApi: false, files: ['consumer.py'],
+  });
+});
+
 test('detects direct Straddle HTTP API usage without a declared SDK and leaves greenfield repos null', () => {
   const directRepo = tempDir('straddle-direct-http');
   writeFiles(directRepo, {
@@ -1339,7 +1381,7 @@ test('detects direct Straddle HTTP API usage without a declared SDK and leaves g
   assert.equal(directFacts.straddleSdk, null);
   assert.deepEqual(directFacts.straddleUsage, {
     capabilities: ['charges', 'payouts'],
-    notifications: ['polling'],
+    notifications: ['polling_endpoint'],
     directApi: true,
     files: ['src/charges.ts', 'src/events.ts', 'src/payouts.ts'],
   });

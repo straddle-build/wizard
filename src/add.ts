@@ -146,7 +146,7 @@ export function capabilityPickerHint(capability: AddCapability, usage: StraddleU
   if (isCapabilityDetected(capability, usage)) {
     return `${spec.summary} (already detected; extend or harden)`;
   }
-  if (capability === 'webhooks' && usage?.notifications.includes('polling')) {
+  if (capability === 'webhooks' && usage?.notifications.includes('status_polling')) {
     return 'Signed webhook notifications (recommended; polling detected in this repo)';
   }
   return spec.summary;
@@ -157,7 +157,7 @@ export function addPlanPrompt(
   options: { usage?: StraddleUsage | null; hasPriorPlan?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const spec = ADD_CAPABILITY_SPECS[capability];
-  const pollingNote = capability === 'webhooks' && options.usage?.notifications.includes('polling')
+  const pollingNote = capability === 'webhooks' && options.usage?.notifications.includes('status_polling')
     ? 'Polling is currently detected in this repo. Plan how to add signed webhook notifications and safely replace or complement polling without breaking existing payment flows.'
     : null;
   const priorPlanNote = options.hasPriorPlan

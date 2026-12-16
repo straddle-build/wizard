@@ -3517,7 +3517,7 @@ test('direct HTTP Straddle usage without SDK opens Existing Integration menu, ha
   const nonGit = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: directRepo, claude: fakeClaude(), input: ['5', '10'] });
   assert.equal(nonGit.code, 130);
   assert.match(nonGit.stdout, /Straddle SDK\s+none declared/);
-  assert.match(nonGit.stdout, /Straddle usage\s+Charges; direct HTTP API; notifications: Polling; files: src\/pay\.ts/);
+  assert.match(nonGit.stdout, /Straddle usage\s+Charges; direct HTTP API; notifications: Polling endpoint; files: src\/pay\.ts/);
   assert.match(nonGit.stdout, /not a Git repository.*straddle-wizard review --base <ref>/);
 
   // Manual mode & Cursor mode: Review local diff explains requirement and returns cleanly to menu.

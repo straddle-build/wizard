@@ -598,7 +598,7 @@ describe('gap classification: required changes vs product-relevant optional feat
         });
 
         assert.deepEqual(report.detectedCapabilities, ['charges']);
-        assert.deepEqual(report.detectedNotifications, ['polling']);
+        assert.deepEqual(report.detectedNotifications, ['status_polling']);
 
         const breakingGap = report.requiredChanges.find((g) => g.id === 'sdk-breaking-1.1.0');
         assert.ok(breakingGap);
