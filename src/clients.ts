@@ -54,7 +54,7 @@ export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
     fallback: chatFallback,
   },
   omp: {
-    support: 'verified', wake: 'An async bash receiver with a notify regex wakes idle OMP without replacing a draft. '
+    support: 'verified', wake: 'An async bash receiver with a notify regex wakes idle OMP without replacing a draft, on macOS and Linux, not native Windows. '
       + 'Job completion replays earlier lines. Handle disconnect or decline and ignore selections already processed for that revision.',
     fallback: 'Tell OMP to check Companion or answer in chat.',
   },

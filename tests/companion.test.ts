@@ -191,12 +191,14 @@ test('OMP requires a valid session and a matching live terminal owner before ope
   for (const override of [
     { PI_SESSION_ID: undefined, OMP_BASH_SESSION: undefined }, { PI_SESSION_ID: 'bad id', OMP_BASH_SESSION: undefined },
     { PI_TERMINAL_OWNER_PID: undefined }, { PI_TERMINAL_OWNER_PID: `0${process.pid}`, OMP_BASH_SESSION: undefined },
-    { OMP_BASH_SESSION: '' }, { OMP_BASH_SESSION: `other-session@${process.pid}` }, { OMP_BASH_SESSION: `omp-session@${process.ppid}` },
+    { OMP_BASH_SESSION: undefined }, { OMP_BASH_SESSION: '' }, { OMP_BASH_SESSION: `other-session@${process.pid}` },
+    { OMP_BASH_SESSION: `omp-session@${process.ppid}` },
   ]) {
     assert.match((await call(args, undefined, override)).error, /live OMP session/);
   }
   const dead = 2147483647;
-  assert.match((await call(args, undefined, { PI_TERMINAL_OWNER_PID: String(dead), OMP_BASH_SESSION: undefined }, dead)).error, /live OMP session/);
+  assert.match((await call(args, undefined, { PI_TERMINAL_OWNER_PID: String(dead), OMP_BASH_SESSION: `omp-session@${dead}` }, dead)).error,
+    /live OMP session/);
   for (const ancestor of [null, process.ppid]) {
     assert.match((await call(args, undefined, {}, ancestor)).error, /live OMP session/);
   }
@@ -205,7 +207,7 @@ test('OMP requires a valid session and a matching live terminal owner before ope
   assert.equal(existsSync(state), false);
   const { json } = await call([...args, '--client', 'omp'], { question }, claude);
   assert.ok(json.runId);
-  assert.equal((await call(args, undefined, { OMP_BASH_SESSION: undefined })).json.runId, json.runId);
+  assert.equal((await call(args)).json.runId, json.runId);
 });
 
 test('only the owning OMP session can receive, check and sync a selection', async t => {
@@ -251,6 +253,29 @@ test('the CLI finds the Codex ancestor through a shell with a closing parenthesi
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
+test('the CLI binds OMP to the terminal owner only when it is a live omp ancestor', { skip: process.platform !== 'linux' }, t => {
+  const { root, env, repo, file, state } = fixture(t, { PI_SESSION_ID: 'omp-session' });
+  const binary = join(root, 'omp');
+  symlinkSync(process.execPath, binary);
+  const runAs = (owner: string) => spawnSync(binary, ['-e', `
+    const owner = ${owner};
+    const shell = 'require("node:child_process").execFileSync(process.execPath, '
+      + ${JSON.stringify(JSON.stringify([CLI, 'companion', 'open', '--no-launch']))} + ', { stdio: "inherit" })';
+    require('node:child_process').execFileSync(process.execPath, ['-e', shell], { stdio: 'inherit', env: {
+      ...process.env, PI_TERMINAL_OWNER_PID: String(owner), OMP_BASH_SESSION: 'omp-session@' + owner,
+    } });
+    console.log(owner);`], { cwd: repo, env, encoding: 'utf8', input: JSON.stringify({ question }) });
+  const foreign = runAs('process.ppid');
+  assert.equal(foreign.status, 1, foreign.stderr);
+  assert.match(foreign.stderr, /live OMP session/);
+  assert.equal(existsSync(state), false);
+  const result = runAs('process.pid');
+  assert.equal(result.status, 0, result.stderr);
+  const run = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(run.client, 'omp');
+  assert.equal(run.agentPid, Number(result.stdout.trim().split('\n').at(-1)));
+});
+
 test('the CLI refuses a Codex thread without a Codex ancestor', { skip: process.platform === 'win32' || 'CODEX_THREAD_ID' in process.env }, t => {
   const { env, repo, state } = fixture(t, codex);
   const result = spawnSync(process.execPath, [CLI, 'companion', 'open', '--no-launch'],
@@ -271,6 +296,18 @@ test('Codex Companion refuses native Windows with a platform message', async t =
   const error = stderr.read().toString();
   assert.match(error, /not available on native Windows\. Answer in chat\./);
   assert.doesNotMatch(error, /sandbox/);
+  assert.equal(existsSync(state), false);
+});
+
+test('OMP Companion refuses native Windows with a platform message', async t => {
+  const { env, repo, state } = fixture(t, omp);
+  const stderr = new PassThrough();
+  const code = await runCompanionAgentCommand(['open', '--no-launch'], {
+    env, cwd: repo, stdin: Readable.from([JSON.stringify({ question })]), stdout: new PassThrough(), stderr,
+    platform: 'win32', resolveOmpPid: () => process.pid,
+  });
+  assert.equal(code, 1);
+  assert.match(stderr.read().toString(), /OMP Companion is not available on native Windows\. Answer in chat\./);
   assert.equal(existsSync(state), false);
 });
 

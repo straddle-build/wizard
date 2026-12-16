@@ -191,7 +191,8 @@ function owner({
   const message = `Run Companion from a live ${CLIENT_LABEL[client]} session.`;
   requireValid(sessionId && SESSION_ID.test(sessionId) && pid && /^[1-9]\d*$/.test(pid) && validPid(agentPid) && alive(agentPid), message);
   if (client === 'omp') {
-    requireValid(env.OMP_BASH_SESSION === undefined || env.OMP_BASH_SESSION === `${sessionId}@${agentPid}`, message);
+    requireValid(env.OMP_BASH_SESSION === `${sessionId}@${agentPid}`, message);
+    requireValid(platform !== 'win32', 'OMP Companion is not available on native Windows. Answer in chat.');
     requireValid(resolveOmpPid() === agentPid, message);
   }
   return { client, sessionId, agentPid };
