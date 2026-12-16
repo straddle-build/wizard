@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { agentPreferencePath, saveAgentPreference } from '../src/agent-choice.ts';
 import { askDocLinks, askPermissionNotice, loadAskInstructions, runAsk } from '../src/ask.ts';
 import {
   askCommand, CLAUDE_ASK_REQUIRED_FLAGS, CODEX_ASK_REQUIRED_FLAGS, codexAskMcp,
@@ -186,9 +187,14 @@ const args = process.argv.slice(2);
 const cwd = process.cwd();
 const env = process.env;
 if (args[0] === '--version') {
-  if (cwd === ${JSON.stringify(project)}) process.exit(42);
+  if (cwd === ${JSON.stringify(project)} || env.STRADDLE_API_KEY || env.STRADDLE_ENVIRONMENT || env.STRADDLE_BASE_URL) process.exit(42);
   console.log(${JSON.stringify(isCodex ? 'codex-cli 0.156.1' : '2.1.348 (Claude Code)')});
   process.exit(0);
+}
+if (['auth', 'login', 'status'].includes(args[0])) {
+  if (cwd === ${JSON.stringify(project)} || env.STRADDLE_API_KEY || env.STRADDLE_ENVIRONMENT || env.STRADDLE_BASE_URL) process.exit(42);
+  console.log(JSON.stringify({loggedIn: ${loggedIn}, isAuthenticated: ${loggedIn}}));
+  process.exit(args[0] === 'login' && !${loggedIn} ? 1 : 0);
 }
 if (env.HOME !== ${JSON.stringify(home)} || env.CODEX_HOME !== ${JSON.stringify(env.CODEX_HOME)} ||
     Object.keys(env).some(key => key.startsWith('STRADDLE_') || key === 'INIT_CWD' || key === 'OLDPWD') ||
@@ -196,10 +202,6 @@ if (env.HOME !== ${JSON.stringify(home)} || env.CODEX_HOME !== ${JSON.stringify(
 if (args[0] === '--help' || (args[0] === 'exec' && args[1] === '--help')) {
   console.log(${JSON.stringify(defaultHelp)});
   process.exit(0);
-}
-if (['auth', 'login', 'status'].includes(args[0])) {
-  console.log(JSON.stringify({loggedIn: ${loggedIn}, isAuthenticated: ${loggedIn}}));
-  process.exit(args[0] === 'login' && !${loggedIn} ? 1 : 0);
 }
 if (${isCodex} && args.includes('mcp') && args.includes('list') && args.includes('--json')) {
   const mcpArg = args.find(arg => arg.startsWith('mcp_servers='));
@@ -849,33 +851,30 @@ test('Codex Ask rejects incomplete or failed JSONL turns', async t => {
 });
 
 test('signed-out, missing, or too-old Codex gives a Codex-specific reason and docs links without ever calling Claude Code', async t => {
-  // Signed-out Codex with signed-in Claude present.
   {
     const f = fixture(t);
     f.agent('claude', 'process.exit(90)', true);
     f.agent('codex', 'process.exit(91)', false);
-    assert.equal(await f.run(question, 'codex'), 1);
+    assert.equal(await f.run(question, 'codex'), 1, 'signed-out Codex must exit 1');
     const out = f.chunks.join('');
     assert.match(out, /Codex is not signed in[\s\S]*codex login/);
     assert.match(out, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
     assert.throws(f.launch, /ENOENT/);
   }
-  // Missing Codex with signed-in Claude present.
   {
     const f = fixture(t);
     f.agent('claude', 'process.exit(90)', true);
-    assert.equal(await f.run(question, 'codex'), 1);
+    assert.equal(await f.run(question, 'codex'), 1, 'missing Codex must exit 1');
     const out = f.chunks.join('');
     assert.match(out, /Codex is not installed[\s\S]*codex login/);
     assert.match(out, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
     assert.throws(f.launch, /ENOENT/);
   }
-  // Too-old Codex lacking required exec flags with signed-in Claude present.
   {
     const f = fixture(t);
     f.agent('claude', 'process.exit(90)', true);
     f.agent('codex', 'process.exit(91)', true, 'Usage: codex exec [OPTIONS]\n  --json\n');
-    assert.equal(await f.run(question, 'codex'), 1);
+    assert.equal(await f.run(question, 'codex'), 1, 'old Codex missing flags must exit 1');
     const out = f.chunks.join('');
     assert.match(out, /Codex does not support the required headless Ask read-only flags[\s\S]*Update Codex/);
     assert.match(out, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
@@ -938,3 +937,79 @@ nested.on('spawn', () => guideAnswer('Ready for review.'));
     assert.deepEqual(readdirSync(f.home), []);
   });
 }
+
+test('CLI ask resolves agent via flag, launcher, saved preference, and only-ready without unintended saves', async t => {
+  {
+    const f = fixture(t);
+    f.agent('claude', `guideAnswer('Answer from Claude.');`);
+    f.agent('codex', `guideAnswer('Answer from Codex.');`);
+    saveAgentPreference(f.env, 'codex');
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /^Asking Codex \.\.\./);
+    assert.match(r.stdout, /Answer from Codex\./);
+    const overridden = await runWizard(['ask', '--client', 'claude', question], { cwd: f.project, env: f.env });
+    assert.equal(overridden.code, 0, overridden.stderr + overridden.stdout);
+    assert.match(overridden.stdout, /^Asking Claude Code \.\.\./);
+    assert.equal(JSON.parse(readFileSync(agentPreferencePath(f.env), 'utf8')).client, 'codex', '--client must not overwrite saved preference');
+    const launched = await runWizard(['ask', question], { cwd: f.project, env: { ...f.env, CLAUDE_CODE_SESSION_ID: 'sess-1' } });
+    assert.equal(launched.code, 0, launched.stderr + launched.stdout);
+    assert.match(launched.stdout, /^Asking Claude Code \.\.\./);
+    assert.equal(JSON.parse(readFileSync(agentPreferencePath(f.env), 'utf8')).client, 'codex', 'launcher must not overwrite saved preference');
+  }
+  {
+    const f = fixture(t);
+    f.agent('codex', `guideAnswer('Only Codex is ready.');`);
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /^Asking Codex \.\.\./);
+    assert.match(r.stdout, /Only Codex is ready\./);
+    assert.equal(existsSync(agentPreferencePath(f.env)), false, 'only-ready selection must not write preference');
+  }
+  {
+    const f = fixture(t);
+    f.agent('claude', `guideAnswer('Default non-interactive Claude.');`);
+    f.agent('codex', `guideAnswer('Codex should not be chosen by default.');`);
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /^Asking Claude Code \.\.\./);
+    assert.equal(existsSync(agentPreferencePath(f.env)), false, 'non-interactive multi-agent fallback must not write preference');
+  }
+});
+
+test('CLI ask stops with blocked reason in non-interactive mode when saved agent is signed out or unsupported and never starts another agent', async t => {
+  {
+    const f = fixture(t);
+    f.agent('claude', 'process.exit(90)', true);
+    f.agent('codex', 'process.exit(91)', false);
+    saveAgentPreference(f.env, 'codex');
+    const r = await runWizard(['ask', question, 'sk_test_private123'], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    assert.match(r.stdout, /Codex: Sign in with codex login/);
+    assert.match(r.stdout, /No other agent was started/);
+    assert.match(r.stdout, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
+    assert.doesNotMatch(r.stdout, /sk_test_private123/);
+    assert.throws(f.launch, /ENOENT/);
+  }
+  {
+    const f = fixture(t);
+    f.agent('claude', 'process.exit(90)', true);
+    f.agent('codex', 'process.exit(91)', true);
+    saveAgentPreference(f.env, 'cursor');
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    assert.match(r.stdout, /Cursor can't run Ask in Wizard/);
+    assert.match(r.stdout, /No other agent was started/);
+    assert.match(r.stdout, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
+    assert.throws(f.launch, /ENOENT/);
+  }
+  {
+    const f = fixture(t);
+    saveAgentPreference(f.env, 'codex');
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
+    assert.equal(r.code, 1, r.stderr + r.stdout);
+    assert.match(r.stdout, /Codex isn't installed/);
+    assert.match(r.stdout, /No other agent was started/);
+    assert.throws(f.launch, /ENOENT/);
+  }
+});
