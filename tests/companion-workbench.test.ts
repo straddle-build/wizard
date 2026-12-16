@@ -167,6 +167,22 @@ test('local and agent previews never answer, preserve focus on resize and only f
   assert.match(screen(), /Sent.*Embedded form/);
 });
 
+test('Companion sends only a single unmodified Enter with lock keys on', rich, async t => {
+  const { input, s } = await terminal(t);
+  input.write('\n');
+  input.write('\x1b[13;66u');
+  input.write('\x1b[13;131u');
+  input.write('\x1b[13;197u');
+  input.write('\x1b[13;193:2u');
+  input.write('\x1b[13;193:3u');
+  input.write('\x1b[13;193u\x1b[13;193u');
+  input.write('x\x1b[13;193u');
+  input.write('\x1b[200~\x1b[13;193u\x1b[201~');
+  assert.deepEqual(s.answers, []);
+  input.write('\x1b[13;193u');
+  assert.deepEqual(s.answers, [[7, 'a']]);
+});
+
 test('a queued revision cannot change what Enter sends before the new question is painted', rich, async t => {
   const { screen, input, output, s, app } = await terminal(t);
   app.press('down');
@@ -425,6 +441,20 @@ for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {
     assert.equal(io.input.isRaw, false);
   });
 }
+
+test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, async t => {
+  const io = streams(t);
+  const result = runCompanionDisclosure(request, io);
+  await io.see('Decline');
+  io.input.write('\x1b[A');
+  io.input.write('\x1b[13;129:2u');
+  io.input.write('\x1b[13;129:3u');
+  io.input.write('\x1b[13;133u');
+  assert.equal(io.input.isRaw, true);
+  io.input.write('\x1b[13;129u');
+  io.input.write('2');
+  assert.equal(await result, 'allow');
+});
 
 test('approved view without a question uses the full panel in small terminals, scrolls directly and clears on tampering', rich, async t => {
   const s = session();

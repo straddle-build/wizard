@@ -152,6 +152,8 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   }, action => actions.push(action));
   input.write('\r');
   while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
+  input.write('\x1b[13;129:2u');
+  input.write('\x1b[13;129:3u');
   assert.deepEqual(actions, [{ kind: 'choose', index: 0 }]);
   input.write('\x1b[B');
   input.write('\r');
@@ -161,6 +163,22 @@ test('only a fresh Enter on the new screen can approve the next action', rich, a
   assert.equal(output.listenerCount('resize'), 0);
   assert.equal(input.isRaw, false);
   assert.equal(input.isPaused(), true);
+});
+
+test('only a fresh Enter reviews a masked key, preserving pasted bytes that look like Enter', rich, async t => {
+  const { input, actions, written } = await terminal(t, { kind: 'secret', title: 'Sandbox key' });
+  input.write('\x1b[20');
+  input.write('0~fixture');
+  input.write('\x1b[13;129u');
+  input.write('\x1b[201~');
+  input.write('\n');
+  input.write('\x1b[13;130u');
+  input.write('\x1b[13;129:2u');
+  input.write('\x1b[13;129:3u');
+  assert.deepEqual(actions, []);
+  assert.doesNotMatch(written(), /fixture/);
+  input.write('\x1b[13;193:1u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'fixture\x1b[13;129u' }]);
 });
 
 test('a masked Sandbox paste never becomes a search and Ctrl+C returns the terminal before interrupting', rich, async t => {
@@ -199,6 +217,23 @@ async function homeTerminal(t: TestContext) {
   });
   return terminal(t, home);
 }
+
+test('Ghostty Enter with Num Lock submits the Home question', rich, async t => {
+  const { input, actions } = await homeTerminal(t);
+  input.write('what are charges?');
+  input.write('\x1b[13;129u');
+  input.write('\x1b[13;129:3u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
+});
+
+test('Ghostty Enter with Caps Lock opens the highlighted Home task even across reads', rich, async t => {
+  const { input, screen, actions } = await homeTerminal(t);
+  input.write('\x1b[B');
+  assert.match(screen(), /> Build an integration/);
+  input.write('\x1b[13;6');
+  input.write('5u\x1b[13;65:3u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
 
 test('Home focuses the question first, keeps all groups visible and preserves the selection across resize', rich, async t => {
   const { app, actions, screen, resize, written } = await homeTerminal(t);
