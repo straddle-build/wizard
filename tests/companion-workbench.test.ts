@@ -156,7 +156,6 @@ test('local and agent previews never answer, preserve focus on resize and only f
   assert.match(screen(), /Modified after approval/);
   assert.doesNotMatch(screen(), /12345678/);
   input.write('\x1b[13;1:2u');
-  input.write('\r\r');
   input.write('\x1b[200~\r');
   input.write('\r\x1b[201~');
   app.press('shift+enter');
@@ -167,24 +166,20 @@ test('local and agent previews never answer, preserve focus on resize and only f
   assert.match(screen(), /Sent.*Embedded form/);
 });
 
-test('Companion sends only a single unmodified Enter with lock keys on', rich, async t => {
+test('Companion sends the navigated answer once on an unmodified Enter with lock keys on', rich, async t => {
   const { input, s } = await terminal(t);
   input.write('\n');
   input.write('\x1b[13;66u');
   input.write('\x1b[13;131u');
   input.write('\x1b[13;197u');
-  input.write('\x1b[13;257u');
+  input.write('\x1b[13;137u');
   input.write('\x1b[13;193:2u');
   input.write('\x1b[13;193:3u');
-  input.write('\x1b[13;193u\x1b[13;193u');
-  input.write('x\x1b[13;193u');
-  input.write('\x1b[13;19');
-  input.write('3ux');
   input.write('\x1b[200~\x1b[13;193u\x1b[201~');
   input.write('\n');
   assert.deepEqual(s.answers, []);
-  input.write('\x1b[13;193u');
-  assert.deepEqual(s.answers, [[7, 'a']]);
+  input.write('\x1b[1;193:1B\x1b[1;193:3B\x1b[13;193u\x1b[13;193:3u');
+  assert.deepEqual(s.answers, [[7, 'b']]);
 });
 
 test('a queued revision cannot change what Enter sends before the new question is painted', rich, async t => {
@@ -435,10 +430,11 @@ for (const [number, choice] of [['1', 'allow'], ['2', 'decline']] as const) {
     const io = streams(t);
     const result = runCompanionDisclosure(request, io);
     await io.see('Decline');
+    io.input.write('\x1b[200~1\x1b[201~');
     io.input.write('\x1b[200~1\r\x1b[201~');
     io.input.write('\x1b[13;1:2u');
     io.input.write('\r');
-    io.input.write(number);
+    io.input.write(number === '1' ? '12' : '21');
     assert.equal(await result, choice);
     assert.match(io.bytes(), /Claude Code/);
     assert.match(io.bytes(), /8d6c21/);
@@ -456,31 +452,21 @@ test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, as
   io.input.write('\x1b[13;133u');
   assert.equal(io.input.isRaw, true);
   io.input.write('\x1b[13;129u');
-  io.input.write('2');
-  assert.equal(io.input.isRaw, true);
-  io.input.write('\x1b[13;129:3u');
   assert.equal(await result, 'allow');
 });
 
-test('Return held on Allow keeps the disclosure until keyup, then only a fresh tap answers', rich, async t => {
+test('reported Return repeats after Allow do not answer the first question', rich, async t => {
   const io = streams(t);
   const s = session();
   const allowed = runCompanionDisclosure(request, io);
   await io.see('Decline');
-  io.input.write('\x1b[1;193:1A');
-  io.input.write('\x1b[1;193:3A');
-  for (let report = 0; report < 10; report++) io.input.write('\x1b[13;193u');
-  io.input.write('\x1b[1;193:1B');
-  io.input.write('\x1b[1;193:3B');
-  io.input.write('2');
-  assert.equal(io.input.isRaw, true);
-  io.input.write('\x1b[13;193:');
-  io.input.write('3u');
+  io.input.write('\x1b[1;193:1A\x1b[1;193:3A\x1b[13;193u');
   assert.equal(await allowed, 'allow');
   const ui = await openCompanionTerminal(s.host, io);
   assert.ok(ui);
   t.after(() => { if (io.input.isRaw) ui.app.stop(); });
   await io.see('Hosted checkout');
+  io.input.write('\x1b[13;193:2u\x1b[13;193:3u');
   assert.deepEqual(s.answers, []);
   io.input.write('\x1b[13;193u');
   io.input.write('\x1b[13;193:3u');

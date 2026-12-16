@@ -1,6 +1,6 @@
 {
   "name": "@straddlecom/wizard",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Guided terminal setup that hands a Straddle integration to your local coding agent through the versioned Straddle skills.",
   "license": "Apache-2.0",
   "repository": {
@@ -32,6 +32,6 @@
   },
   "optionalDependencies": {
     "@straddlecom/cli": "^1.2.0",
-    "tui": "0.5.0"
+    "tui": "0.5.2"
   }
 }
