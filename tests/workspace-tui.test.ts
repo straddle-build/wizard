@@ -240,6 +240,17 @@ async function homeTerminal(t: TestContext) {
   return terminal(t, home);
 }
 
+test('a split Return release lets the next Ghostty tap open the focused task', rich, async t => {
+  const { input, actions, screen } = await homeTerminal(t);
+  input.write('\x1b[1;193:3A');
+  input.write('\x1b[13;193u');
+  assert.match(screen(), /> Build an integration/);
+  input.write('\x1b[13;193:');
+  input.write('3u');
+  input.write('\x1b[13;193u\x1b[13;193:3u');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
 test('terminals without keyup reports can still tap Enter twice with Num Lock on', rich, async t => {
   const { input, actions, screen } = await homeTerminal(t);
   input.write('\x1b[13;129u');
