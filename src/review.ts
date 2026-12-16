@@ -5,11 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Bundle } from './bundle.ts';
-import { CLIENT_LABEL, codexMcpOff, reviewCommand, reviewSettings, type Command } from './clients.ts';
+import { CLIENT_LABEL, claudeCommandHook, codexMcpOff, reviewCommand, reviewSettings, type Command } from './clients.ts';
 import { followCodex } from './codex.ts';
 import { SKIPPED_DIRS, globPattern, isPythonVenvDir, openRegular, sensitiveReason } from './discovery.ts';
 import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
-import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
+import { prepareCommand, resolveExecutable, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { REVIEW_SKILL } from './programs.ts';
@@ -1088,9 +1088,12 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
   const { promise, resolve } = Promise.withResolvers<ReviewProcessExit>();
   let child: ChildProcess;
   try {
-    child = capture
-      ? spawn(bin, command.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
-      : spawnInteractive(bin, command.args, cwd, env);
+    if (capture) {
+      const prepared = prepareCommand(bin, command.args, env);
+      child = spawn(prepared.bin, prepared.args, { ...prepared.options, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    } else {
+      child = spawnInteractive(bin, command.args, cwd, env);
+    }
   } catch (error) {
     return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelled: false, stdout: '', stderr: '' });
   }
@@ -1118,32 +1121,7 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
     });
   }
   const signalTree = (signal: NodeJS.Signals) => {
-    if (!child.pid) return;
-    const safe = safeSubprocessEnv(process.env);
-    const ps = resolveExecutable('ps', safe);
-    let pids = [child.pid];
-    if (ps) {
-      try {
-        const out = execFileSync(ps, ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env: safe });
-        const children = new Map<number, number[]>();
-        for (const line of out.trim().split('\n')) {
-          const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-          if (pid && ppid !== undefined) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-        }
-        const tree: number[] = [];
-        for (const stack = [child.pid]; stack.length;) {
-          const pid = stack.pop()!;
-          tree.push(pid);
-          stack.push(...(children.get(pid) ?? []));
-        }
-        pids = tree;
-      } catch {
-        // Fall back to signaling the direct child.
-      }
-    }
-    for (const pid of pids) {
-      try { process.kill(pid, signal); } catch { /* already exited */ }
-    }
+    if (child.pid) terminateProcessTree(child.pid, signal);
   };
   const onSigint = () => {
     const sig: NodeJS.Signals = cancelled ? 'SIGKILL' : 'SIGTERM';
@@ -1322,8 +1300,7 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
   }
 
   if (client === 'claude') {
-    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-    const hook = [{ type: 'command', command: [process.execPath, REVIEW_HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', ''].map(quote).join(' ') }];
+    const hook = claudeCommandHook([process.execPath, REVIEW_HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', '']);
     writeFileAtomicNoFollow(
       settingsPath,
       JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2),

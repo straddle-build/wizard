@@ -17,7 +17,7 @@ import {
   releaseCommits, releaseDir, releaseNotes, releasesSince, type Bundle, type BundleCheck, type EditedCopy, type KeptEdits, type Release,
 } from './bundle.ts';
 import {
-  BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, codexMcpOff, detectPickerAgents, displayCommand,
+  BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, claudeCommandHook, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
   listAntigravityConversations, listOpenCodeSessions, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan, type PickerDetection,
@@ -1140,9 +1140,7 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
 interface ClientExit { code: number | null; signal: string | null; error: string | null }
 
 export function claudeHook(eventsFile: string, repo: string, gate: string, protect: string[] = [], platform: NodeJS.Platform = process.platform) {
-  const command = shellCommand([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
-  // PowerShell exits 1 for any failed native command; the hook's own code (2 blocks the tool call) must reach Claude.
-  return [platform === 'win32' ? { type: 'command', shell: 'powershell', command: `${command}\nexit $LASTEXITCODE` } : { type: 'command', command }];
+  return claudeCommandHook([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
 }
 
 export function claudeStatusLine(argv: string[], platform: NodeJS.Platform = process.platform) {

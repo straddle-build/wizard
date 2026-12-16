@@ -875,6 +875,46 @@ test('reviewCommand produces read-only MCP-disabled flags for interactive and no
   assert.equal(reviewCommand({ client: 'cursor', repo: '/repo', settingsPath: '', pluginDir: '/plug', line: 'x', codexConfig: [], nonInteractive: true }), null);
 });
 
+test('standalone Claude review starts through a .cmd shim on Windows and reads its report only through the settings hook, at a hostile repo path', async () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const { repo, env } = gitRepo("hook O'Neil $repo & (x)");
+  const baseRef = gitCommitAll(repo, env, 'base');
+  writeFileSync(join(repo, 'src', 'charge.ts'), 'export const charge = (amt: number) => amt;\n');
+  gitCommitAll(repo, env, 'add charge');
+  const head = diffHeadTreeHash(repo, [], env);
+  assert.ok(head.ok);
+  const report = [BEGIN, cleanReviewReport(head.hash).trimEnd(), END, handoff('clean')].join('\n');
+  const bin = tempDir('hook-agent');
+  // Prints nothing: the report reaches the Wizard only if the SessionStart hook from --settings records the transcript.
+  const agent = `const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const [hook] = JSON.parse(fs.readFileSync(args[args.indexOf('--settings') + 1], 'utf8')).hooks.SessionStart[0].hooks;
+const transcript = process.env.REVIEW_TRANSCRIPT;
+fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: ${JSON.stringify(report)} }] } }) + '\\n');
+const [shell, shellArgs] = hook.shell === 'powershell'
+  ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(hook.command, 'utf16le').toString('base64')]]
+  : ['/bin/sh', ['-c', hook.command]];
+const run = spawnSync(shell, shellArgs, { input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: transcript }), stdio: ['pipe', 'ignore', 'inherit'] });
+process.exit(run.status ?? 1);
+`;
+  if (process.platform === 'win32') {
+    writeFileSync(join(bin, 'claude.cjs'), agent);
+    writeFileSync(join(bin, 'claude.cmd'), '@node "%~dp0claude.cjs" %*\r\n');
+  } else {
+    writeFileSync(join(bin, 'claude'), `#!/usr/bin/env node\n${agent}`, { mode: 0o755 });
+  }
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+  const result = await runStandaloneReview({
+    repo, baseRef, ci: true, json: true, client: 'claude', bundle: check.bundle, exclude: [],
+    env: { ...env, [pathKey]: `${bin}${delimiter}${env[pathKey] ?? ''}`, REVIEW_TRANSCRIPT: join(tempDir('hook-transcript'), 'transcript.jsonl') },
+  });
+  assert.equal(result.reason ?? null, null);
+  assert.equal(result.status, 'clean');
+  assert.equal(result.exitCode, 0);
+});
+
 test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallback, and catches mid-review mutations, hash mismatches, and symlinks', posixOnly, async () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok, check.ok ? '' : check.reason);
