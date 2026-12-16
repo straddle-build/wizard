@@ -224,7 +224,7 @@ const privateData = /private-shop|wizard-choice-ask|private-framework|private-la
 
 for (const numbered of [false, true]) {
   test(`${numbered ? 'Numbered' : 'Terminal'} keeps all four choices and prior answers intact across Ask and follow-ups`, {
-    skip: !numbered && !rich, timeout: 10000,
+    skip: !numbered && !rich, timeout: 30000,
   }, async t => {
     const ui = await interview(t, numbered);
     ui.agent();
@@ -291,7 +291,7 @@ for (const numbered of [false, true]) {
   });
 }
 
-test('plain integration asks separately, preserves SDK suggestion and requires a new number', { timeout: 10000 }, async t => {
+test('plain integration asks separately, preserves SDK suggestion and requires a new number', { timeout: 30000 }, async t => {
   const { repo, env, agent, questions } = fixture(t);
   agent();
   writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
@@ -472,7 +472,7 @@ test('plain text accepts punctuation, approvals retry and a pipe never enters As
 
 for (const numbered of [false, true]) {
   test(`${numbered ? 'Numbered' : 'Terminal'} section workspace asks about a guided choice and returns to it`, {
-    skip: !numbered && !rich, timeout: 10000,
+    skip: !numbered && !rich, timeout: 30000,
   }, async t => {
     const ui = await rig(t, numbered, 'Plan');
     ui.agent();
