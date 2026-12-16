@@ -19,6 +19,7 @@ import type { CompanionDisclosureRequest } from './companion-view.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
+import { investigationOptions, runInvestigation } from './investigate.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
 import { ASK_SKILL, PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
@@ -36,7 +37,7 @@ import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { findActions, formatWhich, isWhichQuery } from './which.ts';
-import { Numbered } from './workspace-screen.ts';
+import { Numbered, type Action, type Screen } from './workspace-screen.ts';
 
 function usage(env: NodeJS.ProcessEnv): string {
   const prefix = wizardCommandPrefix({ env });
@@ -60,6 +61,12 @@ Ask about Straddle, browse payment guides, or work on an integration with your c
 ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git diff from <ref> to HEAD
   ${prefix} playbook list [--json]    Browse payment guides offline without connecting an account
   ${prefix} playbook <name> [--json]  Show the evidence and time basis for a guide without running it
+  ${prefix} investigate [--plain]     Preview and approve one masked payment read in Sandbox or Production in your terminal
+      investigate charge <id> | investigate payout <id> | investigate payments
+      Environment: --env sandbox|production. Without --env, a command with a target follows STRADDLE_ENVIRONMENT and defaults to sandbox.
+      Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
+      Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
+      Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
   ${prefix} ask <question>            Ask a Straddle question using your local coding agent and public Docs MCP (no project or account access)
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
   ${prefix} skill <name>              Run any published skill directly in your coding agent (alias: skill run <name>)
@@ -105,9 +112,10 @@ function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryErr
 }
 function readArgs() {
   try {
-    return parseArgs({
+    const parsed = parseArgs({
       allowPositionals: true,
       options: {
+        ...investigationOptions,
         preview: { type: 'boolean' },
         plain: { type: 'boolean' },
         dir: { type: 'string' },
@@ -125,15 +133,24 @@ function readArgs() {
         version: { type: 'boolean', short: 'v' },
       },
     });
+    if (parsed.positionals[0] !== 'investigate') {
+      const unsupported = Object.keys(parsed.values).find(key => Object.hasOwn(investigationOptions, key));
+      if (unsupported) throw new Error(`--${unsupported} is only supported with ${prefix} investigate.`);
+    }
+    return parsed;
   } catch (error) {
     const rawArgs = process.argv.slice(2);
-    const message = error instanceof Error ? error.message : String(error);
     const valueFlags: Record<string, true> = { '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
+    for (const option of Object.keys(investigationOptions)) valueFlags[`--${option}`] = true;
     let firstCommand: string | undefined;
     for (let i = 0; i < rawArgs.length; i++) {
       const arg = rawArgs[i]!;
       if (Object.hasOwn(valueFlags, arg)) { i++; continue; }
       if (!arg.startsWith('-')) { firstCommand = arg; break; }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (firstCommand === 'investigate') {
+      fail(`Invalid investigate arguments. Use ${prefix} investigate [charge <id> | payout <id> | payments] [--env sandbox|production] [--account <id>] [--plain]. See --help for filters.`);
     }
     if (firstCommand === 'agent-context') {
       failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} agent-context [--json] [--plain] [--bundle <path>].`);
@@ -251,6 +268,27 @@ if (positionals[0] === 'playbook' && (values.json || (!values.help && !values.ve
   }
   await new Promise<void>((done) => process.stdout.write(`${output}\n`, () => done()));
   process.exit(0);
+}
+
+if (positionals[0] === 'investigate') {
+  const unsupported = Object.keys(values).find(key => !['plain', 'help', 'version'].includes(key) && !Object.hasOwn(investigationOptions, key));
+  if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} investigate\`. Approve the preview interactively.`);
+  if (!values.help && !values.version) {
+    const io = new Prompter(process.stdin, process.stdout, values.plain);
+    const screen: Screen | undefined = !io.isInteractive || !process.stdin.setRawMode ? undefined
+      : io.display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
+    const result = await runInvestigation({
+      env, values, positionals: positionals.slice(1),
+      show: screen && (async view => {
+        await screen.discardInput?.();
+        return new Promise<Action>(resolve => screen.show({ project: '', stack: '', section: 'Investigate', lines: [], items: [], index: 0, ...view }, resolve));
+      }),
+    }).finally(() => screen?.release());
+    if (result.code) fail(result.lines.join('\n'), result.code);
+    if (result.lines.length) say(result.lines.join('\n'));
+    await new Promise<void>(done => process.stdout.write('', () => done()));
+    process.exit(0);
+  }
 }
 
 if (values.version) { say(WIZARD_VERSION); process.exit(0); }

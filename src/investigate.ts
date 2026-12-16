@@ -1,0 +1,349 @@
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { displayCommand } from './clients.ts';
+import { safeSubprocessEnv } from './exec-path.ts';
+import { field, parseJson, text } from './json.ts';
+import { redact } from './log.ts';
+import { bundledCliBinary } from './straddle-cli.ts';
+import { sanitize } from './tui.ts';
+import type { Action, View } from './workspace-screen.ts';
+
+export const investigationOptions = {
+  env: { type: 'string' }, account: { type: 'string' }, 'integration-type': { type: 'string' }, limit: { type: 'string' },
+  'external-id': { type: 'string' }, 'customer-id': { type: 'string' }, 'payment-status': { type: 'string' }, 'payment-type': { type: 'string' },
+} as const;
+// A key issued for the other environment never reaches the child process.
+const environments = {
+  sandbox: {
+    label: 'Sandbox', origin: 'https://sandbox.straddle.com', otherKey: /^sk_live_/i,
+    preview: 'Environment: Sandbox (STRADDLE_ENVIRONMENT=sandbox)',
+  },
+  production: {
+    label: 'Production', origin: 'https://production.straddle.com', otherKey: /^sk_test_/i,
+    preview: 'Environment: PRODUCTION (STRADDLE_ENVIRONMENT=production — live account, read-only)',
+  },
+} as const;
+const integrations = { direct: 'Direct', saas: 'SaaS', marketplace: 'Marketplace' };
+const filters = ['external-id', 'customer-id', 'payment-status', 'payment-type'] as const;
+const statuses = ['created', 'scheduled', 'failed', 'cancelled', 'on_hold', 'pending', 'paid', 'reversed', 'validating'];
+const paymentTypes = ['charge', 'payout'];
+export const investigationChoices = {
+  env: Object.keys(environments), 'integration-type': Object.keys(integrations), 'payment-status': statuses, 'payment-type': paymentTypes,
+};
+const liveArgs = ['--data-source', 'live', '--json', '--no-cache', '--no-input'];
+const newestFirst = ['--sort-by', 'created_at', '--sort-order', 'desc'];
+const credential = /\b(?:sk|pk|rk|whsec|paykey)_/i;
+const missingCli = 'Reinstall @straddlecom/wizard with `--include=optional` (without `--omit=optional`) to restore the bundled Straddle CLI.';
+
+type Values = Partial<Record<keyof typeof investigationOptions, string>>;
+type Show = (view: View) => Promise<Action>;
+type EnvironmentName = keyof typeof environments;
+type Target = { kind: 'charge' | 'payout'; id: string } | { kind: 'payments'; limit: number; filters: string[] };
+type Scope = { integrationType: 'direct'; accountId?: never } | { integrationType: 'saas' | 'marketplace'; accountId: string };
+type InvestigationPlan = Readonly<Scope & { environment: EnvironmentName; target: Target; cliArgs: readonly string[]; previewLines: string[] }>;
+
+class InvalidInput extends Error { }
+
+// Merchants choose external IDs, and redact() reads a plain order number of 8 to 17 digits as an account number.
+function argument(value: string, name: string, merchantDefined = false) {
+  if (!value.trim() || value.trimStart().startsWith('-') || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
+    throw new InvalidInput(`${name} requires a non-empty value without control characters or a leading dash.`);
+  }
+  if (credential.test(value) || (!merchantDefined && redact(value) !== value)) {
+    throw new InvalidInput(`Remove credentials and sensitive details from ${name} before previewing a read.`);
+  }
+  return value;
+}
+
+function account(value: string) {
+  if (/\s/.test(value)) throw new InvalidInput('--account requires one embedded account ID without spaces.');
+  return argument(value, '--account');
+}
+
+function targetFor(positionals: string[], values: Values): Target | undefined {
+  const [kind, id] = positionals;
+  if (kind !== 'payments') {
+    if (values.limit !== undefined || filters.some(key => values[key] !== undefined)) {
+      throw new InvalidInput('Use filters and --limit only with investigate payments.');
+    }
+    if (!kind && !positionals.length) return;
+    if ((kind !== 'charge' && kind !== 'payout') || positionals.length !== 2 || !id || !/^[\w-]+$/.test(id)) {
+      throw new InvalidInput('Use investigate charge <id>, investigate payout <id>, or investigate payments.');
+    }
+    return { kind, id: argument(id, `${kind} ID`) };
+  }
+  if (positionals.length !== 1) throw new InvalidInput('Use investigate payments without a positional ID.');
+  const limit = values.limit ?? '10';
+  if (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 25) throw new InvalidInput('--limit must be an integer from 1 to 25.');
+  const args: string[] = [];
+  for (const key of filters) {
+    const value = values[key];
+    if (value === undefined) continue;
+    if (key === 'payment-status' && !statuses.includes(value)) throw new InvalidInput(`Choose --payment-status from ${statuses.join(', ')}.`);
+    if (key === 'payment-type' && !paymentTypes.includes(value)) throw new InvalidInput('Use --payment-type charge or payout.');
+    args.push(`--${key}`, argument(value, `--${key}`, key === 'external-id'));
+  }
+  return { kind, limit: Number(limit), filters: args };
+}
+
+// Without --env, a target given on the command line follows the shell and defaults to Sandbox. The picker asks instead.
+function environmentFor(values: Values, env: NodeJS.ProcessEnv, prefilled: boolean): EnvironmentName | undefined {
+  const name = values.env ?? (prefilled ? env.STRADDLE_ENVIRONMENT ?? 'sandbox' : undefined);
+  if (name === undefined) return;
+  if (name === 'sandbox' || name === 'production') return name;
+  throw new InvalidInput(values.env === undefined
+    ? 'STRADDLE_ENVIRONMENT must be sandbox or production. Pass --env sandbox or --env production to choose.'
+    : 'Use --env sandbox or --env production.');
+}
+
+async function pickEnvironment(show: Show): Promise<EnvironmentName | undefined> {
+  const pick = await show({
+    kind: 'menu', title: 'Which environment do you want to read?', index: 0,
+    items: [{ label: 'Sandbox', hint: 'Test data' }, { label: 'Production', hint: 'Live account, read-only' }],
+  });
+  if (pick.kind === 'choose') return pick.index === 1 ? 'production' : 'sandbox';
+}
+
+async function pickTarget(show: Show, label: string) {
+  const pick = await show({
+    kind: 'menu', title: `Check a ${label} payment`, items: [
+      { label: 'Charge by ID' }, { label: 'Payout by ID' }, { label: 'Search recent payments', hint: 'One page of the 10 newest payments' },
+    ]
+  });
+  if (pick.kind !== 'choose') return;
+  if (pick.index === 2) return targetFor(['payments'], {});
+  const kind = pick.index === 0 ? 'charge' : 'payout';
+  const input = await show({ kind: 'input', title: `Enter the ${label} ${kind} ID` });
+  if (input.kind === 'input') return targetFor([kind, input.value], {});
+}
+
+function childEnvironment(name: EnvironmentName, env: NodeJS.ProcessEnv) {
+  const { label, origin, otherKey } = environments[name];
+  const key = env.STRADDLE_API_KEY;
+  if (key && (key.length > 4096 || !/^[\x21-\x7e]+$/.test(key) || otherKey.test(key))) {
+    throw new InvalidInput(`STRADDLE_API_KEY must be a ${label} key without spaces or line breaks.`);
+  }
+  const base = env.STRADDLE_BASE_URL?.trim().replace(/\/+$/, '');
+  const loopback = base !== undefined && /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(base);
+  if (base && base !== origin && !loopback) throw new InvalidInput(`Unset STRADDLE_BASE_URL or use the ${label} host ${origin}.`);
+  const child = { ...env };
+  // Windows reads environment names case-insensitively, so a differently cased duplicate must not override the pinned values.
+  for (const variable of Object.keys(child)) {
+    if (/^STRADDLE_(?:API_KEY|ENVIRONMENT|BASE_URL)$/i.test(variable)) delete child[variable];
+  }
+  child.STRADDLE_ENVIRONMENT = name;
+  child.STRADDLE_BASE_URL = loopback ? base : origin;
+  if (key) child.STRADDLE_API_KEY = key;
+  return child;
+}
+
+function platformContext(env: NodeJS.ProcessEnv) {
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
+  const file = env.STRADDLE_PLATFORM_CONFIG || (env.STRADDLE_CONFIG ? join(dirname(env.STRADDLE_CONFIG), 'platform.toml')
+    : join(home, '.config', 'straddle', 'platform.toml'));
+  let contents: string;
+  try {
+    contents = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (field(error, 'code') === 'ENOENT') return {};
+    throw new InvalidInput('Cannot read platform.toml. Check Straddle CLI configuration and file permissions.');
+  }
+  const context = new Map<string, string>();
+  for (const line of contents.split(/\r?\n/)) {
+    if (/^\s*(?:#|$)/.test(line)) continue;
+    const match = /^\s*(integration_type|current_account)\s*=\s*(['"])([^'"\\]*)\2\s*(?:#.*)?$/.exec(line);
+    if (!match || context.has(match[1]!)) throw new InvalidInput('Cannot determine account scope from platform.toml. Check `straddle setup`.');
+    context.set(match[1]!, match[3]!);
+  }
+  const type = context.get('integration_type');
+  if (type && !['account', 'saas', 'marketplace'].includes(type)) {
+    throw new InvalidInput('Unknown integration type in platform.toml. Check `straddle setup`.');
+  }
+  return { type: type === 'account' ? 'direct' : type, current: context.get('current_account') };
+}
+
+async function chooseScope(show: Show, env: NodeJS.ProcessEnv, values: Values, label: string): Promise<Scope | undefined> {
+  const { type, current } = platformContext(env);
+  const requested = values['integration-type'];
+  if (requested && type && type !== requested) throw new InvalidInput('The integration type conflicts with platform.toml. Check `straddle setup`.');
+  let integrationType = requested ?? type;
+  if (!integrationType) {
+    const choices = values.account === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
+    const pick = await show({
+      kind: 'menu', title: `Which ${label} integration do you use?`, items: choices.map(key => ({
+        label: key === 'direct' ? 'Direct account' : `Platform (${integrations[key]})`,
+      }))
+    });
+    if (pick.kind !== 'choose') return;
+    integrationType = choices[pick.index];
+  }
+  if (integrationType === 'direct') {
+    if (values.account !== undefined) throw new InvalidInput('Direct accounts cannot use --account. Remove it to continue.');
+    if (!type && current) throw new InvalidInput('The CLI has a saved acting account. Check `straddle setup` before a Direct read.');
+    return { integrationType };
+  }
+  if (integrationType !== 'saas' && integrationType !== 'marketplace') throw new InvalidInput('Check the integration type in platform.toml.');
+  let accountId = values.account;
+  if (accountId === undefined) {
+    const input = await show({ kind: 'input', title: `Enter the ${integrations[integrationType]} embedded account ID`, lines: ['This read requires an explicit --account.'] });
+    if (input.kind !== 'input') return;
+    accountId = account(input.value);
+  }
+  return { integrationType, accountId };
+}
+
+function scopeLabel(scope: Scope) {
+  return scope.integrationType === 'direct' ? 'Direct account (no Straddle-Account-Id header)'
+    : `Platform (${integrations[scope.integrationType]}) · account ${scope.accountId}`;
+}
+
+function planFor(environment: EnvironmentName, scope: Scope, target: Target, env: NodeJS.ProcessEnv): InvestigationPlan {
+  const cliArgs = target.kind === 'payments'
+    ? ['payments', ...liveArgs, '--page-size', String(target.limit), ...newestFirst, ...target.filters]
+    : [`${target.kind}s`, 'get', target.id, ...liveArgs];
+  if (scope.accountId) cliArgs.push('--account', scope.accountId);
+  const previewLines = [
+    environments[environment].preview,
+    ...(env.STRADDLE_BASE_URL?.startsWith('http:') ? [`Loopback target: ${redact(sanitize(env.STRADDLE_BASE_URL))}`] : []),
+    `Scope: ${scopeLabel(scope)}`,
+    `Command: ${displayCommand({ bin: 'straddle', args: cliArgs })}`,
+    'Terminal only (masked live read · no LLM context · no local sync)',
+    'Retries: the bundled CLI may repeat this read up to 3 times after HTTP 429 or 5xx.',
+    'Fields: id, type, status, amount, payment_date, created_at, external_id, masked paykey, status_details (code/reason/source/message/changed_at), request ID and timestamp.',
+  ];
+  return { ...scope, environment, target, cliArgs, previewLines };
+}
+
+function detail(value: unknown) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return redact(sanitize(text(value) ?? '').replace(/[\n\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')).trim() || 'not reported';
+}
+
+function paymentLines(row: unknown, target: Target) {
+  const type = target.kind === 'payments' ? detail(field(row, 'payment_type')) : target.kind;
+  const get = (key: string) => detail(field(row, key));
+  const status = field(row, 'status_details');
+  const paykey = text(field(row, 'paykey'));
+  // The API masks paykeys as `af7***.02.******863`. Only the digits after the final mask are shown.
+  const maskedDigits = paykey?.match(/[*•]+(\d{3,4})$/)?.[1];
+  const externalId = text(field(row, 'external_id'));
+  return [
+    '', `${type} ${get('id')} · Status: ${get('status')}`,
+    `Amount: ${get('amount')} ${get('currency')} (minor units) · Payment date: ${get('payment_date')}`,
+    `Created: ${get('created_at')} · External ID: ${externalId && /^\d+$/.test(externalId) ? externalId : get('external_id')}`,
+    `Paykey: ${paykey ? `****${maskedDigits ?? ''}` : 'not reported'}`,
+    `Status details: ${['code', 'reason', 'source', 'message', 'changed_at'].map(key => `${key}: ${detail(field(status, key))}`).join(' · ')}`,
+  ];
+}
+
+function count(meta: unknown, key: string) {
+  const value = field(meta, key);
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function checkAuth(environment: EnvironmentName) {
+  return `With STRADDLE_ENVIRONMENT=${environment} set, run \`straddle doctor --verify-auth\` to check ${environments[environment].label} access.`;
+}
+
+function formatResult(plan: InvestigationPlan, stdout: string, stderr: string) {
+  const envelope = parseJson(stdout);
+  const results = field(envelope, 'results');
+  const meta = field(results, 'meta');
+  const data = field(results, 'data');
+  const { target } = plan;
+  const unexpected = { code: 1, lines: [`Unexpected response. The CLI did not return the requested live payment data. ${checkAuth(plan.environment)}`] };
+  if (field(field(envelope, 'meta'), 'source') !== 'live') return unexpected;
+  const lines = [
+    `${environments[plan.environment].label} · ${scopeLabel(plan)}`, 'Source: live · straddle CLI · masked read · no local sync',
+    `Request ID: ${detail(field(meta, 'api_request_id'))} · Timestamp: ${detail(field(meta, 'api_request_timestamp'))}`,
+  ];
+  const isPayment = (item: unknown) => Boolean(item) && typeof item === 'object' && !Array.isArray(item);
+  if (target.kind === 'payments') {
+    if (field(results, 'response_type') !== 'array' || !Array.isArray(data) || data.length > target.limit || !data.every(isPayment)) return unexpected;
+    const total = count(meta, 'total_items');
+    const pages = count(meta, 'total_pages');
+    const page = count(meta, 'page_number');
+    const truncated = stderr.split('\n').some(line => field(parseJson(line), 'event') === 'truncated');
+    lines.push(`Filters: ${target.filters.length ? displayCommand({ bin: 'payments', args: target.filters }) : 'none'}`,
+      `Showing ${data.length} of ${total ?? 'unknown'} matching payments, newest first (page ${page ?? 'unknown'} of ${pages ?? 'unknown'}, capped at ${target.limit})`);
+    if (truncated || (pages ?? 0) > 1 || (total ?? 0) > data.length) lines.push('Partial page. These results do not include all matching payments.');
+    else if (total === undefined || pages === undefined) lines.push('The CLI did not report complete pagination. The total may be unknown.');
+    else if (!data.length) lines.push('No matching payments.');
+    for (const payment of data) lines.push(...paymentLines(payment, target));
+  } else {
+    if (field(results, 'response_type') !== 'object' || !isPayment(data)) return unexpected;
+    lines.push(...paymentLines(data, target));
+  }
+  return { code: 0, lines };
+}
+
+// The CLI reports an API failure as `<method> <path> returned HTTP <status>: <body>`. The path and body can hold other numbers.
+function failure(environment: EnvironmentName, status: number | null, diagnostic: string) {
+  const { label } = environments[environment];
+  const http = /\breturned HTTP (\d{3})\b/.exec(diagnostic)?.[1];
+  if (http === '401') return `${label} returned 401. Check your credentials. ${checkAuth(environment)}`;
+  if (http === '403') return `${label} returned 403. Check account permissions. ${checkAuth(environment)}`;
+  if (http === '404') return `${label} returned 404. Check the payment ID, acting account, and environment.`;
+  if (http === '429' || http?.startsWith('5')) return `${label} returned ${http}. Wait before trying again.`;
+  if (status === 4 || /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(diagnostic)) return `Set ${label} credentials with \`straddle auth set-token --stdin\`.`;
+  if (/ETIMEDOUT|timed? out|timeout|deadline exceeded/i.test(diagnostic)) return `The ${label} read timed out. Check your network connection.`;
+  if (/unreachable|connection refused|no such host|dial tcp|ENOTFOUND|ECONN/i.test(diagnostic)) return `Cannot reach ${label}. Check your network connection and STRADDLE_BASE_URL.`;
+  if (/ENOENT|EACCES/.test(diagnostic)) return missingCli;
+  return `The bundled Straddle CLI could not read the payment. ${checkAuth(environment)}`;
+}
+
+function retryNotice(stderr: string) {
+  const retries = stderr.match(/^(?:rate limited, waiting|server error \d+, retrying)/gm)?.length;
+  return retries ? [`The Straddle CLI retried this read ${retries} ${retries === 1 ? 'time' : 'times'} after HTTP 429 or 5xx.`] : [];
+}
+
+export async function runInvestigation({ env, show, cli, positionals = [], values = {} }: {
+  env: NodeJS.ProcessEnv; show?: Show; cli?: ReturnType<typeof bundledCliBinary>; positionals?: string[]; values?: Values;
+}) {
+  try {
+    const requested = targetFor(positionals, values);
+    if (values.account !== undefined) account(values.account);
+    if (values['integration-type'] !== undefined && !Object.hasOwn(integrations, values['integration-type'])) {
+      throw new InvalidInput('Use --integration-type direct, saas or marketplace.');
+    }
+    const preset = environmentFor(values, env, requested !== undefined);
+    if (!show) {
+      const environment = preset ?? 'sandbox';
+      const { label, origin } = environments[environment];
+      const command = requested?.kind === 'charge' ? 'straddle charges get <id>' : requested?.kind === 'payout' ? 'straddle payouts get <id>' : 'straddle payments';
+      throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>.`);
+    }
+    const cancelled = { code: 0, lines: [] };
+    const environment = preset ?? await pickEnvironment(show);
+    if (!environment) return cancelled;
+    const { label } = environments[environment];
+    const child = childEnvironment(environment, env);
+    const target = requested ?? await pickTarget(show, label);
+    if (!target) return cancelled;
+    const scope = await chooseScope(show, child, values, label);
+    if (!scope) return cancelled;
+    const plan = planFor(environment, scope, target, child);
+    const approval = await show({
+      kind: 'review', title: `Preview ${label} payment read`, lines: plan.previewLines, index: 0, detour: true,
+      items: [{ label: 'Cancel' }, { label: `Read once in ${label}` }],
+    });
+    if (approval.kind !== 'choose' || approval.index !== 1) return cancelled;
+    cli ??= bundledCliBinary();
+    if (cli.kind === 'missing') return { code: 1, lines: [`The bundled Straddle CLI is missing. To fix it, ${cli.fix}.`] };
+    const result = spawnSync(cli.path, plan.cliArgs, {
+      env: safeSubprocessEnv(child), encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576,
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    // A process that never started has no output streams.
+    const stderr = result.stderr ?? '';
+    const outcome = result.status !== 0 || result.error
+      ? { code: 1, lines: [failure(environment, result.status, `${field(result.error, 'code')}\n${stderr}\n${result.stdout}`)] }
+      : formatResult(plan, result.stdout, stderr);
+    return { code: outcome.code, lines: [...retryNotice(stderr), ...outcome.lines] };
+  } catch (error) {
+    if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
+    throw error;
+  }
+}
