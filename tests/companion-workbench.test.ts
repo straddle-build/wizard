@@ -460,6 +460,27 @@ test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, as
   assert.equal(await result, 'allow');
 });
 
+test('Return held through Allow answers the first question only after keyup and a fresh tap', rich, async t => {
+  const io = streams(t);
+  const s = session();
+  const allowed = runCompanionDisclosure(request, io);
+  await io.see('Decline');
+  io.input.write('\x1b[1;193:1A');
+  io.input.write('\x1b[1;193:3A');
+  io.input.write('\x1b[13;193u');
+  assert.equal(await allowed, 'allow');
+  const ui = await openCompanionTerminal(s.host, io);
+  assert.ok(ui);
+  t.after(() => { if (io.input.isRaw) ui.app.stop(); });
+  await io.see('Hosted checkout');
+  for (let repeat = 0; repeat < 9; repeat++) io.input.write('\x1b[13;193u');
+  io.input.write('\x1b[13;193:');
+  io.input.write('3u');
+  assert.deepEqual(s.answers, []);
+  io.input.write('\x1b[13;193u');
+  assert.deepEqual(s.answers, [[7, 'a']]);
+});
+
 test('approved view without a question uses the full panel in small terminals, scrolls directly and clears on tampering', rich, async t => {
   const s = session();
   s.send({
