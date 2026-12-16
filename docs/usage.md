@@ -171,7 +171,9 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 ### Answer Plan questions in Companion
 
-In a [source build](#develop-and-test-wizard), ask Claude Code or Codex to open Companion during Plan. Your agent needs a skills bundle that supports Companion for that agent. Current skills releases support Companion in Claude Code only, so Codex needs a skills release that adds Codex support. Your agent tries to open the Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
+In a [source build](#develop-and-test-wizard), ask Claude Code, Codex, or Oh My Pi (OMP) to open Companion during Plan. Current skills releases support Companion in Claude Code only. Codex and OMP each need a skills release that adds Companion support for that agent.
+
+Your agent tries to open the Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
 
 Codex Companion works on macOS and Linux, not native Windows. In Codex, approve the request to run Companion outside the sandbox if you want to connect. Wizard needs to find the running Codex process and use a private mailbox outside the project. If you prefer to stay in the sandbox, answer in chat. Companion doesn't change your global agent settings.
 
@@ -180,6 +182,8 @@ When Wizard asks to connect, check the project, session, and what the two panes 
 Use the arrow keys to preview a flow and press Enter to send your choice. In numbered mode, enter `p 2` to preview the second option or `2` to select it. Enter `q` to disconnect. Companion shows decisions and approval status from the saved plan. Selecting an answer doesn't approve the plan or authorize a Sandbox write.
 
 If Wizard can't wake Codex, it says so after you send an answer, decline, or disconnect. If that happens when you disconnect from the full-screen pane, the pane stays open with the notice until you press `q` again. Tell Codex to check Companion, or answer in chat. After you send an answer, leave the pane open until Codex uses it. Wizard saves your choice before it sends the notification. If the plan or question changes, your agent must check the current question before using your answer.
+
+OMP Companion works on macOS and Linux, not native Windows. In OMP, an asynchronous `bash` receiver uses a `notify` regex to wake the idle session without replacing your draft. When you disconnect or decline, OMP replays earlier output as the job ends. Your agent should handle the disconnect or decline, ignore repeated selections, and check each new selection against the current question revision.
 
 #### Companion support by agent
 
@@ -190,7 +194,7 @@ Installing skills or configuring MCP servers doesn't enable Companion. Only veri
 | Claude Code | Verified | `Monitor` streams events. A background Bash receiver can notify Claude Code instead. |
 | Codex CLI 0.156.1 on macOS and Linux | Verified | `codex queue` wakes the original thread without replacing your draft. Background shell commands and subagents don't wake an idle session. Needs a skills release with Codex Companion support. |
 | OpenCode 1.18.32 | Unsupported | The shell exposes a process ID but no session ID. Synchronous commands can't wake an idle session. |
-| Oh My Pi (OMP) 19.4.9 | Unverified | OMP exposes the session and terminal owner IDs. Its background shell can notify on matching output lines, but we haven't verified the full exchange. |
+| Oh My Pi (OMP) 19.4.9 on macOS and Linux | Verified | An asynchronous `bash` receiver notifies OMP when a Companion event matches the `notify` regex. Needs a skills release with OMP Companion support. |
 | Pi 0.87.1 | Unsupported | Pi exposes a session ID, but its built-in tools run synchronously and can't wake an idle session. |
 | Cursor (`cursor-agent` 2026.09.28-64d2043) | Unverified | We couldn't verify session identity or idle notifications. Attaching to a persistent session doesn't establish either. |
 | Google Antigravity CLI (`agy` 1.5.30) | Unverified | `agy` exposes a conversation ID. It notifies only when a non-daemon command exits, so each event needs a new `receive --once` command. This doesn't cover the desktop app. |

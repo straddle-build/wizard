@@ -41,6 +41,7 @@ const plan = `# Straddle integration plan
 `;
 
 const codex = { CODEX_THREAD_ID: 'test-thread-1' };
+const omp = { PI_SESSION_ID: 'omp-session', PI_TERMINAL_OWNER_PID: String(process.pid), OMP_BASH_SESSION: `omp-session@${process.pid}` };
 
 function fixture(t: TestContext, session: NodeJS.ProcessEnv = { CLAUDE_CODE_SESSION_ID: 'test-session-1', CLAUDE_PID: String(process.pid) }) {
   const root = tempDir('companion');
@@ -57,12 +58,13 @@ function fixture(t: TestContext, session: NodeJS.ProcessEnv = { CLAUDE_CODE_SESS
   const file = join(dir, `${key}.json`);
   const env = { STRADDLE_WIZARD_STATE_DIR: state, ...session };
   const paneErr = new PassThrough();
-  async function call(args: string[], payload?: unknown, override: NodeJS.ProcessEnv = {}, codexPid: number | null = process.pid) {
+  async function call(args: string[], payload?: unknown, override: NodeJS.ProcessEnv = {}, ancestor: number | null = process.pid) {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const stdin = payload instanceof Readable ? payload : Readable.from(payload === undefined ? [] : [JSON.stringify(payload)]);
     const code = await runCompanionAgentCommand(args, {
-      env: { ...env, ...override }, cwd: repo, stdin, stdout, stderr, resolveCodexPid: () => codexPid,
+      env: { ...env, ...override }, cwd: repo, stdin, stdout, stderr,
+      resolveCodexPid: () => ancestor, resolveOmpPid: () => ancestor,
     });
     const out = stdout.read()?.toString() ?? '';
     const error = stderr.read()?.toString() ?? '';
@@ -147,12 +149,12 @@ test('all agent verbs require the actual owner session, live PID, repo and run I
 test('Codex requires an unambiguous session and explains unavailable clients', async t => {
   const { call, state } = fixture(t, {});
   const open = (env: NodeJS.ProcessEnv, ...args: string[]) => call(['open', '--no-launch', ...args], { question }, env);
-  assert.match((await open({})).error, /live Claude Code or Codex/);
+  assert.match((await open({})).error, /live Claude Code, Codex, or OMP/);
   assert.match((await open({ ...codex, CODEX_SESSION_ID: 'another-thread' })).error, /do not match/);
   assert.match((await open({ CODEX_SESSION_ID: 'bad id!' })).error, /Codex session/);
   const both = { ...codex, CLAUDE_PID: String(process.pid), CLAUDE_CODE_SESSION_ID: 'claude-session' };
   assert.match((await open(both)).error, /--client/);
-  assert.match((await open(both, '--client', 'opencode')).error, /Claude Code and Codex.*OpenCode.*session ID/);
+  assert.match((await open(both, '--client', 'opencode')).error, /Claude Code, Codex, and OMP.*OpenCode.*session ID/);
   assert.equal(existsSync(state), false);
   const { json } = await open(both, '--client', 'codex');
   assert.ok(json.runId);
@@ -174,6 +176,66 @@ test('all Companion verbs bind Codex to the original thread and live ancestor', 
   assert.equal(readFileSync(file, 'utf8'), before);
 });
 
+test('a Pi session ID alone neither identifies OMP nor conflicts with another agent', async t => {
+  const { call } = fixture(t, { PI_SESSION_ID: 'pi-session' });
+  const args = ['open', '--no-launch'];
+  assert.match((await call(args)).error, /live Claude Code, Codex, or OMP/);
+  assert.match((await call([...args, '--client', 'omp'])).error, /live OMP session/);
+  assert.match((await call([...args, '--client', 'pi'])).error, /Pi exposes a session ID/);
+  assert.ok((await call(args, { question }, codex)).json.runId);
+});
+
+test('OMP requires a valid session and a matching live terminal owner before opening a run', async t => {
+  const { call, state } = fixture(t, omp);
+  const args = ['open', '--no-launch'];
+  for (const override of [
+    { PI_SESSION_ID: undefined, OMP_BASH_SESSION: undefined }, { PI_SESSION_ID: 'bad id', OMP_BASH_SESSION: undefined },
+    { PI_TERMINAL_OWNER_PID: undefined }, { PI_TERMINAL_OWNER_PID: `0${process.pid}`, OMP_BASH_SESSION: undefined },
+    { OMP_BASH_SESSION: undefined }, { OMP_BASH_SESSION: '' }, { OMP_BASH_SESSION: `other-session@${process.pid}` },
+    { OMP_BASH_SESSION: `omp-session@${process.ppid}` },
+  ]) {
+    assert.match((await call(args, undefined, override)).error, /live OMP session/);
+  }
+  const dead = 2147483647;
+  assert.match((await call(args, undefined, { PI_TERMINAL_OWNER_PID: String(dead), OMP_BASH_SESSION: `omp-session@${dead}` }, dead)).error,
+    /live OMP session/);
+  for (const ancestor of [null, process.ppid]) {
+    assert.match((await call(args, undefined, {}, ancestor)).error, /live OMP session/);
+  }
+  const claude = { CLAUDE_PID: String(process.pid), CLAUDE_CODE_SESSION_ID: 'claude-session' };
+  assert.match((await call(args, undefined, claude)).error, /Multiple agent sessions.*--client omp/);
+  assert.equal(existsSync(state), false);
+  const { json } = await call([...args, '--client', 'omp'], { question }, claude);
+  assert.ok(json.runId);
+  assert.equal((await call(args)).json.runId, json.runId);
+});
+
+test('only the owning OMP session can receive, check and sync a selection', async t => {
+  const { open, call, attach, env } = fixture(t, omp);
+  const id = await open();
+  const host = attach(id);
+  assert.equal((await call(['receive', id, '--timeout-ms', '20'])).out, '');
+  const receive = ['receive', id, '--once', '--timeout-ms', '1000'];
+  const check = ['check', id, '1'];
+  const sync = ['sync', id, '1'];
+  assert.equal(host.select(1, 'bridge').accepted, true);
+  for (const args of [receive, check, sync]) {
+    const foreign = { PI_SESSION_ID: 'other-session', OMP_BASH_SESSION: `other-session@${process.pid}` };
+    assert.match((await call(args, { question: null }, foreign)).error, /different session/);
+  }
+  assert.equal((await call(receive)).json.optionId, 'bridge');
+  const choice = (await call(check)).json;
+  assert.equal(choice.valid, true);
+  assert.equal(choice.optionId, 'bridge');
+  assert.equal((await call(sync, { question: null })).json.revision, 2);
+  assert.equal((await call(check)).json.valid, false);
+  host.disconnect();
+  assert.equal((await call(receive)).json.event, 'disconnected');
+  const next = await open();
+  assert.equal(declineCompanionRun(next, env), true);
+  assert.equal((await call(['receive', next, '--timeout-ms', '1000'])).json.event, 'declined');
+});
+
 test('the CLI finds the Codex ancestor through a shell with a closing parenthesis in its name', { skip: process.platform !== 'linux' }, t => {
   const { root, env, repo, file } = fixture(t, { ...codex, CODEX_SESSION_ID: codex.CODEX_THREAD_ID });
   const binary = join(root, 'codex');
@@ -189,6 +251,29 @@ test('the CLI finds the Codex ancestor through a shell with a closing parenthesi
   assert.equal(run.agentPid, Number(result.stdout.split('\n')[0]));
   assert.equal(run.client, 'codex');
   assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+});
+
+test('the CLI binds OMP to the terminal owner only when it is a live omp ancestor', { skip: process.platform !== 'linux' }, t => {
+  const { root, env, repo, file, state } = fixture(t, { PI_SESSION_ID: 'omp-session' });
+  const binary = join(root, 'omp');
+  symlinkSync(process.execPath, binary);
+  const runAs = (owner: string) => spawnSync(binary, ['-e', `
+    const owner = ${owner};
+    const shell = 'require("node:child_process").execFileSync(process.execPath, '
+      + ${JSON.stringify(JSON.stringify([CLI, 'companion', 'open', '--no-launch']))} + ', { stdio: "inherit" })';
+    require('node:child_process').execFileSync(process.execPath, ['-e', shell], { stdio: 'inherit', env: {
+      ...process.env, PI_TERMINAL_OWNER_PID: String(owner), OMP_BASH_SESSION: 'omp-session@' + owner,
+    } });
+    console.log(owner);`], { cwd: repo, env, encoding: 'utf8', input: JSON.stringify({ question }) });
+  const foreign = runAs('process.ppid');
+  assert.equal(foreign.status, 1, foreign.stderr);
+  assert.match(foreign.stderr, /live OMP session/);
+  assert.equal(existsSync(state), false);
+  const result = runAs('process.pid');
+  assert.equal(result.status, 0, result.stderr);
+  const run = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(run.client, 'omp');
+  assert.equal(run.agentPid, Number(result.stdout.trim().split('\n').at(-1)));
 });
 
 test('the CLI refuses a Codex thread without a Codex ancestor', { skip: process.platform === 'win32' || 'CODEX_THREAD_ID' in process.env }, t => {
@@ -211,6 +296,18 @@ test('Codex Companion refuses native Windows with a platform message', async t =
   const error = stderr.read().toString();
   assert.match(error, /not available on native Windows\. Answer in chat\./);
   assert.doesNotMatch(error, /sandbox/);
+  assert.equal(existsSync(state), false);
+});
+
+test('OMP Companion refuses native Windows with a platform message', async t => {
+  const { env, repo, state } = fixture(t, omp);
+  const stderr = new PassThrough();
+  const code = await runCompanionAgentCommand(['open', '--no-launch'], {
+    env, cwd: repo, stdin: Readable.from([JSON.stringify({ question })]), stdout: new PassThrough(), stderr,
+    platform: 'win32', resolveOmpPid: () => process.pid,
+  });
+  assert.equal(code, 1);
+  assert.match(stderr.read().toString(), /OMP Companion is not available on native Windows\. Answer in chat\./);
   assert.equal(existsSync(state), false);
 });
 

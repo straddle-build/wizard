@@ -103,6 +103,20 @@ function project(t: TestContext) {
   return { root, repo, env, state, agent, open, savePlan };
 }
 
+test('OMP environment variables cannot turn the Node test process into an OMP owner', t => {
+  const { repo, state } = project(t);
+  const result = spawnSync(process.execPath, [CLI, 'companion', 'open', '--client', 'omp', '--no-launch'], {
+    cwd: repo, encoding: 'utf8', input: JSON.stringify({ question }), timeout: 10_000,
+    env: {
+      STRADDLE_WIZARD_STATE_DIR: state, PI_SESSION_ID: 'test-session', PI_TERMINAL_OWNER_PID: String(process.pid),
+      OMP_BASH_SESSION: `test-session@${process.pid}`,
+    },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /live OMP session/);
+  assert.equal(existsSync(state), false);
+});
+
 test('bare Wizard connects with permission, sends a verified choice, clears it on sync and disconnects on exit', async t => {
   const { repo, env, agent, open } = project(t);
   const id = open();
@@ -293,7 +307,7 @@ test('Companion options stay local and discovery describes the interactive comma
     const catalog = JSON.parse(result.stdout);
     const action = (catalog.actions ?? catalog.matches).find((item: { id: string }) => item.id === 'companion');
     assert.equal(action.interactive_only, true);
-    assert.match(action.prerequisites.join(' '), /Claude Code or Codex/);
+    assert.match(action.prerequisites.join(' '), /Claude Code, Codex, or OMP/);
     assert.deepEqual(action.argv, ['straddle-wizard', 'companion']);
   }
   assert.equal(existsSync(state), false);

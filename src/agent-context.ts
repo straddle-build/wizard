@@ -186,9 +186,9 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
     })),
     ask,
     action({
-      id: 'companion', title: 'Open Companion', summary: 'Compare flows and answer the current planning question in Claude Code or Codex.',
+      id: 'companion', title: 'Open Companion', summary: 'Compare flows and answer the current planning question in Claude Code, Codex, or OMP.',
       argv: ['companion'], flags: ['--dir', '--plain'], output: 'interactive',
-      prerequisites: ['Interactive terminal', 'Pending Companion request from Claude Code or Codex for this project'],
+      prerequisites: ['Interactive terminal', 'Pending Companion request from Claude Code, Codex, or OMP for this project'],
       effects: ['project_read', 'companion_state_write', 'answer_share'],
       approval: 'Confirm the connection. Selecting an answer does not approve a plan or a Sandbox write.',
       handoff: `Run ${prefix.join(' ')} in the project directory. Check the session and choose Allow or Decline.`,

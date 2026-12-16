@@ -54,8 +54,9 @@ export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
     fallback: chatFallback,
   },
   omp: {
-    support: 'unverified', wake: 'OMP exposes a session ID and terminal owner PID. Async shell notifications remain unverified with Companion.',
-    fallback: chatFallback,
+    support: 'verified', wake: 'An async bash receiver with a notify regex wakes idle OMP without replacing a draft, on macOS and Linux, not native Windows. '
+      + 'Job completion replays earlier lines. Handle disconnect or decline and ignore selections already processed for that revision.',
+    fallback: 'Tell OMP to check Companion or answer in chat.',
   },
   pi: {
     support: 'unsupported', wake: 'Pi exposes a session ID but its synchronous tools cannot wake an idle session.',
@@ -71,7 +72,7 @@ export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
   },
 };
 
-export const COMPANION_CLIENTS = ['claude', 'codex'] as const;
+export const COMPANION_CLIENTS = ['claude', 'codex', 'omp'] as const;
 export type CompanionClientName = (typeof COMPANION_CLIENTS)[number];
 
 export function isCompanionClient(value: string | null | undefined): value is CompanionClientName {
