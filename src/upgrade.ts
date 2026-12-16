@@ -1431,7 +1431,7 @@ function buildRequiredChanges(ctx: {
       kind: 'deprecation',
       severity: hasWebhooks ? 'recommended' : 'required',
       title: 'Replace status polling with signed webhooks',
-      summary: 'Polling charge, payout, or event endpoints for routine status updates is deprecated in favor of signed webhook notifications.',
+      summary: 'Polling charge, payout, or paykey endpoints for routine status updates is deprecated. Use signed webhooks or, if you cannot expose a public URL, a Polling Endpoint.',
       action: `Run \`${ctx.addCommand} webhooks\` to consume signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and remove status polling loops.`,
       source: bundleMeta ? 'bundle' : sources.changelog.source,
       url: STRADDLE_CHANGELOG_PAGE_URL,
@@ -1515,9 +1515,10 @@ const CAPABILITY_RECOMMENDATIONS: readonly CapabilityRecommendationSpec[] = [
   {
     slug: 'webhooks',
     title: 'Signed webhook notifications',
-    summary: 'Receive real-time signed webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) with signature verification instead of polling.',
+    summary: 'Receive real-time webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and verify their signatures.',
     relevance: (detected, notifications, directApi) => {
       if (notifications.includes('status_polling')) return 'Recommended to replace detected status polling with event-driven webhooks.';
+      if (notifications.includes('polling_endpoint')) return null;
       if (detected.size > 0 || directApi) return 'Recommended for reliable async payment and paykey status tracking.';
       return null;
     },

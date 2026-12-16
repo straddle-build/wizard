@@ -4448,7 +4448,7 @@ test('wizard add payouts runs two-phase gated flow, preserves all prior CONTRACT
   assert.ok(summaryMd.includes('11111111-2222-4333-8444-555555555555'));
 });
 
-test('wizard add validates CLI arguments and flags, refuses greenfield repos, and highlights webhooks when polling is detected', async () => {
+test('wizard add validates CLI arguments and flags, refuses greenfield repos, and offers optional webhooks for Polling Endpoints', async () => {
   const repo = existingStraddleRepo();
   const claude = fakeClaude();
 
@@ -4483,7 +4483,7 @@ test('wizard add validates CLI arguments and flags, refuses greenfield repos, an
   assert.equal(launches(claude).length, 0);
   assert.equal(existsSync(join(green, '.straddle-wizard')), false);
 
-  // Interactive `wizard add` on a polling-only Straddle repo highlights webhooks and skips Day-0 choices.
+  // An event consumer can add push delivery without repeating Day-0 choices.
   const pollingRepo = tempDir('add-polling-repo');
   writeFiles(pollingRepo, {
     'package.json': JSON.stringify({ name: 'shop', dependencies: { '@straddlecom/straddle': '^1.0.4', express: '4.21.0' } }),
@@ -4506,13 +4506,13 @@ test('wizard add validates CLI arguments and flags, refuses greenfield repos, an
     input: ['5', '1'],
   });
   assert.equal(pickRes.code, 0, pickRes.stdout + pickRes.stderr);
-  assert.match(pickRes.stdout, /5\) Webhooks.*polling detected in this repo/);
+  assert.match(pickRes.stdout, /5\) Webhooks.*optional; Polling Endpoint already detected in this repo/);
   assert.match(pickRes.stdout, /7\) Charges \(already detected\)/);
   assert.doesNotMatch(pickRes.stdout, /What do you want to build\?/);
   const pickedReceipt = readReceipt(pollingRepo);
   assert.equal(pickedReceipt.program, 'add');
   assert.equal(pickedReceipt.context.addCapability, 'webhooks');
-  assert.match(launches(pollingClaude)[0]!.at(-1)!, /Polling is currently detected in this repo/);
+  assert.match(launches(pollingClaude)[0]!.at(-1)!, /Polling Endpoint.*only if.*real-time push/);
 });
 
 test('wizard add enforces additive plan approval across Draft, modified-after-approval, symlinked plan, missing Sandbox config, and resumes cleanly', async () => {

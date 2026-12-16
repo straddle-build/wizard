@@ -633,7 +633,7 @@ const STRADDLE_STATUS_POLLER = new RegExp([
 ].join('|'), 'i');
 
 const STRADDLE_SCHEDULED_STATUS_CHECK = /\b(?:setInterval|cron|schedule|while\s*\(?\s*true|time\.sleep|asyncio\.sleep)\b/i;
-const STRADDLE_STATUS_GET = /\.(?:charges|payouts|paykeys)\.(?:get|retrieve|list)\b|\/v1\/(?:charges|payouts|paykeys)(?:\/|\b)/i;
+const STRADDLE_STATUS_GET = /\.(?:charges|payouts|paykeys)\.(?:get|retrieve|list)\b|\/v1\/(?:charges|payouts|paykeys)\//i;
 
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
 interface StraddleSourceScan {

@@ -112,7 +112,7 @@ test('detectedAddCapabilities, missingAddCapabilities, and capabilityPickerHint 
   assert.deepEqual(detectedAddCapabilities(pollingOnly), ['charges', 'bridge']);
   assert.deepEqual(missingAddCapabilities(pollingOnly), ['payouts', 'paykeys', 'embed', 'webhooks', 'returns']);
   assert.equal(isCapabilityDetected('webhooks', pollingOnly), false);
-  assert.match(capabilityPickerHint('webhooks', pollingOnly), /polling detected/i);
+  assert.match(capabilityPickerHint('webhooks', pollingOnly), /recommended; status polling detected/i);
   assert.match(capabilityPickerHint('charges', pollingOnly), /already detected/i);
 
   const withWebhooksAndReturns: StraddleUsage = {
@@ -125,6 +125,21 @@ test('detectedAddCapabilities, missingAddCapabilities, and capabilityPickerHint 
   assert.deepEqual(missingAddCapabilities(withWebhooksAndReturns), ['payouts', 'bridge', 'paykeys', 'embed']);
   assert.equal(isCapabilityDetected('webhooks', withWebhooksAndReturns), true);
   assert.equal(isCapabilityDetected('returns', withWebhooksAndReturns), true);
+});
+
+test('webhooks are optional for Polling Endpoints unless a status loop also needs replacing', () => {
+  const usage: StraddleUsage = {
+    capabilities: ['charges'], notifications: ['polling_endpoint'], directApi: false, files: ['consumer.ts'],
+  };
+  assert.equal(isCapabilityDetected('webhooks', usage), false);
+  assert.match(capabilityPickerHint('webhooks', usage), /optional; Polling Endpoint already detected/);
+  const plan = addPlanPrompt('webhooks', { usage });
+  assert.match(plan, /Polling Endpoint.*only if.*real-time push/);
+  assert.doesNotMatch(plan, /status polling|deprecated/i);
+
+  usage.notifications.push('status_polling');
+  assert.match(capabilityPickerHint('webhooks', usage), /recommended; status polling detected/);
+  assert.match(addPlanPrompt('webhooks', { usage }), /replace status polling loops with signed webhooks/);
 });
 
 test('addPlanPrompt and addBuildPrompt target additive contract files and preserve prior integration reports', () => {
@@ -141,7 +156,7 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
   assert.match(webhookPlan, /- Target capability: webhooks/);
   assert.match(webhookPlan, /- Plan state: Draft/);
   assert.match(webhookPlan, /- Approval: none/);
-  assert.match(webhookPlan, /Polling is currently detected/);
+  assert.match(webhookPlan, /Status polling.*replace status polling loops with signed webhooks/);
   assert.match(webhookPlan, /never modify or overwrite `straddle-integration-plan\.md`/);
   assert.match(webhookPlan, /references\/webhooks\.md/);
 

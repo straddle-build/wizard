@@ -62,7 +62,7 @@ export const ADD_CAPABILITY_SPECS: Readonly<Record<AddCapability, AddCapabilityS
   webhooks: {
     slug: 'webhooks',
     label: 'Webhooks',
-    summary: 'Signed webhook notifications (replacing or complementing polling)',
+    summary: 'Signed webhook notifications',
     aliases: ['webhook', 'notifications'],
     references: ['references/webhooks.md', 'references/receiving-webhooks.md', 'references/notifications.md'],
   },
@@ -146,8 +146,13 @@ export function capabilityPickerHint(capability: AddCapability, usage: StraddleU
   if (isCapabilityDetected(capability, usage)) {
     return `${spec.summary} (already detected; extend or harden)`;
   }
-  if (capability === 'webhooks' && usage?.notifications.includes('status_polling')) {
-    return 'Signed webhook notifications (recommended; polling detected in this repo)';
+  if (capability === 'webhooks') {
+    if (usage?.notifications.includes('status_polling')) {
+      return 'Signed webhook notifications (recommended; status polling detected in this repo)';
+    }
+    if (usage?.notifications.includes('polling_endpoint')) {
+      return 'Signed webhook notifications (optional; Polling Endpoint already detected in this repo)';
+    }
   }
   return spec.summary;
 }
@@ -157,9 +162,14 @@ export function addPlanPrompt(
   options: { usage?: StraddleUsage | null; hasPriorPlan?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const spec = ADD_CAPABILITY_SPECS[capability];
-  const pollingNote = capability === 'webhooks' && options.usage?.notifications.includes('status_polling')
-    ? 'Polling is currently detected in this repo. Plan how to add signed webhook notifications and safely replace or complement polling without breaking existing payment flows.'
-    : null;
+  let pollingNote: string | undefined;
+  if (capability === 'webhooks') {
+    if (options.usage?.notifications.includes('status_polling')) {
+      pollingNote = 'Status polling detected in this repo. Plan how to replace status polling loops with signed webhooks without disrupting existing payment flows.';
+    } else if (options.usage?.notifications.includes('polling_endpoint')) {
+      pollingNote = 'A Polling Endpoint is already in use. Plan to add signed webhooks alongside it or in its place only if the developer wants real-time push delivery.';
+    }
+  }
   const priorPlanNote = options.hasPriorPlan
     ? `Read \`${INTEGRATION_PLAN}\` for context if helpful, and never modify or overwrite \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`
     : `Never modify or overwrite any existing \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`;
