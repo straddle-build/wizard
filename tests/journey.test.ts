@@ -6,9 +6,10 @@ import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { availableParallelism } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
@@ -20,6 +21,9 @@ import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+
+// Boolean concurrency is unbounded inside a suite. Leave room for other files in npm test.
+describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => {
 
 test('Claude settings keep the empty edit gate and pass Windows paths through PowerShell without expansion', () => {
   const repo = 'C:\\Users\\O\'Neil\\my $repo %PATH% & files';
@@ -1032,7 +1036,19 @@ function sandboxTerminal(repo: string, env: NodeJS.ProcessEnv, plain = true) {
   return { opts, input, answer, text: () => stripAnsi(text) };
 }
 
+// The Sandbox tests replace global fetch, which the in-process upgrade also uses.
+let runnerFree = Promise.resolve();
+async function acquireRunner() {
+  const previous = runnerFree;
+  const turn = Promise.withResolvers<void>();
+  runnerFree = turn.promise;
+  await previous;
+  return turn.resolve;
+}
+
 test('plain resume rejects unsafe keys and needs fresh consent for both the check and CLI save', { timeout: 10000 }, async t => {
+  const release = await acquireRunner();
+  t.after(() => { t.mock.reset(); release(); });
   const repo = nextRepo();
   const env = { HOME: tempDir('sandbox-resume') };
   const config = join(env.HOME, '.config', 'straddle', 'config.toml');
@@ -1086,6 +1102,8 @@ test('--yes does not collect credentials from a terminal or release a request ha
 });
 
 test('numbered Integrate saves only with consent and reuses the CLI login without putting a key in the handoff', { timeout: 10000 }, async t => {
+  const release = await acquireRunner();
+  t.after(() => { t.mock.reset(); release(); });
   const repo = nextRepo();
   const env = { HOME: tempDir('sandbox-integrate') };
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
@@ -2212,6 +2230,7 @@ test("the report never calls a record a Sandbox ID when the latest run's target 
 // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR
 // so the boxes carry no escape codes.
 async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[]): Promise<string> {
+  const release = await acquireRunner();
   const saved = process.env.NO_COLOR;
   process.env.NO_COLOR = '1';
   try {
@@ -2224,6 +2243,7 @@ async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: 
   } finally {
     if (saved === undefined) delete process.env.NO_COLOR;
     else process.env.NO_COLOR = saved;
+    release();
   }
 }
 
@@ -5323,7 +5343,8 @@ test('wizard upgrade hands off a selected missing feature directly into wizard a
   assert.equal(readReceipt(menuRepo).context.existingGoal, 'upgrade-sdk');
 });
 
-test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', async () => {
+test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', async t => {
+  t.after(await acquireRunner());
   const cacheHome = tempDir('upgrade-edge-cache');
 
   await withUpgradeFixtureServer(async ({ registryUrl, releasesUrl, changelogUrl }) => {
@@ -5481,4 +5502,6 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(existsSync(join(ctrlcRepo, 'straddle-payment-review.md')), false);
     assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
   });
+});
+
 });

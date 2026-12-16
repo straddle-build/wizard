@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: check
+  check-unit:
+    name: check-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,11 +37,44 @@ jobs:
 
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - name: Run tests except journey
+        run: |
+          shopt -s extglob
+          node --test tests/!(journey).test.ts
         env:
           STRADDLE_SKILLS_SOURCE: ${{ github.workspace }}/.straddle-skills
       - run: npm run build
       - run: npm pack --dry-run
+
+  journey:
+    name: journey
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: straddle-build/skills
+          ref: e8602b8653c48a10479a6697945a346a2abde3e8
+          path: .straddle-skills
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/journey.test.ts
+        env:
+          STRADDLE_SKILLS_SOURCE: ${{ github.workspace }}/.straddle-skills
+
+  check:
+    name: check
+    needs: [check-unit, journey]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both Linux jobs to pass
+        run: |
+          test "${{ needs.check-unit.result }}" = success
+          test "${{ needs.journey.result }}" = success
 
   # Real cmd.exe, PowerShell and taskkill behavior for Windows client launch, Claude settings and cancellation, plus
   # the payment review snapshot and the session-state contract on Windows paths.
