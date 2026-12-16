@@ -2,11 +2,11 @@
 
 Configure an agent, manage the Straddle plugin, and continue an integration from its saved plans and reports. For installation and a first run, start with the [README](../README.md).
 
-Examples use the global `straddle-wizard` command from this checkout. For npm release `0.2.1`, use `npx @straddlecom/wizard@latest` instead. Features marked **source build** require a [source checkout](#develop-and-test-wizard).
+Examples use the global `straddle-wizard` command from Wizard 0.3.0. To run without a global install, replace `straddle-wizard` with `npx @straddlecom/wizard@latest`.
 
 ## Use the same command to continue
 
-In this checkout, help, handoffs, and prompts use your launch command. To continue in the same project directory, use the command for your installation:
+Help, handoffs, and prompts use your launch command. To continue in the same project directory, use the command for your installation:
 
 | Launch command | Resume command |
 | --- | --- |
@@ -20,8 +20,6 @@ If you maintain a wrapper such as `straddle wizard`, set `STRADDLE_WIZARD_COMMAN
 If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` when you upgrade. The new package doesn't install the bare `wizard` command. A different program on your `PATH` might still use that name. Scripts that use `npx @straddlecom/wizard@latest` need no change.
 
 ## Use the interactive workspace
-
-The workspace controls here describe the [source checkout](#develop-and-test-wizard), not npm release `0.2.1`. After building Wizard, substitute `node dist/cli.js` for `straddle-wizard` in these examples.
 
 Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. It doesn't inspect project files, check credentials, or download anything.
 
@@ -56,7 +54,7 @@ With redirected input or output, in CI, or with `TERM=dumb`, `straddle-wizard` s
 
 ## Configure sandbox requests
 
-In a [source build](#develop-and-test-wizard), `straddle-wizard integration`, `straddle-wizard add`, `straddle-wizard integrate`, `straddle-wizard test`, and `straddle-wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `straddle-wizard skill straddle-integrate` and `straddle-wizard skill straddle-test`.
+`straddle-wizard integration`, `straddle-wizard add`, `straddle-wizard integrate`, `straddle-wizard test`, and `straddle-wizard resume` check for Sandbox credentials before steps that can send requests. The same check applies to `straddle-wizard skill straddle-integrate` and `straddle-wizard skill straddle-test`.
 
 If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` unset. Wizard asks the bundled CLI whether you're signed in. It doesn't read the key or verify the login with Straddle. Your agent must confirm the CLI uses Sandbox credentials and targets `https://sandbox.straddle.com` before sending requests. With **Use existing session**, the handoff asks you to set `STRADDLE_ENVIRONMENT=sandbox` in the shell that starts your agent, because the skills refuse Straddle requests until their environment selects Sandbox.
 
@@ -173,7 +171,7 @@ Program sessions use your client's permission and sandbox settings. For Claude C
 
 ### Answer Plan questions in Companion
 
-In a [source build](#develop-and-test-wizard), ask Claude Code, Codex, or Oh My Pi (OMP) to open Companion during Plan. Current skills releases support Companion in Claude Code only. Codex and OMP each need a skills release that adds Companion support for that agent.
+Ask your agent to open Companion during Plan. Plugin 0.1.6 supports Companion in Claude Code only. Codex and Oh My Pi (OMP) each need a skills release that adds Companion support for that agent.
 
 Your agent tries to open the Workbench in a separate terminal pane. If no pane opens, run `straddle-wizard` in another terminal in the same project directory. Use `straddle-wizard --plain` for numbered prompts.
 
@@ -203,11 +201,11 @@ Installing skills or configuring MCP servers doesn't enable Companion. Only veri
 
 ## Find an action by task
 
-In a [source build](#develop-and-test-wizard), describe the task in one quoted argument of up to 256 characters. Use a single line without control characters.
+Describe the task in one quoted argument of up to 256 characters. Use a single line without control characters.
 
 ```sh
-node dist/cli.js which "investigate failed payments"
-node dist/cli.js which "add webhooks to this project" --json
+straddle-wizard which "investigate failed payments"
+straddle-wizard which "add webhooks to this project" --json
 ```
 
 The first search suggests `straddle-wizard playbook returns`, an offline guide. The second suggests `straddle-wizard add webhooks`, which requires an existing integration, plan approval before code edits, and separate approval for each Sandbox write. Search works offline and never runs a match, reads your project, or checks your account.
@@ -218,10 +216,10 @@ With `--json`, `matches` contains up to five ranked actions with separate `argv`
 
 ## Discover commands for an agent
 
-In a [source build](#develop-and-test-wizard), inspect the commands Wizard supports before choosing one:
+Inspect the commands Wizard supports before choosing one:
 
 ```sh
-node dist/cli.js agent-context --json
+straddle-wizard agent-context --json
 ```
 
 Omit `--json` for a short summary. Discovery works offline. It doesn't read your project, check your account, download a plugin, or start an agent.
@@ -236,7 +234,7 @@ With `--json`, Wizard writes one document to standard output. Exit code `0` mean
 
 ## Select a plugin release
 
-Wizard `0.2.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
+Wizard `0.3.0` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
 Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
@@ -272,11 +270,11 @@ Wizard's binary check runs `straddle --version` on the installed platform packag
 
 ## Ask a question without opening a project
 
-In a [source build](#develop-and-test-wizard), ask your coding agent about Straddle payments or APIs:
+Answers in Wizard require a plugin that includes `straddle-ask`. Plugin 0.1.6 doesn't include it. With a compatible plugin, ask about Straddle payments or APIs:
 
 ```sh
-node dist/cli.js ask "How do payment holds work?"
-node dist/cli.js ask --client claude "Why did a webhook repeat?"
+straddle-wizard ask "How do payment holds work?"
+straddle-wizard ask --client claude "Why did a webhook repeat?"
 ```
 
 Wizard checks the whole reply before showing excerpts from public docs or the selected bundle's Best Practices references. Each excerpt includes the matching page link or the file name and section heading. Wizard leaves out unmatched or ambiguous quotes. If the sources conflict, Wizard withholds the disputed instructions. If it can't verify an SDK release, it directs you to the installed package. A conflict or a handoff without a verified answer exits with `1`.
@@ -295,27 +293,27 @@ Wizard uses a verified cached plugin or the directory you select with `--bundle`
 
 ## Browse payment playbooks offline
 
-Choose a [payment playbook](https://docs.straddle.com/playbooks/overview) by the question it answers. In a [source build](#develop-and-test-wizard), list the guides and read one by name:
+Choose a [payment playbook](https://docs.straddle.com/playbooks/overview) by the question it answers. List the guides and read one by name:
 
 ```sh
-node dist/cli.js playbook list
-node dist/cli.js playbook returns
+straddle-wizard playbook list
+straddle-wizard playbook returns
 ```
 
 Each guide lists the evidence you need, explains which dates matter, and links to the full procedure. For example, the Straddle CLI's `returns --days` filter uses the payment creation time (`created_at`), not the date the payment failed or was returned.
 
 `straddle-wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
 
-For scripts, use `node dist/cli.js playbook list --json` or `node dist/cli.js playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
+For scripts, use `straddle-wizard playbook list --json` or `straddle-wizard playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
 
 ## Check a payment with a live read
 
-`straddle-wizard investigate` reads one charge, one payout, or one page of the newest payments through the bundled Straddle CLI and prints the result in your terminal. In a [source build](#develop-and-test-wizard), run one of these commands:
+`straddle-wizard investigate` reads one charge, one payout, or one page of the newest payments through the bundled Straddle CLI and prints the result in your terminal. Run one of these commands:
 
 ```sh
-node dist/cli.js investigate
-node dist/cli.js investigate charge <id> --env production
-node dist/cli.js investigate payments --payment-status failed --limit 5
+straddle-wizard investigate
+straddle-wizard investigate charge <id> --env production
+straddle-wizard investigate payments --payment-status failed --limit 5
 ```
 
 Choose the environment with `--env sandbox` or `--env production`. With no arguments, Wizard asks for the environment and selects Sandbox first. A command that names a target without `--env` follows `STRADDLE_ENVIRONMENT` and defaults to Sandbox. Wizard pins the CLI to that environment's host and rejects a key issued for the other environment (`sk_live_` in Sandbox, `sk_test_` in Production) before it shows the preview.
