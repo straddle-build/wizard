@@ -1,10 +1,17 @@
 import { statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
+import {
+  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  type AgentReadiness, type AgentResolution,
+} from './agent-choice.ts';
 import { askHandoffLines } from './ask.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
-import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS, type AskClientName, type McpClientName } from './clients.ts';
+import {
+  CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS,
+  clientSetupCatalog, type AskClientName, type ClientName, type McpClientName,
+} from './clients.ts';
 import { wizardCmd, wizardCommandTokens } from './command.ts';
 import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
@@ -14,13 +21,16 @@ import { ASK_SKILL, isSkillId } from './programs.ts';
 import { loadReceipt } from './receipt.ts';
 import type { Option } from './ui.ts';
 import { findActions, isWhichQuery } from './which.ts';
-import { clean, type Action, type View } from './workspace-screen.ts';
+import { clean, type Action, type PagePatch, type View } from './workspace-screen.ts';
 
 type Show = (view: View) => Promise<Action>;
 interface HomeOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   show: Show;
+  update?: (patch: PagePatch) => void;
+  promptIfIdle?: (action: Action) => boolean;
+  wait?: <T>(title: string, promise: Promise<T>) => Promise<T | null>;
   ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
 }
@@ -124,6 +134,77 @@ function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
   const { progress } = savedStatus(saved.receipt, env);
   const label = saved.receipt.state === 'completed' ? 'Finished' : 'Continue';
   return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: `Check current files with ${prefix} resume` }];
+}
+
+function agentCapabilitiesHint(name: ClientName): string {
+  const tasks: string[] = [];
+  if (supportsTask(name, 'ask')) tasks.push('Ask');
+  tasks.push('Plan', 'Integrate', 'Test');
+  if (supportsTask(name, 'review')) tasks.push('Review');
+  return supportsTask(name, 'ask')
+    ? `${tasks.join(', ')} · Signed in`
+    : `${tasks.join(', ')} · Signed in (Ask uses a handoff message)`;
+}
+
+function agentDisplay(resolution: AgentResolution, saved: ClientName | null) {
+  switch (resolution.kind) {
+    case 'pending':
+      return {
+        badge: saved ? `Agent: ${CLIENT_LABEL[saved]} (checking…)` : 'Checking agents…',
+        item: {
+          label: 'Change agent', value: 'agent',
+          hint: saved ? `Checking ${CLIENT_LABEL[saved]}…` : 'Checking installed coding agents…',
+        },
+      };
+    case 'active':
+      return {
+        badge: `Agent: ${CLIENT_LABEL[resolution.name]}`,
+        item: { label: 'Change agent', value: 'agent', hint: `Using ${CLIENT_LABEL[resolution.name]} · Switch coding agent` },
+      };
+    case 'choose':
+      if (resolution.blocked) {
+        return {
+          badge: `Agent: ${CLIENT_LABEL[resolution.blocked.name]} (not ready)`,
+          item: { label: 'Change agent', value: 'agent', hint: `${CLIENT_LABEL[resolution.blocked.name]}: ${resolution.blocked.reason}` },
+        };
+      }
+      return {
+        badge: 'Choose an agent',
+        item: { label: 'Choose an agent', value: 'agent', hint: `${resolution.options.map(name => CLIENT_LABEL[name]).join(', ')} ready` },
+      };
+    case 'none':
+      if (resolution.blocked) {
+        return {
+          badge: `Agent: ${CLIENT_LABEL[resolution.blocked.name]} (not ready)`,
+          item: { label: 'Change agent', value: 'agent', hint: `${CLIENT_LABEL[resolution.blocked.name]}: ${resolution.blocked.reason}` },
+        };
+      }
+      return {
+        badge: 'No agent ready',
+        item: { label: 'Change agent', value: 'agent', hint: 'No coding agent signed in · View setup instructions' },
+      };
+  }
+}
+
+async function browseAgentSetup(show: Show, env: NodeJS.ProcessEnv, readiness: readonly AgentReadiness[] | null) {
+  const byName = new Map(readiness?.map(entry => [entry.name, entry]));
+  const notice = 'Read only. Nothing will be installed or changed.';
+  const items = clientSetupCatalog(env).map(entry => {
+    const state = entry.kind === 'cli' ? byName.get(entry.id as ClientName) : undefined;
+    const tag = entry.kind === 'portable' ? 'Handoff' : state ? (state.ready ? 'Ready' : 'Needs setup') : undefined;
+    const header = [tag, state?.reason].filter(Boolean).join(' · ');
+    const lines = [
+      ...(header ? [header] : []),
+      entry.summary, entry.supportedActions, '', ...entry.installSteps, ...entry.notes,
+    ];
+    return { label: entry.label, tag, hint: entry.summary, lines };
+  });
+  for (; ;) {
+    const action = await show({ kind: 'menu', title: 'Install or configure an agent', items, notice });
+    if (action.kind !== 'choose') return;
+    const item = items[action.index]!;
+    await show({ kind: 'info', title: item.label, lines: item.lines, notice });
+  }
 }
 
 async function conversation(opts: HomeOptions, question: string) {
@@ -230,25 +311,140 @@ async function pluginTarget({ show, env }: HomeOptions, skill: boolean) {
 }
 
 export async function runHome(opts: HomeOptions) {
+  const abort = { current: new AbortController() };
+  try {
+    return await homeLoop(opts, abort);
+  } finally {
+    abort.current.abort();
+  }
+}
+
+async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) {
   const { show, cwd, run } = opts;
   const tokens = wizardCommandTokens({ env: opts.env });
   const prefix = tokens.join(' ');
   const catalog = buildAgentContext(undefined, tokens);
   let project: string | undefined;
-  const home = { draft: '', placeholder: 'Try "How do payment holds work?"', suggest: (draft: string) => suggest(catalog, draft) };
+  let launcher: ClientName | null = launchingAgent(opts.env);
+  let saved: ClientName | null = loadAgentPreference(opts.env);
+  let readiness: readonly AgentReadiness[] | null = null;
+  let detection: Promise<readonly AgentReadiness[]> = Promise.resolve([]);
+  let onHome = false;
+  let interacted = false;
+  let pickerDismissed = false;
+  const home = { draft: '', placeholder: 'Try "How do payment holds work?"', agent: '', suggest: (draft: string) => suggest(catalog, draft) };
+  const resolveHome = () => resolveAgent({ task: 'handoff', launcher, saved, readiness });
+  const buildItems = () => {
+    const display = agentDisplay(resolveHome(), saved);
+    home.agent = display.badge;
+    const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
+    return [
+      { label: 'Ask about public docs', value: 'ask' }, ...groups,
+      ...(project ? savedWork(project, prefix, opts.env) : []), { label: 'Find an action', value: 'find' }, select, display.item, { label: 'Exit', value: 'exit' },
+    ];
+  };
+  const startDetection = () => {
+    abort.current.abort();
+    abort.current = new AbortController();
+    readiness = null;
+    const current = abort.current;
+    detection = detectAgentReadiness(opts.env, current.signal)
+      .catch(() => [] as AgentReadiness[])
+      .then(result => {
+        if (current.signal.aborted) return result;
+        readiness = result;
+        if (onHome) {
+          opts.update?.({ items: buildItems() });
+          const resolved = resolveHome();
+          if (!interacted && !pickerDismissed && resolved.kind === 'choose' && !resolved.blocked) {
+            opts.promptIfIdle?.({ kind: 'agent' });
+          }
+        }
+        return result;
+      });
+  };
+  const remember = async (name: ClientName) => {
+    launcher = null;
+    saved = name;
+    pickerDismissed = true;
+    try {
+      saveAgentPreference(opts.env, name);
+    } catch (error) {
+      await show({ kind: 'info', title: 'Agent selected for this session', lines: [error instanceof Error ? error.message : String(error)] });
+    }
+  };
+  const pickHomeAgent = async (trigger: 'auto' | 'manual') => {
+    if (trigger === 'manual' && readiness === null) {
+      const result = opts.wait ? await opts.wait('Checking coding agents…', detection) : await detection;
+      if (!result) return;
+    }
+    const resolved = resolveHome();
+    if (trigger === 'auto') {
+      if (resolved.kind !== 'choose' || resolved.blocked) return;
+      const picked = await choose<ClientName>(
+        show,
+        'Choose your coding agent',
+        resolved.options.map(value => ({ value, label: CLIENT_LABEL[value], hint: agentCapabilitiesHint(value) })),
+        ['Wizard will use this agent for Ask, Plan, Integrate, Test, and Review where supported.', 'You can change it anytime from Home.'],
+      );
+      if (picked) await remember(picked);
+      else pickerDismissed = true;
+      return;
+    }
+    const readyEntries = (readiness ?? []).filter(entry => entry.ready);
+    const active = resolved.kind === 'active' ? resolved.name : undefined;
+    const blocked = resolved.kind === 'choose' || resolved.kind === 'none' ? resolved.blocked : null;
+    const lines = blocked
+      ? [`${CLIENT_LABEL[blocked.name]}: ${blocked.reason}`, 'Choose a ready agent or view setup instructions.']
+      : readyEntries.length
+        ? ['Wizard will remember your choice for Ask, Plan, Integrate, Test, and Review where supported.']
+        : ['No coding agent is signed in yet. You can keep browsing Home or view setup instructions below.'];
+    const options: (Option<ClientName | 'setup'> & { tag?: string })[] = [
+      ...readyEntries.map(entry => ({
+        value: entry.name as ClientName | 'setup',
+        label: entry.label,
+        tag: entry.name === active ? 'Active' : 'Ready',
+        hint: agentCapabilitiesHint(entry.name),
+      })),
+      {
+        value: 'setup',
+        label: 'Install or configure an agent',
+        hint: 'Read-only setup instructions. Nothing will be installed or changed.',
+      },
+    ];
+    const index = Math.max(0, options.findIndex(option => option.value === active));
+    const action = await show({ kind: 'menu', title: 'Choose your coding agent', lines, items: options, index });
+    if (action.kind !== 'choose') return;
+    const picked = options[action.index]!.value;
+    if (picked === 'setup') {
+      await browseAgentSetup(show, opts.env, readiness);
+      startDetection();
+    } else {
+      await remember(picked);
+    }
+  };
+  startDetection();
   for (; ;) {
     const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
-    const items = [
-      { label: 'Ask about public docs', value: 'ask' }, ...groups,
-      ...(project ? savedWork(project, prefix, opts.env) : []), { label: 'Find an action', value: 'find' }, select, { label: 'Exit', value: 'exit' },
-    ];
+    const items = buildItems();
+    onHome = true;
     const action = await show({
       kind: 'home', title: 'Straddle Wizard', home, items,
       project: project ? clean(basename(project) || project) : 'No project selected', lines: ['No account access', home.placeholder]
     });
+    onHome = false;
+    if (action.kind === 'agent') {
+      await pickHomeAgent('auto');
+      continue;
+    }
+    interacted = true;
     if (action.kind === 'input') home.draft = clean(action.value).trim();
     let id = action.kind === 'choose' ? items[action.index]!.value : action.kind === 'input' ? 'ask' : action.kind;
     if (id === 'back' || id === 'exit') return 0;
+    if (id === 'agent') {
+      await pickHomeAgent('manual');
+      continue;
+    }
     if (id === 'find') {
       const found = await find(show, home.draft, catalog);
       home.draft = found.draft;
@@ -319,7 +515,10 @@ export async function runHome(opts: HomeOptions) {
     // A project task runs in its directory, as the direct command would, so a monorepo root still asks which app.
     const scoped = command.flags.includes('--dir');
     if (scoped && !(project ??= await selectProject(show, cwd))) continue;
+    abort.current.abort();
     await run(args, scoped ? project : undefined);
     home.draft = '';
+    saved = loadAgentPreference(opts.env);
+    startDetection();
   }
 }

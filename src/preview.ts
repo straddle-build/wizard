@@ -142,11 +142,31 @@ export class Workspace extends Prompter {
     await this.detour(field, opts, optionNames(field));
   }
 
+  private wait<T>(title: string, promise: Promise<T>): Promise<T | null> {
+    let settled = false;
+    return new Promise<T | null>(resolve => {
+      const finish = (value: T | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      this.screen.show(this.page({
+        kind: 'busy', title, spinner: true, detour: true,
+        lines: ['Your draft is kept. Press Esc to return.'],
+        notice: 'Esc to return',
+      }), () => finish(null));
+      void promise.then(finish, () => finish(null));
+    });
+  }
+
   async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, run,
       show: view => this.show(this.page(view)),
+      update: patch => this.update(patch),
+      promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
+      wait: (title, promise) => this.wait(title, promise),
       ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
     });
   }

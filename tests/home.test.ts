@@ -1,34 +1,127 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
+import { loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
 import { runHome } from '../src/home.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { Numbered, type Action, type View } from '../src/workspace-screen.ts';
 import { ASK_STREAM, CLI, ROOT, guard, writeFiles } from './helpers.ts';
-
 function directory(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'wizard-home-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   return cwd;
 }
 
-async function interactive(cwd: string, args: string[], steps: [RegExp, string | (() => string)][], options: {
-  columns?: number; isolated?: boolean; env?: NodeJS.ProcessEnv; exitCode?: number;
+function homeGuard(allowedBin: string) {
+  return `data:text/javascript,${encodeURIComponent(`
+    import childProcess from 'node:child_process';
+    import { subscribe } from 'node:diagnostics_channel';
+    import fs from 'node:fs';
+    import { registerHooks, syncBuiltinESMExports } from 'node:module';
+    import { Socket } from 'node:net';
+    import { basename, dirname, resolve, sep } from 'node:path';
+    import { fileURLToPath } from 'node:url';
+    const project = process.cwd();
+    const allowedBin = ${JSON.stringify(allowedBin)};
+    const allowedArgs = new Set(['--version', 'auth status --json', 'login status', 'status', 'auth list']);
+    const forbidden = operation => {
+      console.error('Unexpected Home side effect:', operation);
+      process.exit(91);
+    };
+    subscribe('node:permission-model:fs', ({ permission, resource }) => forbidden(permission + ' ' + resource));
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'node:sqlite') forbidden(specifier);
+        return next(specifier, context);
+      },
+    });
+    globalThis.fetch = () => forbidden('fetch');
+    Socket.prototype.connect = () => forbidden('network');
+    const origSpawn = childProcess.ChildProcess.prototype.spawn;
+    childProcess.ChildProcess.prototype.spawn = function (options) {
+      const file = resolve(String(options?.file ?? ''));
+      const args = Array.isArray(options?.args) ? options.args.slice(1).join(' ') : '';
+      const cwd = resolve(String(options?.cwd ?? project));
+      const envPairs = Array.isArray(options?.envPairs) ? options.envPairs : [];
+      if (dirname(file) !== allowedBin) forbidden('spawn ' + file);
+      if (!allowedArgs.has(args)) forbidden('spawn args ' + args);
+      if (cwd === project || cwd.startsWith(project + sep)) forbidden('spawn cwd ' + cwd);
+      if (envPairs.some(pair => /^STRADDLE_API_KEY=/i.test(pair))) forbidden('spawn STRADDLE_API_KEY');
+      console.error('HOME_PROBE:' + basename(file) + ':' + args);
+      return origSpawn.call(this, options);
+    };
+    childProcess.spawnSync = () => forbidden('spawnSync');
+    for (const name of ['readFileSync', 'openSync', 'statSync', 'lstatSync', 'readdirSync', 'existsSync', 'accessSync', 'realpathSync']) {
+      const original = fs[name];
+      fs[name] = (file, ...rest) => {
+        if (typeof file !== 'number') {
+          const path = resolve(file instanceof URL ? fileURLToPath(file) : String(file));
+          if (path === project || path.startsWith(project + sep) || path.endsWith('.sqlite')) forbidden(name + ' ' + path);
+        }
+        return original(file, ...rest);
+      };
+    }
+    for (const name of ['mkdirSync', 'writeFileSync', 'appendFileSync', 'renameSync', 'rmSync']) {
+      fs[name] = () => forbidden(name);
+    }
+    syncBuiltinESMExports();
+  `)}`;
+}
+
+function writeFakeAgent(bin: string, name: 'claude' | 'codex' | 'cursor-agent', opts: {
+  loggedIn?: boolean; delayMs?: number; pidFile?: string; logFile?: string; extra?: string;
 } = {}) {
+  const loggedIn = opts.loggedIn ?? true;
+  const delayMs = opts.delayMs ?? 0;
+  const version = name === 'claude' ? '2.1.100 (Claude Code)' : name === 'codex' ? 'codex-cli 0.140.0' : '2026.09.28-64d2043';
+  const loginReply = name === 'claude'
+    ? `console.log(JSON.stringify({ loggedIn: ${loggedIn} })); process.exit(${loggedIn ? 0 : 1});`
+    : name === 'codex'
+      ? `console.log(${JSON.stringify(loggedIn ? 'Logged in using ChatGPT' : 'Not logged in')}); process.exit(${loggedIn ? 0 : 1});`
+      : `console.log(${JSON.stringify(loggedIn ? 'Logged in as dev@example.com' : 'Not logged in')}); process.exit(${loggedIn ? 0 : 1});`;
+  const isLogin = name === 'claude'
+    ? `process.argv[2] === 'auth' && process.argv[3] === 'status'`
+    : name === 'codex'
+      ? `process.argv[2] === 'login' && process.argv[3] === 'status'`
+      : `process.argv[2] === 'status'`;
+  writeFileSync(join(bin, name), `#!${process.execPath}
+const fs = require('node:fs');
+${opts.logFile ? `fs.appendFileSync(${JSON.stringify(opts.logFile)}, JSON.stringify({ name: ${JSON.stringify(name)}, args: process.argv.slice(2), cwd: process.cwd(), hasKey: Boolean(process.env.STRADDLE_API_KEY) }) + '\\n');` : ''}
+if (process.argv[2] === '--version') { console.log(${JSON.stringify(version)}); process.exit(0); }
+if (${isLogin}) {
+  ${opts.pidFile ? `fs.writeFileSync(${JSON.stringify(opts.pidFile + '.tmp')}, String(process.pid)); fs.renameSync(${JSON.stringify(opts.pidFile + '.tmp')}, ${JSON.stringify(opts.pidFile)});` : ''}
+  const finish = () => { ${loginReply} };
+  if (${delayMs} > 0) setTimeout(finish, ${delayMs});
+  else finish();
+  return;
+}
+${opts.extra ?? 'process.exit(1);'}
+`, { mode: 0o755 });
+}
+
+async function interactive(cwd: string, args: string[], steps: [RegExp, string | (() => string)][], options: {
+  columns?: number; isolated?: boolean | string; env?: NodeJS.ProcessEnv; exitCode?: number; homeDir?: string;
+} = {}) {
+  const homeDir = options.homeDir ?? mkdtempSync(join(tmpdir(), 'wizard-home-cfg-'));
+  const ownHome = !options.homeDir;
   const tty = `data:text/javascript,${encodeURIComponent(`
     Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
     Object.assign(process.stdout, { isTTY: true, columns: ${options.columns ?? 80}, rows: 24 });
   `)}`;
-  const isolate = options.isolated ? ['--permission', `--allow-fs-read=${ROOT}`, '--import', guard] : [];
+  const isolate = options.isolated === true
+    ? ['--permission', `--allow-fs-read=${ROOT}`, `--allow-fs-read=${homeDir}`, '--import', guard]
+    : typeof options.isolated === 'string'
+      ? ['--permission', `--allow-fs-read=${ROOT}`, `--allow-fs-read=${homeDir}`, `--allow-fs-read=${options.isolated}`, '--allow-child-process', '--import', homeGuard(options.isolated)]
+      : [];
   const child = spawn(process.execPath, [...isolate, CLI, ...args], {
     cwd, timeout: 8000,
-    env: { PATH: '', HOME: cwd, TERM: 'xterm-256color', NODE_OPTIONS: `--import=${tty}`, NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1', ...options.env },
+    env: { PATH: '', HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config'), TERM: 'xterm-256color', NODE_OPTIONS: `--import=${tty}`, NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1', ...options.env },
   });
   let output = '';
   let current = '';
@@ -42,30 +135,39 @@ async function interactive(cwd: string, args: string[], steps: [RegExp, string |
       current = '';
     }
   });
-  const [code] = await once(child, 'close');
-  assert.equal(code, options.exitCode ?? 0, output);
-  assert.deepEqual(steps, [], output);
-  return stripAnsi(output);
+  try {
+    const [code] = await once(child, 'close');
+    assert.equal(code, options.exitCode ?? 0, output);
+    assert.deepEqual(steps, [], output);
+    return stripAnsi(output);
+  } finally {
+    if (ownHome) rmSync(homeDir, { recursive: true, force: true });
+  }
 }
 
-test('opening Home and typing do not read the directory, start a process, check credentials or access the network', async t => {
+test('opening Home allows only neutral version and sign-in probes and never reads the directory, checks credentials or accesses the network', async t => {
   const cwd = directory(t);
   const bin = directory(t);
-  for (const client of ['claude', 'codex']) {
-    writeFileSync(join(bin, client), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(join(bin, 'started'))}, '');\n`, { mode: 0o755 });
-  }
+  writeFakeAgent(bin, 'claude', { loggedIn: true });
+  writeFakeAgent(bin, 'codex', { loggedIn: false });
   writeFiles(cwd, { 'package.json': 'poisoned', '.straddle-wizard/receipt.json': 'broken' });
   for (const args of [[], ['--plain'], ['--preview']]) {
+    const waitResolved = richHome && !args.length;
     const text = await interactive(cwd, args, [
       [/No account access[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
-      [/webhook/i, '\x1b'],
+      [waitResolved ? /Agent: Claude Code/ : /webhook/i, '\x1b'],
       [/(?:Try "How|0 Exit:)/, '\x1b'],
-    ], { isolated: true, env: { PATH: bin, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
+    ], { isolated: bin, env: { PATH: bin, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
     assert.match(text, /No project selected/);
     assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
     assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
     assert.equal(readFileSync(receiptPath(cwd), 'utf8'), 'broken');
-    assert.deepEqual(readdirSync(bin).sort(), ['claude', 'codex']);
+    if (waitResolved) {
+      assert.match(text, /HOME_PROBE:claude:--version/);
+      assert.match(text, /HOME_PROBE:claude:auth status --json/);
+      assert.match(text, /HOME_PROBE:codex:--version/);
+      assert.match(text, /HOME_PROBE:codex:login status/);
+    }
   }
 });
 
@@ -519,4 +621,112 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
   input.write('\x1b');
   await backed;
   assert.deepEqual(actions.at(-1), { kind: 'back' });
+});
+
+let richHome = Number.parseInt(process.versions.node) >= 24;
+try { import.meta.resolve('tui'); } catch { richHome = false; }
+
+test('Home shows one-time picker when both Codex and Claude Code are ready, saves the pick, and skips the picker on second launch', { skip: !richHome }, async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'claude', { loggedIn: true });
+  writeFakeAgent(bin, 'codex', { loggedIn: true });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  const first = await interactive(cwd, [], [
+    [/Choose your coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b[B\r'],
+    [/Agent: Codex/, '\x1b'],
+  ], { homeDir, env });
+  assert.match(first, /Choose your coding agent/);
+  assert.equal(loadAgentPreference(env), 'codex');
+
+  const second = await interactive(cwd, [], [
+    [/Agent: Codex/, '\x1b'],
+  ], { homeDir, env });
+  assert.doesNotMatch(second, /Choose your coding agent/);
+  assert.match(second, /Agent: Codex/);
+});
+
+test('Esc during the one-time Home picker saves nothing and does not reopen the picker', { skip: !richHome }, async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'claude', { loggedIn: true });
+  writeFakeAgent(bin, 'codex', { loggedIn: true });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  const output = await interactive(cwd, [], [
+    [/Choose your coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b'],
+    [/Choose an agent/, '\x1b'],
+  ], { homeDir, env });
+  assert.equal(loadAgentPreference(env), null);
+  assert.match(output, /Choose an agent/);
+});
+
+test('one ready agent selects automatically on Home without a picker and without saving a preference', { skip: !richHome }, async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'codex', { loggedIn: true });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  const output = await interactive(cwd, [], [
+    [/Agent: Codex/, '\x1b'],
+  ], { homeDir, env });
+  assert.doesNotMatch(output, /Choose your coding agent/);
+  assert.equal(loadAgentPreference(env), null);
+});
+
+test('a slow sign-in probe still lets the developer type and select tasks, and exiting aborts the probe', { skip: !richHome }, async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  const pidFile = join(directory(t), 'probe.pid');
+  writeFakeAgent(bin, 'codex', { loggedIn: true, delayMs: 10_000, pidFile });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  const output = await interactive(cwd, [], [
+    [/Checking agents…[\s\S]*Ctrl\+K/, 'How do holds work?'],
+    [/How do holds work\?/, '\x1b[B\x1b[B\x1b[B\r'],
+    [/Investigate payments/, '\x1b'],
+    [/How do holds work\?/, '\x1b'],
+    [/Try "How/, '\x1b'],
+  ], { homeDir, env });
+  assert.match(output, /Checking agents…/);
+  assert.match(output, /Investigate payments/);
+  if (existsSync(pidFile)) {
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
+});
+
+test('Change agent on Home keeps an existing draft and updates the saved preference in both TUI and numbered modes', async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const bin = directory(t);
+  writeFakeAgent(bin, 'claude', { loggedIn: true });
+  writeFakeAgent(bin, 'codex', { loggedIn: true });
+  const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  saveAgentPreference(env, 'codex');
+
+  if (richHome) {
+    const tuiOut = await interactive(cwd, [], [
+      [/Agent: Codex/, 'How do payment holds work?'],
+      [/How do payment holds work\?/, '\x1b[B'.repeat(7) + '\r'],
+      [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
+      [/Agent: Claude Code[\s\S]*How do payment holds work\?/, '\x1b'],
+      [/Try "How/, '\x1b'],
+    ], { homeDir, env });
+    assert.match(tuiOut, /Agent: Claude Code/);
+    assert.equal(loadAgentPreference(env), 'claude');
+  }
+
+  saveAgentPreference(env, 'codex');
+  const plainOut = await interactive(cwd, ['--plain'], [
+    [/Agent: Codex \(checking…\)[\s\S]*8\) Change agent[\s\S]*0 Exit:/, '8'],
+    [/8/, '\r'],
+    [/Choose your coding agent[\s\S]*1\) Claude Code[\s\S]*2\) Codex/, '1'],
+    [/1/, '\r'],
+    [/Agent: Claude Code[\s\S]*0 Exit:/, '\x1b'],
+  ], { homeDir, env });
+  assert.match(plainOut, /Agent: Codex \(checking…\)/);
+  assert.match(plainOut, /Agent: Claude Code/);
+  assert.equal(loadAgentPreference(env), 'claude');
 });
