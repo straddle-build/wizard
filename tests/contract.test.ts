@@ -134,24 +134,32 @@ test('Wizard MCP URLs match mcp.json and .codex-plugin/plugin.json in the skills
   }
 });
 
-const sessionState = join(SKILLS_SOURCE, 'skills/straddle-payment-review/scripts/session-state.mjs');
-test('Wizard and the Node payment-review skill produce identical snapshot trees, hashes and change lines', {
-  skip: !existsSync(sessionState) && 'this skills release predates session-state.mjs',
-}, () => {
+// Go Live recomputes the review's code hash with the bundle's own session-state script, so the Wizard's snapshot tree,
+// hash and change lines must match that script byte for byte.
+const scripts = join(SKILLS_SOURCE, 'skills/straddle-payment-review/scripts');
+const nodeState = existsSync(join(scripts, 'session-state.mjs'));
+const posix = process.platform !== 'win32';
+const files = ['build', 'coverage', 'env/config.ts', 'venv/lib.py', 'python/env/pyvenv.cfg', 'python/env/x.py', 'vendor/pay/a',
+  'dist/x.js', 'node_modules/m/i.js', '.venv/p.py', 'private/猫.txt', 'private/𐀀.txt', 'docs/notes', 'spaced name.ts', '\ue000.ts',
+  '𐀀.ts', ...(posix ? ['a\tb '] : [])];
+
+function matchSessionState(command: readonly string[], generatedDirs: boolean, expected: readonly string[]): void {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok);
   const root = tempDir('session-contract');
   const repo = join(root, 'apps/shop');
-  const env = { ...process.env, HOME: tempDir('session-home'), GIT_CONFIG_NOSYSTEM: '1' };
+  const env = {
+    ...process.env, HOME: tempDir('session-home'), GIT_CONFIG_NOSYSTEM: '1', STRADDLE_NODE: process.execPath,
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid',
+  };
   execFileSync('git', ['init', '-q'], { cwd: root, env });
-  const run = (...args: string[]) => execFileSync(process.execPath, [sessionState, ...args], { cwd: repo, env, encoding: 'utf8' });
-  const files = ['build', 'env/config.ts', 'venv/lib.py', 'python/env/pyvenv.cfg', 'python/env/x.py', 'vendor/pay/a',
-    'private/猫.txt', 'private/𐀀.txt', 'docs/notes', 'a\tb ', '\ue000.ts', '𐀀.ts'];
+  const run = (...args: string[]) => execFileSync(command[0]!, [...command.slice(1), ...args], { cwd: repo, env, encoding: 'utf8' });
   for (const file of files) {
     mkdirSync(join(repo, file, '..'), { recursive: true });
     writeFileSync(join(repo, file), `before ${file}\r\n`);
   }
-  symlinkSync('build', join(repo, 'link'));
+  if (posix) symlinkSync('build', join(repo, 'link'));
+  execFileSync('git', ['add', 'coverage'], { cwd: repo, env });
   const exclude = ['./private\\?.txt', 'docs/'];
   const start = ensureBaseline(repo, 'contract', check.bundle, env, exclude, true);
   assert.ok(start.ok, JSON.stringify(start));
@@ -161,14 +169,39 @@ test('Wizard and the Node payment-review skill produce identical snapshot trees,
   assert.equal(tree(skillSnapshot), tree(snapshot));
   for (const file of files) writeFileSync(join(repo, file), 'changed\n');
   rmSync(join(repo, 'build'));
+  if (generatedDirs) {
+    rmSync(join(repo, 'coverage'));
+    mkdirSync(join(repo, 'coverage'));
+    writeFileSync(join(repo, 'coverage', 'lcov.info'), 'generated\n');
+  }
   writeFileSync(join(repo, 'new file'), 'added');
   const dir = join(repo, '.straddle-wizard/scope');
   const scope = writeReviewScope(repo, check.bundle, skillSnapshot, 'none', env, exclude, dir);
   assert.ok(scope.ok, JSON.stringify(scope));
   assert.deepEqual(codeHash(repo, check.bundle, snapshot, env, exclude), scope);
   const changes = readFileSync(join(dir, 'changes.txt'), 'utf8');
-  assert.equal(changes, `code-hash ${scope.hash}\nmodified a\tb \ndeleted build\nmodified env/config.ts\nadded new file\nmodified private/𐀀.txt\nmodified \ue000.ts\nmodified 𐀀.ts\n`);
+  assert.equal(changes, `code-hash ${scope.hash}\n${expected.map((line) => `${line}\n`).join('')}`);
   assert.equal(run('compare', snapshot), changes);
+}
+
+test('Wizard and the Node payment-review skill produce identical snapshot trees, hashes and change lines', {
+  skip: !nodeState && 'this skills release predates session-state.mjs',
+}, () => {
+  matchSessionState([process.execPath, join(scripts, 'session-state.mjs')], true, [
+    ...(posix ? ['modified a\tb '] : []), 'deleted build', 'deleted coverage', 'modified env/config.ts', 'added new file',
+    'modified private/𐀀.txt', 'modified spaced name.ts', 'modified \ue000.ts', 'modified 𐀀.ts',
+  ]);
+});
+
+test('Wizard and the Bash session-state of a 0.1.x skills release produce identical snapshot trees, hashes and change lines', {
+  skip: (nodeState && 'this skills release has session-state.mjs') || (!posix && 'the 0.1.x script needs Bash'),
+}, () => {
+  matchSessionState(['bash', join(scripts, 'session-state')], false, [
+    'modified .venv/p.py', 'modified a\tb ', 'deleted build', 'modified coverage', 'modified dist/x.js', 'modified env/config.ts',
+    'added new file', 'modified node_modules/m/i.js', 'modified private/𐀀.txt', 'modified python/env/pyvenv.cfg',
+    'modified python/env/x.py', 'modified spaced name.ts', 'modified vendor/pay/a', 'modified venv/lib.py', 'modified \ue000.ts',
+    'modified 𐀀.ts',
+  ]);
 });
 
 test('parseReport accepts every status alternative of the straddle-payment-review report template and rejects mismatched handoffs', () => {

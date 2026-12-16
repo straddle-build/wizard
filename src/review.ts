@@ -48,24 +48,32 @@ const failure = (error: unknown): string => {
   return stderr || message;
 };
 
-// Go Live also reads these patterns when it checks the review's code hash.
+// Go Live also reads these patterns when it checks the review's code hash. A stale file is replaced, never read, so
+// one an older Wizard left behind can't block a retry.
 function writeExcludes(repo: string, exclude: readonly string[]): RegExp[] {
   if (exclude.some((g) => /[\r\n]/.test(g))) throw new Error('an --exclude path holds a line break');
   const problem = ensureRealDir(repo, [WIZARD_DIR]);
   if (problem) throw new Error(problem);
   const dest = join(repo, WIZARD_DIR, EXCLUDE_FILE);
   const existing = lstatSync(dest, { throwIfNoEntry: false });
-  if (existing) {
-    if (!existing.isFile()) throw new Error(`${WIZARD_DIR}/${EXCLUDE_FILE} isn't a regular file`);
-    const fd = openSync(dest, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (readFileSync(fd).includes(13)) throw new Error(`${WIZARD_DIR}/${EXCLUDE_FILE} has a carriage return`);
-    } finally { closeSync(fd); }
-  }
+  if (existing && !existing.isFile()) throw new Error(`${WIZARD_DIR}/${EXCLUDE_FILE} isn't a regular file`);
   const patterns = exclude.map(globPattern);
   writeFileAtomicNoFollow(dest, patterns.map((pattern) => `${pattern}\n`).join(''));
   return patterns.map((pattern) => new RegExp(pattern));
 }
+
+// Which paths a code hash leaves out. Go Live recomputes the session's hash with the bundle's own session-state
+// script: `session-state.mjs` skips discovery's generated and dependency directories (`skipDirs`), while the Bash
+// script of a 0.1.x release keeps them, so the Wizard hashes the same files as the bundle that checks it.
+interface PathRules { matchers: readonly RegExp[]; skipDirs: boolean }
+
+const hasNodeSessionState = (bundle: Bundle): boolean => existsSync(join(bundle.path, 'skills', REVIEW_SKILL, 'scripts', 'session-state.mjs'));
+
+function sessionRules(repo: string, bundle: Bundle, exclude: readonly string[]): PathRules {
+  return { matchers: writeExcludes(repo, exclude), skipDirs: hasNodeSessionState(bundle) };
+}
+
+const diffRules = (exclude: readonly string[]): PathRules => ({ matchers: exclude.map((g) => new RegExp(globPattern(g))), skipDirs: true });
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -80,7 +88,7 @@ function checkPath(rel: string, fullPath: string): void {
   }
 }
 
-function workingTree(repo: string, env: NodeJS.ProcessEnv, matchers: readonly RegExp[], write: boolean): KeptTreeEntry[] {
+function workingTree(repo: string, env: NodeJS.ProcessEnv, rules: PathRules, write: boolean): KeptTreeEntry[] {
   const prefix = gitPrefix(repo, env);
   const raw = gitRaw(repo, ['ls-files', '-z', '-t', '--stage', '--cached', '--others', '--exclude-standard'], env);
   const files = new Map<string, KeptTreeEntry>();
@@ -88,7 +96,7 @@ function workingTree(repo: string, env: NodeJS.ProcessEnv, matchers: readonly Re
     if (!record) continue;
     const rel = record.startsWith('? ') ? record.slice(2) : record.slice(record.indexOf('\t') + 1);
     const gitlink = !record.startsWith('? ') && record.startsWith('160000 ', 2);
-    if (isExcludedDiffPath(repo, rel, matchers, gitlink) || hasSymlinkParent(repo, rel)) continue;
+    if (isExcludedDiffPath(repo, rel, rules, gitlink) || hasSymlinkParent(repo, rel)) continue;
     if (gitlink || rel.endsWith('/')) throw new Error(`submodule or nested repository at ${rel} isn't supported`);
     if (files.has(rel)) continue;
     const fullPath = prefix + rel;
@@ -102,7 +110,11 @@ function workingTree(repo: string, env: NodeJS.ProcessEnv, matchers: readonly Re
       if (['ENOENT', 'ENOTDIR'].includes(String(field(error, 'code')))) continue;
       throw new Error(`cannot read ${rel}`);
     }
-    if (info.isDirectory()) throw new Error(`submodule or nested repository at ${rel} isn't supported`);
+    if (info.isDirectory()) {
+      // A tracked file replaced by a generated directory, such as `vendor` or a Python `env`.
+      if (rules.skipDirs && isExcludedDiffPath(repo, rel, rules, true)) continue;
+      throw new Error(`submodule or nested repository at ${rel} isn't supported`);
+    }
     if (!info.isFile() && !info.isSymbolicLink()) throw new Error(`cannot read ${rel}`);
     const mode = info.isSymbolicLink() ? '120000' : process.platform !== 'win32' && (info.mode & 0o100) ? '100755' : '100644';
     files.set(rel, { mode, rel, fullPath, sha: '' });
@@ -128,8 +140,8 @@ function workingTree(repo: string, env: NodeJS.ProcessEnv, matchers: readonly Re
   return [...files.values()];
 }
 
-function snapshotTree(repo: string, env: NodeJS.ProcessEnv, head: string | null, exclude: readonly string[]): string {
-  const entries = workingTree(repo, env, writeExcludes(repo, exclude), true);
+function snapshotTree(repo: string, env: NodeJS.ProcessEnv, head: string | null, rules: PathRules): string {
+  const entries = workingTree(repo, env, rules, true);
   const dir = mkdtempSync(join(tmpdir(), 'straddle-snapshot-'));
   try {
     const isolated = { ...env, GIT_INDEX_FILE: join(dir, 'index'), ...IDENTITY };
@@ -165,7 +177,7 @@ function readBaseline(repo: string): Baseline | null {
 // run's ref and keeps the baseline as it is; when that check fails it fails closed and changes nothing. Only the run's
 // first session (`fresh`) may remove another run's baseline, when its own snapshot can't be taken, so no review scopes
 // a new run against an earlier run's start.
-export function ensureBaseline(repo: string, runId: string, _bundle: Bundle, env: NodeJS.ProcessEnv, exclude: readonly string[], fresh: boolean): BaselineResult {
+export function ensureBaseline(repo: string, runId: string, bundle: Bundle, env: NodeJS.ProcessEnv, exclude: readonly string[], fresh: boolean): BaselineResult {
   const path = join(repo, WIZARD_DIR, BASELINE);
   const ref = runRef(runId);
   let kept: string | null = null;
@@ -180,7 +192,7 @@ export function ensureBaseline(repo: string, runId: string, _bundle: Bundle, env
     rmSync(path, { force: true });
     const head = (() => { try { return git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], env); } catch { return null; } })();
     const startedAt = new Date().toISOString();
-    const out = snapshotTree(repo, env, head, exclude);
+    const out = snapshotTree(repo, env, head, sessionRules(repo, bundle, exclude));
     // An empty old value: the ref must not exist yet, so a run's baseline is never moved.
     git(repo, ['update-ref', '-m', 'straddle wizard session baseline', ref, out, ''], env);
     const baseline: Baseline = { head, snapshot: out, startedAt };
@@ -315,25 +327,25 @@ export function pruneReviewArtifacts(
   return { removedRefs, removedScopes, removedBaseline };
 }
 
-function compareSession(repo: string, snapshot: string, env: NodeJS.ProcessEnv, exclude: readonly string[]) {
-  const matchers = writeExcludes(repo, exclude);
+function compareSession(repo: string, bundle: Bundle, snapshot: string, env: NodeJS.ProcessEnv, exclude: readonly string[]) {
+  const rules = sessionRules(repo, bundle, exclude);
   const commit = git(repo, ['rev-parse', '--verify', '--end-of-options', `${snapshot}^{commit}`], env);
-  const base = readKeptTree(repo, commit, '', matchers, env);
-  const current = workingTree(repo, env, matchers, false);
+  const base = readKeptTree(repo, commit, '', rules, env);
+  const current = workingTree(repo, env, rules, false);
   return { base, current, hash: treeHash(current) };
 }
 
-export function codeHash(repo: string, _bundle: Bundle, snapshot: string, env: NodeJS.ProcessEnv, exclude: readonly string[]): { ok: true; hash: string } | { ok: false; reason: string } {
+export function codeHash(repo: string, bundle: Bundle, snapshot: string, env: NodeJS.ProcessEnv, exclude: readonly string[]): { ok: true; hash: string } | { ok: false; reason: string } {
   try {
-    return { ok: true, hash: compareSession(repo, snapshot, env, exclude).hash };
+    return { ok: true, hash: compareSession(repo, bundle, snapshot, env, exclude).hash };
   } catch (error) {
     return { ok: false, reason: failure(error) };
   }
 }
 
-export function writeReviewScope(repo: string, _bundle: Bundle, snapshot: string, planHash: string, env: NodeJS.ProcessEnv, exclude: readonly string[], dir: string): { ok: true; hash: string } | { ok: false; reason: string } {
+export function writeReviewScope(repo: string, bundle: Bundle, snapshot: string, planHash: string, env: NodeJS.ProcessEnv, exclude: readonly string[], dir: string): { ok: true; hash: string } | { ok: false; reason: string } {
   try {
-    const { base, current, hash } = compareSession(repo, snapshot, env, exclude);
+    const { base, current, hash } = compareSession(repo, bundle, snapshot, env, exclude);
     const scope = writeScope(repo, env, dir, base, current, hash, planHash);
     return scope.ok ? { ok: true, hash } : scope;
   } catch (error) {
@@ -430,18 +442,19 @@ export function saveReport(repo: string, payload: string): { ok: true } | { ok: 
 
 const SHA256_EMPTY_LINE = createHash('sha256').update('\n').digest('hex');
 
-function isExcludedDiffPath(repo: string, rel: string, excludeMatchers: readonly RegExp[], directory = false, venvs?: ReadonlySet<string>): boolean {
+function isExcludedDiffPath(repo: string, rel: string, rules: PathRules, directory = false, venvs?: ReadonlySet<string>): boolean {
   if (rel === REVIEW_REPORT || rel === 'straddle-go-live-report.md') return true;
+  if (!rules.skipDirs && rel.startsWith(`${WIZARD_DIR}/`)) return true;
   const parts = rel.split('/');
   let prefix = '';
   for (const [i, part] of parts.entries()) {
     if (sensitiveReason(part)) return true;
     prefix = i === 0 ? part : `${prefix}/${part}`;
-    if (directory || i < parts.length - 1) {
+    if (rules.skipDirs && (directory || i < parts.length - 1)) {
       if (Object.hasOwn(SKIPPED_DIRS, part)) return true;
       if (part === 'env' && (venvs?.has(prefix) || (!hasSymlinkParent(repo, `${prefix}/pyvenv.cfg`) && isPythonVenvDir(join(repo, prefix))))) return true;
     }
-    if (excludeMatchers.some((re) => re.test(prefix))) return true;
+    if (rules.matchers.some((re) => re.test(prefix))) return true;
   }
   return false;
 }
@@ -503,18 +516,24 @@ function readKeptTree(
   repo: string,
   commit: string,
   prefix: string,
-  excludeMatchers: readonly RegExp[],
+  rules: PathRules,
   env: NodeJS.ProcessEnv,
 ): KeptTreeEntry[] {
   const raw = gitRaw(repo, ['ls-tree', '-r', '-z', '--full-tree', commit], env);
+  const want = Buffer.from(prefix, 'utf8');
   const entries: KeptTreeEntry[] = [];
   const venvs = new Set<string>();
-  for (const record of utf8.decode(raw).split('\0')) {
-    if (!record) continue;
-    const tab = record.indexOf('\t');
+  // Only the records under `prefix` are decoded, so a path elsewhere in the repository can't fail this review.
+  for (let start = 0, end = 0; start < raw.length; start = end + 1) {
+    end = raw.indexOf(0, start);
+    if (end < 0) end = raw.length;
+    if (end === start) continue;
+    const bytes = raw.subarray(start, end);
+    const tab = bytes.indexOf(9);
     if (tab < 0) throw new Error('malformed git ls-tree record');
+    if (!bytes.subarray(tab + 1, tab + 1 + want.length).equals(want)) continue;
+    const record = utf8.decode(bytes);
     const fullPath = record.slice(tab + 1);
-    if (!fullPath.startsWith(prefix)) continue;
     const rel = fullPath.slice(prefix.length);
     const [mode, , sha] = record.slice(0, tab).split(' ');
     if (!mode || !sha) throw new Error('malformed git ls-tree record');
@@ -523,7 +542,7 @@ function readKeptTree(
   }
   return entries.filter(({ rel, mode, fullPath }) => {
     const gitlink = mode === '160000';
-    if (isExcludedDiffPath(repo, rel, excludeMatchers, gitlink, venvs)) return false;
+    if (isExcludedDiffPath(repo, rel, rules, gitlink, venvs)) return false;
     checkPath(rel, fullPath);
     if (gitlink) throw new Error(`submodule or nested repository at ${rel} isn't supported`);
     return true;
@@ -567,8 +586,7 @@ export function diffHeadTreeHash(
     const prefix = gitPrefix(repo, env);
     const headCommit = git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], env);
     if (!/^[0-9a-f]{40,64}$/.test(headCommit)) return { ok: false, reason: 'HEAD does not resolve to a commit' };
-    const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
-    const tree = readKeptTree(repo, headCommit, prefix, excludeMatchers, env);
+    const tree = readKeptTree(repo, headCommit, prefix, diffRules(exclude), env);
     return { ok: true, headCommit, hash: treeHash(tree), keptPaths: tree.map((e) => e.rel) };
   } catch (error) {
     return { ok: false, reason: failure(error) };
@@ -621,9 +639,9 @@ export function writeDiffReviewScope(
         // Unrelated histories have no merge-base; compare directly against baseCommit.
       }
     }
-    const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
-    const baseTree = readKeptTree(repo, effectiveBaseCommit, prefix, excludeMatchers, env);
-    const headTree = readKeptTree(repo, headCommit, prefix, excludeMatchers, env);
+    const rules = diffRules(exclude);
+    const baseTree = readKeptTree(repo, effectiveBaseCommit, prefix, rules, env);
+    const headTree = readKeptTree(repo, headCommit, prefix, rules, env);
     const hash = treeHash(headTree);
     const scope = writeScope(repo, env, dir, baseTree, headTree, hash, 'none');
     if (!scope.ok) return scope;
@@ -969,14 +987,14 @@ function worktreeDigest(
   headEntries: ReadonlyMap<string, KeptTreeEntry>,
   deleted: ReadonlySet<string>,
   changed: ReadonlySet<string>,
-  excludeMatchers: readonly RegExp[],
+  rules: PathRules,
   env: NodeJS.ProcessEnv,
 ): { ok: true; digest: string } | { ok: false; reason: string } {
   try {
     const paths = new Set([...headEntries.keys(), ...deleted]);
     const staged = gitRaw(repo, ['diff-index', '--cached', '--no-renames', '--no-textconv', '--no-ext-diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.'], env);
     for (const rel of staged.toString().split('\0')) {
-      if (rel && !isExcludedDiffPath(repo, rel, excludeMatchers)) return { ok: false, reason: `${rel} differs from HEAD; commit or stash changes before reviewing` };
+      if (rel && !isExcludedDiffPath(repo, rel, rules)) return { ok: false, reason: `${rel} differs from HEAD; commit or stash changes before reviewing` };
     }
     const sparse = new Set<string>();
     const restoredDeletions = new Set<string>();
@@ -985,7 +1003,7 @@ function worktreeDigest(
       if (record.startsWith('S ')) sparse.add(record.slice(2));
       if (!record.startsWith('? ')) continue;
       const rel = record.slice(2);
-      if (!isExcludedDiffPath(repo, rel, excludeMatchers)) {
+      if (!isExcludedDiffPath(repo, rel, rules)) {
         paths.add(rel);
         if (deleted.has(rel)) restoredDeletions.add(rel);
       }
@@ -1036,7 +1054,9 @@ function worktreeDigest(
             fileHash.update(chunk.subarray(0, n));
           }
           const hash = fileHash.digest('hex');
-          if (entry && (entry.mode !== ((fdStat.mode & 0o100) ? '100755' : '100644')
+          // Git on Windows checks out with core.fileMode and core.symlinks off: only the bytes can differ there.
+          const mode = process.platform === 'win32' ? entry?.mode : (fdStat.mode & 0o100) ? '100755' : '100644';
+          if (entry && (entry.mode !== mode
             || (entry.sha !== hash && !matchesCheckoutBlob(repo, entry, fd, fdStat.size, chunk, env)))) return mismatch;
           hasher.update(`file\0${fdStat.mode}\0${rel}\0${hash}\0`);
         } finally {
@@ -1276,12 +1296,12 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
     return reviewErrorResult({ repo, baseRef, ci, client }, mcp.reason, scope);
   }
 
-  const excludeMatchers = exclude.map((g) => new RegExp(globPattern(g)));
+  const rules = diffRules(exclude);
   const headEntries = new Map(scope.headEntries.map((entry) => [entry.rel, entry]));
   const deleted = new Set<string>();
   const changed = new Set<string>();
   for (const change of scope.changes) (change.kind === 'deleted' ? deleted : changed).add(change.path);
-  const beforeWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
+  const beforeWorktree = worktreeDigest(repo, headEntries, deleted, changed, rules, env);
   if (!beforeWorktree.ok) {
     return reviewErrorResult({ repo, baseRef, ci, client }, beforeWorktree.reason, scope);
   }
@@ -1339,7 +1359,7 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
   }
 
   const afterTree = diffHeadTreeHash(repo, exclude, env);
-  const afterWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
+  const afterWorktree = worktreeDigest(repo, headEntries, deleted, changed, rules, env);
   if (
     !afterTree.ok
     || afterTree.headCommit !== scope.headCommit

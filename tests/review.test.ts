@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import type { Bundle } from '../src/bundle.ts';
 import { reviewCommand } from '../src/clients.ts';
 import { discover } from '../src/discovery.ts';
 import { resolveExecutable } from '../src/exec-path.ts';
@@ -19,6 +20,7 @@ const BEGIN = 'STRADDLE_REPORT_BEGIN {"skill":"straddle-payment-review","file":"
 const END = 'STRADDLE_REPORT_END {"skill":"straddle-payment-review"}';
 const handoff = (status: string) => `STRADDLE_HANDOFF {"skill":"straddle-payment-review","status":"${status}","report":"straddle-payment-review.md: summary"}`;
 const printed = (report: string[], status = 'findings') => ['Here is the review.', BEGIN, ...report, END, handoff(status)].join('\n');
+const posixOnly = { skip: process.platform === 'win32' && 'needs POSIX symlinks or shell shims' };
 
 test('a printed report is accepted only as the contract says: the last complete block, its handoff, its header lines', () => {
   assert.deepEqual(parseReport(printed(REPORT)), { ok: true, payload: `${REPORT.join('\n')}\n`, status: 'findings', statusLine: 'findings', planHash: HASH, codeHash: 'b'.repeat(64) });
@@ -77,7 +79,7 @@ test('parseReport ignores trailing STRADDLE_HANDOFF inside fenced code blocks', 
   if (accepted.ok) assert.equal(accepted.status, 'findings');
 });
 
-test('the saved report replaces only a regular file: a symlink at its name is refused and its target untouched', () => {
+test('the saved report replaces only a regular file: a symlink at its name is refused and its target untouched', posixOnly, () => {
   const repo = tempDir('review-save');
   mkdirSync(join(repo, '.straddle-wizard'));
   assert.deepEqual(saveReport(repo, 'first\n'), { ok: true });
@@ -104,34 +106,58 @@ function gitRepo(label: string): { repo: string; env: NodeJS.ProcessEnv } {
   return { repo, env };
 }
 
-test('payment review runs with only Git on PATH and leaves the index and working tree intact', () => {
+// The Wizard reads only whether a bundle carries session-state.mjs to pick the code hash rules Go Live will use.
+function reviewBundle(node: boolean): Bundle {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok);
-  const { repo, env } = gitRepo('no-shell');
-  const head = gitCommitAll(repo, env, 'start');
-  const git = resolveExecutable('git', env);
-  assert.ok(git);
-  const bin = tempDir('only-git');
-  symlinkSync(git, join(bin, process.platform === 'win32' ? 'git.exe' : 'git'));
-  const onlyGit = { ...env, PATH: bin };
-  writeFileSync(join(repo, 'src/app.ts'), 'unstaged\n');
-  const index = readFileSync(join(repo, '.git/index'));
-  const start = ensureBaseline(repo, 'no-shell', check.bundle, onlyGit, [], true);
-  assert.ok(start.ok, JSON.stringify(start));
-  const { snapshot } = start.baseline;
-  assert.equal(execFileSync('git', ['rev-parse', `${snapshot}^`], { cwd: repo, encoding: 'utf8' }).trim(), head);
-  assert.equal(readFileSync(join(repo, 'src/app.ts'), 'utf8'), 'unstaged\n');
-  writeFileSync(join(repo, 'src/app.ts'), 'changed\n');
-  const blob = execFileSync('git', ['hash-object', '--no-filters', 'src/app.ts'], { cwd: repo, encoding: 'utf8' }).trim();
-  const hash = codeHash(repo, check.bundle, snapshot, onlyGit, []);
-  assert.ok(hash.ok, JSON.stringify(hash));
-  const dir = join(repo, '.straddle-wizard', 'scope');
-  assert.deepEqual(writeReviewScope(repo, check.bundle, snapshot, 'none', onlyGit, [], dir), hash);
-  assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), `code-hash ${hash.hash}\nmodified src/app.ts\n`);
-  assert.equal(readFileSync(join(dir, 'start/src/app.ts'), 'utf8'), 'unstaged\n');
-  assert.deepEqual(readFileSync(join(repo, '.git/index')), index);
-  assert.notEqual(spawnSync('git', ['cat-file', '-e', blob], { cwd: repo }).status, 0);
-});
+  const path = tempDir('review-bundle');
+  const scripts = join(path, 'skills', 'straddle-payment-review', 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  if (node) writeFileSync(join(scripts, 'session-state.mjs'), '');
+  return { ...check.bundle, path };
+}
+
+// A PATH directory with Git and no shell. Git for Windows' launchers find their install from their own location, so on
+// Windows it is the install's `cmd` directory rather than a link.
+function gitOnlyDir(git: string): string {
+  if (process.platform !== 'win32') {
+    const bin = tempDir('only-git');
+    symlinkSync(git, join(bin, 'git'));
+    return bin;
+  }
+  const dir = [dirname(git), resolve(dirname(git), '..', 'cmd'), resolve(dirname(git), '..', '..', 'cmd')]
+    .find((d) => resolveExecutable('git', { PATH: d }) && !resolveExecutable('bash', { PATH: d }));
+  assert.ok(dir, `no directory beside ${git} holds Git without Bash`);
+  return dir;
+}
+
+for (const node of [false, true]) {
+  test(`payment review with a ${node ? 'session-state.mjs' : '0.1.x'} bundle runs with only Git on PATH and leaves the index and working tree intact`, () => {
+    const bundle = reviewBundle(node);
+    const { repo, env } = gitRepo('no-shell');
+    const head = gitCommitAll(repo, env, 'start');
+    const git = resolveExecutable('git', env);
+    assert.ok(git);
+    const onlyGit = { ...env, [Object.keys(env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH']: gitOnlyDir(git) };
+    writeFileSync(join(repo, 'src/app.ts'), 'unstaged\n');
+    const index = readFileSync(join(repo, '.git/index'));
+    const start = ensureBaseline(repo, 'no-shell', bundle, onlyGit, [], true);
+    assert.ok(start.ok, JSON.stringify(start));
+    const { snapshot } = start.baseline;
+    assert.equal(execFileSync('git', ['rev-parse', `${snapshot}^`], { cwd: repo, encoding: 'utf8' }).trim(), head);
+    assert.equal(readFileSync(join(repo, 'src/app.ts'), 'utf8'), 'unstaged\n');
+    writeFileSync(join(repo, 'src/app.ts'), 'changed\n');
+    const blob = execFileSync('git', ['hash-object', '--no-filters', 'src/app.ts'], { cwd: repo, encoding: 'utf8' }).trim();
+    const hash = codeHash(repo, bundle, snapshot, onlyGit, []);
+    assert.ok(hash.ok, JSON.stringify(hash));
+    const dir = join(repo, '.straddle-wizard', 'scope');
+    assert.deepEqual(writeReviewScope(repo, bundle, snapshot, 'none', onlyGit, [], dir), hash);
+    assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), `code-hash ${hash.hash}\nmodified src/app.ts\n`);
+    assert.equal(readFileSync(join(dir, 'start/src/app.ts'), 'utf8'), 'unstaged\n');
+    assert.deepEqual(readFileSync(join(repo, '.git/index')), index);
+    assert.notEqual(spawnSync('git', ['cat-file', '-e', blob], { cwd: repo }).status, 0);
+  });
+}
 
 test('an empty payment review hashes a single newline', () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
@@ -145,7 +171,7 @@ test('an empty payment review hashes a single newline', () => {
   });
 });
 
-test('payment review refuses symlinked wizard and exclude paths without changing their targets', () => {
+test('payment review refuses symlinked wizard and exclude paths without changing their targets', posixOnly, () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok);
   const { repo, env } = gitRepo('review-exclude-links');
@@ -161,11 +187,22 @@ test('payment review refuses symlinked wizard and exclude paths without changing
   mkdirSync(wizard);
   const excludes = join(wizard, 'payment-review-exclude');
   symlinkSync(baseline, excludes);
-  assert.equal(ensureBaseline(repo, 'link', check.bundle, env, [], true).ok, false);
+  assert.deepEqual(ensureBaseline(repo, 'link', check.bundle, env, [], true), { ok: false, reason: ".straddle-wizard/payment-review-exclude isn't a regular file" });
   assert.equal(readFileSync(baseline, 'utf8'), 'untouched');
-  rmSync(excludes);
-  writeFileSync(excludes, 'bad\rpattern\n');
-  assert.equal(ensureBaseline(repo, 'link', check.bundle, env, [], true).ok, false);
+});
+
+test('a stale exclusion file holding a carriage return is replaced on the next try, and a line break in an --exclude path is refused', () => {
+  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
+  assert.ok(check.ok);
+  const { repo, env } = gitRepo('review-stale-excludes');
+  const excludes = join(repo, '.straddle-wizard', 'payment-review-exclude');
+  writeFileSync(excludes, 'bad\r\npattern\r\n');
+  const start = ensureBaseline(repo, 'stale', check.bundle, env, ['docs/'], true);
+  assert.ok(start.ok, JSON.stringify(start));
+  const written = readFileSync(excludes, 'utf8');
+  assert.equal(written, '^docs$\n');
+  assert.deepEqual(codeHash(repo, check.bundle, start.baseline.snapshot, env, ['a\rb']), { ok: false, reason: 'an --exclude path holds a line break' });
+  assert.equal(readFileSync(excludes, 'utf8'), written);
 });
 
 test('bad paths fail before storing even an earlier file or symlink', { skip: process.platform === 'win32' }, () => {
@@ -239,7 +276,7 @@ test('sensitive and --exclude paths never enter the snapshot or the review scope
   const scope = writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', env, resumed, dir);
   assert.ok(scope.ok, JSON.stringify(scope));
   assert.deepEqual(readFileSync(join(dir, 'changes.txt'), 'utf8').split('\n').slice(1), ['modified src/app.ts', '']);
-  assert.deepEqual(readdirSync(join(dir, 'start'), { recursive: true }).sort(), ['src', 'src/app.ts']);
+  assert.deepEqual(readdirSync(join(dir, 'start'), { recursive: true }).map((p) => p.replaceAll('\\', '/')).sort(), ['src', 'src/app.ts']);
   const now = codeHash(repo, check.bundle, first.baseline.snapshot, env, resumed);
   assert.ok(now.ok && scope.ok && now.hash === scope.hash);
   assert.deepEqual(writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', env, ['a\nb'], dir), { ok: false, reason: 'an --exclude path holds a line break' });
@@ -297,7 +334,7 @@ test('the snapshot and the review scope exclude exactly the --exclude paths disc
   assert.deepEqual(readFileSync(join(dir, 'changes.txt'), 'utf8').trim().split('\n').slice(1).sort(), expected.filter((p) => p !== 'src/app.ts').map((p) => `modified ${p}`).sort());
 });
 
-test('a file under a symlinked parent directory is never read: its target bytes reach neither the snapshot nor the review scope', () => {
+test('a file under a symlinked parent directory is never read: its target bytes reach neither the snapshot nor the review scope', posixOnly, () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok, check.ok ? '' : check.reason);
   for (const where of ['outside', 'sensitive'] as const) {
@@ -435,8 +472,7 @@ test('payment review scopes modified and deleted files larger than 1 MiB without
 });
 
 test('snapshot, compare and commit review apply the same directory, venv and normalized glob rules', () => {
-  const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
-  assert.ok(check.ok, check.ok ? '' : check.reason);
+  const bundle = reviewBundle(true);
   const { repo, env } = gitRepo('review-normalized-excludes');
   const skipped = ['src/private/data.ts', 'vault/token.txt', 'win/dir/keepout.ts', 'private/猫.txt', 'vendor/pay/a.ts',
     'packages/node_modules/lib.ts', 'dist/index.js', '.venv/package.py', 'tools/env/pyvenv.cfg', 'tools/env/data.py'];
@@ -448,7 +484,7 @@ test('snapshot, compare and commit review apply the same directory, venv and nor
   const base = gitCommitAll(repo, env, 'base');
   const exclude = ['src/private/', './vault/**', 'win\\dir\\', 'private/?.txt'];
   const run = '6f1c2a3b-0000-4000-8000-000000000013';
-  const first = ensureBaseline(repo, run, check.bundle, env, exclude, true);
+  const first = ensureBaseline(repo, run, bundle, env, exclude, true);
   assert.ok(first.ok, JSON.stringify(first));
   const stored = execFileSync('git', ['ls-tree', '-rz', '--name-only', first.baseline.snapshot], { cwd: repo, encoding: 'utf8' });
   assert.deepEqual(stored.split('\0').filter(Boolean), kept);
@@ -456,7 +492,7 @@ test('snapshot, compare and commit review apply the same directory, venv and nor
   gitCommitAll(repo, env, 'changed');
   execFileSync('git', ['init', '-q', join(repo, 'vendor', 'nested')], { env });
   const dir = join(repo, '.straddle-wizard', 'scope');
-  const scope = writeReviewScope(repo, check.bundle, first.baseline.snapshot, 'none', env, exclude, dir);
+  const scope = writeReviewScope(repo, bundle, first.baseline.snapshot, 'none', env, exclude, dir);
   assert.ok(scope.ok, JSON.stringify(scope));
   const changes = `code-hash ${scope.hash}\n${kept.map((path) => `modified ${path}\n`).join('')}`;
   assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), changes);
@@ -464,6 +500,49 @@ test('snapshot, compare and commit review apply the same directory, venv and nor
   const diff = writeDiffReviewScope(repo, base, env, exclude, dir);
   assert.ok(diff.ok, JSON.stringify(diff));
   assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), changes);
+});
+
+test('a tracked file replaced by a generated directory reads as deleted with session-state.mjs, and stays unsupported with a 0.1.x bundle', () => {
+  const bundle = reviewBundle(true);
+  const { repo, env } = gitRepo('review-file-to-dir');
+  for (const name of ['coverage', 'env']) writeFileSync(join(repo, name), 'file\n');
+  gitCommitAll(repo, env, 'files');
+  const start = ensureBaseline(repo, 'file-to-dir', bundle, env, [], true);
+  assert.ok(start.ok, JSON.stringify(start));
+  for (const name of ['coverage', 'env']) {
+    rmSync(join(repo, name));
+    mkdirSync(join(repo, name));
+  }
+  writeFileSync(join(repo, 'coverage', 'lcov.info'), 'generated\n');
+  writeFileSync(join(repo, 'env', 'pyvenv.cfg'), 'home = /usr/bin\n');
+  const dir = join(repo, '.straddle-wizard', 'scope');
+  const scope = writeReviewScope(repo, bundle, start.baseline.snapshot, 'none', env, [], dir);
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), `code-hash ${scope.hash}\ndeleted coverage\ndeleted env\n`);
+  assert.deepEqual(codeHash(repo, reviewBundle(false), start.baseline.snapshot, env, []), { ok: false, reason: "submodule or nested repository at coverage isn't supported" });
+});
+
+test('with a 0.1.x bundle, whose Bash session-state hashes generated directories, the snapshot and the scope keep them', () => {
+  const bundle = reviewBundle(false);
+  const { repo, env } = gitRepo('review-legacy-dirs');
+  const kept = ['build/out.js', 'env/pyvenv.cfg', 'env/x.py', 'node_modules/m/index.js', 'src/app.ts', 'vendor/pay/a.ts'];
+  for (const rel of kept) {
+    mkdirSync(join(repo, rel, '..'), { recursive: true });
+    writeFileSync(join(repo, rel), 'before\n');
+  }
+  writeFileSync(join(repo, '.straddle-wizard', 'notes.md'), 'wizard state\n');
+  const start = ensureBaseline(repo, 'legacy', bundle, env, [], true);
+  assert.ok(start.ok, JSON.stringify(start));
+  const stored = execFileSync('git', ['ls-tree', '-rz', '--name-only', start.baseline.snapshot], { cwd: repo, encoding: 'utf8' });
+  assert.deepEqual(stored.split('\0').filter(Boolean), kept);
+  for (const rel of kept) writeFileSync(join(repo, rel), 'after\n');
+  const dir = join(repo, '.straddle-wizard', 'scope');
+  const scope = writeReviewScope(repo, bundle, start.baseline.snapshot, 'none', env, [], dir);
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.equal(readFileSync(join(dir, 'changes.txt'), 'utf8'), `code-hash ${scope.hash}\n${kept.map((path) => `modified ${path}\n`).join('')}`);
+  assert.equal(readFileSync(join(dir, 'start', 'vendor', 'pay', 'a.ts'), 'utf8'), 'before\n');
+  const node = codeHash(repo, reviewBundle(true), start.baseline.snapshot, env, []);
+  assert.ok(node.ok && node.hash !== scope.hash, JSON.stringify(node));
 });
 
 test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git and bash shims in repo node_modules/.bin', () => {
@@ -482,7 +561,7 @@ test('baseline, currentBaseline, codeHash, and writeReviewScope ignore git and b
       chmodSync(target, 0o755);
     }
   }
-  const poisonedEnv = { ...env, PATH: [repoBin, nestedBin, './node_modules/.bin', env.PATH ?? ''].join(':') };
+  const poisonedEnv = { ...env, PATH: [repoBin, nestedBin, './node_modules/.bin', env.PATH ?? ''].join(delimiter) };
   const run = '6f1c2a3b-0000-4000-8000-000000000014';
 
   const first = ensureBaseline(repo, run, check.bundle, poisonedEnv, [], true);
@@ -611,6 +690,26 @@ test('writeDiffReviewScope handles subdirectory --dir, empty diffs, and cleanRev
   assert.equal(readFileSync(join(scopeDir, 'start', 'charge.ts'), 'utf8'), 'export const v = 1;\n');
 });
 
+test('an undecodable path in another app of the repository never fails the review of this one', () => {
+  const { repo: root, env } = gitRepo('diff-undecodable');
+  const shop = join(root, 'apps', 'shop');
+  mkdirSync(shop, { recursive: true });
+  writeFileSync(join(shop, 'charge.ts'), 'export const v = 1;\n');
+  const base = gitCommitAll(root, env, 'base');
+  writeFileSync(join(shop, 'charge.ts'), 'export const v = 2;\n');
+  execFileSync('git', ['add', '-A'], { cwd: root, env });
+  // Committed through the index alone, so no file system has to accept the name.
+  const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: root, env, input: 'other\n', encoding: 'utf8' }).trim();
+  const record = Buffer.concat([Buffer.from(`100644 ${blob}\tapps/other/`), Buffer.from([0xff]), Buffer.from('.ts\0')]);
+  execFileSync('git', ['update-index', '--add', '-z', '--index-info'], { cwd: root, env, input: record });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'other'], { cwd: root, env });
+  const scope = writeDiffReviewScope(shop, base, env, [], join(shop, '.straddle-wizard', 'scope'));
+  assert.ok(scope.ok, JSON.stringify(scope));
+  assert.deepEqual(scope.scope.changes, [{ kind: 'modified', path: 'charge.ts' }]);
+  assert.ok(diffHeadTreeHash(shop, [], env).ok);
+  assert.equal(diffHeadTreeHash(root, [], env).ok, false);
+});
+
 test('writeDiffReviewScope ignores git filters, textconv, hooks, and node_modules/.bin shims, and rejects flag refs, submodules, symlinks, and non-git dirs', () => {
   assert.ok(validateBaseRef('') !== null);
   assert.ok(validateBaseRef('   ') !== null);
@@ -645,7 +744,7 @@ test('writeDiffReviewScope ignores git filters, textconv, hooks, and node_module
   const shimHit = join(repo, 'diff-shim-ran');
   writeFileSync(join(repoBin, 'git'), `#!/bin/sh\ntouch '${shimHit}'\nexit 42\n`);
   chmodSync(join(repoBin, 'git'), 0o755);
-  const poisonedEnv = { ...env, PATH: [repoBin, './node_modules/.bin', env.PATH ?? ''].join(':') };
+  const poisonedEnv = { ...env, PATH: [repoBin, './node_modules/.bin', env.PATH ?? ''].join(delimiter) };
 
   const flagRes = writeDiffReviewScope(repo, '--exec=id', poisonedEnv, [], join(repo, '.straddle-wizard', 'reviews', 'f', 'review-scope'));
   assert.equal(flagRes.ok, false);
@@ -656,14 +755,16 @@ test('writeDiffReviewScope ignores git filters, textconv, hooks, and node_module
   assert.deepEqual(['ran-clean', 'ran-smudge', 'ran-textconv', 'ran-hook', 'diff-shim-ran'].filter((f) => existsSync(join(repo, f))), []);
 
   // Symlink planted at .straddle-wizard is refused.
-  const outside = tempDir('diff-sym-out');
-  rmSync(join(repo, '.straddle-wizard'), { recursive: true, force: true });
-  symlinkSync(outside, join(repo, '.straddle-wizard'));
-  const symRes = writeDiffReviewScope(repo, baseSha, env, [], join(repo, '.straddle-wizard', 'reviews', 'sym', 'review-scope'));
-  assert.equal(symRes.ok, false);
-  if (!symRes.ok) assert.match(symRes.reason, /isn't a directory/);
-  assert.deepEqual(readdirSync(outside), []);
-  rmSync(join(repo, '.straddle-wizard'), { force: true });
+  if (process.platform !== 'win32') {
+    const outside = tempDir('diff-sym-out');
+    rmSync(join(repo, '.straddle-wizard'), { recursive: true, force: true });
+    symlinkSync(outside, join(repo, '.straddle-wizard'));
+    const symRes = writeDiffReviewScope(repo, baseSha, env, [], join(repo, '.straddle-wizard', 'reviews', 'sym', 'review-scope'));
+    assert.equal(symRes.ok, false);
+    if (!symRes.ok) assert.match(symRes.reason, /isn't a directory/);
+    assert.deepEqual(readdirSync(outside), []);
+    rmSync(join(repo, '.straddle-wizard'), { force: true });
+  }
 
   // Submodule gitlink (mode 160000) is cleanly rejected.
   const subRepo = tempDir('diff-submod');
@@ -774,7 +875,7 @@ test('reviewCommand produces read-only MCP-disabled flags for interactive and no
   assert.equal(reviewCommand({ client: 'cursor', repo: '/repo', settingsPath: '', pluginDir: '/plug', line: 'x', codexConfig: [], nonInteractive: true }), null);
 });
 
-test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallback, and catches mid-review mutations, hash mismatches, and symlinks', async () => {
+test('runStandaloneReview short-circuits empty diffs, supports CI stdout fallback, and catches mid-review mutations, hash mismatches, and symlinks', posixOnly, async () => {
   const check = findBundle({ override: SKILLS_SOURCE, env: process.env });
   assert.ok(check.ok, check.ok ? '' : check.reason);
   const { repo, env } = gitRepo('standalone-runner');
@@ -942,7 +1043,7 @@ console.log(${JSON.stringify(output)});`, { mode: 0o755 });
 }
 
 for (const crlf of ['eol=crlf', 'core.autocrlf']) {
-  test(`standalone review accepts ${crlf}, rejects edits, and detects even a newline-only rewrite during review`, async () => {
+  test(`standalone review accepts ${crlf}, rejects edits, and detects even a newline-only rewrite during review`, posixOnly, async () => {
     const { repo, env } = gitRepo('checkout-crlf');
     const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env });
     const baseRef = gitCommitAll(repo, env, 'base');
@@ -981,7 +1082,7 @@ for (const crlf of ['eol=crlf', 'core.autocrlf']) {
   });
 }
 
-test('standalone review verifies hydrated LFS content against the committed pointer', async () => {
+test('standalone review verifies hydrated LFS content against the committed pointer', posixOnly, async () => {
   const { repo, env } = gitRepo('checkout-lfs');
   const baseRef = gitCommitAll(repo, env, 'base');
   const file = join(repo, 'asset');
@@ -999,7 +1100,7 @@ test('standalone review verifies hydrated LFS content against the committed poin
   assert.match((await run()).reason ?? '', /asset differs from HEAD/);
 });
 
-test('standalone review permits missing unchanged sparse files but requires changed files on disk', async () => {
+test('standalone review permits missing unchanged sparse files but requires changed files on disk', posixOnly, async () => {
   const { repo, env } = gitRepo('checkout-sparse');
   const baseRef = gitCommitAll(repo, env, 'base');
   const file = join(repo, 'data');
@@ -1020,7 +1121,7 @@ test('standalone review permits missing unchanged sparse files but requires chan
   assert.match((await run()).reason ?? '', /data differs from HEAD/);
 });
 
-test('standalone review permits an ignored copy of a committed deletion, not a staged deletion or an unignored copy', async () => {
+test('standalone review permits an ignored copy of a committed deletion, not a staged deletion or an unignored copy', posixOnly, async () => {
   const { repo, env } = gitRepo('checkout-deleted');
   writeFileSync(join(repo, 'data'), 'local copy\n');
   const baseRef = gitCommitAll(repo, env, 'base');
@@ -1069,7 +1170,7 @@ test('pruneReviewArtifacts deletes obsolete refs/straddle-wizard/* refs, review-
   const shimHit = join(repo, 'prune-shim-ran');
   writeFileSync(join(repoBin, 'git'), `#!/bin/sh\ntouch '${shimHit}'\nexit 42\n`);
   chmodSync(join(repoBin, 'git'), 0o755);
-  const poisonedEnv = { ...env, PATH: `${repoBin}:${env.PATH ?? ''}` };
+  const poisonedEnv = { ...env, PATH: [repoBin, env.PATH ?? ''].join(delimiter) };
 
   const pruned = pruneReviewArtifacts(repo, { env: poisonedEnv });
   assert.deepEqual(pruned.removedRefs.sort(), [runRef(run1), runRef(run2)].sort());
@@ -1118,7 +1219,7 @@ test('pruneReviewArtifacts with keepRunId preserves the active baseline and scop
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), '');
 });
 
-test('pruneReviewArtifacts refuses symlinks at every directory level and succeeds cleanly in non-git directories', () => {
+test('pruneReviewArtifacts refuses symlinks at every directory level and succeeds cleanly in non-git directories', posixOnly, () => {
   // 1. Symlinked review-scope, symlinked run dir, and symlinked session-baseline.json.
   const nonGit = tempDir('review-prune-nongit');
   const outside = tempDir('review-prune-outside');
@@ -1171,7 +1272,7 @@ test('pruneReviewArtifacts refuses symlinks at every directory level and succeed
   assert.equal(readFileSync(join(outsideWizard, 'session-baseline.json'), 'utf8'), '{"snapshot":"keep"}\n');
 });
 
-test('workspace cleanup prunes only its own refs and leaves a sibling payment review resumable', () => {
+test('workspace cleanup prunes only its own refs and leaves a sibling payment review resumable', posixOnly, () => {
   const { repo, env } = gitRepo('review-prune-workspace');
   const snapshot = gitCommitAll(repo, env, 'initial');
   const web = join(repo, 'apps', 'web');
@@ -1199,7 +1300,7 @@ test('workspace cleanup prunes only its own refs and leaves a sibling payment re
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, env, encoding: 'utf8' }).trim(), runRef('api-active'));
 });
 
-test('finishWithoutGoLive preserves active run baseline while pruning stale runs, and Start fresh prunes only after confirmation', async () => {
+test('finishWithoutGoLive preserves active run baseline while pruning stale runs, and Start fresh prunes only after confirmation', posixOnly, async () => {
   const draftPlan = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/pay.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
   const approvedPlan = draftPlan
     .replace('- Plan state: Draft', '- Plan state: Approved')
