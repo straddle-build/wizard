@@ -148,9 +148,8 @@ export async function detectAgentReadiness(
   }
   const neutralDir = tmpdir();
   const safe = safeSubprocessEnv(env, { cwd: neutralDir, platform });
-  delete safe.PWD;
   for (const key of Object.keys(safe)) {
-    if (/^STRADDLE_(?:API_KEY|ENVIRONMENT|BASE_URL)$/i.test(key)) delete safe[key];
+    if (/^STRADDLE_|^(?:PWD|INIT_CWD|OLDPWD)$/i.test(key)) delete safe[key];
   }
   return Promise.all(CLIENT_NAMES.map(async (name): Promise<AgentReadiness> => {
     const result = await probeBasicAgent(name, safe, neutralDir, platform, signal);
