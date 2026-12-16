@@ -33,7 +33,45 @@ export function isReviewClientName(value: string | null | undefined): value is R
   return REVIEW_CLIENTS.some(name => name === value);
 }
 
-export const COMPANION_CLIENTS = ['claude'] as const;
+interface CompanionCapability {
+  support: 'verified' | 'unverified' | 'unsupported';
+  wake: string;
+  fallback: string;
+}
+
+const chatFallback = 'Continue Plan in chat or use Wizard handoff.';
+export const COMPANION_CAPABILITY: Record<ClientName, CompanionCapability> = {
+  claude: {
+    support: 'verified', wake: 'Claude Code streams Companion events through Monitor.',
+    fallback: 'Use a background Bash receiver or answer in chat.',
+  },
+  codex: {
+    support: 'verified', wake: 'codex queue wakes the owning thread on macOS and Linux, not native Windows. Companion needs access outside the sandbox.',
+    fallback: 'Tell Codex to check Companion or answer in chat.',
+  },
+  opencode: {
+    support: 'unsupported', wake: 'OpenCode exposes a PID but no session ID. Its synchronous shell cannot wake an idle session.',
+    fallback: chatFallback,
+  },
+  omp: {
+    support: 'unverified', wake: 'OMP exposes a session ID and terminal owner PID. Async shell notifications remain unverified with Companion.',
+    fallback: chatFallback,
+  },
+  pi: {
+    support: 'unsupported', wake: 'Pi exposes a session ID but its synchronous tools cannot wake an idle session.',
+    fallback: chatFallback,
+  },
+  cursor: {
+    support: 'unverified', wake: 'Cursor session binding and idle wake remain unverified.',
+    fallback: chatFallback,
+  },
+  antigravity: {
+    support: 'unverified', wake: 'Google Antigravity CLI exposes a conversation ID but only notifies on command exit. Each event needs a new receiver.',
+    fallback: chatFallback,
+  },
+};
+
+export const COMPANION_CLIENTS = ['claude', 'codex'] as const;
 export type CompanionClientName = (typeof COMPANION_CLIENTS)[number];
 
 export function isCompanionClient(value: string | null | undefined): value is CompanionClientName {

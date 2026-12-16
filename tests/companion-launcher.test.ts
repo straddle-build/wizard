@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { bundleSupportsCompanion, loadLocalBundle } from '../src/bundle.ts';
-import { isCompanionClient } from '../src/clients.ts';
+import { CLIENT_NAMES, COMPANION_CAPABILITY, isCompanionClient } from '../src/clients.ts';
 import { launchTerminalPane, planTerminalLaunch } from '../src/companion-launcher.ts';
 import { tempDir, writeFiles } from './helpers.ts';
 
@@ -14,9 +14,13 @@ const cliEntry = `/path/"wizard"; $(false)/cli.js`;
 const request = { runId, repo, nodeExec, cliEntry, platform: 'linux' as const };
 const command = [nodeExec, cliEntry, 'companion', '--run', runId];
 
-test('only Claude Code can drive Companion and old 0.1.x bundles remain usable', () => {
-  assert.equal(isCompanionClient('claude'), true);
-  for (const client of ['codex', 'cursor', 'unknown', undefined]) assert.equal(isCompanionClient(client), false);
+test('only clients with verified Companion support can drive a pane', () => {
+  assert.deepEqual(CLIENT_NAMES.filter(isCompanionClient), ['claude', 'codex']);
+  for (const client of CLIENT_NAMES) assert.equal(isCompanionClient(client), COMPANION_CAPABILITY[client].support === 'verified');
+  for (const client of ['unknown', undefined]) assert.equal(isCompanionClient(client), false);
+});
+
+test('old 0.1.x bundles remain usable without Companion', () => {
   const root = tempDir('old-bundle');
   writeFiles(root, { 'plugin.json': '{"version":"0.1.3"}', 'skills/straddle-plan/SKILL.md': '# Plan' });
   const result = loadLocalBundle(root);
