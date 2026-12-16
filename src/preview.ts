@@ -3,8 +3,12 @@ import { Worker } from 'node:worker_threads';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
 } from './agent-choice.ts';
-import { ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, optionNames, type InlineOptions } from './choice-ask.ts';
-import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
+import { askHandoffLines, askPermissionNotice } from './ask.ts';
+import {
+  ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
+  type InlineOptions,
+} from './choice-ask.ts';
+import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import type { RepoFacts } from './discovery.ts';
 import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
@@ -99,22 +103,27 @@ export class Workspace extends Prompter {
     this.screen.update?.(patch);
   }
 
-  private async answer(question: string, opts: InlineOptions, title: string) {
-    const controller = new AbortController();
-    let streaming = true;
-    const busy = () => {
-      streaming = true;
+  private async answer(
+    question: string, opts: InlineOptions, title: string,
+    active?: { controller: AbortController; busy: () => void; streaming: () => boolean; setStreaming: (value: boolean) => void },
+  ) {
+    const controller = active?.controller ?? new AbortController();
+    let localStreaming = true;
+    const setStreaming = active?.setStreaming ?? ((value: boolean) => { localStreaming = value; });
+    const streaming = active?.streaming ?? (() => localStreaming);
+    const busy = active?.busy ?? (() => {
+      setStreaming(true);
       this.screen.show(this.page({
         kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
       }), () => {
-        streaming = false;
+        setStreaming(false);
         controller.abort();
       });
-    };
-    busy();
+    });
+    if (!active) busy();
     try {
       return await inlineAnswer(question, opts, controller.signal, async () => {
-        streaming = false;
+        setStreaming(false);
         const action = await this.show(this.page({
           kind: 'menu', title: 'Download the Straddle skills?', detour: true, index: 1,
           items: [{ label: 'Download' }, { label: 'Skip download' }],
@@ -123,24 +132,80 @@ export class Workspace extends Prompter {
         if (action.index !== 0) return false;
         busy();
         return true;
-      }, text => { if (streaming && !controller.signal.aborted) this.update({ lines: text.split('\n') }); });
+      }, text => { if (streaming() && !controller.signal.aborted) this.update({ lines: text.split('\n') }); });
     } finally {
-      streaming = false;
+      setStreaming(false);
     }
   }
 
   // Ask on pages of their own, so nothing typed there reaches the choice they return to.
   private async detour(field: keyof Choices, opts: InlineOptions, about: string[], index?: number, label = labels[field]) {
     const title = `Return to: ${label}`;
+    let chosen: AskClientName | undefined;
     await askAboutChoice(field, index, async (placeholder, answer) => {
       const input = await this.show(this.page({
         kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
         lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],
       }));
       return input.kind === 'input' ? input.value : null;
-    }, question => this.answer(question, opts, title));
+    }, async question => {
+      if (chosen) return this.answer(question, { ...opts, client: chosen }, title);
+      const controller = new AbortController();
+      let isStreaming = true;
+      const busy = () => {
+        isStreaming = true;
+        this.screen.show(this.page({
+          kind: 'busy', title, spinner: true, detour: true, notice: 'Esc to return',
+        }), () => {
+          isStreaming = false;
+          controller.abort();
+        });
+      };
+      busy();
+      const resolved = await resolveInlineAsk(opts, controller.signal);
+      if (controller.signal.aborted || resolved.kind === 'pending') return null;
+      if (resolved.kind === 'active') {
+        chosen = resolved.name as AskClientName;
+      } else if (resolved.kind === 'choose') {
+        isStreaming = false;
+        const lines = resolved.blocked
+          ? [`${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`, 'Your question was not sent to another agent.']
+          : ['Wizard will remember your choice for future launches.'];
+        const action = await this.show(this.page({
+          kind: 'menu',
+          title: resolved.blocked ? 'Choose an agent for Ask' : 'Choose your coding agent',
+          detour: true,
+          notice: this.summary && 'Your draft hasn’t changed.',
+          lines,
+          items: [
+            ...resolved.options.map(name => ({
+              label: CLIENT_LABEL[name],
+              hint: askPermissionNotice(name as AskClientName),
+            })),
+            { label: 'Open in your agent', hint: 'Show the straddle-ask message and docs links without starting an agent' },
+          ],
+        }));
+        if (action.kind !== 'choose') return null;
+        if (action.index >= resolved.options.length) {
+          return { text: askHandoffLines(question, opts.env.STRADDLE_API_KEY, resolved.blocked?.name).join('\n'), answered: false };
+        }
+        const picked = resolved.options[action.index]! as AskClientName;
+        if (!resolved.blocked && !opts.client) {
+          try { saveAgentPreference(opts.env, picked); } catch { /* continue with this session */ }
+        }
+        chosen = picked;
+        busy();
+      } else {
+        return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
+      }
+      return this.answer(question, { ...opts, client: chosen }, title, {
+        controller,
+        busy,
+        streaming: () => isStreaming,
+        setStreaming: value => { isStreaming = value; },
+      });
+    });
   }
-
   override async askChoice(field: keyof Choices, opts: InlineOptions) {
     await this.detour(field, opts, optionNames(field));
   }
