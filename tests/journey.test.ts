@@ -6,9 +6,10 @@ import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { availableParallelism } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { describe, test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
@@ -20,6 +21,26 @@ import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+
+function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
+  const repo = tempDir('existing-straddle');
+  writeFiles(repo, {
+    'package.json': JSON.stringify({
+      name: 'shop',
+      dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' },
+      devDependencies: { typescript: '5.6.0' },
+    }),
+    'tsconfig.json': '{}',
+    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
+    'src/charges.ts': "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000 });\nexport const link = () => straddle.bridge.initialize({ customer_id: 'c_1' });\n",
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    ...extraFiles,
+  });
+  return repo;
+}
+
+// Boolean concurrency is unbounded inside a suite. Leave room for other files in npm test.
+describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => {
 
 test('Claude settings keep the empty edit gate and pass Windows paths through PowerShell without expansion', () => {
   const repo = 'C:\\Users\\O\'Neil\\my $repo %PATH% & files';
@@ -1032,7 +1053,23 @@ function sandboxTerminal(repo: string, env: NodeJS.ProcessEnv, plain = true) {
   return { opts, input, answer, text: () => stripAnsi(text) };
 }
 
-test('plain resume rejects unsafe keys and needs fresh consent for both the check and CLI save', { timeout: 10000 }, async t => {
+// Journeys run in this process share module state in src/journey.ts, and some replace global fetch or NO_COLOR, so
+// they take turns. A test that timed out while it waited would register its t.after too late to run, so its turn
+// comes back already released and the test returns without starting a journey.
+let runnerFree = Promise.resolve();
+async function acquireRunner(signal?: AbortSignal) {
+  const previous = runnerFree;
+  const turn = Promise.withResolvers<void>();
+  runnerFree = turn.promise;
+  await previous;
+  if (signal?.aborted) turn.resolve();
+  return turn.resolve;
+}
+
+test('plain resume rejects unsafe keys and needs fresh consent for both the check and CLI save', { timeout: 30000 }, async t => {
+  const release = await acquireRunner(t.signal);
+  t.after(() => { t.mock.reset(); release(); });
+  if (t.signal.aborted) return;
   const repo = nextRepo();
   const env = { HOME: tempDir('sandbox-resume') };
   const config = join(env.HOME, '.config', 'straddle', 'config.toml');
@@ -1042,6 +1079,8 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
   assert.doesNotMatch(blocked.stdout, /Key \(hidden\)|Enter a Sandbox key/);
   const key = 'sk_test_private_2261';
   const auth: string[] = [];
+  // A timeout during the run above has already reset the mocks; one installed now would outlive this test.
+  if (t.signal.aborted) return;
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
     auth.push(new Headers(init.headers).get('authorization')!);
     return Response.json({ data: [] });
@@ -1073,7 +1112,9 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
   assert.doesNotMatch(text() + JSON.stringify(readReceipt(repo)), /sk_(?:live|test)_private|padded|two.lines|Wizard program:|Skip verification/i);
 });
 
-test('--yes does not collect credentials from a terminal or release a request handoff', { timeout: 5000 }, async () => {
+test('--yes does not collect credentials from a terminal or release a request handoff', { timeout: 30000 }, async t => {
+  t.after(await acquireRunner(t.signal));
+  if (t.signal.aborted) return;
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
   const { opts, answer, text } = sandboxTerminal(repo, { HOME: tempDir('sandbox-yes'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
@@ -1085,7 +1126,10 @@ test('--yes does not collect credentials from a terminal or release a request ha
   assert.doesNotMatch(text(), /Enter a Sandbox key|Wizard program:/);
 });
 
-test('numbered Integrate saves only with consent and reuses the CLI login without putting a key in the handoff', { timeout: 10000 }, async t => {
+test('numbered Integrate saves only with consent and reuses the CLI login without putting a key in the handoff', { timeout: 30000 }, async t => {
+  const release = await acquireRunner(t.signal);
+  t.after(() => { t.mock.reset(); release(); });
+  if (t.signal.aborted) return;
   const repo = nextRepo();
   const env = { HOME: tempDir('sandbox-integrate') };
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
@@ -1118,7 +1162,9 @@ test('numbered Integrate saves only with consent and reuses the CLI login withou
   assert.equal(request.mock.callCount(), 1);
 });
 
-test('plain integration can defer Setup, and add stops after an approved Plan without credentials', { timeout: 10000 }, async () => {
+test('plain integration can defer Setup, and add stops after an approved Plan without credentials', { timeout: 30000 }, async t => {
+  t.after(await acquireRunner(t.signal));
+  if (t.signal.aborted) return;
   const integration = sandboxTerminal(nextRepo(), { HOME: tempDir('sandbox-integration') });
   const first = start('integration', integration.opts);
   await integration.answer('Choose [1]:', '1');
@@ -1141,7 +1187,9 @@ test('plain integration can defer Setup, and add stops after an approved Plan wi
   assert.equal(readReceipt(repo).state, 'ready');
 });
 
-test('Auto add honors Plan only even if the agent approves the plan', { timeout: 10000 }, async () => {
+test('Auto add honors Plan only even if the agent approves the plan', { timeout: 30000 }, async t => {
+  t.after(await acquireRunner(t.signal));
+  if (t.signal.aborted) return;
   const repo = existingStraddleRepo();
   const claude = fakeClaude();
   const plan = makeAddPlan('payouts', 'src/payouts.ts', true);
@@ -1737,6 +1785,7 @@ test('Cursor Auto starts cursor-agent with no permission flag, writes no Claude 
 
 for (const kind of ['setup', 'plan', 'connected'] as const) {
   test(`Workbench hands off only allowed steps: ${kind}`, async (t) => {
+    t.after(await acquireRunner(t.signal));
     const repo = nextRepo();
     const { env } = fakeClients('✓ Logged in as dev@example.com');
     let prompt = '';
@@ -1780,6 +1829,7 @@ for (const kind of ['setup', 'plan', 'connected'] as const) {
 }
 
 test('Workbench View full report renders Setup report tables within narrow and wide panel widths', async (t) => {
+  t.after(await acquireRunner(t.signal));
   const { formatBody } = await import('../src/workspace-screen.ts');
   const { cells } = await import('../src/tui.ts');
   const repo = nextRepo();
@@ -1923,7 +1973,8 @@ test('missing and logged-out CLIs can hand off without losing the selected proje
   }
 });
 
-test('the agent picker detects a CLI installed while browsing the setup catalog', async () => {
+test('the agent picker detects a CLI installed while browsing the setup catalog', async t => {
+  t.after(await acquireRunner(t.signal));
   const repo = nextRepo();
   const bin = tempDir('installed-while-browsing');
   const input = new PassThrough();
@@ -2212,6 +2263,7 @@ test("the report never calls a record a Sandbox ID when the latest run's target 
 // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR
 // so the boxes carry no escape codes.
 async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[]): Promise<string> {
+  const release = await acquireRunner();
   const saved = process.env.NO_COLOR;
   process.env.NO_COLOR = '1';
   try {
@@ -2224,6 +2276,7 @@ async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: 
   } finally {
     if (saved === undefined) delete process.env.NO_COLOR;
     else process.env.NO_COLOR = saved;
+    release();
   }
 }
 
@@ -3273,7 +3326,8 @@ test('workspace selection keeps wildcard exclusions scoped to the matching app',
   assert.ok(hint.stdout.includes("straddle-wizard --dir apps/web --exclude 'apps/*/vault/**' --exclude 'vault/**'"));
 });
 
-test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints, and rejects symlink escapes', async () => {
+test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints, and rejects symlink escapes', async t => {
+  t.after(await acquireRunner(t.signal));
   const outside = tempDir('picker-symlink-outside');
   writeFiles(outside, {
     'linked/package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
@@ -3342,23 +3396,6 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
   assert.match(printed, /no longer a directory inside this repository/);
   assert.equal(existsSync(join(swapOutside, '.straddle-wizard')), false);
 });
-
-function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
-  const repo = tempDir('existing-straddle');
-  writeFiles(repo, {
-    'package.json': JSON.stringify({
-      name: 'shop',
-      dependencies: { next: '15.0.0', '@straddlecom/straddle': '^1.0.4' },
-      devDependencies: { typescript: '5.6.0' },
-    }),
-    'tsconfig.json': '{}',
-    'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
-    'src/charges.ts': "import { straddle } from './straddle';\nexport const charge = () => straddle.charges.create({ amount: 1000 });\nexport const link = () => straddle.bridge.initialize({ customer_id: 'c_1' });\n",
-    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
-    ...extraFiles,
-  });
-  return repo;
-}
 
 test('existing Straddle repo with no prior receipt opens the Existing Integration start menu with capability summary and local scan disclosure', async () => {
   const repo = existingStraddleRepo();
@@ -3981,7 +4018,8 @@ test('wizard audit keeps the audit session read-only by default (editGate: []) a
   assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /'--gate' ''/);
 });
 
-test('interactive wizard audit offers opt-in remediation on Critical/High findings and stays read-only when declined', async () => {
+test('interactive wizard audit offers opt-in remediation on Critical/High findings and stays read-only when declined', async t => {
+  t.after(await acquireRunner(t.signal));
   const repo = existingStraddleRepo({
     'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
   });
@@ -4807,7 +4845,8 @@ EVIDENCE
   assert.equal(readFileSync(join(repo, 'straddle-integration-plan.md'), 'utf8'), APPROVED_PLAN);
 });
 
-test('Manual add checks prior contracts on immediate and deferred returns and finishes without replaying Test', async () => {
+test('Manual add checks prior contracts on immediate and deferred returns and finishes without replaying Test', async t => {
+  t.after(await acquireRunner(t.signal));
   const repo = existingStraddleRepo({ 'straddle-integration-plan.md': APPROVED_PLAN });
   const plan = makeAddPlan('returns', 'src/returns.ts', true);
   const env = { ...WITH_REVIEW, HOME: repo, PATH: dirname(process.execPath), STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' };
@@ -5323,7 +5362,10 @@ test('wizard upgrade hands off a selected missing feature directly into wizard a
   assert.equal(readReceipt(menuRepo).context.existingGoal, 'upgrade-sdk');
 });
 
-test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', async () => {
+test('wizard upgrade handles non-git skip, Manual mode with prior-contract warning, symlink refusal, and Ctrl-C during post-upgrade review', upgradeEdgeCases);
+
+async function upgradeEdgeCases(t: TestContext) {
+  t.after(await acquireRunner(t.signal));
   const cacheHome = tempDir('upgrade-edge-cache');
 
   await withUpgradeFixtureServer(async ({ registryUrl, releasesUrl, changelogUrl }) => {
@@ -5481,4 +5523,6 @@ test('wizard upgrade handles non-git skip, Manual mode with prior-contract warni
     assert.equal(existsSync(join(ctrlcRepo, 'straddle-payment-review.md')), false);
     assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
   });
+}
+
 });
