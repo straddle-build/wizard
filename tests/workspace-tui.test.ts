@@ -142,7 +142,7 @@ test('a held Ghostty Return opens Build without answering its prompt', rich, asy
   }, action => actions.push(action));
   while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
   input.write('\x1b[13;129:2u');
-  input.write('\x1b[13;129u'.repeat(12));
+  for (let i = 0; i < 12; i++) input.write('\x1b[13;129u');
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
   input.write('\x1b[13;129:3u');
   app.redraw();
@@ -233,6 +233,33 @@ test('a masked Sandbox paste never becomes a search and Ctrl+C returns the termi
   input.write('\x03');
   assert.equal(interrupted, true);
   assert.deepEqual(actions, []);
+});
+
+test('Return on the masked key row asks for a key, then reviews a typed one without echoing it', rich, async t => {
+  const { input, actions, screen, written } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', keyIndex: 0, items: [
+      { label: 'Enter a key', hint: 'Check before saving.' },
+      { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  });
+  input.write('\x1b[13;129u\x1b[13;129:3u');
+  assert.deepEqual(actions, []);
+  assert.match(screen(), /Enter a key to continue/);
+  input.write('fixture\x1b[13;129u\x1b[13;129:3u');
+  assert.deepEqual(actions, [{ kind: 'input', value: 'fixture' }]);
+  assert.doesNotMatch(written(), /fixture/);
+});
+
+test('Return on the draft rail jumps to the highlighted field', rich, async t => {
+  const draft = new IntegrationDraft({ sdk: 'Python' });
+  const { input, actions, screen } = await terminal(t, {
+    kind: 'edit', field: 2, editable: true, summary: draft.summary(),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+  });
+  input.write('\t');
+  assert.match(screen(), /Enter Edit/);
+  input.write('\x1b[B\r');
+  assert.deepEqual(actions, [{ kind: 'jump', index: 3 }]);
 });
 
 async function homeTerminal(t: TestContext) {
