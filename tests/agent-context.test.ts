@@ -146,7 +146,7 @@ test('Ask discloses a local agent session but needs no project, account or inter
   assert.deepEqual(ask.argv, ['straddle-wizard', 'ask', '<question>']);
   assert.deepEqual(ask.aliases, [['straddle-wizard', 'skill', 'straddle-ask'], ['straddle-wizard', 'skill', 'run', 'straddle-ask']]);
   assert.deepEqual(ask.flags, ['--client', '--bundle', '--plain', '--yes']);
-  assert.deepEqual(choices(ask, '--client'), ['claude']);
+  assert.deepEqual(choices(ask, '--client'), ['claude', 'codex']);
   assert.ok(ask.inputs.some(input => input.name === 'question' && input.required));
   assert.deepEqual(ask.effects, ['client_check', 'release_lookup', 'plugin_download', 'cache_write', 'agent_session']);
   assert.equal(ask.handoff, null);

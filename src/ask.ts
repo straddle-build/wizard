@@ -86,6 +86,19 @@ export function askDocLinks(rawQuestion: string, key?: string): string[] {
   ];
 }
 
+export function askFallbackLines(rawQuestion: string, reason: string, key?: string, includeRedactionWarning = true): string[] {
+  const question = safeText(rawQuestion, key).trim();
+  return [
+    ...(includeRedactionWarning && question.includes('[redacted]') ? ['I removed sensitive data. Rotate any credentials you pasted.'] : []),
+    reason,
+    'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
+    'Open in your agent (no automatic send):',
+    `Use the ${ASK_SKILL} skill.`,
+    question,
+    ...askDocLinks(question, key),
+  ];
+}
+
 export function askHandoffLines(rawQuestion: string, key?: string, client?: ClientName): string[] {
   const question = safeText(rawQuestion, key).trim();
   const intro = client
@@ -400,8 +413,8 @@ function jsonlReader(onLine: (line: string) => void, stopped: () => boolean = ()
   let lineBytes = 0;
   return {
     write(chunk: string) {
-      if (stopped()) return;
       for (let start = 0; start < chunk.length;) {
+        if (stopped()) return;
         const end = chunk.indexOf('\n', start);
         const part = chunk.slice(start, end < 0 ? undefined : end);
         // Skip an oversized tool event through its newline, never treating its tail as a new event.
@@ -524,15 +537,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   if (!question) return 2;
   const fallback = (reason: string) => {
     if (signal?.aborted) return 130;
-    write([
-      reason,
-      'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
-      'Open in your agent (no automatic send):',
-      `Use the ${ASK_SKILL} skill.`,
-      question,
-      ...askDocLinks(question, env.STRADDLE_API_KEY),
-      '',
-    ].join('\n'));
+    write(`${askFallbackLines(question, reason, env.STRADDLE_API_KEY, false).join('\n')}\n`);
     return 1;
   };
   if (question.includes('[redacted]')) write('I removed sensitive data. Rotate any credentials you pasted.\n');
