@@ -146,7 +146,7 @@ test('Ask discloses a local agent session but needs no project, account or inter
   assert.deepEqual(ask.argv, ['straddle-wizard', 'ask', '<question>']);
   assert.deepEqual(ask.aliases, [['straddle-wizard', 'skill', 'straddle-ask'], ['straddle-wizard', 'skill', 'run', 'straddle-ask']]);
   assert.deepEqual(ask.flags, ['--client', '--bundle', '--plain', '--yes']);
-  assert.deepEqual(choices(ask, '--client'), ['claude', 'codex']);
+  assert.deepEqual(choices(ask, '--client'), ['claude']);
   assert.ok(ask.inputs.some(input => input.name === 'question' && input.required));
   assert.deepEqual(ask.effects, ['client_check', 'release_lookup', 'plugin_download', 'cache_write', 'agent_session']);
   assert.equal(ask.handoff, null);
@@ -335,7 +335,7 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
   for (const args of [
     ['--unknown-' + secret], [secret, '\x1b[31m'], ['--dir', cwd], ['--bundle', join(env.HOME, secret)], ['--bundle', ' '],
     ['--client', secret], ['--mode', secret], ['--exclude', secret], ['--base', secret],
-    ['--ci'], ['--fix'], ['--dry-run'], ['--preview'], ['--yes'], ['--help'], ['--version'], ['--bundle'],
+    ['--ci'], ['--fix'], ['--dry-run'], ['--preview'], ['--yes'], ['--bundle'],
   ]) {
     const result = runDiscovery(['agent-context', '--json', ...args], cwd, env, [env.HOME]);
     assert.equal(result.status, 2, `${args[0]}: ${result.stderr}`);
@@ -347,6 +347,32 @@ test('discovery rejects bad arguments as one sanitized JSON error on stdout', ()
     assert.ok(['invalid_arguments', 'unsupported_option'].includes(error.error.code));
     assert.ok(error.error.message);
     if (error.error.code === 'unsupported_option') assert.match(error.error.message, /straddle-wizard agent-context/);
+  }
+});
+
+test('--help and --version take precedence over --json on discovery and playbook routes', () => {
+  const cwd = tempDir('help-precedence');
+  const env = { HOME: tempDir('help-precedence-home') };
+  for (const args of [
+    ['agent-context', '--json', '--help'],
+    ['agent-context', '--json', '-h'],
+    ['which', '--json', '--help'],
+    ['playbook', '--json', '--help'],
+  ]) {
+    const result = runDiscovery(args, cwd, env);
+    assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout, /Straddle Wizard /);
+  }
+  for (const args of [
+    ['agent-context', '--json', '--version'],
+    ['which', '--json', '--version'],
+    ['playbook', '--json', '--version'],
+  ]) {
+    const result = runDiscovery(args, cwd, env);
+    assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout.trim(), /^\d+\.\d+\.\d+/);
   }
 });
 

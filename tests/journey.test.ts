@@ -17,7 +17,8 @@ import { appendEvents } from '../src/events.ts';
 import { claudeHook, claudeStatusLine, cursorProjectSlug, resume, start, upgrade, type JourneyOptions } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
-import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
+import { ReceiptConflict } from '../src/receipt-store.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -308,7 +309,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.match(r.stdout, /Returning to Wizard is optional\. Companion won’t start automatically/);
   assert.match(r.stdout, /Blocked an edit before the plan existed: src\/early\.ts/);
   assert.match(r.stdout, /✓ Setup\s+straddle-setup\.md: Status: complete · reported ready_with_warnings · 5 of \d+ step files opened/);
-  assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved, and the plan is unchanged since · reported draft · 6 of \d+ step files opened/);
+  assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved\. The plan is unchanged\. · reported draft · 6 of \d+ step files opened/);
   assert.match(r.stdout, /✓ Test\s+straddle-test-evidence\.md: Status: complete, for the current approved plan · reported passed/);
   assert.match(r.stdout, /Changed files \(I compared them before and after each session\)\n\s+src\/straddle\.ts\n\s+straddle-go-live-report\.md\n\s+straddle-integration-plan\.md\n\s+straddle-integration-report\.md\n\s+straddle-setup\.md\n\s+straddle-test-evidence\.md\n/);
   assert.match(r.stdout, new RegExp(`Test charge\\s+https://dashboard\\.straddle\\.com/charges/${CHARGE}`));
@@ -527,20 +528,32 @@ test('payment review, Manual with Claude Code: three handoffs, the program throu
   const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), 'resume'], { cwd: repo, env: { PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: repo, NO_COLOR: '1', STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases', FAKE_CLAUDE_STATE: claude.state, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '';
   const printed = Promise.withResolvers<void>();
-  child.stdout.on('data', (d) => { stdout += d; if (stdout.includes("I'm back: read the review")) printed.resolve(); });
+  const goLiveHandoff = Promise.withResolvers<void>();
+  child.stdout.on('data', (d) => {
+    stdout += d;
+    if (stdout.includes("I'm back: read the review")) printed.resolve();
+    if (stdout.includes("I'm back: read the files")) goLiveHandoff.resolve();
+  });
   const closed = Promise.withResolvers<number | null>();
-  child.on('close', (code) => { printed.resolve(); closed.resolve(code); });
+  child.on('close', (code) => { printed.resolve(); goLiveHandoff.resolve(); closed.resolve(code); });
   child.stdin.write('1\n');
   await printed.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
   const settings = readdirSync(join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId)).find((f) => f.startsWith('review-'));
   const settingsPath = join(repo, '.straddle-wizard', 'runs', readReceipt(repo).runId, settings!);
   const prompt = "/straddle:straddle-payment-review\nStraddle Wizard review: print the report; don't write files.";
   const reviewFlags = ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill', '--add-dir', SKILLS_SOURCE];
   assert.ok(stdout.includes(`claude ${reviewFlags.join(' ')} --settings ${settingsPath} --plugin-dir ${SKILLS_SOURCE} '`), stdout);
   spawnSync(join(claude.bin, 'claude'), [...reviewFlags, '--settings', settingsPath, '--plugin-dir', SKILLS_SOURCE, prompt], { cwd: repo, env: { ...process.env, FAKE_CLAUDE_STATE: claude.state } });
-  child.stdin.end('1\n2\n');
+  child.stdin.write('1\n');
+  await goLiveHandoff.promise;
+  assert.equal(JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8')).state, 'ready');
+  const liveStatus = await runWizard(['status', '--json'], { cwd: repo });
+  assert.equal(liveStatus.code, 0, liveStatus.stderr);
+  assert.equal(JSON.parse(liveStatus.stdout).run.state, 'ready');
+  child.stdin.end('2\n');
   assert.equal(await closed.promise, 0, stdout);
-
+  assert.equal(readReceipt(repo).state, 'ready');
   // Handoff 3: Go Live, to paste into the earlier session.
   assert.match(stdout, /Payment review: clean\. I saved it to straddle-payment-review\.md\./);
   assert.match(stdout, /Paste it into your earlier Claude Code session, the one that ran Test, not the review session\./);
@@ -1510,6 +1523,7 @@ test('a malformed line in events.jsonl is skipped with a note, and the start scr
 test('a corrupted receipt is reported on resume and left untouched', async () => {
   const repo = nextRepo();
   writeFiles(repo, { '.straddle-wizard/receipt.json': '{broken' });
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
 
   const r = await runWizard(['resume'], { cwd: repo, claude: fakeClaude() });
 
@@ -2048,6 +2062,92 @@ switch (args[0]) {
     }
   });
 }
+
+test('OpenCode discovers its first session ID from empty output and --dir in another directory, resumes the same ID, and refuses ambiguous sessions', async () => {
+  const makeFakeOpenCode = (opts: { createPerLaunch: number; unrelatedDir: string }) => {
+    const bin = tempDir('opencode-realish');
+    const dbFile = join(bin, 'sessions.json');
+    const callsFile = join(bin, 'calls.jsonl');
+    const unrelatedReal = realpathSync(opts.unrelatedDir);
+    writeFileSync(dbFile, JSON.stringify({
+      [unrelatedReal]: [{ id: 'ses_unrelated99', directory: unrelatedReal, created: 1 }],
+    }));
+    const file = join(bin, 'opencode');
+    writeFileSync(file, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const dbFile = ${JSON.stringify(dbFile)};
+const callsFile = ${JSON.stringify(callsFile)};
+const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+if (args[0] === '--version') { console.log('1.18.32'); process.exit(0); }
+if (args[0] === 'models') { console.log('test/model'); process.exit(0); }
+if (args[0] === 'session' && args[1] === 'list') {
+  const cwd = fs.realpathSync(process.cwd());
+  const rows = db[cwd] ?? [];
+  if (rows.length > 0) console.log(JSON.stringify(rows));
+  process.exit(0);
+}
+const target = fs.realpathSync(args[0]);
+const sessionFlag = args.indexOf('--session');
+const resumed = sessionFlag >= 0 ? args[sessionFlag + 1] : null;
+fs.appendFileSync(callsFile, JSON.stringify({ args, cwd: fs.realpathSync(process.cwd()), resumed }) + '\\n');
+const rows = db[target] ?? [];
+if (!resumed) {
+  for (let i = 0; i < ${opts.createPerLaunch}; i++) {
+    rows.push({ id: 'ses_created' + (rows.length + 1) + 'abc', directory: target, created: Date.now() + i });
+  }
+  db[target] = rows;
+  fs.writeFileSync(dbFile, JSON.stringify(db));
+}
+if (!fs.existsSync(path.join(target, 'straddle-setup.md'))) {
+  fs.writeFileSync(path.join(target, 'straddle-setup.md'), ${JSON.stringify(SETUP_FILE)});
+}
+`);
+    chmodSync(file, 0o755);
+    return { bin, dbFile, callsFile };
+  };
+
+  const repo = nextRepo();
+  const otherCwd = tempDir('opencode-caller');
+  const single = makeFakeOpenCode({ createPerLaunch: 1, unrelatedDir: otherCwd });
+  const env = { ...CONFIGURED, PATH: `${single.bin}:/usr/bin:/bin`, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
+
+  const firstRun = await runWizard(['--dir', repo, '--client', 'opencode', '--mode', 'auto'], {
+    cwd: otherCwd, env, input: [...CHOICES, '1'],
+  });
+  assert.equal(firstRun.code, 0, firstRun.stdout + firstRun.stderr);
+  const afterFirst = loadReceipt(repo);
+  assert.equal(afterFirst.kind, 'found');
+  const saved = afterFirst.receipt.sessions[0]?.sessionId;
+  assert.equal(saved, 'ses_created1abc');
+
+  const resumedRun = await runWizard(['resume', '--dir', repo], {
+    cwd: otherCwd, env, input: ['1', '1'],
+  });
+  assert.equal(resumedRun.code, 0, resumedRun.stdout + resumedRun.stderr);
+  const afterResume = loadReceipt(repo);
+  assert.equal(afterResume.kind, 'found');
+  assert.equal(afterResume.receipt.sessions[1]?.sessionId, saved);
+
+  const calls = readFileSync(single.callsFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].resumed, null);
+  assert.equal(calls[1].resumed, saved);
+  const dbAfter = JSON.parse(readFileSync(single.dbFile, 'utf8'));
+  assert.equal(dbAfter[realpathSync(repo)].length, 1);
+
+  const ambiguousRepo = nextRepo();
+  const ambiguous = makeFakeOpenCode({ createPerLaunch: 2, unrelatedDir: otherCwd });
+  const ambiguousEnv = { ...CONFIGURED, PATH: `${ambiguous.bin}:/usr/bin:/bin`, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
+  const ambiguousRun = await runWizard(['--dir', ambiguousRepo, '--client', 'opencode', '--mode', 'auto'], {
+    cwd: otherCwd, env: ambiguousEnv, input: [...CHOICES, '1'],
+  });
+  assert.equal(ambiguousRun.code, 0, ambiguousRun.stdout + ambiguousRun.stderr);
+  const afterAmbiguous = loadReceipt(ambiguousRepo);
+  assert.equal(afterAmbiguous.kind, 'found');
+  assert.equal(afterAmbiguous.receipt.sessions[0]?.sessionId, null);
+});
 
 test('a failed launch can switch to a copyable handoff at the first unfinished step', async () => {
   const repo = nextRepo();
@@ -3831,7 +3931,8 @@ test('unapproved or modified adopted baselines block wizard test and wizard inte
 
   // A combined handoff may review the draft, but it must stop before the first step that sends requests.
   writeFiles(skillRepo, { 'straddle-integration-plan.md': adoptedDraft });
-  const combined = newReceipt({ repo: skillRepo, program: 'integration', pid: process.pid });
+  const combined = readReceipt(skillRepo);
+  combined.program = 'integration';
   combined.client = 'claude';
   combined.mode = 'manual';
   saveReceipt(combined);
@@ -5525,4 +5626,47 @@ async function upgradeEdgeCases(t: TestContext) {
   });
 }
 
+});
+
+test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
+  for (const seedPrior of [false, true]) {
+    const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"0.1.0"}}' });
+    let prior: ReturnType<typeof newReceipt> | undefined;
+    if (seedPrior) {
+      prior = newReceipt({ repo, program: 'plan', pid: process.pid });
+      prior.context.choices = { products: 'charges', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+      saveReceipt(prior);
+    }
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    let injected = false;
+    let concurrentRaw = '';
+    output.on('data', (chunk) => {
+      out += chunk.toString();
+      if (!injected && out.includes('Choose [1]: ')) {
+        injected = true;
+        const other = newReceipt({ repo, program: 'plan', pid: process.pid });
+        other.context.choices = { products: 'payouts', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+        saveReceipt(other, prior ? { previous: prior, prepare() { } } : undefined);
+        concurrentRaw = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+        input.end('1\n');
+      }
+    });
+    await assert.rejects(
+      () => upgrade({
+        repo,
+        io: new Prompter(input, output, true),
+        exclude: [],
+        client: 'claude',
+        mode: 'manual',
+        env: { ...process.env, STRADDLE_WIZARD_OFFLINE: '1' },
+        bundlePath: SKILLS_SOURCE,
+        explicitDir: true,
+        offerLog: false,
+      }),
+      ReceiptConflict,
+    );
+    assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), concurrentRaw);
+  }
 });

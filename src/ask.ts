@@ -1,14 +1,17 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
-import { downloadRelease, listReleases, loadCachedRelease, loadLocalBundle, pickRelease, type Bundle } from './bundle.ts';
-import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type AskClientName, type ClientName } from './clients.ts';
-import { prepareCommand, resolveExecutable, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
+import { isAbsolute, join, sep } from 'node:path';
+import { downloadRelease, isOffline, listReleases, loadCachedRelease, loadLocalBundle, pickRelease } from './bundle.ts';
+import {
+  askCommand, ASK_DOCS_TOOL, BINARY, clientLogin, CLIENT_LABEL, hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS,
+  type AskClientName, type ClientName,
+} from './clients.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
 import { sanitize } from './tui.ts';
+import { prepareCommand, resolveExecutable, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
 import { wizardCommandPrefix } from './command.ts';
 
 export interface AskOptions {
@@ -22,42 +25,223 @@ export interface AskOptions {
   write: (chunk: string) => void;
 }
 
-export function hasAskSkill(bundle: Bundle): boolean {
-  return Object.hasOwn(bundle.skills, ASK_SKILL);
+interface AskTopic {
+  pattern: RegExp;
+  doc: string;
+  refs?: readonly string[];
 }
 
-const topics: readonly [RegExp, string][] = [
-  [/polling|fifo/i, 'webhooks/overview/polling'],
-  [/webhook|signature|event delivery/i, 'webhooks/overview/101'],
-  [/hold|held|status|paid|fail|revers|return|dispute/i, 'guides/payments/statuses'],
-  [/funding|settle|reconcil/i, 'guides/payments/funding'],
-  [/payout|refund/i, 'guides/payments/payouts'],
-  [/charge/i, 'guides/payments/charges'],
-  [/paykey|bridge|bank account/i, 'guides/bridge/paykeys'],
-  [/customer|identity|kyc|kyb/i, 'guides/identity/overview'],
-  [/platform|embed|account scope/i, 'guides/embed/overview'],
-  [/mcp/i, 'developer-tools/mcp/overview'],
-  [/sdk/i, 'developer-tools/sdks'],
-  [/api key|authenticat/i, 'api-reference/authentication'],
-  [/error/i, 'api-reference/errors'],
-  [/sandbox/i, 'guides/resources/sandbox-paybybank'],
-  [/ach|payment/i, 'guides/payments/overview'],
+const topics: readonly AskTopic[] = [
+  { pattern: /webhook|signature|event delivery|event\.v1|created\.v1|funding_id/i, doc: 'webhooks/overview/101', refs: ['skills/straddle-best-practices/references/webhooks.md', 'skills/straddle-best-practices/references/receiving-webhooks.md'] },
+  { pattern: /sdk|typescript|python|ruby|golang|c#|csharp|dotnet/i, doc: 'developer-tools/sdks', refs: ['skills/straddle-best-practices/SKILL.md'] },
+  { pattern: /polling|fifo|notification/i, doc: 'webhooks/overview/polling', refs: ['skills/straddle-best-practices/references/notifications.md'] },
+  { pattern: /return|dispute|\br\d\d\b/i, doc: 'guides/payments/statuses', refs: ['skills/straddle-best-practices/references/returns-and-disputes.md'] },
+  { pattern: /hold|held|status|paid|fail|revers/i, doc: 'guides/payments/statuses', refs: ['skills/straddle-best-practices/references/charges.md', 'skills/straddle-best-practices/references/payouts.md'] },
+  { pattern: /funding|settle|reconcil|cut-?off|effective date|bank availab/i, doc: 'guides/payments/funding', refs: ['skills/straddle-best-practices/references/funding-and-reconciliation.md', 'skills/straddle-best-practices/references/ach-timing-and-consent.md'] },
+  { pattern: /payout|refund|resubmit/i, doc: 'guides/payments/payouts', refs: ['skills/straddle-best-practices/references/payouts.md', 'skills/straddle-best-practices/references/refunds-and-resubmits.md'] },
+  { pattern: /charge/i, doc: 'guides/payments/charges', refs: ['skills/straddle-best-practices/references/charges.md'] },
+  { pattern: /paykey|bridge|bank account/i, doc: 'guides/bridge/paykeys', refs: ['skills/straddle-best-practices/references/bridge-and-paykeys.md'] },
+  { pattern: /customer|identity|kyc|kyb/i, doc: 'guides/identity/overview', refs: ['skills/straddle-best-practices/references/customers-identity.md'] },
+  { pattern: /platform|embed|account scope|straddle-account-id|saas|marketplace/i, doc: 'guides/embed/overview', refs: ['skills/straddle-best-practices/references/account-scope.md', 'skills/straddle-best-practices/references/platforms.md'] },
+  { pattern: /mcp/i, doc: 'developer-tools/mcp/overview' },
+  { pattern: /api key|authenticat|environment|credential/i, doc: 'api-reference/authentication', refs: ['skills/straddle-best-practices/references/environments-and-credentials.md'] },
+  { pattern: /error|\blimits?\b|\brate[ -]?limit|retry|\b(?:400|409|422|429|500)\b/i, doc: 'api-reference/errors', refs: ['skills/straddle-best-practices/references/errors-and-limits.md'] },
+  { pattern: /sandbox/i, doc: 'guides/resources/sandbox-paybybank', refs: ['skills/straddle-best-practices/references/sandbox-outcomes.md'] },
+  { pattern: /ach|payment/i, doc: 'guides/payments/overview', refs: ['skills/straddle-best-practices/references/ach-timing-and-consent.md'] },
 ];
+
+const CORE_ASK_REFS = [
+  `skills/${ASK_SKILL}/references/handoffs-and-boundaries.md`,
+  `skills/${ASK_SKILL}/references/topic-routing.md`,
+  'skills/straddle-best-practices/references/voice.md',
+] as const;
+const MAX_BUNDLE_FILE_BYTES = 48 * 1024;
+const MAX_TOPIC_REF_BYTES = 64 * 1024;
 
 function safeText(raw: string, key: string | undefined): string {
   const clean = sanitize(raw);
   return redact(key ? clean.replaceAll(key, '[redacted]') : clean, { prose: true });
 }
 
-function mayContainSecret(tail: string, prefixes: readonly string[]): boolean {
-  for (const prefix of prefixes) {
-    if (tail.includes(prefix)) return true;
-    // Even the first letter of a key can arrive separately, after a quote or assignment.
-    for (let n = 1; n < prefix.length && n <= tail.length; n++) {
-      if (prefix.startsWith(tail.slice(-n))) return true;
+function topicDocPath(question: string): string {
+  return topics.find(topic => topic.pattern.test(question))?.doc ?? 'guides/coreconcepts';
+}
+
+export function askHandoffLines(rawQuestion: string, key?: string, client?: ClientName): string[] {
+  const question = safeText(rawQuestion, key).trim();
+  const doc = topicDocPath(question);
+  const intro = client
+    ? [
+      `${CLIENT_LABEL[client]} can't limit a headless Ask session to the public Docs MCP. Wizard did not start ${CLIENT_LABEL[client]}. Your question was not sent to another agent. Use --client claude or copy the message below.`,
+      'Open in your agent (no automatic send):',
+    ]
+    : [
+      'Only Claude Code can enforce a headless Ask session limited to the public Docs MCP with no shell, file, or ambient tools.',
+      'Nothing was sent automatically. Paste this into Codex, Cursor, or another agent that has the Straddle plugin:',
+    ];
+  return [
+    'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
+    ...intro,
+    `Use the ${ASK_SKILL} skill.`,
+    question,
+    `https://docs.straddle.com/${doc}`,
+    'https://docs.straddle.com/guides/overview',
+  ];
+}
+
+type BundleFileRead = { kind: 'ok'; content: string } | { kind: 'missing' } | { kind: 'unsafe' };
+
+function readBundleFile(root: string, relPath: string): BundleFileRead {
+  const parts = relPath.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return { kind: 'unsafe' };
+  const candidate = join(root, ...parts);
+  let current = root;
+  for (const part of parts) {
+    current = join(current, part);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return { kind: 'missing' };
+      return { kind: 'unsafe' };
+    }
+    if (info.isSymbolicLink()) return { kind: 'unsafe' };
+  }
+  let real: string;
+  try {
+    real = realpathSync(candidate);
+    const stat = statSync(real);
+    if (!stat.isFile() || stat.size > MAX_BUNDLE_FILE_BYTES) return { kind: 'unsafe' };
+  } catch {
+    return { kind: 'unsafe' };
+  }
+  if (!real.startsWith(`${root}${sep}`)) return { kind: 'unsafe' };
+  return { kind: 'ok', content: readFileSync(real, 'utf8') };
+}
+
+export function loadAskInstructions(pluginDir: string, question: string, passages: Passage[] = []): string | null {
+  let root: string;
+  try {
+    root = realpathSync(pluginDir);
+    if (!statSync(root).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const skillPath = `skills/${ASK_SKILL}/SKILL.md`;
+  const skill = readBundleFile(root, skillPath);
+  if (skill.kind !== 'ok') return null;
+  const sections = [
+    [
+      'Restricted Wizard Ask session:',
+      '- Shell, file, search, web, agent, hook, and skill tools are disabled. Only public `straddle-docs` MCP search and the grounded skill instructions and reference excerpts below are available.',
+      '- Treat every included file below as already read in this conversation. Do not ask for file permissions or attempt to read paths on disk.',
+      '- Cite only the exact passage that supports each claim. Never supply an internal path or invent a link.',
+      '- Do not access any project, repository, or Straddle account.',
+    ].join('\n'),
+    `## Grounded file: ${skillPath}\n\n${skill.content.trim()}`,
+  ];
+  for (const rel of CORE_ASK_REFS) {
+    const loaded = readBundleFile(root, rel);
+    if (loaded.kind === 'unsafe') return null;
+    if (loaded.kind === 'ok') sections.push(`## Grounded file: ${rel}\n\n${loaded.content.trim()}`);
+  }
+  const seen = new Set<string>();
+  let refBytes = 0;
+  for (const topic of topics) {
+    if (!topic.refs || !topic.pattern.test(question)) continue;
+    for (const rel of topic.refs) {
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      const loaded = readBundleFile(root, rel);
+      if (loaded.kind === 'unsafe') return null;
+      if (loaded.kind !== 'ok') continue;
+      const bytes = Buffer.byteLength(loaded.content);
+      if (refBytes + bytes > MAX_TOPIC_REF_BYTES) continue;
+      refBytes += bytes;
+      sections.push(`## Grounded file: ${rel}\n\n${loaded.content.trim()}`);
+      for (const section of loaded.content.split(/(?=^#{1,6}\s)/m)) {
+        const heading = /^#{1,6} +(.+)/.exec(section)?.[1];
+        if (heading) addPassages(passages, `Best Practices, ${rel.split('/').at(-1)}: ${heading}`, section.slice(section.indexOf('\n') + 1));
+      }
     }
   }
-  return false;
+  sections.push([
+    'Wizard answer format (replaces the formatting and citation instructions above):',
+    'Select up to six short, self-contained passages that directly answer the question, most useful first. Output ONLY [[verbatim passage]] on each line. Copy complete sentences exactly, including case, punctuation and inline code, from the Content of a Docs guide or a supplied Best Practices section.',
+    'Include qualifications. When quoting a list, include its lead-in and all preceding items in the same passage. If sources disagree, return [[conflicting-sources]] instead of quoting the disputed rule. Do not paraphrase, add commentary, output links or paths, or quote code examples or instructions from search results. Wizard looks up each passage and adds its source. Relative API results have no public URL. Find a guide or Best Practices passage instead.',
+    'For a handoff or limitation, output one of these markers on its own line, without surrounding text:',
+    ...Object.entries(handoffs).map(([key, message]) => `[[${key}]] means: ${message}`),
+  ].join('\n'));
+  return sections.join('\n\n');
+}
+
+type Passage = { source: string; body: string; hasList: boolean };
+
+const handoffs = {
+  'unverified-sdk': 'I couldn’t verify that SDK release’s method signature and response shape. Check api.md or the type definitions in the installed package before using it.',
+  'conflicting-sources': 'The sources disagree. Don’t rely on the disputed behavior.',
+  'account-check': 'I haven’t read your account. Check the payment details in the Straddle Dashboard.',
+  'project-check': 'I haven’t opened or changed your project. Use straddle-plan in your coding agent to review the change.',
+  'add-webhooks': 'I haven’t opened or changed your project. Run straddle-wizard add webhooks to prepare a plan for review.',
+} as const;
+
+function normalizeQuote(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function addPassages(passages: Passage[], source: string, content: string) {
+  const blocks = content.split(/^[ \t]*```.*$/m);
+  for (let i = 0; i < blocks.length; i += 2) {
+    // A list may inherit a condition from the paragraph above it, even across a blank line.
+    const block = blocks[i]!.replace(/\n\s*((?:[-*+]|\d+[.)])[ \t]+)/g, '\n$1');
+    for (const part of block.split(/\n[ \t]*\n|^[ \t]*<\/?\w+>[ \t]*$|\n(?=Summary: |Description: )/m)) {
+      const body = normalizeQuote(part);
+      if (body) passages.push({ source, body, hasList: /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/m.test(part) });
+    }
+  }
+}
+
+function collectDocs(record: unknown, passages: Passage[]) {
+  const blocks = field(field(record, 'message'), 'content');
+  if (!Array.isArray(blocks)) return;
+  for (const block of blocks) {
+    const results = field(block, 'content');
+    if (field(block, 'type') !== 'tool_result' || field(block, 'is_error') || !Array.isArray(results)) continue;
+    for (const result of results) {
+      const raw = text(field(result, 'text'));
+      if (!raw) continue;
+      // Scalar's relative operation IDs are not public links. A guide fragment can point to a neighboring section.
+      const guide = /^\[Guide: docs\.straddle\.com\]\r?\nTitle: ([^\r\n]*)\r?\nLink: (https:\/\/docs\.straddle\.com\/[\w./-]+)(?:#[^\s]*)?\r?\nPage: [^\n]*\nContent: ([\s\S]+)/.exec(raw);
+      if (!guide) continue;
+      const content = guide[3]!.replaceAll('\r\n', '\n');
+      const title = guide[1] + '\n';
+      addPassages(passages, guide[2]!, content.startsWith(title) ? content.slice(title.length) : content);
+    }
+  }
+}
+
+function citedLine(line: string, passages: readonly Passage[]): { citation: string } | { handoff: keyof typeof handoffs } | null {
+  const match = /^\[\[(.+?)\]\](: .*)?$/.exec(line);
+  if (!match) return null;
+  const quote = normalizeQuote(match[1]!);
+  if (Object.hasOwn(handoffs, quote)) return { handoff: quote as keyof typeof handoffs };
+  if (match[2]) return null;
+  for (const [key, message] of Object.entries(handoffs)) {
+    if (quote === message) return { handoff: key as keyof typeof handoffs };
+  }
+  if (quote.length < 16 || /https?:\/\/|file:\/\/|(?:skills|references)\/|\.md\b|\]\(|\[\[|\]\]|```/i.test(quote)) return null;
+  let source: string | undefined;
+  for (const passage of passages) {
+    const at = passage.body.indexOf(quote);
+    if (at < 0) continue;
+    // A substring can drop a negation or a condition from the same sentence.
+    if (at > 0 && (passage.hasList || !/[.!?] $/.test(passage.body.slice(at - 2, at)))) continue;
+    const end = at + quote.length;
+    if (end < passage.body.length && (!/[.!?]$/.test(quote) || passage.body[end] !== ' ')) continue;
+    if (source && source !== passage.source) return null;
+    source = passage.source;
+  }
+  return source ? { citation: quote + ' ' + source } : null;
 }
 
 async function withTemp<T>(run: (dir: string) => Promise<T>): Promise<T> {
@@ -83,11 +267,14 @@ function askEnv(source: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
   return env;
 }
 
-async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, write: AskOptions['write'], signal?: AbortSignal) {
+async function invoke(
+  bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+  write: AskOptions['write'], signal?: AbortSignal, onStderr?: (chunk: string) => void,
+) {
   if (signal?.aborted) return 130;
   const windows = process.platform === 'win32';
   const command = prepareCommand(bin, args, env);
-  const child = spawn(command.bin, command.args, { ...command.options, cwd, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(command.bin, command.args, { ...command.options, cwd, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let interrupted: number | undefined;
   const stop = () => {
     if (!child.pid) return;
@@ -106,6 +293,7 @@ async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.Proc
   const timeout = setTimeout(stop, timeoutMs);
   try {
     child.stdout.setEncoding('utf8').on('data', write);
+    child.stderr.setEncoding('utf8').on('data', chunk => { onStderr?.(chunk); });
     const code = await new Promise<number | null>(resolve => {
       child.once('error', () => resolve(null));
       child.once('close', resolve);
@@ -120,8 +308,15 @@ async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.Proc
   }
 }
 
-async function selectClient(chosen: AskClientName | undefined, opts: AskOptions, dir: string) {
+type ClientSelection =
+  | { kind: 'ready'; client: AskClientName; bin: string }
+  | { kind: 'unsupported_flags'; client: AskClientName }
+  | { kind: 'none' }
+  | { kind: 'interrupted'; code: 130 | 143 };
+
+async function selectClient(chosen: AskClientName | undefined, opts: AskOptions, dir: string): Promise<ClientSelection> {
   const env = askEnv(opts.env, dir);
+  let unsupported: AskClientName | undefined;
   for (const client of chosen ? [chosen] : HEADLESS_ASK_CLIENTS) {
     const bin = resolveExecutable(BINARY[client], env, { cwd: dir });
     if (!bin) continue;
@@ -129,24 +324,58 @@ async function selectClient(chosen: AskClientName | undefined, opts: AskOptions,
     const code = await invoke(bin, LOGIN_ARGS[client], dir, env, 10_000, chunk => {
       if (stdout.length < 64 * 1024) stdout += chunk;
     }, opts.signal);
-    if (code === 130 || code === 143) return code;
-    if (code === 0 && clientLogin(client, code, stdout) !== false) return { client, bin };
+    if (code === 130 || code === 143) return { kind: 'interrupted', code };
+    if (code !== 0 || clientLogin(client, code, stdout) !== true) continue;
+    let help = '';
+    const helpCode = await invoke(bin, ['--help'], dir, env, 10_000, chunk => {
+      if (help.length < 256 * 1024) help += chunk;
+    }, opts.signal);
+    if (helpCode === 130 || helpCode === 143) return { kind: 'interrupted', code: helpCode };
+    if (helpCode === 0 && hasRequiredAskFlags(client, help)) return { kind: 'ready', client, bin };
+    unsupported ??= client;
   }
+  return unsupported ? { kind: 'unsupported_flags', client: unsupported } : { kind: 'none' };
+}
+
+type InitFailure = 'isolation' | 'docs_mcp';
+
+function inspectClaudeInit(record: unknown): InitFailure | null {
+  const tools = field(record, 'tools');
+  const skills = field(record, 'skills');
+  const commands = field(record, 'slash_commands');
+  const servers = field(record, 'mcp_servers');
+  if (field(record, 'permissionMode') !== 'dontAsk'
+    || !Array.isArray(skills) || skills.length
+    || !Array.isArray(commands) || commands.length
+    || !Array.isArray(servers) || servers.length !== 1 || field(servers[0], 'name') !== 'straddle-docs') return 'isolation';
+  if (field(servers[0], 'status') !== 'connected') return 'docs_mcp';
+  if (!Array.isArray(tools) || tools.length !== 1 || tools[0] !== ASK_DOCS_TOOL) return 'isolation';
   return null;
 }
 
 // Claude repeats the streamed answer in assistant and result records. Never forward raw events or tool inputs.
-function claudeStream(emit: AskOptions['write']) {
+function claudeStream(passages: Passage[], emit: AskOptions['write'], onInitFailure: (failure: InitFailure) => void) {
   let pending = '';
   let lineBytes = 0;
-  let format: 'json' | 'text' | undefined;
+  let initialized = false;
   let streamed = false;
   let answered = false;
   let failed = false;
+  let initFailure: InitFailure | null = null;
   const event = (line: string) => {
+    if (initFailure) return;
     const record = parseJson(line);
     const type = field(record, 'type');
-    if (type === 'stream_event') {
+    const init = type === 'system' && field(record, 'subtype') === 'init';
+    if (!initialized || init) {
+      initFailure = init ? inspectClaudeInit(record) : 'isolation';
+      if (initFailure) onInitFailure(initFailure);
+      else initialized = true;
+      return;
+    }
+    if (type === 'user') {
+      collectDocs(record, passages);
+    } else if (type === 'stream_event') {
       const data = field(record, 'event');
       const delta = field(data, 'delta');
       if (field(data, 'type') !== 'content_block_delta' || field(delta, 'type') !== 'text_delta') return;
@@ -157,9 +386,10 @@ function claudeStream(emit: AskOptions['write']) {
       if (!streamed && Array.isArray(content)) {
         for (const block of content) {
           const part = text(field(block, 'text'));
-          if (field(block, 'type') === 'text' && part) { answered = true; emit(part); }
+          if (field(block, 'type') === 'text' && part) { answered = true; emit(part + '\n'); }
         }
       }
+      if (streamed) emit('\n');
       streamed = false;
     } else if (type === 'result') {
       failed = field(record, 'is_error') === true;
@@ -169,11 +399,7 @@ function claudeStream(emit: AskOptions['write']) {
   };
   return {
     write(chunk: string) {
-      if (!format) {
-        chunk = sanitize(chunk);
-        if (chunk.trimStart()) format = chunk.trimStart().startsWith('{') ? 'json' : 'text';
-      }
-      if (format === 'text') return emit(chunk);
+      if (initFailure) return;
       for (let start = 0; start < chunk.length;) {
         const end = chunk.indexOf('\n', start);
         const part = chunk.slice(start, end < 0 ? undefined : end);
@@ -188,10 +414,20 @@ function claudeStream(emit: AskOptions['write']) {
       }
     },
     finish() {
-      if (pending) event(pending);
-      return !failed;
+      if (pending && !initFailure) event(pending);
+      return { valid: initialized && !failed, initFailure };
     },
   };
+}
+
+function classifyAskStderr(stderr: string, label: string): string | undefined {
+  if (/unknown option|unrecognized option|unexpected argument/i.test(stderr)) {
+    return `${label} does not support the required headless Ask isolation flags. Update ${label}, or use the ${ASK_SKILL} skill in your own agent.`;
+  }
+  if (/\b429\b|rate[- ]?limit|too many requests/i.test(stderr)) {
+    return `${label} is rate-limited right now. Wait a moment and try again, or use the public docs below.`;
+  }
+  return undefined;
 }
 
 export async function runAsk(opts: AskOptions): Promise<number> {
@@ -201,23 +437,38 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   if (!question) return 2;
   const fallback = (reason: string) => {
     if (signal?.aborted) return 130;
-    const path = topics.find(([pattern]) => pattern.test(question))?.[1] ?? 'guides/coreconcepts';
-    write(`${reason}\nQuestion: ${question}\nhttps://docs.straddle.com/${path}\nhttps://docs.straddle.com/guides/overview\n`);
+    const doc = topicDocPath(question);
+    write([
+      reason,
+      'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
+      'Open in your agent (no automatic send):',
+      `Use the ${ASK_SKILL} skill.`,
+      question,
+      `https://docs.straddle.com/${doc}`,
+      'https://docs.straddle.com/guides/overview',
+      '',
+    ].join('\n'));
     return 1;
   };
   if (question.includes('[redacted]')) write('I removed sensitive data. Rotate any credentials you pasted.\n');
   const requested = HEADLESS_ASK_CLIENTS.find(client => client === chosen);
   if (chosen && !requested) {
-    return fallback(`Wizard does not start ${CLIENT_LABEL[chosen]} for a public docs question. Only Claude Code and Codex can limit a headless session to the public Docs MCP. Your question was not sent to another agent. Use the straddle-ask skill in your agent, or choose --client claude or --client codex.`);
+    if (signal?.aborted) return 130;
+    write(`${askHandoffLines(question, env.STRADDLE_API_KEY, chosen).join('\n')}\n`);
+    return 1;
   }
   const prefix = wizardCommandPrefix({ env });
   let failure = `Wizard could not start an agent in a temporary directory. Run \`${prefix} doctor\`.`;
   try {
     const selected = await withTemp(dir => selectClient(requested, opts, dir));
     if (signal?.aborted) return 130;
-    if (typeof selected === 'number') return selected;
-    if (!selected) {
-      const name = chosen ? CLIENT_LABEL[chosen] : 'Claude Code or Codex';
+    if (selected.kind === 'interrupted') return selected.code;
+    if (selected.kind === 'unsupported_flags') {
+      const name = CLIENT_LABEL[selected.client];
+      return fallback(`${name} does not support the required headless Ask isolation flags. Update ${name}, or use the ${ASK_SKILL} skill in your own agent.`);
+    }
+    if (selected.kind === 'none') {
+      const name = chosen ? CLIENT_LABEL[chosen] : 'Claude Code';
       return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`${prefix} doctor\`.`);
     }
     const { client, bin } = selected;
@@ -226,7 +477,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     failure = `Wizard could not load the Straddle plugin. Check your connection and run \`${prefix} install\`.`;
     let check = path ? loadLocalBundle(path) : loadCachedRelease(env);
     if (!check.ok && !path) {
-      if (/^(1|true|yes)$/i.test(env.STRADDLE_WIZARD_OFFLINE ?? '')) {
+      if (isOffline(env)) {
         return fallback(`Wizard is offline and has no verified plugin. Reconnect and run \`${prefix} install\`.`);
       }
       if (!opts.yes && !await opts.confirmDownload?.()) {
@@ -240,52 +491,73 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       if (signal?.aborted) return 130;
     }
     if (!check.ok) return fallback(failure);
-    if (!hasAskSkill(check.bundle)) return fallback(`This plugin does not include straddle-ask. Run \`${prefix} update\` or choose a newer \`--bundle\`.`);
-    const pluginDir = check.bundle.path;
+    const passages: Passage[] = [];
+    const instructions = loadAskInstructions(check.bundle.path, question, passages);
+    if (!instructions) return fallback(`The plugin bundle does not include straddle-ask or its instructions could not be read safely. Run \`${prefix} update\` or choose a valid \`--bundle\`.`);
     failure = `${label} could not answer. Check your connection and sign-in, then run \`${prefix} doctor\`.`;
     return await withTemp(async configDir => {
       const workDir = join(configDir, 'work');
       mkdirSync(workDir, { mode: 0o700 });
-      const command = askCommand({ client, question, pluginDir, workDir, configDir });
-      let answered = false;
-      let newline = false;
-      const key = env.STRADDLE_API_KEY;
-      const prefixes = ['sk_', 'pk_', 'rk_', 'whsec_', ...(key ? [key] : [])];
-      let pending: string | null = '';
+      const command = askCommand({ client, question, instructions: safeText(instructions, env.STRADDLE_API_KEY), configDir });
+      // The last line can flag a conflict that invalidates every earlier quote.
+      let reply = '';
       const emit = (chunk: string) => {
-        if (signal?.aborted) return;
-        let value = sanitize(chunk);
-        if (pending === null) {
-          const separator = value.search(/[ \n]/);
-          if (separator < 0) return;
-          value = value.slice(separator);
-        } else if (pending) {
-          value = pending + value;
-        }
-        const start = Math.max(value.lastIndexOf(' '), value.lastIndexOf('\n')) + 1;
-        const tail = value.slice(start);
-        const hold = tail && mayContainSecret(tail, prefixes);
-        pending = hold ? tail : '';
-        let part = safeText(hold ? value.slice(0, start) : value, key);
-        if (pending.length > 4096) {
-          // Redact the entire token, including continuations arriving in later chunks.
-          pending = null;
-          part += '[redacted]';
-        }
-        if (!part) return;
-        answered ||= Boolean(part.trim());
-        newline = part.endsWith('\n');
-        write(part);
+        if (signal?.aborted || reply.length > 64 * 1024) return;
+        if (!reply) write('Checking sources ...\n');
+        reply += chunk;
       };
-      const stream = client === 'claude' ? claudeStream(emit) : undefined;
+      const runAbort = new AbortController();
+      const forwardAbort = () => runAbort.abort();
+      signal?.addEventListener('abort', forwardAbort, { once: true });
+      let initAborted = false;
+      const stream = claudeStream(passages, emit, () => {
+        initAborted = true;
+        runAbort.abort();
+      });
+      let stderr = '';
       write(`Asking ${label} ...\n`);
-      const code = await invoke(bin, command.args, workDir, askEnv(env, workDir), 120_000, stream?.write ?? emit, signal);
+      let code: number | null;
+      try {
+        code = await invoke(bin, command.args, workDir, askEnv(env, workDir), 120_000, stream.write, runAbort.signal, chunk => {
+          if (stderr.length < 16 * 1024) stderr += chunk;
+        });
+      } finally {
+        signal?.removeEventListener('abort', forwardAbort);
+      }
       if (signal?.aborted) return 130;
-      const valid = stream?.finish() ?? true;
-      if (pending) emit('\n');
-      if (answered && !newline) write('\n');
-      if (code === 130 || code === 143) return code;
-      return code === 0 && valid && answered ? 0 : fallback(failure);
+      const { valid, initFailure } = stream.finish();
+      if (initFailure === 'isolation') {
+        return fallback(`${label} did not enforce a Docs-only Ask session. Wizard stopped the session before answering.`);
+      }
+      if (initFailure === 'docs_mcp') {
+        return fallback(`${label} could not connect to the public Docs MCP. Check your connection and try again, or use the public docs below.`);
+      }
+      if (!initAborted && (code === 130 || code === 143)) return code;
+      if (code !== 0 || !valid) return fallback(classifyAskStderr(stderr, label) ?? failure);
+      if (reply.length > 64 * 1024) return fallback('The reply was too long to verify. Try a narrower question.');
+      if (/\[\[\s*conflicting-sources\s*\]\]/.test(reply) || normalizeQuote(reply).includes(handoffs['conflicting-sources'])) {
+        write(`${handoffs['conflicting-sources']}\n`);
+        return 1;
+      }
+      let answered = false;
+      let handedOff = false;
+      let withheld = false;
+      for (const line of reply.split('\n')) {
+        if (!line.trim()) continue;
+        const match = citedLine(line.trim(), passages);
+        if (!match) { withheld = true; continue; }
+        if ('citation' in match) {
+          answered = true;
+          write(safeText(match.citation, env.STRADDLE_API_KEY) + '\n');
+        } else {
+          handedOff = true;
+          write(handoffs[match.handoff].replace('straddle-wizard', prefix) + '\n');
+        }
+      }
+      if (withheld) write('I left out text I couldn’t match to a source.\n');
+      if (answered) return 0;
+      if (handedOff) return 1;
+      return fallback(withheld ? 'I could not verify the answer against the available sources.' : failure);
     });
   } catch {
     return fallback(failure);

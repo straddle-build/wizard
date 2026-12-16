@@ -12,24 +12,26 @@ Use Node.js 22.18 or later, which includes npm and npx. Check the available comm
 npx @straddlecom/wizard@latest --help
 ```
 
-The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. For npm release `0.2.1`, use npx. Releases after `0.2.1` provide the global `straddle-wizard` command:
+The output starts with `Straddle Wizard` and lists the guided run, individual tasks, and options. For 0.2.1, use npx. To install the global `straddle-wizard` command with 0.3.0 or later:
 
 ```sh
 npm install -g @straddlecom/wizard
 straddle-wizard --version
 ```
 
+Upgrading from 0.2.1? Change `wizard` to `straddle-wizard` in scripts. The npx command stays the same. Finish older sessions before starting a new one in the same project. An older process can overwrite newer choices.
+
 Wizard includes the Straddle CLI on supported macOS, Linux, and Windows systems through npm's optional platform packages. Keep optional dependencies enabled. See [CLI installation and recovery](docs/usage.md#use-the-bundled-cli) if Wizard reports a missing binary.
 
-In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js agent-context --json` to [discover commands and their approval requirements](docs/usage.md#discover-commands-for-an-agent). Discovery works offline without reading your project or starting a coding agent.
+Run `straddle-wizard agent-context --json` to [discover commands and their approval requirements](docs/usage.md#discover-commands-for-an-agent). Discovery works offline without reading your project or starting a coding agent.
 
 ## Ask a question or choose a task
 
-In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js` to open Home. You don't need a project, an agent, or a Straddle account to browse. Opening Home doesn't inspect the current directory, check credentials, or download anything.
+Run `straddle-wizard` to open Home. You don't need a project, an agent, or a Straddle account to browse. Opening Home doesn't inspect project files, check credentials, or download anything.
 
-Type a public question and press Enter to choose Claude Code or Codex. To browse **Build an integration**, **Manage an integration**, **Investigate payments**, and **Developer tools**, press Down in the full-screen workspace or enter a menu number in numbered Home.
+Choose **Build an integration**, **Manage an integration**, **Investigate payments**, or **Developer tools**. Press Down in the full-screen workspace or enter a menu number in numbered Home. You can also type a public question and press Enter. Answers in Wizard require a plugin with `straddle-ask`. Plugin 0.1.6 doesn't include it.
 
-Press Ctrl+K to [find an action](docs/usage.md#use-the-interactive-workspace) and review what it will do. Use `node dist/cli.js --plain` for numbered Home. Enter a question or a menu number.
+Press Ctrl+K to [find an action](docs/usage.md#use-the-interactive-workspace) and review what it will do. Use `straddle-wizard --plain` for numbered Home.
 
 ## Start an integration
 
@@ -57,7 +59,7 @@ export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
 ```
 
-In a [source build](docs/usage.md#develop-and-test-wizard), you can also use a saved Straddle CLI login. Leave `STRADDLE_API_KEY` unset so Wizard can find it. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
+You can also use a saved Straddle CLI login. Leave `STRADDLE_API_KEY` unset so Wizard can find it. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
 
 ## Choose how your agent runs
 
@@ -86,7 +88,7 @@ npx @straddlecom/wizard@latest status
 npx @straddlecom/wizard@latest resume
 ```
 
-In this checkout, follow-up commands match how you launched Wizard. For example, a global install suggests `straddle-wizard resume`. Wizard also recognizes `npx @straddlecom/wizard@latest`, `pnpm dlx @straddlecom/wizard@latest`, `bunx @straddlecom/wizard@latest`, and [wrappers configured as `straddle wizard`](docs/usage.md#use-the-same-command-to-continue).
+Follow-up commands match how you launched Wizard. For example, a global install suggests `straddle-wizard resume`. Wizard also recognizes `npx @straddlecom/wizard@latest`, `pnpm dlx @straddlecom/wizard@latest`, `bunx @straddlecom/wizard@latest`, and [wrappers configured as `straddle wizard`](docs/usage.md#use-the-same-command-to-continue).
 
 In Auto, Wizard reopens the previous session when its session ID is available. In Manual, it prints the next message to paste. The plan and report files determine where work resumes. Editing an approved plan requires approval again and makes reports for the earlier plan out of date.
 
@@ -100,7 +102,7 @@ See [Resume and inspect a run](docs/usage.md#resume-and-inspect-a-run) for compl
 
 ## Run one task
 
-Not sure which command to use? In a [source build](docs/usage.md#develop-and-test-wizard), try `node dist/cli.js which "investigate failed payments"`. It suggests `straddle-wizard playbook returns` without running it. [Search by task](docs/usage.md#find-an-action-by-task) to compare what each command does and which approvals it needs.
+Not sure which command to use? Try `straddle-wizard which "investigate failed payments"`. It suggests `straddle-wizard playbook returns` without running it. [Search by task](docs/usage.md#find-an-action-by-task) to compare what each command does and which approvals it needs.
 
 Use a focused command when you already know the next step.
 
@@ -129,11 +131,11 @@ To check local setup health without starting a coding agent, run `straddle-wizar
 
 ## Ask a Straddle question
 
-In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js ask "How do payment holds work?"`. Claude Code or Codex, whichever you're signed in to, [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) without opening your project or using a Straddle API key.
+With a plugin that includes `straddle-ask`, run `straddle-wizard ask "How do payment holds work?"`. Claude Code [answers with sources](docs/usage.md#ask-a-question-without-opening-a-project) in a session limited to public Docs search. For other agents, Wizard gives you a message to review and paste. It doesn't send the message or change your agent's permissions.
 
 ## Find a payment guide
 
-In a [source build](docs/usage.md#develop-and-test-wizard), run `node dist/cli.js playbook list` to browse seven [payment guides](docs/usage.md#browse-payment-playbooks-offline) offline. For example, `node dist/cli.js playbook returns` explains which dates and records you need to investigate a failed payment. It doesn't connect to an account or run the investigation.
+Run `straddle-wizard playbook list` to browse seven [payment guides](docs/usage.md#browse-payment-playbooks-offline) offline. For example, `straddle-wizard playbook returns` explains which dates and records you need to investigate a failed payment. It doesn't connect to an account or run the investigation.
 
 ## Contribute
 

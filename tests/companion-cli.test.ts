@@ -293,6 +293,7 @@ test('Companion options stay local and discovery describes the interactive comma
     const result = spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(result.status, 2, result.stderr);
     assert.match(result.stderr, /^(Use straddle-wizard companion|Invalid Companion arguments|Unknown option)/);
+    assert.doesNotMatch(result.stderr, /--run/);
   }
   const block = `data:text/javascript,${encodeURIComponent(`
     import { registerHooks } from 'node:module';
@@ -310,5 +311,40 @@ test('Companion options stay local and discovery describes the interactive comma
     assert.match(action.prerequisites.join(' '), /Claude Code, Codex, or OMP/);
     assert.deepEqual(action.argv, ['straddle-wizard', 'companion']);
   }
+  assert.equal(existsSync(state), false);
+});
+
+test('companion supports --help, -h, --version, -v without loading Companion state and reports missing state cleanly', t => {
+  const { repo, env, state } = project(t);
+  const block = `data:text/javascript,${encodeURIComponent(`
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(name, context, next) {
+      if (name === 'node:sqlite' || name.endsWith('/companion.ts')) process.exit(42);
+      return next(name, context);
+    } });
+  `)}`;
+  for (const flag of ['--help', '-h']) {
+    const res = spawnSync(process.execPath, [CLI, 'companion', flag], {
+      cwd: repo, env: { ...env, NODE_OPTIONS: `--import=${block}` }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr, '');
+    assert.match(res.stdout, /Straddle Wizard /);
+    assert.doesNotMatch(res.stdout, /--run/);
+  }
+  for (const flag of ['--version', '-v']) {
+    const res = spawnSync(process.execPath, [CLI, 'companion', flag], {
+      cwd: repo, env: { ...env, NODE_OPTIONS: `--import=${block}` }, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr, '');
+    assert.match(res.stdout.trim(), /^\d+\.\d+\.\d+/);
+  }
+  const missing = spawnSync(process.execPath, [CLI, 'companion', '--run', '0123456789abcdef0123456789abcdef', '--dir', repo], {
+    cwd: repo, env, encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.equal(missing.stdout, '');
+  assert.equal(missing.stderr.trim(), 'No matching Companion run is available.');
   assert.equal(existsSync(state), false);
 });

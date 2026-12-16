@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { Server } from 'node:http';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -130,7 +130,7 @@ test('Pi, OMP, and agy use interactive prompts and reopen only the requested ses
   }
 });
 
-test('Manual never starts a client process', () => {
+test('Manual never starts a client process', async () => {
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const saved = process.env.PATH;
   process.env.PATH = fake.env.PATH;
@@ -141,11 +141,11 @@ test('Manual never starts a client process', () => {
   }
   assert.deepEqual(fake.calls(), []);
   // The fakes do record a real call, so the empty log above means no client ran.
-  inspectClient('cursor', fake.env);
+  await inspectClient('cursor', fake.env);
   assert.deepEqual(fake.calls(), ['cursor-agent --version', 'cursor-agent status --format json']);
 });
 
-test('Cursor: login from `cursor-agent status`, a local plugin copy checked against the bundle, and straddle-api claimed only from a file that declares it, matched by name suffix', () => {
+test('Cursor: login from `cursor-agent status`, a local plugin copy checked against the bundle, and straddle-api claimed only from a file that declares it, matched by name suffix', async () => {
   const check = loadLocalBundle(SKILLS_SOURCE);
   assert.ok(check.ok);
   const fake = fakeClients('✓ Logged in as dev@example.com');
@@ -155,27 +155,27 @@ test('Cursor: login from `cursor-agent status`, a local plugin copy checked agai
   const userConfig = join(fake.env.HOME!, 'cursor-mcp.json');
   writeFileSync(userConfig, JSON.stringify({ mcpServers: { 'straddle-api-old': {}, 'plugin-straddle-straddle-api': { url: 'https://mcp.straddle.com/mcp' } } }));
   symlinkSync(userConfig, join(cursor, 'mcp.json'));
-  const state = inspectClient('cursor', fake.env, check.bundle);
+  const state = await inspectClient('cursor', fake.env, check.bundle);
   assert.equal(state.version, '2026.09.28-64d2043');
   assert.equal(state.loggedIn, true);
   assert.deepEqual(state.plugin, { state: 'installed', version: check.bundle.pluginVersion, verified: true });
   assert.equal(state.apiMcp, 'plugin-straddle-straddle-api in ~/.cursor/mcp.json');
   // Without a configured server, the local plugin's own mcp.json declares it, under Cursor's prefixed name.
   writeFileSync(join(cursor, 'mcp.json'), JSON.stringify({ mcpServers: { 'straddle-api-old': {} } }));
-  assert.match(inspectClient('cursor', fake.env, check.bundle).apiMcp, /^declared by the Straddle plugin in .+\/plugins\/local\/straddle, which Cursor names plugin-straddle-straddle-api;/);
+  assert.match((await inspectClient('cursor', fake.env, check.bundle)).apiMcp, /^declared by the Straddle plugin in .+\/plugins\/local\/straddle, which Cursor names plugin-straddle-straddle-api;/);
 
   const out = fakeClients('Not logged in');
-  const bare = inspectClient('cursor', out.env, check.bundle);
+  const bare = await inspectClient('cursor', out.env, check.bundle);
   assert.equal(bare.loggedIn, false);
   assert.deepEqual(bare.plugin, { state: 'unverified', version: null, verified: false });
   // An empty Cursor home: cursor-agent being installed is no evidence of a Straddle server.
   assert.match(bare.apiMcp, /^not detected: no straddle-api/);
 });
 
-test('Cursor manual install instructs importing the GitHub skills repo as a team marketplace, never the local bundle path', () => {
+test('Cursor manual install instructs importing the GitHub skills repo as a team marketplace, never the local bundle path', async () => {
   const check = loadLocalBundle(SKILLS_SOURCE);
   assert.ok(check.ok);
-  const state = inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, check.bundle);
+  const state = await inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, check.bundle);
   const plan = installPlan(state, check.bundle);
   assert.equal(plan.kind, 'manual');
   if (plan.kind !== 'manual') return;
@@ -193,7 +193,7 @@ test('Cursor manual install instructs importing the GitHub skills repo as a team
   }
 });
 
-test('Cursor login detection parses structured JSON status, falls back to plain status on unsupported flags, and reports null on unknown or failed status', () => {
+test('Cursor login detection parses structured JSON status, falls back to plain status on unsupported flags, and reports null on unknown or failed status', async () => {
   const scriptEnv = (body: string) => {
     const dir = tempDir('cursor-status');
     const log = join(dir, 'calls.log');
@@ -206,24 +206,34 @@ test('Cursor login detection parses structured JSON status, falls back to plain 
   };
 
   const authed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated","isAuthenticated":true}';; esac`);
-  assert.equal(inspectClient('cursor', authed.env).loggedIn, true);
+  assert.equal((await inspectClient('cursor', authed.env)).loggedIn, true);
   assert.deepEqual(authed.calls(), ['--version', 'status --format json']);
 
   const unauthed = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"unauthenticated","isAuthenticated":false}';; esac`);
-  assert.equal(inspectClient('cursor', unauthed.env).loggedIn, false);
+  assert.equal((await inspectClient('cursor', unauthed.env)).loggedIn, false);
 
   const statusOnly = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"status":"authenticated"}';; esac`);
-  assert.equal(inspectClient('cursor', statusOnly.env).loggedIn, true);
+  assert.equal((await inspectClient('cursor', statusOnly.env)).loggedIn, true);
+
+  const stale = scriptEnv(`case "$*" in --version) echo 2026.09.28;; "status --format json") echo '{"isAuthenticated":true,"message":"Logged in (unable to fetch user details)"}';; esac`);
+  assert.equal((await inspectClient('cursor', stale.env)).loggedIn, null);
+  const repo = tempDir('cursor-project');
+  const picker = await detectPickerAgents(stale.env, repo);
+  assert.equal(picker.agents.find(a => a.name === 'cursor')?.status, 'needs-setup');
+  const failed = scriptEnv(`case "$*" in --version) echo 2026.09.28;; "status --format json") echo '{"isAuthenticated":true,"message":"Logged in (unable to fetch user details)"}'; exit 1;; status) echo "Logged in as stale@example.com";; esac`);
+  assert.equal((await inspectClient('cursor', failed.env)).loggedIn, null);
+  assert.equal((await detectPickerAgents(failed.env, repo)).agents.find(a => a.name === 'cursor')?.status, 'needs-setup');
 
   const legacy = scriptEnv(`case "$*" in --version) echo 2025.01.01;; "status --format json") echo "error: unknown option '--format'" >&2; exit 2;; status) echo "✓ Logged in as dev@example.com";; esac`);
-  assert.equal(inspectClient('cursor', legacy.env).loggedIn, true);
+  assert.equal((await inspectClient('cursor', legacy.env)).loggedIn, true);
   assert.deepEqual(legacy.calls(), ['--version', 'status --format json', 'status']);
+  assert.equal((await detectPickerAgents(legacy.env, repo)).agents.find(a => a.name === 'cursor')?.status, 'ready');
 
   const unknown = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; "status --format json") echo '{"unexpected":true}';; esac`);
-  assert.equal(inspectClient('cursor', unknown.env).loggedIn, null);
+  assert.equal((await inspectClient('cursor', unknown.env)).loggedIn, null);
 
   const interrupted = scriptEnv(`case "$*" in --version) echo 2026.09.28-64d2043;; *) kill -TERM $$;; esac`);
-  assert.equal(inspectClient('cursor', interrupted.env).loggedIn, null);
+  assert.equal((await inspectClient('cursor', interrupted.env)).loggedIn, null);
 });
 
 // Codex's own config reader decides which MCP servers a session starts, so this runs the installed Codex against a
@@ -449,7 +459,7 @@ test('picker, inspectClient, runCommands, and codexMcpOff ignore shims in repo n
     PATH: [repoBin, nestedBin, './node_modules/.bin', binDir, real.env.PATH].join(':'),
   };
   for (const client of CLIENT_NAMES) {
-    const state = inspectClient(client, poisonedEnv);
+    const state = await inspectClient(client, poisonedEnv);
     assert.ok(state.version !== null, client);
   }
   const ran = runCommands(
@@ -469,7 +479,7 @@ test('picker, inspectClient, runCommands, and codexMcpOff ignore shims in repo n
   const saved = process.cwd();
   process.chdir(repo);
   try {
-    for (const name of CLIENT_NAMES) assert.equal(inspectClient(name, shimOnlyEnv).version, null);
+    for (const name of CLIENT_NAMES) assert.equal((await inspectClient(name, shimOnlyEnv)).version, null);
     const mcpOff = codexMcpOff(repo, shimOnlyEnv);
     assert.equal(mcpOff.ok, false);
   } finally {
@@ -502,7 +512,7 @@ test('picker and inspection agree on provider readiness; a missing or failing mo
   ] as const) {
     for (const [result, expected] of [[models, true], [empty, false], [{ status: 2 }, null]] as const) {
       const { env, home } = stubClientEnv(client, { '--version': '1.2.3', [args]: result });
-      assert.equal(inspectClient(client, env).loggedIn, expected);
+      assert.equal((await inspectClient(client, env)).loggedIn, expected);
       const { agents } = await detectPickerAgents(env, home);
       const agent = agents.find(a => a.name === client)!;
       assert.equal(agent.status, expected === false ? 'needs-setup' : 'ready');
@@ -511,18 +521,18 @@ test('picker and inspection agree on provider readiness; a missing or failing mo
     }
   }
   const { env, home } = stubClientEnv('omp', { '--version': '1.2.3' });
-  assert.equal(inspectClient('omp', env).loggedIn, null);
+  assert.equal((await inspectClient('omp', env)).loggedIn, null);
   assert.equal((await detectPickerAgents(env, home)).agents.find(a => a.name === 'omp')?.status, 'ready');
 });
 
-test('version detection skips wrapper warnings, preserves channel names and prefers a numeric version', () => {
+test('version detection skips wrapper warnings, preserves channel names and prefers a numeric version', async () => {
   for (const [output, expected] of [
     ['  [pi-exe-dev] warning\n\n  \x1b[32mnightly\x1b[0m  \r\nother', 'nightly'],
     ['preview\nPi 1.2.3-beta.1', '1.2.3-beta.1'],
     ['[pi-exe-dev] warning\n  ', null],
   ] as const) {
     const { env } = stubClientEnv('pi', { '--version': output });
-    assert.equal(inspectClient('pi', env).version, expected);
+    assert.equal((await inspectClient('pi', env)).version, expected);
   }
 });
 
@@ -547,11 +557,11 @@ test('picker distinguishes an installed app from agy, and a broken CLI from an a
   assert.ok(catalog.find(entry => entry.id === 'other')?.installSteps.join(' ').includes(PORTABLE_SKILLS_URL));
 });
 
-test('session-only agents give portable plugin instructions; Pi and OMP never change persistent MCP files', () => {
+test('session-only agents give portable plugin instructions; Pi and OMP never change persistent MCP files', async () => {
   const check = loadLocalBundle(SKILLS_SOURCE);
   assert.ok(check.ok);
   for (const client of ['opencode', 'pi', 'omp'] as const) {
-    const state = inspectClient(client, { HOME: tempDir('agent'), PATH: '' });
+    const state = await inspectClient(client, { HOME: tempDir('agent'), PATH: '' });
     for (const plan of [installPlan(state, check.bundle), updatePlan(state, check.bundle), removePlan(state, check.bundle)]) {
       assert.equal(plan.kind, 'manual');
       assert.ok(plan.steps.join(' ').includes(PORTABLE_SKILLS_URL));
@@ -575,7 +585,7 @@ test('agy verifies the enabled installed copy before removal and skips MCP regis
       '--version': 'agy 1.5.30', 'login --status': '', 'plugin list --json': JSON.stringify([{ ...plugin, ...patch }]),
       'mcp list': 'No MCP servers configured.',
     });
-    const state = inspectClient('antigravity', env, bundle);
+    const state = await inspectClient('antigravity', env, bundle);
     assert.equal(state.loggedIn, true);
     assert.equal(state.plugin.verified, verified);
     const agent = (await detectPickerAgents(env, home, bundle)).agents.find(a => a.name === 'antigravity')!;
@@ -599,40 +609,102 @@ test('agy verifies the enabled installed copy before removal and skips MCP regis
   }
 });
 
-test('agy adds only missing MCP servers and removes only exact owned HTTP endpoints', () => {
+test('agy adds only missing MCP servers and removes only exact owned HTTP endpoints', async () => {
   const inspect = (mcp: string | { status: number }) => inspectClient('antigravity', stubClientEnv('agy', {
     '--version': '1.5.30', 'login --status': { status: 1 }, 'plugin list --json': '[]', 'mcp list': mcp,
   }).env);
-  const missing = inspect('No MCP servers configured.');
+  const missing = await inspect('No MCP servers configured.');
   assert.equal(missing.loggedIn, false);
   const add = mcpAddPlan(missing);
   assert.equal(add.kind, 'commands');
   assert.deepEqual(add.commands.map(command => displayCommand(command)), [`agy mcp add straddle-api ${API_MCP_URL}`, `agy mcp add straddle-docs ${DOCS_MCP_URL}`]);
-  const state = inspect(`NAME TYPE STATUS COMMAND/URL\nstraddle-api http enabled ${API_MCP_URL}\nstraddle-docs http enabled ${DOCS_MCP_URL}?key=sk_test_private`);
+  const state = await inspect(`NAME TYPE STATUS COMMAND/URL\nstraddle-api http enabled ${API_MCP_URL}\nstraddle-docs http enabled ${DOCS_MCP_URL}?key=sk_test_private`);
   assert.equal(mcpAddPlan(state).kind, 'manual');
   const remove = mcpRemovePlan(state);
   assert.equal(remove.kind, 'commands');
   assert.deepEqual(remove.commands.map(command => displayCommand(command)), ['agy mcp remove straddle-api']);
   assert.doesNotMatch(JSON.stringify({ state, remove }), /private/);
-  const unreadable = inspect({ status: 1 });
+  const unreadable = await inspect({ status: 1 });
   assert.equal(mcpAddPlan(unreadable).kind, 'manual');
   assert.equal(mcpRemovePlan(unreadable).kind, 'manual');
 });
 
-test('OpenCode ignores preambles, sessions in other projects and unsafe IDs, and chooses the earliest new session', () => {
+test('OpenCode captures one new session from empty or preamble output, ignores unrelated projects and unsafe IDs, and never guesses on ambiguity', () => {
   const repo = tempDir('sessions');
+  const elsewhere = tempDir('elsewhere');
   const list = 'session list --format json -n 50';
   const existing = { directory: repo, id: 'ses_existing', created: 1 };
-  const before = listOpenCodeSessions(stubClientEnv('opencode', { [list]: JSON.stringify([existing]) }).env, repo);
-  const { env } = stubClientEnv('opencode', {
-    [list]: `[opencode-exe-dev] local\n${JSON.stringify([
-      existing, { ...existing, id: 'ses_later', created: 9 }, { ...existing, id: 'ses_first', created: 3 },
-      { ...existing, id: 'ses_other', directory: tempDir('elsewhere') }, { ...existing, id: '../outside' },
-    ])}`
-  });
-  assert.equal(findOpenCodeSession(env, repo, null, before), 'ses_first');
-  assert.equal(findOpenCodeSession(env, repo, existing.id, before), existing.id);
-  assert.equal(findOpenCodeSession(env, repo, null, listOpenCodeSessions({ PATH: '' }, repo)), null);
+  const first = { directory: repo, id: 'ses_first123', created: 3 };
+  const second = { directory: repo, id: 'ses_later123', created: 9 };
+  const other = { directory: elsewhere, id: 'ses_other123', created: 2 };
+  const unsafe = { directory: repo, id: '../outside', created: 2 };
+
+  const emptyBefore = listOpenCodeSessions(stubClientEnv('opencode', { [list]: '' }).env, repo);
+  const preambleBefore = listOpenCodeSessions(stubClientEnv('opencode', { [list]: '\x1b[2m[opencode-exe-dev]\x1b[0m configured\n' }).env, repo);
+  const existingBefore = listOpenCodeSessions(stubClientEnv('opencode', { [list]: JSON.stringify([existing]) }).env, repo);
+  const oneNewEnv = stubClientEnv('opencode', {
+    [list]: `\x1b[2m[opencode-exe-dev]\x1b[0m local\n${JSON.stringify([existing, first, other, unsafe])}`,
+  }).env;
+  const firstOnlyEnv = stubClientEnv('opencode', { [list]: JSON.stringify([first, other, unsafe]) }).env;
+  const ambiguousEnv = stubClientEnv('opencode', { [list]: JSON.stringify([existing, second, first, other]) }).env;
+
+  assert.equal(findOpenCodeSession(firstOnlyEnv, repo, null, emptyBefore), first.id);
+  assert.equal(findOpenCodeSession(firstOnlyEnv, repo, null, preambleBefore), first.id);
+  assert.equal(findOpenCodeSession(oneNewEnv, repo, null, existingBefore), first.id);
+  assert.equal(findOpenCodeSession(ambiguousEnv, repo, null, existingBefore), null);
+  assert.equal(findOpenCodeSession(ambiguousEnv, repo, existing.id, existingBefore), existing.id);
+  assert.equal(findOpenCodeSession(oneNewEnv, repo, '../bad', existingBefore), null);
+  assert.equal(findOpenCodeSession(oneNewEnv, repo, null, listOpenCodeSessions({ PATH: '' }, repo)), null);
+  assert.equal(findOpenCodeSession({ PATH: '' }, repo, null, existingBefore), null);
+
+  for (const invalid of ['Error: database locked', '[warn] could not enumerate sessions', '[opencode-exe-dev] local\nError: failed', '{}', '[{"id":', 'Session ID  Title\n---']) {
+    const badBefore = listOpenCodeSessions(stubClientEnv('opencode', { [list]: invalid }).env, repo);
+    const badAfterEnv = stubClientEnv('opencode', { [list]: invalid }).env;
+    assert.equal(findOpenCodeSession(firstOnlyEnv, repo, null, badBefore), null);
+    assert.equal(findOpenCodeSession(badAfterEnv, repo, null, emptyBefore), null);
+  }
+});
+
+test('OpenCode lists sessions with cwd set to the target repo even when invoked from another directory or symlink', () => {
+  const repo = tempDir('opencode-target');
+  const repoReal = realpathSync(repo);
+  const other = tempDir('opencode-other');
+  const otherReal = realpathSync(other);
+  const linkParent = tempDir('opencode-link');
+  const repoLink = join(linkParent, 'repo-link');
+  symlinkSync(repoReal, repoLink);
+
+  const bin = tempDir('opencode-cwd-bin');
+  const stateFile = join(bin, 'sessions.json');
+  const observedPwds = join(bin, 'pwds.log');
+  writeFileSync(stateFile, JSON.stringify({
+    [otherReal]: [{ id: 'ses_unrelated1', directory: otherReal, created: 1 }],
+  }));
+  const opencodeBin = join(bin, 'opencode');
+  writeFileSync(opencodeBin, `#!${process.execPath}
+const fs = require('node:fs');
+const cwd = fs.realpathSync(process.cwd());
+fs.appendFileSync(${JSON.stringify(observedPwds)}, JSON.stringify({ cwd, pwd: process.env.PWD ?? null }) + '\\n');
+const db = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
+const rows = db[cwd] ?? [];
+if (rows.length > 0) console.log(JSON.stringify(rows));
+`);
+  chmodSync(opencodeBin, 0o755);
+
+  const env = { PATH: `${bin}:/usr/bin:/bin`, PWD: otherReal };
+  const before = listOpenCodeSessions(env, repoLink);
+  writeFileSync(stateFile, JSON.stringify({
+    [otherReal]: [{ id: 'ses_unrelated1', directory: otherReal, created: 1 }],
+    [repoReal]: [{ id: 'ses_target0001', directory: repoReal, created: 2 }],
+  }));
+  assert.equal(findOpenCodeSession(env, repoLink, null, before), 'ses_target0001');
+
+  const calls = readFileSync(observedPwds, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.cwd, repoReal);
+    assert.equal(call.pwd, null);
+  }
 });
 
 test('agy captures the one new conversation by UUID, never guesses between two, and never adopts an old one after a failed snapshot', () => {
@@ -649,7 +721,7 @@ test('agy captures the one new conversation by UUID, never guesses between two, 
   assert.equal(findAntigravityConversation(env, null, listAntigravityConversations({ PATH: '' })), null);
 });
 
-test('removePlan verifies marketplace and plugin ownership for Claude Code, Codex, and Cursor', () => {
+test('removePlan verifies marketplace and plugin ownership for Claude Code, Codex, and Cursor', async () => {
   const check = loadLocalBundle(SKILLS_SOURCE);
   assert.ok(check.ok);
   const bundle = check.bundle;
@@ -664,7 +736,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: symlinkedBundle }]),
   });
-  const claudeOwnedPlan = removePlan(inspectClient('claude', claudeOwned.env, bundle), bundle);
+  const claudeOwnedPlan = removePlan(await inspectClient('claude', claudeOwned.env, bundle), bundle);
   assert.equal(claudeOwnedPlan.kind, 'commands');
   if (claudeOwnedPlan.kind === 'commands') {
     assert.deepEqual(claudeOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
@@ -680,7 +752,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: false, installPath: bundle.path }]),
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
   });
-  const claudeDisabledPlan = removePlan(inspectClient('claude', claudeDisabled.env, bundle), bundle);
+  const claudeDisabledPlan = removePlan(await inspectClient('claude', claudeDisabled.env, bundle), bundle);
   assert.equal(claudeDisabledPlan.kind, 'commands');
   if (claudeDisabledPlan.kind === 'commands') assert.equal(claudeDisabledPlan.commands.length, 2);
 
@@ -690,7 +762,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([]),
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
   });
-  const claudeMarketOnlyPlan = removePlan(inspectClient('claude', claudeMarketOnly.env, bundle), bundle);
+  const claudeMarketOnlyPlan = removePlan(await inspectClient('claude', claudeMarketOnly.env, bundle), bundle);
   assert.equal(claudeMarketOnlyPlan.kind, 'commands');
   if (claudeMarketOnlyPlan.kind === 'commands') {
     assert.deepEqual(claudeMarketOnlyPlan.commands.map((c) => [c.bin, ...c.args]), [
@@ -705,7 +777,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: '0.1.0', enabled: true, installPath: foreignDir }]),
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: foreignDir }]),
   });
-  const claudeForeignPlan = removePlan(inspectClient('claude', claudeForeign.env, bundle), bundle);
+  const claudeForeignPlan = removePlan(await inspectClient('claude', claudeForeign.env, bundle), bundle);
   assert.equal(claudeForeignPlan.kind, 'manual');
   if (claudeForeignPlan.kind === 'manual') {
     const text = claudeForeignPlan.steps.join('\n');
@@ -722,9 +794,9 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([]),
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', source: 'github' }]),
   });
-  const claudeRemotePlan = removePlan(inspectClient('claude', claudeRemote.env, bundle), bundle);
+  const claudeRemotePlan = removePlan(await inspectClient('claude', claudeRemote.env, bundle), bundle);
   assert.equal(claudeRemotePlan.kind, 'manual');
-  const claudeNoBundlePlan = removePlan(inspectClient('claude', claudeOwned.env, null), null);
+  const claudeNoBundlePlan = removePlan(await inspectClient('claude', claudeOwned.env, null), null);
   assert.equal(claudeNoBundlePlan.kind, 'manual');
   if (claudeNoBundlePlan.kind === 'manual') {
     const text = claudeNoBundlePlan.steps.join('\n');
@@ -737,10 +809,12 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
   const claudeMarketFail = stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',
     'auth status --json': JSON.stringify({ loggedIn: true }),
-    'plugin list --json': JSON.stringify([]),
+    'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
     'plugin marketplace list --json': { stdout: 'error', status: 1 },
   });
-  assert.equal(removePlan(inspectClient('claude', claudeMarketFail.env, bundle), bundle).kind, 'manual');
+  const unverified = await inspectClient('claude', claudeMarketFail.env, bundle);
+  assert.equal(removePlan(unverified, bundle).kind, 'manual');
+  assert.equal(updatePlan(unverified, bundle).kind, 'manual');
 
   const claudePluginFail = stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',
@@ -748,7 +822,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': { stdout: 'error', status: 1 },
     'plugin marketplace list --json': JSON.stringify([{ name: 'straddle', installLocation: bundle.path }]),
   });
-  assert.equal(removePlan(inspectClient('claude', claudePluginFail.env, bundle), bundle).kind, 'manual');
+  assert.equal(removePlan(await inspectClient('claude', claudePluginFail.env, bundle), bundle).kind, 'manual');
 
   // Claude Code: nothing registered returns nothing; orphaned verified plugin removes plugin only; orphaned unverified plugin is manual.
   const claudeEmpty = stubClientEnv('claude', {
@@ -757,7 +831,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([]),
     'plugin marketplace list --json': JSON.stringify([]),
   });
-  assert.equal(removePlan(inspectClient('claude', claudeEmpty.env, null), null).kind, 'nothing');
+  assert.equal(removePlan(await inspectClient('claude', claudeEmpty.env, null), null).kind, 'nothing');
 
   const claudeOrphanVerified = stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',
@@ -765,7 +839,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: bundle.pluginVersion, enabled: true, installPath: bundle.path }]),
     'plugin marketplace list --json': JSON.stringify([]),
   });
-  const orphanVerifiedPlan = removePlan(inspectClient('claude', claudeOrphanVerified.env, bundle), bundle);
+  const orphanVerifiedPlan = removePlan(await inspectClient('claude', claudeOrphanVerified.env, bundle), bundle);
   assert.equal(orphanVerifiedPlan.kind, 'commands');
   if (orphanVerifiedPlan.kind === 'commands') {
     assert.deepEqual(orphanVerifiedPlan.commands.map((c) => [c.bin, ...c.args]), [['claude', 'plugin', 'uninstall', 'straddle@straddle']]);
@@ -777,7 +851,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin list --json': JSON.stringify([{ id: 'straddle@straddle', version: '0.1.0', enabled: true, installPath: foreignDir }]),
     'plugin marketplace list --json': JSON.stringify([]),
   });
-  assert.equal(removePlan(inspectClient('claude', claudeOrphanUnverified.env, bundle), bundle).kind, 'manual');
+  assert.equal(removePlan(await inspectClient('claude', claudeOrphanUnverified.env, bundle), bundle).kind, 'manual');
 
   // Codex: owned marketplace removes automatically; foreign or unverified marketplace stays manual; missing returns nothing.
   const codexOwned = stubClientEnv('codex', {
@@ -787,7 +861,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: bundle.path }] }),
     'mcp list --json': JSON.stringify([]),
   });
-  const codexOwnedPlan = removePlan(inspectClient('codex', codexOwned.env, bundle), bundle);
+  const codexOwnedPlan = removePlan(await inspectClient('codex', codexOwned.env, bundle), bundle);
   assert.equal(codexOwnedPlan.kind, 'commands');
   if (codexOwnedPlan.kind === 'commands') {
     assert.deepEqual(codexOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
@@ -803,7 +877,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin marketplace list --json': JSON.stringify({ marketplaces: [{ name: 'straddle', root: foreignDir }] }),
     'mcp list --json': JSON.stringify([]),
   });
-  const codexForeignPlan = removePlan(inspectClient('codex', codexForeign.env, bundle), bundle);
+  const codexForeignPlan = removePlan(await inspectClient('codex', codexForeign.env, bundle), bundle);
   assert.equal(codexForeignPlan.kind, 'manual');
   if (codexForeignPlan.kind === 'manual') {
     const text = codexForeignPlan.steps.join('\n');
@@ -819,7 +893,7 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin marketplace list --json': { stdout: 'error', status: 1 },
     'mcp list --json': JSON.stringify([]),
   });
-  assert.equal(removePlan(inspectClient('codex', codexMarketFail.env, bundle), bundle).kind, 'manual');
+  assert.equal(removePlan(await inspectClient('codex', codexMarketFail.env, bundle), bundle).kind, 'manual');
 
   const codexEmpty = stubClientEnv('codex', {
     '--version': 'codex-cli 0.156.1',
@@ -828,14 +902,14 @@ test('removePlan verifies marketplace and plugin ownership for Claude Code, Code
     'plugin marketplace list --json': JSON.stringify({ marketplaces: [] }),
     'mcp list --json': JSON.stringify([]),
   });
-  assert.equal(removePlan(inspectClient('codex', codexEmpty.env, bundle), bundle).kind, 'nothing');
+  assert.equal(removePlan(await inspectClient('codex', codexEmpty.env, bundle), bundle).kind, 'nothing');
 
   // Cursor remains manual.
-  const cursorState = inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, bundle);
+  const cursorState = await inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env, bundle);
   assert.equal(removePlan(cursorState, bundle).kind, 'manual');
 });
 
-test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spoofed, missing, and unverified states', () => {
+test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spoofed, missing, and unverified states', async () => {
   const baseClaude = () => stubClientEnv('claude', {
     '--version': '2.1.293 (Claude Code)',
     'auth status --json': JSON.stringify({ loggedIn: true }),
@@ -845,7 +919,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
 
   // Claude: absent .claude.json means nothing to remove.
   const claudeNone = baseClaude();
-  assert.equal(mcpRemovePlan(inspectClient('claude', claudeNone.env)).kind, 'nothing');
+  assert.equal(mcpRemovePlan(await inspectClient('claude', claudeNone.env)).kind, 'nothing');
 
   // Claude: both owned (with normalized trailing slash, uppercase host, default port) under CLAUDE_CONFIG_DIR.
   const claudeOwned = baseClaude();
@@ -858,7 +932,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
       unrelated: { type: 'http', url: 'https://example.invalid/mcp' },
     },
   }));
-  const claudeOwnedPlan = mcpRemovePlan(inspectClient('claude', { ...claudeOwned.env, CLAUDE_CONFIG_DIR: cfgDir }));
+  const claudeOwnedPlan = mcpRemovePlan(await inspectClient('claude', { ...claudeOwned.env, CLAUDE_CONFIG_DIR: cfgDir }));
   assert.equal(claudeOwnedPlan.kind, 'commands');
   if (claudeOwnedPlan.kind === 'commands') {
     assert.deepEqual(claudeOwnedPlan.commands.map((c) => [c.bin, ...c.args]), [
@@ -875,7 +949,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
       'straddle-docs': { type: 'http', url: 'https://docs.custom.example/docs' },
     },
   }));
-  const claudeMixedPlan = mcpRemovePlan(inspectClient('claude', claudeMixed.env));
+  const claudeMixedPlan = mcpRemovePlan(await inspectClient('claude', claudeMixed.env));
   assert.equal(claudeMixedPlan.kind, 'commands');
   if (claudeMixedPlan.kind === 'commands') {
     assert.deepEqual(claudeMixedPlan.commands.map((c) => [c.bin, ...c.args]), [
@@ -901,7 +975,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
   ]) {
     const claudeBad = baseClaude();
     writeFileSync(join(claudeBad.home, '.claude.json'), JSON.stringify({ mcpServers: { 'straddle-api': badEntry } }));
-    const plan = mcpRemovePlan(inspectClient('claude', claudeBad.env));
+    const plan = mcpRemovePlan(await inspectClient('claude', claudeBad.env));
     assert.equal(plan.kind, 'manual', JSON.stringify(badEntry));
     if (plan.kind === 'manual') {
       assert.match(plan.steps.join('\n'), /claude mcp remove -s user straddle-api/);
@@ -911,11 +985,11 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
   // Claude: unreadable or corrupt .claude.json fails closed to manual.
   const claudeCorrupt = baseClaude();
   writeFileSync(join(claudeCorrupt.home, '.claude.json'), '{not-json');
-  assert.equal(mcpRemovePlan(inspectClient('claude', claudeCorrupt.env)).kind, 'manual');
+  assert.equal(mcpRemovePlan(await inspectClient('claude', claudeCorrupt.env)).kind, 'manual');
 
   const claudeBadShape = baseClaude();
   writeFileSync(join(claudeBadShape.home, '.claude.json'), JSON.stringify({ mcpServers: ['bad'] }));
-  assert.equal(mcpRemovePlan(inspectClient('claude', claudeBadShape.env)).kind, 'manual');
+  assert.equal(mcpRemovePlan(await inspectClient('claude', claudeBadShape.env)).kind, 'manual');
 
   // Codex: owned, mixed, foreign, missing, and failed inspection.
   const codexStub = (mcpResult: string | { stdout?: string; status: number }) => stubClientEnv('codex', {
@@ -926,9 +1000,9 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
     'mcp list --json': mcpResult,
   });
 
-  assert.equal(mcpRemovePlan(inspectClient('codex', codexStub('[]').env)).kind, 'nothing');
+  assert.equal(mcpRemovePlan(await inspectClient('codex', codexStub('[]').env)).kind, 'nothing');
 
-  const codexOwnedPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+  const codexOwnedPlan = mcpRemovePlan(await inspectClient('codex', codexStub(JSON.stringify([
     { name: 'straddle-api', transport: { type: 'streamable_http', url: API_MCP_URL } },
     { name: 'straddle-docs', transport: { type: 'streamable_http', url: DOCS_MCP_URL } },
   ])).env));
@@ -940,7 +1014,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
     ]);
   }
 
-  const codexMixedPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+  const codexMixedPlan = mcpRemovePlan(await inspectClient('codex', codexStub(JSON.stringify([
     { name: 'straddle-api', transport: { type: 'streamable_http', url: 'https://proxy.example.com/mcp' } },
     { name: 'straddle-docs', transport: { type: 'streamable_http', url: DOCS_MCP_URL } },
   ])).env));
@@ -953,7 +1027,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
     assert.match(codexMixedPlan.note, /codex mcp remove straddle-api/);
   }
 
-  const codexForeignPlan = mcpRemovePlan(inspectClient('codex', codexStub(JSON.stringify([
+  const codexForeignPlan = mcpRemovePlan(await inspectClient('codex', codexStub(JSON.stringify([
     { name: 'straddle-api', transport: { type: 'stdio', command: '/usr/local/bin/my-mcp' } },
   ])).env));
   assert.equal(codexForeignPlan.kind, 'manual');
@@ -961,7 +1035,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
     assert.match(codexForeignPlan.steps.join('\n'), /codex mcp remove straddle-api/);
   }
 
-  const codexFailPlan = mcpRemovePlan(inspectClient('codex', codexStub({ stdout: 'error', status: 1 }).env));
+  const codexFailPlan = mcpRemovePlan(await inspectClient('codex', codexStub({ stdout: 'error', status: 1 }).env));
   assert.equal(codexFailPlan.kind, 'manual');
   if (codexFailPlan.kind === 'manual') {
     const text = codexFailPlan.steps.join('\n');
@@ -970,7 +1044,7 @@ test('mcpRemovePlan verifies MCP URL ownership across owned, mixed, foreign, spo
   }
 
   // Cursor remains manual.
-  assert.equal(mcpRemovePlan(inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env)).kind, 'manual');
+  assert.equal(mcpRemovePlan(await inspectClient('cursor', fakeClients('✓ Logged in as dev@example.com').env)).kind, 'manual');
 });
 
 test('OpenCode is a guided agent and a file-configured MCP client; VS Code and Copilot remain MCP-only', () => {
@@ -1038,7 +1112,7 @@ test('mcpConfigPath resolves platform defaults and environment overrides for vsc
   );
 });
 
-test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V1 & V2, corrupt/JSONC files, and symlinks without leaking secrets', () => {
+test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V1 & V2, corrupt/JSONC files, and symlinks without leaking secrets', async () => {
   const secret = 'sk_sandbox_secret_must_not_leak';
   const dir = tempDir('mcp-extra-inspect');
   const binDir = join(dir, 'bin');
@@ -1068,7 +1142,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
   };
 
   // Absent files report missing servers cleanly and parse optional CLI version.
-  const vscodeAbsent = inspectMcpClient('vscode', envWithBins, null, 'linux');
+  const vscodeAbsent = await inspectMcpClient('vscode', envWithBins, null, 'linux');
   assert.equal(vscodeAbsent.version, '1.99.3');
   assert.equal(vscodeAbsent.apiMcp, 'not registered');
   assert.equal(vscodeAbsent.docsMcp, 'not registered');
@@ -1078,9 +1152,9 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
   });
   assert.equal(JSON.stringify(vscodeAbsent).includes(secret), false);
 
-  const copilotAbsent = inspectMcpClient('copilot', envWithBins, null, 'linux');
+  const copilotAbsent = await inspectMcpClient('copilot', envWithBins, null, 'linux');
   assert.equal(copilotAbsent.version, '0.0.412');
-  const opencodeAbsent = inspectMcpClient('opencode', envWithBins, null, 'linux');
+  const opencodeAbsent = await inspectMcpClient('opencode', envWithBins, null, 'linux');
   assert.equal(opencodeAbsent.version, '0.2.15');
 
   // VS Code owned servers work even without `code` on PATH.
@@ -1092,7 +1166,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
       'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   }));
-  const vscodeOwned = inspectExtraMcpClient('vscode', envNoBins, 'linux');
+  const vscodeOwned = await inspectExtraMcpClient('vscode', envNoBins, 'linux');
   assert.equal(vscodeOwned.version, null);
   assert.deepEqual(vscodeOwned.mcpServers, {
     state: 'known',
@@ -1114,7 +1188,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
       'straddle-docs': { type: 'http', url: DOCS_MCP_URL, tools: ['*'] },
     },
   }));
-  const copilotMixed = inspectExtraMcpClient('copilot', envNoBins, 'linux');
+  const copilotMixed = await inspectExtraMcpClient('copilot', envNoBins, 'linux');
   assert.deepEqual(copilotMixed.mcpServers, {
     state: 'known',
     servers: {
@@ -1136,7 +1210,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
       },
     },
   }));
-  const ocV2 = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+  const ocV2 = await inspectExtraMcpClient('opencode', envNoBins, 'linux');
   assert.deepEqual(ocV2.mcpServers, {
     state: 'known',
     servers: {
@@ -1151,7 +1225,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
       'other-tool': { type: 'local', command: ['npx', 'other-mcp'] },
     },
   }));
-  const ocV1 = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+  const ocV1 = await inspectExtraMcpClient('opencode', envNoBins, 'linux');
   assert.deepEqual(ocV1.mcpServers, {
     state: 'known',
     servers: {
@@ -1177,7 +1251,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
     'not-an-object',
   ]) {
     writeFileSync(opencodePath, JSON.stringify({ mcp: { servers: { 'straddle-api': badEntry } } }));
-    const inspected = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+    const inspected = await inspectExtraMcpClient('opencode', envNoBins, 'linux');
     assert.equal(inspected.mcpServers.state, 'known', JSON.stringify(badEntry));
     if (inspected.mcpServers.state === 'known') {
       assert.equal(inspected.mcpServers.servers['straddle-api'].state, 'foreign', JSON.stringify(badEntry));
@@ -1196,7 +1270,7 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
     JSON.stringify({ mcp: { servers: {}, 'straddle-api': { type: 'remote', url: API_MCP_URL } } }),
   ]) {
     writeFileSync(opencodePath, raw);
-    const inspected = inspectExtraMcpClient('opencode', envNoBins, 'linux');
+    const inspected = await inspectExtraMcpClient('opencode', envNoBins, 'linux');
     assert.equal(inspected.mcpServers.state, 'unverified', raw);
     assert.match(inspected.apiMcp, /^unverified \(/);
   }
@@ -1207,12 +1281,12 @@ test('inspectMcpClient detects versions, owned/mixed/foreign entries, OpenCode V
   const linkPath = join(dir, 'link-dir', 'User', 'mcp.json');
   mkdirSync(dirname(linkPath), { recursive: true });
   symlinkSync(realTarget, linkPath);
-  const linkState = inspectExtraMcpClient('vscode', { ...envNoBins, VSCODE_USER_DATA_DIR: join(dir, 'link-dir') }, 'linux');
+  const linkState = await inspectExtraMcpClient('vscode', { ...envNoBins, VSCODE_USER_DATA_DIR: join(dir, 'link-dir') }, 'linux');
   assert.equal(linkState.mcpServers.state, 'unverified');
   assert.match(linkState.apiMcp, /symlink/);
 });
 
-test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect foreign entries, and never write raw API keys for vscode, copilot, and opencode', () => {
+test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect foreign entries, and never write raw API keys for vscode, copilot, and opencode', async () => {
   const secret = 'sk_sandbox_secret_must_not_leak';
   const siblingSecret = 'other_provider_token_must_not_appear_in_preview';
 
@@ -1257,7 +1331,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     const configPath = mcpConfigPath(tc.client, env, 'linux');
 
     // Dry-run on missing file never creates directories or files.
-    const createPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const createPlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(createPlan.kind, 'file', tc.client);
     assert.equal(existsSync(configPath), false, `${tc.client} dry-run must not write`);
     assert.equal(existsSync(dirname(configPath)), false, `${tc.client} dry-run must not mkdir`);
@@ -1285,7 +1359,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     });
 
     // Idempotent: re-running returns nothing.
-    const idempotent = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const idempotent = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(idempotent.kind, 'nothing', tc.client);
 
     // Merge preserves sibling servers, top-level keys, and existing file mode without echoing sibling secrets in preview.
@@ -1294,7 +1368,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     writeFileSync(configPath, `${JSON.stringify(existingDoc, null, 2)}\n`);
     if (process.platform !== 'win32') chmodSync(configPath, 0o640);
     const beforeMerge = readFileSync(configPath, 'utf8');
-    const mergePlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const mergePlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(readFileSync(configPath, 'utf8'), beforeMerge, `${tc.client} dry-run must not mutate existing file`);
     assert.equal(mergePlan.kind, 'file', tc.client);
     if (mergePlan.kind !== 'file') continue;
@@ -1319,7 +1393,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     // Mixed foreign + missing: adds only missing entry, preserves foreign entry untouched, and explains in note.
     const foreignApi = { type: 'http', url: 'https://custom-proxy.example/mcp' };
     writeFileSync(configPath, JSON.stringify(tc.buildDoc({ other: siblingServer, 'straddle-api': foreignApi })));
-    const mixedPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const mixedPlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(mixedPlan.kind, 'file', tc.client);
     if (mixedPlan.kind !== 'file') continue;
     assert.deepEqual(mixedPlan.actions, ['Add straddle-docs']);
@@ -1333,7 +1407,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
     });
 
     // Re-running after straddle-docs is added leaves foreign straddle-api untouched and returns manual.
-    const foreignOnlyPlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const foreignOnlyPlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(foreignOnlyPlan.kind, 'manual', tc.client);
     if (foreignOnlyPlan.kind === 'manual') {
       assert.match(foreignOnlyPlan.steps.join('\n'), /straddle-api points to https:\/\/custom-proxy\.example\/mcp/);
@@ -1345,7 +1419,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
       'straddle-api': tc.legacyApi,
       'straddle-docs': tc.expectedDocs,
     })));
-    const updatePlan = mcpAddPlan(inspectExtraMcpClient(tc.client, env, 'linux'));
+    const updatePlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
     assert.equal(updatePlan.kind, 'file', tc.client);
     if (updatePlan.kind !== 'file') continue;
     assert.deepEqual(updatePlan.actions, ['Update straddle-api']);
@@ -1360,7 +1434,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
   const ocEnv: NodeJS.ProcessEnv = { HOME: ocDir, OPENCODE_CONFIG: ocPath, PATH: '', STRADDLE_API_KEY: secret };
   const otherLocal = { type: 'local', command: ['npx', 'other-mcp'] };
   writeFileSync(ocPath, JSON.stringify({ theme: 'light', mcp: { 'other-tool': otherLocal } }));
-  const ocV1Add = mcpAddPlan(inspectExtraMcpClient('opencode', ocEnv, 'linux'));
+  const ocV1Add = mcpAddPlan(await inspectExtraMcpClient('opencode', ocEnv, 'linux'));
   assert.equal(ocV1Add.kind, 'file');
   if (ocV1Add.kind === 'file') {
     assert.deepEqual(applyFilePlan(ocV1Add), { ok: true });
@@ -1374,7 +1448,7 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
   }
 });
 
-test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated servers and top-level keys, support OpenCode V1/V2, and fail closed on corrupt/JSONC/symlinks', () => {
+test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated servers and top-level keys, support OpenCode V1/V2, and fail closed on corrupt/JSONC/symlinks', async () => {
   const dir = tempDir('mcp-remove-extra');
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
@@ -1386,7 +1460,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
 
   // Missing config files return nothing.
   for (const client of MCP_ONLY_CLIENT_NAMES) {
-    assert.equal(mcpRemovePlan(inspectExtraMcpClient(client, env, 'linux')).kind, 'nothing', client);
+    assert.equal(mcpRemovePlan(await inspectExtraMcpClient(client, env, 'linux')).kind, 'nothing', client);
   }
 
   // VS Code: owned removal preserves sibling servers and unrelated top-level keys; dry-run does not touch disk.
@@ -1401,7 +1475,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
     },
   }, null, 2);
   writeFileSync(vscodePath, vscodeOriginal);
-  const vscodeRemove = mcpRemovePlan(inspectExtraMcpClient('vscode', env, 'linux'));
+  const vscodeRemove = mcpRemovePlan(await inspectExtraMcpClient('vscode', env, 'linux'));
   assert.equal(readFileSync(vscodePath, 'utf8'), vscodeOriginal);
   assert.equal(vscodeRemove.kind, 'file');
   if (vscodeRemove.kind === 'file') {
@@ -1411,7 +1485,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
       inputs: [{ id: 'k', type: 'promptString' }],
       servers: { github: { type: 'http', url: 'https://api.githubcopilot.com/mcp/' } },
     });
-    assert.equal(mcpRemovePlan(inspectExtraMcpClient('vscode', env, 'linux')).kind, 'nothing');
+    assert.equal(mcpRemovePlan(await inspectExtraMcpClient('vscode', env, 'linux')).kind, 'nothing');
   }
 
   // Copilot: mixed owned + foreign removes only owned and leaves foreign + unrelated untouched.
@@ -1425,7 +1499,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
       linear: { type: 'http', url: 'https://mcp.linear.app/mcp' },
     },
   }));
-  const copilotMixed = mcpRemovePlan(inspectExtraMcpClient('copilot', env, 'linux'));
+  const copilotMixed = mcpRemovePlan(await inspectExtraMcpClient('copilot', env, 'linux'));
   assert.equal(copilotMixed.kind, 'file');
   if (copilotMixed.kind === 'file') {
     assert.deepEqual(copilotMixed.actions, ['Remove straddle-docs']);
@@ -1452,7 +1526,7 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
       other: { type: 'local', command: ['npx', 'other'] },
     },
   }));
-  const ocV1Mixed = mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux'));
+  const ocV1Mixed = mcpRemovePlan(await inspectExtraMcpClient('opencode', env, 'linux'));
   assert.equal(ocV1Mixed.kind, 'file');
   if (ocV1Mixed.kind === 'file') {
     assert.deepEqual(ocV1Mixed.actions, ['Remove straddle-docs']);
@@ -1467,13 +1541,13 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
     });
   }
   // Now only the foreign local entry remains -> manual.
-  assert.equal(mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual');
+  assert.equal(mcpRemovePlan(await inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual');
 
   // Corrupt JSON, JSONC comments, and non-object roots fail closed to manual on both add and remove without altering the file.
   for (const raw of ['{corrupt', '{\n  // keep comment\n  "mcp": { "servers": {} }\n}\n', '[]', 'null', '"str"']) {
     writeFileSync(opencodePath, raw);
-    assert.equal(mcpAddPlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
-    assert.equal(mcpRemovePlan(inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
+    assert.equal(mcpAddPlan(await inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
+    assert.equal(mcpRemovePlan(await inspectExtraMcpClient('opencode', env, 'linux')).kind, 'manual', raw);
     assert.equal(readFileSync(opencodePath, 'utf8'), raw);
   }
 
@@ -1486,8 +1560,8 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
   mkdirSync(dirname(linkPath), { recursive: true });
   symlinkSync(realTarget, linkPath);
   const symEnv: NodeJS.ProcessEnv = { ...env, VSCODE_USER_DATA_DIR: linkRoot };
-  assert.equal(mcpAddPlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
-  assert.equal(mcpRemovePlan(inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
+  assert.equal(mcpAddPlan(await inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
+  assert.equal(mcpRemovePlan(await inspectExtraMcpClient('vscode', symEnv, 'linux')).kind, 'manual');
   const liveSymApply = applyFilePlan({ kind: 'file', original: null, path: linkPath, actions: [], preview: '', content: '{}\n', note: '' });
   assert.equal(liveSymApply.ok, false);
   if (!liveSymApply.ok) assert.match(liveSymApply.reason, /symlink/);
@@ -1509,23 +1583,23 @@ test('mcpRemovePlan and applyFilePlan verify ownership, preserve unrelated serve
   if (!dirApply.ok) assert.match(dirApply.reason, /not a regular file/);
 });
 
-test('OpenCode preserves timeouts without selecting the legacy layout, and refuses stale previews', () => {
+test('OpenCode preserves timeouts without selecting the legacy layout, and refuses stale previews', async () => {
   const path = join(tempDir('opencode-preview'), 'config.json');
   const inspect = () => inspectExtraMcpClient('opencode', { OPENCODE_CONFIG: path, PATH: '' });
   const timeout = { startup: 4000 };
   const original = JSON.stringify({ mcp: { timeout } });
-  const create = mcpAddPlan(inspect());
+  const create = mcpAddPlan(await inspect());
   assert.equal(create.kind, 'file');
   writeFileSync(path, original);
   assert.equal(applyFilePlan(create).ok, false);
   assert.equal(readFileSync(path, 'utf8'), original);
-  const add = mcpAddPlan(inspect());
+  const add = mcpAddPlan(await inspect());
   assert.equal(add.kind, 'file');
   assert.deepEqual(applyFilePlan(add), { ok: true });
   const { mcp } = JSON.parse(readFileSync(path, 'utf8'));
   assert.deepEqual(mcp.timeout, timeout);
   assert.equal(mcp.servers['straddle-api'].url, API_MCP_URL);
-  const remove = mcpRemovePlan(inspect());
+  const remove = mcpRemovePlan(await inspect());
   assert.equal(remove.kind, 'file');
   const edited = JSON.stringify({ mcp, model: 'custom' });
   writeFileSync(path, edited);
@@ -1533,11 +1607,11 @@ test('OpenCode preserves timeouts without selecting the legacy layout, and refus
   assert.equal(readFileSync(path, 'utf8'), edited);
 });
 
-test('foreign URL credentials stay out of status and plan messages', () => {
+test('foreign URL credentials stay out of status and plan messages', async () => {
   const path = join(tempDir('opencode-status'), 'config.json');
   const url = 'https://user:private-password@other.example/mcp?token=private-token';
   writeFileSync(path, JSON.stringify({ mcp: { servers: { 'straddle-api': { type: 'remote', url } } } }));
-  const state = inspectExtraMcpClient('opencode', { OPENCODE_CONFIG: path, PATH: '' });
+  const state = await inspectExtraMcpClient('opencode', { OPENCODE_CONFIG: path, PATH: '' });
   assert.doesNotMatch(JSON.stringify(state), /private-/);
   const add = mcpAddPlan(state);
   assert.equal(add.kind, 'file');

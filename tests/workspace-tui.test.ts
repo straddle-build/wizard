@@ -481,3 +481,36 @@ test('View full report lays out Markdown tables at panel width across wide and n
   app!.press('enter');
   await done;
 });
+
+test('rich Home preserves multilingual UTF-8 paste split at 1-byte and 7-byte boundaries without auto-submitting', rich, async t => {
+  const question = 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?';
+  const payload = Buffer.concat([Buffer.from('\x1b[200~'), Buffer.from(question, 'utf8'), Buffer.from('\x1b[201~')]);
+  for (const chunkSize of [7, 1]) {
+    const { input, actions, resize, screen } = await homeTerminal(t);
+    resize(100, 24);
+    for (let i = 0; i < payload.length; i += chunkSize) {
+      input.write(payload.subarray(i, i + chunkSize));
+    }
+    assert.deepEqual(actions, [], `chunkSize=${chunkSize} auto-submitted`);
+    assert.doesNotMatch(screen(), /\ufffd|200~|201~/);
+    input.write(Buffer.from('\r'));
+    assert.deepEqual(actions, [{ kind: 'input', value: question }]);
+  }
+});
+
+test('rich Home preserves a multilingual draft across shrink-below-minimum resizes, freezes blind input, and resumes editing on restore', rich, async t => {
+  const { input, actions, resize, screen } = await homeTerminal(t);
+  resize(80, 24);
+  input.write(Buffer.from('How do I reconcile €50 Cafe\u0301 ', 'utf8'));
+  for (const [cols, rows, blind] of [[30, 8, 'naïve '], [20, 6, '支払 '], [35, 10, '\r']] as const) {
+    resize(cols, rows);
+    assert.match(screen(), /Resize to 40×12/);
+    input.write(Buffer.from(blind, 'utf8'));
+    assert.deepEqual(actions, []);
+    resize(80, 24);
+    assert.match(screen(), /> How do I reconcile €50 Cafe\u0301|Café/);
+  }
+  input.write(Buffer.from('naïve 支払 платёж?', 'utf8'));
+  input.write(Buffer.from('\r'));
+  assert.deepEqual(actions, [{ kind: 'input', value: 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?' }]);
+});

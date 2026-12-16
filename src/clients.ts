@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
@@ -6,14 +6,12 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
-import { promisify } from 'node:util';
 import stripAnsi from 'strip-ansi';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
-import { acceptsMultilineArgs, prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand } from './exec-path.ts';
+import { acceptsMultilineArgs, prepareCommand, resolveExecutable, runProbe, safeSubprocessEnv, shellCommand, type ProbeResult } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
-import { ASK_SKILL } from './programs.ts';
 
 export type ClientName = 'claude' | 'codex' | 'cursor' | 'opencode' | 'pi' | 'omp' | 'antigravity';
 export const CLIENT_NAMES: readonly ClientName[] = ['claude', 'codex', 'cursor', 'opencode', 'pi', 'omp', 'antigravity'];
@@ -23,8 +21,8 @@ export const CLIENT_LABEL: Record<ClientName, string> = {
   pi: 'Pi', omp: 'OMP', antigravity: 'Google Antigravity CLI',
 };
 
-// Ask and payment review need process-only restrictions on tools and MCP servers.
-export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
+// Headless Ask needs enforceable no-shell/no-file/Docs-MCP-only controls; payment review needs read-only isolation.
+export const HEADLESS_ASK_CLIENTS = ['claude'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
 export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
 export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
@@ -110,6 +108,7 @@ const SKILLS_REPOSITORY_URL = 'https://github.com/straddle-build/skills';
 export const PORTABLE_SKILLS_URL = `${SKILLS_REPOSITORY_URL}#install-portable-skills`;
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$/;
 const NATIVE_TIMEOUT_MS = 60_000;
+const INSPECT_TIMEOUT_MS = 5_000;
 
 export const EVENT_SURFACE: Record<ClientName, 'observed' | 'unsupported'> = {
   claude: 'observed', codex: 'observed', cursor: 'unsupported', opencode: 'unsupported',
@@ -162,9 +161,11 @@ export function displayCommand(command: Command, platform: NodeJS.Platform = pro
 }
 
 // `stdout` is what callers parse; `out` adds stderr, which clients use for warnings, and is only for showing or matching messages.
-function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn = false): { status: number | null; stdout: string; out: string } {
-  const safe = safeSubprocessEnv(env);
-  const resolved = resolveExecutable(bin, safe);
+function native(bin: string, args: string[], env: NodeJS.ProcessEnv, opts: { showSignIn?: boolean; cwd?: string } = {}): { status: number | null; stdout: string; out: string } {
+  const { showSignIn, cwd } = opts;
+  const safe = safeSubprocessEnv(env, { cwd });
+  if (cwd) delete safe.PWD;
+  const resolved = resolveExecutable(bin, safe, { cwd });
   if (!resolved) return { status: null, stdout: '', out: `spawnSync ${bin} ENOENT` };
   let command;
   try {
@@ -173,7 +174,7 @@ function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn 
     return { status: null, stdout: '', out: error instanceof Error ? error.message : String(error) };
   }
   const r = spawnSync(command.bin, command.args, {
-    ...command.options, encoding: 'utf8', timeout: showSignIn ? 10 * 60_000 : NATIVE_TIMEOUT_MS,
+    ...command.options, cwd, encoding: 'utf8', timeout: showSignIn ? 10 * 60_000 : NATIVE_TIMEOUT_MS,
     stdio: showSignIn ? ['ignore', 'inherit', 'inherit'] : ['ignore', 'pipe', 'pipe'],
   });
   if (r.error) return { status: null, stdout: '', out: r.error.message };
@@ -183,7 +184,7 @@ function native(bin: string, args: string[], env: NodeJS.ProcessEnv, showSignIn 
 export function runCommands(commands: readonly Command[], env: NodeJS.ProcessEnv): CommandResult[] {
   const results: CommandResult[] = [];
   for (const command of commands) {
-    const r = native(command.bin, command.args, command.env ? { ...env, ...command.env } : env, command.showSignIn);
+    const r = native(command.bin, command.args, command.env ? { ...env, ...command.env } : env, { showSignIn: command.showSignIn });
     const outcome = command.already?.test(r.out) ? 'already' : r.status === 0 ? 'ok' : 'failed';
     results.push({ command, outcome, output: outcome === 'failed' ? redact(r.out) : r.out });
     if (outcome === 'failed') break;
@@ -219,6 +220,7 @@ const STRADDLE_MCP_NAMES: readonly StraddleMcpName[] = ['straddle-api', 'straddl
 export type ClientState = {
   label: string;
   version: string | null;
+  timedOut?: true;
   loggedIn: boolean | null;
   plugin: PluginState;
   marketplacePath: string | null;
@@ -231,6 +233,7 @@ export interface ExtraMcpClientState<Name extends FileMcpClientName = McpOnlyCli
   name: Name;
   label: string;
   version: string | null;
+  timedOut?: true;
   configPath: string;
   mcpServers: McpServersState;
   apiMcp: string;
@@ -488,8 +491,7 @@ function inspectCodexMcpServers(listed: unknown): McpServersState {
 }
 
 // Where Claude Code keeps the "straddle" marketplace: the directory it was added from, or its own copy of a Git source.
-function claudeMarketplace(env: NodeJS.ProcessEnv): MarketplaceState {
-  const res = native('claude', ['plugin', 'marketplace', 'list', '--json'], env);
+function claudeMarketplace(res: ProbeResult): MarketplaceState {
   const markets = res.status === 0 ? parseJson(res.stdout) : undefined;
   if (!Array.isArray(markets)) return { state: 'unverified' };
   const market = markets.find((m) => field(m, 'name') === 'straddle');
@@ -530,16 +532,17 @@ export function clientLogin(client: Exclude<ClientName, 'omp'>, status: number |
   return typeof loggedIn === 'boolean' ? loggedIn : null;
 }
 
-function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const auth = native('claude', LOGIN_ARGS.claude, env);
-  const pluginList = native('claude', ['plugin', 'list', '--json'], env);
+async function inspectClaude(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null, probe: ClientProbe): Promise<ClientState> {
+  const [auth, pluginList, marketList] = await Promise.all([
+    probe(LOGIN_ARGS.claude), probe(['plugin', 'list', '--json']), probe(['plugin', 'marketplace', 'list', '--json']),
+  ]);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
   const entry = Array.isArray(listed) ? listed.find((p) => field(p, 'id') === PLUGIN_ID) : undefined;
-  const marketplace = claudeMarketplace(env);
+  const marketplace = claudeMarketplace(marketList);
   const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
   // Claude Code loads a directory marketplace's plugin in place, and reports its cached copy as installPath.
   const installPath = text(field(entry, 'installPath')) ?? null;
-  const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, installPath], bundle);
+  const plugin = pluginState(Array.isArray(listed), entry, [marketplacePath, installPath], marketplace.state === 'unverified' ? null : bundle);
   const prefix = wizardCommandPrefix({ env });
   return {
     name: 'claude',
@@ -568,11 +571,12 @@ function codexPlugin(listed: unknown, env: NodeJS.ProcessEnv, bundle: Bundle | n
   return pluginState(Array.isArray(installed), entry, [cached], bundle);
 }
 
-function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null): ClientState {
-  const login = native('codex', LOGIN_ARGS.codex, env);
-  const pluginList = native('codex', ['plugin', 'list', '--json'], env);
+async function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | null, probe: ClientProbe): Promise<ClientState> {
+  const [login, pluginList, marketList, mcpList] = await Promise.all([
+    probe(LOGIN_ARGS.codex), probe(['plugin', 'list', '--json']),
+    probe(['plugin', 'marketplace', 'list', '--json']), probe(['mcp', 'list', '--json']),
+  ]);
   const listed = pluginList.status === 0 ? parseJson(pluginList.stdout) : undefined;
-  const marketList = native('codex', ['plugin', 'marketplace', 'list', '--json'], env);
   const markets = marketList.status === 0 ? field(parseJson(marketList.stdout), 'marketplaces') : undefined;
   const market = Array.isArray(markets) ? markets.find((m) => field(m, 'name') === 'straddle') : undefined;
   const marketplace: MarketplaceState = !Array.isArray(markets)
@@ -581,7 +585,6 @@ function inspectCodex(env: NodeJS.ProcessEnv, version: string, bundle: Bundle | 
       ? { state: 'present', path: text(field(market, 'root')) ?? null }
       : { state: 'missing' };
   const marketplacePath = marketplace.state === 'present' ? marketplace.path : null;
-  const mcpList = native('codex', ['mcp', 'list', '--json'], env);
   const servers = mcpList.status === 0 ? parseJson(mcpList.stdout) : undefined;
   const api = Array.isArray(servers) ? servers.find((s) => field(s, 'name') === 'straddle-api') : undefined;
   const mcpServers = inspectCodexMcpServers(servers);
@@ -610,6 +613,7 @@ export const isStraddleServer = (name: string, server: 'straddle-api' | 'straddl
 // It reads user-level files only; a project's .cursor/mcp.json isn't read.
 function parseCursorJson(parsed: unknown): boolean | null {
   if (!parsed || typeof parsed !== 'object') return null;
+  if (/unable to fetch user details/i.test(text(field(parsed, 'message')) ?? '')) return null;
   const isAuth = field(parsed, 'isAuthenticated');
   if (typeof isAuth === 'boolean') return isAuth;
   const status = text(field(parsed, 'status'));
@@ -626,19 +630,19 @@ function parseCursorLogin(stdout: string): boolean | null {
   return null;
 }
 
-function cursorLoggedIn(env: NodeJS.ProcessEnv): boolean | null {
-  const structured = native('cursor-agent', LOGIN_ARGS.cursor, env);
+async function cursorLoggedIn(probe: ClientProbe): Promise<boolean | null> {
+  const structured = await probe(LOGIN_ARGS.cursor);
   if (structured.status === null) return null;
   if (structured.status === 0) return parseCursorLogin(structured.stdout);
-  const fromJson = parseCursorJson(parseJson(structured.stdout));
-  if (fromJson !== null) return fromJson;
-  const plain = native('cursor-agent', ['status'], env);
-  if (plain.status === null) return null;
-  return parseCursorLogin(plain.stdout);
+  const parsed = parseJson(structured.stdout);
+  if (parsed && typeof parsed === 'object') return parseCursorJson(parsed) === false ? false : null;
+  if (!/(?:unknown|unrecognized|unsupported|invalid) (?:option|flag|argument)[^\n]*--format/i.test(structured.stderr + '\n' + structured.stdout)) return null;
+  const plain = await probe(['status']);
+  return plain.status === 0 ? parseCursorLogin(plain.stdout) : null;
 }
 
-function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: Bundle | null): ClientState {
-  const loggedIn = version === null ? null : cursorLoggedIn(env);
+async function inspectCursor(env: NodeJS.ProcessEnv, version: string | null, bundle: Bundle | null, probe: ClientProbe): Promise<ClientState> {
+  const loggedIn = version === null ? null : await cursorLoggedIn(probe);
   const home = join(env.HOME || homedir(), '.cursor');
   const manifest = (dir: string) => readMcpJson(join(dir, '.cursor-plugin', 'plugin.json'));
   const servers: Record<StraddleMcpName, McpServerOwnership> = {
@@ -699,9 +703,27 @@ function versionFrom(stdout: string): string | null {
   return null;
 }
 
-function probeVersion(bin: string, env: NodeJS.ProcessEnv): string | null {
-  const probe = native(bin, ['--version'], env);
-  return probe.status === 0 ? versionFrom(probe.stdout) : null;
+type ClientProbe = (args: string[]) => Promise<ProbeResult>;
+
+type InspectionOptions = { diagnostic?: boolean; signal?: AbortSignal };
+
+function clientProbe(name: string, env: NodeJS.ProcessEnv, options: InspectionOptions) {
+  const safe = safeSubprocessEnv(env);
+  const bin = resolveExecutable(name, safe);
+  const timeout = options.diagnostic ? INSPECT_TIMEOUT_MS : NATIVE_TIMEOUT_MS;
+  const probe = async (args: string[]): Promise<ProbeResult> => {
+    if (!bin) return { status: null, stdout: '', stderr: '', timedOut: false };
+    const result = await runProbe(bin, args, safe, timeout, undefined, process.platform, options.signal);
+    if (result.timedOut) probe.timedOut = true;
+    return result;
+  };
+  probe.timedOut = false;
+  return probe;
+}
+
+async function probeVersion(probe: ClientProbe): Promise<string | null> {
+  const result = await probe(['--version']);
+  return result.status === 0 ? versionFrom(result.stdout) : null;
 }
 
 function listedPlugin(listed: unknown, bundle: Bundle | null): PluginState {
@@ -714,8 +736,8 @@ function listedPlugin(listed: unknown, bundle: Bundle | null): PluginState {
     enabled === true && path && field(entry, 'version') === bundle?.pluginVersion ? bundle : null);
 }
 
-function antigravityMcp(env: NodeJS.ProcessEnv): McpServersState {
-  const list = native('agy', ['mcp', 'list'], env);
+async function antigravityMcp(probe: ClientProbe): Promise<McpServersState> {
+  const list = await probe(['mcp', 'list']);
   if (list.status !== 0) return { state: 'unverified', reason: '`agy mcp list` failed' };
   const servers: Record<StraddleMcpName, McpServerOwnership> = {
     'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' },
@@ -731,10 +753,21 @@ function antigravityMcp(env: NodeJS.ProcessEnv): McpServersState {
 }
 
 // `bundle`: the bundle the Wizard is using, which an installed plugin must match to count as verified.
-export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null = null, platform: NodeJS.Platform = process.platform): ClientState {
+export async function inspectClient(
+  name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null = null,
+  platform: NodeJS.Platform = process.platform, options: InspectionOptions = {},
+): Promise<ClientState> {
+  const probe = clientProbe(BINARY[name], env, options);
+  const state = await inspectAgent(name, env, bundle, platform, probe);
+  if (probe.timedOut) state.timedOut = true;
+  return state;
+}
+
+async function inspectAgent(name: ClientName, env: NodeJS.ProcessEnv, bundle: Bundle | null, platform: NodeJS.Platform, probe: ClientProbe): Promise<ClientState> {
+  const version = await probeVersion(probe);
   if (name === 'opencode') {
-    const state = inspectExtraMcpClient('opencode', env, platform);
-    const models = state.version ? native('opencode', LOGIN_ARGS.opencode, env) : null;
+    const state = fileMcpState('opencode', env, platform, version);
+    const models = version ? await probe(LOGIN_ARGS.opencode) : null;
     return {
       ...state,
       loggedIn: models ? clientLogin(name, models.status, models.stdout) : null,
@@ -742,8 +775,7 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
       marketplace: { state: 'missing' }, marketplacePath: null,
     };
   }
-  const version = probeVersion(BINARY[name], env);
-  if (name === 'cursor') return inspectCursor(env, version, bundle);
+  if (name === 'cursor') return inspectCursor(env, version, bundle, probe);
   if (version === null) {
     return {
       name,
@@ -757,13 +789,16 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
       apiMcp: 'unverified',
     };
   }
-  if (name === 'claude') return inspectClaude(env, version, bundle);
-  if (name === 'codex') return inspectCodex(env, version, bundle);
-  const login = name === 'omp' ? null : native(BINARY[name], LOGIN_ARGS[name], env);
-  const list = name === 'pi' ? null : native(BINARY[name], ['plugin', 'list', '--json'], env);
+  if (name === 'claude') return inspectClaude(env, version, bundle, probe);
+  if (name === 'codex') return inspectCodex(env, version, bundle, probe);
+  const [login, list, agyMcp] = await Promise.all([
+    name === 'omp' ? null : probe(LOGIN_ARGS[name]),
+    name === 'pi' ? null : probe(['plugin', 'list', '--json']),
+    name === 'antigravity' ? antigravityMcp(probe) : null,
+  ]);
   const plugin = listedPlugin(list?.status === 0 ? parseJson(list.stdout) : undefined, bundle);
-  const mcpServers: McpServersState = name === 'antigravity' ? antigravityMcp(env)
-    : { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } };
+  const mcpServers: McpServersState = agyMcp
+    ?? { state: 'known', servers: { 'straddle-api': { state: 'missing' }, 'straddle-docs': { state: 'missing' } } };
   return {
     name, label: CLIENT_LABEL[name], version,
     loggedIn: name !== 'omp' && login ? clientLogin(name, login.status, login.stdout) : null,
@@ -774,12 +809,21 @@ export function inspectClient(name: ClientName, env: NodeJS.ProcessEnv, bundle: 
   };
 }
 
-export function inspectExtraMcpClient<Name extends FileMcpClientName>(
+export async function inspectExtraMcpClient<Name extends FileMcpClientName>(
   name: Name,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
+  options: InspectionOptions = {},
+): Promise<ExtraMcpClientState<Name>> {
+  const probe = clientProbe(MCP_BINARY[name], env, options);
+  const state = fileMcpState(name, env, platform, await probeVersion(probe));
+  if (probe.timedOut) state.timedOut = true;
+  return state;
+}
+
+function fileMcpState<Name extends FileMcpClientName>(
+  name: Name, env: NodeJS.ProcessEnv, platform: NodeJS.Platform, version: string | null,
 ): ExtraMcpClientState<Name> {
-  const version = probeVersion(MCP_BINARY[name], env);
   const configPath = mcpConfigPath(name, env, platform);
   const read = readMcpConfigFile(name, configPath);
   const mcpServers: McpServersState = read.kind === 'missing'
@@ -798,15 +842,15 @@ export function inspectExtraMcpClient<Name extends FileMcpClientName>(
   };
 }
 
-export function inspectMcpClient(name: ClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null): ClientState;
-export function inspectMcpClient(name: McpOnlyClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): ExtraMcpClientState;
-export function inspectMcpClient(name: McpClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): McpClientState;
+export function inspectMcpClient(name: ClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null): Promise<ClientState>;
+export function inspectMcpClient(name: McpOnlyClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): Promise<ExtraMcpClientState>;
+export function inspectMcpClient(name: McpClientName, env: NodeJS.ProcessEnv, bundle?: Bundle | null, platform?: NodeJS.Platform): Promise<McpClientState>;
 export function inspectMcpClient(
   name: McpClientName,
   env: NodeJS.ProcessEnv,
   bundle: Bundle | null = null,
   platform: NodeJS.Platform = process.platform,
-): McpClientState {
+): Promise<McpClientState> {
   if (isMcpOnlyClientName(name)) return inspectExtraMcpClient(name, env, platform);
   return inspectClient(name, env, bundle, platform);
 }
@@ -876,6 +920,9 @@ export function updatePlan(state: ClientState, bundle: Bundle, env?: NodeJS.Proc
   const install = installPlan(state, bundle, env);
   if (install.kind !== 'commands' || state.name === 'antigravity') return install;
   if (state.name === 'codex') return { ...install, note: `Adding the plugin again copies the verified ${bundle.path} into Codex's plugin cache. ${install.note}` };
+  if (state.marketplace.state === 'unverified' || (state.marketplace.state === 'present' && !state.marketplacePath)) {
+    return { kind: 'manual', steps: ['Wizard couldn’t verify the Claude Code marketplace. The installed plugin is unchanged. Check `claude plugin marketplace list --json` before updating.'] };
+  }
   return {
     kind: 'commands',
     commands: [{ bin: 'claude', args: ['plugin', 'uninstall', PLUGIN_ID], already: /not_installed|not found in installed plugins/ }, ...install.commands],
@@ -1421,35 +1468,58 @@ export function launchCommand(req: LaunchRequest): Command {
   return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
 }
 
-export function listOpenCodeSessions(env: NodeJS.ProcessEnv, repo: string): Map<string, number> {
-  const sessions = new Map<string, number>();
-  const list = native('opencode', ['session', 'list', '--format', 'json', '-n', '50'], safeSubprocessEnv(env, { cwd: repo }));
-  if (list.status !== 0) return Object.assign(sessions, { unavailable: true });
-  const start = list.stdout.search(/^\s*\[\s*(?:\{|\])/m);
-  const entries = start < 0 ? undefined : parseJson(list.stdout.slice(start));
-  if (!Array.isArray(entries)) return Object.assign(sessions, { unavailable: true });
+const OPENCODE_PREAMBLE_LINE = /^\[opencode-exe-dev\]\s+(?:configured|local)$/;
+
+export type OpenCodeSessionSnapshot =
+  | { available: true; ids: ReadonlySet<string> }
+  | { available: false };
+
+function parseOpenCodeSessions(stdout: string, repo: string): OpenCodeSessionSnapshot {
+  const clean = stripAnsi(stdout).trim();
+  if (!clean) return { available: true, ids: new Set() };
+  const start = clean.search(/^\s*\[\s*(?:\{|\])/m);
+  if (start < 0) {
+    const lines = clean.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return lines.every((line) => OPENCODE_PREAMBLE_LINE.test(line))
+      ? { available: true, ids: new Set() }
+      : { available: false };
+  }
+  const entries = parseJson(clean.slice(start));
+  if (!Array.isArray(entries)) return { available: false };
+  const ids = new Set<string>();
   for (const entry of entries) {
     const id = text(field(entry, 'id'));
     const dir = text(field(entry, 'directory'));
     if (!id || !SESSION_ID.test(id) || !dir || !samePath(dir, repo)) continue;
-    const created = field(entry, 'created') ?? field(field(entry, 'time'), 'created') ?? field(entry, 'updated');
-    sessions.set(id, typeof created === 'number' ? created : 0);
+    ids.add(id);
   }
-  return sessions;
+  return { available: true, ids };
 }
 
-export function findOpenCodeSession(env: NodeJS.ProcessEnv, repo: string, resumed: string | null, before: ReadonlyMap<string, number>): string | null {
-  if (resumed && SESSION_ID.test(resumed)) return resumed;
-  if ('unavailable' in before) return null;
-  let first: string | null = null;
-  let earliest = Infinity;
-  for (const [id, created] of listOpenCodeSessions(env, repo)) {
-    if (!before.has(id) && created < earliest) {
-      first = id;
-      earliest = created;
-    }
+export function listOpenCodeSessions(env: NodeJS.ProcessEnv, repo: string): OpenCodeSessionSnapshot {
+  const dir = resolve(repo);
+  const list = native('opencode', ['session', 'list', '--format', 'json', '-n', '50'], env, { cwd: dir });
+  if (list.status !== 0) return { available: false };
+  return parseOpenCodeSessions(list.stdout, dir);
+}
+
+export function findOpenCodeSession(
+  env: NodeJS.ProcessEnv,
+  repo: string,
+  resumed: string | null,
+  before: OpenCodeSessionSnapshot,
+): string | null {
+  if (resumed !== null) return SESSION_ID.test(resumed) ? resumed : null;
+  if (!before.available) return null;
+  const after = listOpenCodeSessions(env, repo);
+  if (!after.available) return null;
+  let fresh: string | null = null;
+  for (const id of after.ids) {
+    if (before.ids.has(id)) continue;
+    if (fresh) return null;
+    fresh = id;
   }
-  return first;
+  return fresh;
 }
 
 export function listAntigravityConversations(env: NodeJS.ProcessEnv): Set<string> {
@@ -1476,45 +1546,64 @@ export function findAntigravityConversation(env: NodeJS.ProcessEnv, resumed: str
   return fresh;
 }
 
-// Codex merges MCP tables with user settings, including auth headers. Ignore the user config
-// for this invocation only. Codex still uses CODEX_HOME for the developer's login.
-function codexAskMcp(): string[] {
-  return [
-    '--ignore-user-config', '--disable', 'plugins',
-    '-c', `mcp_servers={"straddle-docs"={url="${DOCS_MCP_URL}",enabled=true},"straddle-api"={url="${API_MCP_URL}",enabled=false}}`,
-  ];
+export const ASK_DOCS_TOOL = 'mcp__straddle-docs__search-documentation';
+
+export const CLAUDE_ASK_REQUIRED_FLAGS = [
+  '--no-session-persistence',
+  '--restricted',
+  '--setting-sources',
+  '--strict-mcp-config',
+  '--mcp-config',
+  '--tools',
+  '--disable-slash-commands',
+  '--permission-mode',
+  '--permission-prompts',
+  '--allowedTools',
+  '--settings',
+  '--output-format',
+  '--include-partial-messages',
+] as const;
+
+const CLAUDE_ASK_DENY = [
+  'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
+  'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Skill', 'mcp__straddle-api__*',
+] as const;
+
+export function hasRequiredAskFlags(client: AskClientName, helpText: string): boolean {
+  if (client !== 'claude') return false;
+  const hasFlag = (flag: string) => new RegExp(`(?:^|[\\s,])${flag}(?=$|[\\s,=<>\\[])`, 'm').test(helpText);
+  return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)
+    && /(?:^|[\s,])--append-system-prompt(?:-file|\[-file\])(?=$|[\s,=<>])/m.test(helpText);
 }
 
-export function askCommand(req: { client: AskClientName; question: string; pluginDir: string; workDir: string; configDir: string }): Command {
-  const { client, question, pluginDir, workDir, configDir } = req;
-  const skill = join(pluginDir, 'skills', ASK_SKILL, 'SKILL.md');
-  const prompt = startPrompt(client, ASK_SKILL, [
-    ...(client === 'claude' ? [] : [`Read and follow ${JSON.stringify(skill)}.`]),
-    'Answer once with sources. Use only the skill references and public straddle-docs MCP. Do not access a project or account.',
+export function askCommand(req: { client: AskClientName; question: string; instructions: string; configDir: string }): Command {
+  const { client, question, instructions, configDir } = req;
+  const mcp = join(configDir, 'mcp.json');
+  const settings = join(configDir, 'settings.json');
+  const instructionsFile = join(configDir, 'ask-instructions.md');
+  const allow = [ASK_DOCS_TOOL];
+  writeFileSync(mcp, JSON.stringify({ mcpServers: { 'straddle-docs': { type: 'http', url: DOCS_MCP_URL } } }), { mode: 0o600, flag: 'wx' });
+  writeFileSync(settings, JSON.stringify({
+    disableAllHooks: true,
+    permissions: { allow, deny: [...CLAUDE_ASK_DENY], disableBypassPermissionsMode: 'disable' },
+  }), { mode: 0o600, flag: 'wx' });
+  writeFileSync(instructionsFile, instructions, { mode: 0o600, flag: 'wx' });
+  const prompt = [
+    'Return only Wizard [[verbatim passage]] lines or the listed handoff markers. No prose outside the brackets. Use only the supplied skill instructions, supplied Best Practices excerpts, and public straddle-docs MCP. Do not access a project, local files, or an account.',
     question,
-  ].join('\n'));
-  const bin = BINARY[client];
-  if (client === 'claude') {
-    const mcp = join(configDir, 'mcp.json');
-    const settings = join(configDir, 'settings.json');
-    const allow = ['Read', 'Skill', 'mcp__straddle-docs__*'];
-    const deny = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'mcp__straddle-api__*'];
-    writeFileSync(mcp, JSON.stringify({ mcpServers: { 'straddle-docs': { type: 'http', url: DOCS_MCP_URL } } }), { mode: 0o600, flag: 'wx' });
-    writeFileSync(settings, JSON.stringify({ permissions: { allow, deny, disableBypassPermissionsMode: 'disable' } }), { mode: 0o600, flag: 'wx' });
-    return {
-      bin, args: [
-        '-p', '--no-session-persistence', '--restricted', '--strict-mcp-config', '--mcp-config', mcp,
-        '--tools', 'Read,Skill', '--allowedTools', allow.join(','), '--add-dir', pluginDir, '--settings', settings,
-        '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--plugin-dir', pluginDir, prompt,
-      ]
-    };
-  }
+  ].join('\n');
   return {
-    bin, args: [
-      'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
-      '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '--disable', 'apps', '--disable', 'hooks',
-      ...codexAskMcp(), '-C', workDir, prompt,
-    ]
+    bin: BINARY[client],
+    args: [
+      '-p', '--no-session-persistence', '--restricted', '--setting-sources', '',
+      '--strict-mcp-config', '--mcp-config', mcp,
+      '--tools', '', '--disable-slash-commands',
+      '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
+      '--allowedTools', allow.join(','), '--settings', settings,
+      '--append-system-prompt-file', instructionsFile,
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      prompt,
+    ],
   };
 }
 
@@ -1672,7 +1761,6 @@ export interface PickerDetection {
   antigravityApp: AntigravityAppDetection;
 }
 
-const exec = promisify(execFile);
 const LAUNCH_ACTIONS = 'Launch agent or use existing session';
 
 export async function detectPickerAgents(
@@ -1685,27 +1773,19 @@ export async function detectPickerAgents(
       name, label: CLIENT_LABEL[name], status: 'not-found', version: null, loggedIn: null,
       setupReason: `${BINARY[name]} not found on PATH`, actionsHint: 'Use existing session or see setup',
     };
-    const probe = async (args: string[]) => {
-      try {
-        const command = prepareCommand(bin, args, safe, platform);
-        const { stdout } = await exec(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 5000 });
-        return { status: 0, stdout };
-      } catch (error) {
-        const code = field(error, 'code');
-        return { status: typeof code === 'number' ? code : null, stdout: text(field(error, 'stdout')) ?? '' };
-      }
-    };
-    const [versionResult, auth, list] = await Promise.all([
+    const probe = (args: string[]) => runProbe(bin, args, safe, INSPECT_TIMEOUT_MS, repo, platform);
+    const [versionResult, loggedIn, list] = await Promise.all([
       probe(['--version']),
-      name === 'omp' ? null : probe(LOGIN_ARGS[name]),
+      name === 'omp' ? null : name === 'cursor' ? cursorLoggedIn(probe)
+        : probe(LOGIN_ARGS[name]).then(result => clientLogin(name, result.status, result.stdout)),
       PLUGIN_LOAD_MODE[name] === 'installed' ? probe(['plugin', 'list', '--json']) : null,
     ]);
     const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
-    const loggedIn = name !== 'omp' && auth ? clientLogin(name, auth.status, auth.stdout) : null;
     const launchable = acceptsMultilineArgs(bin, platform);
     let setupReason = !launchable ? `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`
       : !version ? `Check ${BINARY[name]} --version`
-        : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}` : null;
+        : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}`
+          : name === 'cursor' && loggedIn === null ? `Check ${LOGIN_COMMAND[name]}` : null;
     if (!setupReason && list) {
       const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
       const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);

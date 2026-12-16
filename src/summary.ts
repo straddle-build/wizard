@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, lstatSync, openSync, renameSync, rmSy
 import { join, posix } from 'node:path';
 import type { AddCapability } from './add.ts';
 import { EVENT_SURFACE } from './clients.ts';
-import { globPattern, openRegular, readRepoFile, type RepoFile } from './discovery.ts';
+import { globPattern, readRepoFile, type RepoFile } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { redact } from './log.ts';
 import {
@@ -200,14 +200,6 @@ function isPlaceholderValue(value: string): boolean {
     || trimmed.startsWith('open (')
     || /^(?:unresolved|not decided)$/i.test(trimmed)
     || PLACEHOLDER_CELL.test(trimmed);
-}
-
-function readSafeObservedEvents(repo: string): ObservedEvent[] {
-  const path = join(repo, WIZARD_DIR, 'events.jsonl');
-  const reg = openRegular(path);
-  if (!reg) return [];
-  closeSync(reg.fd);
-  return readObservedEvents(path).events;
 }
 
 function inspectPlanApproval(
@@ -763,7 +755,7 @@ function buildPrSummaryWithExcludes(
   const providers = receipt?.context.providers ?? (hasMigrationFile ? ['migration'] : []);
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
-  const events = readSafeObservedEvents(repo);
+  const events = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events;
   const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program, receipt?.context.addCapability);
   if (!observed && receipt?.state === 'completed') {
     for (const item of items) {

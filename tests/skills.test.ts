@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
@@ -434,4 +434,92 @@ test('CLI: validation and launch reuse the exact same resolved bundle for cached
   assert.equal(notices.length, 1, `expected offline notice once, got ${notices.length}`);
   const [offlineLaunch] = claudeLaunches(offlineClaude);
   assert.equal(offlineLaunch![offlineLaunch!.indexOf('--plugin-dir') + 1], expectedPluginDir);
+});
+
+test('CLI: skill list --json honors STRADDLE_WIZARD_OFFLINE across uncached, cached, invalid, and override paths', async (t) => {
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  t.after(() => server.close());
+  const repo = nextRepo();
+
+  const coldCache = tempDir('offline-cold-cache');
+  const cold = await runWizard(['skill', 'list', '--json'], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: coldCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' },
+  });
+  assert.equal(cold.code, 1, cold.stdout + cold.stderr);
+  assert.deepEqual(server.requests, []);
+  assert.doesNotMatch(cold.stderr, /Download the Straddle skills\?/);
+  const coldJson = JSON.parse(cold.stdout) as { ok: boolean; error: string };
+  assert.equal(coldJson.ok, false);
+  assert.match(coldJson.error, /STRADDLE_WIZARD_OFFLINE/);
+  assert.match(coldJson.error, /No Straddle plugin release is on this machine yet/);
+
+  const validCache = tempDir('offline-valid-cache');
+  const seed = await runWizard(['skill', 'list', '--yes'], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: validCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '0' },
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const reqsAfterSeed = server.requests.length;
+
+  const cached = await runWizard(['skill', 'list', '--json'], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: validCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' },
+  });
+  assert.equal(cached.code, 0, cached.stdout + cached.stderr);
+  assert.equal(server.requests.length, reqsAfterSeed);
+  const cachedJson = JSON.parse(cached.stdout) as { bundle: string; path: string; skills: Array<{ name: string; runnable: boolean }> };
+  assert.match(cachedJson.bundle, /plugin release v0\.1\.2/);
+  assert.ok(cachedJson.skills.some((s) => s.name === 'straddle-payment-review' && s.runnable));
+
+  appendFileSync(join(validCache, 'straddle-wizard', 'plugin', 'skills', 'straddle-plan', 'SKILL.md'), '\nlocal tamper\n');
+  const invalidCache = await runWizard(['skill', 'list', '--json'], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: validCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' },
+  });
+  assert.equal(invalidCache.code, 1, invalidCache.stdout + invalidCache.stderr);
+  assert.equal(server.requests.length, reqsAfterSeed);
+  const invalidCacheJson = JSON.parse(invalidCache.stdout) as { ok: boolean; error: string };
+  assert.equal(invalidCacheJson.ok, false);
+  assert.match(invalidCacheJson.error, /STRADDLE_WIZARD_OFFLINE/);
+  assert.match(invalidCacheJson.error, /no longer matches plugin release v0\.1\.2/);
+
+  const overrideValid = await runWizard(['skill', 'list', '--json', '--bundle', SKILLS_SOURCE], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: coldCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' },
+  });
+  assert.equal(overrideValid.code, 0, overrideValid.stdout + overrideValid.stderr);
+  assert.equal(server.requests.length, reqsAfterSeed);
+  const overrideValidJson = JSON.parse(overrideValid.stdout) as { bundle: string; path: string; skills: Array<{ name: string }> };
+  assert.equal(overrideValidJson.path, SKILLS_SOURCE);
+  assert.ok(overrideValidJson.skills.length > 0);
+
+  const emptyDir = tempDir('not-a-bundle');
+  const overrideInvalid = await runWizard(['skill', 'list', '--json', '--bundle', emptyDir], {
+    cwd: repo,
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: coldCache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' },
+  });
+  assert.equal(overrideInvalid.code, 1, overrideInvalid.stdout + overrideInvalid.stderr);
+  assert.equal(server.requests.length, reqsAfterSeed);
+  const overrideInvalidJson = JSON.parse(overrideInvalid.stdout) as { ok: boolean; error: string };
+  assert.equal(overrideInvalidJson.ok, false);
+  assert.match(overrideInvalidJson.error, /not a Straddle skills bundle/);
+});
+
+test('CLI: online skill list --json returns parseable JSON and exit 130 when download prompt cancels on EOF', async (t) => {
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  t.after(() => server.close());
+  const cache = tempDir('eof-cancel-cache');
+
+  const cancelled = await runWizard(['skill', 'list', '--json'], {
+    cwd: nextRepo(),
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '0' },
+  });
+  assert.equal(cancelled.code, 130, cancelled.stdout + cancelled.stderr);
+  assert.match(cancelled.stderr, /Download the Straddle skills\?/);
+  assert.match(cancelled.stderr, /Cancelled\. I didn't download anything\./);
+  assert.deepEqual(server.requests, ['/releases']);
+  const parsed = JSON.parse(cancelled.stdout) as { ok: boolean; error: string };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.error, "Cancelled. I didn't download anything.");
 });

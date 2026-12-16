@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { downloadRelease, listReleases, loadCachedRelease, newerOutsideRange, pickRelease, releaseCommits, releaseNotes, releasesSince, unpackRelease } from '../src/bundle.ts';
+import { downloadRelease, isOffline, listReleases, loadCachedRelease, newerOutsideRange, pickRelease, releaseCommits, releaseNotes, releasesSince, unpackRelease } from '../src/bundle.ts';
 import { pluginZip, releaseServer, runWizard, sha256, storedZip, tempDir, type FixtureRelease } from './helpers.ts';
 
 async function skillList(releases: FixtureRelease[], cache = tempDir('cache')) {
@@ -482,5 +482,30 @@ test('releaseCommits surfaces a concise error when GitHub compare API returns 40
     } finally {
       await fixture.close();
     }
+  }
+});
+
+test('STRADDLE_WIZARD_OFFLINE blocks listReleases, downloadRelease, and releaseCommits before any network request', async () => {
+  for (const value of ['1', 'true', 'YES', ' true ']) assert.equal(isOffline({ STRADDLE_WIZARD_OFFLINE: value }), true);
+  for (const value of ['', '0', 'false', 'no', undefined]) assert.equal(isOffline({ STRADDLE_WIZARD_OFFLINE: value }), false);
+
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  try {
+    const offlineEnv = { XDG_CACHE_HOME: tempDir('offline-cache'), STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '1' };
+    await assert.rejects(() => listReleases(offlineEnv), /STRADDLE_WIZARD_OFFLINE/);
+    await assert.rejects(() => releaseCommits(offlineEnv, 'v0.1.1', 'v0.1.2'), /STRADDLE_WIZARD_OFFLINE/);
+    const downloaded = await downloadRelease({
+      tag: 'v0.1.2',
+      version: '0.1.2',
+      page: `${server.url}/tag/v0.1.2`,
+      archiveUrl: `${server.url.replace('/releases', '')}/v0.1.2/straddle-plugin-0.1.2.zip`,
+      sumsUrl: `${server.url.replace('/releases', '')}/v0.1.2/SHA256SUMS`,
+      notes: '',
+    }, offlineEnv);
+    assert.equal(downloaded.ok, false);
+    if (!downloaded.ok) assert.match(downloaded.reason, /STRADDLE_WIZARD_OFFLINE/);
+    assert.deepEqual(server.requests, []);
+  } finally {
+    await server.close();
   }
 });

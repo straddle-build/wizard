@@ -62,15 +62,25 @@ export class Prompter {
     }
   }
 
-  #nextLine(): Promise<string | null> {
+  #nextLine(signal?: AbortSignal): Promise<string | null> {
+    if (signal?.aborted) return Promise.resolve(null);
     if (!this.#listening) this.#listen();
     const queued = this.#lines.shift();
     if (queued !== undefined) return Promise.resolve(queued);
     if (this.#ended) return Promise.resolve(null);
     const { promise, resolve } = Promise.withResolvers<string | null>();
+    const onAbort = () => {
+      if (this.#waiting === resolve) this.#waiting = null;
+      this.#input.pause();
+      resolve(null);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     this.#waiting = resolve;
     this.#input.resume();
-    return promise.finally(() => this.#input.pause());
+    return promise.finally(() => {
+      signal?.removeEventListener('abort', onAbort);
+      this.#input.pause();
+    });
   }
 
   bold(value: string): string {
@@ -90,6 +100,10 @@ export class Prompter {
 
   get look(): Look | null {
     return this.reportLook;
+  }
+
+  get pipedEof(): boolean {
+    return !this.#input.isTTY && this.#ended && !this.#lines.length;
   }
 
   get isInteractive(): boolean {
@@ -134,11 +148,12 @@ export class Prompter {
     return this.#line(question);
   }
 
-  async #line(question: string, cancelOnInterrupt = false) {
+  async #line(question: string, cancelOnInterrupt = false, signal?: AbortSignal) {
+    if (signal?.aborted) return null;
     question = sanitize(question);
-    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question, cancelOnInterrupt);
+    if (this.#input.isTTY && this.#input.setRawMode) return numberedLine(this.#input, this.#output, question, cancelOnInterrupt, undefined, signal);
     this.#output.write(question);
-    const line = await this.#nextLine();
+    const line = await this.#nextLine(signal);
     if (line === null ? this.#input.isTTY : !this.#input.isTTY) this.#output.write('\n');
     return line?.trim() ?? null;
   }
@@ -196,7 +211,8 @@ export class Prompter {
   }
 
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
-  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T, ask?: () => Promise<void>): Promise<T | null> {
+  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T, ask?: () => Promise<void>, signal?: AbortSignal): Promise<T | null> {
+    if (signal?.aborted) return null;
     const width = Math.max(...options.map((o) => o.label.length));
     const canAsk = this.isInteractive && ask;
     const show = () => {
@@ -206,7 +222,8 @@ export class Prompter {
     };
     show();
     for (; ;) {
-      const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `);
+      const answer = await this.#line(defaultIndex === undefined ? 'Choose: ' : `Choose [${defaultIndex + 1}]: `, false, signal);
+      if (signal?.aborted) return null;
       if (answer === null) return this.#input.isTTY ? null : pipedEofValue ?? null;
       if (answer === '?' && canAsk) {
         await canAsk();

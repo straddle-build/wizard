@@ -10,7 +10,7 @@ import stripAnsi from 'strip-ansi';
 import { runHome } from '../src/home.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { Numbered, type Action, type View } from '../src/workspace-screen.ts';
-import { CLI, ROOT, guard, writeFiles } from './helpers.ts';
+import { ASK_STREAM, CLI, ROOT, guard, writeFiles } from './helpers.ts';
 
 function directory(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'wizard-home-'));
@@ -88,14 +88,15 @@ test('plain and small terminals accept questions and open offline playbooks by n
   }
 });
 
-test('Home streams an answer and lets Esc or Ctrl+C cancel it without exiting', async t => {
+test('Home lets Esc or Ctrl+C cancel verification without showing a partial answer or exiting', async t => {
   const cwd = directory(t);
   const bin = directory(t);
   const bundle = join(bin, 'plugin');
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
   writeFileSync(join(bin, 'claude'), `#!${process.execPath}
 if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
-else { console.log('Partial answer'); setTimeout(() => {}, 5000); }
+else if (process.argv[2] === '--help') console.log('--no-session-persistence --restricted --setting-sources --strict-mcp-config --mcp-config --tools --disable-slash-commands --permission-mode --permission-prompts --allowedTools --settings --output-format --include-partial-messages --append-system-prompt[-file]');
+else { ${ASK_STREAM} guideAnswer('Partial answer from Docs.'); setTimeout(() => {}, 5000); }
 `, { mode: 0o755 });
   let rich = Number.parseInt(process.versions.node) >= 24;
   try { import.meta.resolve('tui'); } catch { rich = false; }
@@ -103,12 +104,12 @@ else { console.log('Partial answer'); setTimeout(() => {}, 5000); }
     const tui = rich && !args.length;
     const output = await interactive(cwd, [...args], [
       [/Ctrl\+K|0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
-      [/Codex[\s\S]*(?:Esc Back|Choose \[1\])/, '\r'],
-      [tui ? /Partial answer/ : /Esc Back/, key],
+      [/Open in your agent[\s\S]*(?:Esc Back|Choose \[1\])/, '\r'],
+      [tui ? /Checking sources/ : /Esc Back/, key],
       [/Ctrl\+K|0 Exit:/, '\x1b'], [/Try "How|0 Exit:/, '\x1b'],
     ], { env: { PATH: bin, STRADDLE_WIZARD_BUNDLE: bundle } });
     if (tui) assert.match(output, /… Ask about public docs/);
-    assert.doesNotMatch(output, /Ask a follow-up|docs\.straddle\.com/);
+    assert.doesNotMatch(output, /Partial answer|Ask a follow-up|docs\.straddle\.com\/webhooks|guides\/overview/);
   }
 });
 
@@ -228,9 +229,9 @@ async function visit(cwd: string, steps: Step[], unanswered = 0, env: NodeJS.Pro
 test('Home asks a sentence as public text, keeps follow-ups in context and does not start a command', async t => {
   const cwd = directory(t);
   const { questions, commands, screens } = await visit(cwd, [
-    { type: 'wizard add webhooks; how do holds work?' }, 'Codex', { type: 'How long?' }, { type: '' }, 'Exit',
+    { type: 'wizard add webhooks; how do holds work?' }, 'Claude Code', { type: 'How long?' }, { type: '' }, 'Exit',
   ]);
-  assert.equal(questions[0], 'codex: wizard add webhooks; how do holds work?');
+  assert.equal(questions[0], 'claude: wizard add webhooks; how do holds work?');
   assert.match(questions[1]!, /how do holds work\?[\s\S]+How long\?/);
   assert.deepEqual(commands, []);
   assert.match(screens[1]!, /Public docs[\s\S]*No project or account access/);
@@ -238,24 +239,38 @@ test('Home asks a sentence as public text, keeps follow-ups in context and does 
   assert.deepEqual(readdirSync(cwd), []);
 });
 
+test('Home offers explicit Open in your agent handoff for Codex and other agents with no automatic send and keeps the draft', async t => {
+  const question = 'How do payment holds work?';
+  const { questions, commands, screens } = await visit(directory(t), [
+    { type: question }, 'Open in your agent', 'Back', view => {
+      assert.equal(view.home?.draft, question);
+      return 'Exit';
+    },
+  ]);
+  assert.deepEqual(questions, []);
+  assert.deepEqual(commands, []);
+  assert.match(screens[2]!, /Open in your agent[\s\S]*Nothing was sent automatically[\s\S]*Use the straddle-ask skill\.[\s\S]*How do payment holds work\?/);
+  assert.match(screens[2]!, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
+});
+
 test('an unanswered question stays in the draft and is not kept as an answer', async t => {
   const question = 'How do holds work?';
   const { questions, screens } = await visit(directory(t), [
-    { type: question }, 'Codex', 'Back', view => {
+    { type: question }, 'Claude Code', 'Back', view => {
       assert.equal(view.home?.draft, question);
       return { type: question };
-    }, 'Codex', { type: '' }, 'Exit',
+    }, 'Claude Code', { type: '' }, 'Exit',
   ], 1);
   assert.match(screens[2]!, /^Ask about public docs\n[\s\S]*No local agent is ready/);
-  assert.deepEqual(questions, [`codex: ${question}`, `codex: ${question}`]);
+  assert.deepEqual(questions, [`claude: ${question}`, `claude: ${question}`]);
 });
 
 test('apparent keys and payment IDs require a new question before choosing an agent', async t => {
   const cwd = directory(t);
   for (const value of ['sk_abc', 'pk_abc', 'rk_abc', 'whsec_abc', 'STRADDLE_API_KEY=test', 'chg_abc', 'pay_123', 'payout_123', '0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e']) {
-    const { questions, screens } = await visit(cwd, [{ type: `Check ${value}` }, { type: 'What are holds?' }, 'Codex', { type: '' }, 'Exit']);
+    const { questions, screens } = await visit(cwd, [{ type: `Check ${value}` }, { type: 'What are holds?' }, 'Claude Code', { type: '' }, 'Exit']);
     assert.match(screens[1]!, /credential or payment ID/);
-    assert.deepEqual(questions, ['codex: What are holds?']);
+    assert.deepEqual(questions, ['claude: What are holds?']);
     assert.ok(!screens.join('').includes(value));
   }
 });
@@ -462,18 +477,26 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
   t.after(() => { numbered.release(); Object.defineProperty(process, 'stdin', original); });
   const output = t.mock.method(process.stdout, 'write', () => true);
   const actions: Action[] = [];
+  let onAction: (() => void) | undefined;
+  const nextAction = () => new Promise<void>(resolve => { onAction = resolve; });
   const page = {
     kind: 'home' as const, title: 'Straddle Wizard', project: 'No project selected', stack: '', lines: [], index: 0,
     items: [{ label: 'Ask' }, { label: 'Build an integration' }],
     home: { draft: '', placeholder: '', suggest: () => ({}) },
   };
-  const open = () => numbered.show(page, action => actions.push(action));
+  const open = () => numbered.show(page, action => {
+    actions.push(action);
+    onAction?.();
+    onAction = undefined;
+  });
   open();
   assert.match(output.mock.calls.map(c => c.arguments[0]).join(''), /1\) Ask[\s\S]*2\) Build an integration/);
+  input.write('\r');
+  assert.deepEqual(actions, []);
   input.write('2');
   input.write('\r');
   open();
-  input.write('\x1b[200~How do holds work?\r\x1b[201~');
+  input.write('\x1b[200~How\u2028do holds\u2029work?\r\x1b[201~');
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
   input.write('\r');
   assert.deepEqual(actions.at(-1), { kind: 'input', value: 'How do holds work?' });
@@ -481,7 +504,9 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
   input.write('draft');
   input.write('\x1b');
   assert.equal(actions.length, 2);
+  let backed = nextAction();
   input.write('\x1b');
+  await backed;
   assert.deepEqual(actions.at(-1), { kind: 'back' });
   page.home.draft = 'old question';
   open();
@@ -490,6 +515,8 @@ test('numbered Home accepts a number or a question, but a paste cannot submit it
   input.write('\r');
   assert.deepEqual(actions.at(-1), { kind: 'choose', index: 1 });
   open();
+  backed = nextAction();
   input.write('\x1b');
+  await backed;
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });

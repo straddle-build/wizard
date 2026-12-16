@@ -71,7 +71,8 @@ test('straddle-wizard --help advertises doctor, mcp tutorial, --json support, an
   assert.match(r.stdout, /straddle-wizard doctor \[--json\]/);
   assert.match(r.stdout, /straddle-wizard mcp tutorial \[--json\]/);
   assert.match(r.stdout, /straddle-wizard skill list \[--json\]/);
-  assert.match(r.stdout, /straddle-wizard ask <question>.*local coding agent.*public Docs MCP/);
+  assert.match(r.stdout, /straddle-wizard ask <question>.*local coding agent \(Claude Code\).*public Docs MCP/);
+  assert.match(r.stdout, /Ask supports Claude Code only; payment review supports Claude Code and Codex only\./);
   assert.match(r.stdout, /straddle-wizard skill <name>/);
   assert.match(r.stdout, /straddle-wizard playbook list \[--json\]/);
   assert.match(r.stdout, /straddle-wizard playbook <name> \[--json\]/);
@@ -314,4 +315,49 @@ test('straddle-wizard upgrade and straddle-wizard upgrade --json enforce support
     assert.equal(r.code, 2, `expected exit 2 for ${args.join(' ')}, got ${r.code}: ${r.stdout}${r.stderr}`);
     assert.match(r.stderr, pattern, `unexpected stderr for ${args.join(' ')}: ${r.stderr}`);
   }
+});
+
+test('machine routes reject unexpected positionals and undeclared flags consistently', async () => {
+  const repo = nextRepo();
+  const env = isolatedHomeEnv({ STRADDLE_WIZARD_OFFLINE: '1' });
+
+  for (const args of [['status', 'extra', '--json'], ['summary', 'extra', '--json']]) {
+    const r = await runWizard(args, { cwd: repo, env });
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /Unexpected arguments: extra/);
+  }
+
+  const invalidMachineCases: Array<{ args: string[]; pattern: RegExp }> = [
+    { args: ['doctor', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard doctor/ },
+    { args: ['mcp', 'tutorial', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard mcp tutorial/ },
+    { args: ['upgrade', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard upgrade --json/ },
+    { args: ['status', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard status/ },
+    { args: ['status', '--json', '--client', 'claude'], pattern: /--client.*not supported.*straddle-wizard status/ },
+    { args: ['status', '--json', '--mode', 'auto'], pattern: /--mode.*not supported.*straddle-wizard status/ },
+    { args: ['status', '--json', '--yes'], pattern: /--yes.*not supported.*straddle-wizard status/ },
+    { args: ['summary', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard summary/ },
+    { args: ['summary', '--json', '--client', 'claude'], pattern: /--client.*not supported.*straddle-wizard summary/ },
+    { args: ['summary', '--json', '--mode', 'auto'], pattern: /--mode.*not supported.*straddle-wizard summary/ },
+    { args: ['summary', '--json', '--bundle', repo], pattern: /--bundle.*not supported.*straddle-wizard summary/ },
+    { args: ['summary', '--json', '--yes'], pattern: /--yes.*not supported.*straddle-wizard summary/ },
+    { args: ['skill', 'list', '--json', '--preview'], pattern: /--preview.*not supported.*straddle-wizard skill list/ },
+    { args: ['skill', 'list', '--json', '--dir', repo], pattern: /--dir.*not supported.*straddle-wizard skill list/ },
+    { args: ['skill', 'list', '--json', '--client', 'claude'], pattern: /--client.*not supported.*straddle-wizard skill list/ },
+    { args: ['skill', 'list', '--json', '--mode', 'auto'], pattern: /--mode.*not supported.*straddle-wizard skill list/ },
+    { args: ['skill', 'list', '--json', '--exclude', 'secret/**'], pattern: /--exclude.*not supported.*straddle-wizard skill list/ },
+  ];
+
+  for (const { args, pattern } of invalidMachineCases) {
+    const r = await runWizard(args, { cwd: repo, env });
+    assert.equal(r.code, 2, `expected exit 2 for ${args.join(' ')}, got ${r.code}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, pattern, `unexpected stderr for ${args.join(' ')}: ${r.stderr}`);
+  }
+
+  const reviewPreview = await runWizard(['review', '--base', 'HEAD', '--json', '--preview'], { cwd: repo, env });
+  assert.equal(reviewPreview.code, 2, reviewPreview.stdout + reviewPreview.stderr);
+  assert.equal(reviewPreview.stderr, '');
+  const parsed = JSON.parse(reviewPreview.stdout) as { ok?: boolean; exitCode?: number; reason?: string };
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.exitCode, 2);
+  assert.match(parsed.reason ?? '', /--preview.*not supported.*straddle-wizard review/);
 });

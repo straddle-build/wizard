@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
+import { askHandoffLines } from './ask.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, type inlineAnswer } from './choice-ask.ts';
 import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, REVIEW_CLIENTS, type AskClientName, type McpClientName } from './clients.ts';
@@ -135,8 +136,24 @@ async function conversation(opts: HomeOptions, question: string) {
       question = await input(show, warning, ['Nothing was sent. Enter a new question without private details.']) ?? '';
       continue;
     }
-    client ??= await choose(show, 'Choose an agent', HEADLESS_ASK_CLIENTS.map(value => ({ value, label: CLIENT_LABEL[value] })), [ASK_NOTICE, question]);
-    if (!client) return question;
+    const pick = client ?? await choose<AskClientName | 'handoff'>(show, 'Choose an agent', [
+      ...HEADLESS_ASK_CLIENTS.map(value => ({
+        value,
+        label: CLIENT_LABEL[value],
+        hint: 'Restricted headless session · Public Docs MCP only, no shell, file, or account access',
+      })),
+      {
+        value: 'handoff',
+        label: 'Open in your agent',
+        hint: 'Codex, Cursor, or another agent · Copy the straddle-ask message with no automatic send',
+      },
+    ], [ASK_NOTICE, question]);
+    if (!pick) return question;
+    if (pick === 'handoff') {
+      await show({ kind: 'info', title: 'Open in your agent', lines: askHandoffLines(question, opts.env.STRADDLE_API_KEY) });
+      return question;
+    }
+    client = pick;
     const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
     if (!answer) return question;
     if (!answer.answered) {
@@ -186,7 +203,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
       ...items,
       {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
-        hint: `${ask}\nRequires: Claude Code or Codex\nEffects: Start a public docs session. No project or account access.\nApproval: Choose an agent and confirm any download.`
+        hint: `${ask}\nRequires: Claude Code for a restricted session, or an agent with the Straddle plugin for a handoff.\nEffects: Search public docs or show a message to copy.\nApproval: Choose an agent and confirm any download.`
       },
       ...(webhook ? [{ value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },
@@ -249,7 +266,7 @@ export async function runHome(opts: HomeOptions) {
       continue;
     }
     if (id === 'invalid') {
-      await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Wizard left .straddle-wizard/receipt.json unchanged. Choose Resume saved work to check the project files.'] });
+      await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Back up the project and .straddle-wizard together. Check receipt.json with the Wizard version that saved it.'] });
       continue;
     }
     if (id === 'investigate' || id === 'investigate.live' || id.startsWith('playbook.')) {

@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { openRegular } from './discovery.ts';
-import { withFileLock } from './file-lock.ts';
 import { field, parseJson, text } from './json.ts';
+import { readStateFile, StateFileError, withStateLock } from './state-files.ts';
 
 // Recorded from native client events: the Claude Code hook, or the Codex session log the Wizard follows.
 // Step entry is not completion or approval. A `marker` event records what the agent printed, which is reported,
@@ -121,8 +121,14 @@ function parseEvents(content: string): { events: ObservedEvent[]; skipped: numbe
 }
 
 // The recorded events, and how many lines were skipped because they aren't one.
-export function readObservedEvents(path: string): { events: ObservedEvent[]; skipped: number } {
-  return existsSync(path) ? parseEvents(readFileSync(path, 'utf8')) : { events: [], skipped: 0 };
+export function readObservedEvents(path: string): { events: ObservedEvent[]; skipped: number; problem?: string } {
+  try {
+    const raw = readStateFile(path);
+    return raw === undefined ? { events: [], skipped: 0 } : parseEvents(raw);
+  } catch (error) {
+    if (!(error instanceof StateFileError)) throw error;
+    return { events: [], skipped: 0, problem: error.message };
+  }
 }
 
 // Appends the events not recorded yet under a cross-process lock: a keyed event already in the file is skipped.
@@ -130,10 +136,7 @@ export function readObservedEvents(path: string): { events: ObservedEvent[]; ski
 // line and dropped with it.
 function appendEventsLocked(path: string, events: readonly ObservedEvent[]): void {
   if (!events.length) return;
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error(`Refusing to write events through symlink: ${path}`);
-  }
-  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0), 0o600);
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0), 0o600);
   try {
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error(`Refusing to write events to non-regular file: ${path}`);
@@ -151,7 +154,7 @@ function appendEventsLocked(path: string, events: readonly ObservedEvent[]): voi
     }
     if (fresh.length) {
       const buf = Buffer.from((recorded && !recorded.endsWith('\n') ? '\n' : '') + fresh.map((e) => JSON.stringify(e) + '\n').join(''), 'utf8');
-      for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+      for (let off = 0; off < buf.length;) off += writeSync(fd, buf, off, buf.length - off);
     }
   } finally {
     closeSync(fd);
@@ -160,7 +163,7 @@ function appendEventsLocked(path: string, events: readonly ObservedEvent[]): voi
 
 export function appendEvents(path: string, events: readonly ObservedEvent[]): void {
   if (!events.length) return;
-  withFileLock(path, () => appendEventsLocked(path, events));
+  withStateLock(path, path, () => appendEventsLocked(path, events));
 }
 
 export function stepEntries(events: readonly ObservedEvent[], skill: string): string[] {
@@ -405,7 +408,7 @@ export function sweepTranscriptMarkers(
   if (!eventsFile || !transcriptPath) return [];
   const cursorPath = transcriptCursorPath(eventsFile);
   const transcriptKey = resolve(transcriptPath);
-  return withFileLock(eventsFile, () => {
+  return withStateLock(eventsFile, eventsFile, () => {
     const { store, needsPermissionFix } = readCursorStore(cursorPath);
     const file = openRegular(transcriptPath);
     if (!file) {

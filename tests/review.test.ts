@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -1396,4 +1396,281 @@ test('finishWithoutGoLive preserves active run baseline while pruning stale runs
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), '');
   assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
   assert.equal(existsSync(activeScope), false);
+});
+
+test('runStandaloneReview rejects non-Git directories without creating .straddle-wizard and leaves process listeners clean', async () => {
+  const nonGit = realpathSync(tempDir('standalone-nongit'));
+  const counts = () => ({
+    sigint: process.listenerCount('SIGINT'),
+    sigterm: process.listenerCount('SIGTERM'),
+    sighup: process.listenerCount('SIGHUP'),
+    exit: process.listenerCount('exit'),
+  });
+  const before = counts();
+  const res = await runStandaloneReview({
+    repo: nonGit,
+    baseRef: 'HEAD',
+    exclude: [],
+    env: process.env,
+    ci: true,
+    json: true,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.exitCode, 1);
+  assert.match(res.reason ?? '', /not inside a Git repository/i);
+  assert.equal(existsSync(join(nonGit, '.straddle-wizard')), false);
+  assert.deepEqual(counts(), before);
+});
+
+const reviewModuleUrl = new URL('../src/review.ts', import.meta.url).href;
+const journeyModuleUrl = new URL('../src/journey.ts', import.meta.url).href;
+
+async function runReviewHarness(repo: string, script: string, extraEnv: NodeJS.ProcessEnv = {}, timeoutMs = 15_000) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: repo,
+    env: { ...process.env, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+  const closed = new Promise<number | null>((resolve) => child.on('close', resolve));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const code = await Promise.race([
+      closed,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error(`harness timed out after ${timeoutMs}ms: stdout=${stdout} stderr=${stderr}`));
+        }, timeoutMs);
+      }),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+}
+
+function setupCancelRepo(label: string, priorReport: string) {
+  const { repo, env } = gitRepo(label);
+  writeFileSync(join(repo, 'src', 'legacy.ts'), 'export const legacy = 1;\n');
+  const baseSha = gitCommitAll(repo, env, 'base');
+  rmSync(join(repo, 'src', 'legacy.ts'));
+  writeFileSync(join(repo, 'src', 'app.ts'), 'export const app = 2;\n');
+  gitCommitAll(repo, env, 'change');
+  writeFileSync(join(repo, 'straddle-payment-review.md'), priorReport);
+  return { repo, baseSha, env };
+}
+
+function withBinPath(baseEnv: NodeJS.ProcessEnv, bin: string): NodeJS.ProcessEnv {
+  const pathKey = Object.keys(baseEnv).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+  return { ...baseEnv, [pathKey]: `${bin}${delimiter}${baseEnv[pathKey] ?? ''}` };
+}
+
+function writeNodeAgentShim(bin: string, name: string, body: string) {
+  if (process.platform === 'win32') {
+    writeFileSync(join(bin, `${name}.cjs`), body);
+    writeFileSync(join(bin, `${name}.cmd`), `@node "%~dp0${name}.cjs" %*\r\n`);
+  } else {
+    writeFileSync(join(bin, name), `#!/usr/bin/env node\n${body}`, { mode: 0o755 });
+  }
+}
+
+test('runStandaloneReview handles in-process SIGINT cancellation, live-child cancellation, and synchronous early exits without stranding copies', async () => {
+  const priorReport = '# Straddle payment review\n\nStatus: clean\nPlan hash: none\nCode hash: 0\n<!-- PRIOR -->\n';
+
+  for (const prepareOk of [true, false]) {
+    const { repo, baseSha, env } = setupCancelRepo(`pre-sigint-${prepareOk ? 'ok' : 'fail'}`, priorReport);
+    const bin = tempDir(`pre-sigint-bin-${prepareOk ? 'ok' : 'fail'}`);
+    const launchMarker = join(bin, 'launched');
+    writeNodeAgentShim(bin, 'claude', `require('node:fs').writeFileSync(${JSON.stringify(launchMarker)}, 'launched');\n`);
+    const run = await runReviewHarness(repo, `
+      import { findBundle } from ${JSON.stringify(journeyModuleUrl)};
+      import { runStandaloneReview } from ${JSON.stringify(reviewModuleUrl)};
+      const check = findBundle({ override: ${JSON.stringify(SKILLS_SOURCE)}, env: process.env });
+      const result = await runStandaloneReview({
+        repo: ${JSON.stringify(repo)},
+        baseRef: ${JSON.stringify(baseSha)},
+        exclude: [],
+        env: process.env,
+        ci: true,
+        json: true,
+        client: 'claude',
+        prepare: async () => {
+          process.emit('SIGINT', 'SIGINT');
+          return ${prepareOk ? `{ ok: true, client: 'claude', bundle: check.bundle }` : `{ ok: false, reason: 'synthetic prepare failure', exitCode: 1 }`};
+        },
+      });
+      process.stdout.write(JSON.stringify(result));
+    `, withBinPath(env, bin));
+    assert.equal(run.code, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.status, 'cancelled');
+    assert.equal(parsed.blocking, true);
+    assert.equal(parsed.exitCode, 130);
+    assert.equal(parsed.reportPath, null);
+    assert.equal(existsSync(launchMarker), false, 'agent must not launch after SIGINT');
+    assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+    assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+  }
+
+  const { repo: liveRepo, baseSha: liveBase, env: liveEnv } = setupCancelRepo('live-sigint', priorReport);
+  const liveBin = tempDir('live-sigint-bin');
+  const readyFile = join(liveBin, 'ready.pid');
+  const readyTmp = join(liveBin, 'ready.pid.tmp');
+  writeNodeAgentShim(liveBin, 'claude', `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(${JSON.stringify(readyTmp)}, String(gc.pid));
+    fs.renameSync(${JSON.stringify(readyTmp)}, ${JSON.stringify(readyFile)});
+    setInterval(() => {}, 1000);
+  `);
+  const liveRun = await runReviewHarness(liveRepo, `
+    import { existsSync, readFileSync } from 'node:fs';
+    import { findBundle } from ${JSON.stringify(journeyModuleUrl)};
+    import { runStandaloneReview } from ${JSON.stringify(reviewModuleUrl)};
+    const check = findBundle({ override: ${JSON.stringify(SKILLS_SOURCE)}, env: process.env });
+    const reviewPromise = runStandaloneReview({
+      repo: ${JSON.stringify(liveRepo)},
+      baseRef: ${JSON.stringify(liveBase)},
+      exclude: [],
+      env: process.env,
+      ci: true,
+      json: true,
+      client: 'claude',
+      bundle: check.bundle,
+    });
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(${JSON.stringify(readyFile)}) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    if (!existsSync(${JSON.stringify(readyFile)})) throw new Error('live review child did not start');
+    const grandchildPid = Number(readFileSync(${JSON.stringify(readyFile)}, 'utf8').trim());
+    process.emit('SIGINT', 'SIGINT');
+    const result = await reviewPromise;
+    process.stdout.write(JSON.stringify({ result, grandchildPid }));
+  `, withBinPath(liveEnv, liveBin));
+  assert.equal(liveRun.code, 0, liveRun.stderr);
+  const { result: liveResult, grandchildPid } = JSON.parse(liveRun.stdout);
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    assert.equal(liveResult.ok, false);
+    assert.equal(liveResult.status, 'cancelled');
+    assert.equal(liveResult.blocking, true);
+    assert.equal(liveResult.exitCode, 130);
+    assert.equal(liveResult.reportPath, null);
+    assert.deepEqual(readdirSync(join(liveRepo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+    assert.equal(readFileSync(join(liveRepo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+    for (let i = 0; i < 50 && alive(grandchildPid); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(alive(grandchildPid), false, 'SIGINT should terminate review grandchild');
+  } finally {
+    if (Number.isInteger(grandchildPid) && grandchildPid > 0 && alive(grandchildPid)) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+
+  const { repo: exitRepo, baseSha: exitBase, env: exitEnv } = setupCancelRepo('early-process-exit', priorReport);
+  const earlyExit = await runReviewHarness(exitRepo, `
+    import { runStandaloneReview } from ${JSON.stringify(reviewModuleUrl)};
+    await runStandaloneReview({
+      repo: ${JSON.stringify(exitRepo)},
+      baseRef: ${JSON.stringify(exitBase)},
+      exclude: [],
+      env: process.env,
+      ci: false,
+      json: false,
+      client: 'claude',
+      prepare: async () => { process.exit(130); },
+    });
+  `, exitEnv);
+  assert.equal(earlyExit.code, 130, earlyExit.stderr);
+  assert.deepEqual(readdirSync(join(exitRepo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+  assert.equal(readFileSync(join(exitRepo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+});
+
+test('runStandaloneReview handles POSIX pre-launch signals during sync prepare and codexMcpOff without launching or stranding copies', posixOnly, async () => {
+  const priorReport = '# Straddle payment review\n\nStatus: clean\nPlan hash: none\nCode hash: 0\n<!-- PRIOR -->\n';
+
+  for (const [sig, expectedCode, prepareOk] of [
+    ['SIGINT', 130, true],
+    ['SIGTERM', 143, true],
+    ['SIGHUP', 129, false],
+  ] as const) {
+    const { repo, baseSha, env } = setupCancelRepo(`pre-sync-${sig.toLowerCase()}`, priorReport);
+    const bin = tempDir(`pre-sync-bin-${sig.toLowerCase()}`);
+    const launchMarker = join(bin, 'launched');
+    writeNodeAgentShim(bin, 'claude', `require('node:fs').writeFileSync(${JSON.stringify(launchMarker)}, 'launched');\n`);
+    const run = await runReviewHarness(repo, `
+      import { spawnSync } from 'node:child_process';
+      import { findBundle } from ${JSON.stringify(journeyModuleUrl)};
+      import { runStandaloneReview } from ${JSON.stringify(reviewModuleUrl)};
+      const check = findBundle({ override: ${JSON.stringify(SKILLS_SOURCE)}, env: process.env });
+      const result = await runStandaloneReview({
+        repo: ${JSON.stringify(repo)},
+        baseRef: ${JSON.stringify(baseSha)},
+        exclude: [],
+        env: process.env,
+        ci: true,
+        json: true,
+        client: 'claude',
+        prepare: async () => {
+          spawnSync(process.execPath, ['-e', 'process.kill(' + process.pid + ', ${JSON.stringify(sig)});']);
+          return ${prepareOk ? `{ ok: true, client: 'claude', bundle: check.bundle }` : `{ ok: false, reason: 'synthetic prepare failure', exitCode: 1 }`};
+        },
+      });
+      process.stdout.write(JSON.stringify(result));
+    `, withBinPath(env, bin));
+    assert.equal(run.code, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.status, 'cancelled');
+    assert.equal(parsed.blocking, true);
+    assert.equal(parsed.exitCode, expectedCode);
+    assert.equal(parsed.reportPath, null);
+    assert.equal(existsSync(launchMarker), false, `agent must not launch after ${sig}`);
+    assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+    assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+  }
+
+  const { repo: codexRepo, baseSha: codexBase, env: codexEnv } = setupCancelRepo('pre-codex-mcp-sigterm', priorReport);
+  const codexBin = tempDir('pre-codex-bin');
+  const codexLaunchMarker = join(codexBin, 'codex-launched');
+  writeNodeAgentShim(codexBin, 'codex', `
+const fs = require('node:fs');
+if (process.argv.includes('list')) {
+  process.kill(process.ppid, 'SIGTERM');
+  console.log('[]');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(codexLaunchMarker)}, 'launched');
+`);
+  const codexRun = await runReviewHarness(codexRepo, `
+    import { findBundle } from ${JSON.stringify(journeyModuleUrl)};
+    import { runStandaloneReview } from ${JSON.stringify(reviewModuleUrl)};
+    const check = findBundle({ override: ${JSON.stringify(SKILLS_SOURCE)}, env: process.env });
+    const result = await runStandaloneReview({
+      repo: ${JSON.stringify(codexRepo)},
+      baseRef: ${JSON.stringify(codexBase)},
+      exclude: [],
+      env: process.env,
+      ci: true,
+      json: true,
+      client: 'codex',
+      bundle: check.bundle,
+    });
+    process.stdout.write(JSON.stringify(result));
+  `, withBinPath(codexEnv, codexBin));
+  assert.equal(codexRun.code, 0, codexRun.stderr);
+  const codexParsed = JSON.parse(codexRun.stdout);
+  assert.equal(codexParsed.status, 'cancelled');
+  assert.equal(codexParsed.exitCode, 143);
+  assert.equal(existsSync(codexLaunchMarker), false);
+  assert.deepEqual(readdirSync(join(codexRepo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+  assert.equal(readFileSync(join(codexRepo, 'straddle-payment-review.md'), 'utf8'), priorReport);
 });

@@ -14,7 +14,7 @@ import { newReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { Numbered, type Page } from '../src/workspace-screen.ts';
 import type { Terminal } from '../src/workspace-tui.ts';
-import { SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
+import { ASK_STREAM, SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
 
 function fixture(t: TestContext) {
   const root = tempDir('choice-ask');
@@ -27,10 +27,14 @@ function fixture(t: TestContext) {
   mkdirSync(repo);
   writeFiles(bundle, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-ask/SKILL.md': '---\nname: straddle-ask\n---\n' });
   const env: NodeJS.ProcessEnv = { HOME: root, PATH: root, STRADDLE_WIZARD_BUNDLE: bundle, STRADDLE_API_KEY: 'private-key', STRADDLE_ENVIRONMENT: 'sandbox' };
-  const agent = (reply = `console.log('An ordered batch. https://docs.straddle.com/webhooks/overview');`, name = 'claude') => {
+  const agent = (reply = `docs('webhooks/overview', 'An ordered batch of events.'); answer('An ordered batch of events.');`, name = 'claude') => {
     const file = join(root, name);
     writeFileSync(file, `#!${process.execPath}
 const fs = require('node:fs');
+if (process.argv[2] === '--help') {
+  console.log('--no-session-persistence --restricted --setting-sources --strict-mcp-config --mcp-config --tools --disable-slash-commands --permission-mode --permission-prompts --allowedTools --settings --output-format --include-partial-messages --append-system-prompt[-file]');
+  process.exit(0);
+}
 if (['--version', 'status', 'plugin', 'login', 'mcp'].includes(process.argv[2])) {
   console.log('1.0.0');
   process.exit(0);
@@ -39,6 +43,7 @@ if (process.argv[2] === 'auth') console.log('{"loggedIn":true}');
 else {
   fs.appendFileSync(${JSON.stringify(calls)}, '${name}\\n');
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.at(-1)) + '\\n');
+  ${ASK_STREAM}
   ${reply}
 }
 `);
@@ -47,9 +52,11 @@ else {
   const questions = (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
   const launched = () => existsSync(calls);
   // The rename publishes the process ID whole, so a reader never sees an empty file.
-  const hang = () => agent(`fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
+  const stall = `fs.writeFileSync(${JSON.stringify(`${pid}.tmp`)}, String(process.pid));
   fs.renameSync(${JSON.stringify(`${pid}.tmp`)}, ${JSON.stringify(pid)});
-  setTimeout(() => {}, 7000);`);
+  setTimeout(() => {}, 15000);`;
+  const hang = () => agent(stall);
+  const hangProbe = () => writeFileSync(join(root, 'claude'), `#!${process.execPath}\nconst fs = require('node:fs');\n${stall}`, { mode: 0o755 });
   const running = async () => {
     while (!existsSync(pid)) await sleep(10, undefined, { signal: t.signal });
     const id = Number(readFileSync(pid, 'utf8'));
@@ -57,7 +64,7 @@ else {
     return id;
   };
   const stopped = (id: number) => assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
-  return { repo, env, agent, questions, launched, hang, running, stopped };
+  return { repo, env, agent, questions, launched, hang, hangProbe, running, stopped };
 }
 
 test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
@@ -78,20 +85,22 @@ test('abort stops the agent process group, releases listeners and removes the te
   const { env, agent } = fixture(t);
   agent(`
   const nested = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 7000)'], { stdio: 'inherit' });
-  nested.on('spawn', () => console.log('Ready ' + process.cwd()));`);
+  nested.on('spawn', () => {
+    fs.writeFileSync(require('node:path').join(process.env.HOME, 'cwd'), process.cwd());
+    guideAnswer('Ready for review.');
+  });`);
   const controller = new AbortController();
   let output = '';
   const code = await runAsk({
     env, question: 'What is FIFO?', signal: controller.signal,
     write(chunk) {
       output += chunk;
-      if (output.includes('Ready ')) controller.abort();
+      if (output.includes('Checking sources')) controller.abort();
     },
   });
   assert.equal(code, 130);
-  assert.doesNotMatch(output, /docs.straddle.com/);
-  const cwd = output.match(/Ready (.+)/)?.[1];
-  assert.ok(cwd);
+  assert.doesNotMatch(output, /Open in your agent/);
+  const cwd = readFileSync(join(env.HOME!, 'cwd'), 'utf8');
   assert.equal(existsSync(cwd), false);
   assert.deepEqual(getEventListeners(controller.signal, 'abort'), []);
 });
@@ -327,7 +336,7 @@ test('plain integration asks separately, preserves SDK suggestion and requires a
 test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !rich, timeout: 5000 }, async t => {
   const ui = await interview(t, false);
   const interrupted = interrupts(t);
-  ui.agent(`console.log('Partial answer'); setTimeout(() => {}, 7000);`);
+  ui.agent(`guideAnswer('Partial answer from Docs.'); setTimeout(() => {}, 7000);`);
   await ui.next('edit');
   ui.press('down');
   ui.input.write('?');
@@ -335,9 +344,9 @@ test('Esc stops a streaming answer and Ctrl+C only closes the detour', { skip: !
   const chunks = on(ui.events, 'update', { signal: t.signal });
   ui.line('Can I send money?');
   await ui.next('busy');
-  for await (const [text] of chunks) if (text.includes('Partial answer')) break;
+  for await (const [text] of chunks) if (text.includes('Checking sources')) break;
   await setImmediate();
-  assert.match(ui.screen(), /Partial answer/);
+  assert.doesNotMatch(ui.screen(), /Partial answer/);
   assert.match(ui.screen(), /… Return to: Payouts only/);
   ui.press('escape');
   const restored = await ui.next('edit');
@@ -530,41 +539,45 @@ for (const numbered of [false, true]) {
   });
 }
 
-test('a draft that chose Cursor shows guide links and never starts Claude Code or Codex', { timeout: 5000 }, async t => {
-  const ui = await interview(t, true);
-  ui.agent();
-  ui.agent(undefined, 'codex');
-  ui.agent(undefined, 'cursor-agent');
-  for (const field of [0, 1, 2, 3]) {
-    assert.equal((await ui.next('edit')).field, field);
-    ui.line('1');
-  }
-  const client = await ui.next('edit');
-  ui.line(String(client.items.findIndex(item => item.label === 'Cursor') + 1));
-  await ui.next('edit');
-  ui.line('g4');
-  const updates = await ui.next('edit');
-  ui.line('?2');
-  await ui.next('input');
-  ui.line('Is private-key safe to send?');
-  await ui.next('busy');
-  const body = (await ui.next('input')).lines.join('\n');
-  assert.match(body, /does not start Cursor/);
-  assert.match(body, /was not sent to another agent/);
-  assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
-  assert.doesNotMatch(body, /private-key/);
-  assert.equal(ui.launched(), false);
-  ui.input.write('\x1b');
-  const restored = await ui.next('edit');
-  assert.equal(restored.field, 3);
-  assert.deepEqual(restored.summary, updates.summary);
-  ui.line('0');
-  assert.equal((await ui.next('edit')).field, 5);
-  ui.line('0');
-  await ui.next('menu');
-  ui.line('2');
-  assert.equal(await ui.done, null);
-});
+for (const [label, bin] of [['Cursor', 'cursor-agent'], ['Codex', 'codex']] as const) {
+  test(`a draft that chose ${label} shows explicit handoff and guide links and never starts Claude Code or ${label}`, { timeout: 5000 }, async t => {
+    const ui = await interview(t, true);
+    ui.agent();
+    ui.agent(undefined, 'codex');
+    ui.agent(undefined, 'cursor-agent');
+    for (const field of [0, 1, 2, 3]) {
+      assert.equal((await ui.next('edit')).field, field);
+      ui.line('1');
+    }
+    const client = await ui.next('edit');
+    ui.line(String(client.items.findIndex(item => item.label === label) + 1));
+    await ui.next('edit');
+    ui.line('g4');
+    const updates = await ui.next('edit');
+    ui.line('?2');
+    await ui.next('input');
+    ui.line('Is private-key safe to send?');
+    await ui.next('busy');
+    const body = (await ui.next('input')).lines.join('\n');
+    assert.ok(body.includes(`${label} can't limit a headless Ask session`));
+    assert.match(body, /was not sent to another agent/);
+    assert.match(body, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
+    assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
+    assert.doesNotMatch(body, /private-key/);
+    assert.equal(ui.launched(), false);
+    ui.input.write('\x1b');
+    const restored = await ui.next('edit');
+    assert.equal(restored.field, 3);
+    assert.deepEqual(restored.summary, updates.summary);
+    ui.line('0');
+    assert.equal((await ui.next('edit')).field, 5);
+    ui.line('0');
+    await ui.next('menu');
+    ui.line('2');
+    assert.equal(await ui.done, null);
+    void bin;
+  });
+}
 
 test('a numbered setup detour preserves the draft, detects an agent installed meanwhile, and an unlisted agent skips the mode question', { timeout: 5000 }, async t => {
   const ui = await interview(t, true);
@@ -599,7 +612,7 @@ test('a numbered setup detour preserves the draft, detects an agent installed me
   assert.equal(ui.launched(), false);
 });
 
-test('a missing CLI at the readiness check switches the draft to an existing agent instead of keeping that CLI', { timeout: 10000 }, async t => {
+async function readiness(t: TestContext) {
   const ui = await rig(t, true);
   const context = newReceipt({ repo: ui.repo, program: 'integration', pid: process.pid }).context;
   const done = ui.workspace.configure(context, {
@@ -613,6 +626,25 @@ test('a missing CLI at the readiness check switches the draft to an existing age
     ui.line('1');
   }
   assert.equal((await ui.next('review')).items[0]!.label, 'Check skills and agent');
+  return { ...ui, done };
+}
+
+test('Esc stops the agent probe before returning to the draft', { timeout: 10000 }, async t => {
+  const ui = await readiness(t);
+  ui.hangProbe();
+  ui.line('1');
+  await ui.next('busy');
+  await ui.next('busy');
+  const pid = await ui.running();
+  ui.input.write('\x1b');
+  await ui.next('review');
+  ui.stopped(pid);
+  ui.line('3');
+  assert.equal(await ui.done, null);
+});
+
+test('a missing CLI at the readiness check switches the draft to an existing agent instead of keeping that CLI', { timeout: 10000 }, async t => {
+  const ui = await readiness(t);
   ui.line('1');
   await ui.next('busy');
   await ui.next('busy');
@@ -623,7 +655,7 @@ test('a missing CLI at the readiness check switches the draft to an existing age
   assert.deepEqual(review.summary!.slice(4).map(item => item.tag), ['Existing agent', 'Use existing session']);
   assert.equal(review.items[0]!.label, 'Check skills');
   ui.line('3');
-  assert.equal(await done, null);
+  assert.equal(await ui.done, null);
 });
 
 test('plain Esc and Ctrl+C stop a running answer and return to the same choice', { timeout: 10000 }, async t => {

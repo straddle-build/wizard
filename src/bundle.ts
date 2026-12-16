@@ -375,6 +375,10 @@ export function inspectCachedRelease(env: NodeJS.ProcessEnv): BundleCheck {
   return check;
 }
 
+export function isOffline(env: NodeJS.ProcessEnv): boolean {
+  return /^(1|true|yes)$/i.test((env.STRADDLE_WIZARD_OFFLINE ?? '').trim());
+}
+
 const DEFAULT_TIMEOUT_MS = 60_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const RELEASE_TAG = /^v(\d+\.\d+\.\d+)$/;
@@ -395,7 +399,7 @@ async function httpError(url: string, response: Response, mode: 'releases' | 'co
       : 'forbidden; if GitHub API rate-limited you at 60 unauthenticated requests/hour per IP, wait and retry, use a cached release, or pass --bundle / STRADDLE_WIZARD_BUNDLE or a releases mirror with STRADDLE_WIZARD_RELEASES';
     return new Error(`GET ${url}: HTTP ${response.status} (${detail}).`);
   }
-  await response.body?.cancel().catch(() => {});
+  await response.body?.cancel().catch(() => { });
   return new Error(`GET ${url}: HTTP ${response.status}`);
 }
 
@@ -450,7 +454,7 @@ async function resolveLatestTag(webBase: URL, timeoutMs: number, signal?: AbortS
     redirect: 'manual',
     signal: requestSignal(timeoutMs, signal),
   });
-  await response.body?.cancel().catch(() => {});
+  await response.body?.cancel().catch(() => { });
   if (!REDIRECT_STATUSES.has(response.status)) throw new Error(`GET ${url}: expected redirect, got HTTP ${response.status}`);
   const location = response.headers.get('location');
   if (!location) throw new Error(`GET ${url}: redirect missing Location header`);
@@ -569,6 +573,7 @@ async function listReleasesFromApi(url: string, timeoutMs: number, signal?: Abor
 // STRADDLE_WIZARD_RELEASES points at another URL serving the same JSON as the GitHub releases API (mirrors, tests).
 // On the default GitHub path, resolve via github.com redirects/Atom first to avoid the 60 req/hr api.github.com limit.
 export async function listReleases(env: NodeJS.ProcessEnv, endpoints: ReleaseEndpoints = {}, signal?: AbortSignal): Promise<unknown> {
+  if (isOffline(env)) throw new Error('STRADDLE_WIZARD_OFFLINE is set');
   const timeoutMs = endpoints.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (env.STRADDLE_WIZARD_RELEASES) return listReleasesFromApi(env.STRADDLE_WIZARD_RELEASES, timeoutMs, signal);
 
@@ -667,9 +672,10 @@ export const compareUrl = (from: string, to: string) => `https://github.com/${PL
 
 // The subjects of the commits between two release tags that change the plugin for developers, oldest first.
 // Reads the GitHub compare API beside the releases list (STRADDLE_WIZARD_RELEASES included). Throws when it can't.
-export async function releaseCommits(env: NodeJS.ProcessEnv, from: string, to: string, endpoints: ReleaseEndpoints = {}): Promise<string[]> {
+export async function releaseCommits(env: NodeJS.ProcessEnv, from: string, to: string, endpoints: ReleaseEndpoints = {}, signal?: AbortSignal): Promise<string[]> {
+  if (isOffline(env)) throw new Error('STRADDLE_WIZARD_OFFLINE is set');
   const base = (env.STRADDLE_WIZARD_RELEASES || endpoints.apiUrl || PLUGIN_RELEASES.url).replace(/\/releases\/?(?:\?.*)?$/, '');
-  const commits = field(parseJson((await get(`${base}/compare/${from}...${to}`, { mode: 'compare', timeoutMs: endpoints.timeoutMs })).toString('utf8')), 'commits');
+  const commits = field(parseJson((await get(`${base}/compare/${from}...${to}`, { mode: 'compare', timeoutMs: endpoints.timeoutMs, signal })).toString('utf8')), 'commits');
   if (!Array.isArray(commits)) throw new Error(`${base}/compare/${from}...${to} did not return a list of commits`);
   return commits.flatMap((commit) => {
     const parents = field(commit, 'parents');
@@ -730,6 +736,7 @@ export type Downloaded = BundleCheck & { keptEdits: KeptEdits | null };
 // Downloads a release and its SHA256SUMS, verifies them, and only then replaces the cached release. A cached copy that
 // no longer matches what the Wizard verified is moved into editedDir, never deleted.
 export async function downloadRelease(release: Release, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Downloaded> {
+  if (isOffline(env)) return { ok: false, reason: 'Downloading plugin release is disabled while STRADDLE_WIZARD_OFFLINE is set.', keptEdits: null };
   let archive: Buffer;
   let sums: string;
   try {
