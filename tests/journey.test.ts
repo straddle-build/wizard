@@ -13,13 +13,29 @@ import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { appendEvents } from '../src/events.ts';
-import { cursorProjectSlug, resume, start, upgrade, type JourneyOptions } from '../src/journey.ts';
+import { claudeHook, claudeStatusLine, cursorProjectSlug, resume, start, upgrade, type JourneyOptions } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+
+test('Claude settings keep the empty edit gate and pass Windows paths through PowerShell without expansion', () => {
+  const repo = 'C:\\Users\\O\'Neil\\my $repo %PATH% & files';
+  const events = `${repo}\\events.jsonl`;
+  const [hook] = claudeHook(events, repo, '', [], 'win32');
+  assert.equal(hook?.shell, 'powershell');
+  assert.ok(hook?.command.includes('"--repo" "C:\\Users\\O\'Neil\\my `$repo %PATH% & files"'));
+  assert.ok(hook?.command.endsWith('--% "--gate" ""\nexit $LASTEXITCODE'));
+  const status = claudeStatusLine(['node.exe', 'status.js', '--repo', repo, '--exclude', '"$x"'], 'win32');
+  assert.match(status.command, /^powershell\.exe -NoProfile -NonInteractive -EncodedCommand /);
+  assert.equal(Buffer.from(status.command.split(' ').at(-1)!, 'base64').toString('utf16le'),
+    '& "node.exe" "status.js" "--repo" "C:\\Users\\O\'Neil\\my `$repo %PATH% & files" "--exclude" "`"`$x`""');
+  const [posix] = claudeHook(events, repo, '', [], 'linux');
+  assert.ok(posix?.command.endsWith(`'--repo' 'C:\\Users\\O'\\''Neil\\my $repo %PATH% & files' '--gate' ''`));
+  assert.equal(claudeStatusLine(['node', "o'neil", '$x', ''], 'linux').command, `'node' 'o'\\''neil' '$x' ''`);
+});
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 const sessionApiAuth = JSON.parse(readFileSync(join(BUNDLE_WITHOUT_REVIEW, 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
