@@ -153,20 +153,20 @@ export class Terminal implements Screen {
     return lines;
   }
 
-  private send(action: Action, enter?: string) {
-    if (!this.reply || (enter && enter === this.heldReturn)) return;
+  private send(action: Action, key?: Key) {
+    if (!this.reply || (key?.newline === 'cr' && this.heldReturn)) return;
     if (this.pager && this.pager.current < this.pager.last && (action.kind === 'choose' || action.kind === 'input')) return;
     const reply = this.reply;
     this.reply = undefined;
-    this.heldReturn = enter;
+    this.heldReturn = key?.newline === 'cr' ? key.base : undefined;
     reply(action);
   }
 
-  private choose(index: number, rail: boolean, enter?: string) {
+  private choose(index: number, rail: boolean, key?: Key) {
     if (index === this.page.keyIndex) {
-      if (this.input) this.send({ kind: 'input', value: this.input }, enter);
+      if (this.input) this.send({ kind: 'input', value: this.input }, key);
       else this.keyRequired = true;
-    } else this.send({ kind: rail ? 'jump' : 'choose', index }, enter);
+    } else this.send({ kind: rail ? 'jump' : 'choose', index }, key);
   }
 
   private shortcuts(narrow: boolean) {
@@ -237,8 +237,8 @@ export class Terminal implements Screen {
     if (page.home) {
       const home = page.home;
       if (isEnter(key)) {
-        if (page.index) this.send({ kind: 'choose', index: page.index }, key.base);
-        else if (home.draft.trim()) this.send({ kind: 'input', value: home.draft.trim() }, key.base);
+        if (page.index) this.send({ kind: 'choose', index: page.index }, key);
+        else if (home.draft.trim()) this.send({ kind: 'input', value: home.draft.trim() }, key);
         else frame.focus(`options${this.serial}`);
       } else if (key.ctrl && key.base === 'k' && key.event === 'press') {
         this.send({ kind: 'find' });
@@ -275,8 +275,8 @@ export class Terminal implements Screen {
       else if (key.name === 'char' && !key.ctrl && !key.alt) {
         if (this.input.length <= 4096) this.input += key.text;
       } else if (isEnter(key)) {
-        if (page.kind === 'secret') this.send({ kind: 'input', value: this.input }, key.base);
-        else this.choose(page.index, false, key.base);
+        if (page.kind === 'secret') this.send({ kind: 'input', value: this.input }, key);
+        else this.choose(page.index, false, key);
         return true;
       } else return false;
       this.keyRequired = false;
@@ -312,10 +312,10 @@ export class Terminal implements Screen {
       return true;
     }
     if (isEnter(key)) {
-      if (page.kind === 'info') this.send({ kind: 'back' }, key.base);
-      else if (page.kind === 'input') this.send({ kind: 'input', value: this.input.trim() }, key.base);
-      else if (this.showNav) this.choose(this.nav, true, key.base);
-      else if (page.items.length && (!this.filter || this.filter.indices.length)) this.choose(page.index, false, key.base);
+      if (page.kind === 'info') this.send({ kind: 'back' }, key);
+      else if (page.kind === 'input') this.send({ kind: 'input', value: this.input.trim() }, key);
+      else if (this.showNav) this.choose(this.nav, true, key);
+      else if (page.items.length && (!this.filter || this.filter.indices.length)) this.choose(page.index, false, key);
       return true;
     }
     if (!page.editable) return false;
@@ -384,7 +384,7 @@ export class Terminal implements Screen {
       },
       onValueChange: (value, details) => {
         const click = details.key?.mouse?.action === 'press' && (rail || page.kind === 'edit' || page.kind === 'home');
-        if (click || isEnter(details.key)) this.choose(Number(value), rail, click ? undefined : details.key?.base);
+        if (click || isEnter(details.key)) this.choose(Number(value), rail, details.key ?? undefined);
       },
     }, (root) => {
       if (this.pager) this.pager.navigate = root.api.navigate;

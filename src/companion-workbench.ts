@@ -110,8 +110,10 @@ export async function runCompanionDisclosure(
       else if (key.name === 'down' || key.name === 'right') choice = 2;
       else if (isEnter(key) && choice) {
         answer = choice === 1 ? 'allow' : 'decline';
-        heldReturn = key.base;
-        return true;
+        if (key.newline === 'cr') {
+          heldReturn = key.base;
+          return true;
+        }
       } else if (key.name === 'char' && (key.text === '1' || key.text === '2')) answer = key.text === '1' ? 'allow' : 'decline';
       if (answer) app.stop();
       return true;
