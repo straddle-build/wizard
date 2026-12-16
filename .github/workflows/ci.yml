@@ -42,3 +42,17 @@ jobs:
           STRADDLE_SKILLS_SOURCE: ${{ github.workspace }}/.straddle-skills
       - run: npm run build
       - run: npm pack --dry-run
+
+  # Real cmd.exe, PowerShell and taskkill behavior for Windows client launch, Claude settings and cancellation.
+  windows:
+    name: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: node --test tests/windows-native.test.ts

@@ -171,8 +171,15 @@ function batchArgument(arg: string): string {
   return `"${quoted}"`.replace(/[()\[\]%!^"`<>&|;, *?\t]/g, '^^^$&');
 }
 
+const BATCH = /\.(cmd|bat)$/i;
+
+// cmd.exe ends a command at a line break, so only a verified Node.js shim, which runs under Node directly, can take one.
+export function acceptsMultilineArgs(bin: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform !== 'win32' || !BATCH.test(bin) || nodeShim(bin) !== null;
+}
+
 export function prepareCommand(bin: string, args: string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
-  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { bin, args, options: { env } };
+  if (platform !== 'win32' || !BATCH.test(bin)) return { bin, args, options: { env } };
   if (/[\r\n\0"]/.test(bin) || args.some(arg => arg.includes('\0'))) throw new Error('Invalid Windows batch command.');
   const entry = nodeShim(bin);
   if (entry) return { bin: process.execPath, args: [entry, ...args], options: { env } };
@@ -189,10 +196,18 @@ export function prepareCommand(bin: string, args: string[], env: NodeJS.ProcessE
   };
 }
 
+// Windows PowerShell 5.1 (and pwsh in Legacy mode) drops an empty native argument, doesn't escape quotes or a trailing
+// backslash, and adds quotes only around whitespace it finds outside quotes. pwsh 7.3+ quotes correctly. When an argument
+// needs it, pin Legacy and quote it ourselves. Inside quotes, "" is a literal quote to Node, Rust and Zig and two quotes to
+// both PowerShells; \" counts as a quote to 5.1 but not to pwsh. Backslashes right before a quote still split them.
 export function shellCommand(argv: string[], platform: NodeJS.Platform = process.platform): string {
   if (platform !== 'win32') return argv.map(s => `'${s.replace(/'/g, `'\\''`)}'`).join(' ');
-  const quote = (s: string) => `"${s.replace(/[`"$“”]/g, '`$&').replaceAll('\r', '`r').replaceAll('\n', '`n')}"`;
-  return `& ${argv.map(quote).join(' ')}`;
+  const quote = (s: string) => `"${s.replace(/[`"$“”„]/g, '`$&').replaceAll('\r', '`r').replaceAll('\n', '`n')}"`;
+  const native = (s: string) => `"${s.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1')}"`;
+  const [bin, ...args] = argv;
+  const mangled = (arg: string) => arg === '' || arg.includes('"') || (/\s/.test(arg) && arg.endsWith('\\'));
+  const call = `& ${[bin!, ...args.map(arg => mangled(arg) ? native(arg) : arg)].map(quote).join(' ')}`;
+  return args.some(mangled) ? `& { $PSNativeCommandArgumentPassing = 'Legacy'; ${call} }` : call;
 }
 
 export function terminateProcessTree(root: number, signal: NodeJS.Signals, source = process.env, platform: NodeJS.Platform = process.platform): void {

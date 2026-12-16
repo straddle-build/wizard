@@ -17,7 +17,7 @@ import {
   releaseCommits, releaseDir, releaseNotes, releasesSince, type Bundle, type BundleCheck, type EditedCopy, type KeptEdits, type Release,
 } from './bundle.ts';
 import {
-  CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, codexMcpOff, detectPickerAgents, displayCommand,
+  BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
   listAntigravityConversations, listOpenCodeSessions, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan, type PickerDetection,
@@ -27,7 +27,7 @@ import { wizardCmd, wizardCommandPrefix, wizardCommandTokens } from './command.t
 import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
-import { resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
+import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
 import { agentPicker, names, setupCatalog, type AgentChoice } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
@@ -480,15 +480,17 @@ async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bun
   const choice = opts.client ?? saved ?? await chooseClient(opts, bundle, fix);
   if (!choice) return 'you cancelled at agent choice';
   receipt.client = choice === 'existing' ? null : choice;
-  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts.io, choice, inspect, fix);
+  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix);
   if (!receipt.mode) return 'you cancelled at the handoff choice';
   return null;
 }
 
-// Clients without a login probe can still open an interactive session.
-async function chooseMode(io: Prompter, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
+// Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
+// can't take Auto's multiline prompt, so Manual comes first for it.
+async function chooseMode({ io, env, repo }: JourneyOptions, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
   const state = inspect(client);
-  const ready = state.version !== null && state.loggedIn !== false;
+  const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
+  const ready = state.version !== null && state.loggedIn !== false && (!bin || acceptsMultilineArgs(bin));
   const picked = await io.choose('How do you want to run the setup?', [
     { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
     { label: names.manual, value: 'manual' as const, hint: 'Copy the handoff into your own conversation' },
@@ -1138,13 +1140,9 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
 interface ClientExit { code: number | null; signal: string | null; error: string | null }
 
 export function claudeHook(eventsFile: string, repo: string, gate: string, protect: string[] = [], platform: NodeJS.Platform = process.platform) {
-  const argv = [process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo];
-  if (platform !== 'win32') return [{ type: 'command', command: shellCommand([...argv, '--gate', gate, ...protect], platform) }];
-  // Windows PowerShell drops empty native arguments. Stop parsing only for the fixed empty gate, never for paths.
-  const command = gate
-    ? shellCommand([...argv, '--gate', gate, ...protect], platform)
-    : `${shellCommand([...argv, ...protect], platform)} --% "--gate" ""`;
-  return [{ type: 'command', shell: 'powershell', command: `${command}\nexit $LASTEXITCODE` }];
+  const command = shellCommand([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
+  // PowerShell exits 1 for any failed native command; the hook's own code (2 blocks the tool call) must reach Claude.
+  return [platform === 'win32' ? { type: 'command', shell: 'powershell', command: `${command}\nexit $LASTEXITCODE` } : { type: 'command', command }];
 }
 
 export function claudeStatusLine(argv: string[], platform: NodeJS.Platform = process.platform) {

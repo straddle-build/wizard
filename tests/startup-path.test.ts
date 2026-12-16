@@ -230,7 +230,9 @@ test('batch launch protects both cmd parses, disables expansion and rejects comm
 
 test('shell commands preserve paths, empty gate, quotes and variables as argument data', () => {
   const argv = ['C:\\Program Files\\node.exe', "o'neil $HOME %PATH% `x` \"a\"", '--gate', ''];
-  assert.equal(shellCommand(argv, 'win32'), '& "C:\\Program Files\\node.exe" "o\'neil `$HOME %PATH% ``x`` `"a`"" "--gate" ""');
+  assert.equal(shellCommand(argv, 'win32'),
+    `& { $PSNativeCommandArgumentPassing = 'Legacy'; & "C:\\Program Files\\node.exe" "\`"o'neil \`$HOME %PATH% \`\`x\`\` \`"\`"a\`"\`"\`"" "--gate" "\`"\`"" }`);
+  assert.equal(shellCommand(['node.exe', 'C:\\my repo', '%PATH%'], 'win32'), '& "node.exe" "C:\\my repo" "%PATH%"');
   assert.equal(shellCommand(argv, 'linux'), "'C:\\Program Files\\node.exe' 'o'\\''neil $HOME %PATH% `x` \"a\"' '--gate' ''");
 });
 

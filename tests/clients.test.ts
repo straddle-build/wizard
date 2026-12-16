@@ -288,7 +288,7 @@ test('checklistPage returns 500 text/plain when render throws and recovers on su
 
 test('checklistPage resolves null on bind failure instead of crashing the process', async () => {
   const originalListen = Server.prototype.listen;
-  Server.prototype.listen = function (this: Server) {
+  Server.prototype.listen = function(this: Server) {
     queueMicrotask(() => this.emit('error', Object.assign(new Error('listen EPERM 127.0.0.1'), { code: 'EPERM' })));
     return this;
   };
@@ -393,16 +393,33 @@ test('Windows picker, configuration and Codex review use the installed Node shim
   }
 });
 
+test('Windows picker sends a client behind a plain batch wrapper to an existing session, not Auto', async () => {
+  const repo = tempDir('repo');
+  const dir = tempDir('wrapped tools');
+  writeFileSync(join(dir, 'codex.cmd'), '@"C:\\Program Files\\Codex\\codex.exe" %*');
+  writeFileSync(join(dir, 'pi.cmd'), 'node "%~dp0pi.cjs" %*');
+  writeFileSync(join(dir, 'pi.cjs'), `console.log('pi 1.0.0')`);
+  const { agents } = await detectPickerAgents({ PATH: dir }, repo, null, 'win32');
+  const codex = agents.find(a => a.name === 'codex')!;
+  assert.equal(codex.status, 'needs-setup');
+  assert.match(codex.setupReason!, /^Auto can't pass its multiline prompt through codex\.cmd\. Use an existing session/);
+  assert.equal(codex.actionsHint, 'Use existing session or see setup');
+  const pi = agents.find(a => a.name === 'pi')!;
+  assert.equal(pi.version, '1.0.0');
+  assert.equal(pi.actionsHint, 'Launch agent or use existing session');
+  assert.doesNotMatch(pi.setupReason ?? '', /multiline/);
+});
+
 test('Manual review displays a single PowerShell command on Windows and preserves POSIX shell quoting', () => {
   const command = reviewCommand({
     client: 'claude', repo: 'C:\\my repo', settingsPath: 'C:\\my repo\\settings.json', pluginDir: 'C:\\tools & plugins',
     line: 'review "$HOME" %PATH%\nnext `line`', codexConfig: [],
   })!;
   const windows = displayCommand(command, 'win32');
-  assert.ok(windows.startsWith('& "claude" '));
+  assert.ok(windows.startsWith(`& { $PSNativeCommandArgumentPassing = 'Legacy'; & "claude" `));
   assert.ok(windows.includes('"C:\\my repo\\settings.json"'));
   assert.ok(windows.includes('"C:\\tools & plugins"'));
-  assert.ok(windows.includes('review `"`$HOME`" %PATH%`nnext ``line``'));
+  assert.ok(windows.includes('review `"`"`$HOME`"`" %PATH%`nnext ``line```""'));
   assert.doesNotMatch(windows, /[\r\n]/);
   assert.equal(displayCommand({ bin: 'tool', args: ['--a', 'a b', "a'b", '', '%x'] }, 'linux'), `tool --a 'a b' 'a'\\''b' '' %x`);
 });

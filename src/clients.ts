@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import stripAnsi from 'strip-ansi';
 import { matchesBundle, type Bundle } from './bundle.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
-import { prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand } from './exec-path.ts';
+import { acceptsMultilineArgs, prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
@@ -1696,8 +1696,10 @@ export async function detectPickerAgents(
     ]);
     const version = versionResult.status === 0 ? versionFrom(versionResult.stdout) : null;
     const loggedIn = name !== 'omp' && auth ? clientLogin(name, auth.status, auth.stdout) : null;
-    let setupReason = !version ? `Check ${BINARY[name]} --version`
-      : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}` : null;
+    const launchable = acceptsMultilineArgs(bin, platform);
+    let setupReason = !launchable ? `Auto can't pass its multiline prompt through ${win32.basename(bin)}. Use an existing session, or install the native or npm ${CLIENT_LABEL[name]} CLI`
+      : !version ? `Check ${BINARY[name]} --version`
+        : loggedIn === false ? `Sign in with ${LOGIN_COMMAND[name]}` : null;
     if (!setupReason && list) {
       const entries = list.status === 0 ? parseJson(list.stdout) : undefined;
       const plugin = name === 'codex' ? codexPlugin(entries, env, bundle) : listedPlugin(entries, bundle);
@@ -1705,7 +1707,7 @@ export async function detectPickerAgents(
     }
     return {
       name, label: CLIENT_LABEL[name], version, loggedIn, setupReason,
-      status: setupReason ? 'needs-setup' : 'ready', actionsHint: LAUNCH_ACTIONS,
+      status: setupReason ? 'needs-setup' : 'ready', actionsHint: launchable ? LAUNCH_ACTIONS : 'Use existing session or see setup',
     };
   }));
   return { agents, antigravityApp: detectAntigravityApp(safe, platform) };

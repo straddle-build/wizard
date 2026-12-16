@@ -27,11 +27,12 @@ test('Claude settings keep the empty edit gate and pass Windows paths through Po
   const [hook] = claudeHook(events, repo, '', [], 'win32');
   assert.equal(hook?.shell, 'powershell');
   assert.ok(hook?.command.includes('"--repo" "C:\\Users\\O\'Neil\\my `$repo %PATH% & files"'));
-  assert.ok(hook?.command.endsWith('--% "--gate" ""\nexit $LASTEXITCODE'));
+  assert.ok(hook?.command.startsWith(`& { $PSNativeCommandArgumentPassing = 'Legacy'; & `));
+  assert.ok(hook?.command.endsWith('"--gate" "`"`"" }\nexit $LASTEXITCODE'));
   const status = claudeStatusLine(['node.exe', 'status.js', '--repo', repo, '--exclude', '"$x"'], 'win32');
   assert.match(status.command, /^powershell\.exe -NoProfile -NonInteractive -EncodedCommand /);
   assert.equal(Buffer.from(status.command.split(' ').at(-1)!, 'base64').toString('utf16le'),
-    '& "node.exe" "status.js" "--repo" "C:\\Users\\O\'Neil\\my `$repo %PATH% & files" "--exclude" "`"`$x`""');
+    `& { $PSNativeCommandArgumentPassing = 'Legacy'; & "node.exe" "status.js" "--repo" "C:\\Users\\O'Neil\\my \`$repo %PATH% & files" "--exclude" "\`"\`"\`"\`$x\`"\`"\`"" }`);
   const [posix] = claudeHook(events, repo, '', [], 'linux');
   assert.ok(posix?.command.endsWith(`'--repo' 'C:\\Users\\O'\\''Neil\\my $repo %PATH% & files' '--gate' ''`));
   assert.equal(claudeStatusLine(['node', "o'neil", '$x', ''], 'linux').command, `'node' 'o'\\''neil' '$x' ''`);
