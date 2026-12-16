@@ -21,8 +21,8 @@ export const CLIENT_LABEL: Record<ClientName, string> = {
   pi: 'Pi', omp: 'OMP', antigravity: 'Google Antigravity CLI',
 };
 
-// Headless Ask needs enforceable no-shell/no-file/Docs-MCP-only controls; payment review needs read-only isolation.
-export const HEADLESS_ASK_CLIENTS = ['claude'] as const;
+// Headless Ask runs Claude Code in a restricted Docs-only session or Codex in a read-only sandbox with public Docs MCP only.
+export const HEADLESS_ASK_CLIENTS = ['claude', 'codex'] as const;
 export type AskClientName = (typeof HEADLESS_ASK_CLIENTS)[number];
 export const REVIEW_CLIENTS = ['claude', 'codex'] as const;
 export type ReviewClientName = (typeof REVIEW_CLIENTS)[number];
@@ -1574,7 +1574,7 @@ export const CODEX_ASK_REQUIRED_FLAGS = [
   '--json',
 ] as const;
 
-export const ASK_HELP_ARGS: Record<'claude' | 'codex', readonly string[]> = {
+export const ASK_HELP_ARGS: Record<AskClientName, readonly string[]> = {
   claude: ['--help'],
   codex: ['exec', '--help'],
 };
@@ -1584,7 +1584,7 @@ const CLAUDE_ASK_DENY = [
   'NotebookEdit', 'WebFetch', 'WebSearch', 'Agent', 'Skill', 'mcp__straddle-api__*',
 ] as const;
 
-export function hasRequiredAskFlags(client: 'claude' | 'codex', helpText: string): boolean {
+export function hasRequiredAskFlags(client: AskClientName, helpText: string): boolean {
   const hasFlag = (flag: string) => new RegExp(`(?:^|[\\s,])${flag}(?=$|[\\s,=<>\\[])`, 'm').test(helpText);
   if (client === 'claude') {
     return CLAUDE_ASK_REQUIRED_FLAGS.every(hasFlag)

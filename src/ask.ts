@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { downloadRelease, isOffline, listReleases, loadCachedRelease, loadLocalBundle, pickRelease } from './bundle.ts';
 import {
-  askCommand, ASK_DOCS_TOOL, BINARY, clientLogin, CLIENT_LABEL, hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS,
+  ASK_DOCS_TOOL, ASK_HELP_ARGS, askCommand, BINARY, clientLogin, CLIENT_LABEL, codexAskMcp,
+  hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, LOGIN_COMMAND,
   type AskClientName, type ClientName,
 } from './clients.ts';
 import { field, parseJson, text } from './json.ts';
@@ -63,29 +64,45 @@ function safeText(raw: string, key: string | undefined): string {
   return redact(key ? clean.replaceAll(key, '[redacted]') : clean, { prose: true });
 }
 
+const ASK_PERMISSION_NOTICE: Record<AskClientName, string> = {
+  claude: 'Claude Code runs in a restricted Docs-only session with no shell, file, or Straddle account access.',
+  codex: 'Codex runs in a read-only sandbox with public Docs MCP only. Read-only prevents edits, but doesn’t guarantee it can’t read files. No Straddle account access.',
+};
+
+export function askPermissionNotice(client: AskClientName): string {
+  return ASK_PERMISSION_NOTICE[client];
+}
+
 function topicDocPath(question: string): string {
   return topics.find(topic => topic.pattern.test(question))?.doc ?? 'guides/coreconcepts';
 }
 
-export function askHandoffLines(rawQuestion: string, key?: string, client?: ClientName): string[] {
+export function askDocLinks(rawQuestion: string, key?: string): string[] {
   const question = safeText(rawQuestion, key).trim();
   const doc = topicDocPath(question);
+  return [
+    `https://docs.straddle.com/${doc}`,
+    'https://docs.straddle.com/guides/overview',
+  ];
+}
+
+export function askHandoffLines(rawQuestion: string, key?: string, client?: ClientName): string[] {
+  const question = safeText(rawQuestion, key).trim();
   const intro = client
     ? [
-      `${CLIENT_LABEL[client]} can't limit a headless Ask session to the public Docs MCP. Wizard did not start ${CLIENT_LABEL[client]}. Your question was not sent to another agent. Use --client claude or copy the message below.`,
+      `${CLIENT_LABEL[client]} does not support headless Ask in Wizard. Wizard did not start ${CLIENT_LABEL[client]}. Your question was not sent to another agent. Use --client claude or --client codex, or copy the message below.`,
       'Open in your agent (no automatic send):',
     ]
     : [
-      'Only Claude Code can enforce a headless Ask session limited to the public Docs MCP with no shell, file, or ambient tools.',
-      'Nothing was sent automatically. Paste this into Codex, Cursor, or another agent that has the Straddle plugin:',
+      'Headless Ask in Wizard supports Claude Code (restricted Docs-only session) and Codex (read-only sandbox with public Docs MCP only).',
+      'Nothing was sent automatically. Paste this into Cursor or another agent that has the Straddle plugin:',
     ];
   return [
     'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
     ...intro,
     `Use the ${ASK_SKILL} skill.`,
     question,
-    `https://docs.straddle.com/${doc}`,
-    'https://docs.straddle.com/guides/overview',
+    ...askDocLinks(question, key),
   ];
 }
 
@@ -201,23 +218,34 @@ function addPassages(passages: Passage[], source: string, content: string) {
   }
 }
 
+function collectDocsTexts(results: readonly unknown[], passages: Passage[]) {
+  for (const result of results) {
+    const raw = text(field(result, 'text'));
+    if (!raw) continue;
+    // Scalar's relative operation IDs are not public links. A guide fragment can point to a neighboring section.
+    const guide = /^\[Guide: docs\.straddle\.com\]\r?\nTitle: ([^\r\n]*)\r?\nLink: (https:\/\/docs\.straddle\.com\/[\w./-]+)(?:#[^\s]*)?\r?\nPage: [^\n]*\nContent: ([\s\S]+)/.exec(raw);
+    if (!guide) continue;
+    const content = guide[3]!.replaceAll('\r\n', '\n');
+    const title = guide[1] + '\n';
+    addPassages(passages, guide[2]!, content.startsWith(title) ? content.slice(title.length) : content);
+  }
+}
+
 function collectDocs(record: unknown, passages: Passage[]) {
   const blocks = field(field(record, 'message'), 'content');
   if (!Array.isArray(blocks)) return;
   for (const block of blocks) {
     const results = field(block, 'content');
     if (field(block, 'type') !== 'tool_result' || field(block, 'is_error') || !Array.isArray(results)) continue;
-    for (const result of results) {
-      const raw = text(field(result, 'text'));
-      if (!raw) continue;
-      // Scalar's relative operation IDs are not public links. A guide fragment can point to a neighboring section.
-      const guide = /^\[Guide: docs\.straddle\.com\]\r?\nTitle: ([^\r\n]*)\r?\nLink: (https:\/\/docs\.straddle\.com\/[\w./-]+)(?:#[^\s]*)?\r?\nPage: [^\n]*\nContent: ([\s\S]+)/.exec(raw);
-      if (!guide) continue;
-      const content = guide[3]!.replaceAll('\r\n', '\n');
-      const title = guide[1] + '\n';
-      addPassages(passages, guide[2]!, content.startsWith(title) ? content.slice(title.length) : content);
-    }
+    collectDocsTexts(results, passages);
   }
+}
+
+function collectCodexDocs(item: unknown, docsServer: string, passages: Passage[]) {
+  if (field(item, 'server') !== docsServer || field(item, 'tool') !== 'search-documentation') return;
+  if (field(item, 'status') !== 'completed' || field(item, 'error') != null) return;
+  const content = field(field(item, 'result'), 'content');
+  if (Array.isArray(content)) collectDocsTexts(content, passages);
 }
 
 function citedLine(line: string, passages: readonly Passage[]): { citation: string } | { handoff: keyof typeof handoffs } | null {
@@ -269,12 +297,19 @@ function askEnv(source: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
 
 async function invoke(
   bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
-  write: AskOptions['write'], signal?: AbortSignal, onStderr?: (chunk: string) => void,
+  write: AskOptions['write'], signal?: AbortSignal, onStderr?: (chunk: string) => void, stdin?: string,
 ) {
   if (signal?.aborted) return 130;
   const windows = process.platform === 'win32';
   const command = prepareCommand(bin, args, env);
-  const child = spawn(command.bin, command.args, { ...command.options, cwd, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(command.bin, command.args, {
+    ...command.options, cwd, detached: !windows, windowsHide: true,
+    stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+  if (stdin !== undefined && child.stdin) {
+    child.stdin.on('error', () => { });
+    child.stdin.end(stdin);
+  }
   let interrupted: number | undefined;
   const stop = () => {
     if (!child.pid) return;
@@ -292,8 +327,8 @@ async function invoke(
   signal?.addEventListener('abort', onInt, { once: true });
   const timeout = setTimeout(stop, timeoutMs);
   try {
-    child.stdout.setEncoding('utf8').on('data', write);
-    child.stderr.setEncoding('utf8').on('data', chunk => { onStderr?.(chunk); });
+    child.stdout!.setEncoding('utf8').on('data', write);
+    child.stderr!.setEncoding('utf8').on('data', chunk => { onStderr?.(chunk); });
     const code = await new Promise<number | null>(resolve => {
       child.once('error', () => resolve(null));
       child.once('close', resolve);
@@ -311,12 +346,14 @@ async function invoke(
 type ClientSelection =
   | { kind: 'ready'; client: AskClientName; bin: string }
   | { kind: 'unsupported_flags'; client: AskClientName }
-  | { kind: 'none' }
+  | { kind: 'signed_out'; client: AskClientName }
+  | { kind: 'missing'; client?: AskClientName }
   | { kind: 'interrupted'; code: 130 | 143 };
 
 async function selectClient(chosen: AskClientName | undefined, opts: AskOptions, dir: string): Promise<ClientSelection> {
   const env = askEnv(opts.env, dir);
   let unsupported: AskClientName | undefined;
+  let signedOut: AskClientName | undefined;
   for (const client of chosen ? [chosen] : HEADLESS_ASK_CLIENTS) {
     const bin = resolveExecutable(BINARY[client], env, { cwd: dir });
     if (!bin) continue;
@@ -325,16 +362,21 @@ async function selectClient(chosen: AskClientName | undefined, opts: AskOptions,
       if (stdout.length < 64 * 1024) stdout += chunk;
     }, opts.signal);
     if (code === 130 || code === 143) return { kind: 'interrupted', code };
-    if (code !== 0 || clientLogin(client, code, stdout) !== true) continue;
+    if (code !== 0 || clientLogin(client, code, stdout) !== true) {
+      signedOut ??= client;
+      continue;
+    }
     let help = '';
-    const helpCode = await invoke(bin, ['--help'], dir, env, 10_000, chunk => {
+    const helpCode = await invoke(bin, [...ASK_HELP_ARGS[client]], dir, env, 10_000, chunk => {
       if (help.length < 256 * 1024) help += chunk;
     }, opts.signal);
     if (helpCode === 130 || helpCode === 143) return { kind: 'interrupted', code: helpCode };
     if (helpCode === 0 && hasRequiredAskFlags(client, help)) return { kind: 'ready', client, bin };
     unsupported ??= client;
   }
-  return unsupported ? { kind: 'unsupported_flags', client: unsupported } : { kind: 'none' };
+  if (unsupported) return { kind: 'unsupported_flags', client: unsupported };
+  if (signedOut) return { kind: 'signed_out', client: signedOut };
+  return { kind: 'missing', client: chosen };
 }
 
 type InitFailure = 'isolation' | 'docs_mcp';
@@ -353,17 +395,41 @@ function inspectClaudeInit(record: unknown): InitFailure | null {
   return null;
 }
 
-// Claude repeats the streamed answer in assistant and result records. Never forward raw events or tool inputs.
-function claudeStream(passages: Passage[], emit: AskOptions['write'], onInitFailure: (failure: InitFailure) => void) {
+function jsonlReader(onLine: (line: string) => void, stopped: () => boolean = () => false) {
   let pending = '';
   let lineBytes = 0;
+  return {
+    write(chunk: string) {
+      if (stopped()) return;
+      for (let start = 0; start < chunk.length;) {
+        const end = chunk.indexOf('\n', start);
+        const part = chunk.slice(start, end < 0 ? undefined : end);
+        // Skip an oversized tool event through its newline, never treating its tail as a new event.
+        lineBytes += Buffer.byteLength(part);
+        pending = lineBytes > 1024 * 1024 ? '' : pending + part;
+        if (end < 0) return;
+        if (pending) onLine(pending);
+        pending = '';
+        lineBytes = 0;
+        start = end + 1;
+      }
+    },
+    flush() {
+      if (pending && !stopped()) onLine(pending);
+      pending = '';
+      lineBytes = 0;
+    },
+  };
+}
+
+// Claude repeats the streamed answer in assistant and result records. Never forward raw events or tool inputs.
+function claudeStream(passages: Passage[], emit: AskOptions['write'], onInitFailure: (failure: InitFailure) => void) {
   let initialized = false;
   let streamed = false;
   let answered = false;
   let failed = false;
   let initFailure: InitFailure | null = null;
-  const event = (line: string) => {
-    if (initFailure) return;
+  const reader = jsonlReader(line => {
     const record = parseJson(line);
     const type = field(record, 'type');
     const init = type === 'system' && field(record, 'subtype') === 'init';
@@ -396,33 +462,54 @@ function claudeStream(passages: Passage[], emit: AskOptions['write'], onInitFail
       const result = text(field(record, 'result'));
       if (!failed && !answered && result) emit(result);
     }
-  };
+  }, () => initFailure !== null);
   return {
-    write(chunk: string) {
-      if (initFailure) return;
-      for (let start = 0; start < chunk.length;) {
-        const end = chunk.indexOf('\n', start);
-        const part = chunk.slice(start, end < 0 ? undefined : end);
-        // Skip an oversized tool event through its newline, never treating its tail as a new event.
-        lineBytes += Buffer.byteLength(part);
-        pending = lineBytes > 1024 * 1024 ? '' : pending + part;
-        if (end < 0) return;
-        if (pending) event(pending);
-        pending = '';
-        lineBytes = 0;
-        start = end + 1;
-      }
-    },
+    write: reader.write,
     finish() {
-      if (pending && !initFailure) event(pending);
+      reader.flush();
       return { valid: initialized && !failed, initFailure };
     },
   };
 }
 
-function classifyAskStderr(stderr: string, label: string): string | undefined {
+function codexStream(passages: Passage[], docsServer: string, emit: AskOptions['write']) {
+  let started = false;
+  let completed = false;
+  let failed = false;
+  const reader = jsonlReader(line => {
+    const record = parseJson(line);
+    const type = field(record, 'type');
+    if (type === 'thread.started' || type === 'turn.started') {
+      started = true;
+    } else if (type === 'turn.completed') {
+      completed = true;
+    } else if (type === 'turn.failed') {
+      failed = true;
+    } else if (type === 'item.completed') {
+      const item = field(record, 'item');
+      const itemType = field(item, 'type');
+      if (itemType === 'mcp_tool_call') {
+        collectCodexDocs(item, docsServer, passages);
+      } else if (itemType === 'agent_message') {
+        const part = text(field(item, 'text'));
+        if (part) emit(part + '\n');
+      }
+    }
+  });
+  return {
+    write: reader.write,
+    finish() {
+      reader.flush();
+      return { valid: started && completed && !failed, initFailure: null as InitFailure | null };
+    },
+  };
+}
+
+function classifyAskStderr(stderr: string, client: AskClientName): string | undefined {
+  const label = CLIENT_LABEL[client];
   if (/unknown option|unrecognized option|unexpected argument/i.test(stderr)) {
-    return `${label} does not support the required headless Ask isolation flags. Update ${label}, or use the ${ASK_SKILL} skill in your own agent.`;
+    const qualifier = client === 'claude' ? 'isolation ' : 'read-only ';
+    return `${label} does not support the required headless Ask ${qualifier}flags. Update ${label}, or use the ${ASK_SKILL} skill in your own agent.`;
   }
   if (/\b429\b|rate[- ]?limit|too many requests/i.test(stderr)) {
     return `${label} is rate-limited right now. Wait a moment and try again, or use the public docs below.`;
@@ -437,15 +524,13 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   if (!question) return 2;
   const fallback = (reason: string) => {
     if (signal?.aborted) return 130;
-    const doc = topicDocPath(question);
     write([
       reason,
       'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
       'Open in your agent (no automatic send):',
       `Use the ${ASK_SKILL} skill.`,
       question,
-      `https://docs.straddle.com/${doc}`,
-      'https://docs.straddle.com/guides/overview',
+      ...askDocLinks(question, env.STRADDLE_API_KEY),
       '',
     ].join('\n'));
     return 1;
@@ -465,11 +550,19 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     if (selected.kind === 'interrupted') return selected.code;
     if (selected.kind === 'unsupported_flags') {
       const name = CLIENT_LABEL[selected.client];
-      return fallback(`${name} does not support the required headless Ask isolation flags. Update ${name}, or use the ${ASK_SKILL} skill in your own agent.`);
+      const qualifier = selected.client === 'claude' ? 'isolation ' : 'read-only ';
+      return fallback(`${name} does not support the required headless Ask ${qualifier}flags. Update ${name}, or use the ${ASK_SKILL} skill in your own agent.`);
     }
-    if (selected.kind === 'none') {
-      const name = chosen ? CLIENT_LABEL[chosen] : 'Claude Code';
-      return fallback(`No local agent is ready. Install and sign in to ${name}, then run \`${prefix} doctor\`.`);
+    if (selected.kind === 'signed_out') {
+      const name = CLIENT_LABEL[selected.client];
+      return fallback(`${name} is not signed in. Sign in to ${name} with \`${LOGIN_COMMAND[selected.client]}\`, then run \`${prefix} doctor\`.`);
+    }
+    if (selected.kind === 'missing') {
+      if (selected.client) {
+        const name = CLIENT_LABEL[selected.client];
+        return fallback(`${name} is not installed. Install ${name} and sign in with \`${LOGIN_COMMAND[selected.client]}\`, then run \`${prefix} doctor\`.`);
+      }
+      return fallback(`No local agent is ready. Install and sign in to Claude Code or Codex, then run \`${prefix} doctor\`.`);
     }
     const { client, bin } = selected;
     const label = CLIENT_LABEL[client];
@@ -498,7 +591,21 @@ export async function runAsk(opts: AskOptions): Promise<number> {
     return await withTemp(async configDir => {
       const workDir = join(configDir, 'work');
       mkdirSync(workDir, { mode: 0o700 });
-      const command = askCommand({ client, question, instructions: safeText(instructions, env.STRADDLE_API_KEY), configDir });
+      const childEnv = askEnv(env, workDir);
+      const safeInstructions = safeText(instructions, env.STRADDLE_API_KEY);
+      let docsServer = 'straddle-docs';
+      let command;
+      if (client === 'codex') {
+        const mcp = await codexAskMcp(workDir, childEnv, signal, bin);
+        if (!mcp.ok) {
+          if ('interrupted' in mcp) return 130;
+          return fallback(mcp.reason);
+        }
+        docsServer = mcp.docsServer;
+        command = askCommand({ client: 'codex', question, instructions: safeInstructions, workDir, codexConfig: mcp.config, docsServer });
+      } else {
+        command = askCommand({ client: 'claude', question, instructions: safeInstructions, configDir });
+      }
       // The last line can flag a conflict that invalidates every earlier quote.
       let reply = '';
       const emit = (chunk: string) => {
@@ -510,17 +617,20 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       const forwardAbort = () => runAbort.abort();
       signal?.addEventListener('abort', forwardAbort, { once: true });
       let initAborted = false;
-      const stream = claudeStream(passages, emit, () => {
-        initAborted = true;
-        runAbort.abort();
-      });
+      const stream = client === 'codex'
+        ? codexStream(passages, docsServer, emit)
+        : claudeStream(passages, emit, () => {
+          initAborted = true;
+          runAbort.abort();
+        });
       let stderr = '';
       write(`Asking ${label} ...\n`);
+      write(`${askPermissionNotice(client)}\n`);
       let code: number | null;
       try {
-        code = await invoke(bin, command.args, workDir, askEnv(env, workDir), 120_000, stream.write, runAbort.signal, chunk => {
+        code = await invoke(bin, command.args, workDir, childEnv, 120_000, stream.write, runAbort.signal, chunk => {
           if (stderr.length < 16 * 1024) stderr += chunk;
-        });
+        }, command.stdin);
       } finally {
         signal?.removeEventListener('abort', forwardAbort);
       }
@@ -533,7 +643,7 @@ export async function runAsk(opts: AskOptions): Promise<number> {
         return fallback(`${label} could not connect to the public Docs MCP. Check your connection and try again, or use the public docs below.`);
       }
       if (!initAborted && (code === 130 || code === 143)) return code;
-      if (code !== 0 || !valid) return fallback(classifyAskStderr(stderr, label) ?? failure);
+      if (code !== 0 || !valid) return fallback(classifyAskStderr(stderr, client) ?? failure);
       if (reply.length > 64 * 1024) return fallback('The reply was too long to verify. Try a narrower question.');
       if (/\[\[\s*conflicting-sources\s*\]\]/.test(reply) || normalizeQuote(reply).includes(handoffs['conflicting-sources'])) {
         write(`${handoffs['conflicting-sources']}\n`);
