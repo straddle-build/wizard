@@ -14,6 +14,8 @@ import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHan
 import { PROGRAMS, isRunnableSkill, type ProgramName } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { WIZARD_DIR, loadReceipt, type Mode } from './receipt.ts';
+import { ReceiptConflict } from './receipt-store.ts';
+import { StateFileError } from './state-files.ts';
 import { REVIEW_SKILL, formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
 import { generatePrSummary } from './summary.ts';
 import { sanitize } from './tui.ts';
@@ -398,6 +400,7 @@ async function review(): Promise<number> {
   const baseErr = validateBaseRef(values.base);
   if (baseErr) return usageError(baseErr);
 
+  if (values.mode !== undefined && values.mode !== 'auto') return usageError('Unknown mode. Use auto for payment review.');
   let explicitClient: ReviewClientName | undefined;
   if (values.client !== undefined) {
     if (values.client === 'cursor') {
@@ -420,7 +423,7 @@ async function review(): Promise<number> {
     ci,
     json,
     client: explicitClient,
-    prepare: async () => {
+    prepare: async (signal) => {
       let client: ReviewClientName;
       if (explicitClient) {
         const state = inspectClient(explicitClient, env);
@@ -438,8 +441,9 @@ async function review(): Promise<number> {
         }
         client = found[0]!;
       }
+      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
       const bundleIo = json ? new Prompter(process.stdin, process.stderr) : io();
-      const check = await prepareBundle(bundleIo, { override: bundlePath, env }, Boolean(values.yes || ci));
+      const check = await prepareBundle(bundleIo, { override: bundlePath, env, signal }, Boolean(values.yes || ci));
       if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
       if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
       if (!hasReview(check.bundle)) {
@@ -448,6 +452,11 @@ async function review(): Promise<number> {
       return { ok: true, client, bundle: check.bundle };
     },
   });
+  if (result.status === 'cancelled') {
+    const line = json ? JSON.stringify(result, null, 2) : formatReviewSummary(result);
+    process.stdout.write(`${line}\n`, () => process.exit(result.exitCode));
+    return result.exitCode;
+  }
   return emit(result);
 }
 
@@ -482,4 +491,8 @@ async function main(): Promise<number> {
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${USAGE}`);
 }
-process.exitCode = await main();
+process.exitCode = await main().catch(error => {
+  if (!(error instanceof ReceiptConflict || error instanceof StateFileError)) throw error;
+  process.stderr.write(`${sanitize(error.message)}\n`);
+  return 1;
+});

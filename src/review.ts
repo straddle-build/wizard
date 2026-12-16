@@ -9,6 +9,7 @@ import { followCodex } from './codex.ts';
 import { globPattern, openRegular } from './discovery.ts';
 import { outsideFence, readObservedEvents, transcriptAssistantMessages, type Rollout } from './events.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
+import { setImmediate as immediate } from 'node:timers/promises';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { WIZARD_DIR } from './receipt.ts';
@@ -536,13 +537,27 @@ export function diffHeadTreeHash(
   }
 }
 
-export function writeDiffReviewScope(
+interface PlannedDiffReviewScope {
+  baseRef: string;
+  baseCommit: string;
+  effectiveBaseCommit: string;
+  headCommit: string;
+  hash: string;
+  changes: DiffChange[];
+  headEntries: KeptTreeEntry[];
+  baseMap: Map<string, KeptTreeEntry>;
+}
+
+type PlannedDiffReviewScopeResult =
+  | { ok: true; plan: PlannedDiffReviewScope }
+  | { ok: false; reason: string };
+
+function planDiffReviewScope(
   repo: string,
   baseRef: string,
   env: NodeJS.ProcessEnv,
   exclude: readonly string[],
-  dir: string,
-): DiffReviewScopeResult {
+): PlannedDiffReviewScopeResult {
   const refError = validateBaseRef(baseRef);
   if (refError) return { ok: false, reason: refError };
   if (exclude.some((g) => /[\r\n]/.test(g))) return { ok: false, reason: 'an --exclude path holds a line break' };
@@ -601,6 +616,31 @@ export function writeDiffReviewScope(
     }
     changes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
+    return {
+      ok: true,
+      plan: {
+        baseRef,
+        baseCommit,
+        effectiveBaseCommit,
+        headCommit,
+        hash: headTree.hash,
+        changes,
+        headEntries: headTree.entries,
+        baseMap,
+      },
+    };
+  } catch (error) {
+    return { ok: false, reason: failure(error) };
+  }
+}
+
+function materializeDiffReviewScope(
+  repo: string,
+  plan: PlannedDiffReviewScope,
+  dir: string,
+  env: NodeJS.ProcessEnv,
+): DiffReviewScopeResult {
+  try {
     const relDir = relative(repo, dir);
     if (!relDir || relDir === '..' || relDir.startsWith(`..${sep}`) || isAbsolute(relDir)) {
       return { ok: false, reason: 'review scope directory must be inside the repository' };
@@ -618,15 +658,15 @@ export function writeDiffReviewScope(
     const scopeDirProblem = ensureRealDir(repo, [...scopeSegments, 'start']);
     if (scopeDirProblem) return { ok: false, reason: scopeDirProblem };
 
-    const changesText = `code-hash ${headTree.hash}\n${changes.map((c) => `${c.kind} ${c.path}\n`).join('')}`;
+    const changesText = `code-hash ${plan.hash}\n${plan.changes.map((c) => `${c.kind} ${c.path}\n`).join('')}`;
     writeFileAtomicNoFollow(join(dir, 'changes.txt'), changesText);
     writeFileAtomicNoFollow(join(dir, 'plan-hash.txt'), 'none\n');
 
-    for (const change of changes) {
+    for (const change of plan.changes) {
       if (change.kind === 'added') continue;
-      const prev = baseMap.get(change.path);
+      const prev = plan.baseMap.get(change.path);
       if (!prev) continue;
-      const blob = gitRaw(repo, ['cat-file', 'blob', `${effectiveBaseCommit}:${prev.fullPath}`], env);
+      const blob = gitRaw(repo, ['cat-file', 'blob', `${plan.effectiveBaseCommit}:${prev.fullPath}`], env);
       const pathSegments = change.path.split('/');
       const startParentProblem = ensureRealDir(join(dir, 'start'), pathSegments.slice(0, -1));
       if (startParentProblem) return { ok: false, reason: startParentProblem };
@@ -636,19 +676,31 @@ export function writeDiffReviewScope(
     return {
       ok: true,
       scope: {
-        baseRef,
-        baseCommit,
-        effectiveBaseCommit,
-        headCommit,
-        hash: headTree.hash,
-        changes,
-        headEntries: headTree.entries,
+        baseRef: plan.baseRef,
+        baseCommit: plan.baseCommit,
+        effectiveBaseCommit: plan.effectiveBaseCommit,
+        headCommit: plan.headCommit,
+        hash: plan.hash,
+        changes: plan.changes,
+        headEntries: plan.headEntries,
         scopeDir: dir,
       },
     };
   } catch (error) {
     return { ok: false, reason: failure(error) };
   }
+}
+
+export function writeDiffReviewScope(
+  repo: string,
+  baseRef: string,
+  env: NodeJS.ProcessEnv,
+  exclude: readonly string[],
+  dir: string,
+): DiffReviewScopeResult {
+  const planned = planDiffReviewScope(repo, baseRef, env, exclude);
+  if (!planned.ok) return planned;
+  return materializeDiffReviewScope(repo, planned.plan, dir, env);
 }
 
 export function cleanReviewReport(hash: string): string {
@@ -865,7 +917,7 @@ export interface StandaloneReviewOptions {
   json: boolean;
   client?: ReviewClientName;
   bundle?: Bundle;
-  prepare?: () => Promise<{ ok: true; client: ReviewClientName; bundle: Bundle } | { ok: false; reason: string; exitCode?: number }>;
+  prepare?: (signal?: AbortSignal) => Promise<{ ok: true; client: ReviewClientName; bundle: Bundle } | { ok: false; reason: string; exitCode?: number }>;
 }
 
 function emptyCounts(): FindingCounts {
@@ -994,7 +1046,7 @@ function worktreeDigest(
             continue;
           }
           const fileHash = createHash(entry?.sha.length === 40 ? 'sha1' : 'sha256').update(`blob ${fdStat.size}\0`);
-          for (;;) {
+          for (; ;) {
             const n = readSync(fd, chunk, 0, chunk.length, null);
             if (n === 0) break;
             fileHash.update(chunk.subarray(0, n));
@@ -1017,26 +1069,85 @@ function worktreeDigest(
   }
 }
 
+type ReviewCancelSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP';
+
+const CANCEL_SIGNALS: readonly ReviewCancelSignal[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+const CANCEL_EXIT_CODE: Record<ReviewCancelSignal, number> = {
+  SIGHUP: 129,
+  SIGINT: 130,
+  SIGTERM: 143,
+};
+
+function createReviewCancellation() {
+  const abort = new AbortController();
+  const cancelled = Promise.withResolvers<ReviewCancelSignal>();
+  let received: ReviewCancelSignal | null = null;
+  let forward: ((signal: NodeJS.Signals) => void) | undefined;
+  function onSignal(signal: ReviewCancelSignal) {
+    if (received) {
+      forward?.('SIGKILL');
+      return;
+    }
+    received = signal;
+    abort.abort(signal);
+    cancelled.resolve(signal);
+    forward?.(signal === 'SIGINT' ? 'SIGTERM' : signal);
+  }
+  const listeners = CANCEL_SIGNALS.map(sig => {
+    const listener = () => onSignal(sig);
+    process.on(sig, listener);
+    return () => process.off(sig, listener);
+  });
+  return {
+    signal: abort.signal,
+    cancelled: cancelled.promise,
+    cancelledBy: () => received,
+    attachChild(signalTree: (signal: NodeJS.Signals) => void) {
+      forward = signalTree;
+      return () => { forward = undefined; };
+    },
+    async flush() {
+      // Signals received during synchronous Git or client calls need a poll turn before launch.
+      if (!received) await immediate();
+      if (!received) await immediate();
+      return received;
+    },
+    dispose() {
+      for (const remove of listeners) remove();
+    },
+  };
+}
+
+type ReviewCancellation = ReturnType<typeof createReviewCancellation>;
+
 interface ReviewProcessExit {
   code: number | null;
   signal: NodeJS.Signals | null;
   error: string | null;
-  cancelled: boolean;
+  cancelSignal: ReviewCancelSignal | null;
   stdout: string;
   stderr: string;
 }
 
-function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv, capture: boolean): Promise<ReviewProcessExit> {
+async function runReviewProcess(
+  command: Command,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  capture: boolean,
+  cancellation: ReviewCancellation,
+): Promise<ReviewProcessExit> {
   const bin = resolveExecutable(command.bin, env, { cwd });
-  if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT`, cancelled: false, stdout: '', stderr: '' });
+  if (!bin) return Promise.resolve({ code: null, signal: null, error: `spawn ${command.bin} ENOENT`, cancelSignal: null, stdout: '', stderr: '' });
   const { promise, resolve } = Promise.withResolvers<ReviewProcessExit>();
   let child: ChildProcess;
   try {
+    const signal = await cancellation.flush();
+    if (signal) return { code: null, signal, error: null, cancelSignal: signal, stdout: '', stderr: '' };
     child = spawn(bin, command.args, { cwd, env, stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
   } catch (error) {
-    return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelled: false, stdout: '', stderr: '' });
+    return Promise.resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error), cancelSignal: null, stdout: '', stderr: '' });
   }
-  let cancelled = false;
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   let stdoutBytes = 0;
@@ -1087,29 +1198,16 @@ function runReviewProcess(command: Command, cwd: string, env: NodeJS.ProcessEnv,
       try { process.kill(pid, signal); } catch { /* already exited */ }
     }
   };
-  const onSigint = () => {
-    const sig: NodeJS.Signals = cancelled ? 'SIGKILL' : 'SIGTERM';
-    cancelled = true;
-    signalTree(sig);
-  };
-  const forward = (signal: NodeJS.Signals) => {
-    signalTree(signal);
-  };
-  process.on('SIGINT', onSigint);
-  process.on('SIGTERM', forward);
-  process.on('SIGHUP', forward);
-  const cleanup = () => {
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', forward);
-    process.off('SIGHUP', forward);
-  };
+  const detachChild = cancellation.attachChild(signalTree);
   child.on('error', (error) => {
-    cleanup();
-    resolve({ code: null, signal: null, error: error.message, cancelled, stdout: '', stderr: '' });
+    detachChild();
+    const cancelSignal = cancellation.cancelledBy();
+    resolve({ code: null, signal: null, error: error.message, cancelSignal, stdout: '', stderr: '' });
   });
   child.on('close', (code, signal) => {
-    cleanup();
-    resolve({ code, signal, error: null, cancelled: cancelled || signal === 'SIGINT', stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
+    detachChild();
+    const cancelSignal = cancellation.cancelledBy() ?? (signal === 'SIGINT' ? 'SIGINT' : null);
+    resolve({ code, signal, error: null, cancelSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
   });
   return promise;
 }
@@ -1142,75 +1240,131 @@ export function reviewErrorResult(
   };
 }
 
+function cancelledReviewResult(
+  opts: { repo: string; baseRef: string; ci: boolean; client?: ReviewClientName | null },
+  signal: ReviewCancelSignal,
+  scope?: Partial<Pick<DiffReviewScope, 'baseCommit' | 'effectiveBaseCommit' | 'headCommit' | 'hash' | 'changes'>>,
+): StandaloneReviewResult {
+  return reviewErrorResult(
+    { ...opts, exitCode: CANCEL_EXIT_CODE[signal], status: 'cancelled' },
+    'payment review cancelled',
+    scope,
+  );
+}
+
 export async function runStandaloneReview(opts: StandaloneReviewOptions): Promise<StandaloneReviewResult> {
-  const { repo, baseRef, ci } = opts;
+  const { repo, baseRef, exclude, env, ci } = opts;
   const reviewId = randomUUID();
   const relativeScope = `${WIZARD_DIR}/reviews/${reviewId}/review-scope`;
   const reviewDir = join(repo, WIZARD_DIR, 'reviews', reviewId);
   const errorResult = (reason: string) => reviewErrorResult({ repo, baseRef, ci, client: opts.client }, reason);
+  const cancellation = createReviewCancellation();
+  let removeScope: (() => void) | null = null;
   try {
+    const earlySig = await cancellation.flush();
+    if (earlySig) {
+      return cancelledReviewResult({ repo, baseRef, ci, client: opts.client ?? null }, earlySig);
+    }
+    const planned = planDiffReviewScope(repo, baseRef, env, exclude);
+    const afterPlanSig = await cancellation.flush();
+    if (afterPlanSig) {
+      return cancelledReviewResult({ repo, baseRef, ci, client: opts.client ?? null }, afterPlanSig, planned.ok ? planned.plan : undefined);
+    }
+    if (!planned.ok) {
+      return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, planned.reason);
+    }
+    const { plan } = planned;
+    if (plan.changes.length === 0) {
+      const saved = saveReport(repo, cleanReviewReport(plan.hash));
+      if (!saved.ok) {
+        return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, saved.reason, plan);
+      }
+      return {
+        ok: true,
+        exitCode: 0,
+        status: 'clean',
+        blocking: false,
+        repository: repo,
+        baseRef,
+        baseCommit: plan.baseCommit,
+        effectiveBaseCommit: plan.effectiveBaseCommit,
+        headCommit: plan.headCommit,
+        codeHash: plan.hash,
+        client: opts.client ?? null,
+        ci,
+        filesReviewed: 0,
+        changedFiles: [],
+        reportPath: join(repo, REVIEW_REPORT),
+        counts: emptyCounts(),
+        findings: [],
+      };
+    }
     const problem = ensureRealDir(repo, [WIZARD_DIR, 'reviews']);
-    if (problem) return errorResult(problem);
+    if (problem) {
+      const sig = await cancellation.flush();
+      if (sig) return cancelledReviewResult({ repo, baseRef, ci, client: opts.client ?? null }, sig, plan);
+      return errorResult(problem);
+    }
     try {
       writeFileSync(join(repo, WIZARD_DIR, 'reviews', '.gitignore'), '*\n', { flag: 'wx' });
     } catch (error) {
       if (field(error, 'code') !== 'EEXIST') throw error;
     }
+    // A journey or prompt handler can exit synchronously before async cleanup resumes.
+    removeScope = () => {
+      try { rmSync(reviewDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    };
+    process.once('exit', removeScope);
     mkdirSync(reviewDir, { mode: 0o700 });
-    try {
-      return await runScopedReview(opts, reviewDir, relativeScope);
-    } finally {
-      rmSync(reviewDir, { recursive: true, force: true });
-    }
+    return await runScopedReview(opts, plan, reviewDir, relativeScope, cancellation);
   } catch (error) {
+    const sig = await cancellation.flush();
+    if (sig) return cancelledReviewResult({ repo, baseRef, ci, client: opts.client ?? null }, sig);
     return errorResult(failure(error));
+  } finally {
+    try {
+      if (removeScope) {
+        process.off('exit', removeScope);
+        removeScope();
+        if (lstatSync(reviewDir, { throwIfNoEntry: false })) {
+          return errorResult(`Could not remove private review copies at ${reviewDir}. Check directory permissions.`);
+        }
+      }
+    } finally {
+      cancellation.dispose();
+    }
   }
 }
 
-async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string, relativeScope: string): Promise<StandaloneReviewResult> {
+async function runScopedReview(
+  opts: StandaloneReviewOptions,
+  plan: PlannedDiffReviewScope,
+  reviewDir: string,
+  relativeScope: string,
+  cancellation: ReviewCancellation,
+): Promise<StandaloneReviewResult> {
   const { repo, baseRef, exclude, env, ci, json } = opts;
   const scopeDir = join(repo, relativeScope);
 
-  const scoped = writeDiffReviewScope(repo, baseRef, env, exclude, scopeDir);
+  const scoped = materializeDiffReviewScope(repo, plan, scopeDir, env);
+  const afterScopeSig = await cancellation.flush();
+  if (afterScopeSig) {
+    return cancelledReviewResult({ repo, baseRef, ci, client: opts.client ?? null }, afterScopeSig, scoped.ok ? scoped.scope : plan);
+  }
   if (!scoped.ok) {
-    return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, scoped.reason);
+    return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, scoped.reason, plan);
   }
   const { scope } = scoped;
-
-  // Zero non-excluded files changed: write a clean report without launching an agent.
-  if (scope.changes.length === 0) {
-    const saved = saveReport(repo, cleanReviewReport(scope.hash));
-    if (!saved.ok) {
-      return reviewErrorResult({ repo, baseRef, ci, client: opts.client ?? null }, saved.reason, scope);
-    }
-    return {
-      ok: true,
-      exitCode: 0,
-      status: 'clean',
-      blocking: false,
-      repository: repo,
-      baseRef,
-      baseCommit: scope.baseCommit,
-      effectiveBaseCommit: scope.effectiveBaseCommit,
-      headCommit: scope.headCommit,
-      codeHash: scope.hash,
-      client: opts.client ?? null,
-      ci,
-      filesReviewed: 0,
-      changedFiles: [],
-      reportPath: join(repo, REVIEW_REPORT),
-      counts: emptyCounts(),
-      findings: [],
-    };
-  }
-
   let client: ReviewClientName;
   let bundle: Bundle;
   if (opts.client && opts.bundle) {
     client = opts.client;
     bundle = opts.bundle;
   } else if (opts.prepare) {
-    const ready = await opts.prepare();
+    const ready = await Promise.race([opts.prepare(cancellation.signal), cancellation.cancelled]);
+    if (typeof ready === 'string') return cancelledReviewResult(opts, ready, scope);
+    const interrupted = await cancellation.flush();
+    if (interrupted) return cancelledReviewResult(opts, interrupted, scope);
     if (!ready.ok) {
       return reviewErrorResult(
         { repo, baseRef, ci, client: opts.client ?? null, exitCode: ready.exitCode ?? 1, status: ready.exitCode === 130 ? 'cancelled' : 'error' },
@@ -1230,6 +1384,10 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
 
   const label = CLIENT_LABEL[client];
   const mcp = client === 'codex' ? codexMcpOff(repo, env) : { ok: true as const, config: [] };
+  if (client === 'codex') {
+    const afterMcpSig = await cancellation.flush();
+    if (afterMcpSig) return cancelledReviewResult({ repo, baseRef, ci, client }, afterMcpSig, scope);
+  }
   if (!mcp.ok) {
     return reviewErrorResult({ repo, baseRef, ci, client }, mcp.reason, scope);
   }
@@ -1240,6 +1398,10 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
   const changed = new Set<string>();
   for (const change of scope.changes) (change.kind === 'deleted' ? deleted : changed).add(change.path);
   const beforeWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
+  const afterWorktreeSig = await cancellation.flush();
+  if (afterWorktreeSig) {
+    return cancelledReviewResult({ repo, baseRef, ci, client }, afterWorktreeSig, scope);
+  }
   if (!beforeWorktree.ok) {
     return reviewErrorResult({ repo, baseRef, ci, client }, beforeWorktree.reason, scope);
   }
@@ -1268,13 +1430,19 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
     );
   }
 
+  const beforeLaunchSig = await cancellation.flush();
+  if (beforeLaunchSig) {
+    return cancelledReviewResult({ repo, baseRef, ci, client }, beforeLaunchSig, scope);
+  }
+
   const startedAt = new Date().toISOString();
   const follower = client === 'codex' ? followCodex(env, repo, eventsFile, Date.now() - 1000, null) : null;
-  const exit = await runReviewProcess(command, repo, env, ci || json);
+  const exit = await runReviewProcess(command, repo, env, ci || json, cancellation);
   const rollout: Rollout | undefined = follower?.stop();
 
-  if (exit.cancelled) {
-    return reviewErrorResult({ repo, baseRef, ci, client, exitCode: 130, status: 'cancelled' }, 'payment review cancelled', scope);
+  const afterChildSig = cancellation.cancelledBy() ?? exit.cancelSignal ?? await cancellation.flush();
+  if (afterChildSig) {
+    return cancelledReviewResult({ repo, baseRef, ci, client }, afterChildSig, scope);
   }
   if (exit.error) {
     return reviewErrorResult({ repo, baseRef, ci, client }, `${label} couldn't start: ${exit.error}`, scope);
@@ -1298,6 +1466,10 @@ async function runScopedReview(opts: StandaloneReviewOptions, reviewDir: string,
 
   const afterTree = diffHeadTreeHash(repo, exclude, env);
   const afterWorktree = worktreeDigest(repo, headEntries, deleted, changed, excludeMatchers, env);
+  const beforeSaveSig = await cancellation.flush();
+  if (beforeSaveSig) {
+    return cancelledReviewResult({ repo, baseRef, ci, client }, beforeSaveSig, scope);
+  }
   if (
     !afterTree.ok
     || afterTree.headCommit !== scope.headCommit

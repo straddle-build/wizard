@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pidAlive, publishReceipt, type Handover } from './receipt-store.ts';
+import { readStateFile } from './state-files.ts';
 import type { Bundle } from './bundle.ts';
 import { readObservedEvents } from './events.ts';
 import { CLIENT_NAMES, type ClientName } from './clients.ts';
@@ -52,6 +53,7 @@ export interface SessionRun {
 export interface Receipt {
   schema: typeof RECEIPT_SCHEMA;
   runId: string;
+  writerRevision?: string | null;
   createdAt: string;
   updatedAt: string;
   wizardPid: number;
@@ -123,30 +125,11 @@ function persistStateReason(raw: string): string {
   return compactSingleLine(redacted, MAX_STATE_REASON);
 }
 
-export function saveReceipt(receipt: Receipt): void {
-  const dir = join(receipt.repo, WIZARD_DIR);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(join(dir, '.gitignore'), '*\n', { flag: 'wx' });
-  } catch (error) {
-    if (field(error, 'code') !== 'EEXIST') throw error;
-  }
-  receipt.updatedAt = new Date().toISOString();
-  const path = receiptPath(receipt.repo);
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  const persisted: Receipt = { ...receipt, stateReason: persistStateReason(receipt.stateReason) };
-  const fd = openSync(tmp, 'wx', 0o600);
-  try {
-    try {
-      writeFileSync(fd, JSON.stringify(persisted, null, 2) + '\n');
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, path);
-  } catch (error) {
-    rmSync(tmp, { force: true });
-    throw error;
-  }
+export function saveReceipt(receipt: Receipt, handover?: Handover): void {
+  const next = { ...receipt, stateReason: persistStateReason(receipt.stateReason), updatedAt: new Date().toISOString(), writerRevision: `${receipt.wizardPid}:${randomUUID()}` };
+  publishReceipt(receiptPath(receipt.repo), receipt, JSON.stringify(next, null, 2) + '\n', handover);
+  receipt.updatedAt = next.updatedAt;
+  receipt.writerRevision = next.writerRevision;
 }
 
 export type LoadedReceipt = { kind: 'none' } | { kind: 'invalid'; reason: string } | { kind: 'found'; receipt: Receipt };
@@ -156,6 +139,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const SESSION_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/;
 const RUN_STATES: Record<string, true> = { ready: true, running: true, blocked: true, aborted: true, completed: true };
 const PLUGIN_LOADS: Record<string, true> = { installed: true, session: true, manual: true };
+const UNSUPPORTED_CLIENTS = new Set<unknown>([null, 'pi', 'omp', 'opencode', 'antigravity']);
 function isBoundedUniqueList(value: unknown, max: number, valid: (item: unknown) => item is string): boolean {
   if (!Array.isArray(value) || value.length > max) return false;
   const seen = new Set<string>();
@@ -188,6 +172,8 @@ function receiptProblem(r: unknown): string | null {
   if (field(r, 'schema') !== RECEIPT_SCHEMA) return `unknown schema ${JSON.stringify(field(r, 'schema'))}`;
   const runId = field(r, 'runId');
   if (typeof runId !== 'string' || !UUID.test(runId)) return 'runId is not a Wizard run id';
+  const revision = field(r, 'writerRevision');
+  if (revision !== undefined && (typeof revision !== 'string' || !/^\d+:/.test(revision) || !UUID.test(revision.slice(revision.indexOf(':') + 1)))) return 'invalid writer revision';
   const program = field(r, 'program');
   if (typeof program !== 'string' || !(Object.hasOwn(PROGRAMS, program) || (program.startsWith('skill:') && isRunnableSkill(program.slice(6))))) return 'unknown program';
   const client = field(r, 'client');
@@ -199,7 +185,8 @@ function receiptProblem(r: unknown): string | null {
   if (mode !== undefined && mode !== null && mode !== 'auto' && mode !== 'manual') return 'unknown mode';
   const state = field(r, 'state');
   if (typeof state !== 'string' || !Object.hasOwn(RUN_STATES, state) || typeof field(r, 'stateReason') !== 'string') return 'missing state';
-  if (typeof field(r, 'wizardPid') !== 'number' || typeof field(r, 'updatedAt') !== 'string') return 'missing run details';
+  const pid = field(r, 'wizardPid');
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || typeof field(r, 'updatedAt') !== 'string') return 'missing run details';
   const exclude = field(r, 'exclude');
   if (!Array.isArray(exclude) || !exclude.every((s) => typeof s === 'string')) return 'exclusions are not a list of paths';
   const context = field(r, 'context');
@@ -218,10 +205,15 @@ function receiptProblem(r: unknown): string | null {
   if (field(r, 'bundle') !== null && typeof bundlePath !== 'string') return 'invalid bundle';
   const sessions = field(r, 'sessions');
   if (!Array.isArray(sessions)) return 'missing sessions';
-  for (const session of sessions) {
-    if (!(CLIENT_NAMES as readonly unknown[]).includes(field(session, 'client'))) return 'unknown session client';
+  const selected = field(r, 'selectedClient');
+  if (selected !== undefined && (selected === null || !UNSUPPORTED_CLIENTS.has(selected))) return 'unknown selected client';
+  const history = field(r, 'priorSessions');
+  if (history !== undefined && !Array.isArray(history)) return 'invalid session history';
+  for (const session of history ? history.concat(sessions) : sessions) {
+    const client = field(session, 'client');
+    if (!UNSUPPORTED_CLIENTS.has(client) && !(CLIENT_NAMES as readonly unknown[]).includes(client)) return 'unknown session client';
     const id = field(session, 'sessionId');
-    if (id !== null && !(typeof id === 'string' && SESSION_ID.test(id))) return 'invalid session id';
+    if (id !== null && !(typeof id === 'string' && /^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$/.test(id))) return 'invalid session id';
     const skills = field(session, 'skills');
     if (!Array.isArray(skills) || !skills.every((s) => typeof s === 'string' && isRunnableSkill(s))) return 'unknown session skill';
     const role = field(session, 'role');
@@ -234,30 +226,34 @@ function receiptProblem(r: unknown): string | null {
   return null;
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return field(error, 'code') === 'EPERM';
-  }
-}
-
 export function loadReceipt(repo: string): LoadedReceipt {
   const path = receiptPath(repo);
-  if (!existsSync(path)) return { kind: 'none' };
-  let parsed: unknown;
+  let parsed;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    const raw = readStateFile(path);
+    if (raw === undefined) return { kind: 'none' };
+    parsed = JSON.parse(raw);
   } catch (error) {
-    return { kind: 'invalid', reason: `not valid JSON (${error instanceof Error ? error.message : String(error)})` };
+    if (error instanceof Error && !(error instanceof SyntaxError)) return { kind: 'invalid', reason: error.message };
+    return { kind: 'invalid', reason: 'not valid JSON' };
+  }
+  if (parsed && Array.isArray(parsed.sessions)) {
+    if (parsed.client !== null && UNSUPPORTED_CLIENTS.has(parsed.client)) {
+      parsed.selectedClient = parsed.client;
+      parsed.client = null;
+    }
+    const archiveThrough = parsed.sessions.findLastIndex((s: unknown) => UNSUPPORTED_CLIENTS.has(field(s, 'client')));
+    if (archiveThrough >= 0) {
+      parsed.priorSessions = (parsed.priorSessions ?? []).concat(parsed.sessions.splice(0, archiveThrough + 1));
+    }
   }
   const problem = receiptProblem(parsed);
   if (problem) return { kind: 'invalid', reason: problem };
   const receipt = parsed as Receipt;
   receipt.repo = repo;
+  receipt.writerRevision ??= null;
   receipt.mode ??= null;
-  if (receipt.state === 'running' && !pidAlive(receipt.wizardPid)) {
+  if (receipt.state === 'running' && !pidAlive(receipt.wizardPid, receipt.updatedAt)) {
     receipt.state = 'aborted';
     receipt.stateReason = 'the Wizard stopped while your agent was running; the work already done stays';
     const last = receipt.sessions.at(-1);

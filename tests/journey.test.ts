@@ -1124,6 +1124,7 @@ test('a malformed line in events.jsonl is skipped with a note, and the start scr
 test('a corrupted receipt is reported on resume and left untouched', async () => {
   const repo = nextRepo();
   writeFiles(repo, { '.straddle-wizard/receipt.json': '{broken' });
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
 
   const r = await runWizard(['resume'], { cwd: repo, claude: fakeClaude() });
 
@@ -2247,62 +2248,62 @@ test('detected providers route to a provider-aware migration choice on the start
     expectedPackage: string;
     expectedManifest: string;
   }> = [
-    {
-      slug: 'stripe',
-      label: 'Stripe',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/checkout.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+      {
+        slug: 'stripe',
+        label: 'Stripe',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/checkout.ts': "import Stripe from 'stripe';\nawait stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+        },
+        expectedFile: 'src/checkout.ts',
+        expectedPackage: 'stripe',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/checkout.ts',
-      expectedPackage: 'stripe',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'plaid',
-      label: 'Plaid',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/transfer.ts': 'await plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+      {
+        slug: 'plaid',
+        label: 'Plaid',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '29.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/transfer.ts': 'await plaid.transferCreate({ access_token, account_id, authorization_id });\n',
+        },
+        expectedFile: 'src/transfer.ts',
+        expectedPackage: 'plaid',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/transfer.ts',
-      expectedPackage: 'plaid',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'dwolla',
-      label: 'Dwolla',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'dwolla-v2': '3.4.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/dwolla.ts': "import dwolla from 'dwolla-v2';\nconst url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+      {
+        slug: 'dwolla',
+        label: 'Dwolla',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'dwolla-v2': '3.4.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/dwolla.ts': "import dwolla from 'dwolla-v2';\nconst url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+        },
+        expectedFile: 'src/dwolla.ts',
+        expectedPackage: 'dwolla-v2',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/dwolla.ts',
-      expectedPackage: 'dwolla-v2',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'modern-treasury',
-      label: 'Modern Treasury',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'modern-treasury': '2.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/mt.ts': "import ModernTreasury from 'modern-treasury';\nawait mt.paymentOrders.create({ originating_account_id: 'a' });\n",
+      {
+        slug: 'modern-treasury',
+        label: 'Modern Treasury',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', 'modern-treasury': '2.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/mt.ts': "import ModernTreasury from 'modern-treasury';\nawait mt.paymentOrders.create({ originating_account_id: 'a' });\n",
+        },
+        expectedFile: 'src/mt.ts',
+        expectedPackage: 'modern-treasury',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/mt.ts',
-      expectedPackage: 'modern-treasury',
-      expectedManifest: 'package.json',
-    },
-    {
-      slug: 'moov',
-      label: 'Moov',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@moovio/sdk': '1.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+      {
+        slug: 'moov',
+        label: 'Moov',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { next: '15.0.0', '@moovio/sdk': '1.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/moov.ts': "import { Moov } from '@moovio/sdk';\nconst rail = 'ach-debit-collect';\n",
+        },
+        expectedFile: 'src/moov.ts',
+        expectedPackage: '@moovio/sdk',
+        expectedManifest: 'package.json',
       },
-      expectedFile: 'src/moov.ts',
-      expectedPackage: '@moovio/sdk',
-      expectedManifest: 'package.json',
-    },
-  ];
+    ];
 
   for (const c of cases) {
     const repo = nextRepo();

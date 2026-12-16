@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { diffHeadTreeHash } from '../src/review.ts';
@@ -179,10 +181,25 @@ test('wizard review handles incomplete review, hash mismatch, usage errors, non-
     assert.equal(parsed.exitCode, 2);
   }
 
-  // Unsupported client cursor.
+  // Unsupported client cursor and invalid --mode values.
   const cursorRes = await runWizard(['review', '--base', baseSha, '--client', 'cursor', '--json'], { cwd: repo, claude, env });
   assert.equal(cursorRes.code, 2);
   assert.match(JSON.parse(cursorRes.stdout).reason, /Cursor/);
+  const bogusModeJson = await runWizard(['review', '--base', 'HEAD', '--mode', 'bogus', '--json'], { cwd: repo, claude, env });
+  assert.equal(bogusModeJson.code, 2);
+  const bogusParsed = JSON.parse(bogusModeJson.stdout);
+  assert.equal(bogusParsed.ok, false);
+  assert.equal(bogusParsed.exitCode, 2);
+  assert.match(bogusParsed.reason, /Unknown mode/i);
+  const bogusModePlain = await runWizard(['review', '--base', 'HEAD', '--mode', 'bogus'], { cwd: repo, claude, env });
+  assert.equal(bogusModePlain.code, 2);
+  assert.match(bogusModePlain.stderr, /Unknown mode/i);
+  const manualModeJson = await runWizard(['review', '--base', 'HEAD', '--mode', 'manual', '--json'], { cwd: repo, claude, env });
+  assert.equal(manualModeJson.code, 2);
+  assert.equal(JSON.parse(manualModeJson.stdout).exitCode, 2);
+  const autoModeJson = await runWizard(['review', '--base', 'HEAD', '--mode', 'auto', '--json'], { cwd: repo, claude, env });
+  assert.equal(autoModeJson.code, 0);
+  assert.equal(JSON.parse(autoModeJson.stdout).status, 'clean');
 
   // Non-review commands reject --base and --ci.
   const statusBase = await runWizard(['status', '--base', 'HEAD'], { cwd: repo, claude, env });
@@ -192,12 +209,12 @@ test('wizard review handles incomplete review, hash mismatch, usage errors, non-
   assert.equal(statusCi.code, 2);
   assert.match(statusCi.stderr, /--ci/);
 
-  // Non-git repo -> exit 1 + valid JSON.
+  // Non-git repo -> exit 1 + valid JSON, and leaves no .straddle-wizard directory behind.
   const nonGit = tempDir('cli-nongit');
   const nonGitRes = await runWizard(['review', '--base', 'HEAD', '--ci', '--json'], { cwd: nonGit, claude, env });
   assert.equal(nonGitRes.code, 1);
   assert.match(JSON.parse(nonGitRes.stdout).reason, /not inside a Git repository/i);
-
+  assert.equal(existsSync(join(nonGit, '.straddle-wizard')), false);
   // Bundle without straddle-payment-review -> exit 1 + valid JSON.
   const noSkillRes = await runWizard(['review', '--base', baseSha, '--ci', '--json'], {
     cwd: repo,
@@ -323,4 +340,190 @@ test('wizard review returns exit code 130 on SIGINT cancellation without saving 
   assert.equal(existsSync(join(repo, 'straddle-payment-review.md')), false);
   const psOut = spawnSync('ps', ['-A', '-o', 'args='], { encoding: 'utf8' }).stdout ?? '';
   assert.equal(psOut.includes('review-sigint-marker'), false, 'SIGINT should terminate review grandchildren');
+});
+
+async function waitForFile(predicate: () => boolean, timeoutMs = 10_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  return false;
+}
+
+test('wizard review pre-launch SIGINT, SIGTERM, and SIGHUP during prepare emit valid CI JSON, clean source copies, prevent launch, and preserve prior reports', async () => {
+  const priorReport = '# Straddle payment review\n\nStatus: clean\nPlan hash: none\nCode hash: 0\n<!-- PRIOR_SAVED -->\n';
+  for (const [sig, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const) {
+    const { repo, env } = reviewGitRepo(`cli-review-pre-${sig.toLowerCase()}`);
+    commitChange(repo, { ...process.env, ...env }, 'src/legacy.ts', 'export const legacy = 1;\n', 'add legacy');
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, env: { ...process.env, ...env }, encoding: 'utf8' }).trim();
+    rmSync(join(repo, 'src', 'legacy.ts'));
+    commitChange(repo, { ...process.env, ...env }, 'src/app.ts', 'export const app = 2;\n', 'modify app and delete legacy');
+    writeFileSync(join(repo, 'straddle-payment-review.md'), priorReport);
+
+    const bin = tempDir(`pre-claude-${sig.toLowerCase()}`);
+    const launchMarker = join(bin, 'launched');
+    writeFileSync(join(bin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { setTimeout(() => console.log('2.1.348 (Claude Code)'), 400); return; }
+if (args[0] === 'auth') { setTimeout(() => console.log(JSON.stringify({ loggedIn: true })), 400); return; }
+if (args[0] === 'plugin') { setTimeout(() => console.log('[]'), 400); return; }
+fs.writeFileSync(${JSON.stringify(launchMarker)}, JSON.stringify(args));
+`, { mode: 0o755 });
+
+    const child = spawn(process.execPath, [CLI, 'review', '--base', baseSha, '--client', 'claude', '--ci', '--json'], {
+      cwd: repo,
+      env: { ...process.env, ...env, PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    const closed = Promise.withResolvers<number | null>();
+    child.on('close', (c) => closed.resolve(c));
+
+    const reviewsDir = join(repo, '.straddle-wizard', 'reviews');
+    const hitWindow = await waitForFile(() => {
+      if (!existsSync(reviewsDir)) return false;
+      for (const name of readdirSync(reviewsDir)) {
+        if (name === '.gitignore') continue;
+        const sub = join(reviewsDir, name);
+        if (existsSync(join(sub, 'review-scope', 'start', 'src', 'legacy.ts')) && !existsSync(join(sub, 'settings.json'))) {
+          return true;
+        }
+      }
+      return false;
+    });
+    assert.equal(hitWindow, true, `failed to catch prepare window for ${sig}`);
+    child.kill(sig);
+
+    const code = await closed.promise;
+    assert.equal(code, expectedCode, `${sig}: stdout=${stdout} stderr=${stderr}`);
+    assert.equal(stderr, '');
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.status, 'cancelled');
+    assert.equal(parsed.blocking, true);
+    assert.equal(parsed.exitCode, expectedCode);
+    assert.equal(parsed.reportPath, null);
+    assert.equal(existsSync(launchMarker), false, `${sig} must prevent agent launch`);
+    assert.deepEqual(readdirSync(reviewsDir), ['.gitignore']);
+    assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+  }
+});
+
+test('wizard review pre-launch SIGTERM aborts stalled release download promptly with valid CI JSON and cleans source copies', async (t) => {
+  const { repo, baseSha, env } = reviewGitRepo('cli-review-pre-fetch');
+  commitChange(repo, { ...process.env, ...env }, 'src/pay.ts', 'export const pay = 4;\n', 'pay');
+  const priorReport = '# Straddle payment review\n\nStatus: clean\nPlan hash: none\nCode hash: 0\n';
+  writeFileSync(join(repo, 'straddle-payment-review.md'), priorReport);
+
+  let requestReceived = false;
+  const server = createServer((_req, _res) => { requestReceived = true; });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+  const claude = fakeClaude();
+  const cacheHome = tempDir('cli-review-stalled-cache');
+
+  const child = spawn(process.execPath, [CLI, 'review', '--base', baseSha, '--client', 'claude', '--ci', '--json'], {
+    cwd: repo,
+    env: {
+      ...process.env,
+      ...env,
+      STRADDLE_WIZARD_BUNDLE: '',
+      STRADDLE_WIZARD_RELEASES: `http://127.0.0.1:${port}/releases`,
+      XDG_CACHE_HOME: cacheHome,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      NO_COLOR: '1',
+      FAKE_CLAUDE_STATE: claude.state,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+  const closed = Promise.withResolvers<number | null>();
+  child.on('close', (c) => closed.resolve(c));
+
+  assert.equal(await waitForFile(() => requestReceived), true);
+  const started = Date.now();
+  child.kill('SIGTERM');
+  const code = await closed.promise;
+  assert.ok(Date.now() - started < 5000, 'SIGTERM during release fetch should not wait for network timeout');
+  assert.equal(code, 143);
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.status, 'cancelled');
+  assert.equal(parsed.exitCode, 143);
+  assert.deepEqual(readdirSync(join(repo, '.straddle-wizard', 'reviews')), ['.gitignore']);
+  assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+});
+
+test('wizard review live-child SIGTERM and SIGHUP emit cancelled CI JSON, clean grandchildren and copies, and escalate repeated signals', async () => {
+  const priorReport = '# Straddle payment review\n\nStatus: clean\nPlan hash: none\nCode hash: 0\n<!-- LIVE_PRIOR -->\n';
+  for (const [sig, expectedCode, trapFirst] of [
+    ['SIGTERM', 143, false],
+    ['SIGHUP', 129, false],
+    ['SIGTERM', 143, true],
+  ] as const) {
+    const { repo, baseSha, env } = reviewGitRepo(`cli-review-live-${sig.toLowerCase()}-${trapFirst ? 'escalate' : 'clean'}`);
+    commitChange(repo, { ...process.env, ...env }, 'src/pay.ts', 'export const pay = 5;\n', 'pay');
+    writeFileSync(join(repo, 'straddle-payment-review.md'), priorReport);
+    const marker = `review-live-${sig.toLowerCase()}-${trapFirst ? 'esc' : 'std'}-${process.pid}`;
+    const bin = tempDir(`live-claude-${sig.toLowerCase()}`);
+    writeFileSync(join(bin, 'claude'), `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2.1.348 (Claude Code)'); process.exit(0); }
+if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (args[0] === 'plugin') { console.log('[]'); process.exit(0); }
+${trapFirst ? "process.on('SIGTERM', () => { process.stderr.write('trapped-sigterm\\n'); });" : ''}
+spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', ${JSON.stringify(marker)}], { stdio: 'ignore' });
+process.stderr.write('live-child-ready\\n');
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+
+    const child = spawn(process.execPath, [CLI, 'review', '--base', baseSha, '--client', 'claude', '--ci', '--json'], {
+      cwd: repo,
+      env: { ...process.env, ...env, PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    const closed = Promise.withResolvers<number | null>();
+    child.on('close', (c) => closed.resolve(c));
+
+    const reviewsDir = join(repo, '.straddle-wizard', 'reviews');
+    const ready = await waitForFile(() => {
+      if (!existsSync(reviewsDir)) return false;
+      for (const name of readdirSync(reviewsDir)) {
+        if (name === '.gitignore') continue;
+        if (existsSync(join(reviewsDir, name, 'settings.json'))) return true;
+      }
+      return false;
+    });
+    assert.equal(ready, true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    child.kill(sig);
+    if (trapFirst) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      child.kill(sig);
+    }
+
+    const code = await closed.promise;
+    assert.equal(code, expectedCode, `${sig}: stdout=${stdout} stderr=${stderr}`);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.status, 'cancelled');
+    assert.equal(parsed.blocking, true);
+    assert.equal(parsed.exitCode, expectedCode);
+    assert.equal(parsed.reportPath, null);
+    assert.deepEqual(readdirSync(reviewsDir), ['.gitignore']);
+    assert.equal(readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+    const psOut = spawnSync('ps', ['-A', '-o', 'args='], { encoding: 'utf8' }).stdout ?? '';
+    assert.equal(psOut.includes(marker), false, `${sig} should terminate review grandchildren`);
+  }
 });

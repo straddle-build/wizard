@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,7 @@ import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaselin
 import { CONTRACT_FILES, INTEGRATION_PLAN, SKILLS, programFor, programSkills, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, progress, section, statusLine, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptPath, saveReceipt, type Answer, type Choices, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { card, markdown, paint, sanitize, table } from './tui.ts';
 import type { Prompter } from './ui.ts';
@@ -72,7 +73,13 @@ export function handleInterrupt(io: Prompter): void {
     process.exit(active.settled);
   }
   if (active.receipt) {
-    finish(active.receipt, 'aborted', 'you cancelled at a Wizard prompt');
+    try {
+      finish(active.receipt, 'aborted', 'you cancelled at a Wizard prompt');
+    } catch (error) {
+      if (!(error instanceof ReceiptConflict)) throw error;
+      io.say(`\n${error.message}`);
+      process.exit(130);
+    }
     io.say('\nStopped. Everything done so far stays in place. Run `wizard resume` to pick up where you left off.');
   } else {
     io.say("\nStopped. I haven't saved or changed anything.");
@@ -80,17 +87,21 @@ export function handleInterrupt(io: Prompter): void {
   process.exit(130);
 }
 
-function finish(receipt: Receipt, state: RunState, reason: string, options?: { keepReviewBaseline?: boolean; env?: NodeJS.ProcessEnv }): number {
+function finish(receipt: Receipt, state: RunState, reason: string, options?: { keepReviewBaseline?: boolean; skippedPlanHash?: string; env?: NodeJS.ProcessEnv }): number {
   receipt.state = state;
   receipt.stateReason = reason;
-  saveReceipt(receipt);
-  if (state === 'completed') {
-    pruneReviewArtifacts(receipt.repo, {
-      pruneRunIds: options?.keepReviewBaseline ? [] : [receipt.runId],
-      keepRunId: options?.keepReviewBaseline ? receipt.runId : null,
-      env: options?.env,
-    });
-  }
+  saveReceipt(receipt, state === 'completed' ? {
+    prepare() {
+      if (options?.skippedPlanHash) {
+        appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash: options.skippedPlanHash }]);
+      }
+      pruneReviewArtifacts(receipt.repo, {
+        pruneRunIds: options?.keepReviewBaseline ? [] : [receipt.runId],
+        keepRunId: options?.keepReviewBaseline ? receipt.runId : null,
+        env: options?.env,
+      });
+    }
+  } : undefined);
   return EXIT_CODE[state];
 }
 
@@ -334,7 +345,7 @@ function printCommandResults(io: Prompter, results: readonly CommandResult[]): b
 
 // ---------- Skill bundle ----------
 
-export interface BundleRequest { override: string | undefined; env: NodeJS.ProcessEnv }
+export interface BundleRequest { override: string | undefined; env: NodeJS.ProcessEnv; signal?: AbortSignal }
 export type PreparedBundleCheck = BundleCheck & { releaseListed: boolean };
 
 // The developer's --bundle, else the verified plugin release already on this machine. Never fetches.
@@ -347,12 +358,15 @@ export function findBundle(req: BundleRequest): BundleCheck {
 // cached copy is kept beside the clean release. When the release list cannot be read, the release already on this
 // machine is used. Resolves null when the developer cancels.
 export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boolean): Promise<PreparedBundleCheck | null> {
+  if (req.signal?.aborted) return null;
   if (req.override) return { ...loadLocalBundle(req.override), releaseListed: false };
   const cached = loadCachedRelease(req.env);
   let listed: unknown;
   try {
-    listed = await listReleases(req.env);
+    listed = await listReleases(req.env, {}, req.signal);
+    if (req.signal?.aborted) return null;
   } catch (error) {
+    if (req.signal?.aborted) return null;
     const why = error instanceof Error ? error.message : String(error);
     if (!cached.ok) return { ok: false, reason: `I couldn't read the Straddle plugin releases (${why}). ${cached.reason}`, releaseListed: false };
     io.say(sanitize(`I couldn't check for a newer Straddle plugin release (${why}), so I'm using the ${bundleLabel(cached.bundle)} already on this machine.`));
@@ -371,7 +385,8 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
   const edited = editedCopy(req.env);
   io.say(io.bold('Straddle skills'));
   io.say(sanitize(`  ${installed ? `Plugin release v${installed} is on this machine. ` : ''}The newest ${PLUGIN_RELEASES.range} plugin release is ${release.tag} (${release.page}).`));
-  if (installed && releasesSince(listed, installed, release).length) await printChanges(io, req.env, listed, `v${installed}`, release);
+  if (installed && releasesSince(listed, installed, release).length) await printChanges(io, req.env, listed, `v${installed}`, release, req.signal);
+  if (req.signal?.aborted) return null;
   if (edited) printEdited(io, edited, editedDir(req.env));
   io.say(sanitize(`  I'll download it into ${releaseDir(req.env)}, check it against the release's SHA256SUMS, and change nothing else:`));
   io.say(sanitize(`    GET ${release.archiveUrl}`));
@@ -379,9 +394,10 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
   if (!yes) {
     const go = await io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0);
     io.say();
-    if (!go) return null;
+    if (!go || req.signal?.aborted) return null;
   }
-  const check = await downloadRelease(release, req.env);
+  const check = await downloadRelease(release, req.env, req.signal);
+  if (req.signal?.aborted) return null;
   if (check.ok) {
     io.say(sanitize(`Verified straddle-plugin-${release.version}.zip against the ${release.tag} SHA256SUMS.`));
     if (check.keptEdits) printKeptEdits(io, check.keptEdits, releaseDir(req.env));
@@ -402,7 +418,7 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
 const MAX_COMMITS = 15;
 
 // What changed from release `from` to `release`: each newer release's notes, then the commits that change the plugin.
-async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release): Promise<void> {
+async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release, signal?: AbortSignal): Promise<void> {
   io.say(sanitize(`  What changed since ${from}:`));
   for (const r of releasesSince(listed, from.slice(1), release)) {
     const notes = releaseNotes(r);
@@ -412,7 +428,7 @@ async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknow
   }
   const compare = compareUrl(from, release.tag);
   try {
-    const commits = await releaseCommits(env, from, release.tag);
+    const commits = await releaseCommits(env, from, release.tag, {}, signal);
     if (commits.length) {
       io.say(`    Changes to the skills (${commits.length} commit${commits.length === 1 ? '' : 's'}):`);
       for (const subject of commits.slice(0, MAX_COMMITS)) io.say(sanitize(`      - ${subject}`));
@@ -422,6 +438,7 @@ async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknow
     }
     io.say(sanitize(`    Every commit: ${compare}`));
   } catch (error) {
+    if (signal?.aborted) return;
     io.say(sanitize(`    I couldn't list the commits (${error instanceof Error ? error.message : String(error)}); see ${compare}`));
   }
 }
@@ -512,7 +529,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   // can still keep it out of Claude Code.
   receipt.pluginLoad = !manual && name !== 'codex' ? 'session' : null;
   let repaired = false;
-  for (;;) {
+  for (; ;) {
     const client = inspect(name);
     printReadiness(io, receipt, bundle, client, opts.env);
     // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
@@ -859,6 +876,9 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const label = CLIENT_LABEL[client];
   const baseline = currentBaseline(repo, receipt.runId, opts.env);
   if (!baseline) return { ok: false, reason: "this run has no baseline from its first session, so the review can't tell its changes apart" };
+  receipt.state = 'running';
+  receipt.stateReason = `preparing payment review in ${label}`;
+  saveReceipt(receipt);
   const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
   mkdirSync(runDir, { recursive: true });
   const scope = `${WIZARD_DIR}/runs/${receipt.runId}/review-scope`;
@@ -992,7 +1012,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   try {
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
-    if (manual) { recordBaseline(io, receipt, skills, ready.bundle, opts.env); return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live', opts.env); }
+    if (manual) {
+      saveReceipt(receipt, { prepare: () => recordBaseline(io, receipt, skills, ready.bundle, opts.env) });
+      return manualSession(io, receipt, steps, leg, ready.bundle, reviewed && begin === 'straddle-go-live', opts.env);
+    }
     const watch = page
       ? `Follow the checklist at ${page.url}`
       : client === 'claude'
@@ -1007,6 +1030,9 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const go = await io.choose('Next', [{ label: 'Start', value: true }, { label: 'Stop here (resume later with `wizard resume`)', value: false }], 0);
     io.say();
     if (!go) return finish(receipt, 'ready', `stopped before ${first.title}`);
+    receipt.state = 'running';
+    receipt.stateReason = `${stepTitles(leg)} running in ${label}`;
+    saveReceipt(receipt);
     recordBaseline(io, receipt, skills, ready.bundle, opts.env);
 
     const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
@@ -1034,8 +1060,6 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     session = { client, sessionId: null, skills: leg, startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
     before = snapshot(repo, receipt.exclude);
     receipt.sessions.push(session);
-    receipt.state = 'running';
-    receipt.stateReason = `${stepTitles(leg)} running in ${label}`;
     saveReceipt(receipt);
 
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, previous?.sessionId ?? null) : null;
@@ -1210,8 +1234,7 @@ function printInStraddle(io: Prompter, receipt: Receipt): void {
 // You end the program after Test without Go Live. The choice goes in events.jsonl for the plan Test is complete at, so
 // `wizard status`, the status line and resume show the program finished until that plan changes.
 function finishWithoutGoLive(io: Prompter, receipt: Receipt, planHash: string, env?: NodeJS.ProcessEnv): number {
-  appendEvents(eventsPath(receipt.repo), [{ at: new Date().toISOString(), kind: 'go-live-skipped', planHash }]);
-  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live', { keepReviewBaseline: true, env });
+  const code = finish(receipt, 'completed', 'you finished after Test and skipped Go Live', { keepReviewBaseline: true, skippedPlanHash: planHash, env });
   io.say('Finished, without Go Live. `wizard status` and `wizard resume` now show the program as finished; if the plan changes, Go Live is back on the list. Run `wizard go-live` whenever you want the Production readiness review.');
   const prSummary = generatePrSummary(receipt.repo, receipt.exclude);
   if (prSummary.ok) {
@@ -1580,14 +1603,18 @@ export async function resume(opts: JourneyOptions): Promise<number> {
   const { io, repo } = opts;
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'found') {
+    checkRunOwner(loaded.receipt);
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
     loaded.receipt.exclude = [...new Set([...loaded.receipt.exclude, ...opts.exclude])];
     return resumeRun(io, loaded.receipt, opts, true);
   }
-  if (loaded.kind === 'invalid') io.say(`I can't read the saved Wizard receipt (${loaded.reason}). I'm leaving it as it is at ${WIZARD_DIR}/receipt.json.`);
+  if (loaded.kind === 'invalid') {
+    io.say(sanitize(`I can't read the saved Wizard receipt (${loaded.reason}). Back up the project and ${WIZARD_DIR}, then inspect the receipt with the version that saved it.`));
+    return 1;
+  }
   // Without a receipt, the skills' files still say where the integration stands.
   if (!existingContractFiles(repo).length) {
-    io.say(loaded.kind === 'none' ? "There's no saved Wizard run in this repo. Start one with `wizard`." : 'Start a new run with `wizard`; the unreadable file stays beside it.');
+    io.say("There's no saved Wizard run in this repo. Start one with `wizard`.");
     return 1;
   }
   io.say("I'll pick up from the Straddle files in this repo. First, confirm the details.");
@@ -1602,6 +1629,8 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
   opts = target;
   const { io, repo } = opts;
   const loaded = loadReceipt(repo);
+  if (loaded.kind === 'invalid') throw new ReceiptConflict(`I can't read the saved Wizard receipt (${loaded.reason}). I left it untouched.`);
+  if (loaded.kind === 'found') checkRunOwner(loaded.receipt);
   const files = program === 'integration' ? existingContractFiles(repo) : [];
   if (loaded.kind === 'found' || files.length) {
     let label: string | null;
@@ -1637,9 +1666,9 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.
-function keepAside(io: Prompter, dir: string, names: readonly string[], suffix: string): void {
+function keepAside(io: Prompter, move: (source: string, destination: string) => void, dir: string, names: readonly string[], suffix: string): void {
   const kept = names.filter((n) => existsSync(join(dir, n)));
-  for (const n of kept) renameSync(join(dir, n), join(dir, `${n}.${suffix}`));
+  for (const n of kept) move(join(dir, n), join(dir, `${n}.${suffix}`));
   if (kept.length) io.say(`I kept the earlier ${kept.join(', ')} beside the new ones as ${kept.map((n) => `${n}.${suffix}`).join(', ')}.`);
 }
 
@@ -1659,7 +1688,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     bankLink: facts.bankLink,
   };
   const hasProviderChoice = program === 'integration' && facts.providers.length > 0;
-  for (;;) {
+  for (; ;) {
     printWelcome(io, facts, context, program);
     const pick = hasProviderChoice
       ? await io.choose('Ready?', [
@@ -1733,15 +1762,19 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   if (!receipt.client) return cancel('you cancelled at agent choice');
   receipt.mode = opts.mode ?? await chooseMode(io, receipt.client, inspect);
   if (!receipt.mode) return cancel('you cancelled at the Auto or Manual choice');
-  const stamp = Date.now();
-  const suffix = `${loaded.kind === 'found' ? loaded.receipt.state : loaded.kind === 'invalid' ? 'invalid' : 'previous'}-${stamp}`;
-  if (deferReceipt) keepAside(io, join(repo, WIZARD_DIR), ['receipt.json'], suffix);
-  if (fresh) {
-    keepAside(io, join(repo, WIZARD_DIR), ['events.jsonl'], suffix);
-    if (program === 'integration') keepAside(io, repo, CONTRACT_FILES, `previous-${stamp}`);
-    pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
-  }
-  saveReceipt(receipt);
+  saveReceipt(receipt, {
+    previous: loaded.kind === 'found' ? loaded.receipt : undefined,
+    prepare(move) {
+      if (!fresh) return;
+      const stamp = Date.now();
+      keepAside(io, move, join(repo, WIZARD_DIR), ['events.jsonl'], `${loaded.kind === 'found' ? loaded.receipt.state : 'previous'}-${stamp}`);
+      if (program === 'integration') keepAside(io, move, repo, CONTRACT_FILES, `previous-${stamp}`);
+    },
+    afterSave() {
+      if (!fresh) return;
+      pruneReviewArtifacts(repo, { pruneRunIds: loaded.kind === 'found' ? [loaded.receipt.runId] : [], keepRunId: receipt.runId, env: opts.env });
+    },
+  });
   active.receipt = receipt;
   return runProgram(io, receipt, opts, receipt.context.providers ?? [], inspect, bundle);
 }

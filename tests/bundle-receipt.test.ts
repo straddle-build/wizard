@@ -111,6 +111,28 @@ test('a receipt left running by a Wizard that no longer exists loads as aborted'
   assert.match(loaded.receipt.stateReason, /the Wizard stopped while your agent was running/);
 });
 
+test('resume keeps unsupported Plan conversations but never launches their client', () => {
+  for (const client of ['pi', 'omp', 'opencode', 'antigravity', null]) {
+    const repo = nextRepo();
+    const run = newReceipt({ repo, program: 'plan', pid: process.pid });
+    const session = {
+      client, skills: ['straddle-plan'], sessionId: client ? 'session-123' : null,
+      startedAt: run.createdAt, endedAt: run.createdAt, exit: null,
+      changedFiles: [], evidenceLimits: [], checklist: [],
+    };
+    writeFiles(repo, { '.straddle-wizard/receipt.json': JSON.stringify({ ...run, client, sessions: [session] }) });
+    const loaded = loadReceipt(repo);
+    assert.equal(loaded.kind, 'found');
+    assert.equal(loaded.receipt.client, null);
+    assert.deepEqual(loaded.receipt.sessions, []);
+    loaded.receipt.client = 'claude';
+    saveReceipt(loaded.receipt);
+    const saved = JSON.parse(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'));
+    assert.equal(saved.runId, run.runId);
+    assert.deepEqual(saved.priorSessions, [session]);
+  }
+});
+
 test('an unreadable receipt is reported, not silently replaced', () => {
   const repo = nextRepo();
   mkdirSync(join(repo, '.straddle-wizard'));
@@ -202,10 +224,12 @@ test('loadReceipt accepts valid providerDetails and legacy receipts, and rejects
 
   const badCases: Array<[string, Record<string, unknown>]> = [
     ['unknown provider', { providers: ['stripe'], providerDetails: [{ name: 'paypal', manifests: ['package.json'], packages: ['paypal'], files: [] }] }],
-    ['duplicate providerDetails entries', { providers: ['stripe'], providerDetails: [
-      { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
-      { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
-    ] }],
+    ['duplicate providerDetails entries', {
+      providers: ['stripe'], providerDetails: [
+        { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
+        { name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] },
+      ]
+    }],
     ['duplicate providers entries', { providers: ['stripe', 'stripe'] }],
     ['providerDetails without providers', { providers: undefined }],
     ['detail provider missing from providers', { providers: [], providerDetails: [{ name: 'stripe', manifests: ['package.json'], packages: ['stripe'], files: [] }] }],
@@ -231,7 +255,7 @@ test('loadReceipt accepts valid providerDetails and legacy receipts, and rejects
   }
 });
 
-test('saveReceipt writes owner-only 0o600 files, hardens looser existing receipts, and replaces symlinks without following them', () => {
+test('saveReceipt writes owner-only files and refuses to overwrite a substituted link', () => {
   const repo = nextRepo();
   const receipt = newReceipt({ repo, program: 'plan', pid: process.pid });
   const file = join(repo, '.straddle-wizard', 'receipt.json');
@@ -248,10 +272,9 @@ test('saveReceipt writes owner-only 0o600 files, hardens looser existing receipt
   writeFileSync(outside, 'untouched');
   rmSync(file);
   symlinkSync(outside, file);
-  saveReceipt(receipt);
+  assert.throws(() => saveReceipt(receipt), /regular file/);
   assert.equal(readFileSync(outside, 'utf8'), 'untouched');
-  assert.equal(lstatSync(file).isSymbolicLink(), false);
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(lstatSync(file).isSymbolicLink(), true);
 });
 
 test('saveReceipt minimizes raw model prose and secrets in persisted stateReason while preserving normal reasons', () => {
@@ -263,8 +286,8 @@ test('saveReceipt minimizes raw model prose and secrets in persisted stateReason
     'your agent reported STRADDLE_ABORT for Plan: stopped during discovery',
     'your agent reported STRADDLE_ABORT for Get Started: cancelled',
   ];
+  const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
   for (const reason of normalReasons) {
-    const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
     receipt.stateReason = reason;
     saveReceipt(receipt);
     const saved = JSON.parse(readFileSync(file, 'utf8')) as { stateReason: string };
@@ -273,7 +296,6 @@ test('saveReceipt minimizes raw model prose and secrets in persisted stateReason
 
   const secret = ['sk', 'live', '51ReceiptLeakTest0001'].join('_');
   const rawModelReason = `your agent reported STRADDLE_ABORT for Plan: failed with ${secret} while checking ${'details '.repeat(80)}\nSecond paragraph with private model reasoning that must not be persisted`;
-  const receipt = newReceipt({ repo, program: 'integrate', pid: process.pid });
   receipt.state = 'aborted';
   receipt.stateReason = rawModelReason;
   saveReceipt(receipt);

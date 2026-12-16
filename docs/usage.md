@@ -157,9 +157,11 @@ When Test is complete for the approved plan and Go Live is the only unfinished s
 
 ### Start fresh
 
-When Wizard finds a saved run or Straddle state files, it offers a fresh start or resume. A fresh integration keeps earlier skill files as `<file>.previous-<time>` and preserves the receipt and events with timestamped names.
+When you choose **Start fresh**, Wizard waits until you confirm the agent and mode before replacing a saved run. It saves the old receipt beside the new one and gives the earlier events a timestamped name. A fresh integration also keeps earlier skill files as `<file>.previous-<time>`. Single-step commands such as `wizard plan` leave the integration files in place.
 
-The receipt moves after you confirm context. Skill files and events move after you choose an agent and mode. Cancelling before those choices keeps the skill files in place. Single-step commands such as `wizard plan` run their skill without moving the integration's state files aside.
+If another window changes the saved run, Wizard stops the older window from saving over it. Run `wizard resume` to see the latest choices. Close sessions that use older versions before upgrading. Those versions can still overwrite a newer run.
+
+If Wizard can't read the receipt, it leaves the file in place. Back up the project and `.straddle-wizard` together. Use the version that saved the run to inspect it. To start over after making a backup, move `.straddle-wizard/receipt.json` out of the project and run `wizard` again.
 
 Ctrl-C at a Wizard prompt saves an aborted run and keeps the work. During an agent session, the agent handles Ctrl-C. Resume prompts require a fresh preview and approval for each sandbox write. The unchanged plan's recorded approval remains valid.
 
