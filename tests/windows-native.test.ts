@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -25,8 +25,30 @@ const HOSTILE = [
   '!PATH!', '^', '^^^"', '(a)', '<', '>', ';', ',', '*', '?', 'a=b', '\t', 'a\\"b', 'a\\\\"b c', '`$x`', '', 'é 日本',
 ];
 
+let processTmp: string | undefined;
+
+function removeTestDir(dir: string): void {
+  try {
+    const cwd = resolve(process.cwd());
+    const target = existsSync(dir) ? realpathSync(dir) : resolve(dir);
+    if (cwd === target || cwd.startsWith(target + sep)) process.chdir(ROOT);
+  } catch { }
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  } catch { }
+}
+
+function testTmp(): string {
+  if (!processTmp) {
+    processTmp = mkdtempSync(join(tmpdir(), 'wizard-win-test-'));
+    const dir = processTmp;
+    process.once('exit', () => removeTestDir(dir));
+  }
+  return processTmp;
+}
+
 function tempDir(label: string): string {
-  return realpathSync(mkdtempSync(join(tmpdir(), `wizard-${label}-`)));
+  return realpathSync(mkdtempSync(join(testTmp(), `wizard-${label}-`)));
 }
 
 // Prints its argv as JSON, or writes it to ARGV_FILE when stdout belongs to someone else, and exits with EXIT_CODE.

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { prepareCommand, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
-import { BUNDLE_WITHOUT_REVIEW, CLI, ROOT, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
+import { CLI, ROOT, bundleWithoutReview, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
 function runWithNodeVersion(entry: string, version: string, args: string[]) {
   const preload = `data:text/javascript,${encodeURIComponent(`Object.defineProperty(process.versions, 'node', { value: ${JSON.stringify(version)}, configurable: true });`)}`;
@@ -298,7 +298,7 @@ test('Wizard ignores repo node_modules/.bin shims on inspection and launch while
     env: {
       STRADDLE_API_KEY: 'sk_test_value_in_test_env',
       STRADDLE_ENVIRONMENT: 'sandbox',
-      STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+      STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(),
       PATH: [repoBin, parentBin, './node_modules/.bin', wrapperDir, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
     },
   });

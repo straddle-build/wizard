@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32 } from 'node:zlib';
 import { RUNTIME_PATHS, releaseDir } from '../src/bundle.ts';
@@ -51,8 +51,65 @@ if (!existsSync(join(SKILLS_SOURCE, 'plugin.json'))) {
 }
 export const SKILLS_PLUGIN_VERSION = JSON.parse(readFileSync(join(SKILLS_SOURCE, 'plugin.json'), 'utf8')).version as string;
 
+let processTmp: string | undefined;
+
+function unlockTree(root: string): void {
+  let stat;
+  try {
+    stat = lstatSync(root);
+  } catch {
+    return;
+  }
+  if (stat.isFile()) {
+    try {
+      chmodSync(root, 0o600);
+    } catch { }
+    return;
+  }
+  if (!stat.isDirectory()) return;
+  try {
+    chmodSync(root, 0o700);
+  } catch {
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    unlockTree(join(root, entry));
+  }
+}
+
+function removeTestDir(dir: string): void {
+  try {
+    const cwd = resolve(process.cwd());
+    const target = existsSync(dir) ? realpathSync(dir) : resolve(dir);
+    if (cwd === target || cwd.startsWith(target + sep)) process.chdir(ROOT);
+  } catch { }
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    return;
+  } catch { }
+  unlockTree(dir);
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  } catch { }
+}
+
+function testTmp(): string {
+  if (!processTmp) {
+    processTmp = mkdtempSync(join(tmpdir(), 'wizard-test-'));
+    const dir = processTmp;
+    process.once('exit', () => removeTestDir(dir));
+  }
+  return processTmp;
+}
+
 export function tempDir(label: string): string {
-  return mkdtempSync(join(tmpdir(), `wizard-${label}-`));
+  return mkdtempSync(join(testTmp(), `wizard-${label}-`));
 }
 
 export function writeFiles(root: string, files: Record<string, string>): void {
@@ -189,12 +246,17 @@ export interface RunResult { code: number | null; stdout: string; stderr: string
 // The program's journeys as they run without the payment review: the skills source minus straddle-payment-review,
 // so they test the same flow whatever skills release the source is. Review journeys pass
 // STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, which must carry the review.
-export const BUNDLE_WITHOUT_REVIEW = (() => {
-  const dir = mkdtempSync(join(tmpdir(), 'wizard-bundle-no-review-'));
-  cpSync(SKILLS_SOURCE, dir, { recursive: true, filter: (src) => !src.includes('/.git') && !src.includes('/node_modules') });
-  rmSync(join(dir, 'skills', 'straddle-payment-review'), { recursive: true, force: true });
-  return realpathSync(dir);
-})();
+let cachedBundleWithoutReview: string | undefined;
+
+export function bundleWithoutReview(): string {
+  if (!cachedBundleWithoutReview) {
+    const dir = tempDir('bundle-no-review');
+    cpSync(SKILLS_SOURCE, dir, { recursive: true, filter: (src) => !src.includes('/.git') && !src.includes('/node_modules') });
+    rmSync(join(dir, 'skills', 'straddle-payment-review'), { recursive: true, force: true });
+    cachedBundleWithoutReview = realpathSync(dir);
+  }
+  return cachedBundleWithoutReview;
+}
 
 // `cli`: the Wizard to run, by default this checkout's.
 export function runWizard(args: string[], opts: { cwd: string; input?: string[]; env?: Record<string, string>; claude?: FakeClaude; cli?: string }): Promise<RunResult> {
@@ -203,7 +265,7 @@ export function runWizard(args: string[], opts: { cwd: string; input?: string[];
     PATH: path,
     HOME: opts.cwd,
     NO_COLOR: '1',
-    STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+    STRADDLE_WIZARD_BUNDLE: opts.env?.STRADDLE_WIZARD_BUNDLE ?? bundleWithoutReview(),
     // Nothing listens here, so a test that forgets its fixture release server never reaches GitHub.
     STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
     // Never reach npm/PyPI/GitHub/docs.straddle.com unless a test explicitly points to local fixture servers.
