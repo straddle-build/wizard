@@ -12,22 +12,33 @@ export type StraddleCli =
 
 const VERSION_TIMEOUT_MS = 10_000;
 
-export function bundledCli(): StraddleCli {
+function missing(reason: string): Extract<StraddleCli, { kind: 'missing' }> {
   // npx installs into <npm cache>/_npx/<hash> and reuses that tree on every later run, so reinstalling means deleting it.
   const npx = /^(.*[\\/]_npx[\\/][^\\/]+)[\\/]/.exec(fileURLToPath(import.meta.url))?.[1];
   const fix = `${npx ? `delete ${npx} (npx's cached install of the Wizard) and run it with npx again` : 'reinstall the Wizard'} with \`--include=optional\` (and without \`--omit=optional\`). To check the standalone CLI separately, run \`npx @straddlecom/cli --version\``;
+  return { kind: 'missing', reason, fix };
+}
+
+export function bundledCliBinary(): { kind: 'bundled'; path: string } | ReturnType<typeof missing> {
   let binaryPath: () => string | null;
   try {
     ({ binaryPath } = createRequire(import.meta.url)('@straddlecom/cli/resolve') as { binaryPath: () => string | null });
   } catch {
-    return { kind: 'missing', reason: "@straddlecom/cli 1.0.4 or later isn't installed with the Wizard", fix };
+    return missing("@straddlecom/cli 1.0.4 or later isn't installed with the Wizard");
   }
   const path = binaryPath();
   const target = `${process.platform}-${process.arch}`;
-  if (!path) return { kind: 'missing', reason: `the Straddle CLI binary for ${target} isn't installed (npm skipped the optional platform package @straddlecom/cli-${target})`, fix };
+  if (!path) return missing(`the Straddle CLI binary for ${target} isn't installed (npm skipped the optional platform package @straddlecom/cli-${target})`);
+  return { kind: 'bundled', path };
+}
+
+export function bundledCli(): StraddleCli {
+  const binary = bundledCliBinary();
+  if (binary.kind === 'missing') return binary;
+  const { path } = binary;
   const r = spawnSync(path, ['--version'], { encoding: 'utf8', timeout: VERSION_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
   const version = r.status === 0 ? r.stdout.trim().split(/\s+/).at(-1) : undefined;
-  if (!version) return { kind: 'missing', reason: `\`${path} --version\` failed: ${(r.error?.message ?? `${r.stdout}${r.stderr}`.trim()) || `exit ${r.status}`}`, fix };
+  if (!version) return missing(`\`${path} --version\` failed: ${(r.error?.message ?? `${r.stdout}${r.stderr}`.trim()) || `exit ${r.status}`}`);
   return { kind: 'bundled', dir: dirname(path), path, version };
 }
 
