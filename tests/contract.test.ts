@@ -176,6 +176,9 @@ test('parseReport accepts every status alternative of the straddle-payment-revie
       assert.equal(parsed.status, word);
       assert.equal(parsed.planHash, plan);
       assert.equal(parsed.codeHash, code === 'none' ? null : code);
+      const spaced = parseReport([begin, '', body, end, '', handoffLine].join('\n'));
+      assert.equal(spaced.ok && spaced.payload, `${body}\n`);
+      assert.equal(parseReport([begin, body, handoffLine, end, handoffLine].join('\n')).ok, false);
 
       const wrongWord = word === 'clean' ? 'findings' : 'clean';
       const mismatched = parseReport([begin, body, end, '', handoffLine.replace(`"status":"${word}"`, `"status":"${wrongWord}"`)].join('\n'));

@@ -42,6 +42,15 @@ test('a printed report is accepted only as the contract says: the last complete 
   assert.deepEqual(incomplete.ok && [incomplete.status, incomplete.statusLine, incomplete.codeHash], ['incomplete', 'incomplete (no session baseline)', null]);
 });
 
+test('parseReport strips one blank line before the heading and rejects control lines in the report', () => {
+  const parsed = parseReport(printed(['', ...REPORT]).replaceAll('\n', '\r\n'));
+  assert.equal(parsed.ok && parsed.payload, `${REPORT.join('\n')}\n`);
+  assert.equal(parseReport(printed(['', '', ...REPORT])).ok, false);
+  for (const control of ['STRADDLE_PROGRESS {}', handoff('findings'), '  STRADDLE_ABORT {}', 'STRADDLE_REPORT_END {"skill":"other"}', 'STRADDLE_UNKNOWN']) {
+    assert.equal(parseReport(printed([...REPORT, control])).ok, false, control);
+  }
+});
+
 test('a fenced example report and handoff cannot replace a real report or stand in for one', () => {
   const example = ['~~~markdown', printed(REPORT.map((l) => l.replace('findings', 'clean')), 'clean'), '~~~'].join('\n');
   assert.deepEqual(parseReport(example), { ok: false, reason: 'the review printed no report' });

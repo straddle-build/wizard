@@ -342,12 +342,14 @@ export function parseReport(assistantText: string | readonly string[]): ParsedRe
   }
   if (start < 0) return { ok: false, reason: 'the review printed no report' };
   if (endAt < 0) return { ok: false, reason: 'the report has no end line' };
+  if (nested) return { ok: false, reason: 'a second report begins inside the report' };
+  if (lines[start + 1]?.trim() === '') start++;
   const body = lines.slice(start + 1, endAt);
+  if (body.some((line) => /^\s*STRADDLE_/.test(line))) return { ok: false, reason: 'the report contains an unexpected STRADDLE_ control line' };
   const payload = body.join('\n') + '\n';
   if (Buffer.byteLength(payload) > REPORT_LIMIT) return { ok: false, reason: 'the report is over 64 KiB' };
   if (body[0] !== '# Straddle payment review') return { ok: false, reason: 'the report has no "# Straddle payment review" heading' };
   const statusLine = body.find((l) => l.startsWith('Status: '));
-  if (nested) return { ok: false, reason: 'a second report begins inside the report' };
   const status = /^Status: (clean|findings|incomplete \(.+\))$/.exec(statusLine ?? '');
   const plan = body.map((l) => /^Plan hash: ([0-9a-f]{64}|none|unknown)$/.exec(l)).find(Boolean);
   const code = body.map((l) => /^Code hash: ([0-9a-f]{64}|none)$/.exec(l)).find(Boolean);
