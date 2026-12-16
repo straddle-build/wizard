@@ -654,14 +654,28 @@ test('numbered Home offers the idle picker once and refreshes the agent without 
   assert.doesNotMatch(again, /Choose your coding agent/);
 });
 
-test('a Home pick supersedes the launcher for project tasks even when the preference cannot be saved', async t => {
+test('a saved Home pick leaves project tasks free to check readiness and honor an existing agent', async t => {
+  const cwd = directory(t);
+  const bin = directory(t);
+  const config = directory(t);
+  writeFakeAgent(bin, 'codex');
+  const env = { PATH: bin, HOME: directory(t), XDG_CONFIG_HOME: config, APPDATA: config };
+  const { commands } = await visit(cwd, [
+    'Change agent', 'Codex', 'Build', 'Plan', 'Inspect', 'Build', 'Implement', 'Build', 'Test',
+    'Manage', 'Resume', 'Manage', 'Review payment', { type: '' }, 'Exit',
+  ], 0, env);
+  assert.equal(loadAgentPreference(env), 'codex');
+  assert.deepEqual(commands, [['plan'], ['integrate'], ['test'], ['resume'], ['review', '--base', 'HEAD^']]);
+});
+
+test('Home forwards a pick to project tasks when overriding a launcher or when saving fails', async t => {
   const cwd = directory(t);
   const bin = directory(t);
   writeFakeAgent(bin, 'claude');
   writeFakeAgent(bin, 'codex');
-  for (const writable of [true, false]) {
+  for (const [launcher, writable] of [['session', true], ['session', false], [undefined, false]] as const) {
     const config = writable ? directory(t) : join(bin, process.platform === 'win32' ? 'codex.cjs' : 'codex');
-    const env = { PATH: bin, HOME: directory(t), XDG_CONFIG_HOME: config, APPDATA: config, CLAUDE_CODE_SESSION_ID: 'session' };
+    const env = { PATH: bin, HOME: directory(t), XDG_CONFIG_HOME: config, APPDATA: config, CLAUDE_CODE_SESSION_ID: launcher };
     const result = await visit(cwd, [
       'Change agent', 'Codex', ...(writable ? [] : ['Back']),
       'Build', 'Plan', 'Inspect', 'Build', 'Implement', 'Build', 'Test', 'Manage', 'Review payment', { type: '' },

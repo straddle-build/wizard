@@ -374,12 +374,12 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   const prefix = tokens.join(' ');
   const catalog = buildAgentContext(undefined, tokens);
   let project: string | undefined;
-  let launcher: ClientName | null = launchingAgent(opts.env);
+  const inheritedLauncher = launchingAgent(opts.env);
+  let launcher = inheritedLauncher;
   let saved: ClientName | null = loadAgentPreference(opts.env);
   let readiness: readonly AgentReadiness[] | null = null;
   let detection: Promise<readonly AgentReadiness[]> = Promise.resolve([]);
   let refreshAgent: (() => void) | undefined;
-  let pickedOnHome = false;
   let sessionOnly = false;
   let interacted = false;
   let pickerDismissed = false;
@@ -417,7 +417,6 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   const remember = async (name: ClientName) => {
     launcher = null;
     saved = name;
-    pickedOnHome = true;
     pickerDismissed = true;
     try {
       saveAgentPreference(opts.env, name);
@@ -584,8 +583,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     // A project task runs in its directory, as the direct command would, so a monorepo root still asks which app.
     const scoped = command.flags.includes('--dir');
     if (scoped && !(project ??= await selectProject(show, cwd))) continue;
-    if (pickedOnHome && saved && scoped && command.flags.includes('--client')) {
-      // A child still inherits the original launcher. Forward the developer's newer choice.
+    // Leave saved preferences to the child so it can check readiness and honor manual handoffs.
+    const needsOverride = sessionOnly || launcher !== inheritedLauncher;
+    if (needsOverride && saved && scoped && command.flags.includes('--client')) {
       if (id === 'review' && !supportsTask(saved, 'review')) {
         if (!readiness) await detection;
         const resolved = resolveAgent({ task: 'review', launcher: null, saved, readiness });
