@@ -124,8 +124,9 @@ function alive(pid: number): boolean {
 }
 
 const codexBinary = (name: string) => name === 'codex' || name === 'codex.exe';
+const ompBinary = (name: string) => name === 'omp' || name === 'omp.exe';
 
-function codexAncestor(): number | null {
+function ancestorPid(matches: (name: string) => boolean): number | null {
   const seen = new Set<number>();
   let pid = process.ppid;
   while (pid > 1 && seen.size < 32 && !seen.has(pid)) {
@@ -135,9 +136,9 @@ function codexAncestor(): number | null {
       try {
         const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
         parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ', 2)[1]);
-        if (codexBinary(readFileSync(`/proc/${pid}/comm`, 'utf8').replace(/\n$/, ''))) return pid;
+        if (matches(readFileSync(`/proc/${pid}/comm`, 'utf8').replace(/\n$/, ''))) return pid;
         const executable = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0', 1)[0]!;
-        if (isAbsolute(executable) && codexBinary(basename(executable))) {
+        if (isAbsolute(executable) && matches(basename(executable))) {
           try {
             if (realpathSync(executable) === realpathSync(`/proc/${pid}/exe`)) return pid;
           } catch { /* An ancestor's original executable path may no longer exist. */ }
@@ -150,24 +151,28 @@ function codexAncestor(): number | null {
       const match = ps.status === 0 && /^\s*(\d+)\s+(.+)$/.exec(ps.stdout.trim());
       if (!match) return null;
       parent = Number(match[1]);
-      if (codexBinary(basename(match[2]!))) return pid;
+      if (matches(basename(match[2]!))) return pid;
     }
     pid = parent;
   }
   return null;
 }
 
-function owner({ env, resolveCodexPid = codexAncestor, platform = process.platform }: AgentOptions, client?: string): Owner {
+function owner({
+  env, resolveCodexPid = () => ancestorPid(codexBinary), resolveOmpPid = () => ancestorPid(ompBinary), platform = process.platform,
+}: AgentOptions, client?: string): Owner {
   if (client === undefined) {
-    const claude = Boolean(env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_PID);
-    const codex = Boolean(env.CODEX_THREAD_ID || env.CODEX_SESSION_ID);
-    requireValid(claude || codex, 'Run Companion from a live Claude Code or Codex session.');
-    requireValid(!(claude && codex), 'Both sessions are present. Specify --client claude or --client codex.');
-    client = claude ? 'claude' : 'codex';
+    const detected: CompanionClientName[] = [];
+    if (env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_PID) detected.push('claude');
+    if (env.CODEX_THREAD_ID || env.CODEX_SESSION_ID) detected.push('codex');
+    if (env.OMP_BASH_SESSION || env.PI_TERMINAL_OWNER_PID) detected.push('omp');
+    requireValid(detected.length, 'Run Companion from a live Claude Code, Codex, or OMP session.');
+    requireValid(detected.length === 1, 'Multiple agent sessions are present. Specify --client claude, --client codex, or --client omp.');
+    client = detected[0]!;
   }
   if (!isCompanionClient(client)) {
     const limit = isClientName(client) ? COMPANION_CAPABILITY[client] : null;
-    throw new CompanionError('Companion supports Claude Code and Codex.' + (limit ? ` ${limit.wake} ${limit.fallback}` : ''));
+    throw new CompanionError('Companion supports Claude Code, Codex, and OMP.' + (limit ? ` ${limit.wake} ${limit.fallback}` : ''));
   }
   if (client === 'codex') {
     const { CODEX_THREAD_ID: thread, CODEX_SESSION_ID: session } = env;
@@ -180,11 +185,16 @@ function owner({ env, resolveCodexPid = codexAncestor, platform = process.platfo
       'Run Companion from a live Codex session outside the sandbox. Approve access when Codex prompts.');
     return { client, sessionId, agentPid };
   }
-  const sessionId = env.CLAUDE_CODE_SESSION_ID;
-  const pid = env.CLAUDE_PID;
-  requireValid(sessionId && SESSION_ID.test(sessionId) && pid && /^[1-9]\d*$/.test(pid) && validPid(Number(pid)) && alive(Number(pid)),
-    'Run Companion from a live Claude Code session.');
-  return { client, sessionId, agentPid: Number(pid) };
+  const sessionId = client === 'omp' ? env.PI_SESSION_ID : env.CLAUDE_CODE_SESSION_ID;
+  const pid = client === 'omp' ? env.PI_TERMINAL_OWNER_PID : env.CLAUDE_PID;
+  const agentPid = Number(pid);
+  const message = `Run Companion from a live ${CLIENT_LABEL[client]} session.`;
+  requireValid(sessionId && SESSION_ID.test(sessionId) && pid && /^[1-9]\d*$/.test(pid) && validPid(agentPid) && alive(agentPid), message);
+  if (client === 'omp') {
+    requireValid(env.OMP_BASH_SESSION === undefined || env.OMP_BASH_SESSION === `${sessionId}@${agentPid}`, message);
+    requireValid(resolveOmpPid() === agentPid, message);
+  }
+  return { client, sessionId, agentPid };
 }
 
 function verifyOwner(run: Run, agent: Owner): void {
@@ -666,6 +676,7 @@ interface AgentOptions {
   stderr?: NodeJS.WritableStream;
   cliEntrypoint?: string;
   resolveCodexPid?: () => number | null;
+  resolveOmpPid?: () => number | null;
   platform?: NodeJS.Platform;
 }
 

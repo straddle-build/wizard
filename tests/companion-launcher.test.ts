@@ -15,7 +15,7 @@ const request = { runId, repo, nodeExec, cliEntry, platform: 'linux' as const };
 const command = [nodeExec, cliEntry, 'companion', '--run', runId];
 
 test('only clients with verified Companion support can drive a pane', () => {
-  assert.deepEqual(CLIENT_NAMES.filter(isCompanionClient), ['claude', 'codex']);
+  assert.deepEqual(CLIENT_NAMES.filter(isCompanionClient), ['claude', 'codex', 'omp']);
   for (const client of CLIENT_NAMES) assert.equal(isCompanionClient(client), COMPANION_CAPABILITY[client].support === 'verified');
   for (const client of ['unknown', undefined]) assert.equal(isCompanionClient(client), false);
 });

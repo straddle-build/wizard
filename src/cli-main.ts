@@ -45,7 +45,7 @@ function usage(env: NodeJS.ProcessEnv): string {
 Ask about Straddle, browse payment guides, or work on an integration with your coding agent.
 
   ${prefix}                           Open Wizard Home in an interactive terminal
-  ${prefix} companion [--plain]       Connect to a pending Claude Code or Codex planning session
+  ${prefix} companion [--plain]       Connect to a pending Claude Code, Codex, or OMP planning session
   ${prefix} agent-context [--json]    Describe supported commands and their effects without reading a project or starting an agent
   ${prefix} which <query> [--json]    Find ranked Wizard actions by describing a task without running them
   ${prefix} integration               Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
