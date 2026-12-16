@@ -1,10 +1,10 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { downloadRelease, listReleases, loadCachedRelease, loadLocalBundle, pickRelease, type Bundle } from './bundle.ts';
 import { askCommand, BINARY, clientLogin, CLIENT_LABEL, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, type AskClientName, type ClientName } from './clients.ts';
-import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
+import { prepareCommand, resolveExecutable, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
@@ -86,14 +86,13 @@ function askEnv(source: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
 async function invoke(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, write: AskOptions['write'], signal?: AbortSignal) {
   if (signal?.aborted) return 130;
   const windows = process.platform === 'win32';
-  const child = spawn(bin, args, { cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const command = prepareCommand(bin, args, env);
+  const child = spawn(command.bin, command.args, { ...command.options, cwd, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   let interrupted: number | undefined;
   const stop = () => {
     if (!child.pid) return;
     if (windows) {
-      const taskkill = join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
-      spawnSync(taskkill, ['/pid', String(child.pid), '/T', '/F'], { cwd, env, stdio: 'ignore', windowsHide: true, timeout: 3000 });
-      child.kill();
+      terminateProcessTree(child.pid, 'SIGKILL', env);
     } else {
       try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
     }
