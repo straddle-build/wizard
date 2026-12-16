@@ -207,7 +207,8 @@ function validStraddleUsage(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'object' || Array.isArray(value)) return false;
   return isBoundedUniqueList(field(value, 'capabilities'), STRADDLE_CAPABILITIES.length, isStraddleCapability)
-    && isBoundedUniqueList(field(value, 'notifications'), STRADDLE_NOTIFICATIONS.length, isStraddleNotification)
+    && isBoundedUniqueList(field(value, 'notifications'), STRADDLE_NOTIFICATIONS.length, (item): item is string =>
+      item === 'polling' || isStraddleNotification(item))
     && typeof field(value, 'directApi') === 'boolean'
     && isBoundedUniqueList(field(value, 'files'), MAX_STRADDLE_FILES, isProviderPath);
 }
@@ -299,6 +300,12 @@ export function loadReceipt(repo: string): LoadedReceipt {
   const receipt = parsed as Receipt;
   receipt.repo = repo;
   receipt.mode ??= null;
+  // Earlier receipt@2 files used "polling" for both event consumers and status loops.
+  const notifications: string[] | undefined = receipt.context.straddleUsage?.notifications;
+  if (notifications) {
+    const legacy = notifications.indexOf('polling');
+    if (legacy !== -1) notifications.splice(legacy, 1);
+  }
   if (receipt.state === 'running' && !pidAlive(receipt.wizardPid)) {
     receipt.state = 'aborted';
     receipt.stateReason = 'the Wizard stopped while your agent was running; the work already done stays';

@@ -204,11 +204,12 @@ export const STRADDLE_CAPABILITY_LABEL: Record<StraddleCapability, string> = {
   embed: 'Embed',
   returns: 'Returns & reversals',
 };
-export const STRADDLE_NOTIFICATIONS = ['webhook', 'polling'] as const;
+export const STRADDLE_NOTIFICATIONS = ['webhook', 'polling_endpoint', 'status_polling'] as const;
 export type StraddleNotification = (typeof STRADDLE_NOTIFICATIONS)[number];
 export const STRADDLE_NOTIFICATION_LABEL: Record<StraddleNotification, string> = {
   webhook: 'Webhooks',
-  polling: 'Polling',
+  polling_endpoint: 'Polling endpoint',
+  status_polling: 'Status polling',
 };
 
 export function isStraddleCapability(value: unknown): value is StraddleCapability {
@@ -527,6 +528,7 @@ function stripComments(code: string, rel: string): string {
 const STRADDLE_API_HOST = /\b(?:sandbox|production|api|bridge|embed)\.straddle\.com\b/i;
 const STRADDLE_API_HEADER = /\bStraddle-(?:Account-Id|Request-Id|Correlation-Id)\b/i;
 
+const STRADDLE_POLLING_CONFIG = String.raw`\bSTRADDLE_POLLING_(?:URL|TOKEN|ENDPOINT|CONSUMER(?:_ID)?)\b`;
 const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
   String.raw`from\s+['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]`,
   String.raw`require\s*\(\s*['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]\s*\)`,
@@ -539,6 +541,7 @@ const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
   String.raw`\bstraddle\.New(?:Client)?\s*\(`,
   String.raw`\busing\s+Straddle(?:\.[A-Za-z0-9_]+)?\s*;`,
   String.raw`\bSTRADDLE_(?:API_KEY|WEBHOOK_SECRET|ENVIRONMENT|BASE_URL|ACCOUNT_ID)\b`,
+  STRADDLE_POLLING_CONFIG,
   String.raw`\bStraddle-(?:Webhook-)?Signature\b`,
   String.raw`\b[A-Za-z0-9_]*straddle[A-Za-z0-9_]*\.(?:charges|payouts|paykeys|bridge|embed|customers|funding_?events|reports|webhooks|events)\b`,
   String.raw`\/webhooks?\/straddle\b`,
@@ -613,16 +616,28 @@ const STRADDLE_WEBHOOK_PATTERN = new RegExp([
   String.raw`['"\x60](?:\/[A-Za-z0-9_.-]*)*\/webhooks?(?:\/[A-Za-z0-9_.:/-]*)?['"\x60]`,
 ].join('|'), 'i');
 
-const STRADDLE_POLLING_PATTERN = new RegExp([
+const STRADDLE_POLLING_ENDPOINT = new RegExp([
+  STRADDLE_POLLING_CONFIG,
+  String.raw`\/consumer\/[A-Za-z0-9._-]+(?:\/commit)?(?:\b|[/?#'"\x60])`,
+  String.raw`\bstarting_position=(?:earliest|latest)\b`,
   String.raw`\.events\.(?:list|get|poll)\b`,
   String.raw`\/v1\/events\b`,
   String.raw`\bpolling_?endpoint\b`,
-  String.raw`\bpoll(?:ing)?(?:Straddle|Charge|Payout|Paykey|Payment|Event|Status)[A-Za-z0-9_]*\b`,
-  String.raw`\bpoll_(?:straddle|charge|payout|paykey|payment|event|status)[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll(?:ing)?(?:Straddle)?Events?[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll_(?:straddle_)?events?[A-Za-z0-9_]*\b`,
+].join('|'), 'i');
+
+const STRADDLE_STATUS_POLLER = new RegExp([
+  String.raw`\bpoll(?:ing)?(?:Straddle)?(?:Charge|Payout|Paykey|Payment|Status)[A-Za-z0-9_]*\b`,
+  String.raw`\bpoll_(?:straddle_)?(?:charge|payout|paykey|payment|status)[A-Za-z0-9_]*\b`,
 ].join('|'), 'i');
 
 const STRADDLE_SCHEDULED_STATUS_CHECK = /\b(?:setInterval|cron|schedule|while\s*\(?\s*true|time\.sleep|asyncio\.sleep)\b/i;
-const STRADDLE_STATUS_GET = /\.(?:charges|payouts|paykeys|events)\.(?:get|retrieve|list)\b|\/v1\/(?:charges|payouts|paykeys)\//i;
+// A single resource read: an SDK get/list, or a /v1/<resource>/<id> path (including "/v1/charges/" + id) that is not a write action.
+const STRADDLE_STATUS_GET = new RegExp([
+  String.raw`\.(?:charges|payouts|paykeys)\.(?:get|retrieve|list)\b`,
+  String.raw`\/v1\/(?:charges|payouts|paykeys)\/(?![^\n;]*\/(?:refund|resubmit|unblock|cancel|hold|release|authorization_proof)\b)(?:[^'"\s\x60?]|['"\x60]\s*\+)`,
+].join('|'), 'i');
 
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
 interface StraddleSourceScan {
@@ -681,9 +696,11 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
           if (pattern.test(live)) straddle.capabilities.add(capability);
         }
         if (STRADDLE_WEBHOOK_PATTERN.test(live)) straddle.notifications.add('webhook');
-        if (STRADDLE_POLLING_PATTERN.test(live) || (STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live))) {
-          straddle.notifications.add('polling');
-        }
+        // A Polling Endpoint consumer's own timer loop is not status polling, so only an explicit poller counts there.
+        const endpoint = STRADDLE_POLLING_ENDPOINT.test(live);
+        if (endpoint) straddle.notifications.add('polling_endpoint');
+        const timedRead = !endpoint && STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live);
+        if (timedRead || STRADDLE_STATUS_POLLER.test(live)) straddle.notifications.add('status_polling');
       }
     } catch { if (hasPlaid) plaid.complete = false; } finally {
       closeSync(file.fd);

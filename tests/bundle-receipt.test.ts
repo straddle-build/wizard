@@ -189,6 +189,38 @@ test('a receipt whose run id, program, client, session skill or session id is no
   }
 });
 
+test('loadReceipt preserves current notifications and drops only ambiguous legacy polling', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'add', pid: process.pid });
+  receipt.context.addCapability = 'webhooks';
+  receipt.context.straddleUsage = {
+    capabilities: [], notifications: ['webhook', 'polling_endpoint', 'status_polling'], directApi: false, files: [],
+  };
+  saveReceipt(receipt);
+  const current = loadReceipt(repo);
+  assert.equal(current.kind, 'found');
+  assert.deepEqual(current.receipt.context.straddleUsage?.notifications, ['webhook', 'polling_endpoint', 'status_polling']);
+
+  function loadWith(notifications: unknown[]) {
+    const straddleUsage = { ...receipt.context.straddleUsage, notifications };
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({
+      ...receipt, context: { ...receipt.context, straddleUsage },
+    }));
+    return loadReceipt(repo);
+  }
+  for (const notifications of [['polling'], ['webhook', 'polling']]) {
+    const legacy = loadWith(notifications);
+    assert.equal(legacy.kind, 'found');
+    assert.deepEqual(legacy.receipt.context.straddleUsage?.notifications, notifications.length === 1 ? [] : ['webhook']);
+  }
+  for (const invalid of [
+    ['unknown'], [null], ['polling', 'polling'], ['status_polling', 'status_polling'],
+    ['webhook', 'polling_endpoint', 'status_polling', 'polling'],
+  ]) {
+    assert.equal(loadWith(invalid).kind, 'invalid', JSON.stringify(invalid));
+  }
+});
+
 test('loadReceipt round-trips add program receipts with addCapability and returns usage, and rejects hostile or missing addCapability', () => {
   const repo = nextRepo();
   const good = newReceipt({ repo, program: 'add', pid: process.pid });

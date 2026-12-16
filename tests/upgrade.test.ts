@@ -557,7 +557,39 @@ describe('all 5 SDK registries end-to-end & lockfile refinement', () => {
 });
 
 describe('gap classification: required changes vs product-relevant optional features', () => {
-  it('separates required changes from optional capabilities for a Charges + Polling repo', async () => {
+  it('only recommends replacing status loops, even alongside a Polling Endpoint', async () => {
+    const repo = makeTemp('polling-endpoint');
+    const env = { XDG_CACHE_HOME: makeTemp('polling-cache') };
+    writeFiles(repo, {
+      'src/consumer.ts': `
+        const url = process.env.STRADDLE_POLLING_URL + '/consumer/my-app';
+        const headers = { Authorization: 'Bearer ' + process.env.STRADDLE_POLLING_TOKEN };
+        setInterval(async () => {
+          const { data } = await (await fetch(url, { headers })).json();
+          for (const event of data) {
+            if (event.eventType === 'charge.event.v1') await store(event.payload);
+          }
+          if (data.length) await fetch(url + '/commit', {
+            method: 'POST', headers, body: JSON.stringify({ offset: data.at(-1).offset }),
+          });
+        }, 5000);
+      `,
+    });
+    const endpoint = await runUpgradeAudit({ repo, env, offline: true, bundle: null });
+    assert.deepEqual(endpoint.detectedNotifications, ['polling_endpoint']);
+    assert.equal(endpoint.requiredChanges.some(g => g.id === 'deprecation-polling'), false);
+    assert.equal(endpoint.optionalFeatures.some(f => f.addCapability === 'webhooks'), false);
+
+    writeFiles(repo, {
+      'src/charges.ts': 'const client = new Straddle(); setInterval(() => client.charges.get(id), 5000);',
+    });
+    const mixed = await runUpgradeAudit({ repo, env, offline: true, bundle: null });
+    assert.deepEqual(mixed.detectedNotifications, ['polling_endpoint', 'status_polling']);
+    assert.equal(mixed.requiredChanges.find(g => g.id === 'deprecation-polling')?.severity, 'required');
+    assert.match(mixed.optionalFeatures.find(f => f.addCapability === 'webhooks')!.relevance, /replace detected status polling/i);
+  });
+
+  it('separates required changes from optional capabilities for a Charges + status polling repo', async () => {
     const repo = makeTemp('charges-polling');
     const cacheHome = makeTemp('cp-cache');
     writeFiles(repo, {
@@ -598,7 +630,7 @@ describe('gap classification: required changes vs product-relevant optional feat
         });
 
         assert.deepEqual(report.detectedCapabilities, ['charges']);
-        assert.deepEqual(report.detectedNotifications, ['polling']);
+        assert.deepEqual(report.detectedNotifications, ['status_polling']);
 
         const breakingGap = report.requiredChanges.find((g) => g.id === 'sdk-breaking-1.1.0');
         assert.ok(breakingGap);
@@ -613,7 +645,11 @@ describe('gap classification: required changes vs product-relevant optional feat
         assert.ok(pollingGap);
         assert.equal(pollingGap.kind, 'deprecation');
         assert.equal(pollingGap.severity, 'required');
+        assert.match(pollingGap.summary, /charge, payout, or paykey endpoints/);
+        assert.match(pollingGap.summary, /Polling Endpoint/);
         assert.match(pollingGap.action, /`straddle-wizard add webhooks`/);
+        assert.match(pollingGap.action, /Polling Endpoint/);
+        assert.ok(pollingGap.action.replace('straddle-wizard add', 'npx @straddlecom/wizard@latest add').length <= 220, pollingGap.action);
 
         const addSlugs = report.optionalFeatures
           .map((f) => f.addCapability)
