@@ -179,7 +179,7 @@ When Wizard asks to connect, check the project, session, and what the two panes 
 
 Use the arrow keys to preview a flow and press Enter to send your choice. In numbered mode, enter `p 2` to preview the second option or `2` to select it. Enter `q` to disconnect. Companion shows decisions and approval status from the saved plan. Selecting an answer doesn't approve the plan or authorize a Sandbox write.
 
-If Wizard can't wake Codex, it says so after you send an answer, decline, or disconnect. Tell Codex to check Companion, or answer in chat. After you send an answer, leave the pane open until Codex uses it. Wizard saves your choice before it sends the notification. If the plan or question changes, your agent must check the current question before using your answer.
+If Wizard can't wake Codex, it says so after you send an answer, decline, or disconnect. If that happens when you disconnect from the full-screen pane, the pane stays open with the notice until you press `q` again. Tell Codex to check Companion, or answer in chat. After you send an answer, leave the pane open until Codex uses it. Wizard saves your choice before it sends the notification. If the plan or question changes, your agent must check the current question before using your answer.
 
 #### Companion support by agent
 

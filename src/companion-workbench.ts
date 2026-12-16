@@ -155,7 +155,7 @@ class Workbench {
     const s = this.snapshot;
     if (s.connection === 'disconnected') {
       const by = s.disconnectedBy ? ` by ${s.disconnectedBy}` : '';
-      return clean(`Disconnected${by}${s.disconnectReason ? `: ${s.disconnectReason}` : ''}`);
+      return clean(`Disconnected${by}${s.disconnectReason ? `: ${s.disconnectReason}` : ''}${s.notice ? `. ${s.notice}` : ''}`);
     }
     if (s.pendingSelection) return clean(`Sent: ${s.pendingSelection.optionLabel}. ${s.notice ?? `Waiting for ${s.clientLabel}.`}`);
     return clean(this.rejection ?? s.notice ?? '');
@@ -285,8 +285,17 @@ export async function openCompanionTerminal(host: CompanionWorkbenchHost, opts: 
     ...terminal, view,
     keys(key, frame) {
       receive();
-      if (key.ctrl && key.base === 'c' || fresh(key) && key.text === 'q') app.stop();
-      else if (tooSmall(frame.rect)) return true;
+      if (key.ctrl && key.base === 'c') app.stop();
+      else if (fresh(key) && key.text === 'q') {
+        if (model.snapshot.connection === 'connected') {
+          host.disconnect();
+          receive();
+          const after = model.snapshot;
+          // A failed wake stays on screen so an auto-launched pane does not close before it is read; the next q exits.
+          if (after.connection === 'disconnected' && after.notice) return true;
+        }
+        app.stop();
+      } else if (tooSmall(frame.rect)) return true;
       else if (key.name === 'up' || key.name === 'down') {
         const options = model.snapshot.question?.options ?? [];
         if (model.focused) {

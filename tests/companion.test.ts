@@ -278,6 +278,32 @@ test('a failed queue leaves a checkable answer and tells the developer how to co
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).connection, 'declined');
 });
 
+test('a failed disconnect wake reaches the open Workbench instead of its terminal', { skip: process.platform === 'win32' }, async t => {
+  const { root, env, open, attach, paneErr } = fixture(t, codex);
+  writeFileSync(join(root, 'codex'), `#!/bin/sh\n[ -f "${join(root, 'ok')}" ]\n`, { mode: 0o700 });
+  Object.assign(env, { PATH: root });
+  const host = attach(await open());
+  assert.equal(host.select(1, 'plaid').accepted, true);
+  assert.match(host.refresh().notice ?? '', /Could not wake Codex/);
+  writeFileSync(join(root, 'ok'), '');
+  const seen: (string | null)[] = [];
+  const stop = host.subscribe(next => seen.push(next.notice));
+  host.disconnect();
+  stop();
+  assert.equal(host.refresh().connection, 'disconnected');
+  assert.equal(seen.at(-1), null);
+
+  rmSync(join(root, 'ok'));
+  const failed = attach(await open());
+  const unsubscribe = failed.subscribe(() => { });
+  failed.disconnect();
+  unsubscribe();
+  assert.equal(paneErr.read(), null);
+  const after = failed.refresh();
+  assert.equal(after.disconnectedBy, 'wizard');
+  assert.equal(after.notice, 'Could not wake Codex automatically. Tell Codex to check Companion or answer in chat.');
+});
+
 test('Codex rejects late answers after a plan edit or chat correction even without a queue binary', async t => {
   const { repo, open, call, attach } = fixture(t, codex);
   const id = await open();

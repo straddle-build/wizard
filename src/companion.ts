@@ -214,7 +214,7 @@ function parseRun(raw: string): Run {
 }
 
 function disconnected(run: Run, by: NonNullable<Run['disconnectedBy']>, message?: string): Run {
-  return { ...run, connection: 'disconnected', wizardPid: null, disconnectedBy: by, disconnectReason: message };
+  return { ...run, connection: 'disconnected', wizardPid: null, disconnectedBy: by, disconnectReason: message, notice: null };
 }
 
 function live(run: Run): boolean {
@@ -490,7 +490,7 @@ function createCompanionHost(path: string, initial: Run, { env, exclude = [], st
   function refresh() {
     let next: CompanionViewSnapshot;
     try { next = snapshot(readRun(path, initial.runId), exclude); } catch (error) {
-      next = { ...view, connection: 'disconnected', disconnectedBy: 'process-exited', disconnectReason: reason(error) };
+      next = { ...view, connection: 'disconnected', disconnectedBy: 'process-exited', disconnectReason: reason(error), notice: null };
     }
     return publish(next);
   }
@@ -550,7 +550,15 @@ function createCompanionHost(path: string, initial: Run, { env, exclude = [], st
             return saveRun(path, disconnected(run, 'wizard', message ? prose(message) : undefined));
           }
         });
-        if (ended && !wakeCodex(ended, env)) stderr.write(`${CODEX_WAKE_FAILED}\n`);
+        if (ended && !wakeCodex(ended, env)) {
+          // Raw terminal text would corrupt a full-screen view, so a live view shows the notice in its own frame.
+          if (listeners.size) {
+            locked(path, () => {
+              const run = readRun(path, initial.runId);
+              if (run.revision === ended.revision && run.disconnectedBy === 'wizard') saveRun(path, { ...run, notice: CODEX_WAKE_FAILED });
+            });
+          } else stderr.write(`${CODEX_WAKE_FAILED}\n`);
+        }
       } catch (error) {
         if (refresh().connection === 'connected') throw error;
         return;

@@ -284,6 +284,28 @@ test('Ctrl+C ends the full-screen Workbench without interrupting the process', r
   assert.equal(io.input.isRaw, false);
 });
 
+for (const woke of [true, false]) {
+  test(`q ${woke ? 'exits at once after waking the agent' : 'keeps a failed Codex wake on screen until a second q'}`, rich, async t => {
+    const s = session();
+    const notice = woke ? null : 'Could not wake Codex automatically. Tell Codex to check Companion or answer in chat.';
+    s.host.disconnect = () => s.send({ connection: 'disconnected', disconnectedBy: 'wizard', notice });
+    const { done, input, screen } = await terminal(t, s);
+    let finished = false;
+    void done.then(() => { finished = true; });
+    input.write('q');
+    await setImmediate();
+    assert.equal(finished, woke);
+    if (!woke) {
+      const frame = screen().replace(/\s+/g, ' ');
+      assert.match(frame, /Disconnected by wizard\. Could not wake Codex automatically\. Tell Codex to check Companion or answer in chat\./);
+      assert.match(frame, /How should buyers pay\?/);
+      input.write('q');
+    }
+    assert.equal(await done, 0);
+    assert.equal(input.isRaw, false);
+  });
+}
+
 test('numbered mode previews locally, accepts a number, follows changes and disconnects', { timeout: 3000 }, async t => {
   const io = streams(t, false);
   const s = session();
