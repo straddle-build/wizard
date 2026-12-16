@@ -452,15 +452,21 @@ test('Companion needs a fresh Enter to allow sharing with Num Lock on', rich, as
   io.input.write('\x1b[13;133u');
   assert.equal(io.input.isRaw, true);
   io.input.write('\x1b[13;129u');
+  assert.equal(io.input.isRaw, true);
+  io.input.write('\x1b[13;129:3u');
   assert.equal(await result, 'allow');
 });
 
-test('reported Return repeats after Allow do not answer the first question', rich, async t => {
+test('holding Ghostty Return on Allow never answers the first question', rich, async t => {
   const io = streams(t);
   const s = session();
   const allowed = runCompanionDisclosure(request, io);
   await io.see('Decline');
   io.input.write('\x1b[1;193:1A\x1b[1;193:3A\x1b[13;193u');
+  for (let i = 0; i < 12; i++) io.input.write('\x1b[13;193u');
+  assert.equal(io.input.isRaw, true);
+  io.input.write('\x1b[13;193:');
+  io.input.write('3u');
   assert.equal(await allowed, 'allow');
   const ui = await openCompanionTerminal(s.host, io);
   assert.ok(ui);

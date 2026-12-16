@@ -70,12 +70,20 @@ export async function runCompanionDisclosure(
 
   const { runApp, paint, text, align, inset, wrap, ScrollArea } = await import('tui');
   let answer: 'allow' | 'decline' | undefined;
+  let heldReturn: string | undefined;
   let choice = 0;
   let more = false;
   let scroll: (key: Key) => boolean;
   const app = runApp({
     ...terminal, heldKeys: true,
     view(frame) {
+      if (heldReturn) {
+        if (frame.held(heldReturn)) frame.animate();
+        else {
+          heldReturn = undefined;
+          queueMicrotask(() => app.stop());
+        }
+      }
       paint(frame, frame.rect, base);
       if (tooSmall(frame.rect)) return text(frame, 0, 0, 'Resize to 40×12', accent, frame.rect);
       const area = align(inset(frame.rect, [0, 2]), { width: 74, height: 16, vertical: 'center', horizontal: 'center' });
@@ -100,8 +108,11 @@ export async function runCompanionDisclosure(
       else if (more || key.name === 'pageup' || key.name === 'home') scroll(key);
       else if (key.name === 'up' || key.name === 'left') choice = 1;
       else if (key.name === 'down' || key.name === 'right') choice = 2;
-      else if (isEnter(key) && choice) answer = choice === 1 ? 'allow' : 'decline';
-      else if (key.name === 'char' && (key.text === '1' || key.text === '2')) answer = key.text === '1' ? 'allow' : 'decline';
+      else if (isEnter(key) && choice) {
+        answer = choice === 1 ? 'allow' : 'decline';
+        heldReturn = key.base;
+        return true;
+      } else if (key.name === 'char' && (key.text === '1' || key.text === '2')) answer = key.text === '1' ? 'allow' : 'decline';
       if (answer) app.stop();
       return true;
     },

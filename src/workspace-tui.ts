@@ -45,6 +45,7 @@ export class Terminal implements Screen {
   private readonly stdout: Output;
   private page!: Page;
   private reply?: (action: Action) => void;
+  private heldReturn?: string;
   private transition?: NodeJS.Immediate;
   private spinner?: NodeJS.Timeout;
   private tick = 0;
@@ -72,6 +73,7 @@ export class Terminal implements Screen {
     clearImmediate(this.transition);
     clearInterval(this.spinner);
     this.reply = undefined;
+    this.heldReturn = undefined;
     if (!this.app) return;
     this.input = '';
     this.filter = undefined;
@@ -151,18 +153,20 @@ export class Terminal implements Screen {
     return lines;
   }
 
-  private send(action: Action) {
+  private send(action: Action, enter?: string) {
+    if (!this.reply || (enter && enter === this.heldReturn)) return;
     if (this.pager && this.pager.current < this.pager.last && (action.kind === 'choose' || action.kind === 'input')) return;
     const reply = this.reply;
     this.reply = undefined;
-    reply?.(action);
+    this.heldReturn = enter;
+    reply(action);
   }
 
-  private choose(index: number, rail: boolean) {
+  private choose(index: number, rail: boolean, enter?: string) {
     if (index === this.page.keyIndex) {
-      if (this.input) this.send({ kind: 'input', value: this.input });
+      if (this.input) this.send({ kind: 'input', value: this.input }, enter);
       else this.keyRequired = true;
-    } else this.send({ kind: rail ? 'jump' : 'choose', index });
+    } else this.send({ kind: rail ? 'jump' : 'choose', index }, enter);
   }
 
   private shortcuts(narrow: boolean) {
@@ -233,8 +237,8 @@ export class Terminal implements Screen {
     if (page.home) {
       const home = page.home;
       if (isEnter(key)) {
-        if (page.index) this.send({ kind: 'choose', index: page.index });
-        else if (home.draft.trim()) this.send({ kind: 'input', value: home.draft.trim() });
+        if (page.index) this.send({ kind: 'choose', index: page.index }, key.base);
+        else if (home.draft.trim()) this.send({ kind: 'input', value: home.draft.trim() }, key.base);
         else frame.focus(`options${this.serial}`);
       } else if (key.ctrl && key.base === 'k' && key.event === 'press') {
         this.send({ kind: 'find' });
@@ -246,6 +250,7 @@ export class Terminal implements Screen {
           frame.focus(`question${this.serial}`);
         }
       } else if (page.index === 0 && key.name === 'down') {
+        this.heldReturn = undefined;
         page.index = 1;
         frame.focus(`options${this.serial}`);
       } else return false;
@@ -270,11 +275,12 @@ export class Terminal implements Screen {
       else if (key.name === 'char' && !key.ctrl && !key.alt) {
         if (this.input.length <= 4096) this.input += key.text;
       } else if (isEnter(key)) {
-        if (page.kind === 'secret') this.send({ kind: 'input', value: this.input });
-        else this.choose(page.index, false);
+        if (page.kind === 'secret') this.send({ kind: 'input', value: this.input }, key.base);
+        else this.choose(page.index, false, key.base);
         return true;
       } else return false;
       this.keyRequired = false;
+      this.heldReturn = undefined;
       return true;
     }
     if (page.askable && key.name === 'char' && key.text === '?' && key.event === 'press' && !key.ctrl && !key.alt &&
@@ -285,6 +291,7 @@ export class Terminal implements Screen {
     if (!this.showNav && !this.scrolling && !this.filter && searchable(page) &&
       ((key.name === 'char' && !key.ctrl && !key.alt) || (key.name === 'paste' && key.text.trim())) &&
       (key.text === '/' || page.kind === 'menu')) {
+      this.heldReturn = undefined;
       this.search(key.text === '/' ? '' : key.text);
       return true;
     }
@@ -305,10 +312,10 @@ export class Terminal implements Screen {
       return true;
     }
     if (isEnter(key)) {
-      if (page.kind === 'info') this.send({ kind: 'back' });
-      else if (page.kind === 'input') this.send({ kind: 'input', value: this.input.trim() });
-      else if (this.showNav) this.choose(this.nav, true);
-      else if (page.items.length && (!this.filter || this.filter.indices.length)) this.choose(page.index, false);
+      if (page.kind === 'info') this.send({ kind: 'back' }, key.base);
+      else if (page.kind === 'input') this.send({ kind: 'input', value: this.input.trim() }, key.base);
+      else if (this.showNav) this.choose(this.nav, true, key.base);
+      else if (page.items.length && (!this.filter || this.filter.indices.length)) this.choose(page.index, false, key.base);
       return true;
     }
     if (!page.editable) return false;
@@ -367,6 +374,7 @@ export class Terminal implements Screen {
       },
       onHighlight: (value, details) => {
         if (!this.reply) return;
+        if (details.reason === 'list-navigation') this.heldReturn = undefined;
         if (page.home && page.index === 1 && details.key?.name === 'up') {
           frame.focus(`question${this.serial}`);
           return;
@@ -376,7 +384,7 @@ export class Terminal implements Screen {
       },
       onValueChange: (value, details) => {
         const click = details.key?.mouse?.action === 'press' && (rail || page.kind === 'edit' || page.kind === 'home');
-        if (click || isEnter(details.key)) this.choose(Number(value), rail);
+        if (click || isEnter(details.key)) this.choose(Number(value), rail, click ? undefined : details.key?.base);
       },
     }, (root) => {
       if (this.pager) this.pager.navigate = root.api.navigate;
@@ -520,7 +528,10 @@ export class Terminal implements Screen {
         if (details.key?.ctrl && details.key.base === 'k') {
           details.cancel();
           this.key(details.key, frame);
-        } else if (this.reply) home.draft = clean(value);
+        } else if (this.reply) {
+          this.heldReturn = undefined;
+          home.draft = clean(value);
+        }
       },
     }, root => Input.Field(root, { ...field, x: field.x + 2, columns: columns - 2 }));
     const { warning, shortcuts } = home.suggest(home.draft);
@@ -645,7 +656,10 @@ export class Terminal implements Screen {
         Input.Root(frame, {
           id: `input${this.serial}`, label: p.title, value: this.input, placeholder: p.placeholder, style: side, autoFocus: true,
           onFocus: () => this.focus(frame, false),
-          onValueChange: (value) => { this.input = clean(value); },
+          onValueChange: (value) => {
+            this.heldReturn = undefined;
+            this.input = clean(value);
+          },
         }, root => Input.Field(root, inset(field, [compact ? 0 : 1, 2])));
       }
       if (paged) return;
@@ -668,6 +682,10 @@ export class Terminal implements Screen {
   }
 
   private view(frame: Frame) {
+    if (this.heldReturn) {
+      if (frame.held(this.heldReturn)) frame.animate();
+      else this.heldReturn = undefined;
+    }
     const p = this.page;
     const { columns, rows } = frame.rect;
     const compact = rows < 18 || columns < 60;

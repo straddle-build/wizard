@@ -133,21 +133,21 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
   assert.deepEqual(actions.at(-1), { kind: 'back' });
 });
 
-test('a repeated Return cannot approve the next screen', rich, async t => {
-  const { input, output, terminal: ui, actions, screen } = await terminal(t, {
-    kind: 'menu', title: 'Continue?', items: [{ label: 'Back' }, { label: 'Continue' }],
-  });
-  input.write('\x1b[1;129:1B');
-  input.write('\x1b[1;129:3B');
-  input.write('\x1b[13;129u');
+test('a held Ghostty Return opens Build without answering its prompt', rich, async t => {
+  const { app, input, output, terminal: ui, actions, screen } = await homeTerminal(t);
+  input.write('\x1b[1;129:1B\x1b[1;129:3B\x1b[13;129u');
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
   ui.show({
     kind: 'menu', title: 'Start now?', project: 'shop', stack: '', lines: [], index: 0, items: [{ label: 'Start' }],
   }, action => actions.push(action));
   while (!screen().includes('Start now?')) await once(output, 'data', { signal: t.signal });
   input.write('\x1b[13;129:2u');
+  input.write('\x1b[13;129u'.repeat(12));
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-  input.write('\x1b[13;129:3u\x1b[13;129u');
+  input.write('\x1b[13;129:3u');
+  app.redraw();
+  app.settle();
+  input.write('\x1b[13;129u');
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }, { kind: 'choose', index: 0 }]);
 });
 
