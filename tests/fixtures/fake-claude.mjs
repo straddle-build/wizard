@@ -99,6 +99,10 @@ writeFileSync(join(stateDir, 'sandbox.json'), JSON.stringify({
   keyPresent: !!process.env.STRADDLE_API_KEY,
   sandbox: process.env.STRADDLE_ENVIRONMENT === 'sandbox' && process.env.STRADDLE_BASE_URL === 'https://sandbox.straddle.com',
 }));
+const mcpConfigIdx = args.indexOf('--mcp-config');
+if (mcpConfigIdx >= 0 && args[mcpConfigIdx + 1]) {
+  writeFileSync(join(stateDir, 'mcp-config.json'), args[mcpConfigIdx + 1]);
+}
 
 function hook(event, payload) {
   for (const group of settings.hooks[event] ?? []) {

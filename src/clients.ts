@@ -1409,6 +1409,34 @@ export function mcpRemovePlan(state: McpClientState, env?: NodeJS.ProcessEnv): M
   };
 }
 
+export interface ManagedMcpServer {
+  command: string;
+  args: string[];
+  environment: 'sandbox' | 'production';
+}
+
+export function managedMcpServer(
+  command: string,
+  configPath: string,
+  environment: 'sandbox' | 'production',
+): ManagedMcpServer {
+  return {
+    command,
+    args: ['mcp', 'stdio', '--config', configPath, ...(environment === 'production' ? ['--env', 'production'] : [])],
+    environment,
+  };
+}
+
+export function managedMcpReadiness(client: ClientName, mcp?: ManagedMcpServer): string {
+  if (client === 'antigravity') return 'Hosted OAuth (this client has no per-session MCP)';
+  if (client === 'pi') return 'CLI on PATH (this client has no native MCP)';
+  if (mcp) {
+    const envLabel = mcp.environment === 'production' ? 'Production, read-only' : 'Sandbox';
+    return `Managed by Wizard (straddle mcp stdio, ${envLabel})`;
+  }
+  return 'Hosted OAuth';
+}
+
 export interface LaunchRequest {
   client: ClientName;
   skill: string;
@@ -1421,6 +1449,51 @@ export interface LaunchRequest {
   resume: string | null;
   sessionId?: string | null;
   env?: NodeJS.ProcessEnv;
+  mcp?: ManagedMcpServer;
+  // Precomputed per-session Codex `-c mcp_servers=...` args from `codexManagedMcp()`.
+  codexMcpConfig?: readonly string[];
+  // Per-run private temp plugin dir for Cursor or OMP stdio MCP (`writeManagedMcpPluginDir`).
+  mcpPluginDir?: string;
+}
+
+function claudeMcpConfig(mcp: ManagedMcpServer): string {
+  return JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'stdio', command: mcp.command, args: mcp.args },
+    },
+  });
+}
+
+function codexStdioServer(mcp: ManagedMcpServer): string {
+  return `{command=${JSON.stringify(mcp.command)},args=[${mcp.args.map((arg) => JSON.stringify(arg)).join(',')}],enabled=true}`;
+}
+
+export function writeManagedMcpPluginDir(runDir: string, client: 'cursor' | 'omp', mcp: ManagedMcpServer): string {
+  const dir = join(runDir, `${client}-mcp`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const mcpConfig = JSON.stringify({
+    mcpServers: {
+      'straddle-api': { command: mcp.command, args: mcp.args },
+    },
+  }, null, 2);
+  writeFileSync(join(dir, 'mcp.json'), `${mcpConfig}\n`, { mode: 0o600, flag: 'wx' });
+  if (client === 'cursor') {
+    const manifestDir = join(dir, '.cursor-plugin');
+    mkdirSync(manifestDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(manifestDir, 'plugin.json'), `${JSON.stringify({
+      name: 'straddle-managed-mcp',
+      version: '0.1.0',
+      description: 'Wizard-managed Straddle API stdio MCP',
+      mcpServers: './mcp.json',
+    }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  } else {
+    writeFileSync(join(dir, 'plugin.json'), `${JSON.stringify({
+      name: 'straddle-managed-mcp',
+      version: '0.1.0',
+      description: 'Wizard-managed Straddle API stdio MCP',
+    }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  }
+  return dir;
 }
 
 // The first message for the agent: the skill's start on the first line, then the context on its own lines, so its
@@ -1436,10 +1509,13 @@ function openCodeConfig(req: LaunchRequest): string {
   const skills = isPlainObject(config.skills) ? config.skills : {};
   const paths = Array.isArray(skills.paths) ? skills.paths : [];
   const mcp = isPlainObject(config.mcp) ? config.mcp : {};
+  const apiServer = req.mcp
+    ? { type: 'local', command: [req.mcp.command, ...req.mcp.args], enabled: true }
+    : MCP_SERVER_TEMPLATES.opencode['straddle-api'];
   return JSON.stringify({
     ...config,
     skills: { ...skills, paths: [...new Set([...paths, join(req.pluginDir, 'skills')])] },
-    mcp: { ...mcp, ...MCP_SERVER_TEMPLATES.opencode },
+    mcp: { ...mcp, 'straddle-api': apiServer, 'straddle-docs': MCP_SERVER_TEMPLATES.opencode['straddle-docs'] },
   });
 }
 
@@ -1449,10 +1525,28 @@ function openCodeConfig(req: LaunchRequest): string {
 export function launchCommand(req: LaunchRequest): Command {
   const prompt = startPrompt(req.client, req.skill, req.context);
   if (req.client === 'claude') {
-    return { bin: 'claude', args: ['--settings', req.settingsPath, '--plugin-dir', req.pluginDir, ...(req.resume ? ['--resume', req.resume] : []), prompt] };
+    return {
+      bin: 'claude',
+      args: [
+        ...(req.mcp ? ['--mcp-config', claudeMcpConfig(req.mcp)] : []),
+        '--settings', req.settingsPath,
+        '--plugin-dir', req.pluginDir,
+        ...(req.resume ? ['--resume', req.resume] : []),
+        prompt,
+      ],
+    };
   }
   if (req.client === 'cursor') {
-    return { bin: 'cursor-agent', args: ['--workspace', req.repo, '--plugin-dir', req.pluginDir, ...(req.resume ? [`--resume=${req.resume}`] : []), prompt] };
+    return {
+      bin: 'cursor-agent',
+      args: [
+        '--workspace', req.repo,
+        '--plugin-dir', req.pluginDir,
+        ...(req.mcpPluginDir ? ['--plugin-dir', req.mcpPluginDir] : []),
+        ...(req.resume ? [`--resume=${req.resume}`] : []),
+        prompt,
+      ],
+    };
   }
   if (req.client === 'opencode') {
     return {
@@ -1462,11 +1556,14 @@ export function launchCommand(req: LaunchRequest): Command {
   }
   if (req.client === 'pi' || req.client === 'omp') {
     const id = req.resume ?? req.sessionId;
-    const plugin = req.client === 'omp' ? ['--cwd', req.repo, '--plugin-dir', req.pluginDir] : [];
+    const plugin = req.client === 'omp'
+      ? ['--cwd', req.repo, '--plugin-dir', req.pluginDir, ...(req.mcpPluginDir ? ['--plugin-dir', req.mcpPluginDir] : [])]
+      : [];
     return { bin: req.client, args: [...plugin, '--skill', join(req.pluginDir, 'skills'), ...(id ? ['--session-id', id] : []), '--', prompt] };
   }
   if (req.client === 'antigravity') return { bin: 'agy', args: [...(req.resume ? ['--resume', req.resume] : []), '-i', prompt] };
-  return { bin: 'codex', args: [...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
+  const codexConfig = req.codexMcpConfig ?? (req.mcp ? ['-c', `mcp_servers={"straddle-api"=${codexStdioServer(req.mcp)}}`] : []);
+  return { bin: 'codex', args: [...codexConfig, ...(req.resume ? ['resume'] : []), '-C', req.repo, ...(req.resume ? [req.resume] : []), prompt] };
 }
 
 const OPENCODE_PREAMBLE_LINE = /^\[opencode-exe-dev\]\s+(?:configured|local)$/;
@@ -1709,6 +1806,7 @@ interface CodexMcpEntry {
   enabled: unknown;
   url: string | undefined;
   command: string | undefined;
+  args: string[] | undefined;
   transport: string | undefined;
   hasExtraTransportConfig: boolean;
 }
@@ -1726,6 +1824,8 @@ function parseCodexMcpList(stdout: string): CodexMcpEntry[] | null {
     const transport = field(s, 'transport');
     const url = text(field(transport, 'url'));
     const command = text(field(transport, 'command'));
+    const rawArgs = field(transport, 'args');
+    const args = Array.isArray(rawArgs) && rawArgs.every((item) => typeof item === 'string') ? rawArgs : undefined;
     const hasExtraTransportConfig = typeof transport === 'object' && transport !== null
       && Object.entries(transport as Record<string, unknown>).some(([key, value]) => key !== 'type' && key !== 'url' && hasNonEmptyConfig(value));
     return {
@@ -1733,6 +1833,7 @@ function parseCodexMcpList(stdout: string): CodexMcpEntry[] | null {
       enabled: field(s, 'enabled'),
       url,
       command,
+      args,
       transport: url !== undefined ? `url=${JSON.stringify(url)}` : command !== undefined ? `command=${JSON.stringify(command)}` : undefined,
       hasExtraTransportConfig,
     };
@@ -1817,6 +1918,73 @@ export async function codexAskMcp(
     return { ok: false, reason: 'Codex did not apply the public Docs MCP override cleanly, so Wizard did not start Ask.' };
   }
   return { ok: true, config, docsServer };
+}
+
+function pickCodexManagedApiServer(servers: readonly CodexMcpEntry[]): { serverName: string; conflictingUrl?: CodexMcpEntry } {
+  const existing = servers.find((s) => s.name === 'straddle-api');
+  if (!existing || existing.url === undefined) {
+    return { serverName: 'straddle-api' };
+  }
+  const names = new Set(servers.map((s) => s.name));
+  if (!names.has('straddle-api-managed')) return { serverName: 'straddle-api-managed', conflictingUrl: existing };
+  for (let i = 1; ; i++) {
+    const candidate = `straddle-api-managed-${i}`;
+    if (!names.has(candidate)) return { serverName: candidate, conflictingUrl: existing };
+  }
+}
+
+export type CodexManagedMcpResult =
+  | { ok: true; config: string[]; serverName: string }
+  | { ok: false; reason: string };
+
+// Codex merges `-c mcp_servers=...` into user config and rejects switching an existing `url` server to `command`
+// ("url is not supported for stdio"). When user config defines `straddle-api` with a `url`, disable it by restating
+// its URL transport and register the managed stdio server under a clean non-conflicting name.
+export function codexManagedMcp(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  mcp: ManagedMcpServer,
+  bin?: string,
+): CodexManagedMcpResult {
+  const safe = safeSubprocessEnv(env, { cwd: repo });
+  const codex = bin ?? resolveExecutable('codex', safe, { cwd: repo });
+  if (!codex) return { ok: false, reason: "Codex couldn't list its MCP servers for Wizard-managed MCP." };
+  const list = (config: string[]) => {
+    let command;
+    try {
+      command = prepareCommand(codex, [...config, 'mcp', 'list', '--json'], safe);
+    } catch {
+      return null;
+    }
+    const r = spawnSync(command.bin, command.args, { ...command.options, cwd: repo, encoding: 'utf8', timeout: 30_000 });
+    return r.status === 0 ? parseCodexMcpList(r.stdout) : null;
+  };
+  const servers = list([]);
+  if (!servers || servers.some((s) => s.name === undefined || s.transport === undefined)) {
+    return { ok: false, reason: "Codex couldn't list its MCP servers for Wizard-managed MCP." };
+  }
+  const { serverName, conflictingUrl } = pickCodexManagedApiServer(servers);
+  const entries = [
+    ...(conflictingUrl ? [`${JSON.stringify(conflictingUrl.name)}={${conflictingUrl.transport},enabled=false}`] : []),
+    `${JSON.stringify(serverName)}=${codexStdioServer(mcp)}`,
+  ];
+  const config = ['-c', `mcp_servers={${entries.join(',')}}`];
+  const after = list(config);
+  if (!after) return { ok: false, reason: "Codex couldn't verify its managed MCP server override." };
+  if (conflictingUrl) {
+    const disabled = after.find((s) => s.name === conflictingUrl.name);
+    if (!disabled || disabled.enabled !== false) {
+      return { ok: false, reason: 'Codex kept the conflicting hosted straddle-api MCP server enabled.' };
+    }
+  }
+  const active = after.find((s) => s.name === serverName);
+  const argsMatch = active?.args !== undefined
+    && active.args.length === mcp.args.length
+    && active.args.every((arg, i) => arg === mcp.args[i]);
+  if (!active || active.enabled === false || active.command !== mcp.command || active.url !== undefined || !argsMatch) {
+    return { ok: false, reason: 'Codex did not register the Wizard-managed straddle-api stdio server cleanly.' };
+  }
+  return { ok: true, config, serverName };
 }
 
 export function reviewSettings(hooks: Record<string, unknown>): Record<string, unknown> {

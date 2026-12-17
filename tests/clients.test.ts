@@ -7,11 +7,12 @@ import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
 import {
   API_MCP_URL, BINARY, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, MCP_ONLY_CLIENT_NAMES,
-  PORTABLE_SKILLS_URL, clientSetupCatalog, detectAntigravityApp, detectPickerAgents, displayCommand,
+  PORTABLE_SKILLS_URL, clientSetupCatalog, codexManagedMcp, detectAntigravityApp, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, listAntigravityConversations, listOpenCodeSessions, updatePlan,
   applyFilePlan, codexMcpOff, inspectClient, inspectExtraMcpClient, inspectMcpClient, installPlan,
-  isClientName, isMcpClientName, isMcpOnlyClientName, launchCommand, manualHandoff, mcpAddPlan,
-  mcpConfigPath, mcpRemovePlan, removePlan, reviewCommand, runCommands,
+  isClientName, isMcpClientName, isMcpOnlyClientName, launchCommand, managedMcpReadiness, managedMcpServer,
+  manualHandoff, mcpAddPlan, mcpConfigPath, mcpRemovePlan, removePlan, reviewCommand, runCommands,
+  writeManagedMcpPluginDir,
 } from '../src/clients.ts';
 import { checklistPage, findRollout, followCodex } from '../src/codex.ts';
 import { readObservedEvents } from '../src/events.ts';
@@ -1617,4 +1618,112 @@ test('foreign URL credentials stay out of status and plan messages', async () =>
   assert.equal(add.kind, 'file');
   assert.doesNotMatch(add.note + add.preview, /private-/);
   assert.equal(JSON.parse(add.content).mcp.servers['straddle-api'].url, url);
+});
+
+test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, Cursor, OMP without touching persistent config', () => {
+  const sandboxMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
+  const prodMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'production');
+  assert.deepEqual(sandboxMcp.args, ['mcp', 'stdio', '--config', '/home/dev/.config/straddle/config.toml']);
+  assert.deepEqual(prodMcp.args, ['mcp', 'stdio', '--config', '/home/dev/.config/straddle/config.toml', '--env', 'production']);
+
+  const claudeCmd = launchCommand({ ...LAUNCH, client: 'claude', resume: null, mcp: prodMcp });
+  assert.equal(claudeCmd.args[0], '--mcp-config');
+  assert.equal(claudeCmd.args[2], '--settings');
+  assert.deepEqual(JSON.parse(claudeCmd.args[1]!), {
+    mcpServers: {
+      'straddle-api': { type: 'stdio', command: prodMcp.command, args: prodMcp.args },
+    },
+  });
+
+  const openCodeCmd = launchCommand({ ...LAUNCH, client: 'opencode', resume: null, mcp: sandboxMcp });
+  const openCodeCfg = JSON.parse(openCodeCmd.env!.OPENCODE_CONFIG_CONTENT!);
+  assert.deepEqual(openCodeCfg.mcp['straddle-api'], {
+    type: 'local',
+    command: [sandboxMcp.command, ...sandboxMcp.args],
+    enabled: true,
+  });
+  assert.deepEqual(openCodeCfg.mcp['straddle-docs'], { type: 'remote', url: DOCS_MCP_URL });
+
+  const runDir = tempDir('managed-mcp-run');
+  const cursorDir = writeManagedMcpPluginDir(runDir, 'cursor', sandboxMcp);
+  const ompDir = writeManagedMcpPluginDir(runDir, 'omp', prodMcp);
+  assert.deepEqual(JSON.parse(readFileSync(join(cursorDir, 'mcp.json'), 'utf8')), {
+    mcpServers: { 'straddle-api': { command: sandboxMcp.command, args: sandboxMcp.args } },
+  });
+  assert.equal(JSON.parse(readFileSync(join(cursorDir, '.cursor-plugin', 'plugin.json'), 'utf8')).mcpServers, './mcp.json');
+  assert.deepEqual(JSON.parse(readFileSync(join(ompDir, 'mcp.json'), 'utf8')), {
+    mcpServers: { 'straddle-api': { command: prodMcp.command, args: prodMcp.args } },
+  });
+  assert.equal(statSync(join(cursorDir, 'mcp.json')).mode & 0o777, 0o600);
+  assert.equal(statSync(join(ompDir, 'mcp.json')).mode & 0o777, 0o600);
+
+  const cursorCmd = launchCommand({ ...LAUNCH, client: 'cursor', resume: null, mcp: sandboxMcp, mcpPluginDir: cursorDir });
+  assert.deepEqual(cursorCmd.args.slice(0, 6), ['--workspace', '/repo', '--plugin-dir', '/bundle', '--plugin-dir', cursorDir]);
+  const ompCmd = launchCommand({ ...LAUNCH, client: 'omp', resume: null, mcp: prodMcp, mcpPluginDir: ompDir });
+  assert.deepEqual(ompCmd.args.slice(0, 6), ['--cwd', '/repo', '--plugin-dir', '/bundle', '--plugin-dir', ompDir]);
+
+  const codexCmd = launchCommand({ ...LAUNCH, client: 'codex', resume: null, mcp: sandboxMcp });
+  assert.equal(codexCmd.args[0], '-c');
+  assert.match(codexCmd.args[1]!, /^mcp_servers=\{"straddle-api"=\{command="\/opt\/straddle\/bin\/straddle",args=\["mcp","stdio","--config","\/home\/dev\/\.config\/straddle\/config\.toml"\],enabled=true\}\}$/);
+
+  assert.equal(managedMcpReadiness('claude', sandboxMcp), 'Managed by Wizard (straddle mcp stdio, Sandbox)');
+  assert.equal(managedMcpReadiness('codex', prodMcp), 'Managed by Wizard (straddle mcp stdio, Production, read-only)');
+  assert.equal(managedMcpReadiness('antigravity', sandboxMcp), 'Hosted OAuth (this client has no per-session MCP)');
+  assert.equal(managedMcpReadiness('pi', sandboxMcp), 'CLI on PATH (this client has no native MCP)');
+});
+
+test('codexManagedMcp handles clean config and disables existing URL straddle-api without crashing bootstrap', () => {
+  const mcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
+  const fakeBinDir = tempDir('fake-codex-mcp');
+  const fakeCodex = join(fakeBinDir, 'codex');
+  // Simulates real Codex 0.156.1: rejects overriding a URL server with command=, accepts disabling URL + adding sibling.
+  writeFileSync(fakeCodex, `#!${process.execPath}
+const args = process.argv.slice(2);
+const mode = process.env.FAKE_CODEX_MODE || 'clean';
+const cIdx = args.indexOf('-c');
+const override = cIdx >= 0 ? args[cIdx + 1] : '';
+if (!override) {
+  if (mode === 'url-conflict') {
+    console.log(JSON.stringify([{ name: 'straddle-api', enabled: true, transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/mcp' } }]));
+  } else {
+    console.log(JSON.stringify([]));
+  }
+  process.exit(0);
+}
+if (mode === 'url-conflict' && /"straddle-api"=\\{command=/.test(override)) {
+  console.error('Error: url is not supported for stdio');
+  process.exit(1);
+}
+const servers = [];
+if (mode === 'url-conflict') {
+  servers.push({
+    name: 'straddle-api',
+    enabled: !/"straddle-api"=\\{url="https:\\/\\/mcp\\.straddle\\.com\\/mcp",enabled=false\\}/.test(override),
+    transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/mcp' },
+  });
+}
+const m = /"(straddle-api(?:-managed(?:-\\d+)?)?)"=\\{command="([^"]+)",args=(\\[[^\\]]*\\]),enabled=true\\}/.exec(override);
+if (m) {
+  servers.push({ name: m[1], enabled: true, transport: { type: 'stdio', command: m[2], args: JSON.parse(m[3]) } });
+}
+console.log(JSON.stringify(servers));
+`);
+  chmodSync(fakeCodex, 0o755);
+
+  const repo = tempDir('codex-mcp-repo');
+  const clean = codexManagedMcp(repo, { PATH: fakeBinDir, FAKE_CODEX_MODE: 'clean' }, mcp, fakeCodex);
+  assert.equal(clean.ok, true);
+  if (clean.ok) {
+    assert.equal(clean.serverName, 'straddle-api');
+    assert.equal(clean.config[0], '-c');
+    assert.match(clean.config[1]!, /"straddle-api"=\{command=/);
+  }
+
+  const conflict = codexManagedMcp(repo, { PATH: fakeBinDir, FAKE_CODEX_MODE: 'url-conflict' }, mcp, fakeCodex);
+  assert.equal(conflict.ok, true);
+  if (conflict.ok) {
+    assert.equal(conflict.serverName, 'straddle-api-managed');
+    assert.match(conflict.config[1]!, /"straddle-api"=\{url="https:\/\/mcp\.straddle\.com\/mcp",enabled=false\}/);
+    assert.match(conflict.config[1]!, /"straddle-api-managed"=\{command=/);
+  }
 });
