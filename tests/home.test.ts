@@ -288,7 +288,7 @@ test('the return row checks current files instead of resuming from the rendered 
 });
 
 test('CI and dumb interactive terminals retain scripted journey prompts', async t => {
-  for (const env of [{ CI: '1' }, { TERM: 'dumb' }]) {
+  for (const env of [{ CI: '1', STRADDLE_API_KEY: 'sk_test_scripted', STRADDLE_ENVIRONMENT: 'sandbox' }, { TERM: 'dumb' }]) {
     const output = await interactive(directory(t), [], [[/1\) Continue[\s\S]*Choose/, '\x03']], { env, exitCode: 130 });
     assert.doesNotMatch(output, /No project selected|Type a question/);
   }
@@ -444,7 +444,7 @@ test('all seven numbered payment guides stay offline with account and process ac
 test('Find opens the Production preview without sharing a payment ID with Ask or inspecting a project', async t => {
   const cwd = directory(t);
   const { questions, commands, projects } = await visit(cwd, [
-    'Ctrl+K', { type: 'check payment status' }, 'Check payment status', 'Production', 'Payout by ID',
+    'Switch environment', 'Production', 'Ctrl+K', { type: 'check payment status' }, 'Check payment status', 'Payout by ID',
     { type: 'pay_123' }, 'Direct', view => {
       assert.match(view.lines!.join('\n'), /Environment: PRODUCTION[\s\S]*straddle payouts get pay_123/);
       assert.equal(view.items?.[view.index!]?.label, 'Cancel');
@@ -465,7 +465,7 @@ test('the live read is the eighth investigation, and leaving it returns to Inves
     view => {
       assert.equal(view.title, 'Investigate payments');
       return 'Check a payment';
-    }, 'Sandbox', 'Charge by ID', { type: '--not-an-id' },
+    }, 'Charge by ID', { type: '--not-an-id' },
     view => {
       assert.equal(view.title, 'Check the payment lookup');
       return 'Back';
@@ -989,12 +989,17 @@ test('Switch environment on Home and via Ctrl+K Find toggles session environment
     },
     'Project status',
     'Inspect',
-    'Ctrl+K',
+    view => {
+      view.home!.draft = 'How do payment holds work?';
+      return 'Ctrl+K';
+    },
+    'Edit search',
     { type: 'sandbox' },
     'Switch environment',
     'Sandbox',
     view => {
       assert.equal(view.home?.environment, 'sandbox');
+      assert.equal(view.home?.draft, 'How do payment holds work?');
       return 'Developer tools';
     },
     'Project status',
@@ -1081,6 +1086,17 @@ test('Production gates Resume based on the next unfinished step and forwards --e
     'Exit',
   ], 0, { PATH: '', HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config'), STRADDLE_ENVIRONMENT: 'production' });
   assert.deepEqual(blocked.commands, [['resume', '--env', 'sandbox']]);
+
+  const finished = directory(t);
+  const completed = newReceipt({ repo: finished, program: 'setup', pid: process.pid });
+  completed.state = 'completed';
+  saveReceipt(completed);
+  writeFileSync(join(finished, 'straddle-setup.md'), '# Setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  const result = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Select project', 'Choose another directory', { type: finished }, 'Inspect', 'Finished', 'Exit',
+  ], 0, { PATH: '', HOME: cwd });
+  assert.deepEqual(result.commands, [['resume', '--env', 'production']]);
 
   // Receipt whose only unfinished step is Go Live -> allowed in Production.
   const goLiveProject = directory(t);

@@ -136,12 +136,11 @@ export class Numbered implements Screen {
     if (page.home) {
       say(page.project);
       if (page.home.agent) say(page.home.agent);
-      say(page.home.environment === 'production'
-        ? 'Environment: PRODUCTION (live account, read-only)'
-        : 'Environment: SANDBOX');
-    } else if (page.environment === 'production') {
-      say('Environment: PRODUCTION (live account, read-only)');
     }
+    const environment = page.home?.environment ?? page.environment;
+    if (environment) say(environment === 'production'
+      ? 'Environment: PRODUCTION (live account, read-only)'
+      : 'Environment: SANDBOX');
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }

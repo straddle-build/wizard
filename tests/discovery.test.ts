@@ -1526,6 +1526,7 @@ test('detects Straddle returns and reversals capability strictly inside matched 
 
 test('derives envFile from manifest env-loader dependencies without reading .env files', () => {
   const cases: Array<{ name: string; files: Record<string, string>; expected: '.env.local' | '.env' | null; framework?: string }> = [
+    { name: 'backend-with-vite', files: { 'requirements.txt': 'fastapi\npython-dotenv\n', 'package.json': JSON.stringify({ devDependencies: { vite: '^6' } }) }, expected: '.env', framework: 'FastAPI' },
     { name: 'next', files: { 'package.json': JSON.stringify({ dependencies: { next: '15.0.0', dotenv: '^16' } }) }, expected: '.env.local', framework: 'Next.js' },
     { name: 'vite', files: { 'package.json': JSON.stringify({ devDependencies: { vite: '^6.0.0' } }) }, expected: '.env.local', framework: 'Vite' },
     { name: 'sveltekit', files: { 'package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '^2.0.0' } }) }, expected: '.env.local', framework: 'SvelteKit' },

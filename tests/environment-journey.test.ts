@@ -186,7 +186,17 @@ test('CLI rejects invalid --env with exit 2 across commands and respects --env s
     env: { ...baseEnv, STRADDLE_ENVIRONMENT: 'production' },
   });
   assert.equal(overrideStatus.code, 0, overrideStatus.stderr);
-  assert.doesNotMatch(overrideStatus.stdout, /PRODUCTION · live account/);
+  assert.doesNotMatch(overrideStatus.stdout, /PRODUCTION · live account|STRADDLE_ENVIRONMENT is production/);
+});
+
+test('unattended Sandbox journeys stop before the first prompt when credentials are missing', async () => {
+  for (const args of [['integration', '--no-input'], ['test', '--yes'], ['integrate', '--ci']]) {
+    const result = await runWizard(args, { cwd: nextRepo() });
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /STRADDLE_API_KEY/);
+    assert.match(result.stdout, /STRADDLE_ENVIRONMENT=sandbox/);
+    assert.doesNotMatch(result.stdout, /Ready\?|Choose|Sign in with Straddle/);
+  }
 });
 
 test('non-interactive mcp add/remove and audit --fix are blocked in Production with honest copy', async () => {
@@ -195,6 +205,9 @@ test('non-interactive mcp add/remove and audit --fix are blocked in Production w
   const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), PATH: '' };
 
   for (const args of [
+    ['install', '--client', 'claude', '--env', 'production', '--no-input'],
+    ['update', '--env', 'production', '--no-input'],
+    ['remove', '--client', 'claude', '--env', 'production', '--no-input'],
     ['mcp', 'add', '--client', 'codex', '--env', 'production', '--no-input'],
     ['mcp', 'remove', '--client', 'codex', '--env', 'production', '--yes'],
     ['audit', '--fix', '--env', 'production', '--no-input'],

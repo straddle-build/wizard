@@ -4,6 +4,7 @@ import {
 } from 'tui';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
+import { DASHBOARD_API_KEYS_URL } from './workspace-sandbox.ts';
 import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type PagePatch, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
@@ -478,15 +479,13 @@ export class Terminal implements Screen {
     const leadIn = take(lead);
     for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, muted);
     if (padding >= 1) y += spacious ? 2 : 1;
-    if (keyIndex === 1) {
-      slots.push(take());
-      if (spacious) y++;
-    }
+    for (let i = 0; i < keyIndex; i++) slots.push(take());
+    if (keyIndex && spacious) y++;
     const label = take();
     line(frame, label, 0, 'Sandbox API key', bold);
     const link = 'Get a key ↗';
     text(frame, label.x + label.columns - widthOf(link), label.y, link,
-      { bg: night, fg: sea, link: 'https://dashboard.straddle.com' }, label);
+      { bg: night, fg: sea, link: DASHBOARD_API_KEYS_URL }, label);
     slots.push(take(padding >= 5 ? 3 : 1));
     privacy.forEach(s => line(frame, take(), 0, s, muted));
     if (others.length) {

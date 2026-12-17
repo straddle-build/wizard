@@ -2,11 +2,13 @@
 // tests/fixtures/fake-claude.mjs) and from the status command.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { sessionEnv } from '../src/straddle-cli.ts';
-import { ROOT, fakeClaude, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { Prompter } from '../src/ui.ts';
+import { ROOT, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 // Continue, charges, marketplace, suggested SDK, webhook endpoint, Auto, Start.
@@ -84,6 +86,43 @@ for (const layout of ['no platform package', 'no package'] as const) {
   });
 }
 
+test('managed Claude launch needs a working saved slot and respects shell overrides', async () => {
+  const root = realpathSync(tempDir('managed-cli'));
+  const { cli, binary } = wizardInstall('platform package', root);
+  writeFiles(root, {
+    [binary.slice(root.length + 1)]: `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo 'straddle 1.4.0' ;;
+  "auth status") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio") [ "$LEGACY_LOGIN" != 1 ] || exit 4 ;;
+  *) exit 1 ;;
+esac
+` });
+  chmodSync(binary, 0o755);
+  for (const env of [{}, { LEGACY_LOGIN: '1' }, CONFIGURED, { ...CONFIGURED, STRADDLE_BASE_URL: 'http://localhost:8000' }]) {
+    const cwd = nextRepo();
+    const home = tempDir('managed-home');
+    const claude = fakeClaude();
+    claude.sessions(SETUP_SESSION);
+    const result = await runWizard(['setup', '--client', 'claude'], {
+      cli, cwd, claude, env: { HOME: home, ...env }, input: AUTO_START,
+    });
+    const launch = claude.calls().find(call => call.includes('--settings'));
+    assert.ok(launch, result.stdout + result.stderr);
+    const args: string[] = JSON.parse(launch);
+    if ('LEGACY_LOGIN' in env || 'STRADDLE_API_KEY' in env) {
+      assert.ok(!args.includes('--mcp-config'));
+    } else {
+      assert.ok(args.includes('--mcp-config'));
+      assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'], {
+        type: 'stdio', command: binary, args: ['mcp', 'stdio', '--config', join(home, '.config', 'straddle', 'config.toml')],
+      });
+    }
+    assert.equal(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')).keyPresent, 'STRADDLE_API_KEY' in env);
+    assert.doesNotMatch(launch, /sk_test_value_in_test_env/);
+  }
+});
+
 test('cliStore parses workspace metadata, runs interactive auth login, and maps auth write-env with secret redaction via bundled stub CLI', () => {
   const root = realpathSync(tempDir('cli-store-stub'));
   const { binary } = wizardInstall('platform package', root);
@@ -152,6 +191,51 @@ test('cliStore parses workspace metadata, runs interactive auth login, and maps 
     `,
   ], { encoding: 'utf8' });
   assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+});
+
+test('a combined Setup through Test journey writes only on consent and retries a failed write on resume', {
+  skip: !process.env.STRADDLE_REAL_CLI_BINARY,
+}, async () => {
+  const root = realpathSync(tempDir('env-write-install'));
+  wizardInstall('no package', root);
+  const binary = process.env.STRADDLE_REAL_CLI_BINARY!;
+  writeFiles(join(root, 'node_modules', '@straddlecom', 'cli'), {
+    'resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(binary)} };`,
+  });
+  const { start, resume } = await import(join(root, 'src', 'journey.ts'));
+  const env = { HOME: tempDir('env-write-home'), PATH: '/usr/bin:/bin', STRADDLE_WIZARD_OFFLINE: '1' };
+  const key = 'sk_test_env_write_fixture';
+  assert.equal(spawnSync(binary, ['auth', 'set-token', '--stdin'], { env, input: key }).status, 0);
+  for (const choice of ['skip', 'write', 'retry']) {
+    const repo = nextRepo();
+    const file = join(repo, '.env.local');
+    assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+    writeFiles(repo, { '.gitignore': choice === 'retry' ? '' : '.env.local\n' });
+    const run = async (again: boolean) => {
+      const input = Object.assign(new PassThrough(), { isTTY: true });
+      const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+      let text = '';
+      output.on('data', chunk => { text += chunk; });
+      input.end(again ? '1\n1\n2\n' : `1\n1\n3\n\n1\n${choice === 'skip' ? '2' : '1'}\n2\n`);
+      const opts = { repo, env, io: new Prompter(input, output, true), client: 'claude', mode: 'manual', exclude: [], bundlePath: SKILLS_SOURCE, offerLog: false };
+      const code = await (again ? resume(opts) : start('integration', opts));
+      assert.equal(code, 0, text);
+      assert.match(text, /Write Sandbox credentials to \.env\.local/);
+      assert.ok(!(text + JSON.stringify(readReceipt(repo))).includes(key));
+    };
+    await run(false);
+    if (choice === 'retry') {
+      assert.equal(existsSync(file), false);
+      writeFiles(repo, { '.gitignore': '.env.local\n' });
+      await run(true);
+    }
+    if (choice === 'skip') assert.equal(existsSync(file), false);
+    else {
+      const content = readFileSync(file, 'utf8');
+      assert.match(content, /STRADDLE_ENVIRONMENT=sandbox/);
+      assert.ok(content.includes(`STRADDLE_API_KEY=${key}`));
+    }
+  }
 });
 
 test('real merged straddle-cli binary: auth status/set-token/login --no-input/write-env/mcp stdio end-to-end', {

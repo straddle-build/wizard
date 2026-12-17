@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
 import {
@@ -27,6 +28,7 @@ import { investigationOnlyOptions, runInvestigation } from './investigate.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
 import { ASK_SKILL, PRODUCTION_WARNING_COPY, PROGRAMS, REVIEW_SKILL, resolveEnvironment, type ProgramName, type WizardEnvironment } from './programs.ts';
+import { sandboxEnv } from './sandbox.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
 import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
@@ -95,7 +97,7 @@ Options
                       Ask and payment review support Claude Code and Codex only.
   --mode <mode>       auto (Launch agent) or manual (Use existing session). Omit --client in manual mode for any other agent.
   --base <ref>        Git base for payment review (required for ${prefix} review; skill defaults to HEAD^)
-  --ci                Run ${prefix} review non-interactively without prompts
+  --ci                Run review or an integration journey without interactive prompts
   --no-input          Run non-interactively without interactive prompts
   --fix               Remediate selected Critical/High audit findings, then run payment review. With closed piped input, select all.
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
@@ -333,7 +335,7 @@ if (askArgs) {
     }
     fail('Use --client claude or --client codex for headless Ask, or copy your question into your own agent. No agent was started.');
   }
-  const io = process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
+  const io = !values['no-input'] && process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
   if (!question && io) {
     question = await io.ask('What would you like to know about Straddle? ') ?? '';
     if (!question) process.exit(130);
@@ -433,7 +435,8 @@ if (values.bundle !== undefined && !values.bundle.trim()) failOrReviewJson('--bu
 const repo = resolve(values.dir ?? process.cwd());
 const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
 const exclude = exclusions(values.exclude);
-const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
+const noInput = Boolean(values['no-input'] || values.ci);
+const lines = new Prompter(noInput ? Readable.from([]) : process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json || noInput);
 const bare = !positionals.length && Object.keys(values).every(key => key === 'plain' || key === 'preview' || key === 'env');
 const openHome = bare && (values.plain ? new Prompter(process.stdin, process.stdout) : lines).display !== 'lines';
 if (!openHome && (!existsSync(repo) || !statSync(repo).isDirectory())) failOrReviewJson(`${repo} is not a directory.`);
@@ -565,6 +568,7 @@ async function confirmProductionSwitch(taskLabel: string): Promise<'sandbox' | '
     say("Cancelled. I didn't change anything.");
     return 'cancel';
   }
+  workspace?.setEnvironment('sandbox');
   return 'sandbox';
 }
 
@@ -642,7 +646,7 @@ async function status(environment: WizardEnvironment): Promise<number> {
     Promise.all(CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null, process.platform, { diagnostic: true }))),
     Promise.all(MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env, process.platform, { diagnostic: true }))),
   ]);
-  const config = straddleConfiguration(env, repo, environment);
+  const config = straddleConfiguration(values.env ? { ...env, STRADDLE_ENVIRONMENT: environment } : env, repo, environment);
   const cli = bundledCli();
   const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
   const run = mergedReceipt
@@ -794,7 +798,8 @@ async function journey(
   const rawOpts = {
     repo,
     explicitDir: values.dir !== undefined,
-    env,
+    env: environment === 'sandbox' && (env.STRADDLE_ENVIRONMENT === 'production' || values.env === 'production')
+      ? sandboxEnv(env) : values.env ? { ...env, STRADDLE_ENVIRONMENT: environment } : env,
     io: workspace ?? lines,
     workspace,
     bundlePath,
@@ -802,9 +807,9 @@ async function journey(
     mode: modeOption(),
     exclude,
     yes: Boolean(values.yes),
-    noInput: Boolean(values['no-input']),
+    noInput,
     environment,
-    offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    offerLog: !noInput && !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
   const opts: JourneyOptions = rawOpts;
@@ -1029,7 +1034,8 @@ async function main(): Promise<number> {
   const isMcpTutorial = command === 'mcp' && sub === 'tutorial';
   const isReviewSkill = command === 'skill' && (sub === 'run' ? name : sub) === REVIEW_SKILL;
   if (values.base !== undefined && !isReview && !isReviewSkill && command !== 'audit') fail('`--base` is only supported with payment review.');
-  if (values.ci && !isReview) fail(`\`--ci\` is only supported with \`${prefix} review\`.`);
+  const isJourney = !command || Object.hasOwn(PROGRAMS, command) || command === 'resume' || (command === 'skill' && !isSkillList && !isReviewSkill);
+  if (values.ci && !isReview && !isJourney) fail('`--ci` is only supported with review and integration journeys.');
   if (values.fix && command !== 'audit') failOrReviewJson(`\`--fix\` is only supported with \`${prefix} audit\`.`);
   if (values['dry-run'] && !isMcp) failOrReviewJson(`\`--dry-run\` is only supported with \`${prefix} mcp add\` and \`${prefix} mcp remove\`.`);
   const supportsJson = isStatus || isDoctor || isMcpTutorial || isSkillList || isSummary || isReview || isUpgrade;
@@ -1061,7 +1067,7 @@ async function main(): Promise<number> {
   const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
   if (!envChoice.ok) return failOrReviewJson(envChoice.message, 2);
   const environment = envChoice.environment;
-  if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
+  if (!values.json && !noInput && !values.yes && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
     const display = lines.display;
     if (openHome || display === 'tui' || (values.preview && (!command || command === 'integration') && display === 'numbered')) {
       if (openHome) {
@@ -1087,6 +1093,10 @@ async function main(): Promise<number> {
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts), environment);
   if (command === 'resume' && sub === undefined) return journey(resume, environment);
   if (command === 'review' && sub === undefined) return review();
+  if (environment === 'production' && (command === 'install' || command === 'update' || command === 'remove')) {
+    const decision = await confirmProductionSwitch(command);
+    if (decision !== 'sandbox') return decision === 'cancel' ? 130 : 1;
+  }
   if (command === 'update' && sub === undefined) return update();
   if ((command === 'install' || command === 'remove') && sub === undefined) return configure(command);
   if (command === 'status' && sub === undefined) return status(environment);

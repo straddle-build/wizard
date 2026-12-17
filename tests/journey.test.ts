@@ -1087,9 +1087,11 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
   const env = { HOME: tempDir('sandbox-resume') };
   const config = join(env.HOME, '.config', 'straddle', 'config.toml');
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
-  const blocked = await runWizard(['test', '--plain', '--client', 'claude', '--mode', 'manual', '--yes'], { cwd: repo, env, input: ['1'] });
-  assert.equal(blocked.code, 1, blocked.stdout);
-  assert.doesNotMatch(blocked.stdout, /Key \(hidden\)|Enter a Sandbox key/);
+  const blocked = newReceipt({ repo, program: 'test', pid: process.pid });
+  blocked.state = 'blocked';
+  blocked.client = 'claude';
+  blocked.mode = 'manual';
+  saveReceipt(blocked);
   const key = 'sk_test_private_2261';
   const auth: string[] = [];
   // A timeout during the run above has already reset the mocks; one installed now would outlive this test.
@@ -1130,9 +1132,9 @@ test('--yes does not collect credentials from a terminal or release a request ha
   if (t.signal.aborted) return;
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
-  const { opts, answer, text } = sandboxTerminal(repo, { HOME: tempDir('sandbox-yes'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
+  const { opts, text } = sandboxTerminal(repo, { HOME: tempDir('sandbox-yes'), STRADDLE_WIZARD_COMMAND: 'straddle wizard' });
   const done = start('test', { ...opts, yes: true });
-  await answer('Choose [1]:', '1');
+  assert.doesNotMatch(text(), /Choose|Ready\?/);
   assert.equal(await done, 1);
   assert.match(text(), /Configuration error: STRADDLE_API_KEY is not set/);
   assert.match(text(), /Clear conflicting shell settings, then run `straddle wizard resume`/);
@@ -1159,6 +1161,7 @@ test('numbered Integrate saves only with consent and reuses the CLI login withou
   await answer('Choose [2]:', '2');
   await answer('Choose [1]:', '1');
   assert.equal(await done, 0, text());
+  assert.equal(existsSync(join(repo, '.env.local')), false);
   assert.equal(request.mock.callCount(), 1);
   assert.equal(input.listenerCount('data'), 0);
   assert.equal(input.isRaw, false);
@@ -4130,7 +4133,7 @@ test('wizard audit keeps the audit session read-only by default (editGate: []) a
   assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /'--gate' ''/);
 });
 
-test('interactive wizard audit offers opt-in remediation on Critical/High findings and stays read-only when declined', async t => {
+for (const production of [false, true]) test(`Audit stays read-only after declining ${production ? 'the required Sandbox switch' : 'remediation'}`, async t => {
   t.after(await acquireRunner(t.signal));
   const repo = existingStraddleRepo({
     'src/webhooks.ts': 'export function onWebhook() { return true; }\n',
@@ -4154,11 +4157,12 @@ test('interactive wizard audit offers opt-in remediation on Critical/High findin
   let stdout = '';
   const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, write: (chunk: string) => { stdout += chunk; return true; } });
   const answers = Object.assign(new PassThrough(), { isTTY: true });
-  // Continue (1), Start (1), Press Enter at remediation prompt (default = Skip / stay read-only).
-  answers.end(['1', '1', ''].join('\n') + '\n');
+  // Production: request Fix all, then decline switching to Sandbox.
+  answers.end(production ? '1\n1\n1\n2\n' : '1\n1\n\n');
 
   const code = await start('audit', {
     repo,
+    environment: production ? 'production' : 'sandbox',
     env,
     io: new Prompter(answers, output),
     bundlePath: SKILLS_SOURCE,
@@ -4171,6 +4175,7 @@ test('interactive wizard audit offers opt-in remediation on Critical/High findin
   assert.equal(launches(claude).length, 1);
   assert.match(stdout, /Actionable Critical and High findings \(straddle-audit-report\.md\)/);
   assert.match(stdout, /Remediate findings from straddle-audit-report\.md\?/);
+  if (production) assert.match(stdout, /Switch to Sandbox and continue/);
   assert.match(stdout, /Keeping the audit read-only; no code changes were made\./);
   assert.ok(!stdout.includes('\x1b[31mspoof'), 'repo-derived findings must be sanitized before printing');
   assert.equal(readReceipt(repo).state, 'completed');
@@ -4635,7 +4640,7 @@ test('wizard add validates CLI arguments and flags, refuses greenfield repos, an
   assert.ok(!ansi.stderr.includes('\x1b['), 'stderr must strip ANSI');
 
   // Unsupported flags fail fast with exit 2 and zero agent launches.
-  for (const flagArgs of [['--fix'], ['--ci'], ['--base', 'main'], ['--json'], ['--dry-run']]) {
+  for (const flagArgs of [['--fix'], ['--base', 'main'], ['--json'], ['--dry-run']]) {
     const res = await runWizard(['add', 'payouts', ...flagArgs], { cwd: repo, claude });
     assert.equal(res.code, 2, `expected exit 2 for ${flagArgs.join(' ')}`);
     assert.equal(launches(claude).length, 0);
@@ -5319,6 +5324,19 @@ test('wizard upgrade Apply guided SDK upgrade protects prior and additive contra
   });
 
   await withUpgradeFixtureServer(async ({ registryUrl, releasesUrl, changelogUrl }) => {
+    const production = await runWizard(['upgrade', '--env', 'production', '--client', 'claude', '--mode', 'auto'], {
+      cwd: repo, claude, input: ['1'],
+      env: {
+        ...WITH_REVIEW, XDG_CACHE_HOME: cacheHome, STRADDLE_WIZARD_OFFLINE: '',
+        STRADDLE_WIZARD_UPGRADE_REGISTRY_URL: registryUrl,
+        STRADDLE_WIZARD_UPGRADE_RELEASES_URL: releasesUrl,
+        STRADDLE_WIZARD_UPGRADE_CHANGELOG_URL: changelogUrl,
+      },
+    });
+    assert.equal(production.code, 0, production.stdout + production.stderr);
+    assert.doesNotMatch(production.stdout, /Apply guided SDK upgrade/);
+    assert.deepEqual(launches(claude), []);
+    assert.equal(loadReceipt(repo).kind, 'none');
     const r = await runWizard(['upgrade', '--client', 'claude', '--mode', 'auto'], {
       cwd: repo,
       claude,
@@ -5668,6 +5686,19 @@ test('non-interactive noInput and CI runs for API-requiring tasks exit 1 promptl
   }
 });
 
+test('Production resume gates Integration and Add when only the plan is on disk', async () => {
+  for (const repo of [
+    existingStraddleRepo({ 'straddle-add-plan.md': makeAddPlan('payouts', 'src/payouts.ts', true).text }),
+    existingStraddleRepo({ 'straddle-integration-plan.md': APPROVED_PLAN }),
+  ]) {
+    const result = await runWizard(['resume', '--env', 'production', '--no-input'], { cwd: repo });
+    assert.equal(result.code, 1, result.stdout);
+    assert.match(result.stdout, /blocked in Production/);
+    assert.doesNotMatch(result.stdout, /Ready\?|Choose|Wizard program:/);
+    assert.equal(loadReceipt(repo).kind, 'none');
+  }
+});
+
 test('Production gating blocks write tasks non-interactively, offers Sandbox switch interactively, and permits Go Live with honest warning copy', { timeout: 30000 }, async (t) => {
   t.after(await acquireRunner(t.signal));
   if (t.signal.aborted) return;
@@ -5732,7 +5763,7 @@ test('Production gating blocks write tasks non-interactively, offers Sandbox swi
   }
 });
 
-test('saved CLI login launches Claude with inline managed straddle mcp stdio config, readiness row, and zero leaked secrets', async () => {
+test('saved login uses managed MCP only with a compatible bundled CLI and never leaks into Claude launch arguments', async () => {
   const repo = nextRepo();
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
   const env = savedLogin();
@@ -5751,18 +5782,27 @@ test('saved CLI login launches Claude with inline managed straddle mcp stdio con
     input: ['1', '1'],
   });
   assert.equal(r.code, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /API MCP\s+Managed by Wizard \(straddle mcp stdio, Sandbox\)/);
-  const mcpConfig = JSON.parse(readFileSync(join(claude.state, 'mcp-config.json'), 'utf8'));
-  assert.equal(mcpConfig.mcpServers['straddle-api'].type, 'stdio');
-  assert.deepEqual(mcpConfig.mcpServers['straddle-api'].args, [
-    'mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml'),
-  ]);
+  const calls = launches(claude);
+  assert.equal(calls.length, 1);
+  const args = calls[0]!;
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  if (spawnSync(cli.path, ['mcp', '--help'], { env }).status !== 0) {
+    assert.match(r.stdout, /Upgrade @straddlecom\/wizard.*1\.4\.0/);
+    assert.ok(!args.includes('--mcp-config'));
+  } else {
+    assert.match(r.stdout, /API MCP\s+Managed by Wizard \(straddle mcp stdio, Sandbox\)/);
+    assert.ok(args.includes('--mcp-config'));
+    const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'];
+    assert.equal(server.type, 'stdio');
+    assert.deepEqual(server.args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+  }
   assert.deepEqual(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')), {
     keyPresent: false,
     sandbox: true,
   });
   assert.doesNotMatch(
-    r.stdout + r.stderr + readFileSync(join(claude.state, 'mcp-config.json'), 'utf8') + JSON.stringify(readReceipt(repo)),
+    r.stdout + r.stderr + JSON.stringify(calls) + JSON.stringify(readReceipt(repo)),
     /sk_test_saved_fixture/,
   );
 });

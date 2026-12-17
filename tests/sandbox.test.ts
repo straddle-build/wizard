@@ -151,7 +151,16 @@ test('writeSandboxEnv refuses Production even when invoked directly', () => {
   assert.match(result.reason, /Sandbox/i);
 });
 
-test('connectSandbox offers Sign in, Dashboard API keys opener, and graceful fallback on bundled 1.2.0 CLI', async () => {
+test('workspace changes update detected platform models without another question', () => {
+  const draft = new IntegrationDraft({ products: 'charges' });
+  for (const [workspace_type, expected] of [['saas', 'SaaS'], ['marketplace', 'marketplace']] as const) {
+    draft.setAccess('Embed', { business_name: 'Shop', workspace_type, organization_id: null, platform_id: 'plat_fixture', account_id: null });
+    assert.equal(draft.answers.integrationType, expected);
+    assert.equal(draft.active, 'sdk');
+  }
+});
+
+test('connectSandbox offers browser login, Dashboard API keys and a route back after sign-in fails', async () => {
   const repo = nextRepo();
   const home = tempDir('connect-menu');
   const opened: string[] = [];
@@ -175,10 +184,11 @@ test('connectSandbox offers Sign in, Dashboard API keys opener, and graceful fal
     }
     const labels = (page.items ?? []).map((item) => item.label);
     return { kind: 'choose', index: labels.indexOf('Plan without credentials') };
-  }, repo, { HOME: home }, { setup: false, plan: true }, { openUrl: (url) => opened.push(url) });
+  }, repo, { HOME: home, CI: '1' }, { setup: false, plan: true }, { openUrl: (url) => opened.push(url) });
 
   assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
+  assert.equal(new URL(opened[0]!).pathname, '/api-keys');
   assert.ok(titles.includes('Opened Straddle Dashboard'), titles.join(', '));
-  assert.ok(titles.includes('Browser sign-in needs a newer Straddle CLI'), titles.join(', '));
+  assert.ok(titles.some(title => title === 'Browser sign-in needs a newer Straddle CLI' || title === 'Sign-in did not complete'), titles.join(', '));
   assert.deepEqual(connection, { session: { kind: 'plan' } });
 });

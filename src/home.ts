@@ -110,7 +110,7 @@ function resumeAllowedInProduction(project: string): boolean {
     receipt.context.addCapability,
   );
   const next = nextStep(items);
-  return next !== null && isProductionAllowedSkill(next);
+  return next === null || isProductionAllowedSkill(next);
 }
 
 const groups = [
@@ -374,7 +374,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
   return '';
 }
 
-async function investigate({ show, env }: HomeOptions, id?: string) {
+async function investigate({ show, env }: HomeOptions, environment: WizardEnvironment, id?: string) {
   const items = [
     ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
     { value: 'investigate.live', label: 'Check a payment (live read)', hint: 'Preview environment (Sandbox or Production), scope, and target before one masked CLI read' },
@@ -382,7 +382,7 @@ async function investigate({ show, env }: HomeOptions, id?: string) {
   for (; ;) {
     const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the live read asks to read your account.']);
     if (selected === 'investigate.live') {
-      const result = await runInvestigation({ show, env });
+      const result = await runInvestigation({ show, env, values: { env: environment } });
       if (result.lines.length) await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
     } else {
       const guide = PLAYBOOKS.find(g => g.id === selected);
@@ -653,7 +653,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     }
     if (id === 'find') {
       const found = await find(show, home.draft, catalog, environment);
-      home.draft = found.draft;
+      if (found.id !== 'environment') home.draft = found.draft;
       if (!found.id || found.id === 'home') continue;
       id = found.id;
     }
@@ -676,7 +676,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       continue;
     }
     if (id === 'investigate' || id === 'investigate.live' || id.startsWith('playbook.')) {
-      await investigate(opts, id === 'investigate' || id === 'playbook.list' ? undefined : id);
+      await investigate(opts, environment, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }
     if (id === 'reference') {

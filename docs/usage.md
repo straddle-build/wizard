@@ -82,7 +82,7 @@ An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and 
 
 Claude Code settings can override your shell variables inside a session. Check your agent's environment before making requests.
 
-With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `straddle-wizard resume`.
+Wizard never prompts for a key with redirected input or output. With `--no-input`, `--ci`, `--yes` or `CI=true`, a journey that needs Sandbox access stops before project review if credentials are missing. Configure your shell or sign in with the Straddle CLI, then run the command again.
 
 ### Connect in the workspace
 
@@ -91,7 +91,9 @@ After project review, Wizard offers Sandbox setup if you need credentials, inclu
 1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
 2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
 
-You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model** if you haven't chosen one. With Embed access, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
+You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. Wizard fills in **Business model** from your saved workspace if you haven't chosen one. If the key and the model disagree, edit the model or change the connection.
+
+Before a Sandbox session that includes Integrate or Test, Wizard can offer to write your saved credentials to `.env.local` or `.env`, depending on your project's loader. Choose **Skip** to leave the file alone. If you approve, Wizard runs `straddle auth write-env` on your machine. The CLI requires a Git-ignored file and won't overwrite conflicting values. If the write fails, correct the problem and resume to try again.
 
 If you aren't ready to connect, choose an unfinished step:
 
@@ -116,8 +118,8 @@ In interactive Home, choose **Switch environment** beside **Change agent** or op
 
 Production mode is read-only and fail-closed:
 
-- Allowed in Production: `go-live`, `audit` (without `--fix`), `upgrade`, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, and offline playbooks, plus `resume` when the next unfinished step is production-allowed.
-- Blocked in Production: `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, `audit --fix`, `mcp add`, and `mcp remove`. In interactive sessions, picking a blocked task offers **Switch to Sandbox and continue** or **Cancel**.
+- Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
+- Blocked in Production: `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
 
 Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
 
@@ -174,6 +176,8 @@ The plugin connects your agent to the following services.
 | Docs MCP | `straddle-docs` | Public documentation |
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
+
+With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** in the readiness summary. If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
 
 Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 

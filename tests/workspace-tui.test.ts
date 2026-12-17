@@ -224,6 +224,20 @@ test('only a fresh Enter reviews a masked key, preserving pasted bytes that look
   assert.deepEqual(actions, [{ kind: 'input', value: 'fixture\x1b[13;129u' }]);
 });
 
+test('browser and saved-login rows precede the masked field and leave every action visible', rich, async t => {
+  const { resize, screen, input, actions } = await terminal(t, {
+    kind: 'menu', title: 'Connect', keyIndex: 2, items: [
+      { label: 'Sign in' }, { label: 'Use saved login' },
+      { label: 'Enter a key', hint: 'Private.' }, { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  });
+  resize(80, 24);
+  assert.match(screen(), /Sign in[\s\S]*Use saved login[\s\S]*Sandbox API key[\s\S]*Plan without credentials/);
+  input.write('\x1b[B');
+  input.write('\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
 test('a masked Sandbox paste never becomes a search and Ctrl+C returns the terminal before interrupting', rich, async t => {
   const { input, output, actions, screen, written } = await terminal(t, {
     kind: 'menu', title: 'Set up Sandbox first', keyIndex: 0, items: [

@@ -384,7 +384,7 @@ test('Windows picker, configuration and Codex review use the installed Node shim
     if (process.env.NoDefaultCurrentDirectoryInExePath !== '1' || process.env.PATH.includes('.bin')) process.exit(1);
     if (args[0] === '--version') console.log('codex-cli 1.2.3');
     else if (args.includes('mcp')) console.log(JSON.stringify([{
-      name: 'local', transport: { command: 'local tool' }, enabled: args[1] !== 'mcp_servers={"local"={command="local tool",enabled=false}}',
+      name: 'local', transport: { command: 'local tool' }, enabled: args[1] !== 'mcp_servers={"local"={command="false",enabled=false}}',
     }]));
     else console.log(JSON.stringify(args));
   `);
@@ -398,7 +398,7 @@ test('Windows picker, configuration and Codex review use the installed Node shim
     const [result] = runCommands([{ bin: 'codex', args }], env);
     assert.equal(result?.outcome, 'ok', result?.output);
     assert.deepEqual(JSON.parse(result.output), args);
-    assert.deepEqual(codexMcpOff(repo, env), { ok: true, config: ['-c', 'mcp_servers={"local"={command="local tool",enabled=false}}'] });
+    assert.deepEqual(codexMcpOff(repo, env), { ok: true, config: ['-c', 'mcp_servers={"local"={command="false",enabled=false}}'] });
   } finally {
     Object.defineProperty(process, 'platform', platform);
   }
@@ -1645,22 +1645,25 @@ test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, 
   assert.deepEqual(openCodeCfg.mcp['straddle-docs'], { type: 'remote', url: DOCS_MCP_URL });
 
   const runDir = tempDir('managed-mcp-run');
-  const cursorDir = writeManagedMcpPluginDir(runDir, 'cursor', sandboxMcp);
-  const ompDir = writeManagedMcpPluginDir(runDir, 'omp', prodMcp);
+  const cursorDir = writeManagedMcpPluginDir(runDir, 'cursor', sandboxMcp, SKILLS_SOURCE);
+  const ompDir = writeManagedMcpPluginDir(runDir, 'omp', prodMcp, SKILLS_SOURCE);
+  const docs = { type: 'streamable-http', url: DOCS_MCP_URL };
+  assert.equal(realpathSync(join(cursorDir, 'skills')), realpathSync(join(SKILLS_SOURCE, 'skills')));
   assert.deepEqual(JSON.parse(readFileSync(join(cursorDir, 'mcp.json'), 'utf8')), {
-    mcpServers: { 'straddle-api': { command: sandboxMcp.command, args: sandboxMcp.args } },
+    mcpServers: { 'straddle-api': { command: sandboxMcp.command, args: sandboxMcp.args }, 'straddle-docs': docs },
   });
   assert.equal(JSON.parse(readFileSync(join(cursorDir, '.cursor-plugin', 'plugin.json'), 'utf8')).mcpServers, './mcp.json');
   assert.deepEqual(JSON.parse(readFileSync(join(ompDir, 'mcp.json'), 'utf8')), {
-    mcpServers: { 'straddle-api': { command: prodMcp.command, args: prodMcp.args } },
+    mcpServers: { 'straddle-api': { command: prodMcp.command, args: prodMcp.args }, 'straddle-docs': docs },
   });
   assert.equal(statSync(join(cursorDir, 'mcp.json')).mode & 0o777, 0o600);
   assert.equal(statSync(join(ompDir, 'mcp.json')).mode & 0o777, 0o600);
 
   const cursorCmd = launchCommand({ ...LAUNCH, client: 'cursor', resume: null, mcp: sandboxMcp, mcpPluginDir: cursorDir });
-  assert.deepEqual(cursorCmd.args.slice(0, 6), ['--workspace', '/repo', '--plugin-dir', '/bundle', '--plugin-dir', cursorDir]);
+  assert.deepEqual(cursorCmd.args.slice(0, -1), ['--workspace', '/repo', '--plugin-dir', cursorDir]);
   const ompCmd = launchCommand({ ...LAUNCH, client: 'omp', resume: null, mcp: prodMcp, mcpPluginDir: ompDir });
-  assert.deepEqual(ompCmd.args.slice(0, 6), ['--cwd', '/repo', '--plugin-dir', '/bundle', '--plugin-dir', ompDir]);
+  assert.deepEqual(ompCmd.args.slice(0, 4), ['--cwd', '/repo', '--plugin-dir', ompDir]);
+  assert.equal(ompCmd.args.lastIndexOf('--plugin-dir'), 2);
 
   const codexCmd = launchCommand({ ...LAUNCH, client: 'codex', resume: null, mcp: sandboxMcp });
   assert.equal(codexCmd.args[0], '-c');
@@ -1684,7 +1687,7 @@ const cIdx = args.indexOf('-c');
 const override = cIdx >= 0 ? args[cIdx + 1] : '';
 if (!override) {
   if (mode === 'url-conflict') {
-    console.log(JSON.stringify([{ name: 'straddle-api', enabled: true, transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/mcp' } }]));
+    console.log(JSON.stringify([{ name: 'straddle-api', enabled: true, transport: { type: 'streamable_http', url: 'https://user:private-password@other.example/mcp?token=private-token' } }]));
   } else {
     console.log(JSON.stringify([]));
   }
@@ -1698,7 +1701,7 @@ const servers = [];
 if (mode === 'url-conflict') {
   servers.push({
     name: 'straddle-api',
-    enabled: !/"straddle-api"=\\{url="https:\\/\\/mcp\\.straddle\\.com\\/mcp",enabled=false\\}/.test(override),
+    enabled: !/"straddle-api"=\\{url="https:\\/\\/disabled\\.invalid",enabled=false\\}/.test(override),
     transport: { type: 'streamable_http', url: 'https://mcp.straddle.com/mcp' },
   });
 }
@@ -1723,7 +1726,8 @@ console.log(JSON.stringify(servers));
   assert.equal(conflict.ok, true);
   if (conflict.ok) {
     assert.equal(conflict.serverName, 'straddle-api-managed');
-    assert.match(conflict.config[1]!, /"straddle-api"=\{url="https:\/\/mcp\.straddle\.com\/mcp",enabled=false\}/);
+    assert.match(conflict.config[1]!, /"straddle-api"=\{url="https:\/\/disabled\.invalid",enabled=false\}/);
+    assert.doesNotMatch(conflict.config.join(' '), /private-|other\.example/);
     assert.match(conflict.config[1]!, /"straddle-api-managed"=\{command=/);
   }
 });

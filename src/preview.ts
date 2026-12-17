@@ -28,7 +28,11 @@ import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatc
 export class Workspace extends Prompter {
   private readonly screen: Screen;
   readonly section?: string;
-  private readonly environment: WizardEnvironment;
+  private environment: WizardEnvironment;
+
+  setEnvironment(environment: WizardEnvironment) {
+    this.environment = environment;
+  }
   private lifecycle: 'initial' | 'active' | 'released' = 'initial';
   private repo = '';
   private stack = '';
@@ -267,7 +271,10 @@ export class Workspace extends Prompter {
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
-      show: view => this.show(this.page(view)),
+      show: view => {
+        if (view.environment) this.setEnvironment(view.environment);
+        return this.show(this.page(view));
+      },
       update: patch => this.update(patch),
       promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
       wait: (title, promise) => this.wait(title, promise),
@@ -454,7 +461,7 @@ export class Workspace extends Prompter {
         const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
         if (choice) {
           connection = choice;
-          draft.setAccess(choice.session.access);
+          draft.setAccess(choice.session.access, choice.session.workspace);
           this.summary = draft.summary();
         }
         changeConnection = false;

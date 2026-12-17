@@ -1,4 +1,4 @@
-import { execFileSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -40,7 +40,7 @@ import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanD
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
-import { cliStore, environmentEnv, modelMatches, planModel, sandboxConflict, sandboxEnv, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
+import { cliStore, environmentEnv, modelMatches, planModel, sandboxConflict, sandboxEnv, supportsManagedMcp, UPGRADE_CLI_HINT, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, table } from './tui.ts';
@@ -86,13 +86,16 @@ function resolveManagedMcp(
   environment: 'sandbox' | 'production',
   sandbox?: SandboxSession,
 ): ManagedMcpServer | undefined {
+  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return;
+  if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return;
   const cli = bundledCli();
-  if (cli.kind !== 'bundled') return undefined;
+  if (cli.kind !== 'bundled' || !supportsManagedMcp(cli.version)) return;
   const store = cliStore(repo, env, process.platform, environment);
-  if (!store.configPath) return undefined;
-  const hasSavedSlot = Boolean(store.present) || (environment === 'sandbox' && (sandbox?.kind === 'saved' || sandbox?.kind === 'connected'));
-  if (!hasSavedSlot) return undefined;
-  return managedMcpServer(cli.path, store.configPath, environment);
+  if (!store.configPath || !store.present || !store.environmentsConfigured?.includes(environment)) return;
+  const server = managedMcpServer(cli.path, store.configPath, environment);
+  // Status can also report a legacy single-slot login. EOF validates the actual slot without an API request.
+  const check = spawnSync(server.command, server.args, { env: environmentEnv(env, environment), stdio: 'ignore', timeout: 4000, windowsHide: true });
+  return check.status === 0 ? server : undefined;
 }
 
 async function gateProduction(opts: JourneyOptions, skills: readonly SkillName[], label: string): Promise<JourneyOptions | number> {
@@ -115,6 +118,7 @@ async function gateProduction(opts: JourneyOptions, skills: readonly SkillName[]
     );
     opts.io.say();
     if (!switched) return 130;
+    opts.workspace?.setEnvironment('sandbox');
     return { ...opts, environment: 'sandbox', env: sandboxEnv(opts.env) };
   }
   opts.io.say(`${label} is blocked in Production (live account, read-only): zero Straddle requests were sent.`);
@@ -848,7 +852,7 @@ function printReadiness(
   environment: 'sandbox' | 'production' = 'sandbox',
   mcp?: ManagedMcpServer,
 ): void {
-  const config = straddleConfiguration(env);
+  const config = straddleConfiguration(env, undefined, environment);
   const resume = wizardCmd('resume', { env });
   io.say(io.bold(`Checking ${client.label}`));
   row(io, 'Mode', receipt.mode === 'manual'
@@ -857,7 +861,11 @@ function printReadiness(
   row(io, 'Skill bundle', bundleLabel(bundle));
   row(io, 'Agent', client.version ? `${client.label} ${client.version}` : `${client.label}: not found`);
   if (client.loggedIn !== null) row(io, 'Agent login', client.loggedIn ? 'logged in' : 'not logged in');
-  row(io, 'Straddle CLI', cliSummary(bundledCli()));
+  const cli = bundledCli();
+  row(io, 'Straddle CLI', cliSummary(cli));
+  if (receipt.mode !== 'manual' && cli.kind === 'bundled' && !supportsManagedMcp(cli.version)) {
+    row(io, 'Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`);
+  }
   const pluginState: string = client.plugin.state;
   const installed = pluginState === 'installed'
     ? `installed ${client.plugin.version ?? ''}, ${client.plugin.verified ? "matches the Wizard's bundle" : "differs from the Wizard's bundle"}`
@@ -1433,9 +1441,13 @@ async function launchSession(
     if (client === 'codex') {
       const resolved = codexManagedMcp(repo, env, mcp);
       if (resolved.ok) codexMcpConfig = resolved.config;
+      else {
+        opts.io.say(`${resolved.reason} Continuing with your own Codex MCP configuration.`);
+        mcp = undefined;
+      }
     } else if (client === 'cursor' || client === 'omp') {
       const sessionMcpRoot = join(dirname(settingsPath), `mcp-${randomUUID()}`);
-      mcpPluginDir = writeManagedMcpPluginDir(sessionMcpRoot, client, mcp);
+      mcpPluginDir = writeManagedMcpPluginDir(sessionMcpRoot, client, mcp, bundle.path);
     }
   }
   const command = launchCommand({
@@ -1455,11 +1467,11 @@ async function launchSession(
 async function maybeWriteSandboxEnv(
   io: Prompter,
   receipt: Receipt,
-  begin: SkillName,
+  run: readonly SkillName[],
   opts: JourneyOptions,
 ): Promise<void> {
   if (journeyEnvironment(opts) !== 'sandbox') return;
-  if (begin !== 'straddle-integrate' && begin !== 'straddle-test') return;
+  if (!run.includes('straddle-integrate') && !run.includes('straddle-test')) return;
   if (opts.sandbox?.kind !== 'saved' && opts.sandbox?.kind !== 'connected') return;
   if (!io.isInteractive || opts.yes || opts.noInput || isCiEnv(opts.env)) return;
   const ctx = receipt.context as ReceiptContextWithEnv;
@@ -1491,8 +1503,6 @@ async function maybeWriteSandboxEnv(
     io.say(`${envFile} already has your Sandbox credentials. No changes made.`);
     io.say();
   } else {
-    ctx.envWriteDecision = 'skipped';
-    saveReceipt(receipt);
     io.say(`Could not write ${envFile}: ${redact(result.reason)}`);
     io.say();
   }
@@ -1847,6 +1857,13 @@ async function maybeOfferAuditRemediation(
     return;
   }
 
+  const gated = await gateProduction({ ...opts, fix: true }, ['straddle-audit'], 'Audit remediation');
+  if (typeof gated === 'number') {
+    io.say('  Keeping the audit read-only; no code changes were made.');
+    return;
+  }
+  opts = gated;
+
   let selectedNumbers: number[];
   if (pick === 'all') {
     selectedNumbers = actionable.map((f) => f.number);
@@ -2115,8 +2132,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   }
   if (begin === 'straddle-integrate' || begin === 'straddle-test') {
     showPlan(io, receipt, begin);
-    await maybeWriteSandboxEnv(io, receipt, begin, opts);
   }
+  await maybeWriteSandboxEnv(io, receipt, run, opts);
   if (sends >= 0) {
     printConfigurationError(io, config.errors, opts.env, planned.slice(0, sends), planned[sends]!);
     if (sends === 0) return finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
@@ -2863,6 +2880,8 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   const providers = receipt.context.providers!;
   const now = savedProgress(receipt, providers);
   const start = nextStep(now.items);
+  const pendingSkills = now.items.filter(item => !item.finished).map(item => item.skill);
+  if (missingUnattendedCredentials(opts, pendingSkills)) return 1;
   if (confirm) {
     printSaved(io, receipt, now);
     if (!start && (receipt.program !== 'add' || receipt.state === 'completed')) {
@@ -2885,6 +2904,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
     if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
   }
+  const gated = await gateProduction(opts, pendingSkills, `Resume (${stepTitles(pendingSkills)})`);
+  if (typeof gated === 'number') return gated;
+  opts = gated;
   if (opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration') {
     const setup = await opts.workspace.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
@@ -2893,10 +2915,6 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
   } else {
-    const pendingSkills = now.items.filter(item => !item.finished).map(item => item.skill);
-    const gated = await gateProduction(opts, pendingSkills, `Resume (${stepTitles(pendingSkills)})`);
-    if (typeof gated === 'number') return gated;
-    opts = gated;
     const prepared = await prepareSandbox(opts, pendingSkills, false, receipt, false);
     if (typeof prepared === 'number') return prepared;
     opts = prepared;
@@ -2973,6 +2991,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
   const { io, repo } = opts;
   opts.workspace?.project(repo);
   const loaded = loadReceipt(repo);
+  if (missingUnattendedCredentials(opts, programFor(program).skills)) return 1;
   if (loaded.kind === 'invalid') throw new ReceiptConflict(`I can't read the saved Wizard receipt (${loaded.reason}). I left it untouched.`);
   if (loaded.kind === 'found') checkRunOwner(loaded.receipt);
   const files = program === 'integration' ? existingContractFiles(repo) : program === 'add' ? existingAddContractFiles(repo) : [];
@@ -3156,9 +3175,27 @@ async function runExistingDiffReview(io: Prompter, opts: JourneyOptions, exclude
   return result.exitCode;
 }
 
+function missingUnattendedCredentials(opts: JourneyOptions, skills: readonly SkillName[]): boolean {
+  if ((!opts.noInput && !opts.yes && !isCiEnv(opts.env)) || journeyEnvironment(opts) !== 'sandbox') return false;
+  const first = skills.find(skill => skillRoute(skill).sendsStraddleRequests);
+  if (!first) return false;
+  const config = straddleConfiguration(opts.env, opts.repo);
+  if (!config.errors.length) return false;
+  printConfigurationError(opts.io, config.errors, opts.env, [], first);
+  return true;
+}
+
 // A new receipt after the context screen, choices and agent. `fresh` also sets the earlier run's files aside, once you've
 // confirmed the new run by choosing an agent; a resume from files keeps them and starts at the first unfinished step.
 async function newRun(program: ProgramName, opts: JourneyOptions, loaded: LoadedReceipt, fresh: boolean): Promise<number> {
+  // Resume can reconstruct a run from project files, or start over after a skipped final step.
+  const skills = programFor(program).skills;
+  if (journeyEnvironment(opts) === 'production' && skills.some(skill => !isProductionAllowedSkill(skill))) {
+    const gated = await gateProduction(opts, skills, stepTitles(skills));
+    if (typeof gated === 'number') return gated;
+    opts = gated;
+  }
+  if (!fresh && missingUnattendedCredentials(opts, skills)) return 1;
   const prefix = wizardCommandPrefix(opts);
   const { io, repo } = opts;
   // A new run over a saved one keeps its exclusions too; nothing here removes a protection the developer added.
@@ -3188,14 +3225,6 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const hasExistingIntegration = program === 'integration' && loaded.kind === 'none' && fresh && hasExistingStraddle(facts);
   const hasProviderChoice = !hasExistingIntegration && program === 'integration' && facts.providers.length > 0;
   let selectedProgram: ProgramName = program;
-  const initialSkills = programFor(selectedProgram).skills;
-  if ((opts.noInput || isCiEnv(opts.env)) && journeyEnvironment(opts) === 'sandbox' && initialSkills.length > 0 && skillRoute(initialSkills[0]!).sendsStraddleRequests) {
-    const earlyConfig = straddleConfiguration(opts.env, repo);
-    if (!earlyConfig.savedLogin && earlyConfig.errors.length) {
-      printConfigurationError(io, earlyConfig.errors, opts.env, [], initialSkills[0]!);
-      return 1;
-    }
-  }
   for (; ;) {
     if (opts.workspace) {
       opts.workspace.review(facts, context, formatProviderEvidence(facts));
@@ -3837,6 +3866,10 @@ async function runUpgradeFlow(
 
   io.say(formatUpgradeReportText(report, { look: io.look }));
   io.say();
+  if (journeyEnvironment(opts) === 'production') {
+    io.say(`Run \`${wizardCmd('upgrade', opts)} --env sandbox\` to apply an SDK upgrade or add a feature.`);
+    return 0;
+  }
 
   const missingFeatureItems: Array<{ capability: AddCapability; title: string; relevance: string }> = [];
   const seenCaps = new Set<AddCapability>();

@@ -7,7 +7,7 @@ import {
 } from './sandbox.ts';
 import type { Action, View } from './workspace-screen.ts';
 
-export const DASHBOARD_API_KEYS_URL = 'https://dashboard.straddle.com';
+export const DASHBOARD_API_KEYS_URL = 'https://dashboard.straddle.com/api-keys';
 
 type Show = (page: View) => Promise<Action>;
 export type Connection = { session: SandboxSession; save?: () => boolean };

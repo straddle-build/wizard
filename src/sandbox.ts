@@ -10,7 +10,12 @@ import { bundledCli } from './straddle-cli.ts';
 
 const ORIGIN = 'https://sandbox.straddle.com';
 const PRODUCTION_ORIGIN = 'https://production.straddle.com';
-const UPGRADE_CLI_HINT = 'Upgrade @straddlecom/wizard so the bundled @straddlecom/cli is 1.4.0 or later.';
+export const UPGRADE_CLI_HINT = 'Upgrade @straddlecom/wizard so the bundled @straddlecom/cli is 1.4.0 or later.';
+
+export function supportsManagedMcp(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)\.\d+(?:\+[\w.-]+)?$/.exec(version);
+  return !!match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 4));
+}
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_KEY_NAME = /^[A-Z0-9_]{1,64}$/;
 
@@ -210,6 +215,7 @@ export function cliStore(
       const present = field(parsed, 'authenticated');
       // An empty CLI store reports authenticated: false with exit code 4.
       if (typeof present !== 'boolean' || (check.status !== 0 && !(check.status === 4 && !present))) return null;
+      if (environment === 'production' && field(parsed, 'environment') !== environment) return null;
       return {
         present,
         workspace: parseCliWorkspace(field(parsed, 'workspace')),

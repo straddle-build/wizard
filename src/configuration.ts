@@ -25,8 +25,10 @@ export function straddleConfiguration(
   const liveKey = /^sk_live_/i.test(rawKey);
   if (targetEnvironment === 'production') {
     const sandboxKey = /^sk_test_/i.test(rawKey);
-    if (key === 'missing') errors.push('STRADDLE_API_KEY is not set');
-    else if (sandboxKey) errors.push('STRADDLE_API_KEY is a Sandbox key. Use a Production key');
+    const savedLogin = key === 'missing' && !!repo && !!cliStore(repo, env, process.platform, 'production').present;
+    if (key === 'missing') {
+      if (!savedLogin) errors.push('STRADDLE_API_KEY is not set');
+    } else if (sandboxKey) errors.push('STRADDLE_API_KEY is a Sandbox key. Use a Production key');
     else if (!validProductionKey(env.STRADDLE_API_KEY!)) errors.push('Use one Production key without spaces or line breaks');
 
     const declared = env.STRADDLE_ENVIRONMENT?.trim() || undefined;
@@ -49,7 +51,7 @@ export function straddleConfiguration(
     } else {
       environment = 'production (session, read-only)';
     }
-    return { key, liveKey, savedLogin: false, environment, errors };
+    return { key, liveKey, savedLogin, environment, errors };
   }
   if (key === 'missing' && repo && !sandboxConflict(env) && cliStore(repo, env).present) {
     return { key, liveKey, savedLogin: true, environment: 'sandbox (saved Straddle CLI login, not verified)', errors };

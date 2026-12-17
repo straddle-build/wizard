@@ -167,8 +167,8 @@ export class Prompter {
     try {
       await screen.discardInput();
       return await connectSandbox(view => new Promise<Action>(resolve => {
-        screen.show({ project: '', stack: '', lines: [], items: [], index: 0, ...view }, resolve);
-      }), repo, env, pending);
+        screen.show({ project: '', stack: '', lines: [], items: [], index: 0, environment: 'sandbox', ...view }, resolve);
+      }), repo, env, pending, { release: () => screen.release() });
     } finally {
       screen.release();
     }

@@ -1238,11 +1238,11 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   for (const m of manifests) {
     const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
-    if (envFile !== '.env.local') {
+    if (m === primary) {
       const localDeps = ENV_LOCAL_DEPS[m.ecosystem];
       if (localDeps?.some((dep) => matchDep(m, dep) !== undefined)) {
         envFile = '.env.local';
-      } else if (envFile === null) {
+      } else {
         const dotenvDeps = DOTENV_DEPS[m.ecosystem];
         if (dotenvDeps?.some((dep) => matchDep(m, dep) !== undefined)) envFile = '.env';
       }
