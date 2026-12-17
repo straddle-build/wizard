@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { downloadRelease, listReleases } from '../src/bundle.ts';
 import { diffHeadTreeHash } from '../src/review.ts';
-import { BUNDLE_WITHOUT_REVIEW, CLI, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, pluginZip, releaseServer, runWizard, sha256, tempDir } from './helpers.ts';
+import { CLI, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, bundleWithoutReview, fakeClaude, pluginZip, releaseServer, runWizard, sha256, tempDir } from './helpers.ts';
 
 const BEGIN = 'STRADDLE_REPORT_BEGIN {"skill":"straddle-payment-review","file":"straddle-payment-review.md"}';
 const END = 'STRADDLE_REPORT_END {"skill":"straddle-payment-review"}';
@@ -289,7 +289,7 @@ test('wizard review handles incomplete review, hash mismatch, usage errors, non-
   const noSkillRes = await runWizard(['review', '--base', baseSha, '--ci', '--json'], {
     cwd: repo,
     claude,
-    env: { ...env, STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
+    env: { ...env, STRADDLE_WIZARD_BUNDLE: bundleWithoutReview() },
   });
   assert.equal(noSkillRes.code, 1);
   assert.match(JSON.parse(noSkillRes.stdout).reason, /straddle-payment-review/);

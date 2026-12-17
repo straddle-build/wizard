@@ -8,7 +8,7 @@ import { redact } from '../src/log.ts';
 import { approvalHash } from '../src/progress.ts';
 import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { PR_SUMMARY_FILE, buildPrSummary, generatePrSummary, writePrSummary } from '../src/summary.ts';
-import { BUNDLE_WITHOUT_REVIEW, fakeClients, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { bundleWithoutReview, fakeClients, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 function makePlan(opts?: { approved?: boolean; editAfterApproval?: boolean; extraDecision?: string }): { text: string; hash: string } {
   const base = [
@@ -608,7 +608,7 @@ test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and
   const env = {
     STRADDLE_API_KEY: ['sk', 'sandbox', 'dummy000000'].join('_'),
     STRADDLE_ENVIRONMENT: 'sandbox',
-    STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+    STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(),
     ...fake.env,
   };
   const plan = makePlan();

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync,
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, CLIENT_NAMES, DOCS_MCP_URL, MCP_CLIENT_NAMES, type FileMcpClientName } from '../src/clients.ts';
-import { BUNDLE_WITHOUT_REVIEW, SKILLS_PLUGIN_VERSION, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
+import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
 
 const FAKE_SECRET = 'sk_sandbox_secret_do_not_write';
 
@@ -503,7 +503,7 @@ test('wizard mcp add picks Claude Code automatically when Pi and OMP, which keep
 
 test('wizard mcp add leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
   const repo = nextRepo();
-  for (const [path, registers] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+  for (const [path, registers] of [[bundleWithoutReview(), false], [tempDir('older-agy-plugin'), true]] as const) {
     const bin = tempDir('agy-bin');
     const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);
     writeFileSync(join(bin, 'agy'), `#!/bin/sh\ncase "$*" in\n  --version) echo 'agy 1.5.30' ;;\n  'plugin list --json') echo '${plugins}' ;;\n  'mcp list') echo 'No MCP servers configured.' ;;\n  *) exit 1 ;;\nesac\n`);
@@ -517,7 +517,7 @@ test('wizard mcp add leaves Google Antigravity CLI servers to its plugin only wh
 
 test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only when that plugin matches the bundle', async () => {
   const repo = nextRepo();
-  for (const [path, removes] of [[BUNDLE_WITHOUT_REVIEW, false], [tempDir('older-agy-plugin'), true]] as const) {
+  for (const [path, removes] of [[bundleWithoutReview(), false], [tempDir('older-agy-plugin'), true]] as const) {
     const bin = tempDir('agy-bin');
     const log = join(bin, 'calls.log');
     const plugins = JSON.stringify([{ name: 'straddle', enabled: true, version: SKILLS_PLUGIN_VERSION, path }]);

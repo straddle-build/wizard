@@ -21,7 +21,7 @@ import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { ReceiptConflict } from '../src/receipt-store.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
-import { BUNDLE_WITHOUT_REVIEW, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+import { bundleWithoutReview, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
 
 function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
   const repo = tempDir('existing-straddle');
@@ -61,7 +61,7 @@ test('Claude settings keep the empty edit gate and pass Windows paths through Po
 });
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
-const sessionApiAuth = JSON.parse(readFileSync(join(BUNDLE_WITHOUT_REVIEW, 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
+const sessionApiAuth = JSON.parse(readFileSync(join(SKILLS_SOURCE, 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
   ? /API MCP[^\n]*STRADDLE_API_KEY/ : /API MCP[^\n]*OAuth/;
 const PLAN = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
 const APPROVED_PLAN = PLAN.replace('- Plan state: Draft', '- Plan state: Approved')
@@ -155,7 +155,7 @@ test('integration and flags-only starts go straight to project review without op
       `--import=data:text/javascript,${encodeURIComponent(terminal)}`, join(ROOT, 'src', 'cli.ts'), ...args,
     ], {
       cwd: repo, timeout: 5000,
-      env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW },
+      env: { HOME: repo, TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_BUNDLE: bundleWithoutReview() },
     });
     const screens = rich
       ? ['Review your project', 'Sandbox API key']
@@ -332,7 +332,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.equal(settings.statusLine?.type, 'command');
   assert.deepEqual(Object.keys(settings.hooks), ['SessionStart', 'SessionEnd', 'Stop', 'PreToolUse', 'PostToolUse']);
   assert.ok(!launch!.includes('--setting-sources'), `the developer's settings load: ${launch}`);
-  assert.equal(launch![launch!.indexOf('--plugin-dir') + 1], BUNDLE_WITHOUT_REVIEW);
+  assert.equal(launch![launch!.indexOf('--plugin-dir') + 1], bundleWithoutReview());
 
   // The status line Claude Code showed at the start and after each step.
   assert.deepEqual(statusLines(claude), [
@@ -348,7 +348,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   const receipt = readReceipt(repo);
   assert.equal(receipt.state, 'completed');
   assert.equal(receipt.client, 'claude');
-  assert.deepEqual([receipt.bundle?.kind, receipt.bundle?.pluginVersion, receipt.bundle?.path], ['local', SKILLS_PLUGIN_VERSION, BUNDLE_WITHOUT_REVIEW]);
+  assert.deepEqual([receipt.bundle?.kind, receipt.bundle?.pluginVersion, receipt.bundle?.path], ['local', SKILLS_PLUGIN_VERSION, bundleWithoutReview()]);
   assert.equal(receipt.sessions.length, 1);
   assert.match(receipt.sessions[0]!.sessionId ?? '', /^[0-9a-f-]{36}$/);
   const events = readFileSync(join(repo, '.straddle-wizard', 'events.jsonl'), 'utf8');
@@ -1211,7 +1211,7 @@ test('Auto add honors Plan only even if the agent approves the plan', { timeout:
     HOME: tempDir('sandbox-auto'), PATH: `${claude.bin}:${dirname(process.execPath)}:/usr/bin:/bin`, FAKE_CLAUDE_STATE: claude.state,
     STRADDLE_WIZARD_OFFLINE: '1',
   });
-  const done = start('add', { ...opts, addCapability: 'payouts', mode: 'auto', bundlePath: BUNDLE_WITHOUT_REVIEW });
+  const done = start('add', { ...opts, addCapability: 'payouts', mode: 'auto', bundlePath: bundleWithoutReview() });
   await answer('Choose [1]:', '1');
   await answer('0 Back:', '2');
   await answer('Choose [1]:', '1');
@@ -2013,7 +2013,7 @@ esac
   input.write(`${[...CHOICES, '2'].join('\n')}\n`);
   await start('integration', {
     repo, env: { ...CONFIGURED, HOME: repo, PATH: `${bin}:/usr/bin:/bin` }, io: new Prompter(input, output),
-    bundlePath: BUNDLE_WITHOUT_REVIEW, client: undefined, mode: undefined, exclude: [], offerLog: false,
+    bundlePath: bundleWithoutReview(), client: undefined, mode: undefined, exclude: [], offerLog: false,
   });
   assert.match(printed.slice(printed.indexOf('0 to go back')), /Where do you want to work\?\n\s+1\) Claude Code \(Can start here\)/, printed);
   assert.equal(readReceipt(repo).stateReason, 'you cancelled at agent choice');
@@ -2423,7 +2423,7 @@ test('Go Live not ready: a terminal shows its report once, without repeating the
   claude.sessions(sessions);
   const repo = nextRepo();
   const env = { ...CONFIGURED, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: repo, FAKE_CLAUDE_STATE: claude.state, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' };
-  const screen = await inTerminal((opts) => start('integration', opts), { repo, env, bundlePath: BUNDLE_WITHOUT_REVIEW, client: undefined, mode: undefined, exclude: [] }, [...CHOOSE_CONTEXT, '1']);
+  const screen = await inTerminal((opts) => start('integration', opts), { repo, env, bundlePath: bundleWithoutReview(), client: undefined, mode: undefined, exclude: [] }, [...CHOOSE_CONTEXT, '1']);
   const piped = nextRepo();
   const pipeClaude = fakeClaude();
   pipeClaude.sessions(sessions);
@@ -2738,7 +2738,7 @@ test('Ctrl-C at Finish here preserves the ready receipt', async () => {
     PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
     HOME: repo,
     NO_COLOR: '1',
-    STRADDLE_WIZARD_BUNDLE: BUNDLE_WITHOUT_REVIEW,
+    STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(),
     STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
     FAKE_CLAUDE_STATE: claude.state,
     ...CONFIGURED,
@@ -2903,7 +2903,7 @@ test('wizard remove preserves foreign or unverified marketplaces and prints manu
 
   // Without a verified bundle on disk, Wizard refuses to remove an existing "straddle" marketplace automatically.
   const unverifiedClaude = fakeClaude();
-  unverifiedClaude.setState({ marketplace: BUNDLE_WITHOUT_REVIEW, installed: true });
+  unverifiedClaude.setState({ marketplace: bundleWithoutReview(), installed: true });
   const emptyCache = tempDir('empty-cache');
   const unverified = await runWizard(['remove', '--client', 'claude', '--yes'], {
     cwd: nextRepo(),
@@ -3492,7 +3492,7 @@ test('sanitizes hostile app directory names, shell-quotes spaces in --dir hints,
     repo: swapRepo,
     env: process.env,
     io: new Prompter(input, output),
-    bundlePath: BUNDLE_WITHOUT_REVIEW,
+    bundlePath: bundleWithoutReview(),
     client: undefined,
     mode: undefined,
     exclude: [],

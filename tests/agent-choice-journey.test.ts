@@ -6,13 +6,13 @@ import { test } from 'node:test';
 import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
 import { start } from '../src/journey.ts';
 import { Prompter } from '../src/ui.ts';
-import { BUNDLE_WITHOUT_REVIEW, SKILLS_PLUGIN_VERSION, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
+import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 const PLAN_CHOICES = ['1', '1', '3', '', '1'];
 
 function installCodexPlugin(home: string) {
-  cpSync(BUNDLE_WITHOUT_REVIEW, join(home, '.codex/plugins/cache/straddle/straddle', SKILLS_PLUGIN_VERSION), { recursive: true });
+  cpSync(bundleWithoutReview(), join(home, '.codex/plugins/cache/straddle/straddle', SKILLS_PLUGIN_VERSION), { recursive: true });
 }
 
 function fakePair(opts: { claudeLoggedIn?: boolean; codexLoggedIn?: boolean } = {}) {
@@ -250,7 +250,7 @@ test('interactive journey auto-selects the only ready agent without saving, and 
   };
   const singleIo = interactiveIo([...PLAN_CHOICES, '2', '2']);
   const singleCode = await start('plan', {
-    repo: singleRepo, env: singleEnv, io: singleIo.io, bundlePath: BUNDLE_WITHOUT_REVIEW,
+    repo: singleRepo, env: singleEnv, io: singleIo.io, bundlePath: bundleWithoutReview(),
     client: undefined, mode: undefined, exclude: [], offerLog: false,
   });
   assert.equal(singleCode, 0, singleIo.output());
@@ -272,7 +272,7 @@ test('interactive journey auto-selects the only ready agent without saving, and 
   installCodexPlugin(multiHome);
   const multiIo = interactiveIo([...PLAN_CHOICES, '2', '2', '2']);
   const multiCode = await start('plan', {
-    repo: multiRepo, env: multiEnv, io: multiIo.io, bundlePath: BUNDLE_WITHOUT_REVIEW,
+    repo: multiRepo, env: multiEnv, io: multiIo.io, bundlePath: bundleWithoutReview(),
     client: undefined, mode: undefined, exclude: [], offerLog: false,
   });
   assert.equal(multiCode, 0, multiIo.output());
@@ -293,7 +293,7 @@ test('interactive journey auto-selects the only ready agent without saving, and 
   };
   const roIo = interactiveIo([...PLAN_CHOICES, '2', '2', '2']);
   const roCode = await start('plan', {
-    repo: roRepo, env: roEnv, io: roIo.io, bundlePath: BUNDLE_WITHOUT_REVIEW,
+    repo: roRepo, env: roEnv, io: roIo.io, bundlePath: bundleWithoutReview(),
     client: undefined, mode: undefined, exclude: [], offerLog: false,
   });
   assert.equal(roCode, 0, roIo.output());
