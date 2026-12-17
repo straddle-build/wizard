@@ -17,6 +17,7 @@ import {
 import { runCompanionWorkbench } from '../src/companion-workbench.ts';
 import { approvalHash } from '../src/progress.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from '../src/programs.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { CLI, ROOT, guard, tempDir, writeFiles } from './helpers.ts';
 
 const question = {
@@ -558,6 +559,63 @@ test('Companion classifies recommendations separately from confirmed choices and
     view.decisions.map(d => [d.topic, d.kind]),
     [['SDK', 'answer'], ['Notification path', 'recommendation'], ['Bank connection', 'recommendation']],
   );
+});
+
+test('Companion applies the legacy adoption veto from receipt.json when Plan origin is omitted', async t => {
+  const { repo, open, attach } = fixture(t);
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.existingGoal = 'adopt';
+  saveReceipt(receipt);
+  const legacyAdopted = [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | SDK | TypeScript | developer | confirmed |',
+    '| 2 | Bank connection | Bridge widget | inferred from src/bridge.ts:12 | widget call |',
+    '',
+  ].join('\n');
+  const hash = approvalHash(legacyAdopted);
+  const claimed = legacyAdopted
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-10, "approved", recorded by straddle-plan, sha256 ${hash}`);
+  writeFiles(repo, { [INTEGRATION_PLAN]: claimed });
+  const host = attach(await open());
+  const view = host.refresh();
+  assert.equal(view.plan.state, 'draft');
+  assert.equal(view.plan.approvalHash, null);
+});
+
+test('Companion allows selecting an option for a numbered recommendation row and refuses once confirmed', async t => {
+  const { repo, open, attach, call } = fixture(t);
+  const recPlan = [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Bank connection | Bridge widget | assumption | default recommendation |',
+    '',
+  ].join('\n');
+  writeFiles(repo, { [INTEGRATION_PLAN]: recPlan });
+  const id = await open();
+  const host = attach(id);
+  const selected = host.select(1, 'plaid');
+  assert.equal(selected.accepted, true);
+  assert.equal((await call(['check', id, '1'])).json.valid, true);
+
+  writeFiles(repo, { [INTEGRATION_PLAN]: recPlan.replace('| assumption |', '| developer |') });
+  const q2Again = { ...question, id: 'question-2', number: 'Q2' };
+  assert.equal((await call(['sync', id, '1'], { question: q2Again })).json.revision, 2);
+  const settled = host.select(2, 'bridge');
+  assert.equal(settled.accepted, false);
+  assert.match(settled.reason ?? '', /no longer open/i);
 });
 
 test('a pane exclusion hides plan data and refuses to bind a selection', async t => {

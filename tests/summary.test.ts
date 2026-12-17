@@ -389,6 +389,40 @@ test('summary keeps recommended defaults and Wizard defaults out of confirmed de
   assert.match(result.summary.markdown, /### Recommendations and assumptions\n\n- Notification path: webhook endpoint \(straddle-integration-plan\.md \(assumption \(default\)\)\)/);
 });
 
+test('summary surfaces developer FIFO choice as confirmed when the plan only recommends HTTP POST', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.providers = [];
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'FIFO endpoint' };
+  receipt.context.notificationSource = 'developer';
+  saveReceipt(receipt);
+  const planText = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | buyer checkout |',
+    '| | Notification path | webhook endpoint | assumption (default) | public HTTPS endpoint |',
+    '',
+  ].join('\n');
+  writeFiles(repo, { 'straddle-integration-plan.md': planText });
+  const result = buildPrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.summary.scope.decisions.find((d) => d.label === 'Notification path'),
+    { label: 'Notification path', value: 'FIFO endpoint', source: 'saved run' },
+  );
+  assert.equal(result.summary.scope.recommendations.some((d) => d.label === 'Notification path'), false);
+  assert.match(result.summary.markdown, /- Notification path: FIFO endpoint \(saved run\)/);
+});
+
 test('summary places auto-detected receipt SDK in recommendations with Wizard detected and keeps explicit or legacy SDK confirmed', () => {
   const repo = nextRepo();
   const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });

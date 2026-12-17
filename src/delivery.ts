@@ -177,6 +177,10 @@ export function resolveDelivery(opts: {
   if (detected.length === 1) {
     return { value: detected[0]!, source: 'detected', conflicts, files };
   }
+  const migrationOpen = opts.migrationPath ? decisionKind(opts.migrationPath, '') === 'open' : false;
+  if (!plan && !developerChoice && migrationOpen && detected.length === 0) {
+    return { value: null, source: 'plan', planKind: 'open', planOrigin: 'migration-plan', conflicts, files };
+  }
 
   return { value: 'webhook endpoint', source: 'default', conflicts, files };
 }
@@ -248,6 +252,8 @@ export function deliveryLines(decision: DeliveryDecision, surface: 'tui' | 'plai
     lines.push(
       `Payment updates: Polling endpoint (${sourceNote(decision)}). Your app pulls ordered event batches over outbound HTTPS with no public URL and commits its offset after storing each batch.`,
     );
+  } else if (decision.source === 'plan' && decision.planOrigin === 'migration-plan') {
+    lines.push(`Payment updates: unresolved in ${MIGRATION_PLAN}. Choose an endpoint under Advanced or resolve it in your agent before approving the migration plan.`);
   } else {
     lines.push('Payment updates: unresolved (multiple delivery endpoints found in your code).');
   }
@@ -289,6 +295,8 @@ export function deliveryContext(decision: DeliveryDecision): string | null {
     } else if (decision.planKind === 'recommendation') {
       parts.push(`Payment updates: ${decision.value}, recommended in ${INTEGRATION_PLAN}; confirm with the developer before approval.`);
     }
+  } else if (decision.source === 'plan' && !decision.value && decision.planOrigin === 'migration-plan') {
+    parts.push(`Payment updates: unresolved in ${MIGRATION_PLAN}; confirm the endpoint with the developer before approving the migration plan.`);
   }
   for (const conflict of decision.conflicts) {
     if (conflict.kind === 'status-polling') {

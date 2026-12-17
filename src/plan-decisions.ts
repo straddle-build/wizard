@@ -117,7 +117,9 @@ function isAdoptionPending(answer: string, source: string): boolean {
 
 export function planChoice<K extends keyof Choices>(key: K, answer?: string): Choices[K] | undefined {
   if (!answer) return undefined;
-  const cleaned = bare(answer).replace(/\s+/g, ' ');
+  const cleaned = bare(answer)
+    .replace(/^(?:recommended|recommendation|assumption)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ');
   if (!cleaned || cleaned.includes(' / ') || cleaned.startsWith('<')) return undefined;
   const lower = cleaned.toLowerCase();
   const base = lower.replace(/\s*\([^)]*\)\s*$/, '').trim();

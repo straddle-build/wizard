@@ -24,6 +24,7 @@ import { redact } from './log.ts';
 import { decisionNumber, planDecisionLog } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from './programs.ts';
 import { planApprovalFromText } from './progress.ts';
+import { isAdoptedReceipt, loadReceipt } from './receipt.ts';
 import { sanitize } from './tui.ts';
 
 interface Owner { client: CompanionClientName; sessionId: string; agentPid: number }
@@ -432,7 +433,9 @@ function decisions(file: RepoFile): CompanionDecisionRow[] {
 }
 
 function planSnapshot(repo: string, file: RepoFile): CompanionPlanSnapshot {
-  const approval = file.kind === 'read' ? planApprovalFromText(INTEGRATION_PLAN, file.text) : null;
+  const loaded = loadReceipt(repo);
+  const adoptedOverride = loaded.kind === 'found' && isAdoptedReceipt(loaded.receipt);
+  const approval = file.kind === 'read' ? planApprovalFromText(INTEGRATION_PLAN, file.text, undefined, adoptedOverride) : null;
   const state = approval?.state === 'unapproved' ? (/^blocked\b/i.test(approval.planState ?? '') ? 'blocked' : 'draft')
     : approval?.state ?? (file.kind === 'skipped' ? 'skipped' : 'missing');
   const detail = file.kind === 'skipped' ? file.reason : approval?.detail ?? labels[state];
@@ -465,7 +468,9 @@ function fingerprint(file: RepoFile): string | null {
 function isQuestionSettled(question: CompanionQuestion | null, file: RepoFile): boolean {
   if (!question) return false;
   const target = decisionNumber(question.number ?? question.id);
-  return target.length > 0 && decisions(file).some(row => row.number.length > 0 && decisionNumber(row.number) === target && row.kind !== 'open');
+  if (!target) return false;
+  const match = decisions(file).findLast(row => row.number.length > 0 && decisionNumber(row.number) === target);
+  return Boolean(match && (match.kind === 'answer' || match.kind === 'evidence'));
 }
 
 function selectionProblem(run: Run, revision: number, exclude: readonly string[]): string | null {

@@ -17,7 +17,7 @@ import {
   ADD_RECORDED_IDS, RECORDED_IDS, extractRecordedSandboxIds, planApprovalFromText, progress,
   type PlanApprovalState, type SandboxIdRecord,
 } from './progress.ts';
-import { CHOICE_KEYS, WIZARD_DIR, loadReceipt, type Receipt, type RunState } from './receipt.ts';
+import { CHOICE_KEYS, WIZARD_DIR, isAdoptedReceipt, loadReceipt, type Receipt, type RunState } from './receipt.ts';
 import { REVIEW_REPORT, parseReviewFindings, type FindingCounts, type ReviewFinding } from './review.ts';
 import { sanitize } from './tui.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
@@ -291,6 +291,16 @@ function extractDecisions(
   const planFile = files.has(ADD_PLAN) ? ADD_PLAN : INTEGRATION_PLAN;
   const plan = files.get(planFile);
   const planLog = plan?.kind === 'read' ? planDecisionLog(plan.text) : null;
+  const migrationPlan = files.get(MIGRATION_PLAN);
+  const migrationPath = migrationPlan?.kind === 'read' ? migrationNotificationPath(migrationPlan.text) : null;
+  const delivery = receipt?.context.choices
+    ? repoDelivery(repo, exclude, receipt.context, {
+      planLog: planLog ?? { rows: [], settled: {}, byKey: {}, adoptionPending: [] },
+      migrationPath,
+    }).delivery
+    : null;
+  const developerDelivery = Boolean(delivery && delivery.source === 'developer' && delivery.value);
+
   if (planLog) {
     const addPlanRow = (label: string, row: PlanDecisionRow) => {
       const cleanedAnswer = cleanOneLine(row.answer);
@@ -304,6 +314,7 @@ function extractDecisions(
     };
     for (const key of Object.keys(PLAN_LABELS) as PlanDecisionKey[]) {
       const row = planLog.byKey[key];
+      if (key === 'notificationPath' && row?.kind === 'recommendation' && developerDelivery) continue;
       if (row) addPlanRow(displayLabel(key), row);
     }
     const nonKeyed = new Map<string, PlanDecisionRow>();
@@ -318,8 +329,6 @@ function extractDecisions(
     }
   }
 
-  const migrationPlan = files.get(MIGRATION_PLAN);
-  const migrationPath = migrationPlan?.kind === 'read' ? migrationNotificationPath(migrationPlan.text) : null;
   if (migrationPlan?.kind === 'read') {
     const migrationHeaders: ReadonlyArray<[string, string]> = [
       ['Provider', 'Migration provider'],
@@ -333,17 +342,14 @@ function extractDecisions(
       if (!raw) continue;
       const cleaned = stripWrappingCode(raw);
       const kind = decisionKind(cleaned, '');
+      if (hdr === 'Notification path' && kind === 'recommendation' && developerDelivery) continue;
       if (kind === 'open') addOpen(label, cleaned || 'open', MIGRATION_PLAN);
       else if (kind === 'recommendation') addRecommended(label, cleaned, `${MIGRATION_PLAN} (recommended)`);
       else addConfirmed(label, cleaned, MIGRATION_PLAN);
     }
   }
 
-  if (receipt?.context.choices) {
-    const { delivery } = repoDelivery(repo, exclude, receipt.context, {
-      planLog: planLog ?? { rows: [], settled: {}, byKey: {}, adoptionPending: [] },
-      migrationPath,
-    });
+  if (receipt?.context.choices && delivery) {
     for (const key of CHOICE_KEYS) {
       if (key === 'sdk') {
         const raw = receipt.context.choices.sdk;
@@ -836,7 +842,7 @@ function buildPrSummaryWithExcludes(
   const providers = receipt?.context.providers ?? (hasMigrationFile ? ['migration'] : []);
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
-  const legacyAdopted = Boolean(receipt && (receipt.program === 'adopt' || receipt.context.existingGoal === 'adopt'));
+  const legacyAdopted = isAdoptedReceipt(receipt);
   const events = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events;
   const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program, receipt?.context.addCapability, legacyAdopted);
   if (!observed && receipt?.state === 'completed') {

@@ -40,7 +40,7 @@ import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog } from '.
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
-import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
+import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
 import { modelMatches, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -167,7 +167,8 @@ function choicesText(receipt: Receipt): string {
   const values = CHOICE_KEYS.map((k) => {
     if (plan[k]) return plan[k]!;
     if (k === 'sdk' && receipt.context.sdkSource === 'detected' && c.sdk !== 'not decided') return `${c.sdk} (detected)`;
-    if (k === 'notificationPath' && delivery.value) {
+    if (k === 'notificationPath') {
+      if (!delivery.value) return 'unresolved';
       return delivery.source === 'default' ? `${delivery.value} (default)` : delivery.value;
     }
     return c[k];
@@ -435,7 +436,7 @@ async function reviewPlainDelivery(
   currentDelivery: () => DeliveryDecision,
   onPick: (picked: SavedDelivery) => void,
   opts: JourneyOptions,
-  continueLabel: string,
+  continueLabel: string | (() => string),
   detectedSdkText?: string,
 ): Promise<boolean> {
   for (; ;) {
@@ -444,13 +445,19 @@ async function reviewPlainDelivery(
       else row(io, 'SDK', detectedSdkText);
     }
     printPlainDelivery(io, currentDelivery(), !opts.workspace);
+    const label = typeof continueLabel === 'function' ? continueLabel() : continueLabel;
     const next = await io.choose('Next', [
-      { label: continueLabel, value: 'continue' as const },
+      { label, value: 'continue' as const },
       { label: 'Advanced: payment updates', value: 'delivery' as const },
       { label: 'Cancel', value: 'cancel' as const },
     ], 0);
     io.say();
     if (next === 'delivery') {
+      const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+      if (picked) onPick({ value: picked, source: 'developer' });
+      continue;
+    }
+    if (next === 'continue' && currentDelivery().conflicts.some((c) => c.kind === 'mixed')) {
       const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
       if (picked) onPick({ value: picked, source: 'developer' });
       continue;
@@ -1055,14 +1062,10 @@ interface Progress { items: StepProgress[]; skipped: number; eventProblem?: stri
 // Claude Code and Codex in Auto show the Wizard the agent's handoffs; Cursor and Manual don't.
 const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
 
-function isLegacyAdoptedReceipt(receipt: Receipt): boolean {
-  return receipt.program === 'adopt' || receipt.context.existingGoal === 'adopt';
-}
-
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const { events, skipped, problem: eventProblem } = readObservedEvents(eventsPath(receipt.repo));
   const observed = observedRun(receipt);
-  const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program, receipt.context.addCapability, isLegacyAdoptedReceipt(receipt));
+  const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program, receipt.context.addCapability, isAdoptedReceipt(receipt));
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
     for (const item of items) if (!skillRecordFor(item.skill, receipt.program) && !skillReportFor(item.skill, receipt.program)) Object.assign(item, { done: true, finished: true });
@@ -1210,9 +1213,20 @@ function escapeHtml(value: string): string {
 
 function renderAdoptDraftVisual(planText: string, env: NodeJS.ProcessEnv): string {
   const prefix = escapeHtml(wizardCommandPrefix({ env }));
-  const planState = header(planText, 'Plan state') ?? 'Draft';
+  const effective = planApprovalFromText(INTEGRATION_PLAN, planText, undefined, true);
+  const rawPlanState = header(planText, 'Plan state') ?? 'Draft';
+  const planState = effective.state === 'approved'
+    ? 'Approved'
+    : /^approved\b/i.test(rawPlanState)
+      ? `Draft (${effective.detail})`
+      : rawPlanState;
   const planOrigin = header(planText, 'Plan origin') ?? 'adopted';
-  const approval = header(planText, 'Approval') ?? 'none';
+  const rawApproval = header(planText, 'Approval') ?? 'none';
+  const approval = effective.state === 'approved'
+    ? rawApproval
+    : /^(?:none|not recorded)?$/i.test(rawApproval.trim())
+      ? 'none'
+      : `none (${effective.detail})`;
   const log = planDecisionLog(planText);
   const unresolved = section(planText, 'Unresolved decisions')
     .map((line) => line.trim().replace(/^- +/, ''))
@@ -1355,7 +1369,7 @@ function planBlockForRequests(receipt: Receipt, skill: SkillName): PlanApprovalS
   }
   const planFile = skillRequiresFor(skill, receipt.program).find((f) => existsSync(join(receipt.repo, f)));
   if (!planFile) return null;
-  const legacyAdopted = planFile === INTEGRATION_PLAN && isLegacyAdoptedReceipt(receipt);
+  const legacyAdopted = planFile === INTEGRATION_PLAN && isAdoptedReceipt(receipt);
   const status = planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted);
   if (status.state === 'skipped') return status;
   return status.adopted && status.state !== 'approved' ? status : null;
@@ -1627,9 +1641,11 @@ const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and re
 // The steps one session runs from `start`: `start` and every unfinished step after it, never a finished one. When the
 // configuration isn't ready, the session ends before the first step that can send Straddle requests.
 // Only an explicit Plan without credentials choice defers Setup.
-function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession) {
+function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession, revisingPlan = false) {
   const skills = items.map((p) => p.skill);
-  let run = skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
+  let run = revisingPlan
+    ? skills.slice(skills.indexOf(start))
+    : skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
   if (sandbox?.kind === 'plan') run = run.filter((s) => s === 'straddle-plan');
   if (sandbox?.kind === 'setup') run = run.filter((s) => s === 'straddle-setup' || s === 'straddle-plan');
   if (!run.length) return null;
@@ -2193,7 +2209,7 @@ function checkPriorContracts(io: Prompter, repo: string, session: SessionRun, ke
   else delete session.priorContracts;
 }
 
-async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions): Promise<number> {
+async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions, revisingPlan = false): Promise<number> {
   const { repo } = receipt;
   const client = receipt.client;
   const label = client ? CLIENT_LABEL[client] : 'your coding agent';
@@ -2202,7 +2218,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const { sandbox } = opts;
   const prefix = wizardCommandPrefix(opts);
   const config = straddleConfiguration(opts.env, sandbox?.kind === 'saved' || sandbox?.kind === 'connected' ? repo : undefined);
-  const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox);
+  const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox, revisingPlan);
   if (!sessionPlan) return finish(receipt, 'blocked', `Run \`${prefix} resume\` and connect to Sandbox before continuing.`);
   if (sandbox?.kind === 'connected') {
     const model = planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? receipt.context.choices?.integrationType;
@@ -2261,7 +2277,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     if (isAddPhase2) return s.skills.includes('straddle-integrate') || s.skills.includes('straddle-test');
     return true;
   });
-  const done = atStart.filter((p) => p.finished).map((p) => skillRoute(p.skill).title);
+  const done = atStart.filter((p) => p.finished && !run.includes(p.skill)).map((p) => skillRoute(p.skill).title);
   const render = () => {
     const now = currentProgress(receipt, steps);
     const note = eventNote(now);
@@ -2809,7 +2825,20 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
 
 // ---------- Entry points ----------
 
-async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle): Promise<number> {
+function planRevisionStep(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[]): SkillName | null {
+  if (!delivery.conflicts.some((c) => c.kind === 'plan')) return null;
+  const planFile = delivery.planOrigin === 'migration-plan' ? MIGRATION_PLAN : INTEGRATION_PLAN;
+  const legacyAdopted = planFile === INTEGRATION_PLAN && isAdoptedReceipt(receipt);
+  if (planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted).state !== 'approved') return null;
+  const reviseSkill: SkillName = planFile === MIGRATION_PLAN ? 'straddle-migrate' : 'straddle-plan';
+  const reviseIndex = items.findIndex((p) => p.skill === reviseSkill);
+  if (reviseIndex < 0) return null;
+  const nextIndex = items.findIndex((p) => !p.finished);
+  if (nextIndex >= 0 && nextIndex <= reviseIndex) return null;
+  return reviseSkill;
+}
+
+async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle, startOverride?: SkillName): Promise<number> {
   active.receipt = receipt;
   active.settled = null;
   const ready = await ensureReady(io, receipt, opts, inspect, bundle);
@@ -2821,13 +2850,15 @@ async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, 
   const steps = stepCounts(ready.bundle, programSkills(receipt.program, providers));
   const now = currentProgress(receipt, steps);
   // A single-skill program always runs its skill; the integration program starts at its first unfinished step.
-  const start = steps.length === 1 ? steps[0]!.skill : nextStep(now.items);
+  const computedStart = steps.length === 1 ? steps[0]!.skill : nextStep(now.items);
+  const start = startOverride && steps.some((s) => s.skill === startOverride) ? startOverride : computedStart;
   if (!start) {
     if (receipt.program === 'add') await finalizeAddPhase2(io, receipt, ready, opts, null);
     else finish(receipt, 'completed', 'every step is done and on file', { keepReviewBaseline: now.items.some((p) => p.skipped), env: opts.env });
     return printReport(io, receipt, now, ready.bundle, opts.env);
   }
-  return runSession(io, receipt, steps, start, ready, opts);
+  const revisingPlan = Boolean(startOverride && start === startOverride && start !== computedStart);
+  return runSession(io, receipt, steps, start, ready, opts, revisingPlan);
 }
 
 function existingContractFiles(repo: string): string[] {
@@ -3026,12 +3057,14 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       io.say();
       return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true) : 0;
     }
+    const effectiveStart = () => (deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null) ?? start;
     for (; ;) {
       printSaved(io, previewReceipt(), now);
       if (asksChoices && !usesConfigure) printPlainDelivery(io, currentDelivery(), !opts.workspace);
       const skippable = goLiveSkippable(now.items);
+      const resumeStep = effectiveStart();
       const go = await io.choose('Next', [
-        { label: start ? `Resume at ${skillRoute(start).title}` : 'Finish the additive run and check payment review', value: 'resume' as const },
+        { label: resumeStep ? `Resume at ${skillRoute(resumeStep).title}` : 'Finish the additive run and check payment review', value: 'resume' as const },
         ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
         ...(asksChoices && !usesConfigure ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
         { label: 'Cancel', value: 'cancel' as const },
@@ -3047,10 +3080,21 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       }
       if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
       if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
+      if (asksChoices && !usesConfigure && currentDelivery().conflicts.some((c) => c.kind === 'mixed')) {
+        const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+        if (picked) {
+          selectedDelivery = { value: picked, source: 'developer' };
+          deliveryChanged = true;
+        }
+        continue;
+      }
       break;
     }
   } else if (asksChoices && !usesConfigure) {
-    const resumeLabel = start ? `Resume at ${skillRoute(start).title}` : 'Continue';
+    const resumeLabel = () => {
+      const resumeStep = (deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null) ?? start;
+      return resumeStep ? `Resume at ${skillRoute(resumeStep).title}` : 'Continue';
+    };
     const confirmed = await reviewPlainDelivery(
       io,
       currentDelivery,
@@ -3069,6 +3113,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       receipt.context.choices = { ...receipt.context.choices, notificationPath: selectedDelivery.value };
     }
   }
+  let reviseStep: SkillName | null = null;
   if (usesConfigure) {
     const setup = await opts.workspace!.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
@@ -3077,9 +3122,20 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.context.sdkSource = setup.sdkSource;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
+    if (setup.deliveryEdited) deliveryChanged = true;
+    reviseStep = deliveryChanged
+      ? planRevisionStep(receipt, repoDelivery(receipt.repo, receipt.exclude, receipt.context).delivery, now.items)
+      : null;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace!.sandbox };
   } else {
-    const prepared = await prepareSandbox(opts, now.items.filter(item => !item.finished).map(item => item.skill), false);
+    reviseStep = deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null;
+    if (reviseStep) {
+      io.say(`Payment updates now differ from the approved plan. Resuming at ${skillRoute(reviseStep).title} to revise it.`);
+    }
+    const pendingSkills = reviseStep
+      ? now.items.slice(now.items.findIndex((p) => p.skill === reviseStep)).map((item) => item.skill)
+      : now.items.filter((item) => !item.finished).map((item) => item.skill);
+    const prepared = await prepareSandbox(opts, pendingSkills, false);
     if (typeof prepared === 'number') return prepared;
     opts = prepared;
   }
@@ -3109,7 +3165,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   if (stopped) return finish(receipt, stopped.kind === 'blocked' ? 'blocked' : 'aborted', stopped.reason);
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
-  return runProgram(io, receipt, opts, providers, inspect, bundle);
+  return runProgram(io, receipt, opts, providers, inspect, bundle, reviseStep ?? undefined);
 }
 
 export async function resume(opts: JourneyOptions): Promise<number> {

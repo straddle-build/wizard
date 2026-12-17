@@ -3,12 +3,15 @@ import { chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
+import { resume, start } from '../src/journey.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
+import { approvalHash } from '../src/progress.ts';
 import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
 import { Workspace } from '../src/preview.ts';
-import { newReceipt, type Receipt } from '../src/receipt.ts';
+import { loadReceipt, newReceipt, saveReceipt, type Receipt } from '../src/receipt.ts';
+import { cliStore } from '../src/sandbox.ts';
 import type { Action, Page } from '../src/workspace-screen.ts';
-import { nextRepo, tempDir } from './helpers.ts';
+import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
 function fakeAgentBin(opts: { claude?: boolean; codex?: boolean; claudeLoggedIn?: boolean; codexLoggedIn?: boolean }) {
   const bin = tempDir('ws-agents');
@@ -41,9 +44,11 @@ function scriptedWorkspace(actions: Array<(page: Page) => Action>) {
   const workspace = new Workspace({
     show(page, send) {
       pages.push(structuredClone(page));
+      if (page.kind === 'busy') return;
       const handler = actions[cursor++];
       assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
-      queueMicrotask(() => send(handler(page)));
+      const action = handler(page);
+      queueMicrotask(() => send(action));
     },
     release() { },
   });
@@ -329,4 +334,199 @@ test('Workspace.configure skips Payment updates by default, shows the webhook gu
     repo, env, io: resumed.workspace, exclude: [], offerLog: false,
     client: undefined, mode: undefined, bundlePath: undefined,
   }, {}, prior);
+});
+
+test('Workspace Advanced FIFO choice persists through save, receipt reload, and resume', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-fifo-save-home');
+  const xdg = tempDir('ws-fifo-save-xdg');
+  const bin = fakeAgentBin({});
+  const env: NodeJS.ProcessEnv = { HOME: home, XDG_CONFIG_HOME: xdg, PATH: `${bin}:/usr/bin:/bin` };
+
+  const first = scriptedWorkspace([
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    skipSandbox,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      const idx = page.items.findIndex((i) => i.label === 'Use an existing agent');
+      assert.ok(idx >= 0);
+      return { kind: 'choose', index: idx };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'Webhook (default)');
+      return { kind: 'jump', index: 3 };
+    },
+    (page) => { assert.equal(page.field, 3); return { kind: 'choose', index: 1 }; },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.kind, 'handoff'); return { kind: 'choose', index: 2 }; },
+  ]);
+  const startCode = await start('integration', {
+    repo, env, io: first.workspace, workspace: first.workspace,
+    exclude: [], offerLog: false, client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(startCode, 0);
+
+  const loaded = loadReceipt(repo);
+  assert.equal(loaded.kind, 'found');
+  assert.equal(loaded.receipt.context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(loaded.receipt.context.notificationSource, 'developer');
+
+  let resumedBody = '';
+  const second = scriptedWorkspace([
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint');
+      resumedBody = page.lines.join('\n');
+      assert.match(resumedBody, /FIFO endpoint \(Advanced, your choice\)/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.kind, 'handoff'); return { kind: 'choose', index: 2 }; },
+  ]);
+  const resumeCode = await resume({
+    repo, env, io: second.workspace, workspace: second.workspace,
+    exclude: [], offerLog: false, client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(resumeCode, 0);
+
+  const afterResume = loadReceipt(repo);
+  assert.equal(afterResume.kind, 'found');
+  assert.equal(afterResume.receipt.context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(afterResume.receipt.context.notificationSource, 'developer');
+});
+
+test('Workspace resume keeps confirmed plan sidebar parity, overrides saved Products and SDK from settled plan, enforces legacy adoption veto, and routes approved-plan transport edits back to Plan', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-plan-parity-home');
+  const xdg = tempDir('ws-plan-parity-xdg');
+  const bin = fakeAgentBin({ claude: true });
+  const env: NodeJS.ProcessEnv = {
+    HOME: home, XDG_CONFIG_HOME: xdg, PATH: `${bin}:/usr/bin:/bin`,
+  };
+  assert.equal(cliStore(repo, env).save?.('sk_sandbox_test'), true);
+
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | payouts | developer | disbursements |',
+    '| 2 | Integration type | marketplace | developer | multi-party |',
+    '| 3 | SDK | Go | developer | backend service |',
+    '| 4 | Notification path | FIFO endpoint | developer | strict ordering |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFileSync(join(repo, INTEGRATION_PLAN), approvedPlan);
+
+  const prior = newReceipt({ repo, program: 'integration', pid: process.pid });
+  prior.client = null;
+  prior.mode = 'manual';
+  prior.context.providers = [];
+  prior.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  };
+  prior.context.notificationSource = 'default';
+  saveReceipt(prior);
+
+  let handoffText = '';
+  const revised = scriptedWorkspace([
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.deepEqual(page.summary?.slice(0, 4).map((i) => i.tag), ['Payouts only', 'Marketplace', 'Go', 'FIFO endpoint · Plan']);
+      return { kind: 'jump', index: 3 };
+    },
+    (page) => { assert.equal(page.field, 3); return { kind: 'choose', index: 2 }; },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint · Plan');
+      const body = page.lines.join('\n');
+      assert.match(body, /saved plan records FIFO endpoint, while your draft chose Polling endpoint/);
+      assert.match(body, /Start with straddle-plan\./);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.kind, 'handoff');
+      handoffText = page.lines.join('\n');
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  const code = await resume({
+    repo, env, io: revised.workspace, workspace: revised.workspace,
+    exclude: [], offerLog: false, client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(code, 0);
+  assert.match(handoffText, /Start at straddle-plan\./);
+  const savedAfter = loadReceipt(repo);
+  assert.equal(savedAfter.kind, 'found');
+  assert.equal(savedAfter.receipt.context.choices?.products, 'payouts');
+  assert.equal(savedAfter.receipt.context.choices?.sdk, 'Go');
+  assert.equal(savedAfter.receipt.context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(savedAfter.receipt.context.notificationSource, 'developer');
+
+  const adoptRepo = nextRepo();
+  writeFileSync(join(adoptRepo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  const legacyDraft = [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:4 | existing usage |',
+    '',
+  ].join('\n');
+  const legacyClaimed = legacyDraft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(legacyDraft)}`);
+  writeFileSync(join(adoptRepo, INTEGRATION_PLAN), legacyClaimed);
+  const adoptReceipt = newReceipt({ repo: adoptRepo, program: 'integration', pid: process.pid });
+  adoptReceipt.client = 'claude';
+  adoptReceipt.mode = 'manual';
+  adoptReceipt.context.existingGoal = 'adopt';
+  adoptReceipt.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  };
+  adoptReceipt.context.notificationSource = 'default';
+  const adoptXdg = tempDir('ws-adopt-xdg');
+  const adoptEnv: NodeJS.ProcessEnv = { HOME: home, XDG_CONFIG_HOME: adoptXdg, PATH: `${bin}:/usr/bin:/bin` };
+  saveAgentPreference(adoptEnv, 'claude');
+  const adoptRun = scriptedWorkspace([
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.ok(page.items.some((i) => i.label === 'Plan without credentials'), page.items.map((i) => i.label).join(', '));
+      return skipSandbox(page);
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.title, 'Review your integration');
+      assert.match(page.lines.join('\n'), /Start with straddle-plan\./);
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  adoptRun.workspace.project(adoptRepo);
+  await adoptRun.workspace.configure(adoptReceipt.context, {
+    repo: adoptRepo, env: adoptEnv, io: adoptRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {}, adoptReceipt);
 });

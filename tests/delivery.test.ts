@@ -141,6 +141,23 @@ test('resolveDelivery follows plan > developer > detected > default precedence a
   });
   assert.equal(migrationFallback.value, 'FIFO endpoint');
   assert.equal(migrationFallback.source, 'plan');
+
+  const prefixedConfirmed = resolveDelivery({
+    planRow: planRow('Recommended: FIFO endpoint (inferred from src/a.ts:3)', 'developer'),
+    saved: { value: 'webhook endpoint', source: 'default' },
+  });
+  assert.equal(prefixedConfirmed.value, 'FIFO endpoint');
+  assert.equal(prefixedConfirmed.source, 'plan');
+  assert.equal(prefixedConfirmed.planKind, 'answer');
+
+  const unresolvedMigration = resolveDelivery({
+    migrationPath: 'Unresolved',
+    saved: { value: 'webhook endpoint', source: 'default' },
+  });
+  assert.equal(unresolvedMigration.value, null);
+  assert.equal(unresolvedMigration.source, 'plan');
+  assert.equal(unresolvedMigration.planKind, 'open');
+  assert.equal(unresolvedMigration.planOrigin, 'migration-plan');
 });
 
 test('savedDelivery coerces legacy and mixed-version receipts cleanly', () => {
@@ -221,6 +238,11 @@ test('deliveryLines includes the webhook guide for defaults, explains Advanced e
     saved: { value: 'FIFO endpoint', source: 'developer' },
   }), 'plain').join('\n');
   assert.match(recConflictLines, /Your choice is kept; confirm and update the plan/);
+
+  const unresolvedMigrationLines = deliveryLines(resolveDelivery({ migrationPath: 'Unresolved' }), 'plain').join('\n');
+  assert.match(unresolvedMigrationLines, /Payment updates: unresolved in straddle-migration-plan\.md/);
+  assert.doesNotMatch(unresolvedMigrationLines, /HTTP POST webhook endpoint \(default\)/);
+  assert.doesNotMatch(unresolvedMigrationLines, /multiple delivery endpoints/);
 });
 
 test('deliveryContext emits factual provenance for defaults, detected endpoints, and actionable conflicts', () => {
@@ -270,5 +292,9 @@ test('deliveryContext emits factual provenance for defaults, detected endpoints,
       saved: { value: 'FIFO endpoint', source: 'developer' },
     }))!,
     /saved plan records webhook endpoint as a recommendation.*selected FIFO endpoint/,
+  );
+  assert.equal(
+    deliveryContext(resolveDelivery({ migrationPath: 'Unresolved' })),
+    'Payment updates: unresolved in straddle-migration-plan.md; confirm the endpoint with the developer before approving the migration plan.',
   );
 });

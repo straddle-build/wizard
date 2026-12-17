@@ -16,8 +16,9 @@ import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, set
 import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
-import { stepRecord } from './progress.ts';
-import { loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
+import { MIGRATION_PLAN } from './programs.ts';
+import { planApprovalStatus, stepRecord } from './progress.ts';
+import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
@@ -419,9 +420,11 @@ export class Workspace extends Prompter {
     let detection: PickerDetection | undefined;
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
-    const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
+    const legacyAdopted = isAdoptedReceipt(saved);
+    const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan', saved?.program, saved?.context.addCapability, legacyAdopted)?.done;
     const savedChoice = savedDelivery(context);
     let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
+    let deliveryEdited = false;
     const { planLog, migrationPath, delivery: initialDelivery } = repoDelivery(scope.repo, scope.exclude, context, {
       fresh,
       saved: developerDelivery,
@@ -550,6 +553,10 @@ export class Workspace extends Prompter {
             draft.choose(field, action.index);
             if (field === 'notificationPath' && draft.answers.notificationPath && draft.answers.notificationPath !== 'not decided') {
               developerDelivery = { value: draft.answers.notificationPath as Delivery, source: 'developer' };
+              deliveryEdited = true;
+              const resolved = resolveDraftDelivery();
+              if (resolved.value) draft.answers.notificationPath = resolved.value;
+              draft.notificationSource = resolved.source;
             }
           }
           else {
@@ -583,8 +590,16 @@ export class Workspace extends Prompter {
       const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
       const model = savedModel ?? choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
-      const needKey = setupDone && planDone && session.kind !== 'connected' && session.kind !== 'saved';
-      const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan' : !setupDone ? 'straddle-setup' : 'the next unfinished step';
+      const currentDelivery = resolveDraftDelivery();
+      const planRevision = deliveryEdited && currentDelivery.conflicts.some((c) => c.kind === 'plan')
+        ? (currentDelivery.planOrigin === 'migration-plan'
+          ? (planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN).state === 'approved' ? 'straddle-migrate' : null)
+          : (planDone ? 'straddle-plan' : null))
+        : null;
+      const needKey = setupDone && planDone && !planRevision && session.kind !== 'connected' && session.kind !== 'saved';
+      const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan'
+        : !setupDone ? 'straddle-setup'
+          : planRevision ?? 'the next unfinished step';
       const handoff = session.kind === 'plan' ? `Plan only. ${setupDone ? 'Setup complete.' : 'Setup stays pending.'} No Straddle API requests.`
         : session.kind === 'setup' ? 'Setup stops on blockers. Connect a verified CLI key before implementation.'
           : session.kind === 'saved' ? 'Your agent must confirm the saved CLI login targets Sandbox before requests.'
@@ -592,7 +607,6 @@ export class Workspace extends Prompter {
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
         : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
-      const currentDelivery = resolveDraftDelivery();
       const mixedDelivery = currentDelivery.conflicts.some((c) => c.kind === 'mixed');
       const deliveryReviewLines = deliveryLines(currentDelivery, 'tui');
       const warningLines = saveWarning ? [saveWarning] : [];
@@ -604,6 +618,7 @@ export class Workspace extends Prompter {
           ...warningLines,
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
           ...deliveryReviewLines,
+          ...(planRevision ? [`Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
@@ -679,7 +694,7 @@ export class Workspace extends Prompter {
         this.checked = result.state;
         const persisted = persistDelivery(developerDelivery);
         const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
-        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, bundle: result.bundle, env };
+        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, deliveryEdited, bundle: result.bundle, env };
       }
     }
   }

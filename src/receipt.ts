@@ -339,3 +339,7 @@ export function loadReceipt(repo: string): LoadedReceipt {
   }
   return { kind: 'found', receipt };
 }
+
+export function isAdoptedReceipt(receipt: Receipt | null | undefined): boolean {
+  return Boolean(receipt && (receipt.program === 'adopt' || receipt.context.existingGoal === 'adopt'));
+}

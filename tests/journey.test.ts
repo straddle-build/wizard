@@ -3889,6 +3889,44 @@ test('wizard adopt keeps app code read-only even after plan creation, generates 
   assert.doesNotMatch(r2.stdout, /Generated draft visual fallback/);
 });
 
+test('fallback adopt visual reflects vetoed approval state instead of raw Approved headers', async () => {
+  const repo = existingStraddleRepo();
+  const draft = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Plan origin: adopted',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:3 | inferred usage |',
+    '',
+  ].join('\n');
+  const vetoedHash = approvalHash(draft);
+  const claimedApproved = draft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${vetoedHash}`);
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions', '03-write-plan', '05-handoff'],
+      writes: [{ path: 'straddle-integration-plan.md', content: claimedApproved }],
+      text: handoff('straddle-plan', 'draft'),
+    },
+  });
+  const r = await runWizard(['adopt', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const visual = readFileSync(join(repo, 'straddle-plan-visual.html'), 'utf8');
+  assert.match(visual, /DRAFT - UNAPPROVED ADOPTED BASELINE/);
+  assert.doesNotMatch(visual, /<div>Approved<\/div>/);
+  assert.ok(!visual.includes(vetoedHash));
+  assert.match(visual, /Draft \(Adopted baseline still has 1 unconfirmed inferred or assumed decision\)/);
+  assert.match(visual, /none \(Adopted baseline still has 1 unconfirmed inferred or assumed decision\)/);
+});
+
 test('plain-text Advanced payment updates survive review and resume, and mixed repo endpoints force resolution', async () => {
   const repo = nextRepo();
   const fake = fakeClients('✓ Logged in as dev@example.com');
@@ -4014,6 +4052,85 @@ test('plain-text delivery resume cancel writes nothing, standalone plan reads ex
   assert.match(existingFresh.stdout, /FIFO endpoint \(Advanced, your choice\)/);
   assert.equal(readReceipt(existingFreshRepo).context.choices?.notificationPath, 'FIFO endpoint');
   assert.equal(readReceipt(existingFreshRepo).context.notificationSource, 'developer');
+});
+
+test('plain resume routes conflicting Advanced edits on an approved plan back to Plan, and requires resolving mixed repo endpoints before continuing', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  const planRepo = nextRepo();
+  const seed = await runWizard(['--client', 'codex', '--mode', 'manual'], {
+    cwd: planRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFiles(planRepo, {
+    'straddle-setup.md': '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n',
+    'straddle-integration-plan.md': approvedPlan,
+  });
+
+  const revised = await runWizard(['resume'], {
+    cwd: planRepo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(revised.code, 0, revised.stdout + revised.stderr);
+  assert.match(revised.stdout, /Resume at Integrate/);
+  assert.match(revised.stdout, /Resume at Plan/);
+  assert.match(revised.stdout, /Payment updates now differ from the approved plan\. Resuming at Plan to revise it\./);
+  assert.match(revised.stdout, /Start at straddle-plan\./);
+  assert.equal(readReceipt(planRepo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(planRepo).context.notificationSource, 'developer');
+
+  const mixedRepo = nextRepo();
+  const seedMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: mixedRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seedMixed.code, 0, seedMixed.stdout + seedMixed.stderr);
+  writeFiles(mixedRepo, {
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/app';\n",
+  });
+
+  const plainResumeMixed = await runWizard(['resume'], {
+    cwd: mixedRepo, env, input: ['1', '3', '1', '2'],
+  });
+  assert.equal(plainResumeMixed.code, 0, plainResumeMixed.stdout + plainResumeMixed.stderr);
+  assert.match(plainResumeMixed.stdout, /Choices\s+charges, direct, TypeScript \(detected\), unresolved/);
+  assert.match(plainResumeMixed.stdout, /Payment updates \(Advanced\)/);
+  assert.equal(readReceipt(mixedRepo).context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(readReceipt(mixedRepo).context.notificationSource, 'developer');
+
+  const startMenuMixedRepo = nextRepo();
+  const seedStartMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: startMenuMixedRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seedStartMixed.code, 0, seedStartMixed.stdout + seedStartMixed.stderr);
+  writeFiles(startMenuMixedRepo, {
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/app';\n",
+  });
+  const startResumeMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: startMenuMixedRepo, env, input: ['1', '1', '2', '1', '2'],
+  });
+  assert.equal(startResumeMixed.code, 0, startResumeMixed.stdout + startResumeMixed.stderr);
+  assert.match(startResumeMixed.stdout, /Payment updates \(Advanced\)/);
+  assert.equal(readReceipt(startMenuMixedRepo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(startMenuMixedRepo).context.notificationSource, 'developer');
 });
 
 test('plain-text intake skips SDK for supported repos, asks for unsupported or empty repos, and preserves SDK provenance in contextForAgent', async () => {

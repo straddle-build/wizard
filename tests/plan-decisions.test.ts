@@ -140,11 +140,15 @@ test('planChoice normalizes supported plan answers and rejects ambiguous or non-
   assert.equal(planChoice('notificationPath', 'status polling'), undefined);
   assert.equal(planChoice('notificationPath', 'webhook endpoint / FIFO endpoint / polling endpoint'), undefined);
   assert.equal(planChoice('notificationPath', 'open (round 1)'), undefined);
+  assert.equal(planChoice('notificationPath', 'Recommended: FIFO endpoint (inferred from src/a.ts:3)'), 'FIFO endpoint');
+  assert.equal(planChoice('notificationPath', 'Recommendation: Polling endpoint'), 'polling endpoint');
+  assert.equal(planChoice('notificationPath', 'Assumption: HTTP POST webhook endpoint'), 'webhook endpoint');
 
   assert.equal(planChoice('products', 'Pay by Bank charges'), 'charges');
   assert.equal(planChoice('products', 'payouts only'), 'payouts');
   assert.equal(planChoice('products', 'charges & payouts'), 'charges and payouts');
   assert.equal(planChoice('products', 'not decided'), undefined);
+  assert.equal(planChoice('products', 'Assumption: payouts'), 'payouts');
 
   assert.equal(planChoice('sdk', 'TypeScript (@straddlecom/straddle)'), 'TypeScript');
   assert.equal(planChoice('sdk', 'C#'), 'C#');
