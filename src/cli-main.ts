@@ -25,9 +25,10 @@ import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
 import { investigationOnlyOptions, runInvestigation } from './investigate.ts';
-import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
+import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, runTestCommand, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
-import { ASK_SKILL, PRODUCTION_WARNING_COPY, PROGRAMS, REVIEW_SKILL, resolveEnvironment, type ProgramName, type WizardEnvironment } from './programs.ts';
+import { ASK_SKILL, PRODUCTION_WARNING_COPY, PROGRAMS, QUICKSTART_SKILL, REVIEW_SKILL, resolveEnvironment, type ProgramName, type WizardEnvironment } from './programs.ts';
+import { handleQuickstartInterrupt, runQuickstart } from './quickstart.ts';
 import { sandboxEnv } from './sandbox.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
@@ -57,6 +58,7 @@ Ask about Straddle, browse payment guides, or work on an integration with your c
   ${prefix} companion [--plain]       Connect to a pending Claude Code, Codex, or OMP planning session
   ${prefix} agent-context [--json]    Describe supported commands and their effects without reading a project or starting an agent
   ${prefix} which <query> [--json]    Find ranked Wizard actions by describing a task without running them
+  ${prefix} quickstart                Try Straddle in an example app built from your idea, in a new folder or Git branch (your project stays as it is)
   ${prefix} integration               Review your project and configure an integration: Setup, Plan, Migrate (when you use another payment provider), Integrate, Test, Go Live
   ${prefix} resume                    Pick up at the first unfinished step, from the files the skills wrote
   ${prefix} setup | plan | integrate | test
@@ -792,6 +794,7 @@ async function journey(
   run: (opts: JourneyOptions) => Promise<number>,
   environment: WizardEnvironment,
   extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>,
+  onInterrupt: (io: Prompter, env: NodeJS.ProcessEnv) => void = handleInterrupt,
 ): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
@@ -813,7 +816,7 @@ async function journey(
     ...extra,
   };
   const opts: JourneyOptions = rawOpts;
-  process.on('SIGINT', () => handleInterrupt(lines, env));
+  process.on('SIGINT', () => onInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
   return run(opts);
@@ -986,6 +989,11 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
   return emit(result);
 }
 
+function quickstart(environment: WizardEnvironment): Promise<number> {
+  rejectUnsupportedOptions(`${prefix} quickstart`, ['bundle', 'client', 'mode', 'plain', 'preview', 'yes', 'env', 'no-input']);
+  return journey(runQuickstart, environment, undefined, handleQuickstartInterrupt);
+}
+
 function rejectUnsupportedOptions(commandLabel: string, allowed: readonly string[], onFail: (message: string) => never = fail): void {
   for (const key of Object.keys(values)) {
     if (!allowed.includes(key)) onFail(`\`--${key}\` is not supported with \`${commandLabel}\`.`);
@@ -1090,6 +1098,8 @@ async function main(): Promise<number> {
   if (command === 'audit') return runAudit(sub, environment);
   if (command === 'add') return runAdd(sub, environment);
   if (isUpgrade) return journey(upgrade, environment, { commandArgs: ['upgrade'] });
+  if (command === 'quickstart' && sub === undefined) return quickstart(environment);
+  if (command === 'test' && sub === undefined) return journey(runTestCommand, environment);
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts), environment);
   if (command === 'resume' && sub === undefined) return journey(resume, environment);
   if (command === 'review' && sub === undefined) return review();
@@ -1106,6 +1116,7 @@ async function main(): Promise<number> {
   if (command === 'skill') {
     if (sub === undefined) fail(`Name a skill: ${prefix} skill <name>, or run \`${prefix} skill list\`.`);
     if (sub === 'list') return skillList();
+    if ((sub === 'run' ? name : sub) === QUICKSTART_SKILL) return quickstart(environment);
     if (sub === 'run') {
       if (!name) fail(`Name the skill: ${prefix} skill <name> (or ${prefix} skill run <name>). See \`${prefix} skill list\`.`);
       return runSkill(name, ['skill', 'run', name], environment);

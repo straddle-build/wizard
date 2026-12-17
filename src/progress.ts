@@ -14,6 +14,8 @@ export function header(textContent: string, label: string): string | undefined {
   return new RegExp(`^[ \\t]*(?:- )?${label}:[ \\t]*(.*?)[ \\t]*$`, 'm').exec(textContent)?.[1];
 }
 
+export const oneLine = (value: string) => sanitize(value).replace(/\s+/g, ' ').trim();
+
 const TABLE_SEPARATOR_CELL = /^:?-{1,}:?$/;
 
 // The first section whose heading starts with `heading`, at any level from `##`, so a revised plan's
@@ -219,6 +221,8 @@ function reportRecord(read: Read, file: string, complete: string, forPlan: boole
   const plan = planRecord(read, planFile, capability);
   if (!plan.done) return { done: false, detail: `Status: ${status}, but ${planFile} is not approved as it stands`, hash };
   if (hash !== plan.hash) return { done: false, detail: `Status: ${status}, but for an earlier version of ${planFile}`, hash };
+  const gap = file === 'straddle-test-evidence.md' || file === ADD_TEST_EVIDENCE ? testEvidenceIncompleteReason(report.text) : null;
+  if (gap) return { done: false, detail: `Status: ${status}, but ${gap}`, hash };
   return { done: true, detail: `Status: ${status}, for the current approved plan`, hash };
 }
 
@@ -370,6 +374,37 @@ export function latestTestRun(text: string): string {
   if (start === undefined) return '';
   const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
   return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+
+export interface RunningAppRow { readonly flow: string; readonly entry: string; readonly verdict: 'passed' | 'failed' | "couldn't verify" }
+
+function verdict(result: string): RunningAppRow['verdict'] {
+  const word = result.replace(/[`*_]/g, '').trim().toLowerCase();
+  return /^passed\b/.test(word) ? 'passed' : /^failed\b/.test(word) ? 'failed' : "couldn't verify";
+}
+
+const runningAppTable = (run: string): RunningAppRow[] => tableRows(section(run, 'Running-app checks')).map((row) => ({
+  flow: oneLine(row.Flow ?? ''), entry: oneLine(row.Entry ?? ''), verdict: verdict(row.Result ?? ''),
+}));
+
+export function runningAppRows(evidenceText: string): RunningAppRow[] {
+  return runningAppTable(latestTestRun(evidenceText));
+}
+
+export function testEvidenceIncompleteReason(evidenceText: string): string | null {
+  const run = latestTestRun(evidenceText);
+  const latest = header(evidenceText, 'Latest run');
+  if (latest !== undefined && (!run || !/^## Run /m.test(evidenceText))) return `the latest run ${oneLine(latest) || '(unnamed)'} has no section in the file`;
+  const required = header(run, 'Required flow');
+  if (required !== undefined || /^#{2,6} +running-app checks/im.test(run)) {
+    if (statusWord(required) !== 'passed') return `the latest run's required flow is ${oneLine(required ?? '') || 'not recorded'}`;
+    const rows = runningAppTable(run);
+    if (!rows.length) return 'the latest run lists no running-app checks';
+    const gap = rows.find((row) => row.verdict !== 'passed');
+    if (gap) return `the running-app check ${gap.flow || 'for a required flow'} is ${gap.verdict}`;
+  }
+  if (/not run: needs the widget completed in a browser/i.test(run)) return 'a required bank connection was not completed in a browser';
+  return null;
 }
 
 // `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),

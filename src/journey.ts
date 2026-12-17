@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync, type ChildProcess } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -23,7 +23,7 @@ import {
 import {
   BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, claudeCommandHook, codexManagedMcp, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
-  listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan, writeManagedMcpPluginDir,
+  agentCommand, listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan, writeManagedMcpPluginDir,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type ManagedMcpServer, type McpConfigPlan, type PickerDetection,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
@@ -36,17 +36,18 @@ import { agentPicker, names, setupCatalog, type AgentChoice } from './integratio
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, isProductionAllowedSkill, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
+import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
 import { cliStore, environmentEnv, modelMatches, planModel, sandboxConflict, sandboxEnv, supportsManagedMcp, UPGRADE_CLI_HINT, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
-import { card, paint, sanitize, table } from './tui.ts';
-import type { Prompter } from './ui.ts';
+import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
+import type { Option, Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
+import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
 import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { matchingItems } from './workspace-screen.ts';
@@ -67,6 +68,7 @@ export interface JourneyOptions {
   yes?: boolean;
   noInput?: boolean;
   environment?: 'sandbox' | 'production';
+  testPlan?: ApprovedPlanFile;
   fix?: boolean;
   addCapability?: AddCapability;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
@@ -357,7 +359,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
-async function prepareSandbox(
+export async function prepareSandbox(
   opts: JourneyOptions,
   skills: readonly SkillName[],
   announce: boolean,
@@ -403,9 +405,9 @@ async function prepareSandbox(
     }
   }
   const strictNonInteractive = Boolean(opts.yes) || Boolean(opts.noInput) || isCiEnv(env) || io.pipedEof;
-  if (firstRequests && config.errors.length && strictNonInteractive) {
+  if (receipt && firstRequests && config.errors.length && strictNonInteractive) {
     printConfigurationError(io, config.errors, env, [], skills[0]!);
-    if (receipt && !deferReceipt) return finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
+    if (!deferReceipt) return finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
     return 1;
   }
   if (!announce) return opts;
@@ -596,7 +598,7 @@ function trySavePreference(env: NodeJS.ProcessEnv, io: Prompter, client: ClientN
   }
 }
 
-async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
+async function chooseHandoff(receipt: Pick<Receipt, 'program' | 'client' | 'mode'>, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
   const fix = !!opts.fix && receipt.program === 'audit' && opts.mode !== 'manual';
   const interactive = Boolean(opts.workspace || opts.io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
   let choice: AgentChoice | null = null;
@@ -916,6 +918,77 @@ function useExistingSession(receipt: Receipt) {
   saveReceipt(receipt);
 }
 
+type ClientReadiness =
+  | { readonly kind: 'ready' | 'switch' | 'cancelled' }
+  | { readonly kind: 'missing'; readonly label: string }
+  | { readonly kind: 'unavailable' | 'stopped'; readonly reason: string };
+
+interface ReadinessPrompt {
+  readonly manual: boolean;
+  readonly switchOption: Option<'switch'>;
+  readonly stopOption: Option<'stop'>;
+  readonly accept?: (client: ClientState) => boolean;
+}
+
+async function checkClient(opts: JourneyOptions, inspect: ClientInspector, name: ClientName, bundle: Bundle, prompt: ReadinessPrompt): Promise<ClientReadiness> {
+  const { io } = opts;
+  const { manual, switchOption, stopOption } = prompt;
+  let repaired = false;
+  for (; ;) {
+    const client = await inspect(name);
+    if (prompt.accept?.(client)) return { kind: 'ready' };
+    if (!client.version) return { kind: 'missing', label: client.label };
+    // Manual: you log in to your own agent; I start none.
+    if (!manual && name === 'cursor' && client.loggedIn === null) {
+      const reason = `I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` before starting Auto.`;
+      io.say(reason);
+      return { kind: 'unavailable', reason };
+    }
+    if (!manual && client.loggedIn === false) {
+      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
+      const next = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, stopOption, switchOption]);
+      io.say();
+      if (next === 'recheck') { inspect.invalidate(name); continue; }
+      return next === 'switch' ? { kind: 'switch' } : { kind: 'stopped', reason: `${client.label} is not logged in` };
+    }
+    if ((!manual && PLUGIN_LOAD_MODE[name] === 'session') || client.plugin.verified) return { kind: 'ready' };
+    if (repaired) {
+      io.say(`The Straddle plugin ${client.label} would load still differs from the Wizard's bundle after the repair.`);
+      return { kind: 'unavailable', reason: `the Straddle plugin in ${client.label} differs from the Wizard's bundle` };
+    }
+    const pluginState: string = client.plugin.state;
+    const outdated = pluginState === 'installed';
+    const disabled = pluginState === 'disabled';
+    const plan = outdated || disabled ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
+    io.say(disabled
+      ? `The Straddle plugin in ${client.label} (${client.plugin.version ?? 'unknown version'}) is disabled.`
+      : outdated
+        ? `The Straddle plugin ${client.label} would load (${client.plugin.version ?? 'unknown version'}) differs from the Wizard's bundle.`
+        : `The Straddle plugin isn't installed in ${client.label}.`);
+    const options: Array<Option<'apply' | 'manual' | 'cancel' | 'switch'>> = [];
+    if (plan.kind === 'commands') options.push({ label: disabled ? 'Re-enable and update it with these commands' : outdated ? 'Update it with these commands' : 'Install it with these commands', value: 'apply' });
+    options.push({ label: 'Show manual steps and stop', value: 'manual' }, { label: 'Cancel', value: 'cancel' });
+    if (!manual) options.push(switchOption);
+    printPlan((line) => io.say(line), plan);
+    const repair = await io.choose('How should I get the plugin?', options, 0);
+    io.say();
+    if (repair === 'switch') return { kind: 'switch' };
+    if (repair === 'apply' && plan.kind === 'commands') {
+      opts.workspace?.release();
+      if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return { kind: 'unavailable', reason: 'plugin installation failed' };
+      io.say();
+      inspect.invalidate(name);
+      repaired = true;
+      continue;
+    }
+    if (repair !== 'manual') return { kind: 'cancelled' };
+    io.say('Manual steps:');
+    if (plan.kind === 'commands') for (const command of plan.commands) io.say(sanitize(`  ${displayCommand(command)}`));
+    else printPlan((line) => io.say(line), plan);
+    return { kind: 'stopped', reason: 'Straddle plugin not installed' };
+  }
+}
+
 async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions, inspect: ClientInspector, bundle: Bundle): Promise<Ready | number> {
   receipt.bundle = { kind: bundle.kind, pluginVersion: bundle.pluginVersion, contentSha256: bundle.contentSha256, path: bundle.path };
   const name = receipt.client;
@@ -934,76 +1007,30 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
     useExistingSession(receipt);
     return { bundle };
   };
-  const unavailable = async (reason: string) => {
-    if (!manual && await io.choose('Next', [switchOption, stopOption]) === 'switch') return fallback();
-    return finish(receipt, 'blocked', reason);
-  };
-  let repaired = false;
-  for (; ;) {
-    const client = await inspect(name);
-    const environment = journeyEnvironment(opts);
-    const mcp = manual ? undefined : resolveManagedMcp(receipt.repo, opts.env, environment, opts.sandbox);
-    printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
-    if (manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified')) return { bundle };
-    if (!client.version) {
-      io.say(`${client.label} isn't installed or isn't on your PATH. Install it, or run \`${prefix}\` again and pick another agent.`);
-      if (await io.choose('Next', [switchOption, stopOption]) !== 'switch') return finish(receipt, 'blocked', `${client.label} not found`);
+  const environment = journeyEnvironment(opts);
+  const result = await checkClient(opts, inspect, name, bundle, {
+    manual, switchOption, stopOption,
+    accept: (client) => {
+      const mcp = manual ? undefined : resolveManagedMcp(receipt.repo, opts.env, environment, opts.sandbox);
+      printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
+      return manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified');
+    },
+  });
+  switch (result.kind) {
+    case 'ready': return { bundle };
+    case 'switch': return fallback();
+    case 'stopped': return finish(receipt, 'blocked', result.reason);
+    case 'cancelled': return finish(receipt, 'aborted', 'you cancelled at the readiness check');
+    case 'unavailable':
+      if (!manual && await io.choose('Next', [switchOption, stopOption]) === 'switch') return fallback();
+      return finish(receipt, 'blocked', result.reason);
+    case 'missing':
+      io.say(`${result.label} isn't installed or isn't on your PATH. Install it, or run \`${prefix}\` again and pick another agent.`);
+      if (await io.choose('Next', [switchOption, stopOption]) !== 'switch') return finish(receipt, 'blocked', `${result.label} not found`);
       // The existing session can't be in a CLI that isn't installed, so the handoff names no agent.
       receipt.client = null;
       return fallback();
-    }
-    // Manual: you log in to your own agent; I start none.
-    if (!manual && name === 'cursor' && client.loggedIn === null) {
-      const reason = `I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` before starting Auto.`;
-      io.say(reason);
-      return unavailable(reason);
-    }
-    if (!manual && client.loggedIn === false) {
-      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
-      const next = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, stopOption, switchOption]);
-      if (next === 'switch') return fallback();
-      if (next === 'recheck') { inspect.invalidate(name); continue; }
-      return finish(receipt, 'blocked', `${client.label} is not logged in`);
-    }
-    if (receipt.pluginLoad === 'session' || client.plugin.verified) return { bundle };
-    if (repaired) {
-      io.say(`The Straddle plugin ${client.label} would load still differs from the Wizard's bundle after the repair.`);
-      return unavailable(`the Straddle plugin in ${client.label} differs from the Wizard's bundle`);
-    }
-
-    const pluginState: string = client.plugin.state;
-    const outdated = pluginState === 'installed';
-    const disabled = pluginState === 'disabled';
-    const plan = outdated || disabled ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
-    io.say(disabled
-      ? `The Straddle plugin in ${client.label} (${client.plugin.version ?? 'unknown version'}) is disabled.`
-      : outdated
-        ? `The Straddle plugin ${client.label} would load (${client.plugin.version ?? 'unknown version'}) differs from the Wizard's bundle.`
-        : `The Straddle plugin isn't installed in ${client.label}.`);
-    type Repair = 'apply' | 'manual' | 'cancel' | 'switch';
-    const options: Array<{ label: string; value: Repair }> = [];
-    if (plan.kind === 'commands') options.push({ label: disabled ? 'Re-enable and update it with these commands' : outdated ? 'Update it with these commands' : 'Install it with these commands', value: 'apply' });
-    options.push({ label: 'Show manual steps and stop', value: 'manual' }, { label: 'Cancel', value: 'cancel' });
-    if (!manual) options.push(switchOption);
-    printPlan((line) => io.say(line), plan);
-    const repair = await io.choose('How should I get the plugin?', options, 0);
-    io.say();
-    if (repair === 'switch') return fallback();
-    if (repair === 'apply' && plan.kind === 'commands') {
-      opts.workspace?.release();
-      if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return unavailable('plugin installation failed');
-      io.say();
-      inspect.invalidate(name);
-      repaired = true;
-      continue;
-    }
-    if (repair === 'manual') {
-      io.say('Manual steps:');
-      if (plan.kind === 'commands') for (const command of plan.commands) io.say(sanitize(`  ${displayCommand(command)}`));
-      else printPlan((line) => io.say(line), plan);
-      return finish(receipt, 'blocked', 'Straddle plugin not installed');
-    }
-    return finish(receipt, 'aborted', 'you cancelled at the readiness check');
   }
 }
 
@@ -1317,7 +1344,7 @@ const REOPENED = "This session was reopened by the Straddle Wizard. Approvals gi
 const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
 
 // The skills recognize a line beginning `Straddle Wizard program:` and walk the listed steps in this one session.
-function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.ProcessEnv, reopened: boolean, hasPostReview = false, sandbox?: SandboxSession): string {
+function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.ProcessEnv, reopened: boolean, hasPostReview = false, sandbox?: SandboxSession, testPlan?: ApprovedPlanFile): string {
   const addGuidance = receipt.program === 'add' && receipt.context.addCapability
     ? [run[0] === 'straddle-plan'
       ? addPlanPrompt(receipt.context.addCapability, {
@@ -1334,15 +1361,20 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...(sandbox && receipt.context.choices ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
     ...(sandbox && sandbox.kind !== 'plan' ? [
       'The developer selected Sandbox. Stop on any Setup blocker. Continue to Plan only if listed and Setup is complete. Never ask for a key in chat.',
-      sandbox.kind === 'saved' || sandbox.kind === 'connected'
-        ? `${sandbox.kind === 'saved' ? 'Wizard found a saved Straddle CLI login but did not verify it.' : `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only.`} Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https://sandbox.straddle.com. Stop on a mismatch. App and MCP credentials are separate.`
-        : `${sandbox.access ? `Wizard confirmed ${sandbox.access} access for a check only. ` : ''}The CLI connection is not verified. Skip optional Straddle API reads. Do not implement or make Sandbox writes.`,
+      savedSandboxCheck(sandbox) ?? `${sandbox.access ? `Wizard confirmed ${sandbox.access} access for a check only. ` : ''}The CLI connection is not verified. Skip optional Straddle API reads. Do not implement or make Sandbox writes.`,
     ] : []),
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
+    ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
     contextForAgent(receipt, env),
   ].join('\n');
+}
+
+function savedSandboxCheck(sandbox: SandboxSession | undefined): string | null {
+  if (sandbox?.kind !== 'saved' && sandbox?.kind !== 'connected') return null;
+  const found = sandbox.kind === 'saved' ? 'Wizard found a saved Straddle CLI login but did not verify it.' : `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only.`;
+  return `${found} Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https://sandbox.straddle.com. Stop on a mismatch. App and MCP credentials are separate.`;
 }
 
 function auditRemediationPrompt(selectedNumbers: readonly number[], receipt: Receipt, hasPostReview: boolean, env: NodeJS.ProcessEnv): string {
@@ -1374,7 +1406,7 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
   io.say();
 }
 
-interface ClientExit { code: number | null; signal: string | null; error: string | null }
+interface ClientExit { code: number | null; signal: NodeJS.Signals | null; error: string | null }
 
 export function claudeHook(eventsFile: string, repo: string, gate: string, protect: string[] = [], platform: NodeJS.Platform = process.platform) {
   return claudeCommandHook([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
@@ -1506,6 +1538,93 @@ async function maybeWriteSandboxEnv(
     io.say(`Could not write ${envFile}: ${redact(result.reason)}`);
     io.say();
   }
+}
+
+export interface OneShotAgent { readonly client: ClientName | null; readonly mode: Mode }
+export type OneShotResult =
+  | { readonly kind: 'exited'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
+  | { readonly kind: 'failed'; readonly error: string }
+  | { readonly kind: 'handed-off'; readonly done: boolean };
+
+export function oneShotExitCode(result: OneShotResult): number {
+  if (result.kind === 'failed') return 1;
+  if (result.kind !== 'exited') return 0;
+  if (result.signal) return 128 + (osConstants.signals[result.signal] ?? 0);
+  return result.code ?? 1;
+}
+
+const GIT_REDIRECTS = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']);
+
+export function agentRunning(): boolean {
+  return active.clientRunning;
+}
+
+export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill: SkillName): Promise<OneShotAgent | number> {
+  const { io } = opts;
+  const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
+  const slot: Pick<Receipt, 'program' | 'client' | 'mode'> = {
+    program: `skill:${skill}`, client: null, mode: opts.mode === 'manual' && !opts.client ? 'manual' : null,
+  };
+  const stopped = await chooseHandoff(slot, opts, bundle, inspect);
+  if (stopped) return stopped.kind === 'blocked' ? 1 : 130;
+  if (!slot.client || slot.mode === 'manual') return { client: slot.client, mode: 'manual' };
+  const name = slot.client;
+  const existing = { label: 'Use an existing session instead', value: 'switch' as const };
+  const stop = { label: 'Stop', value: 'stop' as const };
+  const result = await checkClient(opts, inspect, name, bundle, { manual: false, switchOption: existing, stopOption: stop });
+  if (result.kind === 'ready') return { client: name, mode: 'auto' };
+  if (result.kind === 'switch') return { client: null, mode: 'manual' };
+  if (result.kind === 'stopped') return 1;
+  if (result.kind === 'cancelled') return 130;
+  if (result.kind === 'missing') io.say(`${result.label} isn't installed or isn't on your PATH.`);
+  const picked = await io.choose('Next', [existing, stop], 0);
+  io.say();
+  return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
+}
+
+export async function requireSandbox(opts: JourneyOptions, skill: SkillName, task: string, rerun: string): Promise<JourneyOptions | number> {
+  const prepared = await prepareSandbox(opts, [skill], false);
+  if (typeof prepared === 'number') return prepared;
+  if (prepared.sandbox?.kind === 'saved' || prepared.sandbox?.kind === 'connected') return prepared;
+  const { errors } = straddleConfiguration(prepared.env);
+  if (!errors.length) return prepared;
+  const { io } = opts;
+  io.say(`${task} needs Sandbox credentials first: ${errors.join('; ')}. Nothing was created or sent.`);
+  io.say('  Use a saved Straddle CLI login, or set these in your shell:');
+  io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
+  io.say('    export STRADDLE_ENVIRONMENT=sandbox');
+  io.say(`  Then run \`${rerun}\` again.`);
+  return 1;
+}
+
+export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bundle: Bundle, dir: string, task: string): Promise<OneShotResult> {
+  const { io, env } = opts;
+  const cli = bundledCli();
+  const check = savedSandboxCheck(opts.sandbox);
+  const prompt = check ? `${task}\n${check}` : task;
+  if (agent.mode === 'manual' || !agent.client) {
+    const { steps } = oneShotHandoff({
+      client: agent.client, dir, prompt, cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, env,
+      sandbox: opts.sandbox?.kind === 'saved' || opts.sandbox?.kind === 'connected',
+    });
+    io.say(io.bold(agent.client ? `Use ${CLIENT_LABEL[agent.client]} yourself` : 'Use your coding agent'));
+    steps.slice(0, 2).forEach((step, i) => io.say(`  ${i + 1}. ${step}`));
+    for (const line of prompt.split('\n')) io.say(`       ${line}`);
+    steps.slice(2).forEach((step, i) => io.say(`  ${i + 3}. ${step}`));
+    io.say();
+    const done = await io.choose('When your agent finishes', [{ label: "I'm done", value: true }, { label: 'Keep for later', value: false }], 0, false);
+    io.say();
+    return { kind: 'handed-off', done: done === true };
+  }
+  const label = CLIENT_LABEL[agent.client];
+  io.say(`${label} opens in ${dir}. To stop, exit ${label} (${EXIT_HINT[agent.client]}).`);
+  io.say();
+  const sessionId = agent.client === 'pi' || agent.client === 'omp' ? randomUUID() : null;
+  const command = agentCommand({ client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env }, prompt);
+  opts.workspace?.release();
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !GIT_REDIRECTS.has(key.toUpperCase())));
+  const exit = await runInteractive(command, dir, sessionEnv(childEnv, cli, process.platform));
+  return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code, signal: exit.signal };
 }
 
 // `Setup, Plan and Integrate`.
@@ -2247,7 +2366,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
     if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
-    const context = programPrompt(leg, receipt, opts.env, previous !== undefined, addBaseline.ready, sandbox);
+    const context = programPrompt(leg, receipt, opts.env, previous !== undefined, addBaseline.ready, sandbox, opts.testPlan);
     exit = await launchSession(session, opts, ready.bundle, settingsPath, context, previous?.sessionId ?? null, resolveManagedMcp(repo, opts.env, journeyEnvironment(opts), sandbox));
     rollout = follower?.stop();
   } finally {
@@ -2415,10 +2534,10 @@ function cursorChat(env: NodeJS.ProcessEnv, repo: string, resumed: string | null
   return found;
 }
 
-function handoffFor(receipt: Receipt, run: readonly SkillName[], env: NodeJS.ProcessEnv, hasPostReview = false, sandbox?: SandboxSession, preview = false): Handoff {
+function handoffFor(receipt: Receipt, run: readonly SkillName[], env: NodeJS.ProcessEnv, hasPostReview = false, sandbox?: SandboxSession, preview = false, testPlan?: ApprovedPlanFile): Handoff {
   const cli = bundledCli();
   return manualHandoff({
-    env, client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, env, false, hasPostReview, sandbox),
+    env, client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, env, false, hasPostReview, sandbox, testPlan),
     cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview,
     sandbox: sandbox?.kind === 'saved' || sandbox?.kind === 'connected',
   });
@@ -2443,7 +2562,7 @@ async function manualSession(
     session.priorContracts = priorContractSnapshot(receipt.repo);
     saveReceipt(receipt);
   }
-  const { prompt, steps: todo } = handoffFor(receipt, run, env, addBaseline.ready, opts.sandbox, !!opts.workspace && !opts.workspace.section);
+  const { prompt, steps: todo } = handoffFor(receipt, run, env, addBaseline.ready, opts.sandbox, !!opts.workspace && !opts.workspace.section, opts.testPlan);
   const earlier = afterReview ? `Paste it into your earlier ${label} session, the one that ran Test, not the review session.` : '';
   let back: boolean | null;
   if (opts.workspace) {
@@ -2635,6 +2754,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     for (const f of evidence) io.say(`  ${f}`);
     io.say();
   }
+  const testFile = now.items.some((p) => p.skill === 'straddle-test') ? skillRecordFor('straddle-test', receipt.program)?.file : undefined;
+  const testEvidence = testFile ? readRepoFile(receipt.repo, testFile, receipt.exclude) : null;
+  const appRows = testEvidence?.kind === 'read' ? runningAppRows(testEvidence.text) : [];
+  if (appRows.length) {
+    io.say(io.bold(`Running-app checks (${testFile})`));
+    for (const { flow, verdict } of appRows) io.say(`  Running app: ${flow} — ${verdict}`);
+    io.say();
+  }
   // In a terminal, each report the steps this run covered wrote (a plan has its own screen), rendered from its Markdown.
   // A pipe keeps the plain lines above.
   const shown = new Set<string>();
@@ -2729,10 +2856,6 @@ function existingContractFiles(repo: string): string[] {
 
 function existingAddContractFiles(repo: string): string[] {
   return ADD_CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
-}
-
-function sanitizeOneLine(value: string): string {
-  return sanitize(value).replace(/\n+/g, ' ');
 }
 
 function formatWorkspaceStack(app: WorkspaceApp): string {
@@ -3032,6 +3155,78 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
   return newRun(program, opts, loaded, true);
+}
+
+export async function runTestCommand(opts: JourneyOptions): Promise<number> {
+  if (opts.yes || !opts.io.isInteractive) return start('test', opts);
+  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs('test'));
+  if (typeof target === 'number') return target;
+  const scoped: JourneyOptions = { ...target, explicitDir: true };
+  const plans = inspectApprovedPlans(scoped.repo, receiptExcludes(loadReceipt(scoped.repo), scoped.exclude));
+  if (plans.kind === 'none') return start('test', scoped);
+  const bundle = await journeyBundle(scoped, null);
+  if (typeof bundle === 'number') return bundle;
+  const withBundle = { ...scoped, resolvedBundle: bundle };
+  const catalog = loadOutcomeCatalog(bundle);
+  if (catalog.kind === 'unavailable') {
+    opts.io.say(sanitizeOneLine(`${catalog.reason} Test runs required verification only.`));
+    opts.io.say();
+    return start('test', withBundle);
+  }
+  const { io } = opts;
+  let scope = plans.kind === 'one' ? plans.scope : null;
+  if (plans.kind === 'both') {
+    scope = await io.choose('Which approved plan should Test use?', plans.scopes.map((s) => ({ label: s.file, value: s })), 0, plans.scopes[0]);
+    io.say();
+  }
+  const intent = scope ? await chooseTestIntent(io, scope, catalog.entries) : null;
+  if (!intent) return cancelled(io);
+  if (intent.kind === 'experiment') return runExperiment(withBundle, bundle, intent);
+  return start('test', plans.kind === 'both' ? { ...withBundle, testPlan: intent.scope?.file } : withBundle);
+}
+
+const cancelled = (io: Prompter) => {
+  io.say('Cancelled. Nothing changed.');
+  return 130;
+};
+
+function fingerprint(path: string): string {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return 'absent';
+  if (info.isSymbolicLink()) return `link:${readlinkSync(path)}`;
+  if (!info.isFile()) return `other:${info.ino}`;
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+async function runExperiment(opts: JourneyOptions, bundle: Bundle, intent: Extract<TestIntent, { kind: 'experiment' }>): Promise<number> {
+  const { io, repo } = opts;
+  const rerun = `${wizardCommandPrefix(opts)} test`;
+  if (lstatSync(join(repo, EXPERIMENTS_FILE), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    io.say(`${EXPERIMENTS_FILE} is a symlink, so the experiment can't write its results there. Remove the link or replace it with a regular file, then run \`${rerun}\` again.`);
+    return 1;
+  }
+  const ready = await requireSandbox(opts, 'straddle-test', 'A payment outcome experiment', rerun);
+  if (typeof ready === 'number') return ready === 130 ? cancelled(io) : ready;
+  const agent = await prepareOneShot(ready, bundle, 'straddle-test');
+  if (typeof agent === 'number') return agent === 130 ? cancelled(io) : agent;
+  const watched = [
+    ['straddle-test-evidence.md', join(repo, 'straddle-test-evidence.md')],
+    [ADD_TEST_EVIDENCE, join(repo, ADD_TEST_EVIDENCE)],
+    ['your saved Wizard receipt', receiptPath(repo)],
+  ] as const;
+  const before = watched.map(([, path]) => fingerprint(path));
+  const result = await runOneShot(ready, agent, bundle, repo, experimentPrompt(intent));
+  const changed = watched.filter(([, path], i) => fingerprint(path) !== before[i]).map(([label]) => label);
+  const code = oneShotExitCode(result);
+  if (result.kind === 'failed') io.say(sanitize(`I couldn't start the agent: ${result.error}`));
+  if (result.kind === 'exited' && code !== 0) io.say(result.signal ? 'Your agent was interrupted.' : `Your agent exited with code ${code}.`);
+  io.say(io.bold('Payment outcome experiment'));
+  io.say(`  Run ${intent.runId}. Your agent writes the results to ${EXPERIMENTS_FILE} in ${sanitizeOneLine(repo)}.`);
+  io.say(changed.length
+    ? `  Warning: the experiment changed ${changed.join(', ')}. Check ${changed.length > 1 ? 'them' : 'it'} before you rely on required verification.`
+    : '  Verified: straddle-test-evidence.md and your saved Wizard receipt are unchanged.');
+  io.say('  The experiment never counts as Test passing.');
+  return code;
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.

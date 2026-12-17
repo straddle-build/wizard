@@ -112,6 +112,7 @@ Use a focused command when you already know the next step.
 
 | Task | Command |
 | --- | --- |
+| Try an example app from your idea in an empty folder, a new folder or a new branch | `straddle-wizard quickstart` ([details](docs/usage.md#try-a-quickstart-example)) |
 | Check project setup | `straddle-wizard setup` |
 | Choose an integration approach | `straddle-wizard get-started` |
 | Write an integration plan | `straddle-wizard plan` |

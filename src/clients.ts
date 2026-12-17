@@ -1509,7 +1509,7 @@ function startPrompt(client: ClientName | null, skill: string, context: string):
   return [client === 'claude' ? `/straddle:${skill}` : `Use the ${skill} skill.`, context].filter(Boolean).join('\n');
 }
 
-function openCodeConfig(req: LaunchRequest): string {
+function openCodeConfig(req: Pick<LaunchRequest, 'pluginDir' | 'env' | 'mcp'>): string {
   const parsed = parseJson(req.env?.OPENCODE_CONFIG_CONTENT ?? '');
   const config = isPlainObject(parsed) ? parsed : {};
   const skills = isPlainObject(config.skills) ? config.skills : {};
@@ -1529,13 +1529,18 @@ function openCodeConfig(req: LaunchRequest): string {
 // changes them. Claude Code merges `--settings` with them and adds its hooks to theirs. cursor-agent gets no --force,
 // --sandbox, --approve-mcps or --trust, so its own approval mode and workspace trust apply.
 export function launchCommand(req: LaunchRequest): Command {
-  const prompt = startPrompt(req.client, req.skill, req.context);
+  return agentCommand(req, startPrompt(req.client, req.skill, req.context));
+}
+
+export type AgentRequest = Omit<LaunchRequest, 'skill' | 'context' | 'settingsPath'> & { settingsPath?: string };
+
+export function agentCommand(req: AgentRequest, prompt: string): Command {
   if (req.client === 'claude') {
     return {
       bin: 'claude',
       args: [
         ...(req.mcp ? ['--mcp-config', claudeMcpConfig(req.mcp)] : []),
-        '--settings', req.settingsPath,
+        ...(req.settingsPath ? ['--settings', req.settingsPath] : []),
         '--plugin-dir', req.pluginDir,
         ...(req.resume ? ['--resume', req.resume] : []),
         prompt,
@@ -2025,9 +2030,10 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 // `cliDir`: the bundled Straddle CLI's directory, which the developer puts first on PATH themselves, since I start nothing.
 // `sandbox`: the session relies on a Sandbox selection made in Wizard. The skills count only an explicit selection in
 // the agent's own environment, and Wizard's process environment never reaches a session it doesn't start.
-export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; preview?: boolean; sandbox?: boolean; env?: NodeJS.ProcessEnv }): Handoff {
+type HandoffSetup = { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; sandbox?: boolean; env?: NodeJS.ProcessEnv };
+
+function agentSetup(req: HandoffSetup): string {
   const prefix = wizardCommandPrefix({ env: req.env });
-  const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
   const install = req.client === 'cursor' ? `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the Straddle plugin.`
     : req.client === 'claude' || req.client === 'codex' ? `Install the Straddle plugin with \`${prefix} install --client ${req.client}\` if needed.`
       : req.client === 'antigravity' ? `Use \`${prefix} install --client antigravity\` for \`agy\`. For the desktop app, use the portable skills from ${PORTABLE_SKILLS_URL}.`
@@ -2035,10 +2041,29 @@ export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'conte
   const shell = req.platform === 'win32' ? 'PowerShell' : 'a shell';
   const path = req.cliDir ? ` Start it from ${shell} where you ran \`${prependPath(req.cliDir, req.platform)}\`, so the skills' \`straddle\` commands use the Wizard's Straddle CLI.` : '';
   const select = req.sandbox ? ` Run \`${req.platform === 'win32' ? "$env:STRADDLE_ENVIRONMENT = 'sandbox'" : 'export STRADDLE_ENVIRONMENT=sandbox'}\` in the shell that starts it. The skills refuse Straddle requests until their environment selects Sandbox.` : '';
+  return `${install}${path}${select}`;
+}
+
+export function oneShotHandoff(req: HandoffSetup & { dir: string; prompt: string }): Handoff {
+  const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
+  const cd = req.platform === 'win32' ? `cd '${req.dir.replace(/'/g, "''")}'` : `cd ${shellQuote(req.dir)}`;
+  return {
+    prompt: req.prompt,
+    steps: [
+      `Run \`${cd}\`, then start ${label} there. ${agentSetup(req)}`,
+      'Wizard starts no process and sends nothing automatically. Paste this message in that new session:',
+      'Approve or deny each Sandbox write in your agent. Copying this message never counts as approval.',
+    ],
+  };
+}
+
+export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & HandoffSetup & { preview?: boolean }): Handoff {
+  const prefix = wizardCommandPrefix({ env: req.env });
+  const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
   return {
     prompt: startPrompt(req.client, req.skill, `Selected project: ${req.repo.replace(/[\r\n]/g, ' ')}\n${redact(req.context, { prose: true })}`),
     steps: [
-      `Open ${req.repo} in ${label}. ${install}${path}${select}`,
+      `Open ${req.repo} in ${label}. ${agentSetup(req)}`,
       'Wizard starts no process and sends nothing automatically. Paste this message in your existing session:',
       'Review the visual plan in `straddle-plan-visual.html`. Approve or deny the plan, changes and each Sandbox write in your agent. Copying this message never completes a step or counts as approval.',
       'Companion does not start automatically. Returning to Wizard is optional.',
