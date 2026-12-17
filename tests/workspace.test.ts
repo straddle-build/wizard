@@ -388,10 +388,14 @@ test('connectSandbox orders saved Straddle CLI login before Enter a Sandbox key 
   }, repo, { HOME: home, USERPROFILE: home }, { setup: true, plan: true }, { openUrl: url => { opened.push(url); } });
 
   const labels = seen.items!.map(item => item.label);
-  assert.equal(labels[0], 'Use saved Straddle CLI login');
-  assert.equal(labels[1], 'Enter a Sandbox key');
+  assert.deepEqual(labels, [
+    'Use saved Straddle CLI login',
+    'Enter a Sandbox key',
+    'Open Dashboard API keys',
+    'Run Setup without a key',
+    'Plan without credentials',
+  ]);
   assert.equal(seen.keyIndex, 1);
-  assert.ok(labels.includes('Open Dashboard API keys'));
   assert.deepEqual(opened, []);
   assert.deepEqual(result, { session: { kind: 'saved' } });
 });
@@ -515,10 +519,11 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
     { openUrl: url => { opened.push(url); } },
   );
   await waitFor('0 Back:');
-  assert.ok(out.includes('4) Open Dashboard API keys'));
+  assert.ok(out.includes('2) Open Dashboard API keys'));
+  assert.ok(out.includes('4) Plan without credentials'));
   assert.deepEqual(opened, []);
   out = '';
-  typeLine('4');
+  typeLine('2');
   await waitFor('0 Back:');
   assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
   assert.ok(out.includes(`Opened ${DASHBOARD_API_KEYS_URL}.`));

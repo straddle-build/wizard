@@ -147,6 +147,10 @@ export async function connectSandbox(
           label: 'Enter a Sandbox key', value: 'enter',
           hint: 'Confirm before sending your key to sandbox.straddle.com or saving it.',
         }] : []),
+        ...(!conflict ? [{
+          label: 'Open Dashboard API keys', value: 'open',
+          hint: dashboardApiKeysGuidance('sandbox'),
+        }] : []),
         ...(pending.setup ? [{
           label: 'Run Setup without a key', value: 'setup',
           hint: 'Setup reports what you need to fix.',
@@ -154,10 +158,6 @@ export async function connectSandbox(
         ...(pending.plan ? [{
           label: 'Plan without credentials', value: 'plan',
           hint: 'Code changes and Sandbox writes wait.',
-        }] : []),
-        ...(!conflict ? [{
-          label: 'Open Dashboard API keys', value: 'open',
-          hint: dashboardApiKeysGuidance('sandbox'),
         }] : []),
         ...(conflict ? [{ label: 'Go back', value: 'back' }] : []),
       ];
