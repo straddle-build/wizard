@@ -5,11 +5,12 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
 import { start } from '../src/journey.ts';
+import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
-import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
+import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, fakeClaude, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
-const PLAN_CHOICES = ['1', '1', '3', '', '1'];
+const PLAN_CHOICES = ['1', '1', '3'];
 
 function installCodexPlugin(home: string) {
   cpSync(bundleWithoutReview(), join(home, '.codex/plugins/cache/straddle/straddle', SKILLS_PLUGIN_VERSION), { recursive: true });
@@ -325,4 +326,189 @@ test('portable manual handoff keeps working on resume even when a user-level pre
   assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
   assert.equal(readReceipt(repo).client, null);
   assert.equal(readReceipt(repo).mode, 'manual');
+});
+
+test('plain resume keeps Plan in the session when Setup is still pending and an Advanced edit conflicts with an approved plan', async () => {
+  const repo = nextRepo();
+  const home = tempDir('journey-setup-pending-home');
+  const xdg = tempDir('journey-setup-pending-xdg');
+  const pair = fakePair({ claudeLoggedIn: true, codexLoggedIn: true });
+  installCodexPlugin(home);
+  const env: Record<string, string> = {
+    ...CONFIGURED,
+    HOME: home,
+    XDG_CONFIG_HOME: xdg,
+    PATH: `${pair.bin}:/usr/bin:/bin`,
+  };
+  const seed = await runWizard(['--client', 'codex', '--mode', 'manual', '--plain'], {
+    cwd: repo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFileSync(join(repo, 'straddle-integration-plan.md'), approvedPlan);
+
+  const revised = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(revised.code, 0, revised.stdout + revised.stderr);
+  assert.match(revised.stdout, /Payment updates now differ from the approved plan\. Resuming at Setup and revising Plan before Integrate\./);
+  assert.match(revised.stdout, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test → straddle-go-live\. Start at straddle-setup\./);
+  assert.doesNotMatch(revised.stdout, /Plan is done; I'll start at Setup\./);
+  assert.equal(readReceipt(repo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(repo).context.notificationSource, 'developer');
+});
+
+test('pending Plan revision persists across Stop here and clears once the plan is re-approved', async () => {
+  const repo = nextRepo();
+  const home = tempDir('journey-plan-rev-home');
+  const xdg = tempDir('journey-plan-rev-xdg');
+  const pair = fakePair({ claudeLoggedIn: true, codexLoggedIn: true });
+  installCodexPlugin(home);
+  const env: Record<string, string> = {
+    ...CONFIGURED,
+    HOME: home,
+    XDG_CONFIG_HOME: xdg,
+    PATH: `${pair.bin}:/usr/bin:/bin`,
+  };
+  const seed = await runWizard(['--client', 'codex', '--mode', 'manual', '--plain'], {
+    cwd: repo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const firstHash = approvalHash(draftPlan);
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${firstHash}`);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  writeFileSync(join(repo, 'straddle-integration-plan.md'), approvedPlan);
+
+  const firstResume = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(firstResume.code, 0, firstResume.stdout + firstResume.stderr);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  const secondResume = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '2'],
+  });
+  assert.equal(secondResume.code, 0, secondResume.stdout + secondResume.stderr);
+  assert.match(secondResume.stdout, /1\) Resume at Plan/);
+  assert.match(secondResume.stdout, /Payment updates now differ from the approved plan\. Resuming at Plan to revise it\./);
+  assert.match(secondResume.stdout, /Start at straddle-plan\./);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  const revisedDraft = draftPlan.replace('webhook endpoint', 'FIFO endpoint');
+  const revisedApproved = revisedDraft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(revisedDraft)}`);
+  writeFileSync(join(repo, 'straddle-integration-plan.md'), revisedApproved);
+
+  const thirdResume = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '2'],
+  });
+  assert.equal(thirdResume.code, 0, thirdResume.stdout + thirdResume.stderr);
+  assert.match(thirdResume.stdout, /1\) Resume at Integrate/);
+  assert.match(thirdResume.stdout, /Start at straddle-integrate\./);
+  assert.equal(readReceipt(repo).context.planRevisionFor, undefined);
+});
+
+test('auto-mode revision keeps planRevisionFor on early quit and clears it after an observed Plan handoff even when plan text stays unchanged', async () => {
+  const repo = nextRepo();
+  const home = tempDir('journey-plan-rev-auto-home');
+  const xdg = tempDir('journey-plan-rev-auto-xdg');
+  const claude = fakeClaude();
+  const env: Record<string, string> = {
+    ...CONFIGURED,
+    HOME: home,
+    XDG_CONFIG_HOME: xdg,
+    FAKE_CLAUDE_STATE: claude.state,
+    PATH: `${claude.bin}:/usr/bin:/bin`,
+  };
+  const seed = await runWizard(['--client', 'claude', '--mode', 'auto', '--plain'], {
+    cwd: repo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const firstHash = approvalHash(draftPlan);
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${firstHash}`);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  writeFileSync(join(repo, 'straddle-integration-plan.md'), approvedPlan);
+
+  const stopped = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  claude.sessions({});
+  const quitEarly = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '1'],
+  });
+  assert.equal(quitEarly.code, 0, quitEarly.stdout + quitEarly.stderr);
+  assert.match(quitEarly.stdout, /1\) Resume at Plan/);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  claude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions'],
+      text: 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"straddle-plan draft"}',
+    },
+  });
+  const ran = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '1'],
+  });
+  assert.equal(ran.code, 0, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /1\) Resume at Plan/);
+  assert.equal(readReceipt(repo).context.planRevisionFor, undefined);
+
+  const after = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '2'],
+  });
+  assert.equal(after.code, 0, after.stdout + after.stderr);
+  assert.match(after.stdout, /1\) Resume at Integrate/);
+  assert.doesNotMatch(after.stdout, /1\) Resume at Plan/);
 });

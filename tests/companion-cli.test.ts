@@ -253,7 +253,7 @@ test('manual Companion follows the saved approval hash and visual, then retains 
   assert.doesNotMatch(await pane.see('q Exit'), /Ready for Integrate or Test/);
   agent(['sync', id, '1'], { kind: 'detach', reason: 'Continue in chat' });
   const detached = await pane.see('Disconnected by agent: Continue in chat');
-  assert.match(detached, /Confirmed decisions[\s\S]*SDK: Ruby/);
+  assert.match(detached, /Confirmed choices[\s\S]*SDK: Ruby/);
   assert.doesNotMatch(await pane.see('q Exit'), /Select/);
   await pane.enter('q');
   await pane.closed();
@@ -272,7 +272,7 @@ test('an earlier skills bundle reports unsupported without creating Companion st
 test('piped Wizard bypasses a pending disclosure and Home still works with HOME set to the project', async t => {
   const { repo, env, open } = project(t);
   const id = open();
-  const result = await runWizard([], { cwd: repo, input: ['4'], env });
+  const result = await runWizard([], { cwd: repo, input: ['5'], env });
   assert.equal(result.code, 130, result.stdout + result.stderr);
   assert.match(result.stdout, /Cancelled\. I haven't saved or changed anything/);
   assert.doesNotMatch(result.stdout, /Companion|Connect to Claude Code|No project selected/);

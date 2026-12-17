@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readRepoFile } from './discovery.ts';
 import { looksPrivate } from './log.ts';
+import { section, tableRows } from './markdown.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN } from './programs.ts';
-import { oneLine, planApprovalFromText, section, tableRows } from './progress.ts';
+import { oneLine, planApprovalFromText } from './progress.ts';
 import type { Option, Prompter } from './ui.ts';
 
 export const EXPERIMENTS_FILE = 'straddle-test-experiments.md';

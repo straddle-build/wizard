@@ -3,8 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ObservedEvent } from '../src/events.ts';
+import { section, splitTableRow, tableRows } from '../src/markdown.ts';
+import { planDecisionLog } from '../src/plan-decisions.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, PROGRAMS, SKILL_ARTIFACTS, skillEditGateFor, skillRecordFor, skillRequiresFor, skillRoute, type SkillName } from '../src/programs.ts';
-import { approvalHash, extractPlanDecisions, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalFromText, planApprovalStatus, progress, section, splitTableRow, statusLine, tableRows } from '../src/progress.ts';
+import { approvalHash, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalFromText, planApprovalStatus, progress, statusLine } from '../src/progress.ts';
 import { ROOT, nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
@@ -330,7 +332,7 @@ test('isAdoptedBaseline and planApprovalStatus distinguish draft, missing-hash, 
   assert.equal(originTampered.adopted, false);
 });
 
-test('extractPlanDecisions never treats inferred, assumed, unverified, open, or unresolved rows as settled developer decisions', () => {
+test('planDecisionLog.settled never treats inferred, assumed, unverified, open, or unresolved rows as settled developer decisions', () => {
   const plan = [
     '# Straddle integration plan',
     '',
@@ -346,7 +348,7 @@ test('extractPlanDecisions never treats inferred, assumed, unverified, open, or 
     '',
   ].join('\n');
 
-  assert.deepEqual(extractPlanDecisions(plan), { sdk: '`TypeScript`' });
+  assert.deepEqual(planDecisionLog(plan).settled, { sdk: '`TypeScript`' });
 
   const unresolved = [
     '## Decisions',
@@ -361,7 +363,94 @@ test('extractPlanDecisions never treats inferred, assumed, unverified, open, or 
     '',
   ].join('\n');
 
-  assert.deepEqual(extractPlanDecisions(unresolved), { bankConnection: 'Bridge widget' });
+  assert.deepEqual(planDecisionLog(unresolved).settled, { bankConnection: 'Bridge widget' });
+});
+
+test('planApprovalFromText vetoes an adopted baseline with unconfirmed inferred or assumed rows even with a matching hash', () => {
+  const adoptedWithPending = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:4 | existing call |',
+    '| 2 | Notification path | webhook endpoint | assumption | not confirmed |',
+    '',
+  ].join('\n');
+  const claimedApproved = approve(adoptedWithPending);
+  const vetoed = planApprovalFromText('straddle-integration-plan.md', claimedApproved);
+  assert.equal(vetoed.state, 'unapproved');
+  assert.equal(vetoed.adopted, true);
+  assert.equal(vetoed.hash, null);
+  assert.match(vetoed.detail, /2 unconfirmed inferred or assumed decisions/);
+
+  const greenfieldWithDefault = approve([
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| | Notification path | webhook endpoint | assumption (default) | public HTTPS endpoint |',
+    '',
+  ].join('\n'));
+  const approvedGreenfield = planApprovalFromText('straddle-integration-plan.md', greenfieldWithDefault);
+  assert.equal(approvedGreenfield.state, 'approved');
+  assert.equal(approvedGreenfield.adopted, false);
+});
+
+test('planApprovalFromText and planApprovalStatus honor adoptedOverride for legacy adopted plans without Plan origin', () => {
+  const legacyAdoptedPending = approve([
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:2 | SDK call |',
+    '| 2 | Integration type | direct | unverified | single key |',
+    '',
+  ].join('\n'));
+
+  assert.equal(planApprovalFromText('straddle-integration-plan.md', legacyAdoptedPending).state, 'approved');
+  const vetoed = planApprovalFromText('straddle-integration-plan.md', legacyAdoptedPending, undefined, true);
+  assert.equal(vetoed.state, 'unapproved');
+  assert.equal(vetoed.adopted, true);
+  assert.match(vetoed.detail, /2 unconfirmed inferred or assumed decisions/);
+
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': legacyAdoptedPending });
+  const vetoedOnDisk = planApprovalStatus(repo, [], 'straddle-integration-plan.md', undefined, true);
+  assert.equal(vetoedOnDisk.state, 'unapproved');
+  assert.equal(vetoedOnDisk.adopted, true);
+
+  const confirmed = approve(
+    legacyAdoptedPending
+      .replace('- Plan state: Approved', '- Plan state: Draft')
+      .replace(/^- Approval:.*$/m, '- Approval: none')
+      .replace('inferred from src/charges.ts:2', 'developer')
+      .replace('unverified', 'developer'),
+  );
+  const ok = planApprovalFromText('straddle-integration-plan.md', confirmed, undefined, true);
+  assert.equal(ok.state, 'approved');
+  assert.equal(ok.adopted, true);
 });
 
 test('additive approval normalizes the plan origin and target without relaxing the capability gate', () => {

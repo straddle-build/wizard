@@ -9,8 +9,8 @@ import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
 import { agentRunning, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
 import { looksPrivate, redact } from './log.ts';
+import { header } from './markdown.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
-import { header } from './progress.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
 import type { Option, Prompter } from './ui.ts';
 

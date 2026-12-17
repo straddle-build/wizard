@@ -17,7 +17,8 @@ export function askableChoice(field: Field): field is ChoiceField {
 }
 
 export function optionNames(field: ChoiceField): string[] {
-  const options: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
+  const raw: readonly Choices[ChoiceField][] = CHOICE_VALUES[field];
+  const options = field === 'notificationPath' ? raw.filter((value) => value !== 'not decided') : raw;
   return options.map(value => names[value]);
 }
 

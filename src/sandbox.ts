@@ -34,16 +34,6 @@ export function modelMatches(access: Access, model: Choices['integrationType']) 
   return model !== 'not decided' && (model === 'direct') === (access === 'Direct');
 }
 
-export function planModel(value?: string): Choices['integrationType'] | undefined {
-  if (!value) return undefined;
-  switch (value.replaceAll('`', '').trim().toLowerCase()) {
-    case 'account': case 'direct': return 'direct';
-    case 'saas': return 'SaaS';
-    case 'marketplace': return 'marketplace';
-    default: return undefined;
-  }
-}
-
 export function validSandboxKey(key: string) {
   return key.length <= 4096 && !/^sk_live_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
 }
