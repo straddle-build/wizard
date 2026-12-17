@@ -618,7 +618,9 @@ export class Workspace extends Prompter {
           ...warningLines,
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
           ...deliveryReviewLines,
-          ...(planRevision ? [`Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`] : []),
+          ...(planRevision ? [first === planRevision
+            ? `Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
+            : `Payment updates now differ from the approved plan. Wizard will start with Setup and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),

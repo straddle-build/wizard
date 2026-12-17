@@ -484,6 +484,45 @@ test('Workspace resume keeps confirmed plan sidebar parity, overrides saved Prod
   assert.equal(savedAfter.receipt.context.choices?.notificationPath, 'polling endpoint');
   assert.equal(savedAfter.receipt.context.notificationSource, 'developer');
 
+  const setupPendingWsRepo = nextRepo();
+  writeFileSync(join(setupPendingWsRepo, INTEGRATION_PLAN), approvedPlan);
+  const pendingPrior = newReceipt({ repo: setupPendingWsRepo, program: 'integration', pid: process.pid });
+  pendingPrior.client = null;
+  pendingPrior.mode = 'manual';
+  pendingPrior.context.providers = [];
+  pendingPrior.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  };
+  pendingPrior.context.notificationSource = 'default';
+  saveReceipt(pendingPrior);
+  let pendingHandoff = '';
+  const pendingWs = scriptedWorkspace([
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    skipSandbox,
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'jump', index: 3 }; },
+    (page) => { assert.equal(page.field, 3); return { kind: 'choose', index: 2 }; },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      const body = page.lines.join('\n');
+      assert.match(body, /Wizard will start with Setup and revise Plan before Integrate\./);
+      assert.match(body, /Start with straddle-setup\./);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.equal(page.kind, 'menu'); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.kind, 'handoff');
+      pendingHandoff = page.lines.join('\n');
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  const pendingCode = await resume({
+    repo: setupPendingWsRepo, env, io: pendingWs.workspace, workspace: pendingWs.workspace,
+    exclude: [], offerLog: false, client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(pendingCode, 0);
+  assert.match(pendingHandoff, /Straddle Wizard program: straddle-setup → straddle-plan\. Start at straddle-setup\./);
+  assert.match(pendingHandoff, /Your session in your coding agent: Setup → Plan/);
+
   const adoptRepo = nextRepo();
   writeFileSync(join(adoptRepo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
   const legacyDraft = [

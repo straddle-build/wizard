@@ -1641,11 +1641,14 @@ const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and re
 // The steps one session runs from `start`: `start` and every unfinished step after it, never a finished one. When the
 // configuration isn't ready, the session ends before the first step that can send Straddle requests.
 // Only an explicit Plan without credentials choice defers Setup.
-function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession, revisingPlan = false) {
+function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession, reviseFrom?: SkillName) {
   const skills = items.map((p) => p.skill);
-  let run = revisingPlan
-    ? skills.slice(skills.indexOf(start))
-    : skills.slice(skills.indexOf(start)).filter((s) => s === start || !items.find((p) => p.skill === s)!.finished);
+  const startIndex = skills.indexOf(start);
+  const reviseIndex = reviseFrom ? skills.indexOf(reviseFrom) : -1;
+  let run = skills.slice(startIndex).filter((s, offset) => {
+    const idx = startIndex + offset;
+    return s === start || (reviseIndex >= 0 && idx >= reviseIndex) || !items[idx]!.finished;
+  });
   if (sandbox?.kind === 'plan') run = run.filter((s) => s === 'straddle-plan');
   if (sandbox?.kind === 'setup') run = run.filter((s) => s === 'straddle-setup' || s === 'straddle-plan');
   if (!run.length) return null;
@@ -2209,7 +2212,7 @@ function checkPriorContracts(io: Prompter, repo: string, session: SessionRun, ke
   else delete session.priorContracts;
 }
 
-async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions, revisingPlan = false): Promise<number> {
+async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: SkillName, ready: Ready, opts: JourneyOptions, reviseFrom?: SkillName): Promise<number> {
   const { repo } = receipt;
   const client = receipt.client;
   const label = client ? CLIENT_LABEL[client] : 'your coding agent';
@@ -2218,7 +2221,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const { sandbox } = opts;
   const prefix = wizardCommandPrefix(opts);
   const config = straddleConfiguration(opts.env, sandbox?.kind === 'saved' || sandbox?.kind === 'connected' ? repo : undefined);
-  const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox, revisingPlan);
+  const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox, reviseFrom);
   if (!sessionPlan) return finish(receipt, 'blocked', `Run \`${prefix} resume\` and connect to Sandbox before continuing.`);
   if (sandbox?.kind === 'connected') {
     const model = planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? receipt.context.choices?.integrationType;
@@ -2832,13 +2835,20 @@ function planRevisionStep(receipt: Receipt, delivery: DeliveryDecision, items: r
   if (planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted).state !== 'approved') return null;
   const reviseSkill: SkillName = planFile === MIGRATION_PLAN ? 'straddle-migrate' : 'straddle-plan';
   const reviseIndex = items.findIndex((p) => p.skill === reviseSkill);
-  if (reviseIndex < 0) return null;
-  const nextIndex = items.findIndex((p) => !p.finished);
-  if (nextIndex >= 0 && nextIndex <= reviseIndex) return null;
+  if (reviseIndex < 0 || !items[reviseIndex]!.finished) return null;
   return reviseSkill;
 }
 
-async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle, startOverride?: SkillName): Promise<number> {
+function resumeStart(items: readonly StepProgress[], computedStart: SkillName | null, reviseFrom: SkillName | null): SkillName | null {
+  if (!reviseFrom) return computedStart;
+  const reviseIndex = items.findIndex((p) => p.skill === reviseFrom);
+  if (reviseIndex < 0) return computedStart;
+  if (!computedStart) return reviseFrom;
+  const nextIndex = items.findIndex((p) => p.skill === computedStart);
+  return nextIndex >= 0 && nextIndex < reviseIndex ? computedStart : reviseFrom;
+}
+
+async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle, reviseFrom?: SkillName): Promise<number> {
   active.receipt = receipt;
   active.settled = null;
   const ready = await ensureReady(io, receipt, opts, inspect, bundle);
@@ -2851,14 +2861,14 @@ async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, 
   const now = currentProgress(receipt, steps);
   // A single-skill program always runs its skill; the integration program starts at its first unfinished step.
   const computedStart = steps.length === 1 ? steps[0]!.skill : nextStep(now.items);
-  const start = startOverride && steps.some((s) => s.skill === startOverride) ? startOverride : computedStart;
+  const revise = reviseFrom && steps.some((s) => s.skill === reviseFrom) ? reviseFrom : null;
+  const start = resumeStart(now.items, computedStart, revise);
   if (!start) {
     if (receipt.program === 'add') await finalizeAddPhase2(io, receipt, ready, opts, null);
     else finish(receipt, 'completed', 'every step is done and on file', { keepReviewBaseline: now.items.some((p) => p.skipped), env: opts.env });
     return printReport(io, receipt, now, ready.bundle, opts.env);
   }
-  const revisingPlan = Boolean(startOverride && start === startOverride && start !== computedStart);
-  return runSession(io, receipt, steps, start, ready, opts, revisingPlan);
+  return runSession(io, receipt, steps, start, ready, opts, revise ?? undefined);
 }
 
 function existingContractFiles(repo: string): string[] {
@@ -3057,7 +3067,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       io.say();
       return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true) : 0;
     }
-    const effectiveStart = () => (deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null) ?? start;
+    const effectiveStart = () => resumeStart(now.items, start, deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null);
     for (; ;) {
       printSaved(io, previewReceipt(), now);
       if (asksChoices && !usesConfigure) printPlainDelivery(io, currentDelivery(), !opts.workspace);
@@ -3092,7 +3102,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
   } else if (asksChoices && !usesConfigure) {
     const resumeLabel = () => {
-      const resumeStep = (deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null) ?? start;
+      const resumeStep = resumeStart(now.items, start, deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null);
       return resumeStep ? `Resume at ${skillRoute(resumeStep).title}` : 'Continue';
     };
     const confirmed = await reviewPlainDelivery(
@@ -3130,11 +3140,15 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   } else {
     reviseStep = deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null;
     if (reviseStep) {
-      io.say(`Payment updates now differ from the approved plan. Resuming at ${skillRoute(reviseStep).title} to revise it.`);
+      const effective = resumeStart(now.items, start, reviseStep);
+      io.say(effective && effective !== reviseStep
+        ? `Payment updates now differ from the approved plan. Resuming at ${skillRoute(effective).title} and revising ${skillRoute(reviseStep).title} before Integrate.`
+        : `Payment updates now differ from the approved plan. Resuming at ${skillRoute(reviseStep).title} to revise it.`);
     }
-    const pendingSkills = reviseStep
-      ? now.items.slice(now.items.findIndex((p) => p.skill === reviseStep)).map((item) => item.skill)
-      : now.items.filter((item) => !item.finished).map((item) => item.skill);
+    const reviseIndex = reviseStep ? now.items.findIndex((p) => p.skill === reviseStep) : -1;
+    const pendingSkills = now.items
+      .filter((item, idx) => !item.finished || (reviseIndex >= 0 && idx >= reviseIndex))
+      .map((item) => item.skill);
     const prepared = await prepareSandbox(opts, pendingSkills, false);
     if (typeof prepared === 'number') return prepared;
     opts = prepared;
