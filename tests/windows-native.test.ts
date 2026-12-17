@@ -246,13 +246,33 @@ test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims
   const dir = join(tempDir('mcp-cmd'), 'Program Files & Tools');
   mkdirSync(dir);
   const stub = argvStub(dir);
-  const bin = join(dir, 'agent.cmd');
-  writeFileSync(bin, `@echo off\r\n"${process.execPath}" "%~dp0${basename(stub)}" %*\r\n`);
+  const plainBin = join(dir, 'agent-plain.cmd');
+  writeFileSync(plainBin, `@echo off\r\n"${process.execPath}" "%~dp0${basename(stub)}" %*\r\n`);
+  const entry = join(dir, 'node_modules', 'agent', 'cli.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, readFileSync(stub));
+  const shimBin = join(dir, 'agent.cmd');
+  writeFileSync(shimBin, [
+    '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0',
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"', '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')',
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\agent\\cli.js" %*', '',
+  ].join('\r\n'));
   const mcp = managedMcpServer(
     'C:\\Program Files\\Straddle CLI\\straddle.exe',
     'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml',
     'production',
   );
+  const expectedClaudeMcp = {
+    mcpServers: {
+      'straddle-api': {
+        type: 'stdio',
+        command: 'C:\\Program Files\\Straddle CLI\\straddle.exe',
+        args: ['mcp', 'stdio', '--config', 'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml', '--env', 'production'],
+      },
+    },
+  };
+  const expectedCodexToml =
+    'mcp_servers={"straddle-api"={command="C:\\\\Program Files\\\\Straddle CLI\\\\straddle.exe",args=["mcp","stdio","--config","C:\\\\Users\\\\Jane Doe\\\\.config\\\\straddle\\\\config.toml","--env","production"],enabled=true}}';
   const base = {
     skill: 'straddle-go-live',
     repo: dir,
@@ -264,8 +284,27 @@ test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims
   } as const;
   for (const client of ['claude', 'codex'] as const) {
     const cmd = launchCommand({ ...base, client });
-    const prepared = prepareCommand(bin, cmd.args, process.env);
-    const out = execFileSync(prepared.bin, prepared.args, { ...prepared.options, encoding: 'utf8' });
-    assert.deepEqual(JSON.parse(out), cmd.args, client);
+    assert.match(cmd.args.at(-1)!, /\n/, `${client} prompt is multiline`);
+
+    const flags = cmd.args.slice(0, -1);
+    const plainPrepared = prepareCommand(plainBin, flags, process.env);
+    assert.notEqual(plainPrepared.bin, process.execPath, `${client}: plain .cmd wrapper goes through cmd.exe`);
+    const plainReceived = JSON.parse(execFileSync(plainPrepared.bin, plainPrepared.args, { ...plainPrepared.options, encoding: 'utf8' })) as string[];
+    assert.deepEqual(plainReceived, flags, `${client} plain .cmd`);
+
+    const shimPrepared = prepareCommand(shimBin, cmd.args, process.env);
+    assert.equal(shimPrepared.bin, process.execPath, `${client}: npm .cmd shim runs through Node directly`);
+    const shimReceived = JSON.parse(execFileSync(shimPrepared.bin, shimPrepared.args, { ...shimPrepared.options, encoding: 'utf8' })) as string[];
+    assert.deepEqual(shimReceived, cmd.args, `${client} npm .cmd shim`);
+
+    for (const [label, received] of [['plain .cmd', plainReceived], ['npm .cmd shim', shimReceived]] as const) {
+      if (client === 'claude') {
+        assert.equal(received[0], '--mcp-config', `${client} ${label}`);
+        assert.deepEqual(JSON.parse(received[1]!), expectedClaudeMcp, `${client} ${label}`);
+      } else {
+        assert.equal(received[0], '-c', `${client} ${label}`);
+        assert.equal(received[1], expectedCodexToml, `${client} ${label}`);
+      }
+    }
   }
 });
