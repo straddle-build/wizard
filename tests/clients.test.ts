@@ -1620,6 +1620,23 @@ test('foreign URL credentials stay out of status and plan messages', async () =>
   assert.equal(JSON.parse(add.content).mcp.servers['straddle-api'].url, url);
 });
 
+test('managed Cursor and OMP plugins link bundle content but not kit or scripts', () => {
+  const bundle = tempDir('managed-mcp-bundle');
+  const runDir = tempDir('managed-mcp-run');
+  const mcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
+  const content = ['skills', 'references', 'third_party', 'assets'];
+  for (const entry of [...content, 'kit', 'scripts']) mkdirSync(join(bundle, entry));
+
+  for (const client of ['cursor', 'omp'] as const) {
+    const dir = writeManagedMcpPluginDir(runDir, client, mcp, bundle);
+    for (const entry of content) {
+      assert.equal(realpathSync(join(dir, entry)), realpathSync(join(bundle, entry)));
+    }
+    assert.equal(existsSync(join(dir, 'kit')), false);
+    assert.equal(existsSync(join(dir, 'scripts')), false);
+  }
+});
+
 test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, Cursor, OMP without touching persistent config', () => {
   const sandboxMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
   const prodMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'production');

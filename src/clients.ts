@@ -7,7 +7,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import stripAnsi from 'strip-ansi';
-import { matchesBundle, type Bundle } from './bundle.ts';
+import { RUNTIME_CONTENT_DIRS, matchesBundle, type Bundle } from './bundle.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
 import { acceptsMultilineArgs, prepareCommand, resolveExecutable, runProbe, safeSubprocessEnv, shellCommand, type ProbeResult } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
@@ -1472,7 +1472,7 @@ export function writeManagedMcpPluginDir(runDir: string, client: 'cursor' | 'omp
   const dir = join(runDir, `${client}-mcp`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Load one plugin: a second one would leave the bundle's hosted API active alongside stdio.
-  for (const entry of ['skills', 'kit', 'scripts', 'assets']) {
+  for (const entry of RUNTIME_CONTENT_DIRS) {
     const source = resolve(bundle, entry);
     if (existsSync(source)) symlinkSync(source, join(dir, entry), 'junction');
   }
