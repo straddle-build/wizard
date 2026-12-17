@@ -402,6 +402,7 @@ test('Build and Manage dispatch direct commands only after approving the directo
     [['Build', 'Test in Sandbox'], ['test']],
     [['Build', 'Check production readiness'], ['go-live']],
     [['Manage', 'Resume'], ['resume']],
+    [['Manage', 'Try payment outcomes in Sandbox'], ['test']],
     [['Manage', 'Add a capability', 'Add webhooks'], ['add', 'webhooks']],
     [['Manage', 'Upgrade'], ['upgrade']],
     [['Manage', 'Audit an integration'], ['audit']],

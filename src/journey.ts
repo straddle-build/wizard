@@ -36,7 +36,7 @@ import { agentPicker, names, setupCatalog, type AgentChoice } from './integratio
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
+import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
@@ -47,6 +47,7 @@ import { card, paint, sanitize, table } from './tui.ts';
 import type { Option, Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
+import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type TestIntent } from './test-scenarios.ts';
 import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { matchingItems } from './workspace-screen.ts';
@@ -1242,6 +1243,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
+    ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE] : []),
     contextForAgent(receipt, env),
   ].join('\n');
 }
@@ -1407,6 +1409,22 @@ export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill
     inspect.invalidate(name);
     repaired = true;
   }
+}
+
+// A one-shot task that sends Sandbox requests settles credentials before it creates or sends anything.
+export async function requireSandbox(opts: JourneyOptions, skill: SkillName, task: string, rerun: string): Promise<JourneyOptions | number> {
+  const prepared = await prepareSandbox(opts, [skill], false);
+  if (typeof prepared === 'number') return prepared;
+  if (prepared.sandbox?.kind === 'saved' || prepared.sandbox?.kind === 'connected') return prepared;
+  const { errors } = straddleConfiguration(prepared.env);
+  if (!errors.length) return prepared;
+  const { io } = opts;
+  io.say(`${task} needs Sandbox credentials first: ${errors.join('; ')}. Nothing was created or sent.`);
+  io.say('  Use a saved Straddle CLI login, or set these in your shell:');
+  io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
+  io.say('    export STRADDLE_ENVIRONMENT=sandbox');
+  io.say(`  Then run \`${rerun}\` again.`);
+  return 1;
 }
 
 // Auto starts the agent in `dir` with the developer's own settings; Manual shows the message to paste there.
@@ -2555,6 +2573,14 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
     for (const f of evidence) io.say(`  ${f}`);
     io.say();
   }
+  const testFile = now.items.some((p) => p.skill === 'straddle-test') ? skillRecordFor('straddle-test', receipt.program)?.file : undefined;
+  const testEvidence = testFile ? readRepoFile(receipt.repo, testFile, receipt.exclude) : null;
+  const appRows = testEvidence?.kind === 'read' ? runningAppRows(testEvidence.text) : [];
+  if (appRows.length) {
+    io.say(io.bold(`Running-app checks (${testFile})`));
+    for (const { flow, verdict } of appRows) io.say(`  Running app: ${flow} — ${verdict}`);
+    io.say();
+  }
   // In a terminal, each report the steps this run covered wrote (a plan has its own screen), rendered from its Markdown.
   // A pipe keeps the plain lines above.
   const shown = new Set<string>();
@@ -2943,6 +2969,48 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
   return newRun(program, opts, loaded, true);
+}
+
+// `straddle-wizard test`: with an approved plan and skills that know payment outcomes, the developer picks required
+// verification or an optional experiment first. An experiment runs on its own and leaves the saved run, its receipt
+// and the test evidence as they are, so it works after Integrate or Go Live without resuming anything.
+export async function runTestCommand(opts: JourneyOptions): Promise<number> {
+  if (opts.yes) return start('test', opts);
+  const plans = inspectApprovedPlans(opts.repo, opts.exclude);
+  if (plans.kind === 'none') return start('test', opts);
+  const bundle = await journeyBundle(opts, null);
+  if (typeof bundle === 'number') return bundle;
+  const withBundle = { ...opts, resolvedBundle: bundle };
+  const catalog = loadOutcomeCatalog(bundle);
+  if (catalog.kind === 'unavailable') return start('test', withBundle);
+  const { io } = opts;
+  let scope = plans.kind === 'one' ? plans.scope : null;
+  if (plans.kind === 'both') {
+    scope = await io.choose('Which approved plan should Test use?', plans.scopes.map((s) => ({ label: s.file, value: s })), 0);
+    io.say();
+  }
+  const intent = scope ? await chooseTestIntent(io, scope, catalog.entries) : null;
+  if (!intent) return cancelled(io);
+  return intent.kind === 'required' ? start('test', withBundle) : runExperiment(withBundle, bundle, intent);
+}
+
+const cancelled = (io: Prompter) => {
+  io.say('Cancelled. Nothing changed.');
+  return 130;
+};
+
+async function runExperiment(opts: JourneyOptions, bundle: Bundle, intent: Extract<TestIntent, { kind: 'experiment' }>): Promise<number> {
+  const { io } = opts;
+  const ready = await requireSandbox(opts, 'straddle-test', 'A payment outcome experiment', `${wizardCommandPrefix(opts)} test`);
+  if (typeof ready === 'number') return ready === 130 ? cancelled(io) : ready;
+  const agent = await prepareOneShot(ready, bundle, 'straddle-test');
+  if (typeof agent === 'number') return agent === 130 ? cancelled(io) : agent;
+  const result = await runOneShot(ready, agent, bundle, ready.repo, experimentPrompt(intent));
+  if (result.kind === 'failed') io.say(sanitize(`I couldn't start the agent: ${result.error}`));
+  io.say(io.bold('Payment outcome experiment'));
+  io.say(`  Run ${intent.runId}. Your agent writes the results to ${EXPERIMENTS_FILE} in ${sanitizeOneLine(ready.repo)}.`);
+  io.say('  Required verification in straddle-test-evidence.md was left untouched. The experiment never counts as Test passing.');
+  return result.kind === 'failed' ? 1 : 0;
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.

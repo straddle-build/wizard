@@ -6,7 +6,7 @@ import { bundleLabel, type Bundle } from './bundle.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
-import { agentRunning, prepareBundle, prepareOneShot, prepareSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
+import { agentRunning, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
 import { looksPrivate } from './log.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
 import { header } from './progress.ts';
@@ -483,23 +483,6 @@ async function quickstartBundle(opts: JourneyOptions): Promise<Bundle | number> 
   return 1;
 }
 
-// The example sends Sandbox requests, so credentials are settled before anything exists on disk.
-async function quickstartSandbox(opts: JourneyOptions, prefix: string): Promise<JourneyOptions | number> {
-  const prepared = await prepareSandbox(opts, [QUICKSTART_SKILL], false);
-  if (prepared === 130) return cancelled(opts.io);
-  if (typeof prepared === 'number') return prepared;
-  if (prepared.sandbox?.kind === 'saved' || prepared.sandbox?.kind === 'connected') return prepared;
-  const { errors } = straddleConfiguration(prepared.env);
-  if (!errors.length) return prepared;
-  const { io } = opts;
-  io.say(`Quickstart needs Sandbox credentials first: ${errors.join('; ')}. Nothing was created.`);
-  io.say('  Use a saved Straddle CLI login, or set these in your shell:');
-  io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
-  io.say('    export STRADDLE_ENVIRONMENT=sandbox');
-  io.say(`  Then run \`${prefix} quickstart\` again.`);
-  return 1;
-}
-
 function readReport(dir: string): { status?: string; app?: string } {
   const path = join(dir, 'straddle-quickstart.md');
   const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -600,8 +583,13 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     io.say('Nothing was created.');
     return agent;
   }
-  const ready = await quickstartSandbox(opts, prefix);
+  const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+  if (ready === 130) return cancelled(io);
   if (typeof ready === 'number') return ready;
+  if ((ready.sandbox?.kind === 'saved' || ready.sandbox?.kind === 'connected') && straddleConfiguration(ready.env).errors.length) {
+    io.say('Your Sandbox key is saved for the Straddle CLI only. Set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your terminal before starting the example server so it can send Sandbox requests.');
+    io.say();
+  }
   for (; !opts.yes;) {
     for (const line of confirmLines(choice, start)) io.say(line);
     const next = await io.choose('Start Quickstart?', [

@@ -122,7 +122,7 @@ export const PROGRAMS = {
   adopt: { skills: ['straddle-plan'], asksChoices: false, purpose: 'Inspect your existing Straddle integration and draft a reviewable baseline plan (straddle-integration-plan.md + straddle-plan-visual.html). No app code changes and no Straddle writes.' },
   add: { skills: ['straddle-plan', 'straddle-integrate', 'straddle-test'], asksChoices: false, purpose: 'Add one Straddle capability to your existing integration: draft and approve an additive plan, build it, test it in Sandbox, and run payment review.' },
   integrate: { skills: ['straddle-integrate'], asksChoices: false, purpose: 'Build the approved plan, then preview and run its approved Sandbox writes.' },
-  test: { skills: ['straddle-test'], asksChoices: false, purpose: 'Test the finished integration against its approved plan in Sandbox and write sanitized evidence.' },
+  test: { skills: ['straddle-test'], asksChoices: false, purpose: 'Verify the approved plan through your running app in Sandbox and write sanitized evidence, or try an optional payment outcome without changing that evidence.' },
   audit: { skills: ['straddle-audit'], asksChoices: false, purpose: 'Review your existing Straddle integration and report findings with file:line and confidence.' },
   migrate: { skills: ['straddle-migrate'], asksChoices: true, purpose: 'Add Straddle beside your current payment provider. Code only, and additive.' },
   'go-live': { skills: ['straddle-go-live'], asksChoices: false, purpose: 'Review Production readiness. No Production writes.' },

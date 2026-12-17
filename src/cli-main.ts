@@ -24,7 +24,7 @@ import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
 import { investigationOptions, runInvestigation } from './investigate.ts';
-import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
+import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, runTestCommand, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
 import { ASK_SKILL, PROGRAMS, QUICKSTART_SKILL, REVIEW_SKILL, type ProgramName } from './programs.ts';
 import { handleQuickstartInterrupt, runQuickstart } from './quickstart.ts';
@@ -1030,6 +1030,7 @@ async function main(): Promise<number> {
   if (command === 'add') return runAdd(sub);
   if (isUpgrade) return journey(upgrade, { commandArgs: ['upgrade'] });
   if (command === 'quickstart' && sub === undefined) return quickstart();
+  if (command === 'test' && sub === undefined) return journey(runTestCommand);
   if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
   if (command === 'resume' && sub === undefined) return journey(resume);
   if (command === 'review' && sub === undefined) return review();

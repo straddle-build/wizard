@@ -52,11 +52,12 @@ const build = (prefix: string) => [
   { value: 'setup', label: 'Check project setup' },
   { value: 'plan', label: 'Plan an integration' },
   { value: 'integrate', label: 'Implement an approved plan', hint: `${prefix} integrate · Implementation step only` },
-  { value: 'test', label: 'Test in Sandbox' },
+  { value: 'test', label: 'Test in Sandbox', hint: `${prefix} test · Checks the approved plan through your running app, or tries an optional payment outcome` },
   { value: 'go-live', label: 'Check production readiness' },
 ];
 const manage = [
   { value: 'resume', label: 'Resume saved work' },
+  { value: 'test', label: 'Try payment outcomes in Sandbox', hint: 'Uses your approved plan; runs optional outcomes without changing required verification' },
   { value: 'capabilities', label: 'Add a capability' },
   { value: 'audit', label: 'Audit an integration' },
   { value: 'audit.area', label: 'Audit a specific area' },

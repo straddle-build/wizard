@@ -118,7 +118,8 @@ const programs: Record<keyof typeof PROGRAMS, Pick<ActionSpec, 'title' | 'effect
     recovery: { argv: ['plan'], note: 'Create or refresh the plan and approve it.' },
   },
   test: {
-    title: 'Test in Sandbox', effects: ['sandbox_write', 'report_write'], approval: 'Preview and approve each Sandbox write.',
+    title: 'Test in Sandbox', effects: ['sandbox_write', 'report_write', 'optional_experiment_write'],
+    approval: 'Preview and approve each Sandbox write. An optional payment outcome experiment writes only straddle-test-experiments.md and never changes required verification or the saved run.',
     prerequisites: [...project, `Approved ${INTEGRATION_PLAN} or ${MIGRATION_PLAN}`, sandbox], next: ['go-live'],
   },
   audit: {
