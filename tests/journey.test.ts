@@ -5674,6 +5674,16 @@ test('See it in Straddle offers CLI live read first and links verified payout, a
       forbidden: [/sk_test_secret_999/, /\/charges\//, /Production/i],
     },
     {
+      name: 'non-UUID personal name or token falls back to /payments without interpolation',
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: Alice-Smith\nTest payout: eyJhbGciOiJIUzI1NiJ9\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: Straddle Sandbox\n`,
+      expected: [
+        /Live read\s+straddle-wizard investigate payments --env sandbox/,
+        /Payments\s+https:\/\/dashboard\.straddle\.com\/payments/,
+        /Select Sandbox and the matching account in the Dashboard\. Filter or open the payment from the Payments list\./,
+      ],
+      forbidden: [/Alice-Smith/, /eyJhbGciOiJIUzI1NiJ9/, /\/(?:charges|payouts)\//, /Production/i],
+    },
+    {
       name: 'offline synthetic run never treats synthetic payout IDs as live Sandbox records',
       evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: offline synthetic localhost http://127.0.0.1:4010\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | ${payoutId} | po-3 | ${accountId} | paid | SDK | no | created |\n`,
       expected: [

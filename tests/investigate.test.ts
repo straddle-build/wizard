@@ -74,8 +74,8 @@ test('a direct charge preview runs only the displayed masked command and prints 
   for (const fact of ['Sandbox', 'Direct', 'live', 'masked read', 'no local sync', 'chg_abc', 'failed', '1234', 'USD',
     '2026-09-01', '2026-08-31T12:30:00Z', 'order-7', 'R01', 'insufficient_funds', 'bank', 'Not enough funds',
     '2026-09-02T10:00:00Z', 'req_sandbox', '2026-09-02T12:30:00Z']) assert.ok(output.includes(fact), output);
-  assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/charges/chg_abc');
-  assert.ok(output.includes('Dashboard: https://dashboard.straddle.com/charges/chg_abc · Select Sandbox and the matching account in the Dashboard.'), output);
+  assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/payments');
+  assert.ok(output.includes('Dashboard: https://dashboard.straddle.com/payments · Select Sandbox and the matching account in the Dashboard. Filter or open the payment from the Payments list.'), output);
   assert.doesNotMatch(preview + output, /sk_test_|secret|Do not display|123456789|--account|retried|Production/i);
 });
 
@@ -95,8 +95,8 @@ test('SaaS and marketplace payouts use the explicit tenant, never the other stic
     }
     assert.match(result.lines.join('\n'), /payout_abc.*paid/s);
     assert.match(result.lines.join('\n'), /\*+6543/);
-    assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/payouts/payout_abc');
-    assert.ok(result.lines.join('\n').includes(`Dashboard: https://dashboard.straddle.com/payouts/payout_abc · Select Sandbox and account ${account} in the Dashboard.`));
+    assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/payments');
+    assert.ok(result.lines.join('\n').includes(`Dashboard: https://dashboard.straddle.com/payments · Select Sandbox and account ${account} in the Dashboard. Filter or open the payment from the Payments list.`));
   }
 });
 
@@ -338,8 +338,8 @@ test('Production keeps the account scoping: platforms read only the explicit --a
     assert.match(lines.join('\n'), /Production[\s\S]*Marketplace.*account tenantA/i);
     assert.ok(!lines.join('\n').includes('tenantB'));
   }
-  assert.equal(scoped.dashboardUrl, 'https://dashboard.straddle.com/payouts/payout_abc');
-  assert.ok(scoped.lines.join('\n').includes('Dashboard: https://dashboard.straddle.com/payouts/payout_abc · Select Production and account tenantA in the Dashboard.'));
+  assert.equal(scoped.dashboardUrl, 'https://dashboard.straddle.com/payments');
+  assert.ok(scoped.lines.join('\n').includes('Dashboard: https://dashboard.straddle.com/payments · Select Production and account tenantA in the Dashboard. Filter or open the payment from the Payments list.'));
   for (const [context, values] of [[sticky, {}], ["integration_type = 'account'", { account: 'tenantA' }]] as const) {
     const f = fixture(t, context);
     f.env.STRADDLE_API_KEY = 'sk_live_synthetic';
@@ -577,18 +577,54 @@ test('the eighth Home investigation asks for the environment, defaults to Cancel
   assert.equal(existsSync(f.log), false);
 });
 
-test('unsafe or credential-like payment IDs in live responses fall back to /payments without interpolating them', async t => {
-  for (const unsafeId of ['sk_test_leaked_123', 'whsec_secret_99', '123456789', '../admin', 'none']) {
+test('canonical UUID payment IDs link directly to /charges/<uuid> and /payouts/<uuid> with environment and acting account', async t => {
+  const chargeId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11';
+  const payoutId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a22';
+  const directCharge = fixture(t);
+  directCharge.respond(live({ ...charge, id: chargeId }));
+  const chargeResult = await runInvestigation({ ...directCharge.options, positionals: ['charge', chargeId] });
+  assert.equal(chargeResult.code, 0, chargeResult.lines.join('\n'));
+  assert.equal(chargeResult.dashboardUrl, `https://dashboard.straddle.com/charges/${chargeId}`);
+  assert.ok(chargeResult.lines.join('\n').includes(`Dashboard: https://dashboard.straddle.com/charges/${chargeId} · Select Sandbox and the matching account in the Dashboard.`));
+  assert.doesNotMatch(chargeResult.lines.join('\n'), /Production/i);
+
+  const prodPayout = fixture(t, "integration_type = 'marketplace'");
+  prodPayout.env.STRADDLE_API_KEY = 'sk_live_synthetic';
+  prodPayout.respond(live({ ...charge, id: payoutId, status: 'paid' }, { api_request_id: 'req_prod' }));
+  const payoutResult = await runInvestigation({
+    ...prodPayout.options,
+    positionals: ['payout', payoutId],
+    values: { env: 'production', account: 'tenantA' },
+  });
+  assert.equal(payoutResult.code, 0, payoutResult.lines.join('\n'));
+  assert.equal(payoutResult.dashboardUrl, `https://dashboard.straddle.com/payouts/${payoutId}`);
+  assert.ok(payoutResult.lines.join('\n').includes(`Dashboard: https://dashboard.straddle.com/payouts/${payoutId} · Select Production and account tenantA in the Dashboard.`));
+  assert.doesNotMatch(payoutResult.lines.join('\n'), /Sandbox/i);
+});
+
+test('non-UUID, unsafe, or credential-like payment IDs in live responses fall back to /payments without interpolating them', async t => {
+  for (const [kind, unsafeId] of [
+    ['charge', 'chg_abc'],
+    ['payout', 'payout_abc'],
+    ['charge', 'Alice-Smith'],
+    ['charge', 'eyJhbGciOiJIUzI1NiJ9'],
+    ['payout', 'ghp_secret123'],
+    ['charge', 'sk_test_leaked_123'],
+    ['charge', 'whsec_secret_99'],
+    ['charge', '123456789'],
+    ['charge', '../admin'],
+    ['charge', 'none'],
+  ] as const) {
     const f = fixture(t);
     f.respond(live({ ...charge, id: unsafeId }));
-    const result = await runInvestigation(f.options);
+    const result = await runInvestigation({ ...f.options, positionals: [kind, 'chg_abc'] });
     const output = result.lines.join('\n');
     const dashboardLine = result.lines.at(-1) ?? '';
     assert.equal(result.code, 0, output);
     assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/payments');
     assert.equal(dashboardLine, 'Dashboard: https://dashboard.straddle.com/payments · Select Sandbox and the matching account in the Dashboard. Filter or open the payment from the Payments list.');
-    assert.doesNotMatch(dashboardLine, /sk_test_leaked|whsec_secret|123456789|\.\.\/admin|none/i);
-    assert.doesNotMatch(output, /dashboard\.straddle\.com\/charges\//);
+    assert.doesNotMatch(dashboardLine, /chg_abc|payout_abc|Alice-Smith|eyJhbGciOiJIUzI1NiJ9|ghp_secret123|sk_test_leaked|whsec_secret|123456789|\.\.\/admin|none/i);
+    assert.doesNotMatch(output, /dashboard\.straddle\.com\/(?:charges|payouts)\//);
     assert.doesNotMatch(output, /sk_test_leaked|whsec_secret|123456789|Production/i);
   }
 });

@@ -999,6 +999,7 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
 });
 
 test('Home payment live read offers opt-in Open in Dashboard without auto-opening and returns to Investigate without starting over', async t => {
+  const chargeId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11';
   const cwd = directory(t);
   const cliPath = join(cwd, 'fake-straddle.cjs');
   writeFiles(cwd, { '.config/straddle/platform.toml': "integration_type = 'account'\n" });
@@ -1009,7 +1010,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify({
       response_type: 'object',
       meta: { api_request_id: 'req_home', api_request_timestamp: '2026-12-17T10:00:00Z' },
       data: {
-        id: 'chg_home_1', status: 'paid', amount: 2500, currency: 'USD',
+        id: chargeId, status: 'paid', amount: 2500, currency: 'USD',
         payment_date: '2026-12-17', created_at: '2026-12-17T09:00:00Z',
         external_id: 'ord-1', paykey: '********1234',
         status_details: { code: 'paid', reason: 'settled', source: 'bank', message: 'Paid', changed_at: '2026-12-17T09:30:00Z' },
@@ -1023,7 +1024,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify({
     'Check a payment',
     'Sandbox',
     'Charge by ID',
-    { type: 'chg_home_1' },
+    { type: chargeId },
     'Read once in Sandbox',
     view => {
       assert.equal(view.kind, 'menu');
@@ -1035,8 +1036,8 @@ process.stdout.write(${JSON.stringify(JSON.stringify({
     },
     view => {
       assert.equal(view.title, 'Payment results');
-      assert.deepEqual(opened, ['https://dashboard.straddle.com/charges/chg_home_1']);
-      assert.match(view.notice ?? '', /Opened https:\/\/dashboard\.straddle\.com\/charges\/chg_home_1/);
+      assert.deepEqual(opened, [`https://dashboard.straddle.com/charges/${chargeId}`]);
+      assert.match(view.notice ?? '', new RegExp(`Opened https://dashboard\\.straddle\\.com/charges/${chargeId}`));
       return 'Back';
     },
     view => {
@@ -1049,7 +1050,7 @@ process.stdout.write(${JSON.stringify(JSON.stringify({
     openUrl: url => { opened.push(url); return true; },
   });
   assert.deepEqual(commands, []);
-  assert.match(screens.join('\n'), /Dashboard: https:\/\/dashboard\.straddle\.com\/charges\/chg_home_1 · Select Sandbox and the matching account in the Dashboard\./);
+  assert.match(screens.join('\n'), new RegExp(`Dashboard: https://dashboard\\.straddle\\.com/charges/${chargeId} · Select Sandbox and the matching account in the Dashboard\\.`));
 });
 
 test('Find for webhooks offers opt-in Dashboard webhooks with remaining navigation, preserves the Home draft, and reference lists verified Dashboard pages', async t => {
