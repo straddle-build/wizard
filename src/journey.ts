@@ -2426,6 +2426,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     && atEnd.items.every((p) => p.finished || (!skillRecordFor(p.skill, receipt.program) && !skillReportFor(p.skill, receipt.program) && leg.includes(p.skill)));
   let advanced = false;
   let advanceToAddBuild = false;
+  const revisionCompleted = !exit.error && !exit.signal && exit.code === 0 && !sessionAbort
+    && !(sandbox && setupBlocked(leg, atEnd.items))
+    && Boolean(reviseFrom && leg.includes(reviseFrom) && atEnd.items.find((p) => p.skill === reviseFrom)?.finished);
+  if (revisionCompleted) delete receipt.context.planRevisionFor;
   if (exit.error) finish(receipt, 'blocked', ended);
   else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${skillRoute(activeSkill).title}`, opts.env);
   else if (exit.code !== 0) finish(receipt, 'blocked', `${ended} during ${skillRoute(activeSkill).title}; I don't advance past a failed session`);

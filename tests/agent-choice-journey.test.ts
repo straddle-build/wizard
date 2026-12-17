@@ -440,3 +440,61 @@ test('pending Plan revision persists across Stop here and clears once the plan i
   assert.match(thirdResume.stdout, /Start at straddle-integrate\./);
   assert.equal(readReceipt(repo).context.planRevisionFor, undefined);
 });
+
+test('auto-mode revision session clears planRevisionFor even when the approved plan content stays unchanged', async () => {
+  const repo = nextRepo();
+  const home = tempDir('journey-plan-rev-auto-home');
+  const xdg = tempDir('journey-plan-rev-auto-xdg');
+  const pair = fakePair({ claudeLoggedIn: false, codexLoggedIn: true });
+  installCodexPlugin(home);
+  const env: Record<string, string> = {
+    ...CONFIGURED,
+    HOME: home,
+    XDG_CONFIG_HOME: xdg,
+    PATH: `${pair.bin}:/usr/bin:/bin`,
+  };
+  const seed = await runWizard(['--client', 'codex', '--mode', 'auto', '--plain'], {
+    cwd: repo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const firstHash = approvalHash(draftPlan);
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${firstHash}`);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  writeFileSync(join(repo, 'straddle-integration-plan.md'), approvedPlan);
+
+  const stopped = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  const ran = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '1'],
+  });
+  assert.equal(ran.code, 0, ran.stdout + ran.stderr);
+  assert.match(ran.stdout, /1\) Resume at Plan/);
+  assert.equal(readReceipt(repo).context.planRevisionFor, undefined);
+
+  const after = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '2'],
+  });
+  assert.equal(after.code, 0, after.stdout + after.stderr);
+  assert.match(after.stdout, /1\) Resume at Integrate/);
+  assert.doesNotMatch(after.stdout, /1\) Resume at Plan/);
+});
