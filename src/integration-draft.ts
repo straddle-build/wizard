@@ -2,7 +2,7 @@ import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerD
 import { WEBHOOK_GUIDE, type Delivery } from './delivery.ts';
 import type { StraddleSdk } from './discovery.ts';
 import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode, type Receipt, type SdkSource } from './receipt.ts';
-import { modelMatches, type Access } from './sandbox.ts';
+import { modelMatches, workspaceIntegrationType, type Access, type CliWorkspace } from './sandbox.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
 export type Field = typeof fields[number];
@@ -133,7 +133,7 @@ export class IntegrationDraft {
   private readonly detectedDeliveries: ReadonlySet<Delivery>;
   active: Field | 'review';
   origin?: Field | 'review';
-  private detectedDirect = false;
+  private detectedModel = false;
 
   constructor(answers: Partial<Answers>, options?: DraftOptions) {
     this.answers = answers;
@@ -146,15 +146,16 @@ export class IntegrationDraft {
     return fields.find((key) => !this.answers[key]) ?? 'review';
   }
 
-  setAccess(access: Access | undefined) {
-    if (this.detectedDirect && access !== 'Direct') {
+  setAccess(access: Access | undefined, workspace?: CliWorkspace) {
+    const detected = workspace ? workspaceIntegrationType(workspace) : access === 'Direct' ? 'direct' : undefined;
+    if (this.detectedModel && this.answers.integrationType !== detected) {
       delete this.answers.integrationType;
-      this.detectedDirect = false;
+      this.detectedModel = false;
     }
     const model = this.answers.integrationType;
-    if (access === 'Direct' && (!model || model === 'not decided')) {
-      this.answers.integrationType = 'direct';
-      this.detectedDirect = true;
+    if (detected && (!model || model === 'not decided')) {
+      this.answers.integrationType = detected;
+      this.detectedModel = true;
       delete this.highlights.integrationType;
       if (this.origin === 'integrationType') this.origin = undefined;
       if (this.active === 'integrationType' && !this.back()) this.active = this.next();
@@ -208,7 +209,7 @@ export class IntegrationDraft {
   choose<K extends keyof typeof values>(key: K, index: number) {
     const answer = values[key][index];
     if (!answer) return;
-    if (key === 'integrationType') this.detectedDirect = false;
+    if (key === 'integrationType') this.detectedModel = false;
     if (key === 'notificationPath') this.notificationSource = 'developer';
     if (key === 'sdk') this.sdkSource = 'developer';
     if (key === 'mode' && answer === 'auto' && this.answers.client === 'existing') {

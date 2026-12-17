@@ -57,7 +57,11 @@ function scriptedWorkspace(actions: Array<(page: Page) => Action>) {
 
 function skipSandbox(page: Page): Action {
   assert.equal(page.kind, 'menu');
-  return { kind: 'choose', index: page.items.length - 1 };
+  const index = ['Plan without credentials', 'Run Setup without a key', 'Use saved Straddle CLI login']
+    .map((label) => page.items.findIndex((item) => item.label === label))
+    .find((i) => i >= 0);
+  assert.ok(index !== undefined && index >= 0, `expected sandbox skip or saved login option, got: ${page.items.map((i) => i.label).join(', ')}`);
+  return { kind: 'choose', index };
 }
 
 test('Workspace.configure pre-fills saved preference, skips agent picker, and overrides a prior receipt client', async () => {

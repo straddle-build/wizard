@@ -26,7 +26,8 @@ const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
 const MIN_NODE_REQUIREMENT = '>=22.18';
 const CLI_DOCTOR_TIMEOUT_MS = 20_000;
-const MISSING_KEY_HINT = 'Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell. For instructions on obtaining a key, run `straddle auth setup`.';
+const MISSING_KEY_HINT = 'Run `straddle auth login`, or set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell.';
+const MISSING_PRODUCTION_KEY_HINT = 'Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=production` in your shell, or save a Production key with `straddle auth set-token --env production`.';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
@@ -90,6 +91,7 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   cli?: StraddleCli;
+  environment?: 'sandbox' | 'production';
 }
 
 export interface RunDoctorCommandOptions extends DoctorOptions {
@@ -155,14 +157,29 @@ function parseCapabilities(raw: unknown): DoctorCapabilities | null {
   };
 }
 
-async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): Promise<{ cli: DoctorReport['cli']; hints: string[] }> {
-  const shellConfig = straddleConfiguration(env);
+async function checkCli(
+  cli: StraddleCli,
+  env: NodeJS.ProcessEnv,
+  prefix: string,
+  environment?: 'sandbox' | 'production',
+): Promise<{ cli: DoctorReport['cli']; hints: string[] }> {
+  const effectiveEnv: NodeJS.ProcessEnv = environment ? { ...env } : env;
+  if (environment) {
+    for (const key of Object.keys(effectiveEnv)) {
+      if (/^STRADDLE_ENVIRONMENT$/i.test(key)) delete effectiveEnv[key];
+    }
+    effectiveEnv.STRADDLE_ENVIRONMENT = environment;
+  }
+  const missingKeyHint = (environment ?? effectiveEnv.STRADDLE_ENVIRONMENT?.trim().toLowerCase()) === 'production'
+    ? MISSING_PRODUCTION_KEY_HINT
+    : MISSING_KEY_HINT;
+  const shellConfig = straddleConfiguration(effectiveEnv);
   if (cli.kind === 'missing') {
     const hints = [
       'Reinstall @straddlecom/wizard with `--include=optional` (and without `--omit=optional`) to restore the bundled Straddle CLI.',
     ];
     if (shellConfig.key === 'missing') {
-      hints.push(MISSING_KEY_HINT);
+      hints.push(missingKeyHint);
     }
     return {
       cli: { status: 'fail', bundled: false, version: null, auth: 'unavailable', environmentConflict: false, capabilities: null },
@@ -170,7 +187,7 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
     };
   }
 
-  const run = await runProbe(cli.path, ['doctor', '--verify-auth', '--json'], safeSubprocessEnv(env), CLI_DOCTOR_TIMEOUT_MS);
+  const run = await runProbe(cli.path, ['doctor', '--verify-auth', '--json'], safeSubprocessEnv(effectiveEnv), CLI_DOCTOR_TIMEOUT_MS);
   const { stdout, stderr, timedOut } = run;
   const envelope = parseJson(stdout);
   if (!isPlainObject(envelope)) {
@@ -237,14 +254,14 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
     auth = 'offline';
     hints.push('Straddle API is unreachable (offline). Check network connectivity, DNS, proxy settings, and `STRADDLE_BASE_URL`.');
     if (!authConfigured) {
-      hints.push(MISSING_KEY_HINT);
+      hints.push(missingKeyHint);
     }
   } else if (apiLower.startsWith('blocked by')) {
     auth = 'blocked';
     hints.push('A network interstitial blocked the Straddle API probe. Try another network or wait for IP rate limits to clear.');
   } else if (!authConfigured) {
     auth = 'missing_credentials';
-    hints.push(MISSING_KEY_HINT);
+    hints.push(missingKeyHint);
   } else if (verificationStatus === 'valid') {
     auth = 'verified';
   } else if (verificationStatus === 'wrong_environment') {
@@ -429,7 +446,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const prefix = wizardCommandPrefix({ env });
   const nodeResult = checkNode(options.nodeVersion ?? process.versions.node, prefix);
   const [cliResult, clientsResult] = await Promise.all([
-    checkCli(options.cli ?? bundledCli(), env, prefix), checkClients(env, platform, prefix),
+    checkCli(options.cli ?? bundledCli(), env, prefix, options.environment), checkClients(env, platform, prefix),
   ]);
   const status = worstStatus([nodeResult.node.status, cliResult.cli.status, clientsResult.clients.status]);
   return {

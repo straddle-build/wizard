@@ -552,15 +552,15 @@ test('investigate --env production takes one explicit approval and starts the bu
   }]);
 });
 
-test('the eighth Home investigation asks for the environment, defaults to Cancel, and returns to Investigate payments without starting the CLI', async t => {
+test('the eighth Home investigation uses the current environment, defaults to Cancel, and returns without starting the CLI', async t => {
   const f = installedWizard(t);
   const output = await f.interactive([], [
     [/0 Exit:/, '4'], [/4/, '\r'], [/8\) Check a payment \(live read\)[\s\S]*Choose/, '8'], [/8/, '\r'],
-    [/1\) Sandbox[\s\S]*2\) Production[\s\S]*Choose \[1\]/, '\r'],
     [/Charge by ID[\s\S]*Choose \[1\]/, '\r'], [/charge ID[\s\S]*> /, 'chg_abc'], [/chg_abc/, '\r'],
     [/Read once in Sandbox[\s\S]*Choose \[1\]/, '\r'],
     [/Investigate payments[\s\S]*8\) Check a payment \(live read\)[\s\S]*Choose/, '\x1b'], [/0 Exit:/, '\x1b'],
   ]);
-  assert.match(output, /straddle charges get chg_abc[\s\S]*1\) Cancel/);
+  assert.doesNotMatch(output, /Which environment/);
+  assert.match(output, /Check a Sandbox payment[\s\S]*straddle charges get chg_abc[\s\S]*1\) Cancel/);
   assert.equal(existsSync(f.log), false);
 });

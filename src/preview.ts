@@ -16,7 +16,7 @@ import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, set
 import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
-import { INTEGRATION_PLAN, MIGRATION_PLAN } from './programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, type WizardEnvironment } from './programs.ts';
 import { planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -30,6 +30,11 @@ import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatc
 export class Workspace extends Prompter {
   private readonly screen: Screen;
   readonly section?: string;
+  private environment: WizardEnvironment;
+
+  setEnvironment(environment: WizardEnvironment) {
+    this.environment = environment;
+  }
   private lifecycle: 'initial' | 'active' | 'released' = 'initial';
   private repo = '';
   private stack = '';
@@ -42,9 +47,10 @@ export class Workspace extends Prompter {
   sandbox?: SandboxSession;
   logAvailable = false;
 
-  constructor(screen: Screen, section?: string) {
+  constructor(screen: Screen, section?: string, environment: WizardEnvironment = 'sandbox') {
     super(process.stdin, process.stdout, true);
     this.section = section;
+    this.environment = environment;
     this.screen = screen;
   }
 
@@ -87,7 +93,7 @@ export class Workspace extends Prompter {
   private page(view: View): Page {
     return {
       project: clean(basename(this.repo)), stack: this.stack, lines: [], items: [], index: 0,
-      section: this.section, summary: this.summary, notice: this.notice, ...view
+      section: this.section, environment: this.environment, summary: this.summary, notice: this.notice, ...view
     };
   }
 
@@ -260,11 +266,17 @@ export class Workspace extends Prompter {
     });
   }
 
-  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
+  async home(
+    opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
+    run: (args: string[], project?: string) => Promise<void>,
+  ) {
     const { runHome } = await import('./home.ts');
     return runHome({
-      cwd: opts.repo, env: opts.env, run,
-      show: view => this.show(this.page(view)),
+      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
+      show: view => {
+        if (view.environment) this.setEnvironment(view.environment);
+        return this.show(this.page(view));
+      },
       update: patch => this.update(patch),
       promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
       wait: (title, promise) => this.wait(title, promise),
@@ -402,7 +414,7 @@ export class Workspace extends Prompter {
   }
 
   override connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps) {
-    return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending);
+    return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending, { release: () => this.release() });
   }
 
   async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
@@ -480,7 +492,7 @@ export class Workspace extends Prompter {
         const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
         if (choice) {
           connection = choice;
-          draft.setAccess(choice.session.access);
+          draft.setAccess(choice.session.access, choice.session.workspace);
           this.summary = draft.summary();
         }
         changeConnection = false;

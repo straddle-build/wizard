@@ -10,9 +10,12 @@ import { bundledCliBinary } from './straddle-cli.ts';
 import { sanitize } from './tui.ts';
 import type { Action, View } from './workspace-screen.ts';
 
-export const investigationOptions = {
-  env: { type: 'string' }, account: { type: 'string' }, 'integration-type': { type: 'string' }, limit: { type: 'string' },
+export const investigationOnlyOptions = {
+  account: { type: 'string' }, 'integration-type': { type: 'string' }, limit: { type: 'string' },
   'external-id': { type: 'string' }, 'customer-id': { type: 'string' }, 'payment-status': { type: 'string' }, 'payment-type': { type: 'string' },
+} as const;
+export const investigationOptions = {
+  env: { type: 'string' }, ...investigationOnlyOptions,
 } as const;
 // A key issued for the other environment never reaches the child process.
 const environments = {

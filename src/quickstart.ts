@@ -7,7 +7,7 @@ import { wizardCommandPrefix } from './command.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
-import { agentRunning, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
+import { agentRunning, gateProduction, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
 import { looksPrivate, redact } from './log.ts';
 import { header } from './markdown.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
@@ -566,9 +566,18 @@ async function finishQuickstart(opts: JourneyOptions, workspace: AcquiredWorkspa
 }
 
 export async function runQuickstart(opts: JourneyOptions): Promise<number> {
+  const gated = await gateProduction(opts, [QUICKSTART_SKILL], 'Quickstart');
+  if (typeof gated === 'number') return gated;
+  opts = gated;
   const { io } = opts;
   const prefix = wizardCommandPrefix(opts);
   const home = opts.env.HOME || homedir();
+  let preflightReady: JourneyOptions | undefined;
+  if (opts.noInput) {
+    const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+    if (typeof ready === 'number') return ready;
+    preflightReady = ready;
+  }
   io.say(io.bold('Try a Quickstart example'));
   for (const line of introLines(prefix)) io.say(`  ${line}`);
   io.say();
@@ -601,7 +610,7 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     io.say('Nothing was created.');
     return agent;
   }
-  const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+  const ready = preflightReady ?? await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
   if (ready === 130) return cancelled(io);
   if (typeof ready === 'number') return ready;
   if ((ready.sandbox?.kind === 'saved' || ready.sandbox?.kind === 'connected') && straddleConfiguration(ready.env).errors.length) {

@@ -1624,3 +1624,32 @@ test('detects Straddle returns and reversals capability strictly inside matched 
   assert.deepEqual(cleanUsage?.capabilities, ['charges']);
   assert.deepEqual(cleanUsage?.files, ['src/charges.ts']);
 });
+
+test('derives envFile from manifest env-loader dependencies without reading .env files', () => {
+  const cases: Array<{ name: string; files: Record<string, string>; expected: '.env.local' | '.env' | null; framework?: string }> = [
+    { name: 'backend-with-vite', files: { 'requirements.txt': 'fastapi\npython-dotenv\n', 'package.json': JSON.stringify({ devDependencies: { vite: '^6' } }) }, expected: '.env', framework: 'FastAPI' },
+    { name: 'next', files: { 'package.json': JSON.stringify({ dependencies: { next: '15.0.0', dotenv: '^16' } }) }, expected: '.env.local', framework: 'Next.js' },
+    { name: 'vite', files: { 'package.json': JSON.stringify({ devDependencies: { vite: '^6.0.0' } }) }, expected: '.env.local', framework: 'Vite' },
+    { name: 'sveltekit', files: { 'package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '^2.0.0' } }) }, expected: '.env.local', framework: 'SvelteKit' },
+    { name: 'nuxt', files: { 'package.json': JSON.stringify({ dependencies: { nuxt: '^3.14.0' } }) }, expected: '.env', framework: 'Nuxt' },
+    { name: 'node-dotenv', files: { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0', dotenv: '^16.4.0' } }) }, expected: '.env', framework: 'Express' },
+    { name: 'python-dotenv', files: { 'requirements.txt': 'fastapi==0.115.0\npython-dotenv==1.0.1\n' }, expected: '.env', framework: 'FastAPI' },
+    { name: 'ruby-dotenv-rails', files: { Gemfile: "source 'https://rubygems.org'\ngem 'rails'\ngem 'dotenv-rails'\n" }, expected: '.env', framework: 'Rails' },
+    { name: 'go-godotenv', files: { 'go.mod': 'module app\n\nrequire github.com/joho/godotenv v1.5.1\n' }, expected: '.env' },
+    { name: 'dotnet-env', files: { 'App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="DotNetEnv" Version="3.1.1" /></ItemGroup></Project>' }, expected: '.env', framework: 'ASP.NET Core' },
+    { name: 'none', files: { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }) }, expected: null, framework: 'Express' },
+  ];
+  for (const c of cases) {
+    const dir = tempDir(`envfile-${c.name}`);
+    writeFiles(dir, {
+      ...c.files,
+      '.env': 'STRADDLE_API_KEY=sk_test_must_not_be_opened\n',
+      '.env.local': 'STRADDLE_API_KEY=sk_test_must_not_be_opened_local\n',
+    });
+    const facts = discover(dir, []);
+    assert.equal(facts.envFile, c.expected, c.name);
+    if (c.framework) assert.equal(facts.framework.value, c.framework, c.name);
+    assert.ok(facts.excluded.some((e) => e.path === '.env' && e.reason === 'environment file'), c.name);
+    assert.ok(facts.excluded.some((e) => e.path === '.env.local' && e.reason === 'environment file'), c.name);
+  }
+});

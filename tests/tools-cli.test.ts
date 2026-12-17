@@ -101,7 +101,7 @@ test('help and validation use the launch command without echoing a rejected over
   }
 });
 
-test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1.2.0 in isolated HOME without modifying repo files', async () => {
+test('wizard doctor runs through src/cli.ts with the real bundled CLI in isolated HOME without modifying repo files', async () => {
   const repo = nextRepo();
   const before = snapshotTree(repo);
 
@@ -139,7 +139,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     const healthy = JSON.parse(healthyRes.stdout) as DoctorReport;
     assert.equal(healthy.status, 'ok');
     assert.equal(healthy.cli.bundled, true);
-    assert.equal(healthy.cli.version, '1.2.0');
+    assert.match(healthy.cli.version ?? '', /^v?\d+\.\d+\.\d+/);
     assert.equal(healthy.cli.auth, 'verified');
     assert.deepEqual(healthy.cli.capabilities, {
       charges: 'active',
@@ -160,7 +160,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     const missingKey = JSON.parse(missingKeyRes.stdout) as DoctorReport;
     assert.equal(missingKey.cli.auth, 'missing_credentials');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
-    assert.match(missingKey.hints.join('\n'), /`straddle auth setup`/);
+    assert.match(missingKey.hints.join('\n'), /`straddle auth login`/);
     assert.match(missingKey.hints.join('\n'), /`straddle wizard mcp add --client/);
 
     const plainMissing = await runWizard(['doctor'], {

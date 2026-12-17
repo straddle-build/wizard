@@ -4,6 +4,7 @@ import {
 } from 'tui';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
+import { DASHBOARD_API_KEYS_URL } from './workspace-sandbox.ts';
 import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type PagePatch, type Screen } from './workspace-screen.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
@@ -478,15 +479,13 @@ export class Terminal implements Screen {
     const leadIn = take(lead);
     for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, muted);
     if (padding >= 1) y += spacious ? 2 : 1;
-    if (keyIndex === 1) {
-      slots.push(take());
-      if (spacious) y++;
-    }
+    for (let i = 0; i < keyIndex; i++) slots.push(take());
+    if (keyIndex && spacious) y++;
     const label = take();
     line(frame, label, 0, 'Sandbox API key', bold);
     const link = 'Get a key ↗';
     text(frame, label.x + label.columns - widthOf(link), label.y, link,
-      { bg: night, fg: sea, link: 'https://dashboard.straddle.com' }, label);
+      { bg: night, fg: sea, link: DASHBOARD_API_KEYS_URL }, label);
     slots.push(take(padding >= 5 ? 3 : 1));
     privacy.forEach(s => line(frame, take(), 0, s, muted));
     if (others.length) {
@@ -569,8 +568,14 @@ export class Terminal implements Screen {
     const count = Math.min(tasks, rows - row - 2 - (detail && spacious ? 2 : 0));
     this.list(frame, { ...menu, y: menu.y + row, rows: count }, p.items);
     if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, muted));
-    const statusRight = illustrated && agent ? `${agent} · No account needed` : 'No account needed';
-    line(frame, menu, rows - 2, pair(p.project, statusRight, columns), muted);
+    const isProduction = home.environment === 'production';
+    const envBadge = isProduction ? 'PRODUCTION · read-only' : 'SANDBOX';
+    const statusRight = illustrated && agent ? `${agent} · ${envBadge}` : envBadge;
+    const statusLine = pair(p.project, statusRight, columns);
+    line(frame, menu, rows - 2, statusLine, muted);
+    if (isProduction && statusLine.endsWith(envBadge)) {
+      text(frame, menu.x + columns - widthOf(envBadge), menu.y + rows - 2, envBadge, { bg: night, fg: gold, bold: true }, menu);
+    }
     const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
     const key = p.index ? 'Open' : 'Ask';
     const keys = columns < 64 ? `↵ ${key}  ↑↓  Ctrl+K Find  ${escape}`
@@ -738,9 +743,14 @@ export class Terminal implements Screen {
     {
       const status = !wide && p.notice ? 1 : 0;
       const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
-      const name = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'}`;
+      const isProduction = p.environment === 'production';
+      const envTag = isProduction ? 'PRODUCTION' : 'SANDBOX';
+      const baseName = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'}`;
+      const name = `${baseName} · ${envTag}`;
       const context = wide ? p.notice ?? (p.summary ? 'Integration draft' : '') : p.project;
-      line(frame, header!, 0, pair(name, context, area.columns), accent);
+      const maxContext = Math.max(0, area.columns - widthOf(name) - 2);
+      const trimmedContext = maxContext >= 6 ? truncate(context, maxContext) : '';
+      line(frame, header!, 0, pair(name, trimmedContext, area.columns), isProduction ? { bg: night, fg: gold, bold: true } : accent);
       if (status) line(frame, footer!, footer!.rows - 2, p.notice!, { bg: night, fg: gold });
       let main = body!;
       if (wide) {

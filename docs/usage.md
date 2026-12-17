@@ -23,11 +23,11 @@ If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` w
 
 Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project without blocking typing or menu navigation. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Home shows the active agent. Choose **Change agent** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
+Home shows the active agent and current session environment (`SANDBOX` or `PRODUCTION · read-only` in the workspace, and `Environment: SANDBOX` or `Environment: PRODUCTION (live account, read-only)` in `--plain` mode, including with `NO_COLOR`). Choose **Change agent** or **Switch environment** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
 
 Type a question and press Enter. With Claude Code or Codex resolved, Wizard sends the question straight to that agent with no extra prompt and displays the actual permissions for the agent that ran. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If your saved agent signed out or doesn't support Ask (such as Cursor), Wizard names why, keeps your question, and offers a supported choice or **Open in your agent** before sending anything. If no agent is ready, Wizard keeps your question, shows relevant documentation links, and shows read-only setup instructions only if you ask for them. Esc clears a draft before it exits Home.
 
-Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project, or search `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -103,7 +103,7 @@ Wizard then offers **Keep the example**, the default, or **Discard the example**
 
 Wizard keeps everything when the folder or a listed file was moved or replaced, when the branch has new commits or staged files, when Git has locked the branch's folder, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example. When your agent exits with an error or you interrupt it, Wizard keeps the example and exits with the agent's status.
 
-`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--mode`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
+`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--env`, `--mode`, `--no-input`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
 
 ## Configure sandbox requests
 
@@ -133,7 +133,7 @@ An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and 
 
 Claude Code settings can override your shell variables inside a session. Check your agent's environment before making requests.
 
-With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `straddle-wizard resume`.
+Wizard never prompts for a key with redirected input or output. With `--no-input`, `--ci`, `--yes` or `CI=true`, a journey that needs Sandbox access stops before project review if credentials are missing. Configure your shell or sign in with the Straddle CLI, then run the command again.
 
 ### Connect in the workspace
 
@@ -142,7 +142,9 @@ After project review, Wizard offers Sandbox setup if you need credentials, inclu
 1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
 2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
 
-You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model** if you haven't chosen one. With Embed access, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
+You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. Wizard fills in **Business model** from your saved workspace if you haven't chosen one. If the key and the model disagree, edit the model or change the connection.
+
+Before a Sandbox session that includes Integrate or Test, Wizard can offer to write your saved credentials to `.env.local` or `.env`, depending on your project's loader. Choose **Skip** to leave the file alone. If you approve, Wizard runs `straddle auth write-env` on your machine. The CLI requires a Git-ignored file and won't overwrite conflicting values. If the write fails, correct the problem and resume to try again.
 
 If you aren't ready to connect, choose an unfinished step:
 
@@ -150,6 +152,27 @@ If you aren't ready to connect, choose an unfinished step:
 - **Plan without credentials** saves a plan without making Straddle API requests. It leaves unfinished Setup pending and stops before implementation, even if you approve the plan.
 
 Run `straddle-wizard resume` when you're ready to continue. To reopen the integration draft, run `straddle-wizard integration` or `straddle-wizard --preview integration` for numbered menus and choose the saved run.
+
+## Switch environment
+
+Every fresh Wizard launch starts in **Sandbox** unless you pass `--env production` or set `STRADDLE_ENVIRONMENT=production`:
+
+```sh
+straddle-wizard --env production
+straddle-wizard status --env production
+straddle-wizard doctor --env sandbox
+```
+
+`--env` overrides `STRADDLE_ENVIRONMENT` for that run, accepts only `sandbox` or `production` (exiting with code `2` on any other value), and is never saved to `preferences.json`. Non-interactive commands also accept `--no-input` to disable interactive prompts.
+
+In interactive Home, choose **Switch environment** beside **Change agent** or open Ctrl+K Find and search for `env`, `sandbox`, `production`, `prod`, or `live`. Switching keeps any typed draft and forwards `--env production` (or `--env sandbox` when overriding a shell `STRADDLE_ENVIRONMENT=production`) to tasks started from Home. Workspace headers always show explicit `SANDBOX` or `PRODUCTION` text labels alongside color so the active environment stays visible under `NO_COLOR` and narrow terminals.
+
+Production mode is read-only and fail-closed:
+
+- Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
+- Blocked in Production: `quickstart`, `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
+
+Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
 
 ## Configure an agent
 
@@ -204,6 +227,8 @@ The plugin connects your agent to the following services.
 | Docs MCP | `straddle-docs` | Public documentation |
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
+
+With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** in the readiness summary. If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
 
 Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 
