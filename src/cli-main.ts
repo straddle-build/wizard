@@ -23,10 +23,10 @@ import type { CompanionDisclosureRequest } from './companion-view.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
-import { investigationOptions, runInvestigation } from './investigate.ts';
+import { investigationOnlyOptions, runInvestigation } from './investigate.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
-import { ASK_SKILL, PROGRAMS, REVIEW_SKILL, type ProgramName } from './programs.ts';
+import { ASK_SKILL, PRODUCTION_WARNING_COPY, PROGRAMS, REVIEW_SKILL, resolveEnvironment, type ProgramName, type WizardEnvironment } from './programs.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
 import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
@@ -89,12 +89,14 @@ ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git di
 Options
   --preview           Open Wizard Home, with numbered menus if the full-screen workspace isn't available
   --plain             Use numbered Home and prompts without the full-screen workspace
+  --env <name>        Session environment: sandbox (default) or production (live account, read-only; never saved)
   --dir <path>        Repo to work in (default: current directory)
   --client <name>     ${CLIENT_NAMES.join(', ')} (MCP also accepts ${MCP_ONLY_CLIENT_NAMES.join(', ')})
                       Ask and payment review support Claude Code and Codex only.
   --mode <mode>       auto (Launch agent) or manual (Use existing session). Omit --client in manual mode for any other agent.
   --base <ref>        Git base for payment review (required for ${prefix} review; skill defaults to HEAD^)
   --ci                Run ${prefix} review non-interactively without prompts
+  --no-input          Run non-interactively without interactive prompts
   --fix               Remediate selected Critical/High audit findings, then run payment review. With closed piped input, select all.
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
@@ -122,7 +124,8 @@ function readArgs() {
     const parsed = parseArgs({
       allowPositionals: true,
       options: {
-        ...investigationOptions,
+        ...investigationOnlyOptions,
+        env: { type: 'string' },
         preview: { type: 'boolean' },
         plain: { type: 'boolean' },
         dir: { type: 'string' },
@@ -130,6 +133,7 @@ function readArgs() {
         mode: { type: 'string' },
         base: { type: 'string' },
         ci: { type: 'boolean' },
+        'no-input': { type: 'boolean' },
         fix: { type: 'boolean' },
         bundle: { type: 'string' },
         exclude: { type: 'string', multiple: true },
@@ -141,14 +145,14 @@ function readArgs() {
       },
     });
     if (parsed.positionals[0] !== 'investigate') {
-      const unsupported = Object.keys(parsed.values).find(key => Object.hasOwn(investigationOptions, key));
+      const unsupported = Object.keys(parsed.values).find(key => Object.hasOwn(investigationOnlyOptions, key));
       if (unsupported) throw new Error(`--${unsupported} is only supported with ${prefix} investigate.`);
     }
     return parsed;
   } catch (error) {
     const rawArgs = process.argv.slice(2);
-    const valueFlags: Record<string, true> = { '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
-    for (const option of Object.keys(investigationOptions)) valueFlags[`--${option}`] = true;
+    const valueFlags: Record<string, true> = { '--env': true, '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
+    for (const option of Object.keys(investigationOnlyOptions)) valueFlags[`--${option}`] = true;
     let firstCommand: string | undefined;
     for (let i = 0; i < rawArgs.length; i++) {
       const arg = rawArgs[i]!;
@@ -293,7 +297,7 @@ if (positionals[0] === 'playbook') {
 }
 
 if (positionals[0] === 'investigate') {
-  const unsupported = Object.keys(values).find(key => key !== 'plain' && !Object.hasOwn(investigationOptions, key));
+  const unsupported = Object.keys(values).find(key => key !== 'plain' && key !== 'env' && !Object.hasOwn(investigationOnlyOptions, key));
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} investigate\`. Approve the preview interactively.`);
   const io = new Prompter(process.stdin, process.stdout, values.plain);
   const screen: Screen | undefined = !io.isInteractive || !process.stdin.setRawMode ? undefined
@@ -315,8 +319,10 @@ const skillIndex = positionals[1] === 'run' ? 2 : 1;
 const askArgs = positionals[0] === 'ask' ? positionals.slice(1)
   : positionals[0] === 'skill' && positionals[skillIndex] === ASK_SKILL ? positionals.slice(skillIndex + 1) : undefined;
 if (askArgs) {
-  const unsupported = Object.keys(values).find(key => !['client', 'bundle', 'plain', 'yes'].includes(key));
+  const unsupported = Object.keys(values).find(key => !['client', 'bundle', 'plain', 'yes', 'env', 'no-input'].includes(key));
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} ask\`.`);
+  const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
+  if (!envChoice.ok) fail(envChoice.message, 2);
   if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
   const flag = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
   let question = askArgs.join(' ').trim();
@@ -428,7 +434,7 @@ const repo = resolve(values.dir ?? process.cwd());
 const bundlePath = values.bundle || env.STRADDLE_WIZARD_BUNDLE || undefined;
 const exclude = exclusions(values.exclude);
 const lines = new Prompter(process.stdin, values.json ? process.stderr : process.stdout, values.plain || values.json);
-const bare = !positionals.length && Object.keys(values).every(key => key === 'plain' || key === 'preview');
+const bare = !positionals.length && Object.keys(values).every(key => key === 'plain' || key === 'preview' || key === 'env');
 const openHome = bare && (values.plain ? new Prompter(process.stdin, process.stdout) : lines).display !== 'lines';
 if (!openHome && (!existsSync(repo) || !statSync(repo).isDirectory())) failOrReviewJson(`${repo} is not a directory.`);
 function clientOption(): ClientName | undefined {
@@ -537,7 +543,37 @@ async function configure(kind: 'install' | 'remove'): Promise<number> {
   return configurePlugin(pluginState === 'installed' || pluginState === 'disabled' ? 'update' : 'install', state, prepared.bundle);
 }
 
-async function configureMcp(action: 'add' | 'remove'): Promise<number> {
+async function confirmProductionSwitch(taskLabel: string): Promise<'sandbox' | 'cancel' | 'blocked'> {
+  const io = workspace ?? lines;
+  const interactive = Boolean(workspace || io.isInteractive) && !values.yes && !values['no-input'] && !values.ci;
+  if (!interactive) {
+    say(`${taskLabel} is blocked in Production. ${PRODUCTION_WARNING_COPY}`);
+    say(`Re-run with \`--env sandbox\` to run ${taskLabel} in Sandbox.`);
+    return 'blocked';
+  }
+  io.say(PRODUCTION_WARNING_COPY);
+  const switched = await io.choose(
+    `${taskLabel} is only available in Sandbox. Switch to Sandbox for this session?`,
+    [
+      { label: 'Switch to Sandbox and continue', value: true },
+      { label: 'Cancel', value: false },
+    ],
+    0,
+  );
+  workspace?.release();
+  if (!switched) {
+    say("Cancelled. I didn't change anything.");
+    return 'cancel';
+  }
+  return 'sandbox';
+}
+
+async function configureMcp(action: 'add' | 'remove', environment: WizardEnvironment): Promise<number> {
+  if (environment === 'production') {
+    const decision = await confirmProductionSwitch(`MCP ${action}`);
+    if (decision === 'blocked') return 1;
+    if (decision === 'cancel') return 130;
+  }
   const client = pickMcpClient();
   const local = findBundle({ override: bundlePath, env });
   const state = await inspectMcpClient(client, env, local.ok ? local.bundle : null);
@@ -596,7 +632,7 @@ async function update(): Promise<number> {
   return code;
 }
 
-async function status(): Promise<number> {
+async function status(environment: WizardEnvironment): Promise<number> {
   const loaded = loadReceipt(repo);
   const mergedReceipt = loaded.kind === 'found'
     ? { ...loaded.receipt, exclude: receiptExcludes(loaded, exclude) }
@@ -657,8 +693,8 @@ async function status(): Promise<number> {
     say(sanitize(`  ${c.label.padEnd(24)}${version}${c.version ? `, ${pluginInfo}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`));
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
-  say(`  Straddle key   ${config.savedLogin ? 'Saved Straddle CLI login (not verified)' : `STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey ? 'is a live key. Use a Sandbox key' : 'is set') : 'is not set'}`}`);
-  say(`  Environment    ${config.environment}`);
+  say(`  Straddle key   ${config.savedLogin ? 'Saved Straddle CLI login (not verified)' : `STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey && environment === 'sandbox' ? 'is a live key. Use a Sandbox key' : 'is set') : 'is not set'}`}`);
+  say(`  Environment    ${environment === 'production' ? `PRODUCTION · live account, read-only (${config.environment})` : config.environment}`);
   if (config.errors.length) say(`  Configuration error for Straddle requests: ${config.errors.join('; ')}`);
   say(`  Saved run      ${run === null ? 'none' : 'error' in run ? run.error : `${run.program} program, ${run.state}: ${run.reason}`}`);
   if (run && 'progress' in run) say(`  Progress       ${run.progress}`);
@@ -685,7 +721,7 @@ async function skillList(): Promise<number> {
   return 0;
 }
 
-async function runSkill(target: string, commandArgs: readonly string[]): Promise<number> {
+async function runSkill(target: string, commandArgs: readonly string[], environment: WizardEnvironment): Promise<number> {
   // Validate options before resolving or downloading a bundle.
   clientOption();
   modeOption();
@@ -694,13 +730,20 @@ async function runSkill(target: string, commandArgs: readonly string[]): Promise
   const resolved = resolveBundleSkill(prepared.bundle, target);
   if (!resolved.ok) fail(formatSkillError(resolved, prepared.bundle, env), 2);
   if (resolved.skill === REVIEW_SKILL) return review(values.base ?? 'HEAD^', prepared.bundle);
-  return journey((opts) => start(`skill:${resolved.skill}`, opts), { resolvedBundle: prepared.bundle, commandArgs });
+  return journey((opts) => start(`skill:${resolved.skill}`, opts), environment, { resolvedBundle: prepared.bundle, commandArgs });
 }
 
-async function runAudit(area?: string): Promise<number> {
+async function runAudit(area: string | undefined, environment: WizardEnvironment): Promise<number> {
   // Validate options before resolving or downloading a bundle.
   clientOption();
   modeOption();
+  let activeEnvironment = environment;
+  if (activeEnvironment === 'production' && values.fix) {
+    const decision = await confirmProductionSwitch('Audit remediation (--fix)');
+    if (decision === 'blocked') return 1;
+    if (decision === 'cancel') return 130;
+    activeEnvironment = 'sandbox';
+  }
   const prepared = await preparedBundle();
   if (!prepared.ok) return prepared.exitCode;
   const resolved = resolveAuditTarget(prepared.bundle, area);
@@ -712,18 +755,18 @@ async function runAudit(area?: string): Promise<number> {
   if (values.base !== undefined) fail('`--base` is only supported with payment review.');
   if (values.fix && resolved.program !== 'audit') fail('`--fix` is only supported with the full `straddle-audit` workflow.');
   const commandArgs = area === undefined ? ['audit'] : ['audit', area];
-  return journey((opts) => start(resolved.program, opts), { resolvedBundle: prepared.bundle, commandArgs, fix: Boolean(values.fix) });
+  return journey((opts) => start(resolved.program, opts), activeEnvironment, { resolvedBundle: prepared.bundle, commandArgs, fix: Boolean(values.fix) });
 }
 
-async function runAdd(capability?: string): Promise<number> {
+async function runAdd(capability: string | undefined, environment: WizardEnvironment): Promise<number> {
   clientOption();
   modeOption();
   if (capability !== undefined) {
     const resolved = resolveAddCapability(capability);
     if (!resolved.ok) fail(formatAddCapabilityError(resolved, env), 2);
-    return journey((opts) => start('add', opts), { commandArgs: ['add', resolved.capability], addCapability: resolved.capability });
+    return journey((opts) => start('add', opts), environment, { commandArgs: ['add', resolved.capability], addCapability: resolved.capability });
   }
-  return journey((opts) => start('add', opts), { commandArgs: ['add'] });
+  return journey((opts) => start('add', opts), environment, { commandArgs: ['add'] });
 }
 
 async function runUpgradeJson(): Promise<number> {
@@ -732,10 +775,14 @@ async function runUpgradeJson(): Promise<number> {
   return 0;
 }
 
-async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>): Promise<number> {
+async function journey(
+  run: (opts: JourneyOptions) => Promise<number>,
+  environment: WizardEnvironment,
+  extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>,
+): Promise<number> {
   // Options first, so a bad --client or --mode fails before the splash.
   // The end-of-session log question needs someone at a terminal, and never interrupts --json.
-  const opts: JourneyOptions = {
+  const rawOpts = {
     repo,
     explicitDir: values.dir !== undefined,
     env,
@@ -746,9 +793,12 @@ async function journey(run: (opts: JourneyOptions) => Promise<number>, extra?: P
     mode: modeOption(),
     exclude,
     yes: Boolean(values.yes),
+    noInput: Boolean(values['no-input']),
+    environment,
     offerLog: !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
+  const opts: JourneyOptions = rawOpts;
   process.on('SIGINT', () => handleInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
@@ -979,21 +1029,30 @@ async function main(): Promise<number> {
     fail(`\`--json\` is only supported with ${commands.map(name => `\`${prefix} ${name}\``).join(', ')}.`);
   }
   if (isDoctor) {
-    rejectUnsupportedOptions(`${prefix} doctor`, ['json', 'plain']);
-    return runDoctorCommand({ env, json: Boolean(values.json) });
+    rejectUnsupportedOptions(`${prefix} doctor`, ['json', 'plain', 'env', 'no-input']);
+    const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
+    if (!envChoice.ok) fail(envChoice.message, 2);
+    const doctorEnv = values.env !== undefined ? { ...env, STRADDLE_ENVIRONMENT: envChoice.environment } : env;
+    const doctorOpts = { env: doctorEnv, json: Boolean(values.json), environment: envChoice.environment };
+    return runDoctorCommand(doctorOpts);
   }
   if (isMcpTutorial) {
     rejectUnsupportedOptions(`${prefix} mcp tutorial`, ['json', 'plain']);
     return runMcpTutorial({ env, json: Boolean(values.json) });
   }
-  if (isStatus) rejectUnsupportedOptions(`${prefix} status`, ['dir', 'exclude', 'bundle', 'json', 'plain']);
-  if (isSummary) rejectUnsupportedOptions(`${prefix} summary`, ['dir', 'exclude', 'json', 'plain']);
-  if (isSkillList) rejectUnsupportedOptions(`${prefix} skill list`, ['bundle', 'yes', 'json', 'plain']);
-  if (isReview) rejectUnsupportedOptions(`${prefix} review`, ['dir', 'exclude', 'bundle', 'client', 'mode', 'plain', 'yes', 'base', 'ci', 'json'], failOrReviewJson);
+  if (isStatus) rejectUnsupportedOptions(`${prefix} status`, ['dir', 'exclude', 'bundle', 'json', 'plain', 'env', 'no-input']);
+  if (isSummary) rejectUnsupportedOptions(`${prefix} summary`, ['dir', 'exclude', 'json', 'plain', 'env', 'no-input']);
+  if (isSkillList) rejectUnsupportedOptions(`${prefix} skill list`, ['bundle', 'yes', 'json', 'plain', 'env']);
+  if (isReview) rejectUnsupportedOptions(`${prefix} review`, ['dir', 'exclude', 'bundle', 'client', 'mode', 'plain', 'yes', 'base', 'ci', 'json', 'env', 'no-input'], failOrReviewJson);
   if (isUpgrade && values.json) {
-    rejectUnsupportedOptions(`${prefix} upgrade --json`, ['dir', 'exclude', 'bundle', 'json', 'plain']);
+    rejectUnsupportedOptions(`${prefix} upgrade --json`, ['dir', 'exclude', 'bundle', 'json', 'plain', 'env', 'no-input']);
+    const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
+    if (!envChoice.ok) fail(envChoice.message, 2);
     return runUpgradeJson();
   }
+  const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
+  if (!envChoice.ok) return failOrReviewJson(envChoice.message, 2);
+  const environment = envChoice.environment;
   if (!values.json && !values.ci && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
     const display = lines.display;
     if (openHome || display === 'tui' || (values.preview && (!command || command === 'integration') && display === 'numbered')) {
@@ -1013,27 +1072,27 @@ async function main(): Promise<number> {
       workspace.project(repo);
     }
   }
-  if (command === undefined) return journey((opts) => start('integration', opts));
-  if (command === 'audit') return runAudit(sub);
-  if (command === 'add') return runAdd(sub);
-  if (isUpgrade) return journey(upgrade, { commandArgs: ['upgrade'] });
-  if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts));
-  if (command === 'resume' && sub === undefined) return journey(resume);
+  if (command === undefined) return journey((opts) => start('integration', opts), environment);
+  if (command === 'audit') return runAudit(sub, environment);
+  if (command === 'add') return runAdd(sub, environment);
+  if (isUpgrade) return journey(upgrade, environment, { commandArgs: ['upgrade'] });
+  if (Object.hasOwn(PROGRAMS, command) && sub === undefined) return journey((opts) => start(command as ProgramName, opts), environment);
+  if (command === 'resume' && sub === undefined) return journey(resume, environment);
   if (command === 'review' && sub === undefined) return review();
   if (command === 'update' && sub === undefined) return update();
   if ((command === 'install' || command === 'remove') && sub === undefined) return configure(command);
-  if (command === 'status' && sub === undefined) return status();
+  if (command === 'status' && sub === undefined) return status(environment);
   if (command === 'log' && sub === undefined) return log();
   if (command === 'summary' && sub === undefined) return summary();
-  if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub);
+  if (command === 'mcp' && (sub === 'add' || sub === 'remove')) return configureMcp(sub, environment);
   if (command === 'skill') {
     if (sub === undefined) fail(`Name a skill: ${prefix} skill <name>, or run \`${prefix} skill list\`.`);
     if (sub === 'list') return skillList();
     if (sub === 'run') {
       if (!name) fail(`Name the skill: ${prefix} skill <name> (or ${prefix} skill run <name>). See \`${prefix} skill list\`.`);
-      return runSkill(name, ['skill', 'run', name]);
+      return runSkill(name, ['skill', 'run', name], environment);
     }
-    return runSkill(sub, ['skill', sub]);
+    return runSkill(sub, ['skill', sub], environment);
   }
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${usage(env)}`);
 }
