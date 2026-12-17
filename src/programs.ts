@@ -6,6 +6,8 @@ export const MIGRATION_PLAN = 'straddle-migration-plan.md';
 export const MIGRATION_REPORT = 'straddle-migration-report.md';
 export const REVIEW_SKILL = 'straddle-payment-review';
 export const ASK_SKILL = 'straddle-ask';
+// Quickstart runs on its own in a separate example folder: no program, no receipt and no contract file.
+export const QUICKSTART_SKILL = 'straddle-quickstart';
 export const AUDIT_REPORT = 'straddle-audit-report.md';
 export const UPGRADE_REPORT = 'straddle-upgrade-report.md';
 export const ADD_PLAN = 'straddle-add-plan.md';
@@ -76,6 +78,7 @@ const ROUTES = {
   'straddle-migrate': { title: 'Migrate', advanceOn: ['migrated'], requiresAnyOf: [], editGate: [MIGRATION_PLAN], sendsStraddleRequests: false, record: { file: MIGRATION_REPORT, finished: 'migrated' }, report: MIGRATION_REPORT },
   'straddle-go-live': { title: 'Go Live', advanceOn: ['ready'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false, record: { file: 'straddle-go-live-report.md', finished: 'ready' }, report: 'straddle-go-live-report.md' },
   'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: false, report: AUDIT_REPORT },
+  'straddle-quickstart': { title: 'Quickstart', advanceOn: ['ready'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: true },
 } as const satisfies Record<string, SkillRoute>;
 
 // Strict slug for published plugin skill directory names: never path separators, dots, whitespace, flags, or prototype keys.

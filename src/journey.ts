@@ -23,7 +23,7 @@ import {
 import {
   BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, claudeCommandHook, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
-  listAntigravityConversations, listOpenCodeSessions, manualHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
+  agentCommand, listAntigravityConversations, listOpenCodeSessions, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type McpConfigPlan, type PickerDetection,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
@@ -44,7 +44,7 @@ import { modelMatches, planModel, sandboxConflict, sandboxEnv, type SandboxSessi
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, table } from './tui.ts';
-import type { Prompter } from './ui.ts';
+import type { Option, Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
 import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
@@ -303,7 +303,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
-async function prepareSandbox(opts: JourneyOptions, skills: readonly SkillName[], announce: boolean): Promise<JourneyOptions | number> {
+export async function prepareSandbox(opts: JourneyOptions, skills: readonly SkillName[], announce: boolean): Promise<JourneyOptions | number> {
   const { io, env } = opts;
   const requests = skills.some(skill => skillRoute(skill).sendsStraddleRequests);
   const config = straddleConfiguration(env, requests ? opts.repo : undefined);
@@ -516,7 +516,7 @@ function trySavePreference(env: NodeJS.ProcessEnv, io: Prompter, client: ClientN
   }
 }
 
-async function chooseHandoff(receipt: Receipt, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
+async function chooseHandoff(receipt: Pick<Receipt, 'program' | 'client' | 'mode'>, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
   const fix = !!opts.fix && receipt.program === 'audit' && opts.mode !== 'manual';
   const interactive = Boolean(opts.workspace || opts.io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
   let choice: AgentChoice | null = null;
@@ -1335,6 +1335,106 @@ async function launchSession(session: SessionRun, opts: JourneyOptions, bundle: 
       : antigravity ? findAntigravityConversation(env, resume, antigravity) : sessionId;
   }
   return exit;
+}
+
+// ---------- One-shot ----------
+// A task that runs once in a folder of its own, such as Quickstart: no receipt, no hooks, no transcript and no Companion.
+// The files the skill writes in that folder are its only record.
+
+export interface OneShotAgent { readonly client: ClientName | null; readonly mode: Mode }
+export type OneShotResult =
+  | { readonly kind: 'exited'; readonly code: number | null }
+  | { readonly kind: 'failed'; readonly error: string }
+  | { readonly kind: 'handed-off'; readonly done: boolean };
+
+export function agentRunning(): boolean {
+  return active.clientRunning;
+}
+
+// Picks the agent and checks that it can start, so a task stops before it creates anything when the agent can't run.
+export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill: SkillName): Promise<OneShotAgent | number> {
+  const { io } = opts;
+  const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
+  const slot: Pick<Receipt, 'program' | 'client' | 'mode'> = {
+    program: `skill:${skill}`, client: null, mode: opts.mode === 'manual' && !opts.client ? 'manual' : null,
+  };
+  const stopped = await chooseHandoff(slot, opts, bundle, inspect);
+  if (stopped) return stopped.kind === 'blocked' ? 1 : 130;
+  if (!slot.client || slot.mode === 'manual') return { client: slot.client, mode: 'manual' };
+  const name = slot.client;
+  const existing = { label: 'Use an existing session instead', value: 'switch' as const };
+  const stop = { label: 'Stop', value: 'stop' as const };
+  const next = async (options: Option<'switch' | 'stop'>[]) => {
+    const picked = await io.choose('Next', options, 0);
+    io.say();
+    return picked === 'switch' ? { client: null, mode: 'manual' } as const : picked === null ? 130 : 1;
+  };
+  let repaired = false;
+  for (; ;) {
+    const client = await inspect(name);
+    if (!client.version) {
+      io.say(`${client.label} isn't installed or isn't on your PATH.`);
+      return next([existing, stop]);
+    }
+    if (name === 'cursor' && client.loggedIn === null) {
+      io.say(`I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` first.`);
+      return next([existing, stop]);
+    }
+    if (client.loggedIn === false) {
+      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
+      const picked = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, existing, stop], 0);
+      io.say();
+      if (picked === 'recheck') { inspect.invalidate(name); continue; }
+      return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
+    }
+    if (PLUGIN_LOAD_MODE[name] === 'session' || client.plugin.verified) return { client: name, mode: 'auto' };
+    if (repaired) {
+      io.say(`The Straddle plugin in ${client.label} still differs from the Wizard's skills.`);
+      return next([existing, stop]);
+    }
+    const pluginState: string = client.plugin.state;
+    const installed = pluginState === 'installed' || pluginState === 'disabled';
+    const plan = installed ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
+    io.say(installed ? `The Straddle plugin in ${client.label} is disabled or differs from the Wizard's skills.` : `The Straddle plugin isn't installed in ${client.label}.`);
+    printPlan((line) => io.say(line), plan);
+    if (plan.kind !== 'commands') return next([existing, stop]);
+    const picked = await io.choose('How should I get the plugin?', [{ label: 'Install it with these commands', value: 'apply' as const }, existing, stop], 0);
+    io.say();
+    if (picked !== 'apply') return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
+    opts.workspace?.release();
+    if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return 1;
+    io.say();
+    inspect.invalidate(name);
+    repaired = true;
+  }
+}
+
+// Auto starts the agent in `dir` with the developer's own settings; Manual shows the message to paste there.
+export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bundle: Bundle, dir: string, prompt: string): Promise<OneShotResult> {
+  const { io, env } = opts;
+  const cli = bundledCli();
+  if (agent.mode === 'manual' || !agent.client) {
+    const { steps } = oneShotHandoff({
+      client: agent.client, dir, prompt, cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, env,
+      sandbox: opts.sandbox?.kind === 'saved' || opts.sandbox?.kind === 'connected',
+    });
+    io.say(io.bold(agent.client ? `Use ${CLIENT_LABEL[agent.client]} yourself` : 'Use your coding agent'));
+    steps.slice(0, 2).forEach((step, i) => io.say(`  ${i + 1}. ${step}`));
+    for (const line of prompt.split('\n')) io.say(`       ${line}`);
+    steps.slice(2).forEach((step, i) => io.say(`  ${i + 3}. ${step}`));
+    io.say();
+    const done = await io.choose('When your agent finishes', [{ label: "I'm done", value: true }, { label: 'Keep for later', value: false }], 0, false);
+    io.say();
+    return { kind: 'handed-off', done: done === true };
+  }
+  const label = CLIENT_LABEL[agent.client];
+  io.say(`${label} opens in ${dir}. To stop, exit ${label} (${EXIT_HINT[agent.client]}).`);
+  io.say();
+  const sessionId = agent.client === 'pi' || agent.client === 'omp' ? randomUUID() : null;
+  const command = agentCommand({ client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env }, prompt);
+  opts.workspace?.release();
+  const exit = await runInteractive(command, dir, sessionEnv(env, cli, process.platform));
+  return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code };
 }
 
 // `Setup, Plan and Integrate`.

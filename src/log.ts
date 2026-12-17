@@ -252,6 +252,13 @@ export function redact(raw: string, opts: { prose?: boolean } = {}): string {
   return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS), opts.prose === true)), AFTER_NAMED);
 }
 
+const CREDENTIAL_OR_PAYMENT_ID = /\b(?:(?:sk|pk|rk|whsec|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
+
+// Text a developer typed that must not leave the Wizard: a credential, a payment ID, or anything redaction would change.
+export function looksPrivate(text: string): boolean {
+  return CREDENTIAL_OR_PAYMENT_ID.test(text) || redact(text, { prose: true }) !== text;
+}
+
 // Long outputs and inputs stop at 2000 characters, always after redaction, so a clip never splits a secret past its rule.
 const CLIP = 2000;
 const clip = (s: string) => (s.length > CLIP ? `${s.slice(0, CLIP)}\n… ${s.length - CLIP} more characters` : s);

@@ -31,7 +31,7 @@ Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to co
 
 Press Down or Enter with an empty question to browse tasks:
 
-- **Build an integration** starts a new integration, migration, or adoption. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
+- **Build an integration** starts with **Try a Quickstart example**, then a new integration, migration, or adoption. `straddle-wizard quickstart` builds a separate example app from your idea. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
 - **Manage an integration** resumes saved work, adds a capability, or starts an audit, upgrade, or payment review.
 - **Investigate payments** opens seven offline guides and one live read. Each guide describes the evidence you need and runs no account requests. **Check a payment (live read)** reads your account once after you approve a preview. See [Check a payment with a live read](#check-a-payment-with-a-live-read).
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
@@ -53,6 +53,55 @@ The workspace needs Node.js 24 or later, the optional `tui` package, and an inte
 Use `straddle-wizard --plain` for numbered Home. In an interactive terminal, Wizard also uses numbered Home on Node.js 22, in a small window, or without `tui`. Enter a question or a menu number. Choose `0` to exit.
 
 With redirected input or output, in CI, or with `TERM=dumb`, `straddle-wizard` skips Home and starts the integration prompts. Pipe one answer per line. Flags such as `--dir` or `--client` also start the integration directly.
+
+## Try a Quickstart example
+
+Run `straddle-wizard quickstart` to see a Straddle payment work before you change your own app. Describe your idea in one line, for example "a tutoring marketplace that pays tutors". Your agent builds a small app that calls Straddle Sandbox, starts it, and tells you what to click. The example previews every Sandbox write and asks before sending it. It isn't production-ready.
+
+Quickstart is separate from an integration:
+
+| | Quickstart | Integration |
+| --- | --- | --- |
+| What it builds | A new example app from your idea | Straddle in your existing app |
+| Where it writes | Only the folder or branch you choose | Your project, after you approve its plan |
+| What it leaves behind | `straddle-quickstart.md` in the example folder | Plans, reports, and a saved run in your project |
+| Command | `straddle-wizard quickstart` | `straddle-wizard integration` |
+
+The example doesn't count as an integration plan, approval, or test. To add Straddle to your app, run `straddle-wizard integration` in your project.
+
+Wizard checks your skills, your agent, and your Sandbox credentials before it creates anything. If you cancel before **Start Quickstart**, nothing is created. Leave keys, payment IDs, and personal details out of your idea. Wizard asks again if it finds one.
+
+### Choose where Quickstart writes
+
+Quickstart starts from the folder you run it in and offers these choices:
+
+| Where you run it | Choices (the first is the default) |
+| --- | --- |
+| An empty folder outside Git | **Use this folder**, **Create a new folder** |
+| A Git repository with at least one commit | **Create a new folder**, **Create a new branch**, **Choose another folder** |
+| Any other folder, or a repository with no commits yet | **Create a new folder**, **Choose another folder** |
+
+A new folder goes next to your project, named after your idea, such as `straddle-quickstart-tutoring-marketplace`. If that name is taken, Wizard adds `-2`, `-3`, and so on.
+
+**Create a new branch** creates the branch `straddle-quickstart/<idea>` with its own copy of your project in a folder next to it. The example goes in that copy's `straddle-quickstart` folder, so no file of your project is overwritten. Your current checkout, your uncommitted changes, your plans, and your Wizard files stay as they are. Git hooks don't run when Wizard creates the branch.
+
+**Choose another folder** takes a path to a new or empty folder. Wizard refuses a folder that has files, a link, a folder inside or around your project, a missing parent folder, and your home, temporary, or root folder.
+
+Wizard shows exactly where Quickstart will write before it starts. Choose **Change where it writes** to pick again.
+
+### Keep or discard the example
+
+In Auto mode, your agent opens in the example folder. With `--mode manual`, Wizard shows `cd <folder>` and the message to paste into a new session started there. Choose **I'm done** when your agent finishes, or **Keep for later** to stop here and keep everything.
+
+Wizard then offers **Keep the example**, the default, or **Discard the example**. Discarding shows exactly what will be deleted and asks again. Your Sandbox workspace, customers, paykeys, and transactions stay in Straddle.
+
+- With **Use this folder**, Wizard deletes what's inside the folder and keeps the folder.
+- With **Create a new folder**, Wizard deletes that folder.
+- With **Create a new branch**, Wizard deletes the example, the branch's folder, and the branch.
+
+Wizard keeps everything when the folder was moved or replaced, when the branch has new commits, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example.
+
+`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--mode`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
 
 ## Configure sandbox requests
 

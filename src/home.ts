@@ -15,7 +15,7 @@ import {
 import { wizardCmd, wizardCommandTokens } from './command.ts';
 import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
-import { redact } from './log.ts';
+import { looksPrivate } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
 import { ASK_SKILL, isSkillId } from './programs.ts';
 import { loadReceipt } from './receipt.ts';
@@ -36,13 +36,17 @@ interface HomeOptions {
 }
 
 const groups = [
-  { value: 'build', label: 'Build an integration', hint: 'Start from scratch or migrate' },
+  { value: 'build', label: 'Build an integration', hint: 'Try an example, start from scratch or migrate' },
   { value: 'manage', label: 'Manage an integration', hint: 'Resume, add a feature, audit or upgrade' },
   { value: 'investigate', label: 'Investigate payments', hint: 'Find a playbook by the question it answers' },
   { value: 'tools', label: 'Developer tools', hint: 'Agents, skills, MCP, SDKs and diagnostics' },
 ];
 const build = (prefix: string) => [
-  { value: 'integration', label: 'Start a new integration', hint: `${prefix} integration · Full journey from setup to go-live` },
+  {
+    value: 'quickstart', label: 'Try a Quickstart example',
+    hint: `${prefix} quickstart · Builds a small Sandbox app from your idea in a new folder or branch. Your project stays as it is.`,
+  },
+  { value: 'integration', label: 'Start a new integration', hint: `${prefix} integration · Adds Straddle to this project: plan, build, test and go-live` },
   { value: 'migrate', label: 'Migrate from another provider' },
   { value: 'adopt', label: 'Adopt an existing Straddle integration' },
   { value: 'setup', label: 'Check project setup' },
@@ -82,12 +86,10 @@ const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
 };
 type Catalog = ReturnType<typeof buildAgentContext>;
 const warning = 'Remove the credential or payment ID before asking.';
-const sensitive = /\b(?:(?:sk|pk|rk|whsec|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
-const privateText = (text: string) => sensitive.test(text) || redact(text, { prose: true }) !== text;
 const matches = (catalog: Catalog, query: string) => isWhichQuery(query) ? findActions(query, catalog).matches : [];
 
 function suggest(catalog: Catalog, draft: string) {
-  if (privateText(draft)) return { warning };
+  if (looksPrivate(draft)) return { warning };
   const shortcuts = matches(catalog, draft).slice(0, 2).map(match => match.title).join(' · ');
   return { shortcuts };
 }
@@ -219,7 +221,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
   let client: AskClientName | undefined;
   let history = '';
   while (question) {
-    if (privateText(question)) {
+    if (looksPrivate(question)) {
       question = await input(show, warning, ['Nothing was sent. Enter a new question without private details.']) ?? '';
       continue;
     }
@@ -321,7 +323,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
   for (; ;) {
     if (!query) query = await input(show, 'Find an action', ['Describe a task, for example, add webhooks.']) ?? '';
     if (!query) return { draft };
-    if (privateText(query)) return { draft: query, id: 'ask' };
+    if (looksPrivate(query)) return { draft: query, id: 'ask' };
     const webhook = /\bwebhooks?\b/i.test(query);
     const results = matches(catalog, query);
     const items = results.filter(m => m.id !== 'ask').map(m => ({
@@ -585,7 +587,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     if (scoped && !(project ??= await selectProject(show, cwd))) continue;
     // Leave saved preferences to the child so it can check readiness and honor manual handoffs.
     const needsOverride = sessionOnly || launcher !== inheritedLauncher;
-    if (needsOverride && saved && scoped && command.flags.includes('--client')) {
+    if (needsOverride && saved && (scoped || id === 'quickstart') && command.flags.includes('--client')) {
       if (id === 'review' && !supportsTask(saved, 'review')) {
         if (!readiness) await detection;
         const resolved = resolveAgent({ task: 'review', launcher: null, saved, readiness });

@@ -233,7 +233,7 @@ test('a project task does not start elsewhere after the selected directory disap
   const cwd = directory(t);
   await interactive(cwd, ['--plain'], [
     [/0 Exit:/, '7'], [/7/, '\r'], [/Inspect this project\?[\s\S]*Choose \[1\]/, '\r'],
-    [/Switch or clear project[\s\S]*0 Exit:/, () => { rmdirSync(cwd); return '2'; }], [/2/, '\r'], [/Choose \[1\]/, '\r'],
+    [/Switch or clear project[\s\S]*0 Exit:/, () => { rmdirSync(cwd); return '2'; }], [/2/, '\r'], [/Choose \[1\]/, '2'], [/2/, '\r'],
     [/Could not start Wizard: \S+ is not a directory\.[\s\S]*0 Exit:/, '\x1b'],
   ]);
 });
@@ -246,7 +246,7 @@ test('starting an integration at a monorepo root asks which workspace app to use
     'apps/web/package.json': '{"dependencies":{"next":"15.0.0"}}',
   });
   const output = await interactive(cwd, ['--plain'], [
-    [/0 Exit:/, '2'], [/2/, '\r'], [/Choose \[1\]/, '\r'], [/Inspect this project\?[\s\S]*Choose \[1\]/, '\r'],
+    [/0 Exit:/, '2'], [/2/, '\r'], [/Choose \[1\]/, '2'], [/2/, '\r'], [/Inspect this project\?[\s\S]*Choose \[1\]/, '\r'],
     [/Which workspace app should I work in\?[\s\S]*Cancel[\s\S]*Choose/, '\x1b'],
     [/Switch or clear project[\s\S]*0 Exit:/, '\x1b'],
   ]);
@@ -259,7 +259,7 @@ test('selecting a project runs integration and returns to the selected project a
   const project = directory(t);
   writeFileSync(join(project, 'package.json'), '{"dependencies":{"next":"15.0.0"}}');
   const output = await interactive(cwd, ['--plain'], [
-    [/0 Exit:/, '2'], [/2/, '\r'], [/Choose \[1\]/, '\r'],
+    [/0 Exit:/, '2'], [/2/, '\r'], [/Choose \[1\]/, '2'], [/2/, '\r'],
     [/Choose \[1\]/, '2'], [/2/, '\r'], [/Current directory:[\s\S]*> /, project], [new RegExp(`${basename(project)}$`), '\r'],
     [/Choose \[1\]/, '\r'], [/1\) Continue[\s\S]*Choose/, '\x1b'],
     [/Switch or clear project[\s\S]*0 Exit:/, '\x1b'],
@@ -415,6 +415,19 @@ test('Build and Manage dispatch direct commands only after approving the directo
     assert.match(screens.at(-2)!, /Inspect this project\?[\s\S]*review the plan before any code changes/);
     assert.ok(screens.at(-2)!.includes(cwd));
   }
+});
+
+test('Quickstart is the first Build task and runs from Home without inspecting a project', async t => {
+  const cwd = directory(t);
+  const { commands, projects, screens } = await visit(cwd, ['Build', view => {
+    assert.equal(view.items?.[0]?.label, 'Try a Quickstart example');
+    assert.equal(view.items?.[1]?.label, 'Start a new integration');
+    return 'Try a Quickstart';
+  }, 'Exit']);
+  assert.deepEqual(commands, [['quickstart']]);
+  assert.deepEqual(projects, [undefined]);
+  assert.match(screens[1]!, /quickstart · Builds a small Sandbox app from your idea in a new folder or branch[\s\S]*integration · Adds Straddle to this project/);
+  assert.doesNotMatch(screens.join('\n'), /Inspect this project\?/);
 });
 
 test('declining project inspection starts no project command', async t => {
