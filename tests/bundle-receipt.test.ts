@@ -204,6 +204,7 @@ test('a receipt whose run id, program, client, session skill or session id is no
     ['session client', { sessions: [{ client: 'bash', sessionId: null, skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['choices', { context: { ...good.context, choices: { products: 'x', integrationType: 'direct', sdk: 'Go', notificationPath: 'FIFO endpoint' } } }],
     ['notificationSource', { context: { ...good.context, notificationSource: 'guessed' } }],
+    ['sdkSource', { context: { ...good.context, sdkSource: 'guessed' } }],
     ['unknown existing integration goal', { context: { ...good.context, existingGoal: 'unknown' } }],
     ['Straddle usage traversal', { context: { ...good.context, straddleUsage: { capabilities: [], notifications: [], directApi: false, files: ['../.env'] } } }],
     ['control character in SDK version', { context: { ...good.context, straddleSdk: { package: 'straddle', version: '\x071', manifest: 'Gemfile' } } }],
@@ -225,11 +226,18 @@ test('loadReceipt preserves current notifications and drops only ambiguous legac
     capabilities: [], notifications: ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling'], directApi: false, files: [],
   };
   receipt.context.notificationSource = 'default';
+  receipt.context.sdkSource = 'detected';
   saveReceipt(receipt);
   const current = loadReceipt(repo);
   assert.equal(current.kind, 'found');
   assert.deepEqual(current.receipt.context.straddleUsage?.notifications, ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling']);
   assert.equal(current.receipt.context.notificationSource, 'default');
+  assert.equal(current.receipt.context.sdkSource, 'detected');
+  receipt.context.sdkSource = 'developer';
+  saveReceipt(receipt);
+  const explicit = loadReceipt(repo);
+  assert.equal(explicit.kind, 'found');
+  assert.equal(explicit.receipt.context.sdkSource, 'developer');
   function loadWith(notifications: unknown[]) {
     const straddleUsage = { ...receipt.context.straddleUsage, notifications };
     writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({

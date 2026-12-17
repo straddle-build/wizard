@@ -389,6 +389,45 @@ test('summary keeps recommended defaults and Wizard defaults out of confirmed de
   assert.match(result.summary.markdown, /### Recommendations and assumptions\n\n- Notification path: webhook endpoint \(straddle-integration-plan\.md \(assumption \(default\)\)\)/);
 });
 
+test('summary places auto-detected receipt SDK in recommendations with Wizard detected and keeps explicit or legacy SDK confirmed', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.providers = [];
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  receipt.context.sdkSource = 'detected';
+  receipt.context.notificationSource = 'default';
+  saveReceipt(receipt);
+
+  const detected = buildPrSummary(repo);
+  assert.equal(detected.ok, true);
+  assert.deepEqual(
+    detected.summary.scope.decisions.map((d) => [d.label, d.value]),
+    [['Products', 'charges'], ['Integration type', 'direct']],
+  );
+  assert.deepEqual(detected.summary.scope.recommendations, [
+    { label: 'SDK', value: 'TypeScript', source: 'Wizard detected' },
+    { label: 'Notification path', value: 'webhook endpoint', source: 'Wizard default' },
+  ]);
+  assert.match(detected.summary.markdown, /- SDK: TypeScript \(Wizard detected\)/);
+
+  receipt.context.sdkSource = 'developer';
+  saveReceipt(receipt);
+  const explicit = buildPrSummary(repo);
+  assert.equal(explicit.ok, true);
+  assert.deepEqual(
+    explicit.summary.scope.decisions.map((d) => [d.label, d.value, d.source]),
+    [['Products', 'charges', 'saved run'], ['Integration type', 'direct', 'saved run'], ['SDK', 'TypeScript', 'saved run']],
+  );
+  assert.equal(explicit.summary.scope.recommendations.some((d) => d.label === 'SDK'), false);
+
+  delete receipt.context.sdkSource;
+  saveReceipt(receipt);
+  const legacy = buildPrSummary(repo);
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.summary.scope.decisions.some((d) => d.label === 'SDK' && d.value === 'TypeScript'), true);
+  assert.equal(legacy.summary.scope.recommendations.some((d) => d.label === 'SDK'), false);
+});
+
 test('summary captures all plan decision rows (confirmed, recommendations, open), never re-promotes reopened rows from receipts, and vetoes legacy adopted plans', () => {
   const repo = nextRepo();
   const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });

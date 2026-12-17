@@ -33,14 +33,14 @@ import { deliveryContext, deliveryLines, persistDelivery, repoDelivery, resolveD
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
-import { agentPicker, names, setupCatalog, type AgentChoice } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, names, setupCatalog, type AgentChoice, type DetectedSdk } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
 import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, nextStep, planApprovalFromText, planApprovalStatus, progress, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
-import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
 import { modelMatches, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -164,6 +164,7 @@ function choicesText(receipt: Receipt): string {
   const decided = CHOICE_KEYS.filter((k) => plan[k]);
   const values = CHOICE_KEYS.map((k) => {
     if (plan[k]) return plan[k]!;
+    if (k === 'sdk' && receipt.context.sdkSource === 'detected' && c.sdk !== 'not decided') return `${c.sdk} (detected)`;
     if (k === 'notificationPath' && delivery.value) {
       return delivery.source === 'default' ? `${delivery.value} (default)` : delivery.value;
     }
@@ -173,7 +174,6 @@ function choicesText(receipt: Receipt): string {
 }
 
 const LANGUAGES = ['TypeScript', 'JavaScript', 'Python', 'Ruby', 'C#', 'Go', 'Other'] as const;
-const SDK_FOR_LANGUAGE: Record<string, Choices['sdk']> = { TypeScript: 'TypeScript', JavaScript: 'TypeScript', Python: 'Python', Ruby: 'Ruby', 'C#': 'C#', Go: 'Go' };
 
 // ---------- First screen ----------
 
@@ -417,14 +417,30 @@ function printPlainDelivery(io: Prompter, decision: DeliveryDecision, indent: bo
   if (indent) io.say();
 }
 
+function sdkDetectionText(sdk: DetectedSdk, context: Receipt['context']): string {
+  if (
+    context.language.source !== 'developer'
+    && context.straddleSdk
+    && detectSdkForContext({ language: { value: 'unknown', source: 'detected' }, straddleSdk: context.straddleSdk }) === sdk
+  ) {
+    return `${sdk} (detected from ${sanitizeOneLine(context.straddleSdk.package)})`;
+  }
+  return `${sdk} (detected from ${sanitizeOneLine(context.language.value)})`;
+}
+
 async function reviewPlainDelivery(
   io: Prompter,
   currentDelivery: () => DeliveryDecision,
   onPick: (picked: SavedDelivery) => void,
   opts: JourneyOptions,
   continueLabel: string,
+  detectedSdkText?: string,
 ): Promise<boolean> {
   for (; ;) {
+    if (detectedSdkText) {
+      if (opts.workspace) io.say(`SDK: ${detectedSdkText}`);
+      else row(io, 'SDK', detectedSdkText);
+    }
     printPlainDelivery(io, currentDelivery(), !opts.workspace);
     const next = await io.choose('Next', [
       { label: continueLabel, value: 'continue' as const },
@@ -443,11 +459,11 @@ async function reviewPlainDelivery(
 
 async function askChoices(
   io: Prompter,
-  language: string,
+  detectedSdk: Choices['sdk'] | undefined,
   opts: JourneyOptions,
   delivery: DeliveryDecision,
   selectedDelivery?: SavedDelivery | null,
-): Promise<{ choices: Choices; notificationSource: PersistedDeliverySource } | null> {
+): Promise<{ choices: Choices; notificationSource: PersistedDeliverySource; sdkSource: SdkSource } | null> {
   const ask = (field: keyof Choices) => () => io.askChoice(field, opts);
   const notDecided = { label: 'Not decided yet (your agent asks later)', value: 'not decided' as const };
   const cancel = { label: 'Cancel', value: null };
@@ -465,12 +481,17 @@ async function askChoices(
     notDecided, cancel,
   ], undefined, undefined, ask('integrationType'));
   if (!integrationType) return null;
-  const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({ label: s, value: s }));
-  const suggested = SDK_FOR_LANGUAGE[language];
-  const suggestedIndex = suggested ? sdkOptions.findIndex((o) => o.value === suggested) : -1;
-  const sdk = await io.choose(suggested ? `Which Straddle SDK? (suggested: ${suggested})` : 'Which Straddle SDK?',
-    [...sdkOptions, notDecided, cancel], suggestedIndex >= 0 ? suggestedIndex : undefined, undefined, ask('sdk'));
-  if (!sdk) return null;
+  let sdk: Choices['sdk'] | null;
+  let sdkSource: SdkSource;
+  if (detectedSdk && detectedSdk !== 'not decided') {
+    sdk = detectedSdk;
+    sdkSource = 'detected';
+  } else {
+    const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({ label: s, value: s }));
+    sdk = await io.choose('Which Straddle SDK?', [...sdkOptions, notDecided, cancel], undefined, undefined, ask('sdk'));
+    if (!sdk) return null;
+    sdkSource = 'developer';
+  }
   let selected: SavedDelivery | null = selectedDelivery?.source === 'developer'
     ? selectedDelivery
     : (delivery.source === 'developer' && delivery.value ? { value: delivery.value, source: 'developer' } : null);
@@ -482,7 +503,11 @@ async function askChoices(
   }
   const persisted = persistDelivery(selected);
   io.say();
-  return { choices: { products, integrationType, sdk, notificationPath: persisted.notificationPath }, notificationSource: persisted.notificationSource };
+  return {
+    choices: { products, integrationType, sdk, notificationPath: persisted.notificationPath },
+    notificationSource: persisted.notificationSource,
+    sdkSource,
+  };
 }
 
 function addCapabilityOptions(usage: StraddleUsage | null | undefined): Array<{ label: string; value: AddCapability; hint: string }> {
@@ -1325,11 +1350,16 @@ function contextForAgent(receipt: Receipt, env: NodeJS.ProcessEnv): string {
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
   const migrate = migrationContext(receipt);
   const existing = existingStraddleContext(receipt, env);
+  const detectedSdkChoice = Boolean(c && receipt.context.sdkSource === 'detected' && c.sdk !== 'not decided');
   const saved = c ? CHOICE_KEYS.filter((k) => {
     if (plan[k]) return false;
+    if (k === 'sdk') return !detectedSdkChoice;
     if (k === 'notificationPath') return delivery?.source === 'developer';
     return true;
   }).map((k) => `${PLAN_LABELS[k]} ${k === 'notificationPath' && delivery?.value ? delivery.value : c[k]}`) : [];
+  const sdkNote = c && !plan.sdk && detectedSdkChoice
+    ? `SDK: ${c.sdk}, auto-detected from the repository; the developer didn't choose it.`
+    : null;
   const deliveryNote = delivery ? deliveryContext(delivery) : null;
   const decided = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).filter((k) => plan[k] && (c || k === 'bankConnection')).map((k) => `${PLAN_LABELS[k]} ${plan[k]}`);
   return [
@@ -1337,6 +1367,7 @@ function contextForAgent(receipt: Receipt, env: NodeJS.ProcessEnv): string {
     ...existing ? [existing] : [],
     ...migrate ? [migrate] : [],
     ...saved.length ? [`Developer choices from the Straddle Wizard: ${saved.join('; ')}.`] : [],
+    ...sdkNote ? [sdkNote] : [],
     ...deliveryNote ? [deliveryNote] : [],
     ...decided.length ? [`Decided in ${INTEGRATION_PLAN}, which supersedes the Wizard's saved choices: ${decided.join('; ')}.`] : [],
   ].join(' ');
@@ -2921,6 +2952,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (!setup) return 130;
     receipt.context.choices = setup.choices;
     receipt.context.notificationSource = setup.notificationSource;
+    receipt.context.sdkSource = setup.sdkSource;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace!.sandbox };
@@ -2933,10 +2965,11 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   receipt.wizardPid = process.pid;
   // Choices the first run didn't finish are finished now, before any readiness check or agent session.
   if (asksChoices && !receipt.context.choices) {
-    const answered = await askChoices(io, receipt.context.language.value, opts, currentDelivery(), selectedDelivery);
+    const answered = await askChoices(io, detectSdkForContext(receipt.context), opts, currentDelivery(), selectedDelivery);
     if (!answered) return finish(receipt, 'aborted', 'you cancelled while choosing');
     receipt.context.choices = answered.choices;
     receipt.context.notificationSource = answered.notificationSource;
+    receipt.context.sdkSource = answered.sdkSource;
     saveReceipt(receipt);
   }
   const bundle = await journeyBundle(opts, receipt);
@@ -3231,16 +3264,23 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   for (; ;) {
     const usesConfigure = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && selectedProgram === 'integration');
     const showDeliveryReview = !hasExistingIntegration && programFor(selectedProgram).asksChoices && !usesConfigure;
+    const detectedSdk = showDeliveryReview ? detectSdkForContext(context) : undefined;
     if (opts.workspace) {
       opts.workspace.review(facts, context, formatProviderEvidence(facts));
       if (opts.workspace.section) {
         if (context.addCapability) io.say(formatAddCapabilityRow(context.addCapability, facts.straddleUsage));
         io.say(programFor(selectedProgram).purpose);
       }
-      if (showDeliveryReview) printPlainDelivery(io, currentDelivery(), false);
+      if (showDeliveryReview) {
+        if (detectedSdk) io.say(`SDK: ${sdkDetectionText(detectedSdk, context)}`);
+        printPlainDelivery(io, currentDelivery(), false);
+      }
     } else {
       printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
-      if (showDeliveryReview) printPlainDelivery(io, currentDelivery(), true);
+      if (showDeliveryReview) {
+        if (detectedSdk) row(io, 'SDK', sdkDetectionText(detectedSdk, context));
+        printPlainDelivery(io, currentDelivery(), true);
+      }
     }
     if (hasExistingIntegration) {
       const pick = await io.choose('What would you like to do?', [
@@ -3351,12 +3391,14 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         selectedProgram = 'integration';
         delete context.existingGoal;
         if (!usesConfigure) {
+          const detectedSdk = detectSdkForContext(context);
           const confirmed = await reviewPlainDelivery(
             io,
             currentDelivery,
             (picked) => { selectedDelivery = picked; },
             opts,
             'Continue',
+            detectedSdk ? sdkDetectionText(detectedSdk, context) : undefined,
           );
           if (!confirmed) { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
         }
@@ -3436,6 +3478,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     if (!setup) return 130;
     context.choices = setup.choices;
     context.notificationSource = setup.notificationSource;
+    context.sdkSource = setup.sdkSource;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
@@ -3480,10 +3523,11 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   };
 
   if (programFor(selectedProgram).asksChoices && !context.choices) {
-    const answered = await askChoices(io, context.language.value, opts, currentDelivery(), selectedDelivery);
+    const answered = await askChoices(io, detectSdkForContext(context), opts, currentDelivery(), selectedDelivery);
     if (!answered) return cancel('you cancelled while choosing');
     receipt.context.choices = answered.choices;
     receipt.context.notificationSource = answered.notificationSource;
+    receipt.context.sdkSource = answered.sdkSource;
     if (!deferReceipt) saveReceipt(receipt);
   }
   const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);

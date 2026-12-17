@@ -12,12 +12,12 @@ import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, ty
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
-import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
+import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
 import { stepRecord } from './progress.ts';
-import { loadReceipt, type Choices, type Receipt } from './receipt.ts';
+import { loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
@@ -429,6 +429,10 @@ export class Workspace extends Prompter {
     const savedModel = planChoice('integrationType', planLog.settled.integrationType);
     const savedProducts = planChoice('products', planLog.settled.products);
     const savedSdk = planChoice('sdk', planLog.settled.sdk);
+    const detectedSdk = detectSdkForContext(context);
+    const developerSdk = context.choices?.sdk && context.sdkSource !== 'detected' ? context.choices.sdk : undefined;
+    const initialSdk = savedSdk ?? developerSdk ?? detectedSdk;
+    const initialSdkSource: SdkSource = savedSdk || developerSdk ? 'developer' : 'detected';
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
     const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
@@ -436,17 +440,20 @@ export class Workspace extends Prompter {
       ?? (portableManual ? 'existing' as const : undefined)
       ?? launcher
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
-    const draft = new IntegrationDraft({
+    const initialAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = {
       ...context.choices,
       ...(savedProducts ? { products: savedProducts } : {}),
       ...(savedModel ? { integrationType: savedModel } : {}),
-      ...(savedSdk ? { sdk: savedSdk } : {}),
       notificationPath: initialDelivery.value ?? undefined,
       client: fixedClient,
       mode: opts.mode ?? saved?.mode ?? undefined,
-    }, {
+    };
+    if (initialSdk) initialAnswers.sdk = initialSdk;
+    else delete initialAnswers.sdk;
+    const draft = new IntegrationDraft(initialAnswers, {
       notificationSource: initialDelivery.source,
       detectedDeliveries: detectedDeliveries(context.straddleUsage),
+      sdkSource: initialSdkSource,
     });
     const resolveDraftDelivery = () => resolveDelivery({
       planRow: planLog.byKey.notificationPath,
@@ -500,7 +507,7 @@ export class Workspace extends Prompter {
         const clientPicker = field === 'client'
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
-        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
+        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, detectSdkForContext(context) ?? sdkForLanguage[language], access);
         let client = draft.answers.client;
         const deliveryConflictLines = field === 'notificationPath'
           ? deliveryLines(resolveDraftDelivery(), 'tui').filter((line) => line.startsWith('Conflict:') || line.startsWith('Warning:'))
@@ -564,7 +571,11 @@ export class Workspace extends Prompter {
               }
             }
           }
-        } else if (action.kind === 'correct') await correct?.();
+        } else if (action.kind === 'correct') {
+          await correct?.();
+          draft.setDetectedSdk(detectSdkForContext(context));
+          this.summary = draft.summary();
+        }
         continue;
       }
       const answers = draft.complete()!;
@@ -606,7 +617,12 @@ export class Workspace extends Prompter {
         ]
       });
       const action = await this.show(review);
-      if (action.kind === 'correct') { await correct?.(); continue; }
+      if (action.kind === 'correct') {
+        await correct?.();
+        draft.setDetectedSdk(detectSdkForContext(context));
+        this.summary = draft.summary();
+        continue;
+      }
       if (action.kind === 'jump') { draft.jump(fields[action.index]!); continue; }
       if (action.kind === 'sandbox') { changeConnection = true; continue; }
       if (action.kind === 'choose' && action.index === 2) return null;
@@ -663,7 +679,7 @@ export class Workspace extends Prompter {
         this.checked = result.state;
         const persisted = persistDelivery(developerDelivery);
         const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
-        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, bundle: result.bundle, env };
+        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, bundle: result.bundle, env };
       }
     }
   }

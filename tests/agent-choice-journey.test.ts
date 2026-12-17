@@ -9,7 +9,7 @@ import { Prompter } from '../src/ui.ts';
 import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
-const PLAN_CHOICES = ['1', '1', '3', ''];
+const PLAN_CHOICES = ['1', '1', '3'];
 
 function installCodexPlugin(home: string) {
   cpSync(bundleWithoutReview(), join(home, '.codex/plugins/cache/straddle/straddle', SKILLS_PLUGIN_VERSION), { recursive: true });

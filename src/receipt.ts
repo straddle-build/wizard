@@ -31,6 +31,8 @@ export type Choices = { [K in keyof typeof CHOICE_VALUES]: (typeof CHOICE_VALUES
 export const CHOICE_KEYS = Object.keys(CHOICE_VALUES) as (keyof Choices)[];
 export const DELIVERY_SOURCES = ['developer', 'default', 'detected', 'plan'] as const;
 export type DeliverySource = (typeof DELIVERY_SOURCES)[number];
+export const SDK_SOURCES = ['developer', 'detected'] as const;
+export type SdkSource = (typeof SDK_SOURCES)[number];
 export const EXISTING_INTEGRATION_GOALS = ['audit', 'adopt', 'add-capability', 'upgrade-sdk', 'go-live'] as const;
 export type ExistingIntegrationGoal = (typeof EXISTING_INTEGRATION_GOALS)[number];
 
@@ -74,7 +76,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
+  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -247,6 +249,8 @@ function receiptProblem(r: unknown): string | null {
   if (choices !== null && !Object.entries(CHOICE_VALUES).every(([key, values]) => (values as readonly unknown[]).includes(field(choices, key)))) return 'invalid choices';
   const notificationSource = field(context, 'notificationSource');
   if (notificationSource !== undefined && !(DELIVERY_SOURCES as readonly unknown[]).includes(notificationSource)) return 'invalid notification source';
+  const sdkSource = field(context, 'sdkSource');
+  if (sdkSource !== undefined && !(SDK_SOURCES as readonly unknown[]).includes(sdkSource)) return 'invalid SDK source';
   const providers = field(context, 'providers');
   if (providers !== undefined && !(Array.isArray(providers) && providers.every((p) => isProviderName(p)) && new Set(providers).size === providers.length)) return 'invalid providers';
   if (!validProviderDetails(field(context, 'providerDetails'), providers)) return 'invalid provider details';

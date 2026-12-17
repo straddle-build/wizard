@@ -362,7 +362,7 @@ for (const numbered of [false, true]) {
   });
 }
 
-test('plain integration asks three upfront choices plus Advanced payment updates, preserves SDK suggestion and requires a new number', { timeout: 30000 }, async t => {
+test('plain integration skips auto-detected SDK, asks two upfront choices plus Advanced payment updates, and requires a new number', { timeout: 30000 }, async t => {
   const { repo, env, agent, questions } = fixture(t);
   agent();
   writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
@@ -371,6 +371,7 @@ test('plain integration asks three upfront choices plus Advanced payment updates
   const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
   const ready = await see('Choose [1]:');
   assert.doesNotMatch(ready, /\? Ask/);
+  assert.match(ready, /SDK\s+TypeScript \(detected from TypeScript\)/);
   assert.match(ready, /Advanced: payment updates/);
   line('4');
   const advBefore = await see('Choose [1]:');
@@ -386,9 +387,8 @@ test('plain integration asks three upfront choices plus Advanced payment updates
   const readyAfter = await see('Choose [1]:');
   assert.match(readyAfter, /FIFO endpoint \(Advanced, your choice\)/);
   line('1');
-  for (const [field, label] of ['Pay by Bank charges', 'Direct:', 'TypeScript'].entries()) {
-    const prompt = field === 2 ? 'Choose [1]:' : 'Choose:';
-    const before = await see(prompt);
+  for (const label of ['Pay by Bank charges', 'Direct:']) {
+    const before = await see('Choose:');
     assert.ok(before.includes(label), before);
     assert.match(before, /\? Ask about these options/);
     line('?');
@@ -396,18 +396,18 @@ test('plain integration asks three upfront choices plus Advanced payment updates
     line('What are the differences?');
     assert.match(await see('Ask a follow-up'), /An ordered batch/);
     line('');
-    const after = await see(prompt);
+    const after = await see('Choose:');
     assert.ok(after.includes(label));
-    if (field === 2) assert.match(after, /suggested: TypeScript/);
     line('2');
   }
   await see('Choose');
   input.write('\x1b');
   assert.equal(await done, 130);
   const receipt = readReceipt(repo);
-  assert.deepEqual(receipt.context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
+  assert.deepEqual(receipt.context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'TypeScript', notificationPath: 'FIFO endpoint' });
+  assert.equal(receipt.context.sdkSource, 'detected');
   assert.equal(receipt.context.notificationSource, 'developer');
-  assert.equal(questions().length, 4);
+  assert.equal(questions().length, 3);
   assert.match(questions()[0]!, /FIFO endpoint/);
   assert.doesNotMatch(questions().join('\n'), privateData);
 });
@@ -613,6 +613,7 @@ for (const numbered of [false, true]) {
     assert.equal(await done, 130);
     const receipt = readReceipt(ui.repo);
     assert.deepEqual(receipt.context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'webhook endpoint' });
+    assert.equal(receipt.context.sdkSource, 'developer');
     assert.equal(receipt.context.notificationSource, 'default');
     assert.equal(ui.questions().length, 1);
     assert.match(ui.questions()[0]!, /\nProducts: Charges, Payouts only, Charges and payouts, Decide with my agent\nWhich one sends money\?$/);

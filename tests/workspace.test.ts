@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
-import { IntegrationDraft } from '../src/integration-draft.ts';
+import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
@@ -200,6 +200,246 @@ test('Workspace.configure resolves mixed endpoints beside a plan recommendation 
   assert.ok(detectedResult);
   assert.equal(detectedResult.choices.notificationPath, 'webhook endpoint');
   assert.equal(detectedResult.notificationSource, 'default');
+});
+
+test('detectSdkForContext resolves declared Straddle SDKs, maps supported languages, and follows developer language overrides', () => {
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: '@straddlecom/straddle', version: '^1.0.0', manifest: 'package.json' },
+  }), 'TypeScript');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'github.com/straddle-build/straddle-go/v2', version: 'v2.0.0', manifest: 'go.mod' },
+  }), 'Go');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'straddle-go', version: '', manifest: 'go.mod' },
+  }), 'Go');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'Straddle', version: '1.0.0', manifest: 'App.csproj' },
+  }), 'C#');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'straddle', version: '1.0.0', manifest: 'Gemfile' },
+  }), 'Ruby');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'straddle', version: '1.0.0', manifest: 'app.gemspec' },
+  }), 'Ruby');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'straddle', version: '1.0.0', manifest: 'pyproject.toml' },
+  }), 'Python');
+  assert.equal(detectSdkForContext({
+    language: { value: 'unknown', source: 'detected' },
+    straddleSdk: { package: 'straddle', version: '1.0.0', manifest: 'requirements.txt' },
+  }), 'Python');
+
+  assert.equal(detectSdkForContext({ language: { value: 'TypeScript', source: 'detected' } }), 'TypeScript');
+  assert.equal(detectSdkForContext({ language: { value: 'JavaScript', source: 'detected' } }), 'TypeScript');
+  assert.equal(detectSdkForContext({ language: { value: 'Python', source: 'detected' } }), 'Python');
+  assert.equal(detectSdkForContext({ language: { value: 'Ruby', source: 'detected' } }), 'Ruby');
+  assert.equal(detectSdkForContext({ language: { value: 'C#', source: 'detected' } }), 'C#');
+  assert.equal(detectSdkForContext({ language: { value: 'Go', source: 'detected' } }), 'Go');
+  for (const unsupported of ['Java', 'PHP', 'Rust', 'Other', 'unknown']) {
+    assert.equal(detectSdkForContext({ language: { value: unsupported, source: 'detected' } }), undefined, unsupported);
+  }
+
+  assert.equal(detectSdkForContext({
+    language: { value: 'Python', source: 'developer' },
+    straddleSdk: { package: '@straddlecom/straddle', version: '^1.0.0', manifest: 'package.json' },
+  }), 'Python');
+  assert.equal(detectSdkForContext({
+    language: { value: 'Other', source: 'developer' },
+    straddleSdk: { package: '@straddlecom/straddle', version: '^1.0.0', manifest: 'package.json' },
+  }), undefined);
+});
+
+test('IntegrationDraft tracks detected SDK provenance, updates on language change, and preserves explicit developer SDK choices', () => {
+  const draft = new IntegrationDraft({
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+    client: 'existing', mode: 'manual',
+  }, { sdkSource: 'detected', notificationSource: 'default' });
+  assert.equal(draft.active, 'review');
+  assert.equal(draft.summary()[2]!.tag, 'TypeScript (detected)');
+
+  draft.setDetectedSdk('Python');
+  assert.equal(draft.answers.sdk, 'Python');
+  assert.equal(draft.sdkSource, 'detected');
+  assert.equal(draft.summary()[2]!.tag, 'Python (detected)');
+  assert.equal(draft.active, 'review');
+
+  draft.setDetectedSdk(undefined);
+  assert.equal(draft.answers.sdk, undefined);
+  assert.equal(draft.summary()[2]!.tag, 'Choose');
+  assert.equal(draft.active, 'sdk');
+
+  draft.choose('sdk', 2);
+  assert.equal(draft.answers.sdk, 'Ruby');
+  assert.equal(draft.sdkSource, 'developer');
+  assert.equal(draft.summary()[2]!.tag, 'Ruby');
+  assert.equal(draft.active, 'review');
+
+  draft.setDetectedSdk('Python');
+  assert.equal(draft.answers.sdk, 'Ruby');
+  assert.equal(draft.sdkSource, 'developer');
+  draft.setDetectedSdk(undefined);
+  assert.equal(draft.answers.sdk, 'Ruby');
+  assert.equal(draft.active, 'review');
+});
+
+test('Workspace.configure skips auto-detected SDK, asks when unsupported, updates on language corrections, and keeps explicit SDK overrides', async () => {
+  const scripted = (handlers: Array<(page: Page) => Action>) => {
+    let cursor = 0;
+    const pages: Page[] = [];
+    const workspace = new Workspace({
+      show(page, send) {
+        pages.push(structuredClone(page));
+        if (page.kind === 'busy') return;
+        const handler = handlers[cursor++];
+        assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
+        queueMicrotask(() => send(handler(page)));
+      },
+      release() { },
+    });
+    return { workspace, pages };
+  };
+  const skipSandbox = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
+  const env: NodeJS.ProcessEnv = { HOME: tempDir('ws-sdk-home'), PATH: '/usr/bin:/bin' };
+
+  // Auto-detected TypeScript repo skips field 2 (SDK) and returns sdkSource: 'detected'.
+  const tsRepo = nextRepo();
+  const tsContext = newReceipt({ repo: tsRepo, program: 'integration', pid: process.pid }).context;
+  tsContext.language = { value: 'TypeScript', source: 'detected' };
+  const tsRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 0);
+      assert.equal(page.summary?.[2]?.tag, 'TypeScript (detected)');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 1);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 4);
+      return { kind: 'choose', index: page.items.findIndex((item) => item.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[2]?.tag, 'TypeScript (detected)');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  tsRun.workspace.project(tsRepo);
+  const tsResult = await tsRun.workspace.configure(tsContext, {
+    repo: tsRepo, env, io: tsRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {});
+  assert.ok(tsResult);
+  assert.equal(tsResult.choices.sdk, 'TypeScript');
+  assert.equal(tsResult.sdkSource, 'detected');
+  assert.equal(tsRun.pages.some((page) => page.kind === 'edit' && page.field === 2), false);
+
+  // Unsupported language (Rust) asks field 2 (SDK) and records sdkSource: 'developer'.
+  const rustRepo = nextRepo();
+  const rustContext = newReceipt({ repo: rustRepo, program: 'integration', pid: process.pid }).context;
+  rustContext.language = { value: 'Rust', source: 'detected' };
+  const rustRun = scripted([
+    skipSandbox,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 2);
+      assert.equal(page.summary?.[2]?.tag, 'Choose');
+      return { kind: 'choose', index: 4 };
+    },
+    (page) => {
+      assert.equal(page.field, 4);
+      return { kind: 'choose', index: page.items.findIndex((item) => item.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[2]?.tag, 'Go');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  rustRun.workspace.project(rustRepo);
+  const rustResult = await rustRun.workspace.configure(rustContext, {
+    repo: rustRepo, env, io: rustRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {});
+  assert.ok(rustResult);
+  assert.equal(rustResult.choices.sdk, 'Go');
+  assert.equal(rustResult.sdkSource, 'developer');
+
+  // Correcting Language TypeScript -> Python updates auto-detected SDK; correcting to Other clears it so Wizard asks;
+  // picking an explicit SDK then protects it from further Language corrections.
+  const corrRepo = nextRepo();
+  const corrContext = newReceipt({ repo: corrRepo, program: 'integration', pid: process.pid }).context;
+  corrContext.language = { value: 'TypeScript', source: 'detected' };
+  const corrections: Array<() => void> = [
+    () => { corrContext.language = { value: 'Python', source: 'developer' }; },
+    () => { corrContext.language = { value: 'Other', source: 'developer' }; },
+    () => { corrContext.language = { value: 'Go', source: 'developer' }; },
+  ];
+  let correctionStep = 0;
+  const corrRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.field, 0);
+      assert.equal(page.summary?.[2]?.tag, 'TypeScript (detected)');
+      return { kind: 'correct' };
+    },
+    (page) => {
+      assert.equal(page.field, 0);
+      assert.equal(page.summary?.[2]?.tag, 'Python (detected)');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      return { kind: 'choose', index: page.items.findIndex((item) => item.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[2]?.tag, 'Python (detected)');
+      return { kind: 'correct' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 2);
+      assert.equal(page.summary?.[2]?.tag, 'Choose');
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[2]?.tag, 'Ruby');
+      return { kind: 'correct' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[2]?.tag, 'Ruby');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  corrRun.workspace.project(corrRepo);
+  const corrResult = await corrRun.workspace.configure(corrContext, {
+    repo: corrRepo, env, io: corrRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {}, undefined, async () => { corrections[correctionStep++]?.(); });
+  assert.ok(corrResult);
+  assert.equal(corrResult.choices.sdk, 'Ruby');
+  assert.equal(corrResult.sdkSource, 'developer');
 });
 
 test('the workspace result uses the current launch command to continue a saved run', async t => {

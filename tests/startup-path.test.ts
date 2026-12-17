@@ -294,7 +294,7 @@ test('Wizard ignores repo node_modules/.bin shims on inspection and launch while
   const r = await runWizard(['setup', '--client', 'claude'], {
     cwd: repo,
     claude,
-    input: ['1', '1', '3', '', '1', '1', '1'],
+    input: ['1', '1', '3', '1', '1', '1'],
     env: {
       STRADDLE_API_KEY: 'sk_test_value_in_test_env',
       STRADDLE_ENVIRONMENT: 'sandbox',

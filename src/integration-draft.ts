@@ -1,6 +1,7 @@
 import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerDetection } from './clients.ts';
 import { WEBHOOK_GUIDE, type Delivery } from './delivery.ts';
-import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode } from './receipt.ts';
+import type { StraddleSdk } from './discovery.ts';
+import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode, type Receipt, type SdkSource } from './receipt.ts';
 import { modelMatches, type Access } from './sandbox.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
@@ -25,9 +26,58 @@ export const names: Readonly<Record<Answers[Field], string>> = {
 };
 
 export interface Item { label: string; hint?: string; detail?: string; help?: string; tag?: string }
+export type DetectedSdk = Exclude<Choices['sdk'], 'not decided'>;
+export const SDK_FOR_LANGUAGE: Readonly<Record<string, DetectedSdk>> = {
+  TypeScript: 'TypeScript',
+  JavaScript: 'TypeScript',
+  Python: 'Python',
+  Ruby: 'Ruby',
+  'C#': 'C#',
+  Go: 'Go',
+};
+
+function sdkFromDeclared(sdk: StraddleSdk | null | undefined): DetectedSdk | undefined {
+  if (!sdk) return undefined;
+  const pkg = sdk.package.trim();
+  const pkgLower = pkg.toLowerCase();
+  const manifest = sdk.manifest.replaceAll('\\', '/').toLowerCase();
+  const base = manifest.slice(manifest.lastIndexOf('/') + 1);
+  if (pkgLower === '@straddlecom/straddle') return 'TypeScript';
+  if (/(?:^|\/)straddle-go(?:\/|$)/.test(pkgLower)) return 'Go';
+  if (pkg === 'Straddle' || (pkgLower === 'straddle' && base.endsWith('.csproj'))) return 'C#';
+  if (pkgLower === 'straddle') {
+    if (base === 'gemfile' || base === 'gemfile.lock' || base.endsWith('.gemspec')) return 'Ruby';
+    if (
+      base === 'pyproject.toml'
+      || base === 'pipfile'
+      || base === 'setup.py'
+      || base === 'setup.cfg'
+      || base === 'poetry.lock'
+      || base === 'uv.lock'
+      || /^requirements(?:[-._a-z0-9]*)?\.txt$/.test(base)
+    ) {
+      return 'Python';
+    }
+  }
+  return undefined;
+}
+
+export function detectSdkForContext(
+  context: Pick<Receipt['context'], 'language' | 'straddleSdk'>,
+): DetectedSdk | undefined {
+  if (context.language.source !== 'developer') {
+    const declared = sdkFromDeclared(context.straddleSdk);
+    if (declared) return declared;
+  }
+  return Object.hasOwn(SDK_FOR_LANGUAGE, context.language.value)
+    ? SDK_FOR_LANGUAGE[context.language.value]
+    : undefined;
+}
+
 export interface DraftOptions {
   notificationSource?: DeliverySource;
   detectedDeliveries?: readonly Delivery[];
+  sdkSource?: SdkSource;
 }
 
 const statusLabel = { ready: 'Can start here', 'needs-setup': 'Needs setup', 'not-found': 'Not found' };
@@ -79,6 +129,7 @@ export class IntegrationDraft {
   readonly answers: { -readonly [K in keyof Answers]?: Answers[K] };
   readonly highlights: Partial<Record<Field, number>> = {};
   notificationSource: DeliverySource;
+  sdkSource: SdkSource;
   private readonly detectedDeliveries: ReadonlySet<Delivery>;
   active: Field | 'review';
   origin?: Field | 'review';
@@ -87,6 +138,7 @@ export class IntegrationDraft {
   constructor(answers: Partial<Answers>, options?: DraftOptions) {
     this.answers = answers;
     this.notificationSource = options?.notificationSource ?? (answers.notificationPath ? 'developer' : 'default');
+    this.sdkSource = options?.sdkSource ?? (answers.sdk ? 'developer' : 'detected');
     this.detectedDeliveries = new Set(options?.detectedDeliveries ?? []);
     this.active = this.next();
   }
@@ -108,6 +160,23 @@ export class IntegrationDraft {
       if (this.active === 'integrationType' && !this.back()) this.active = this.next();
     }
     if (this.active === 'review') this.active = this.next();
+  }
+
+  setDetectedSdk(sdk: Choices['sdk'] | undefined) {
+    if (this.sdkSource === 'developer' && this.answers.sdk) return;
+    if (this.answers.sdk === sdk && this.sdkSource === 'detected') return;
+    if (sdk) {
+      this.answers.sdk = sdk;
+      this.sdkSource = 'detected';
+      delete this.highlights.sdk;
+      if (this.origin === 'sdk') this.origin = undefined;
+      if (this.active === 'sdk' && !this.back()) this.active = this.next();
+    } else {
+      delete this.answers.sdk;
+      this.sdkSource = 'detected';
+      delete this.highlights.sdk;
+      if (this.active === 'review') this.active = this.next();
+    }
   }
 
   jump(to: Field) {
@@ -141,6 +210,7 @@ export class IntegrationDraft {
     if (!answer) return;
     if (key === 'integrationType') this.detectedDirect = false;
     if (key === 'notificationPath') this.notificationSource = 'developer';
+    if (key === 'sdk') this.sdkSource = 'developer';
     if (key === 'mode' && answer === 'auto' && this.answers.client === 'existing') {
       delete this.answers.client;
       delete this.highlights.client;
@@ -153,6 +223,14 @@ export class IntegrationDraft {
   summary() {
     return fields.map((key) => {
       const value = this.answers[key];
+      if (key === 'sdk') {
+        const sdk = value as Answers['sdk'] | undefined;
+        const tag = !sdk ? 'Choose'
+          : sdk === 'not decided' ? 'Open'
+            : this.sdkSource === 'detected' ? `${names[sdk]} (detected)`
+              : names[sdk];
+        return { label: labels[key], tag };
+      }
       if (key === 'notificationPath') {
         const delivery = value as Answers['notificationPath'] | undefined;
         const tag = !delivery ? 'Choose'

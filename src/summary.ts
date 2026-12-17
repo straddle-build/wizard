@@ -345,6 +345,13 @@ function extractDecisions(
       migrationPath,
     });
     for (const key of CHOICE_KEYS) {
+      if (key === 'sdk') {
+        const raw = receipt.context.choices.sdk;
+        if (raw === 'not decided') continue;
+        if (receipt.context.sdkSource === 'detected') addRecommended(displayLabel(key), raw, 'Wizard detected');
+        else addConfirmed(displayLabel(key), raw, 'saved run');
+        continue;
+      }
       if (key === 'notificationPath') {
         const raw = receipt.context.choices.notificationPath;
         if (raw === 'not decided') continue;
