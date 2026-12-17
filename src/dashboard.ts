@@ -10,10 +10,17 @@ export type DashboardEnvironment = 'sandbox' | 'production' | 'selected';
 export type DashboardPaymentKind = 'charge' | 'payout';
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_RESOURCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const CREDENTIAL_PREFIX = /^(?:sk|pk|rk|whsec|paykey|bearer)_/i;
 const NUMERIC_PII = /^(?:\d{8,}|\d{3}-\d{2}-\d{4}|\d{3}-\d{3}-\d{4})$/;
 const STATIC_DASHBOARD_PATHS = new Set(['/api-keys', '/webhooks', '/payments']);
+
+export function safeDashboardPaymentId(value: string | null | undefined): string | null {
+  if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return null;
+  const trimmed = value.trim();
+  return CANONICAL_UUID.test(trimmed) ? trimmed : null;
+}
 
 export function safeDashboardResourceId(value: string | null | undefined): string | null {
   if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return null;
@@ -28,7 +35,7 @@ export function dashboardPaymentDestination(
   kind?: DashboardPaymentKind,
   id?: string | null,
 ): { readonly url: string; readonly direct: boolean } {
-  const safeId = safeDashboardResourceId(id);
+  const safeId = safeDashboardPaymentId(id);
   if (safeId && kind === 'charge') return { url: `${DASHBOARD_ORIGIN}/charges/${safeId}`, direct: true };
   if (safeId && kind === 'payout') return { url: `${DASHBOARD_ORIGIN}/payouts/${safeId}`, direct: true };
   return { url: DASHBOARD_PAYMENTS_URL, direct: false };
@@ -120,7 +127,7 @@ export function isAllowedDashboardUrl(url: string): boolean {
   const match = /^\/(charges|payouts)\/([^/]+)$/.exec(parsed.pathname);
   if (!match) return false;
   const rawId = match[2]!;
-  return safeDashboardResourceId(rawId) === rawId;
+  return safeDashboardPaymentId(rawId) === rawId;
 }
 
 export function openDashboardUrl(

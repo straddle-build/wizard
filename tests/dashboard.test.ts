@@ -17,6 +17,7 @@ import {
   dashboardWebhooksGuidance,
   isAllowedDashboardUrl,
   openDashboardUrl,
+  safeDashboardPaymentId,
   safeDashboardResourceId,
 } from '../src/dashboard.ts';
 
@@ -93,21 +94,65 @@ test('safeDashboardResourceId rejects secrets, PII, traversal, injection, sentin
   }
 });
 
-test('dashboardPaymentDestination returns direct charge/payout links for safe IDs and falls back to /payments otherwise', () => {
-  assert.deepEqual(dashboardPaymentDestination('charge', 'chg_abc'), {
-    url: 'https://dashboard.straddle.com/charges/chg_abc',
+test('safeDashboardPaymentId accepts only canonical UUIDs and rejects names, tokens, and synthetic non-UUID IDs', () => {
+  const chargeUuid = '550e8400-e29b-41d4-a716-446655440000';
+  const payoutUuid = '6BA7B810-9DAD-11D1-80B4-00C04FD430C8';
+  assert.equal(safeDashboardPaymentId(chargeUuid), chargeUuid);
+  assert.equal(safeDashboardPaymentId(`  ${payoutUuid}  `), payoutUuid);
+
+  const rejected = [
+    null,
+    undefined,
+    '',
+    '   ',
+    'Alice-Smith',
+    'John_Doe',
+    'eyJhbGciOiJIUzI1NiJ9',
+    'ghp_1234567890abcdef',
+    'chg_abc',
+    'payout_abc',
+    'none',
+    'sk_test_123',
+    'whsec_abc',
+    'paykey_123',
+    'user@example.com',
+    '12345678',
+    '123-45-6789',
+    '../api-keys',
+    `${chargeUuid}\n`,
+    `${chargeUuid}?a=b`,
+    `${chargeUuid}#x`,
+    '550e8400e29b41d4a716446655440000',
+    '550e8400-e29b-41d4-a716-44665544000g',
+  ];
+  for (const input of rejected) {
+    assert.equal(safeDashboardPaymentId(input), null, `expected null for ${JSON.stringify(input)}`);
+  }
+});
+
+test('dashboardPaymentDestination returns direct charge/payout links only for canonical UUIDs and falls back to /payments otherwise', () => {
+  const chargeUuid = '550e8400-e29b-41d4-a716-446655440000';
+  const payoutUuid = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
+  assert.deepEqual(dashboardPaymentDestination('charge', chargeUuid), {
+    url: `https://dashboard.straddle.com/charges/${chargeUuid}`,
     direct: true,
   });
-  assert.deepEqual(dashboardPaymentDestination('payout', '  payout_99  '), {
-    url: 'https://dashboard.straddle.com/payouts/payout_99',
+  assert.deepEqual(dashboardPaymentDestination('payout', `  ${payoutUuid}  `), {
+    url: `https://dashboard.straddle.com/payouts/${payoutUuid}`,
     direct: true,
   });
 
   const fallbacks: Array<[Parameters<typeof dashboardPaymentDestination>[0], Parameters<typeof dashboardPaymentDestination>[1]]> = [
-    [undefined, 'chg_abc'],
+    [undefined, chargeUuid],
     ['charge', undefined],
     ['charge', null],
     ['charge', 'none'],
+    ['charge', 'Alice-Smith'],
+    ['payout', 'John_Doe'],
+    ['charge', 'eyJhbGciOiJIUzI1NiJ9'],
+    ['payout', 'ghp_1234567890abcdef'],
+    ['charge', 'chg_abc'],
+    ['payout', 'payout_abc'],
     ['charge', 'sk_test_123'],
     ['payout', 'whsec_abc'],
     ['charge', 'paykey_123'],
@@ -115,8 +160,8 @@ test('dashboardPaymentDestination returns direct charge/payout links for safe ID
     ['charge', '12345678'],
     ['charge', '123-45-6789'],
     ['charge', '../api-keys'],
-    ['charge', 'chg_1?a=b'],
-    ['charge', 'chg_1#x'],
+    ['charge', `${chargeUuid}?a=b`],
+    ['charge', `${chargeUuid}#x`],
     ['charge', 'chg%2F1'],
   ];
   for (const [kind, id] of fallbacks) {
@@ -183,8 +228,9 @@ test('dashboardApiKeysGuidance, dashboardWebhooksGuidance, and dashboardPaymentG
   assert.ok(replay.startsWith(DASHBOARD_WEBHOOKS_URL));
   assert.match(replay, /replay/i);
 
-  const directPayment = dashboardPaymentGuidance({ environment: 'sandbox', kind: 'charge', id: 'chg_1', accountId: 'acc_1' });
-  assert.equal(directPayment.url, 'https://dashboard.straddle.com/charges/chg_1');
+  const chargeUuid = '550e8400-e29b-41d4-a716-446655440000';
+  const directPayment = dashboardPaymentGuidance({ environment: 'sandbox', kind: 'charge', id: chargeUuid, accountId: 'acc_1' });
+  assert.equal(directPayment.url, `https://dashboard.straddle.com/charges/${chargeUuid}`);
   assert.equal(directPayment.direct, true);
   assert.ok(directPayment.line.includes(directPayment.url));
   assert.ok(directPayment.line.includes(directPayment.note));
@@ -223,7 +269,7 @@ test('dashboardHandoffGuidance enforces CLI/MCP first, verified links, selection
     dashboardWebhooksGuidance('sandbox', 'signing-secret'),
     dashboardWebhooksGuidance('sandbox', 'polling'),
     dashboardWebhooksGuidance('sandbox', 'replay'),
-    dashboardPaymentGuidance({ environment: 'sandbox', kind: 'charge', id: 'chg_1' }).line,
+    dashboardPaymentGuidance({ environment: 'sandbox', kind: 'charge', id: '550e8400-e29b-41d4-a716-446655440000' }).line,
     dashboardPaymentGuidance({ environment: 'sandbox' }).line,
     sandbox,
     selected,
@@ -231,13 +277,15 @@ test('dashboardHandoffGuidance enforces CLI/MCP first, verified links, selection
   assert.doesNotMatch(allGuidance, /\b(destination|destinations|isolated|disposable|worktree)\b/i);
 });
 
-test('isAllowedDashboardUrl allows only exact verified destinations without query, hash, userinfo, port, or traversal', () => {
+test('isAllowedDashboardUrl allows only exact verified routes with canonical UUID payment IDs', () => {
+  const chargeUuid = '550e8400-e29b-41d4-a716-446655440000';
+  const payoutUuid = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
   const allowed = [
     DASHBOARD_API_KEYS_URL,
     DASHBOARD_WEBHOOKS_URL,
     DASHBOARD_PAYMENTS_URL,
-    'https://dashboard.straddle.com/charges/chg_abc123',
-    'https://dashboard.straddle.com/payouts/payout-9_Z',
+    `https://dashboard.straddle.com/charges/${chargeUuid}`,
+    `https://dashboard.straddle.com/payouts/${payoutUuid}`,
   ];
   for (const url of allowed) {
     assert.equal(isAllowedDashboardUrl(url), true, `expected allowed: ${url}`);
@@ -258,9 +306,15 @@ test('isAllowedDashboardUrl allows only exact verified destinations without quer
     'https://dashboard.straddle.com/api-keys#section',
     'https://dashboard.straddle.com/api-keys#',
     'https://dashboard.straddle.com/api-keys/',
-    'https://dashboard.straddle.com/payments/pay_123',
+    `https://dashboard.straddle.com/payments/${chargeUuid}`,
     'https://dashboard.straddle.com/charges/../api-keys',
-    'https://dashboard.straddle.com/charges/chg_1/refund',
+    `https://dashboard.straddle.com/charges/${chargeUuid}/refund`,
+    'https://dashboard.straddle.com/charges/Alice-Smith',
+    'https://dashboard.straddle.com/payouts/John_Doe',
+    'https://dashboard.straddle.com/charges/eyJhbGciOiJIUzI1NiJ9',
+    'https://dashboard.straddle.com/payouts/ghp_1234567890abcdef',
+    'https://dashboard.straddle.com/charges/chg_abc',
+    'https://dashboard.straddle.com/payouts/payout_abc',
     'https://dashboard.straddle.com/charges/none',
     'https://dashboard.straddle.com/charges/sk_test_123',
     'https://dashboard.straddle.com/charges/whsec_abc',
@@ -268,8 +322,8 @@ test('isAllowedDashboardUrl allows only exact verified destinations without quer
     'https://dashboard.straddle.com/charges/user@example.com',
     'https://dashboard.straddle.com/charges/12345678',
     'https://dashboard.straddle.com/charges/123-45-6789',
-    'https://dashboard.straddle.com/charges/chg_1?a=b',
-    'https://dashboard.straddle.com/charges/chg_1#x',
+    `https://dashboard.straddle.com/charges/${chargeUuid}?a=b`,
+    `https://dashboard.straddle.com/charges/${chargeUuid}#x`,
     'https://dashboard.straddle.com/charges/chg%2F1',
     'https://dashboard.straddle.com/api-keys\n',
     ' https://dashboard.straddle.com/api-keys',
