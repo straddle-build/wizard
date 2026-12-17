@@ -572,9 +572,11 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
   const { io } = opts;
   const prefix = wizardCommandPrefix(opts);
   const home = opts.env.HOME || homedir();
+  let preflightReady: JourneyOptions | undefined;
   if (opts.noInput) {
     const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
     if (typeof ready === 'number') return ready;
+    preflightReady = ready;
   }
   io.say(io.bold('Try a Quickstart example'));
   for (const line of introLines(prefix)) io.say(`  ${line}`);
@@ -608,7 +610,7 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     io.say('Nothing was created.');
     return agent;
   }
-  const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+  const ready = preflightReady ?? await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
   if (ready === 130) return cancelled(io);
   if (typeof ready === 'number') return ready;
   if ((ready.sandbox?.kind === 'saved' || ready.sandbox?.kind === 'connected') && straddleConfiguration(ready.env).errors.length) {
