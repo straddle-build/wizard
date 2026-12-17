@@ -1638,9 +1638,9 @@ function setupBlocked(run: readonly SkillName[], items: readonly StepProgress[])
 }
 const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and reopen the saved draft.';
 
-// The steps one session runs from `start`: `start` and every unfinished step after it, never a finished one. When the
-// configuration isn't ready, the session ends before the first step that can send Straddle requests.
-// Only an explicit Plan without credentials choice defers Setup.
+// The steps one session runs from `start`: `start`, every unfinished step after it, and every step from `reviseFrom`
+// onward when revising an approved plan. When the configuration isn't ready, the session ends before the first step
+// that can send Straddle requests. Only an explicit Plan without credentials choice defers Setup.
 function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession, reviseFrom?: SkillName) {
   const skills = items.map((p) => p.skill);
   const startIndex = skills.indexOf(start);
@@ -2828,15 +2828,22 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
 
 // ---------- Entry points ----------
 
-function planRevisionStep(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[]): SkillName | null {
+function planRevisionTarget(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[]): { skill: SkillName; hash: string } | null {
   if (!delivery.conflicts.some((c) => c.kind === 'plan')) return null;
   const planFile = delivery.planOrigin === 'migration-plan' ? MIGRATION_PLAN : INTEGRATION_PLAN;
   const legacyAdopted = planFile === INTEGRATION_PLAN && isAdoptedReceipt(receipt);
-  if (planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted).state !== 'approved') return null;
+  const approval = planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted);
+  if (approval.state !== 'approved' || !approval.hash) return null;
   const reviseSkill: SkillName = planFile === MIGRATION_PLAN ? 'straddle-migrate' : 'straddle-plan';
   const reviseIndex = items.findIndex((p) => p.skill === reviseSkill);
   if (reviseIndex < 0 || !items[reviseIndex]!.finished) return null;
-  return reviseSkill;
+  return { skill: reviseSkill, hash: approval.hash };
+}
+
+function activePlanRevision(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[], deliveryChanged: boolean): { skill: SkillName; hash: string } | null {
+  const target = planRevisionTarget(receipt, delivery, items);
+  if (!target) return null;
+  return deliveryChanged || receipt.context.planRevisionFor === target.hash ? target : null;
 }
 
 function resumeStart(items: readonly StepProgress[], computedStart: SkillName | null, reviseFrom: SkillName | null): SkillName | null {
@@ -3067,7 +3074,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       io.say();
       return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true) : 0;
     }
-    const effectiveStart = () => resumeStart(now.items, start, deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null);
+    const effectiveStart = () => resumeStart(now.items, start, activePlanRevision(receipt, currentDelivery(), now.items, deliveryChanged)?.skill ?? null);
     for (; ;) {
       printSaved(io, previewReceipt(), now);
       if (asksChoices && !usesConfigure) printPlainDelivery(io, currentDelivery(), !opts.workspace);
@@ -3102,7 +3109,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
   } else if (asksChoices && !usesConfigure) {
     const resumeLabel = () => {
-      const resumeStep = resumeStart(now.items, start, deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null);
+      const resumeStep = resumeStart(now.items, start, activePlanRevision(receipt, currentDelivery(), now.items, deliveryChanged)?.skill ?? null);
       return resumeStep ? `Resume at ${skillRoute(resumeStep).title}` : 'Continue';
     };
     const confirmed = await reviewPlainDelivery(
@@ -3123,7 +3130,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       receipt.context.choices = { ...receipt.context.choices, notificationPath: selectedDelivery.value };
     }
   }
-  let reviseStep: SkillName | null = null;
+  let reviseTarget: { skill: SkillName; hash: string } | null = null;
   if (usesConfigure) {
     const setup = await opts.workspace!.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
@@ -3133,19 +3140,17 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
     if (setup.deliveryEdited) deliveryChanged = true;
-    reviseStep = deliveryChanged
-      ? planRevisionStep(receipt, repoDelivery(receipt.repo, receipt.exclude, receipt.context).delivery, now.items)
-      : null;
+    reviseTarget = activePlanRevision(receipt, repoDelivery(receipt.repo, receipt.exclude, receipt.context).delivery, now.items, deliveryChanged);
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace!.sandbox };
   } else {
-    reviseStep = deliveryChanged ? planRevisionStep(receipt, currentDelivery(), now.items) : null;
-    if (reviseStep) {
-      const effective = resumeStart(now.items, start, reviseStep);
-      io.say(effective && effective !== reviseStep
-        ? `Payment updates now differ from the approved plan. Resuming at ${skillRoute(effective).title} and revising ${skillRoute(reviseStep).title} before Integrate.`
-        : `Payment updates now differ from the approved plan. Resuming at ${skillRoute(reviseStep).title} to revise it.`);
+    reviseTarget = activePlanRevision(receipt, currentDelivery(), now.items, deliveryChanged);
+    if (reviseTarget) {
+      const effective = resumeStart(now.items, start, reviseTarget.skill);
+      io.say(effective && effective !== reviseTarget.skill
+        ? `Payment updates now differ from the approved plan. Resuming at ${skillRoute(effective).title} and revising ${skillRoute(reviseTarget.skill).title} before Integrate.`
+        : `Payment updates now differ from the approved plan. Resuming at ${skillRoute(reviseTarget.skill).title} to revise it.`);
     }
-    const reviseIndex = reviseStep ? now.items.findIndex((p) => p.skill === reviseStep) : -1;
+    const reviseIndex = reviseTarget ? now.items.findIndex((p) => p.skill === reviseTarget!.skill) : -1;
     const pendingSkills = now.items
       .filter((item, idx) => !item.finished || (reviseIndex >= 0 && idx >= reviseIndex))
       .map((item) => item.skill);
@@ -3153,6 +3158,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     if (typeof prepared === 'number') return prepared;
     opts = prepared;
   }
+  if (reviseTarget) receipt.context.planRevisionFor = reviseTarget.hash;
+  else delete receipt.context.planRevisionFor;
+  const reviseStep = reviseTarget?.skill ?? null;
   active.receipt = receipt;
   receipt.wizardPid = process.pid;
   // Choices the first run didn't finish are finished now, before any readiness check or agent session.

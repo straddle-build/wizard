@@ -76,7 +76,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
+  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; planRevisionFor?: string; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -251,6 +251,8 @@ function receiptProblem(r: unknown): string | null {
   if (notificationSource !== undefined && !(DELIVERY_SOURCES as readonly unknown[]).includes(notificationSource)) return 'invalid notification source';
   const sdkSource = field(context, 'sdkSource');
   if (sdkSource !== undefined && !(SDK_SOURCES as readonly unknown[]).includes(sdkSource)) return 'invalid SDK source';
+  const planRevisionFor = field(context, 'planRevisionFor');
+  if (planRevisionFor !== undefined && !(typeof planRevisionFor === 'string' && /^[0-9a-f]{64}$/.test(planRevisionFor))) return 'invalid plan revision hash';
   const providers = field(context, 'providers');
   if (providers !== undefined && !(Array.isArray(providers) && providers.every((p) => isProviderName(p)) && new Set(providers).size === providers.length)) return 'invalid providers';
   if (!validProviderDetails(field(context, 'providerDetails'), providers)) return 'invalid provider details';

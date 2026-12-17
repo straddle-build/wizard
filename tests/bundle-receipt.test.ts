@@ -205,6 +205,7 @@ test('a receipt whose run id, program, client, session skill or session id is no
     ['choices', { context: { ...good.context, choices: { products: 'x', integrationType: 'direct', sdk: 'Go', notificationPath: 'FIFO endpoint' } } }],
     ['notificationSource', { context: { ...good.context, notificationSource: 'guessed' } }],
     ['sdkSource', { context: { ...good.context, sdkSource: 'guessed' } }],
+    ['planRevisionFor', { context: { ...good.context, planRevisionFor: 'not-a-sha256' } }],
     ['unknown existing integration goal', { context: { ...good.context, existingGoal: 'unknown' } }],
     ['Straddle usage traversal', { context: { ...good.context, straddleUsage: { capabilities: [], notifications: [], directApi: false, files: ['../.env'] } } }],
     ['control character in SDK version', { context: { ...good.context, straddleSdk: { package: 'straddle', version: '\x071', manifest: 'Gemfile' } } }],
@@ -227,12 +228,15 @@ test('loadReceipt preserves current notifications and drops only ambiguous legac
   };
   receipt.context.notificationSource = 'default';
   receipt.context.sdkSource = 'detected';
+  const sampleHash = 'a'.repeat(64);
+  receipt.context.planRevisionFor = sampleHash;
   saveReceipt(receipt);
   const current = loadReceipt(repo);
   assert.equal(current.kind, 'found');
   assert.deepEqual(current.receipt.context.straddleUsage?.notifications, ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling']);
   assert.equal(current.receipt.context.notificationSource, 'default');
   assert.equal(current.receipt.context.sdkSource, 'detected');
+  assert.equal(current.receipt.context.planRevisionFor, sampleHash);
   receipt.context.sdkSource = 'developer';
   saveReceipt(receipt);
   const explicit = loadReceipt(repo);

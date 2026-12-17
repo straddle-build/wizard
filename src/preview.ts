@@ -16,7 +16,7 @@ import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, set
 import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
-import { MIGRATION_PLAN } from './programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN } from './programs.ts';
 import { planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -591,10 +591,16 @@ export class Workspace extends Prompter {
       const model = savedModel ?? choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
       const currentDelivery = resolveDraftDelivery();
-      const planRevision = deliveryEdited && currentDelivery.conflicts.some((c) => c.kind === 'plan')
+      const planApproval = !fresh && currentDelivery.conflicts.some((c) => c.kind === 'plan')
         ? (currentDelivery.planOrigin === 'migration-plan'
-          ? (planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN).state === 'approved' ? 'straddle-migrate' : null)
-          : (planDone ? 'straddle-plan' : null))
+          ? { skill: 'straddle-migrate' as const, approval: planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN) }
+          : planDone
+            ? { skill: 'straddle-plan' as const, approval: planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted) }
+            : null)
+        : null;
+      const planRevision = planApproval?.approval.state === 'approved' && planApproval.approval.hash
+        && (deliveryEdited || saved?.context.planRevisionFor === planApproval.approval.hash)
+        ? planApproval.skill
         : null;
       const needKey = setupDone && planDone && !planRevision && session.kind !== 'connected' && session.kind !== 'saved';
       const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan'
@@ -620,7 +626,7 @@ export class Workspace extends Prompter {
           ...deliveryReviewLines,
           ...(planRevision ? [first === planRevision
             ? `Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
-            : `Payment updates now differ from the approved plan. Wizard will start with Setup and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
+            : `Payment updates now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
