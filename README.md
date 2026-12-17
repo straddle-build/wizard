@@ -54,14 +54,22 @@ The guided run takes you through the following steps:
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 
-You can plan without a key. Before implementation or testing, save a Sandbox key with `straddle auth set-token --stdin` (or export one in your shell). If you need a Sandbox key, copy it from [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys) after selecting Sandbox and your account. In Bash or Zsh, replace the placeholder with your key:
+You can plan without a key. Before implementation or testing, use a saved Straddle CLI login or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
+
+In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
 ```sh
-export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
+read -rs STRADDLE_API_KEY && export STRADDLE_API_KEY
 ```
 
-You can also use a saved Straddle CLI login. Leave `STRADDLE_API_KEY` unset so Wizard can find it. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
+To save the exported key for the Straddle CLI, pipe it to the CLI. This replaces the key in the current CLI config.
+
+```sh
+printf '%s\n' "$STRADDLE_API_KEY" | straddle auth set-token --stdin
+```
+
+Leave `STRADDLE_API_KEY` unset to use a saved login. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
 
 ## Choose how your agent runs
 

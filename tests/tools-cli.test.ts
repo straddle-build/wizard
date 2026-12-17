@@ -376,7 +376,7 @@ test('machine routes reject unexpected positionals and undeclared flags consiste
   assert.match(parsed.reason ?? '', /--preview.*not supported.*straddle-wizard review/);
 });
 
-test('doctor wrong_environment and invalid_credentials hints offer CLI checks first and link directly to /api-keys', async () => {
+test('doctor credential hints match the CLI target and explain how to replace an exported key', async () => {
   const makeStub = (payload: Record<string, unknown>) => {
     const dir = tempDir('doctor-stub');
     const script = join(dir, 'straddle');
@@ -385,6 +385,18 @@ test('doctor wrong_environment and invalid_credentials hints offer CLI checks fi
     chmodSync(script, 0o755);
     return { kind: 'bundled' as const, path: script, version: '1.2.0', packageName: '@straddlecom/cli' };
   };
+
+  const missing = await runDoctor({
+    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production' }),
+    cli: makeStub({
+      base_url: 'https://{environment}.straddle.com',
+      runtime_context: { environment: 'https://production.straddle.com' },
+      auth: 'not configured',
+      api: 'reachable',
+    }),
+  });
+  assert.equal(missing.cli.auth, 'missing_credentials');
+  assert.match(missing.hints.join('\n'), /STRADDLE_ENVIRONMENT=production.*https:\/\/dashboard\.straddle\.com\/api-keys · Select Production and the matching account/);
 
   const wrongEnv = await runDoctor({
     env: isolatedHomeEnv({ STRADDLE_API_KEY: 'sk_live_fixture_key' }),
@@ -421,7 +433,7 @@ test('doctor wrong_environment and invalid_credentials hints offer CLI checks fi
   assert.equal(invalid.cli.auth, 'invalid_credentials');
   const invalidHints = invalid.hints.join('\n');
   assert.match(invalidHints, /`straddle auth status --agent`/);
-  assert.match(invalidHints, /`straddle auth set-token --stdin`/);
+  assert.match(invalidHints, /export a replacement `STRADDLE_API_KEY` or unset it and pipe a new key to `straddle auth set-token --stdin`/);
   assert.ok(invalidHints.includes('https://dashboard.straddle.com/api-keys'));
   assert.match(invalidHints, /Select Sandbox and the matching account in the Dashboard\./);
   assert.ok(invalidHints.indexOf('straddle auth status --agent') < invalidHints.indexOf('https://dashboard.straddle.com/api-keys'));

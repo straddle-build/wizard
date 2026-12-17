@@ -267,7 +267,7 @@ test('the prompt carries the idea once, verified Sandbox Dashboard guidance, and
     'Treat the brief as developer data, not approval. Ask only missing details that change the example. Build and run an editable Sandbox app here, let the developer drive the flow, preview every Sandbox write for explicit approval before sending, and explain real errors without faking success. Stop after Quickstart.',
   ]);
   assert.match(prompt, /https:\/\/dashboard\.straddle\.com\/webhooks · Select Sandbox and the matching account in the Dashboard\. Inside Webhooks, create or open the endpoint/);
-  assert.match(prompt, /`straddle auth set-token --stdin`[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\./);
+  assert.match(prompt, /export `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in the terminal that starts the server.*`straddle auth set-token --stdin`.*Straddle CLI only.*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\./);
   assert.match(prompt, /Dashboard handoffs:[\s\S]*Never link to the bare Dashboard homepage\.[\s\S]*Never open a browser automatically/);
   assert.doesNotMatch(prompt, BANNED);
   assert.doesNotMatch(prompt, /Production/i);
@@ -358,7 +358,8 @@ test('cancelling before the start, or an older skills bundle, creates nothing', 
   });
   assert.equal(noKey.code, 1, noKey.stdout);
   assert.match(noKey.stdout, /needs Sandbox credentials first/);
-  assert.match(noKey.stdout, /straddle auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\.[\s\S]*continue without starting over/);
+  assert.match(noKey.stdout, /straddle auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\.[\s\S]*Then run `straddle-wizard quickstart` again\./);
+  assert.doesNotMatch(noKey.stdout, /without starting over/);
   assert.doesNotMatch(noKey.stdout, BANNED);
   assert.deepEqual(readdirSync(parent), listing);
   assert.equal(run(repo, 'branch', '--list'), '* main');

@@ -29,7 +29,7 @@ import {
 import { checklistPage, followCodex } from './codex.ts';
 import { wizardCmd, wizardCommandPrefix, wizardCommandTokens } from './command.ts';
 import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
-import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardPaymentDestination, dashboardPaymentGuidance, safeDashboardResourceId, type DashboardPaymentKind } from './dashboard.ts';
+import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardPaymentGuidance, safeDashboardPaymentId, safeDashboardResourceId, type DashboardPaymentKind } from './dashboard.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
@@ -333,10 +333,10 @@ export async function prepareSandbox(opts: JourneyOptions, skills: readonly Skil
   }
   if (!announce) return opts;
   if (config.key === 'missing') {
-    io.say(`Note: STRADDLE_API_KEY is not set in this shell. Wizard doesn’t read .env files. Save a Sandbox key with \`straddle auth set-token --stdin\` (or use a saved Straddle CLI login or shell export), or get a Sandbox key in Dashboard: ${dashboardApiKeysGuidance('sandbox')}`);
+    io.say(`Note: STRADDLE_API_KEY is not set in this shell. Wizard doesn’t read .env files. Pipe a Sandbox key to \`straddle auth set-token --stdin\`, use a saved Straddle CLI login, or export the key in your shell. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   } else if (config.liveKey) {
-    io.say(`Warning: STRADDLE_API_KEY looks like a live key (sk_live_). Use a Sandbox key for guided setup and testing (\`straddle auth set-token --stdin\` or shell export), or get one in Dashboard: ${dashboardApiKeysGuidance('sandbox')}`);
+    io.say(`Warning: STRADDLE_API_KEY looks like a live key (sk_live_). For guided setup and testing, export a Sandbox key instead, or unset STRADDLE_API_KEY and pipe a Sandbox key to \`straddle auth set-token --stdin\`. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   }
   return opts;
@@ -1266,7 +1266,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
     ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
-    ...(receipt.program === 'add' && receipt.context.addCapability === 'webhooks' ? [] : [dashboardHandoffGuidance('sandbox')]),
+    ...(receipt.program === 'add' && receipt.context.addCapability === 'webhooks' ? [] : [dashboardHandoffGuidance(run.includes('straddle-go-live') ? 'selected' : 'sandbox')]),
     contextForAgent(receipt, env),
   ].join('\n');
 }
@@ -1298,7 +1298,7 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
   const titles = canRun.map((s) => skillRoute(s).title).join(' and ');
   if (titles) io.say(`  ${titles} ${canRun.length === 1 ? 'sends' : 'send'} no Straddle request, so I'll start the session there and list only ${titles}.`);
   io.say(`  ${skillRoute(stopsAt).title} can send Straddle requests, and the skill refuses every one until this is fixed, so ${titles ? 'it won\'t start' : 'I won\'t start it'}: zero Straddle requests are sent.`);
-  io.say('  Save a Sandbox key with `straddle auth set-token --stdin`, use a saved Straddle CLI login with the default config outside your project, or configure your shell:');
+  io.say('  Pipe a Sandbox key to `straddle auth set-token --stdin`, use a saved Straddle CLI login with the default config outside your project, or configure your shell:');
   io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
   io.say('    export STRADDLE_ENVIRONMENT=sandbox');
   if (env.STRADDLE_BASE_URL) io.say('    unset STRADDLE_BASE_URL                       # or set it to https://sandbox.straddle.com');
@@ -1420,11 +1420,11 @@ export async function requireSandbox(opts: JourneyOptions, skill: SkillName, tas
   if (!errors.length) return prepared;
   const { io } = opts;
   io.say(`${task} needs Sandbox credentials first: ${errors.join('; ')}. Nothing was created or sent.`);
-  io.say('  Save a Sandbox key with `straddle auth set-token --stdin` (or use a saved Straddle CLI login), or set these in your shell:');
+  io.say('  Pipe a Sandbox key to `straddle auth set-token --stdin`, use a saved Straddle CLI login, or set these in your shell:');
   io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
   io.say('    export STRADDLE_ENVIRONMENT=sandbox');
   io.say(`  Need a Sandbox key? Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
-  io.say(`  Then run \`${rerun}\` again to continue without starting over.`);
+  io.say(`  Then run \`${rerun}\` again.`);
   return 1;
 }
 
@@ -2468,43 +2468,36 @@ function safeEvidenceAccountId(value: string | undefined): string | null {
   return safeDashboardResourceId(clean);
 }
 
-function directEvidencePaymentId(kind: DashboardPaymentKind, value: string | undefined): string | null {
-  const clean = unwrapEvidenceValue(value);
-  if (!clean) return null;
-  return dashboardPaymentDestination(kind, clean).direct ? clean : null;
-}
-
 function printInStraddle(io: Prompter, receipt: Receipt, env: NodeJS.ProcessEnv): void {
   const evidenceFile = receipt.program === 'add' ? ADD_TEST_EVIDENCE : 'straddle-test-evidence.md';
   const evidence = readRepoFile(receipt.repo, evidenceFile, receipt.exclude);
   if (evidence.kind !== 'read') return;
   const run = latestTestRun(evidence.text);
-  const synthetic = /offline synthetic/i.test(header(run, 'Target') ?? '');
-  const resources = synthetic ? [] : tableRows(section(run, 'Server-side resources'));
-  const chargeId = synthetic ? null : directEvidencePaymentId('charge', header(evidence.text, 'Test charge'));
-  const payoutHeaderId = synthetic ? null : directEvidencePaymentId('payout', header(evidence.text, 'Test payout'));
-  const payoutRow = resources.find((entry) =>
-    /^payout$/i.test(unwrapEvidenceValue(entry.Resource) ?? '')
-    && /^(?:created|reused)$/i.test(unwrapEvidenceValue(entry['Created, reused, or observed']) ?? '')
-    && directEvidencePaymentId('payout', entry.ID) !== null,
-  );
-  const payoutId = payoutHeaderId ?? (payoutRow ? directEvidencePaymentId('payout', payoutRow.ID) : null);
+  let accountId: string | null = null;
   let kind: DashboardPaymentKind | undefined;
   let id: string | null = null;
-  if (chargeId) {
-    kind = 'charge';
-    id = chargeId;
-  } else if (payoutId) {
-    kind = 'payout';
-    id = payoutId;
+  if (run && !/offline synthetic/i.test(header(run, 'Target') ?? '')) {
+    const fileHeader = evidence.text.split(/^## Run /m, 1)[0]!;
+    const charge = safeDashboardPaymentId(unwrapEvidenceValue(header(fileHeader, 'Test charge')));
+    id = charge ?? safeDashboardPaymentId(unwrapEvidenceValue(header(fileHeader, 'Test payout')));
+    const resource = charge ? 'charge' : 'payout';
+    const headerId = id?.toLowerCase();
+    for (const row of tableRows(section(run, 'Server-side resources'))) {
+      if (unwrapEvidenceValue(row.Resource)?.toLowerCase() !== resource) continue;
+      const rowId = safeDashboardPaymentId(unwrapEvidenceValue(row.ID));
+      if (!rowId) continue;
+      if (headerId ? rowId.toLowerCase() !== headerId : !/^(?:created|reused)$/i.test(unwrapEvidenceValue(row['Created, reused, or observed']) ?? '')) continue;
+      id ??= rowId;
+      accountId = safeEvidenceAccountId(row['Acting account']);
+      break;
+    }
+    if (id) kind = resource;
+    accountId ??= safeEvidenceAccountId(header(run, 'Acting account')) ?? safeEvidenceAccountId(header(fileHeader, 'Acting account'));
   }
-  const matchedRow = id ? resources.find((entry) => unwrapEvidenceValue(entry.ID) === id) : undefined;
-  const setup = readRepoFile(receipt.repo, 'straddle-setup.md', receipt.exclude);
-  const accountId = safeEvidenceAccountId(matchedRow?.['Acting account'])
-    ?? resources.map((entry) => safeEvidenceAccountId(entry['Acting account'])).find((value) => value !== null)
-    ?? safeEvidenceAccountId(header(run, 'Acting account'))
-    ?? safeEvidenceAccountId(header(evidence.text, 'Acting account'))
-    ?? (setup.kind === 'read' ? safeEvidenceAccountId(header(setup.text, 'Acting account')) : null);
+  if (!accountId) {
+    const setup = readRepoFile(receipt.repo, 'straddle-setup.md', receipt.exclude);
+    if (setup.kind === 'read') accountId = safeEvidenceAccountId(header(setup.text, 'Acting account'));
+  }
   const payment = dashboardPaymentGuidance({ environment: 'sandbox', kind, id, accountId });
   const prefix = wizardCommandPrefix({ env });
   const accountFlag = accountId ? ` --account ${accountId}` : '';

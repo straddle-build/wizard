@@ -458,11 +458,10 @@ export class Terminal implements Screen {
   private connection(frame: Frame, rect: Rect, keyIndex: number) {
     const p = this.page;
     const intro = linesFor(p.lines, rect.columns);
-    const others = p.items.slice(keyIndex + 1);
     const keyHint = p.items[keyIndex]?.hint;
     const privacy = keyHint ? linesFor([keyHint], rect.columns) : [];
     const hintWidth = Math.max(1, rect.columns - 3);
-    const hints = others.map(item => (item.hint ? linesFor([item.hint], hintWidth) : []));
+    const hints = p.items.map((item, i) => i !== keyIndex && item.hint ? linesFor([item.hint], hintWidth) : []);
     // Budget the field, privacy note and every route before adding space or secondary copy.
     const room = rect.rows - p.items.length - 1 - privacy.length;
     const lead = Math.max(0, Math.min(room, intro.length));
@@ -478,10 +477,16 @@ export class Terminal implements Screen {
       y += rows;
       return slot;
     };
+    const option = (i: number) => {
+      slots.push(take());
+      if (showHints) {
+        for (const hint of hints[i]!) line(frame, take(), 0, `   ${hint}`, muted);
+      }
+    };
     const leadIn = take(lead);
     for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, muted);
     if (padding >= 1) y += spacious ? 2 : 1;
-    for (let i = 0; i < keyIndex; i++) slots.push(take());
+    for (let i = 0; i < keyIndex; i++) option(i);
     if (keyIndex && spacious) y++;
     const label = take();
     line(frame, label, 0, 'Sandbox API key', bold);
@@ -490,17 +495,14 @@ export class Terminal implements Screen {
       { bg: night, fg: sea, link: DASHBOARD_API_KEYS_URL }, label);
     slots.push(take(padding >= 5 ? 3 : 1));
     privacy.forEach(s => line(frame, take(), 0, s, muted));
-    if (others.length) {
+    if (keyIndex + 1 < p.items.length) {
       if (padding >= 2) y += spacious ? 2 : 1;
       if (padding >= 3) line(frame, take(), 0, 'Other ways to start', muted);
       if (spacious) y++;
-      others.forEach((_, i) => {
-        slots.push(take());
-        if (showHints) {
-          for (const hint of hints[i]!) line(frame, take(), 0, `   ${hint}`, muted);
-        }
-        if (padding >= 6 && i === 0) y++;
-      });
+      for (let i = keyIndex + 1; i < p.items.length; i++) {
+        option(i);
+        if (padding >= 6 && i === keyIndex + 1) y++;
+      }
     }
     if (!showHints && p.index !== keyIndex) {
       const activeHint = p.items[p.index]?.hint;

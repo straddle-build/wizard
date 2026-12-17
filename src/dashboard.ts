@@ -11,7 +11,7 @@ export type DashboardPaymentKind = 'charge' | 'payout';
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SAFE_RESOURCE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_RESOURCE_ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
 const CREDENTIAL_PREFIX = /^(?:sk|pk|rk|whsec|paykey|bearer)_/i;
 const NUMERIC_PII = /^(?:\d{8,}|\d{3}-\d{2}-\d{4}|\d{3}-\d{3}-\d{4})$/;
 const STATIC_DASHBOARD_PATHS = new Set(['/api-keys', '/webhooks', '/payments']);
@@ -105,7 +105,7 @@ export function dashboardHandoffGuidance(environment: DashboardEnvironment = 'se
     'Dashboard handoffs:',
     '- When the Straddle CLI or an authorized Straddle API MCP action can complete the task in place, offer that action first and include the verified Dashboard link only as an alternative.',
     '- For Dashboard-only steps (configuring webhooks or endpoints, copying `whsec_` signing secrets or polling URLs/tokens, replaying webhook deliveries, or creating/rotating API keys), lead with the verified Dashboard link and exact next steps on that page.',
-    `- Use only verified Dashboard pages: \`${DASHBOARD_API_KEYS_URL}\`, \`${DASHBOARD_WEBHOOKS_URL}\` (parent page; include the remaining steps inside Webhooks), \`${DASHBOARD_ORIGIN}/charges/<id>\`, \`${DASHBOARD_ORIGIN}/payouts/<id>\`, or \`${DASHBOARD_PAYMENTS_URL}\`. Never link to the bare Dashboard homepage.`,
+    `- Use only verified Dashboard pages: \`${DASHBOARD_API_KEYS_URL}\`, \`${DASHBOARD_WEBHOOKS_URL}\` (parent page; include the remaining steps inside Webhooks), \`${DASHBOARD_ORIGIN}/charges/<id>\` or \`${DASHBOARD_ORIGIN}/payouts/<id>\` (only when \`<id>\` is a canonical UUID), or \`${DASHBOARD_PAYMENTS_URL}\`. Never link to the bare Dashboard homepage.`,
     `- Always state environment and account selection: ${dashboardSelectionNote(environment)} Dashboard URLs do not select environment or account.`,
     '- Never include API keys, tokens, secrets, or personal data in any URL; fall back to `/payments` when a payment ID is missing or unsafe.',
     '- Never open a browser automatically; open a Dashboard URL only when the developer explicitly chooses to.',

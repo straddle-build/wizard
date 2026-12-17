@@ -748,6 +748,23 @@ test('promptIfIdle fires only when Home is idle on an empty question field and n
   assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
 });
 
+test('a roomy Sandbox screen shows the unverified warning beside the selected saved login', rich, async t => {
+  const { screen, resize } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', index: 0, keyIndex: 1,
+    lines: ['Setup checks your project, CLI and key before Plan.'],
+    items: [
+      { label: 'Use saved Straddle CLI login', hint: 'Not verified. Your agent must confirm Sandbox credentials before requests.' },
+      { label: 'Enter a Sandbox key', hint: 'Confirm before sending your key to sandbox.straddle.com or saving it.' },
+      { label: 'Open Dashboard API keys', hint: 'Select Sandbox and the matching account in the Dashboard.' },
+      { label: 'Run Setup without a key', hint: 'Setup reports what you need to fix.' },
+      { label: 'Plan without credentials', hint: 'Code changes and Sandbox writes wait.' },
+    ],
+  });
+  resize(100, 30);
+  assert.match(screen(), /> Use saved Straddle CLI login\s+Not verified\. Your agent must confirm Sandbox credentials before requests\.\s+Sandbox API key/);
+  assert.match(screen(), /Confirm before sending your key[\s\S]*Open Dashboard API keys[\s\S]*Code changes and Sandbox writes wait\./);
+});
+
 test('Sandbox connection links Get a key directly to /api-keys and renders multiple items before keyIndex without crashing on missing hints', rich, async t => {
   const { input, actions, screen, resize, written } = await terminal(t, {
     kind: 'menu',

@@ -74,6 +74,7 @@ test('safeDashboardResourceId rejects secrets, PII, traversal, injection, sentin
     '12345678',
     '123456789',
     '123-45-6789',
+    '--help',
     '415-555-0199',
     '../api-keys',
     'chg_1/extra',
@@ -250,8 +251,7 @@ test('dashboardHandoffGuidance enforces CLI/MCP first, verified links, selection
   assert.ok(sandbox.includes(DASHBOARD_API_KEYS_URL));
   assert.ok(sandbox.includes(DASHBOARD_WEBHOOKS_URL));
   assert.ok(sandbox.includes(DASHBOARD_PAYMENTS_URL));
-  assert.match(sandbox, /\/charges\/<id>/);
-  assert.match(sandbox, /\/payouts\/<id>/);
+  assert.match(sandbox, /\/charges\/<id>.*\/payouts\/<id>.*`<id>` is a canonical UUID/);
   assert.match(sandbox, /Sandbox/);
   assert.doesNotMatch(sandbox, /Production/i);
   assert.match(sandbox, /never open a browser automatically/i);

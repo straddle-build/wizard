@@ -408,9 +408,9 @@ test('a missing bundle and CLI failures explain recovery without exposing raw di
   assert.deepEqual(unavailable, { code: 1, lines: [`The bundled Straddle CLI is missing. To fix it, ${fix}.`] });
   assert.equal(existsSync(missing.log), false);
   for (const [stdout, stderr, code, expected] of [
-    ['', 'Credentials not found', 4, /Set Sandbox credentials with `straddle auth set-token --stdin`[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys[\s\S]*Select Sandbox/],
+    ['', 'Credentials not found', 4, /Pipe your Sandbox key to `straddle auth set-token --stdin`[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys[\s\S]*Select Sandbox/],
     ['', 'not authenticated', 4, /auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys/],
-    ['', 'Error: GET /v1/charges/404 returned HTTP 401: {"detail":"403 or 404"}\nhint: check your token.', 4, /Sandbox returned 401.*credentials.*doctor --verify-auth[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys/],
+    ['', 'Error: GET /v1/charges/404 returned HTTP 401: {"detail":"403 or 404"}\nhint: check your token.', 4, /Sandbox returned 401.*credentials.*STRADDLE_BASE_URL=https:\/\/sandbox\.straddle\.com STRADDLE_ENVIRONMENT=sandbox straddle doctor --verify-auth[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys/],
     ['', 'Error: GET /v1/charges/401 returned HTTP 403: {"detail":"404"}\nhint: export STRADDLE_API_KEY=<your-key>', 4, /Sandbox returned 403.*permissions[\s\S]*doctor --verify-auth[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys/],
     ['', 'Error: GET /v1/charges/401 returned HTTP 404: {"detail":"403"}\nhint: resource not found.', 3, /Sandbox returned 404.*ID[\s\S]*straddle payments --data-source live[\s\S]*https:\/\/dashboard\.straddle\.com\/payments/],
     ['', 'Error: GET /v1/charges/chg_abc returned HTTP 429: {}', 7, /Sandbox returned 429/],
@@ -432,6 +432,39 @@ test('a missing bundle and CLI failures explain recovery without exposing raw di
     assert.equal(result.dashboardUrl, undefined);
     assert.equal(f.calls().length, 1);
   }
+});
+
+test('404 recovery keeps the approved environment, host and acting account, not shell or CLI defaults', async t => {
+  for (const env of ['sandbox', 'production']) {
+    for (const account of [undefined, 'acc_embed_42']) {
+      const f = fixture(t, account ? "integration_type = 'saas'\ncurrent_account = 'acc_other'" : undefined);
+      delete f.env.STRADDLE_API_KEY;
+      f.env.STRADDLE_ENVIRONMENT = env === 'sandbox' ? 'production' : 'sandbox';
+      f.respond('', 'GET /v1/charges/chg_abc returned HTTP 404: {}', 3);
+      const result = await runInvestigation({ ...f.options, values: { env, account } });
+      const output = result.lines.join('\n');
+      assert.equal(result.code, 1, output);
+      const flag = account ? ` --account ${account}` : '';
+      assert.ok(output.includes(`\`STRADDLE_BASE_URL=https://${env}.straddle.com STRADDLE_ENVIRONMENT=${env} straddle payments --data-source live${flag}\``), output);
+      assert.ok(output.includes(`Select ${env === 'sandbox' ? 'Sandbox' : 'Production'} and ${account ? `account ${account}` : 'the matching account'} in the Dashboard.`), output);
+      assert.doesNotMatch(output, env === 'sandbox' ? /Production|acc_other/i : /Sandbox|acc_other/i);
+    }
+  }
+});
+
+test('404 recovery never copies shell syntax or sends a loopback retry to the public API', async t => {
+  const unsafe = fixture(t, "integration_type = 'saas'");
+  unsafe.respond('', 'GET /v1/charges/chg_abc returned HTTP 404: {}', 3);
+  const rejected = await runInvestigation({ ...unsafe.options, values: { account: 'acc;echo' } });
+  assert.match(rejected.lines.join('\n'), /404.*valid embedded account ID/);
+  assert.doesNotMatch(rejected.lines.join('\n'), /acc;echo|straddle payments/);
+
+  const local = fixture(t);
+  local.env.STRADDLE_BASE_URL = 'http://127.0.0.1:4010/private';
+  local.respond('', 'GET /v1/charges/chg_abc returned HTTP 404: {}', 3);
+  const result = await runInvestigation(local.options);
+  assert.match(result.lines.join('\n'), /`STRADDLE_ENVIRONMENT=sandbox straddle payments --data-source live`/);
+  assert.doesNotMatch(result.lines.join('\n'), /STRADDLE_BASE_URL|private/);
 });
 
 test('retries by the CLI after HTTP 429 or 5xx are reported with the payment and with a failure', async t => {
@@ -643,7 +676,7 @@ test('non-UUID, unsafe, or credential-like payment IDs in live responses fall ba
   }
 });
 
-test('Production auth failures recommend --env production --stdin first with verified /api-keys and acting account', async t => {
+test('Production auth failures recommend the supported CLI command first with verified /api-keys and acting account', async t => {
   const f = fixture(t, "integration_type = 'saas'");
   delete f.env.STRADDLE_API_KEY;
   f.respond('', 'not authenticated', 4);
@@ -655,6 +688,6 @@ test('Production auth failures recommend --env production --stdin first with ver
   assert.equal(result.code, 1);
   assert.equal(result.dashboardUrl, undefined);
   const output = result.lines.join('\n');
-  assert.match(output, /Set Production credentials with `straddle auth set-token --env production --stdin`[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Production and account tenantA in the Dashboard\./);
+  assert.match(output, /Pipe your Production key to `straddle auth set-token --stdin`[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Production and account tenantA in the Dashboard\./);
   assert.doesNotMatch(output, /Sandbox/i);
 });

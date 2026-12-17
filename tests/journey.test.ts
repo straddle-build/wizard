@@ -326,6 +326,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.ok(launch!.at(-1)!.startsWith(`/straddle:straddle-setup\n${PROGRAM_LINE}\n`), launch!.at(-1));
   assert.ok(!launch!.at(-1)!.includes(REOPENED), 'a new session has no earlier approvals to disown');
   assert.match(launch!.at(-1)!, /Dashboard handoffs:[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys[\s\S]*https:\/\/dashboard\.straddle\.com\/webhooks[\s\S]*Never open a browser automatically/);
+  assert.match(launch!.at(-1)!, /Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\./);
   assert.ok(!launch!.some((a) => /--resume|--continue|dangerously|bypass|--permission-mode/.test(a)), `native approvals stay interactive: ${launch}`);
   // The Wizard never changes the developer's settings: its settings file adds only the status line and the progress
   // hooks, no permission, default mode or sandbox key, and the developer's own sources load.
@@ -401,6 +402,8 @@ test('payment review: the program ends at Test, a fresh read-only review prints 
   const [program, review, goLive, ...more] = launches(claude);
   assert.equal(more.length, 0);
   assert.match(program!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test\. Start at straddle-setup\./);
+  assert.match(program!.at(-1)!, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.doesNotMatch(program!.at(-1)!, /Sandbox or Production/);
   assert.ok(!review!.includes('--resume'), 'the review reopened a session');
   const scope = `.straddle-wizard/runs/${receipt.runId}/review-scope`;
   assert.equal(review!.at(-1), `/straddle:straddle-payment-review\nStraddle Wizard review: print the report; don't write files.\nStraddle Wizard review scope: ${scope}`);
@@ -409,6 +412,7 @@ test('payment review: the program ends at Test, a fresh read-only review prints 
   assert.deepEqual(['Bash', 'Write', 'Edit', 'WebFetch'].filter((t) => settings.permissions.deny.includes(t)), ['Bash', 'Write', 'Edit', 'WebFetch']);
   assert.equal(goLive![goLive!.indexOf('--resume') + 1], receipt.sessions[0]!.sessionId);
   assert.match(goLive!.at(-1)!, /Straddle Wizard program: straddle-go-live\. Start at straddle-go-live\./);
+  assert.match(goLive!.at(-1)!, /Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\./);
 
   const savedReport = readFileSync(join(repo, 'straddle-payment-review.md'), 'utf8');
   const code = /^Code hash: ([0-9a-f]{64})$/m.exec(savedReport)?.[1];
@@ -5654,6 +5658,36 @@ test('See it in Straddle offers CLI live read first and links verified payout, a
       forbidden: [/Production/i, /\/charges\//],
     },
     {
+      name: 'a payout without an account uses the run header, never a customer row or a previous run',
+      evidence: `# Straddle test evidence\n\nLatest run: r2\nTest charge: none\nTest payout: ${payoutId}\n\n## Run r2, 2026-12-17\n\n- Target: Straddle Sandbox\n- Acting account: acc_run_42\n\n### Server-side resources\n| Resource | ID | Acting account |\n| --- | --- | --- |\n| customer | ${CHARGE} | acc_other |\n| payout | ${payoutId} | platform |\n\n## Run r1, 2026-12-16\n- Acting account: acc_old\n`,
+      expected: [
+        new RegExp(`Live read\\s+straddle-wizard investigate payout ${payoutId} --env sandbox --account acc_run_42`),
+        /Select Sandbox and account acc_run_42 in the Dashboard\./,
+      ],
+      forbidden: [/acc_other|acc_old|account platform/],
+    },
+    {
+      name: 'UUID case does not change which resource supplies the acting account',
+      evidence: `${EVIDENCE}\n- Acting account: acc_run\n\n### Server-side resources\n| Resource | ID | Acting account |\n| --- | --- | --- |\n| customer | ${CHARGE} | acc_other |\n| charge | ${CHARGE.toUpperCase()} | acc_charge |\n`,
+      expected: [
+        new RegExp(`Live read\\s+straddle-wizard investigate charge ${CHARGE} --env sandbox --account acc_charge`),
+        /Select Sandbox and account acc_charge in the Dashboard\./,
+      ],
+      forbidden: [/acc_other|acc_run/],
+    },
+    {
+      name: 'neither a flag-shaped account nor a previous run can set the live read scope',
+      evidence: `${EVIDENCE}\n- Acting account: --help\n\n## Run r0, 2026-09-29\n- Acting account: acc_old\n`,
+      expected: [/Select Sandbox and the matching account in the Dashboard\./],
+      forbidden: [/--account|--help|acc_old/],
+    },
+    {
+      name: 'a file header cannot promote older evidence when the named run is missing',
+      evidence: `${EVIDENCE.replace('Latest run: r1', 'Latest run: r2')}\n- Acting account: acc_old\n`,
+      expected: [/Live read\s+straddle-wizard investigate payments --env sandbox/],
+      forbidden: [new RegExp(CHARGE), /--account|acc_old|\/charges\//],
+    },
+    {
       name: 'created payout row in Server-side resources when Test charge is none',
       evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: Straddle Sandbox\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | \`${payoutId}\` | po-2 | platform | paid | SDK | no | reused |\n`,
       expected: [
@@ -5685,12 +5719,12 @@ test('See it in Straddle offers CLI live read first and links verified payout, a
     },
     {
       name: 'offline synthetic run never treats synthetic payout IDs as live Sandbox records',
-      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: offline synthetic localhost http://127.0.0.1:4010\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | ${payoutId} | po-3 | ${accountId} | paid | SDK | no | created |\n`,
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: offline synthetic localhost http://127.0.0.1:4010\n- Acting account: acc_synthetic\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | ${payoutId} | po-3 | ${accountId} | paid | SDK | no | created |\n`,
       expected: [
         /Live read\s+straddle-wizard investigate payments --env sandbox/,
         /Payments\s+https:\/\/dashboard\.straddle\.com\/payments/,
       ],
-      forbidden: [new RegExp(payoutId), /\/payouts\//],
+      forbidden: [new RegExp(payoutId), /\/payouts\/|--account|acc_synthetic/],
     },
   ];
   for (const item of cases) {
