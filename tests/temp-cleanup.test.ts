@@ -19,7 +19,14 @@ test('importing tests/helpers.ts creates no temporary directories until requeste
   const isolatedTmp = mkdtempSync(join(tmpdir(), 'wizard-cleanup-import-'));
   t.after(() => rmSync(isolatedTmp, { recursive: true, force: true }));
 
-  const res = runInTmp(isolatedTmp, `import ${JSON.stringify(HELPERS_URL)};`);
+  const res = runInTmp(isolatedTmp, `
+    import assert from 'node:assert/strict';
+    import { readdirSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import ${JSON.stringify(HELPERS_URL)};
+
+    assert.deepEqual(readdirSync(tmpdir()), []);
+  `);
   assert.equal(res.status, 0, res.stderr);
   assert.deepEqual(readdirSync(isolatedTmp), []);
 });

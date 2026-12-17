@@ -61,7 +61,7 @@ test('Claude settings keep the empty edit gate and pass Windows paths through Po
 });
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
-const sessionApiAuth = JSON.parse(readFileSync(join(bundleWithoutReview(), 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
+const sessionApiAuth = JSON.parse(readFileSync(join(SKILLS_SOURCE, 'mcp.json'), 'utf8')).mcpServers['straddle-api'].headers
   ? /API MCP[^\n]*STRADDLE_API_KEY/ : /API MCP[^\n]*OAuth/;
 const PLAN = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
 const APPROVED_PLAN = PLAN.replace('- Plan state: Draft', '- Plan state: Approved')
