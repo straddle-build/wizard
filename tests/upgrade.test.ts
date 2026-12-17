@@ -589,6 +589,23 @@ describe('gap classification: required changes vs product-relevant optional feat
     assert.match(mixed.optionalFeatures.find(f => f.addCapability === 'webhooks')!.relevance, /replace detected status polling/i);
   });
 
+  it('respects an existing FIFO endpoint without flagging it as deprecated or recommending ordinary webhooks', async () => {
+    const repo = makeTemp('fifo-endpoint');
+    const env = { XDG_CACHE_HOME: makeTemp('fifo-cache') };
+    writeFiles(repo, {
+      'src/fifo.ts': `
+        app.post('/webhooks/straddle/fifo', async (req, res) => {
+          const secret = process.env.STRADDLE_FIFO_WEBHOOK_SECRET;
+          res.status(200).end();
+        });
+      `,
+    });
+    const report = await runUpgradeAudit({ repo, env, offline: true, bundle: null });
+    assert.deepEqual(report.detectedNotifications, ['fifo_endpoint']);
+    assert.equal(report.requiredChanges.some(g => g.id === 'deprecation-polling'), false);
+    assert.equal(report.optionalFeatures.some(f => f.addCapability === 'webhooks'), false);
+  });
+
   it('separates required changes from optional capabilities for a Charges + status polling repo', async () => {
     const repo = makeTemp('charges-polling');
     const cacheHome = makeTemp('cp-cache');

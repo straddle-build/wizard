@@ -1518,7 +1518,7 @@ const CAPABILITY_RECOMMENDATIONS: readonly CapabilityRecommendationSpec[] = [
     summary: 'Receive real-time webhook events (charge.event.v1, payout.event.v1, paykey.event.v1) and verify their signatures.',
     relevance: (detected, notifications, directApi) => {
       if (notifications.includes('status_polling')) return 'Recommended to replace detected status polling with event-driven webhooks.';
-      if (notifications.includes('polling_endpoint')) return null;
+      if (notifications.includes('polling_endpoint') || notifications.includes('fifo_endpoint')) return null;
       if (detected.size > 0 || directApi) return 'Recommended for reliable async payment and paykey status tracking.';
       return null;
     },

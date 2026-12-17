@@ -203,6 +203,7 @@ test('a receipt whose run id, program, client, session skill or session id is no
     ['session id', { sessions: [{ client: 'claude', sessionId: '--dangerously-skip-permissions', skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['session client', { sessions: [{ client: 'bash', sessionId: null, skills: ['straddle-plan'], changedFiles: [], evidenceLimits: [], checklist: [] }] }],
     ['choices', { context: { ...good.context, choices: { products: 'x', integrationType: 'direct', sdk: 'Go', notificationPath: 'FIFO endpoint' } } }],
+    ['notificationSource', { context: { ...good.context, notificationSource: 'guessed' } }],
     ['unknown existing integration goal', { context: { ...good.context, existingGoal: 'unknown' } }],
     ['Straddle usage traversal', { context: { ...good.context, straddleUsage: { capabilities: [], notifications: [], directApi: false, files: ['../.env'] } } }],
     ['control character in SDK version', { context: { ...good.context, straddleSdk: { package: 'straddle', version: '\x071', manifest: 'Gemfile' } } }],
@@ -221,13 +222,14 @@ test('loadReceipt preserves current notifications and drops only ambiguous legac
   const receipt = newReceipt({ repo, program: 'add', pid: process.pid });
   receipt.context.addCapability = 'webhooks';
   receipt.context.straddleUsage = {
-    capabilities: [], notifications: ['webhook', 'polling_endpoint', 'status_polling'], directApi: false, files: [],
+    capabilities: [], notifications: ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling'], directApi: false, files: [],
   };
+  receipt.context.notificationSource = 'default';
   saveReceipt(receipt);
   const current = loadReceipt(repo);
   assert.equal(current.kind, 'found');
-  assert.deepEqual(current.receipt.context.straddleUsage?.notifications, ['webhook', 'polling_endpoint', 'status_polling']);
-
+  assert.deepEqual(current.receipt.context.straddleUsage?.notifications, ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling']);
+  assert.equal(current.receipt.context.notificationSource, 'default');
   function loadWith(notifications: unknown[]) {
     const straddleUsage = { ...receipt.context.straddleUsage, notifications };
     writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify({
@@ -242,7 +244,7 @@ test('loadReceipt preserves current notifications and drops only ambiguous legac
   }
   for (const invalid of [
     ['unknown'], [null], ['polling', 'polling'], ['status_polling', 'status_polling'],
-    ['webhook', 'polling_endpoint', 'status_polling', 'polling'],
+    ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling', 'polling'],
   ]) {
     assert.equal(loadWith(invalid).kind, 'invalid', JSON.stringify(invalid));
   }
