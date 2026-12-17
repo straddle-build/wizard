@@ -29,7 +29,9 @@ Run `straddle-wizard agent-context --json` to [discover commands and their appro
 
 Run `straddle-wizard` to open Home. You don't need a project, an agent, or a Straddle account to browse. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project while keeping typing and task selection usable. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Home shows your active agent. Wizard uses the agent that launched it or your saved choice. If neither exists, Wizard selects the only signed-in agent automatically or asks once and remembers your choice when several are signed in. If your saved agent isn't ready, Wizard asks before using another one. Choose **Change agent** on Home to switch without losing a typed draft. If no agent is signed in, you can still browse Home. Wizard keeps your question, shows relevant docs links, and opens setup instructions only when you ask for them or start a task that needs an agent.
+Home shows your active agent and session environment. Every fresh launch starts in **Sandbox** unless you pass `--env production` or set `STRADDLE_ENVIRONMENT=production`. Wizard never saves the environment to disk. Choose **Switch environment** on Home (or search `environment`, `sandbox`, or `production` in Ctrl+K) to toggle for the current session without losing a typed draft. Production mode allows read-only checks (`go-live`, `audit`, `upgrade`, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`) and blocks build or write tasks with a one-step option to switch back to Sandbox. Wizard does not sandbox your coding agent from running the Straddle CLI directly. See [Switch environment](docs/usage.md#switch-environment).
+
+Wizard uses the agent that launched it or your saved choice. If neither exists, Wizard selects the only signed-in agent automatically or asks once and remembers your choice when several are signed in. If your saved agent isn't ready, Wizard asks before using another one. Choose **Change agent** on Home to switch without losing a typed draft. If no agent is signed in, you can still browse Home. Wizard keeps your question, shows relevant docs links, and opens setup instructions only when you ask for them or start a task that needs an agent.
 
 Choose **Build an integration**, **Manage an integration**, **Investigate payments**, or **Developer tools**. Press Down in the full-screen workspace or enter a menu number in numbered Home. You can also type a public question and press Enter to ask with your active agent. Answers in Wizard require a plugin with `straddle-ask`. Plugin 0.1.6 doesn't include it.
 
@@ -47,14 +49,14 @@ npx @straddlecom/wizard@latest
 The guided run takes you through the following steps:
 
 1. Confirm the detected language, framework, and existing payment providers.
-2. Choose charges, payouts, or both; your integration type; an SDK; and a notification method. Leave a choice undecided if you need help during planning.
+2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Review or change those choices in the draft. Leave a choice undecided if you need help during planning.
 3. Choose your coding agent and Auto or Manual mode.
 4. Review the plugin download and any setup commands Wizard proposes.
 5. Work with your agent to approve the integration plan, implement it, test it in sandbox, and check production readiness.
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 
-You can plan without a key. Before implementation or testing, use a saved Straddle CLI login or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
+You can plan without a key. Before implementation or testing, run `straddle auth login`, use a saved Straddle CLI login, or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
 
 In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
@@ -69,7 +71,7 @@ To save the exported key for the Straddle CLI, pipe it to the CLI. This replaces
 printf '%s\n' "$STRADDLE_API_KEY" | straddle auth set-token --stdin
 ```
 
-Leave `STRADDLE_API_KEY` unset to use a saved login. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
+Leave `STRADDLE_API_KEY` unset to use a saved login. In an interactive terminal, including with `--plain`, Wizard offers **Sign in with Straddle (opens browser)** or a hidden key field. It asks before checking an entered key and again before saving it for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
 
 ## Choose how your agent runs
 

@@ -1,4 +1,18 @@
 // Routing data only. What each skill does lives in the versioned skill bundle, never here.
+export type WizardEnvironment = 'sandbox' | 'production';
+
+export const PRODUCTION_WARNING_COPY = 'Production · live account, read-only. Your coding agent can still run the Straddle CLI. Wizard does not sandbox it from the CLI.';
+
+export function resolveEnvironment(
+  flag: string | undefined,
+  envValue: string | undefined,
+): { ok: true; environment: WizardEnvironment } | { ok: false; message: string } {
+  const raw = flag !== undefined ? flag : envValue;
+  if (raw === undefined) return { ok: true, environment: 'sandbox' };
+  if (raw === 'sandbox' || raw === 'production') return { ok: true, environment: raw };
+  return { ok: false, message: 'Use --env sandbox or --env production.' };
+}
+
 
 export const INTEGRATION_PLAN = 'straddle-integration-plan.md';
 export const PLAN_VISUAL = 'straddle-plan-visual.html';
@@ -67,6 +81,8 @@ export interface SkillRoute {
   // The report the skill writes for the developer, shown at the end of a session in a terminal. Independent of
   // `record`: Audit writes one but finishes on its handoff, and a plan is shown on its own screen.
   report?: string;
+  // Whether this skill is safe to run in Production (read-only / live-safe). Defaults to false (fail-closed).
+  productionAllowed?: boolean;
 }
 
 const ROUTES = {
@@ -76,8 +92,8 @@ const ROUTES = {
   'straddle-test': { title: 'Test', advanceOn: ['passed'], requiresAnyOf: [INTEGRATION_PLAN, MIGRATION_PLAN], editGate: [INTEGRATION_PLAN, MIGRATION_PLAN], sendsStraddleRequests: true, record: { file: 'straddle-test-evidence.md', finished: 'complete' }, report: 'straddle-test-evidence.md' },
   'straddle-get-started': { title: 'Get Started', advanceOn: ['routed', 'needs_input'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false },
   'straddle-migrate': { title: 'Migrate', advanceOn: ['migrated'], requiresAnyOf: [], editGate: [MIGRATION_PLAN], sendsStraddleRequests: false, record: { file: MIGRATION_REPORT, finished: 'migrated' }, report: MIGRATION_REPORT },
-  'straddle-go-live': { title: 'Go Live', advanceOn: ['ready'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false, record: { file: 'straddle-go-live-report.md', finished: 'ready' }, report: 'straddle-go-live-report.md' },
-  'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: false, report: AUDIT_REPORT },
+  'straddle-go-live': { title: 'Go Live', advanceOn: ['ready'], requiresAnyOf: [], editGate: [INTEGRATION_PLAN], sendsStraddleRequests: false, productionAllowed: true, record: { file: 'straddle-go-live-report.md', finished: 'ready' }, report: 'straddle-go-live-report.md' },
+  'straddle-audit': { title: 'Audit', advanceOn: ['findings', 'clean'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: false, productionAllowed: true, report: AUDIT_REPORT },
   'straddle-quickstart': { title: 'Quickstart', advanceOn: ['ready'], requiresAnyOf: [], editGate: [], sendsStraddleRequests: true },
 } as const satisfies Record<string, SkillRoute>;
 
@@ -95,6 +111,25 @@ export function isKnownSkill(name: string): name is KnownSkillName {
 
 export function isSkillId(name: string): boolean {
   return SKILL_ID.test(name) && name !== 'constructor' && name !== 'prototype' && name !== '__proto__';
+}
+
+const PRODUCTION_ALLOWED_EXTRA_SKILLS: ReadonlySet<string> = new Set([
+  REVIEW_SKILL,
+  ASK_SKILL,
+  'straddle-upgrade',
+  'straddle-investigate',
+]);
+
+export function isProductionAllowedSkill(skill: SkillName): boolean {
+  if (isKnownSkill(skill)) return Boolean(SKILLS[skill].productionAllowed);
+  return PRODUCTION_ALLOWED_EXTRA_SKILLS.has(skill);
+}
+
+export function isProductionAllowedProgram(name: ProgramName): boolean {
+  if (name.startsWith('skill:')) return isProductionAllowedSkill(name.slice('skill:'.length) as SkillName);
+  if (!Object.hasOwn(PROGRAMS, name)) return false;
+  const program = PROGRAMS[name as keyof typeof PROGRAMS];
+  return program.skills.length > 0 && program.skills.every((skill) => isProductionAllowedSkill(skill));
 }
 
 export function skillRoute(skill: SkillName): SkillRoute {

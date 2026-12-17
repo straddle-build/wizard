@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from './add.ts';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
@@ -17,12 +17,17 @@ import {
   DASHBOARD_API_KEYS_URL, DASHBOARD_PAYMENTS_URL, DASHBOARD_WEBHOOKS_URL,
   dashboardSelectionNote, dashboardWebhooksGuidance, isAllowedDashboardUrl, openDashboardUrl,
 } from './dashboard.ts';
+import { readObservedEvents } from './events.ts';
 import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
 import { looksPrivate } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
-import { ASK_SKILL, isSkillId } from './programs.ts';
-import { loadReceipt } from './receipt.ts';
+import {
+  ASK_SKILL, PRODUCTION_WARNING_COPY, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId, programSkills,
+  type WizardEnvironment,
+} from './programs.ts';
+import { nextStep, progress } from './progress.ts';
+import { WIZARD_DIR, loadReceipt } from './receipt.ts';
 import type { Option } from './ui.ts';
 import { findActions, isWhichQuery } from './which.ts';
 import { clean, type Action, type PagePatch, type View } from './workspace-screen.ts';
@@ -31,6 +36,7 @@ type Show = (view: View) => Promise<Action>;
 interface HomeOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
+  environment?: WizardEnvironment;
   show: Show;
   update?: (patch: PagePatch) => void;
   promptIfIdle?: (action: Action) => boolean;
@@ -39,6 +45,79 @@ interface HomeOptions {
   run: (args: string[], project?: string) => Promise<void>;
   openUrl?: (url: string) => boolean | void;
   cli?: Parameters<typeof runInvestigation>[0]['cli'];
+}
+
+export const PRODUCTION_HOME_IDS: ReadonlySet<string> = new Set([
+  'investigate',
+  'investigate.live',
+  'dashboard.webhooks',
+  'go-live',
+  'audit',
+  'audit.area',
+  'upgrade',
+  'upgrade.json',
+  'review',
+  'doctor',
+  'status',
+  'ask',
+  'reference',
+  'log',
+  'summary',
+  'skill.list',
+  'environment',
+  'agent',
+  'project',
+  'exit',
+  'find',
+  'agent-context',
+  'which',
+  'help',
+  'version',
+]);
+
+export function isProductionAllowedHomeId(id: string): boolean {
+  if (PRODUCTION_HOME_IDS.has(id)) return true;
+  if (id.startsWith('investigate.') || id.startsWith('playbook.')) return true;
+  if (id.startsWith('audit.') && id !== 'audit.fix') return true;
+  return false;
+}
+
+const ENV_EXCLUDED_HOME_IDS: ReadonlySet<string> = new Set([
+  'agent-context',
+  'which',
+  'help',
+  'version',
+  'mcp.tutorial',
+  'companion',
+]);
+
+function environmentItem(environment: WizardEnvironment) {
+  return {
+    label: 'Switch environment',
+    value: 'environment',
+    hint: environment === 'production'
+      ? 'PRODUCTION · Live account, read-only · Switch to Sandbox'
+      : 'SANDBOX · Test data · Switch to Production',
+  };
+}
+
+function resumeAllowedInProduction(project: string): boolean {
+  const loaded = loadReceipt(project);
+  if (loaded.kind !== 'found') return false;
+  const { receipt } = loaded;
+  if (isProductionAllowedProgram(receipt.program)) return true;
+  const skills = programSkills(receipt.program, receipt.context.providers ?? []);
+  const items = progress(
+    project,
+    receipt.exclude,
+    skills.map(skill => ({ skill, total: 0 })),
+    readObservedEvents(join(project, WIZARD_DIR, 'events.jsonl')).events,
+    false,
+    receipt.program,
+    receipt.context.addCapability,
+  );
+  const next = nextStep(items);
+  return next === null || isProductionAllowedSkill(next);
 }
 
 const groups = [
@@ -339,7 +418,7 @@ async function showDashboardLinkMenu(
   }
 }
 
-async function investigate(opts: HomeOptions, id?: string) {
+async function investigate(opts: HomeOptions, environment: WizardEnvironment, id?: string) {
   const { show, env, cli } = opts;
   const items = [
     ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
@@ -348,7 +427,7 @@ async function investigate(opts: HomeOptions, id?: string) {
   for (; ;) {
     const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the live read asks to read your account.']);
     if (selected === 'investigate.live') {
-      const result = await runInvestigation({ show, env, cli });
+      const result = await runInvestigation({ show, env, cli, values: { env: environment } });
       if (result.lines.length) {
         const dashboardUrl = !result.code && result.dashboardUrl && isAllowedDashboardUrl(result.dashboardUrl)
           ? result.dashboardUrl
@@ -368,7 +447,7 @@ async function investigate(opts: HomeOptions, id?: string) {
   }
 }
 
-async function find(show: Show, draft: string, catalog: Catalog) {
+async function find(show: Show, draft: string, catalog: Catalog, environment: WizardEnvironment) {
   const ask = catalog.actions.find(action => action.id === 'ask')!.argv.join(' ');
   let query = draft.trim();
   for (; ;) {
@@ -376,6 +455,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
     if (!query) return { draft };
     if (looksPrivate(query)) return { draft: query, id: 'ask' };
     const webhook = /\bwebhooks?\b/i.test(query);
+    const envQuery = /\b(env(ironment)?|production|prod|sandbox|live)\b/i.test(query);
     const results = matches(catalog, query);
     const items = results.filter(m => m.id !== 'ask').map(m => ({
       value: m.id, label: m.id === 'add.webhooks' ? 'Add webhooks to this project' : m.title,
@@ -383,6 +463,13 @@ async function find(show: Show, draft: string, catalog: Catalog) {
       `Effects: ${m.effects.join(', ').replaceAll('_', ' ') || 'none'}`, `Approval: ${m.approval}`].join('\n'),
     }));
     const id = await choose(show, 'Find an action', [
+      ...(envQuery ? [{
+        value: 'environment',
+        label: 'Switch environment',
+        hint: environment === 'production'
+          ? 'Currently PRODUCTION (live account, read-only). Switch to Sandbox for this session.'
+          : 'Currently SANDBOX. Switch to Production (live account, read-only) for this session.',
+      }] : []),
       ...items,
       {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
@@ -395,7 +482,7 @@ async function find(show: Show, draft: string, catalog: Catalog) {
       }, { value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },
       { value: 'edit', label: 'Edit search' },
-    ], [query, ...(results.length ? [] : ['No matching tasks. Ask about public docs or browse tasks.'])]);
+    ], [query, ...(results.length || envQuery ? [] : ['No matching tasks. Ask about public docs or browse tasks.'])]);
     if (id !== 'edit' && id !== 'which') return { draft: query, id };
     query = await input(show, 'Find an action', [query]) ?? '';
     if (!query) return { draft };
@@ -431,6 +518,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   const prefix = tokens.join(' ');
   const catalog = buildAgentContext(undefined, tokens);
   let project: string | undefined;
+  let environment: WizardEnvironment = opts.environment ?? 'sandbox';
   const inheritedLauncher = launchingAgent(opts.env);
   let launcher = inheritedLauncher;
   let saved: ClientName | null = loadAgentPreference(opts.env);
@@ -440,16 +528,74 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
   let sessionOnly = false;
   let interacted = false;
   let pickerDismissed = false;
-  const home = { draft: '', placeholder: 'Try "How do payment holds work?"', agent: '', suggest: (draft: string) => suggest(catalog, draft) };
+  const home = {
+    draft: '',
+    placeholder: 'Try "How do payment holds work?"',
+    agent: '',
+    environment,
+    suggest: (draft: string) => suggest(catalog, draft),
+  };
   const resolveHome = () => resolveAgent({ task: 'handoff', launcher, saved, readiness });
   const buildItems = () => {
     const display = agentDisplay(resolveHome(), saved);
     home.agent = display.badge;
+    home.environment = environment;
     const select = { label: project ? 'Switch or clear project' : 'Select project', value: 'project' };
     return [
       { label: 'Ask about public docs', value: 'ask' }, ...groups,
-      ...(project ? savedWork(project, prefix, opts.env) : []), { label: 'Find an action', value: 'find' }, select, display.item, { label: 'Exit', value: 'exit' },
+      ...(project ? savedWork(project, prefix, opts.env) : []),
+      { label: 'Find an action', value: 'find' },
+      select,
+      display.item,
+      environmentItem(environment),
+      { label: 'Exit', value: 'exit' },
     ];
+  };
+  const switchEnvironment = async () => {
+    const options: (Option<WizardEnvironment> & { tag?: string })[] = [
+      {
+        value: 'sandbox',
+        label: 'Sandbox',
+        tag: environment === 'sandbox' ? 'Active' : undefined,
+        hint: 'Test data · Full build, integrate, test, and inspection flows',
+      },
+      {
+        value: 'production',
+        label: 'Production',
+        tag: environment === 'production' ? 'Active' : undefined,
+        hint: 'Live account, read-only · Inspection, audit, review, go-live, upgrade, and ask only',
+      },
+    ];
+    const action = await show({
+      kind: 'menu',
+      title: 'Switch environment (this session only)',
+      lines: [
+        environment === 'production'
+          ? PRODUCTION_WARNING_COPY
+          : 'Environment applies to this session only. Every fresh launch starts in Sandbox.',
+        'Production mode allows read-only checks and blocks build or write flows.',
+      ],
+      items: options,
+      index: environment === 'production' ? 1 : 0,
+    });
+    if (action.kind !== 'choose') return;
+    environment = options[action.index]!.value;
+    home.environment = environment;
+  };
+  const offerSandboxSwitch = async (taskLabel: string): Promise<boolean> => {
+    const switched = await choose(
+      show,
+      `${taskLabel} is only available in Sandbox`,
+      [
+        { label: 'Switch to Sandbox and continue', value: true, hint: 'Switch this session to Sandbox and run this task' },
+        { label: 'Cancel', value: false, hint: 'Stay in Production and return to Home' },
+      ],
+      [PRODUCTION_WARNING_COPY, 'Build, setup, plan, integrate, test, migrate, adopt, add capability, and MCP write tasks require Sandbox.'],
+    );
+    if (!switched) return false;
+    environment = 'sandbox';
+    home.environment = 'sandbox';
+    return true;
   };
   const startDetection = () => {
     abort.current.abort();
@@ -546,8 +692,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       opts.update?.({ items });
     };
     const action = await show({
-      kind: 'home', title: 'Straddle Wizard', home, items,
-      project: project ? clean(basename(project) || project) : 'No project selected', lines: ['No account needed', home.placeholder]
+      kind: 'home', title: 'Straddle Wizard', home, items, environment,
+      project: project ? clean(basename(project) || project) : 'No project selected',
+      lines: environment === 'production' ? [PRODUCTION_WARNING_COPY, home.placeholder] : [home.placeholder],
     });
     refreshAgent = undefined;
     if (action.kind === 'agent') {
@@ -563,10 +710,14 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       continue;
     }
     if (id === 'find') {
-      const found = await find(show, home.draft, catalog);
-      home.draft = found.draft;
+      const found = await find(show, home.draft, catalog, environment);
+      if (found.id !== 'environment') home.draft = found.draft;
       if (!found.id || found.id === 'home') continue;
       id = found.id;
+    }
+    if (id === 'environment') {
+      await switchEnvironment();
+      continue;
     }
     if (id === 'build' || id === 'manage' || id === 'tools') {
       const choices = id === 'build' ? build(prefix) : id === 'manage' ? [...manage, select] : tools;
@@ -583,7 +734,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       continue;
     }
     if (id === 'investigate' || id === 'investigate.live' || id.startsWith('playbook.')) {
-      await investigate(opts, id === 'investigate' || id === 'playbook.list' ? undefined : id);
+      await investigate(opts, environment, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }
     if (id === 'dashboard.webhooks') {
@@ -617,6 +768,11 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       });
       continue;
     }
+    if (environment === 'production' && id !== 'resume' && id !== 'skill.run' && !isProductionAllowedHomeId(id)) {
+      const label = catalog.actions.find(a => a.id === id)?.title
+        ?? (id === 'capabilities' ? 'Add a capability' : id);
+      if (!await offerSandboxSwitch(label)) continue;
+    }
     if (id === 'capabilities') {
       const picked = await choose(show, 'Add a capability', ADD_CAPABILITIES.map(slug => ({
         label: `Add ${ADD_CAPABILITY_SPECS[slug].label.toLowerCase()}`, value: `add.${slug}`, hint: ADD_CAPABILITY_SPECS[slug].summary,
@@ -629,6 +785,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     if (id === 'skill.run' || id === 'audit.area') {
       const target = await pluginTarget(opts, id === 'skill.run');
       if (!target) continue;
+      if (id === 'skill.run' && environment === 'production' && !isProductionAllowedSkill(target)) {
+        if (!await offerSandboxSwitch(target)) continue;
+      }
       if (id === 'skill.run' && target === ASK_SKILL) id = 'ask';
       args = id === 'audit.area' ? ['audit', target] : target === 'list' || target === 'run' ? ['skill', 'run', target] : ['skill', target];
     }
@@ -662,7 +821,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     // A project task runs in its directory, as the direct command would, so a monorepo root still asks which app.
     const scoped = command.flags.includes('--dir');
     if (scoped && !(project ??= await selectProject(show, cwd))) continue;
-    // Leave saved preferences to the child so it can check readiness and honor manual handoffs.
+    if (id === 'resume' && environment === 'production' && project && !resumeAllowedInProduction(project)) {
+      if (!await offerSandboxSwitch('Resume saved work')) continue;
+    }
     const needsOverride = sessionOnly || launcher !== inheritedLauncher;
     if (needsOverride && saved && (scoped || id === 'quickstart') && command.flags.includes('--client')) {
       if (id === 'review' && !supportsTask(saved, 'review')) {
@@ -678,6 +839,14 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
         args.push('--client', client);
       } else {
         args.push('--client', saved);
+      }
+    }
+    const supportsEnvFlag = !ENV_EXCLUDED_HOME_IDS.has(id) && !id.startsWith('playbook.');
+    if (supportsEnvFlag) {
+      if (environment === 'production') {
+        args.push('--env', 'production');
+      } else if (opts.env.STRADDLE_ENVIRONMENT && opts.env.STRADDLE_ENVIRONMENT !== 'sandbox') {
+        args.push('--env', 'sandbox');
       }
     }
     abort.current.abort();

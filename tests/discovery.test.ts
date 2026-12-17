@@ -875,68 +875,68 @@ test('detects provider manifests, SDK packages, and live integration-point files
     expectedPackages: string[];
     expectedFiles: string[];
   }> = [
-    {
-      provider: 'stripe',
-      label: 'Stripe',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { '@stripe/stripe-js': '^4.0.0', stripe: '17.0.0' } }),
-        'src/checkout.ts': "import Stripe from 'stripe';\nconst intent = await stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
-        'src/webhooks.ts': "const event = stripe.webhooks.constructEvent(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);\n",
-        'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n',
+      {
+        provider: 'stripe',
+        label: 'Stripe',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { '@stripe/stripe-js': '^4.0.0', stripe: '17.0.0' } }),
+          'src/checkout.ts': "import Stripe from 'stripe';\nconst intent = await stripe.paymentIntents.create({ payment_method_types: ['us_bank_account'] });\n",
+          'src/webhooks.ts': "const event = stripe.webhooks.constructEvent(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);\n",
+          'src/math.ts': 'export const add = (a: number, b: number) => a + b;\n',
+        },
+        expectedManifests: ['package.json'],
+        expectedPackages: ['@stripe/stripe-js', 'stripe'],
+        expectedFiles: ['src/checkout.ts', 'src/webhooks.ts'],
       },
-      expectedManifests: ['package.json'],
-      expectedPackages: ['@stripe/stripe-js', 'stripe'],
-      expectedFiles: ['src/checkout.ts', 'src/webhooks.ts'],
-    },
-    {
-      provider: 'plaid',
-      label: 'Plaid',
-      files: {
-        'requirements.txt': 'plaid-python==25.0.0\n',
-        'app/transfers.py': 'from plaid.api import plaid_api\nclient.transfer_create(req)\n',
-        'app/utils.py': 'def ok():\n    return True\n',
+      {
+        provider: 'plaid',
+        label: 'Plaid',
+        files: {
+          'requirements.txt': 'plaid-python==25.0.0\n',
+          'app/transfers.py': 'from plaid.api import plaid_api\nclient.transfer_create(req)\n',
+          'app/utils.py': 'def ok():\n    return True\n',
+        },
+        expectedManifests: ['requirements.txt'],
+        expectedPackages: ['plaid-python'],
+        expectedFiles: ['app/transfers.py'],
       },
-      expectedManifests: ['requirements.txt'],
-      expectedPackages: ['plaid-python'],
-      expectedFiles: ['app/transfers.py'],
-    },
-    {
-      provider: 'dwolla',
-      label: 'Dwolla',
-      files: {
-        'composer.json': JSON.stringify({ require: { 'dwolla/dwolla-php': '^1.0' } }),
-        'src/DwollaClient.php': "<?php\n$url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
-        'src/Health.php': "<?php\necho 'ok';\n",
+      {
+        provider: 'dwolla',
+        label: 'Dwolla',
+        files: {
+          'composer.json': JSON.stringify({ require: { 'dwolla/dwolla-php': '^1.0' } }),
+          'src/DwollaClient.php': "<?php\n$url = 'https://api-sandbox.dwolla.com/funding-sources';\n",
+          'src/Health.php': "<?php\necho 'ok';\n",
+        },
+        expectedManifests: ['composer.json'],
+        expectedPackages: ['dwolla/dwolla-php'],
+        expectedFiles: ['src/DwollaClient.php'],
       },
-      expectedManifests: ['composer.json'],
-      expectedPackages: ['dwolla/dwolla-php'],
-      expectedFiles: ['src/DwollaClient.php'],
-    },
-    {
-      provider: 'modern-treasury',
-      label: 'Modern Treasury',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { 'modern-treasury': '^2.0.0' } }),
-        'src/payouts.ts': "import ModernTreasury from 'modern-treasury';\nconst client = new ModernTreasury();\nawait client.paymentOrders.create({ originating_account_id: 'a' });\n",
-        'src/unrelated.ts': 'export const version = 1;\n',
+      {
+        provider: 'modern-treasury',
+        label: 'Modern Treasury',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { 'modern-treasury': '^2.0.0' } }),
+          'src/payouts.ts': "import ModernTreasury from 'modern-treasury';\nconst client = new ModernTreasury();\nawait client.paymentOrders.create({ originating_account_id: 'a' });\n",
+          'src/unrelated.ts': 'export const version = 1;\n',
+        },
+        expectedManifests: ['package.json'],
+        expectedPackages: ['modern-treasury'],
+        expectedFiles: ['src/payouts.ts'],
       },
-      expectedManifests: ['package.json'],
-      expectedPackages: ['modern-treasury'],
-      expectedFiles: ['src/payouts.ts'],
-    },
-    {
-      provider: 'moov',
-      label: 'Moov',
-      files: {
-        'requirements.txt': 'moovio_sdk==0.5.0\n',
-        'app/moov_pay.py': "import moovio_sdk\nrail = 'ach-debit-collect'\n",
-        'app/other.py': 'x = 42\n',
+      {
+        provider: 'moov',
+        label: 'Moov',
+        files: {
+          'requirements.txt': 'moovio_sdk==0.5.0\n',
+          'app/moov_pay.py': "import moovio_sdk\nrail = 'ach-debit-collect'\n",
+          'app/other.py': 'x = 42\n',
+        },
+        expectedManifests: ['requirements.txt'],
+        expectedPackages: ['moovio_sdk'],
+        expectedFiles: ['app/moov_pay.py'],
       },
-      expectedManifests: ['requirements.txt'],
-      expectedPackages: ['moovio_sdk'],
-      expectedFiles: ['app/moov_pay.py'],
-    },
-  ];
+    ];
 
   for (const c of cases) {
     assert.equal(PROVIDER_LABEL[c.provider], c.label);
@@ -1206,95 +1206,95 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
       files: string[];
     };
   }> = [
-    {
-      name: 'TypeScript',
-      files: {
-        'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
-        'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
-        'src/billing.ts': "import { straddle } from './straddle';\nexport async function run(account: string) {\n  await straddle.charges.create({ amount: 1000, 'Straddle-Account-Id': account });\n  await straddle.bridge.initialize({ customer_id: 'c_1' });\n  await straddle.paykeys.get('pk_1');\n}\n",
-        'src/webhooks.ts': "app.post('/webhooks/straddle', (req, res) => {\n  const sig = req.headers['straddle-signature'];\n  verifyWebhook(req.body, sig, process.env.STRADDLE_WEBHOOK_SECRET);\n});\n",
-        'src/legacy-stripe.ts': "import Stripe from 'stripe';\nconst stripe = new Stripe('k');\nexport const old = () => stripe.payouts.create({ amount: 500, currency: 'usd' });\n",
+      {
+        name: 'TypeScript',
+        files: {
+          'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '^1.0.4', stripe: '17.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+          'src/straddle.ts': "import Straddle from '@straddlecom/straddle';\nexport const straddle = new Straddle({ apiKey: process.env.STRADDLE_API_KEY });\n",
+          'src/billing.ts': "import { straddle } from './straddle';\nexport async function run(account: string) {\n  await straddle.charges.create({ amount: 1000, 'Straddle-Account-Id': account });\n  await straddle.bridge.initialize({ customer_id: 'c_1' });\n  await straddle.paykeys.get('pk_1');\n}\n",
+          'src/webhooks.ts': "app.post('/webhooks/straddle', (req, res) => {\n  const sig = req.headers['straddle-signature'];\n  verifyWebhook(req.body, sig, process.env.STRADDLE_WEBHOOK_SECRET);\n});\n",
+          'src/legacy-stripe.ts': "import Stripe from 'stripe';\nconst stripe = new Stripe('k');\nexport const old = () => stripe.payouts.create({ amount: 500, currency: 'usd' });\n",
+        },
+        expected: {
+          capabilities: ['charges', 'paykeys', 'bridge'],
+          notifications: ['webhook'],
+          directApi: false,
+          files: ['src/billing.ts', 'src/straddle.ts', 'src/webhooks.ts'],
+        },
       },
-      expected: {
-        capabilities: ['charges', 'paykeys', 'bridge'],
-        notifications: ['webhook'],
-        directApi: false,
-        files: ['src/billing.ts', 'src/straddle.ts', 'src/webhooks.ts'],
+      {
+        name: 'Python',
+        files: {
+          'pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115.0", "straddle>=1.0.4"]\n',
+          'app/payouts.py': 'from straddle import Straddle\nclient = Straddle()\nclient.payouts.create(amount=2500)\nclient.embed.accounts.create(name="Acme")\n',
+          'app/sync.py': 'import straddle\nasync def poll_events(client):\n    return client.events.list()\n',
+        },
+        expected: {
+          capabilities: ['payouts', 'embed'],
+          notifications: ['polling_endpoint'],
+          directApi: false,
+          files: ['app/payouts.py', 'app/sync.py'],
+        },
       },
-    },
-    {
-      name: 'Python',
-      files: {
-        'pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115.0", "straddle>=1.0.4"]\n',
-        'app/payouts.py': 'from straddle import Straddle\nclient = Straddle()\nclient.payouts.create(amount=2500)\nclient.embed.accounts.create(name="Acme")\n',
-        'app/sync.py': 'import straddle\nasync def poll_events(client):\n    return client.events.list()\n',
+      {
+        name: 'Ruby',
+        files: {
+          Gemfile: "source 'https://rubygems.org'\ngem 'straddle', '~> 1.0'\n",
+          'app/services/straddle_service.rb': "require 'straddle'\nclient = Straddle::Client.new\nclient.charges.create(amount: 100)\nclient.paykeys.review('pk_1')\n",
+        },
+        expected: {
+          capabilities: ['charges', 'paykeys'],
+          notifications: [],
+          directApi: false,
+          files: ['app/services/straddle_service.rb'],
+        },
       },
-      expected: {
-        capabilities: ['payouts', 'embed'],
-        notifications: ['polling_endpoint'],
-        directApi: false,
-        files: ['app/payouts.py', 'app/sync.py'],
+      {
+        name: 'Go',
+        files: {
+          'go.mod': 'module shop\n\nrequire github.com/straddle-build/straddle-go/v2 v2.1.0\n',
+          'payments/straddle.go': [
+            'package payments',
+            'import straddle "github.com/straddle-build/straddle-go/v2"',
+            'func run(ctx context.Context) {',
+            '  client := straddle.NewClient()',
+            '  client.Charges.New(ctx, straddle.ChargeNewParams{})',
+            '  client.Payouts.New(ctx, straddle.PayoutNewParams{})',
+            '  client.Events.List(ctx, straddle.EventListParams{})',
+            '}',
+          ].join('\n'),
+        },
+        expected: {
+          capabilities: ['charges', 'payouts'],
+          notifications: ['polling_endpoint'],
+          directApi: false,
+          files: ['payments/straddle.go'],
+        },
       },
-    },
-    {
-      name: 'Ruby',
-      files: {
-        Gemfile: "source 'https://rubygems.org'\ngem 'straddle', '~> 1.0'\n",
-        'app/services/straddle_service.rb': "require 'straddle'\nclient = Straddle::Client.new\nclient.charges.create(amount: 100)\nclient.paykeys.review('pk_1')\n",
+      {
+        name: 'C#',
+        files: {
+          'Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Straddle" Version="1.2.0" /></ItemGroup></Project>',
+          'Services/Payments.cs': [
+            'using Straddle;',
+            'public class Payments {',
+            '  public async Task Run() {',
+            '    var client = new StraddleClient();',
+            '    await client.Embed.Accounts.CreateAsync();',
+            '    await client.Bridge.InitializeAsync();',
+            '    await client.Webhooks.VerifyAsync();',
+            '  }',
+            '}',
+          ].join('\n'),
+        },
+        expected: {
+          capabilities: ['bridge', 'embed'],
+          notifications: ['webhook'],
+          directApi: false,
+          files: ['Services/Payments.cs'],
+        },
       },
-      expected: {
-        capabilities: ['charges', 'paykeys'],
-        notifications: [],
-        directApi: false,
-        files: ['app/services/straddle_service.rb'],
-      },
-    },
-    {
-      name: 'Go',
-      files: {
-        'go.mod': 'module shop\n\nrequire github.com/straddle-build/straddle-go/v2 v2.1.0\n',
-        'payments/straddle.go': [
-          'package payments',
-          'import straddle "github.com/straddle-build/straddle-go/v2"',
-          'func run(ctx context.Context) {',
-          '  client := straddle.NewClient()',
-          '  client.Charges.New(ctx, straddle.ChargeNewParams{})',
-          '  client.Payouts.New(ctx, straddle.PayoutNewParams{})',
-          '  client.Events.List(ctx, straddle.EventListParams{})',
-          '}',
-        ].join('\n'),
-      },
-      expected: {
-        capabilities: ['charges', 'payouts'],
-        notifications: ['polling_endpoint'],
-        directApi: false,
-        files: ['payments/straddle.go'],
-      },
-    },
-    {
-      name: 'C#',
-      files: {
-        'Api.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Straddle" Version="1.2.0" /></ItemGroup></Project>',
-        'Services/Payments.cs': [
-          'using Straddle;',
-          'public class Payments {',
-          '  public async Task Run() {',
-          '    var client = new StraddleClient();',
-          '    await client.Embed.Accounts.CreateAsync();',
-          '    await client.Bridge.InitializeAsync();',
-          '    await client.Webhooks.VerifyAsync();',
-          '  }',
-          '}',
-        ].join('\n'),
-      },
-      expected: {
-        capabilities: ['bridge', 'embed'],
-        notifications: ['webhook'],
-        directApi: false,
-        files: ['Services/Payments.cs'],
-      },
-    },
-  ];
+    ];
 
   for (const c of cases) {
     const repo = tempDir(`straddle-sdk-${c.name.toLowerCase().replace(/[^a-z]/g, '')}`);
@@ -1307,7 +1307,8 @@ test('inventories active Straddle SDK capabilities, notifications, and files acr
 
 test('recognizes the versioned payment events a Straddle webhook consumes', () => {
   const repo = nextRepo();
-  writeFiles(repo, { 'events.ts': `app.post('/webhooks/straddle', ({ body }) => {
+  writeFiles(repo, {
+    'events.ts': `app.post('/webhooks/straddle', ({ body }) => {
     switch (body.type) {
       case 'charge.event.v1': return updateCharge(body.data);
       case 'payout.event.v1': return updatePayout(body.data);
@@ -1377,6 +1378,107 @@ while True:
   assert.deepEqual(discover(repo, []).straddleUsage, {
     capabilities: ['charges'], notifications: ['polling_endpoint'], directApi: false, files: ['consumer.py'],
   });
+});
+
+test('detects Straddle FIFO endpoints without double-counting webhooks or false-positiving on SQS .fifo queues or generic svix', () => {
+  const fifoRepo = tempDir('straddle-fifo');
+  writeFiles(fifoRepo, {
+    'src/fifo.ts': `
+      import { Webhook } from 'svix';
+      app.post('/webhooks/straddle/fifo', async (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        const batch = wh.verify(req.rawBody, req.headers);
+        for (const event of batch) await handleEvent(event);
+        res.status(200).end();
+      });
+    `,
+  });
+  assert.deepEqual(discover(fifoRepo, []).straddleUsage?.notifications, ['fifo_endpoint']);
+
+  const sqsRepo = tempDir('straddle-sqs-fifo');
+  writeFiles(sqsRepo, {
+    'src/charges.ts': `
+      import Straddle from '@straddlecom/straddle';
+      const queueUrl = 'https://sqs.us-east-1.amazonaws.com/123456/payments.fifo';
+      const client = new Straddle();
+      await client.charges.create({ amount: 1000 } as never);
+    `,
+  });
+  assert.deepEqual(discover(sqsRepo, []).straddleUsage?.notifications, []);
+
+  const genericSvix = tempDir('generic-svix');
+  writeFiles(genericSvix, {
+    'src/webhooks.ts': `
+      import { Webhook } from 'svix';
+      const wh = new Webhook(process.env.WEBHOOK_SECRET!);
+      wh.verify(body, headers);
+    `,
+  });
+  assert.equal(discover(genericSvix, []).straddleUsage, null);
+
+  const mixedRepo = tempDir('straddle-mixed-fifo');
+  writeFiles(mixedRepo, {
+    'src/webhooks.ts': `app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);`,
+    'src/fifo.ts': `const secret = process.env.STRADDLE_FIFO_WEBHOOK_SECRET;`,
+  });
+  assert.deepEqual(discover(mixedRepo, []).straddleUsage?.notifications, ['webhook', 'fifo_endpoint']);
+});
+
+test('FIFO detection ignores non-Straddle FIFO routes and SQS helpers, and detects same-file mixed webhook + FIFO handlers', () => {
+  const nonStraddleFifo = tempDir('non-straddle-fifo');
+  writeFiles(nonStraddleFifo, {
+    'src/routes.ts': `
+      app.post('/webhooks/fifo', handleFifo);
+      app.post('/fifo-webhook', handleFifo);
+      app.post('/fifowebhooks', handleFifo);
+    `,
+  });
+  assert.equal(discover(nonStraddleFifo, []).straddleUsage, null);
+
+  const sqsHelperInStraddleWebhook = tempDir('straddle-webhook-sqs-helper');
+  writeFiles(sqsHelperInStraddleWebhook, {
+    'src/webhooks.ts': `
+      import Straddle from '@straddlecom/straddle';
+      async function processFifoEvents(messages: unknown[]) { return messages.length; }
+      app.post('/webhooks/straddle', async (req, res) => {
+        const sig = req.headers['straddle-signature'];
+        await processFifoEvents([sig]);
+        res.sendStatus(200);
+      });
+    `,
+  });
+  assert.deepEqual(discover(sqsHelperInStraddleWebhook, []).straddleUsage?.notifications, ['webhook']);
+
+  const sameFileMixed = tempDir('straddle-same-file-mixed');
+  writeFiles(sameFileMixed, {
+    'src/routes.ts': `
+      import { Webhook } from 'svix';
+      app.post('/webhooks/straddle', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        wh.verify(req.rawBody, req.headers);
+        res.sendStatus(200);
+      });
+      app.post('/webhooks/straddle/fifo', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_FIFO_WEBHOOK_SECRET!);
+        wh.verify(req.rawBody, req.headers);
+        res.sendStatus(200);
+      });
+    `,
+  });
+  assert.deepEqual(discover(sameFileMixed, []).straddleUsage?.notifications, ['webhook', 'fifo_endpoint']);
+
+  const svixBatchOnly = tempDir('straddle-svix-batch');
+  writeFiles(svixBatchOnly, {
+    'src/events.ts': `
+      import { Webhook } from 'svix';
+      app.post('/events', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        const { data } = wh.verify(req.rawBody, req.headers) as { data: Array<{ eventType: string; payload: unknown }> };
+        res.json({ count: data.length });
+      });
+    `,
+  });
+  assert.deepEqual(discover(svixBatchOnly, []).straddleUsage?.notifications, ['fifo_endpoint']);
 });
 
 test('detects direct Straddle HTTP API usage without a declared SDK and leaves greenfield repos null', () => {
@@ -1521,4 +1623,33 @@ test('detects Straddle returns and reversals capability strictly inside matched 
   const cleanUsage = discover(cleanRepo, []).straddleUsage;
   assert.deepEqual(cleanUsage?.capabilities, ['charges']);
   assert.deepEqual(cleanUsage?.files, ['src/charges.ts']);
+});
+
+test('derives envFile from manifest env-loader dependencies without reading .env files', () => {
+  const cases: Array<{ name: string; files: Record<string, string>; expected: '.env.local' | '.env' | null; framework?: string }> = [
+    { name: 'backend-with-vite', files: { 'requirements.txt': 'fastapi\npython-dotenv\n', 'package.json': JSON.stringify({ devDependencies: { vite: '^6' } }) }, expected: '.env', framework: 'FastAPI' },
+    { name: 'next', files: { 'package.json': JSON.stringify({ dependencies: { next: '15.0.0', dotenv: '^16' } }) }, expected: '.env.local', framework: 'Next.js' },
+    { name: 'vite', files: { 'package.json': JSON.stringify({ devDependencies: { vite: '^6.0.0' } }) }, expected: '.env.local', framework: 'Vite' },
+    { name: 'sveltekit', files: { 'package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '^2.0.0' } }) }, expected: '.env.local', framework: 'SvelteKit' },
+    { name: 'nuxt', files: { 'package.json': JSON.stringify({ dependencies: { nuxt: '^3.14.0' } }) }, expected: '.env', framework: 'Nuxt' },
+    { name: 'node-dotenv', files: { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0', dotenv: '^16.4.0' } }) }, expected: '.env', framework: 'Express' },
+    { name: 'python-dotenv', files: { 'requirements.txt': 'fastapi==0.115.0\npython-dotenv==1.0.1\n' }, expected: '.env', framework: 'FastAPI' },
+    { name: 'ruby-dotenv-rails', files: { Gemfile: "source 'https://rubygems.org'\ngem 'rails'\ngem 'dotenv-rails'\n" }, expected: '.env', framework: 'Rails' },
+    { name: 'go-godotenv', files: { 'go.mod': 'module app\n\nrequire github.com/joho/godotenv v1.5.1\n' }, expected: '.env' },
+    { name: 'dotnet-env', files: { 'App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="DotNetEnv" Version="3.1.1" /></ItemGroup></Project>' }, expected: '.env', framework: 'ASP.NET Core' },
+    { name: 'none', files: { 'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }) }, expected: null, framework: 'Express' },
+  ];
+  for (const c of cases) {
+    const dir = tempDir(`envfile-${c.name}`);
+    writeFiles(dir, {
+      ...c.files,
+      '.env': 'STRADDLE_API_KEY=sk_test_must_not_be_opened\n',
+      '.env.local': 'STRADDLE_API_KEY=sk_test_must_not_be_opened_local\n',
+    });
+    const facts = discover(dir, []);
+    assert.equal(facts.envFile, c.expected, c.name);
+    if (c.framework) assert.equal(facts.framework.value, c.framework, c.name);
+    assert.ok(facts.excluded.some((e) => e.path === '.env' && e.reason === 'environment file'), c.name);
+    assert.ok(facts.excluded.some((e) => e.path === '.env.local' && e.reason === 'environment file'), c.name);
+  }
 });

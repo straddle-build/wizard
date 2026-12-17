@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { detectPickerAgents, displayCommand, inspectClient, reviewCommand } from '../src/clients.ts';
+import { detectPickerAgents, displayCommand, inspectClient, launchCommand, managedMcpServer, reviewCommand } from '../src/clients.ts';
 import { prepareCommand, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { claudeHook, claudeStatusLine } from '../src/journey.ts';
 import { pidAlive } from '../src/receipt-store.ts';
@@ -206,4 +206,105 @@ test('terminateProcessTree stops the process and its descendants with taskkill',
   await exited;
   for (let i = 0; i < 50 && alive(grandchild); i++) await sleep(100);
   assert.equal(alive(grandchild), false, 'the grandchild stopped too');
+});
+
+test('managed MCP inline --mcp-config JSON and Codex -c TOML preserve Windows paths with spaces', () => {
+  const mcp = managedMcpServer(
+    'C:\\Program Files\\Straddle CLI\\straddle.exe',
+    'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml',
+    'production',
+  );
+  const base = {
+    skill: 'straddle-go-live',
+    repo: 'C:\\Users\\Jane Doe\\my repo',
+    context: 'Straddle Wizard program: straddle-go-live. Start at straddle-go-live.',
+    settingsPath: 'C:\\Users\\Jane Doe\\my repo\\.straddle-wizard\\settings.json',
+    pluginDir: 'C:\\Users\\Jane Doe\\bundle dir',
+    resume: null,
+    mcp,
+  } as const;
+  const claude = launchCommand({ ...base, client: 'claude' });
+  assert.equal(claude.args[0], '--mcp-config');
+  assert.deepEqual(JSON.parse(claude.args[1]!), {
+    mcpServers: {
+      'straddle-api': {
+        type: 'stdio',
+        command: 'C:\\Program Files\\Straddle CLI\\straddle.exe',
+        args: ['mcp', 'stdio', '--config', 'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml', '--env', 'production'],
+      },
+    },
+  });
+  const codex = launchCommand({ ...base, client: 'codex' });
+  assert.equal(codex.args[0], '-c');
+  assert.equal(
+    codex.args[1],
+    'mcp_servers={"straddle-api"={command="C:\\\\Program Files\\\\Straddle CLI\\\\straddle.exe",args=["mcp","stdio","--config","C:\\\\Users\\\\Jane Doe\\\\.config\\\\straddle\\\\config.toml","--env","production"],enabled=true}}',
+  );
+});
+
+test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims and paths with spaces', { skip }, () => {
+  const dir = join(tempDir('mcp-cmd'), 'Program Files & Tools');
+  mkdirSync(dir);
+  const stub = argvStub(dir);
+  const plainBin = join(dir, 'agent-plain.cmd');
+  writeFileSync(plainBin, `@echo off\r\n"${process.execPath}" "%~dp0${basename(stub)}" %*\r\n`);
+  const entry = join(dir, 'node_modules', 'agent', 'cli.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, readFileSync(stub));
+  const shimBin = join(dir, 'agent.cmd');
+  writeFileSync(shimBin, [
+    '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0',
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"', '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')',
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\agent\\cli.js" %*', '',
+  ].join('\r\n'));
+  const mcp = managedMcpServer(
+    'C:\\Program Files\\Straddle CLI\\straddle.exe',
+    'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml',
+    'production',
+  );
+  const expectedClaudeMcp = {
+    mcpServers: {
+      'straddle-api': {
+        type: 'stdio',
+        command: 'C:\\Program Files\\Straddle CLI\\straddle.exe',
+        args: ['mcp', 'stdio', '--config', 'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml', '--env', 'production'],
+      },
+    },
+  };
+  const expectedCodexToml =
+    'mcp_servers={"straddle-api"={command="C:\\\\Program Files\\\\Straddle CLI\\\\straddle.exe",args=["mcp","stdio","--config","C:\\\\Users\\\\Jane Doe\\\\.config\\\\straddle\\\\config.toml","--env","production"],enabled=true}}';
+  const base = {
+    skill: 'straddle-go-live',
+    repo: dir,
+    context: 'Straddle Wizard program: straddle-go-live. Start at straddle-go-live.',
+    settingsPath: join(dir, 'settings.json'),
+    pluginDir: join(dir, 'bundle dir'),
+    resume: null,
+    mcp,
+  } as const;
+  for (const client of ['claude', 'codex'] as const) {
+    const cmd = launchCommand({ ...base, client });
+    assert.match(cmd.args.at(-1)!, /\n/, `${client} prompt is multiline`);
+
+    const flags = cmd.args.slice(0, -1);
+    const plainPrepared = prepareCommand(plainBin, flags, process.env);
+    assert.notEqual(plainPrepared.bin, process.execPath, `${client}: plain .cmd wrapper goes through cmd.exe`);
+    const plainReceived = JSON.parse(execFileSync(plainPrepared.bin, plainPrepared.args, { ...plainPrepared.options, encoding: 'utf8' })) as string[];
+    assert.deepEqual(plainReceived, flags, `${client} plain .cmd`);
+
+    const shimPrepared = prepareCommand(shimBin, cmd.args, process.env);
+    assert.equal(shimPrepared.bin, process.execPath, `${client}: npm .cmd shim runs through Node directly`);
+    const shimReceived = JSON.parse(execFileSync(shimPrepared.bin, shimPrepared.args, { ...shimPrepared.options, encoding: 'utf8' })) as string[];
+    assert.deepEqual(shimReceived, cmd.args, `${client} npm .cmd shim`);
+
+    for (const [label, received] of [['plain .cmd', plainReceived], ['npm .cmd shim', shimReceived]] as const) {
+      if (client === 'claude') {
+        assert.equal(received[0], '--mcp-config', `${client} ${label}`);
+        assert.deepEqual(JSON.parse(received[1]!), expectedClaudeMcp, `${client} ${label}`);
+      } else {
+        assert.equal(received[0], '-c', `${client} ${label}`);
+        assert.equal(received[1], expectedCodexToml, `${client} ${label}`);
+      }
+    }
+  }
 });

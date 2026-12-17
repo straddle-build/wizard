@@ -262,12 +262,12 @@ async function interview(t: TestContext, numbered: boolean) {
 const privateData = /private-shop|wizard-choice-ask|private-framework|private-language|private-key|suggested|charge\.event|payout\.event/;
 
 for (const numbered of [false, true]) {
-  test(`${numbered ? 'Numbered' : 'Terminal'} keeps all four choices and prior answers intact across Ask and follow-ups`, {
+  test(`${numbered ? 'Numbered' : 'Terminal'} keeps upfront choices and Advanced payment updates intact across Ask and follow-ups`, {
     skip: !numbered && !rich, timeout: 30000,
   }, async t => {
     const ui = await interview(t, numbered);
     ui.agent();
-    for (const [field, label] of ['Payouts only', 'SaaS platform', 'Python', 'FIFO endpoint'].entries()) {
+    for (const [field, label] of ['Payouts only', 'SaaS platform', 'Python'].entries()) {
       const original = await ui.next('edit');
       const previous = structuredClone(original.summary);
       const initialIndex = original.index;
@@ -286,19 +286,11 @@ for (const numbered of [false, true]) {
       const question = await ui.next('input');
       assert.ok(question.title.includes(`Return to: ${label}`));
       if (!numbered) assert.match(ui.screen(), /Public docs\. Your question goes to your chosen agent\./);
-      if (field === 3) assert.match(question.lines.join('\n'), /First in, first out/);
       ui.line('What does it mean?');
       await ui.next('busy');
       const answer = await ui.next('input');
       assert.match(answer.lines.join('\n'), /An ordered batch.*docs.straddle.com/);
       assert.ok(ui.questions().at(-1)!.includes(label));
-      if (field === 3) {
-        ui.line('And retries?');
-        await ui.next('busy');
-        await ui.next('input');
-        assert.match(ui.questions().at(-1)!, /ordered batch[\s\S]*And retries\?/);
-        assert.doesNotMatch(ui.questions().at(-1)!, /Payouts|SaaS|Python/);
-      }
       ui.line('');
       const restored = await ui.next('edit');
       assert.equal(restored.field, field);
@@ -309,6 +301,46 @@ for (const numbered of [false, true]) {
       if (numbered) ui.line('2');
       else { assert.ok(ui.screen().includes(`> ${label}`)); ui.press('enter'); }
     }
+    const clientPage = await ui.next('edit');
+    assert.equal(clientPage.field, 4);
+    assert.deepEqual(clientPage.summary!.slice(0, 4).map(item => item.tag), ['Payouts only', 'SaaS platform', 'Python', 'Webhook (default)']);
+    if (numbered) {
+      await ui.see('Choose [');
+      ui.line('g4');
+    } else {
+      ui.input.write('4');
+    }
+    const deliveryPage = await ui.next('edit');
+    assert.equal(deliveryPage.field, 3);
+    assert.equal(deliveryPage.title, 'Payment updates (Advanced)');
+    const beforeDelivery = structuredClone(deliveryPage.summary);
+    if (numbered) {
+      await ui.see('Choose [');
+      ui.line('?2');
+    } else {
+      ui.press('home');
+      ui.press('down');
+      assert.ok(ui.screen().includes('> FIFO endpoint'), ui.screen());
+      ui.input.write('?');
+    }
+    const deliveryQuestion = await ui.next('input');
+    assert.ok(deliveryQuestion.title.includes('Return to: FIFO endpoint'));
+    assert.match(deliveryQuestion.lines.join('\n'), /First in, first out/);
+    ui.line('What does it mean?');
+    await ui.next('busy');
+    await ui.next('input');
+    ui.line('And retries?');
+    await ui.next('busy');
+    await ui.next('input');
+    assert.match(ui.questions().at(-1)!, /ordered batch[\s\S]*And retries\?/);
+    assert.doesNotMatch(ui.questions().at(-1)!, /Payouts|SaaS|Python/);
+    ui.line('');
+    const restoredDelivery = await ui.next('edit');
+    assert.equal(restoredDelivery.field, 3);
+    assert.deepEqual(restoredDelivery.summary, beforeDelivery);
+    if (numbered) ui.line('2');
+    else { assert.ok(ui.screen().includes('> FIFO endpoint')); ui.press('enter'); }
+
     assert.doesNotMatch(ui.questions().join('\n'), privateData);
     for (const field of [4, 5]) {
       const page = await ui.next('edit');
@@ -330,18 +362,33 @@ for (const numbered of [false, true]) {
   });
 }
 
-test('plain integration asks separately, preserves SDK suggestion and requires a new number', { timeout: 30000 }, async t => {
+test('plain integration skips auto-detected SDK, asks two upfront choices plus Advanced payment updates, and requires a new number', { timeout: 30000 }, async t => {
   const { repo, env, agent, questions } = fixture(t);
   agent();
   writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
   const { input, output, line, see } = streams(t);
   const io = new Prompter(input, output, true);
   const done = start('integration', { repo, env, io, bundlePath: undefined, client: undefined, mode: undefined, exclude: [], offerLog: false });
-  assert.doesNotMatch(await see('Choose [1]:'), /\? Ask/);
+  const ready = await see('Choose [1]:');
+  assert.doesNotMatch(ready, /\? Ask/);
+  assert.match(ready, /SDK\s+TypeScript \(detected from TypeScript\)/);
+  assert.match(ready, /Advanced: payment updates/);
+  line('4');
+  const advBefore = await see('Choose [1]:');
+  assert.match(advBefore, /FIFO endpoint/);
+  assert.match(advBefore, /\? Ask about these options/);
+  line('?');
+  await see('Ask about these options');
+  line('What are the differences?');
+  assert.match(await see('Ask a follow-up'), /An ordered batch/);
+  line('');
+  await see('Choose [1]:');
+  line('2');
+  const readyAfter = await see('Choose [1]:');
+  assert.match(readyAfter, /FIFO endpoint \(Advanced, your choice\)/);
   line('1');
-  for (const [field, label] of ['Pay by Bank charges', 'Direct:', 'TypeScript', 'FIFO endpoint'].entries()) {
-    const prompt = field === 2 ? 'Choose [1]:' : 'Choose:';
-    const before = await see(prompt);
+  for (const label of ['Pay by Bank charges', 'Direct:']) {
+    const before = await see('Choose:');
     assert.ok(before.includes(label), before);
     assert.match(before, /\? Ask about these options/);
     line('?');
@@ -349,17 +396,19 @@ test('plain integration asks separately, preserves SDK suggestion and requires a
     line('What are the differences?');
     assert.match(await see('Ask a follow-up'), /An ordered batch/);
     line('');
-    const after = await see(prompt);
+    const after = await see('Choose:');
     assert.ok(after.includes(label));
-    if (field === 2) assert.match(after, /suggested: TypeScript/);
     line('2');
   }
   await see('Choose');
   input.write('\x1b');
   assert.equal(await done, 130);
-  assert.deepEqual(readReceipt(repo).context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
-  assert.equal(questions().length, 4);
-  assert.match(questions()[3]!, /FIFO endpoint/);
+  const receipt = readReceipt(repo);
+  assert.deepEqual(receipt.context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'TypeScript', notificationPath: 'FIFO endpoint' });
+  assert.equal(receipt.context.sdkSource, 'detected');
+  assert.equal(receipt.context.notificationSource, 'developer');
+  assert.equal(questions().length, 3);
+  assert.match(questions()[0]!, /FIFO endpoint/);
   assert.doesNotMatch(questions().join('\n'), privateData);
 });
 
@@ -553,7 +602,7 @@ for (const numbered of [false, true]) {
       ui.press('escape');
     }
     choose(2);
-    for (const title of ['How does your business use Straddle?', 'Which Straddle SDK?', 'How should your app learn about payment status?']) {
+    for (const title of ['How does your business use Straddle?', 'Which Straddle SDK?']) {
       const page = await ui.next('menu');
       assert.equal(page.title, title);
       assert.equal(page.askable, true);
@@ -562,7 +611,10 @@ for (const numbered of [false, true]) {
     assert.equal((await ui.next('menu')).askable, false);
     ui.input.write('\x1b');
     assert.equal(await done, 130);
-    assert.deepEqual(readReceipt(ui.repo).context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'FIFO endpoint' });
+    const receipt = readReceipt(ui.repo);
+    assert.deepEqual(receipt.context.choices, { products: 'payouts', integrationType: 'SaaS', sdk: 'Python', notificationPath: 'webhook endpoint' });
+    assert.equal(receipt.context.sdkSource, 'developer');
+    assert.equal(receipt.context.notificationSource, 'default');
     assert.equal(ui.questions().length, 1);
     assert.match(ui.questions()[0]!, /\nProducts: Charges, Payouts only, Charges and payouts, Decide with my agent\nWhich one sends money\?$/);
     assert.doesNotMatch(ui.questions()[0]!, privateData);
@@ -583,7 +635,7 @@ test('choosing a default during a draft question fills Coding agent and skips th
   await ui.next('busy');
   await ui.next('input');
   ui.line('');
-  for (const field of [0, 1, 2, 3]) {
+  for (const field of [0, 1, 2]) {
     const page = await ui.next('edit');
     assert.equal(page.field, field);
     assert.equal(page.summary![4]!.tag, 'Codex');
@@ -602,7 +654,7 @@ test('a draft that chose Codex answers inline choices directly with Codex and it
   const ui = await interview(t, true);
   ui.agent();
   ui.agent(`docs('webhooks/overview/polling', 'Codex answered FIFO details.'); answer('Codex answered FIFO details.');`, 'codex');
-  for (const field of [0, 1, 2, 3]) {
+  for (const field of [0, 1, 2]) {
     assert.equal((await ui.next('edit')).field, field);
     ui.line('1');
   }
@@ -636,7 +688,7 @@ test('a draft that chose Cursor offers supported Ask choices before sending anyt
   ui.agent();
   ui.agent(undefined, 'codex');
   ui.agent(undefined, 'cursor-agent');
-  for (const field of [0, 1, 2, 3]) {
+  for (const field of [0, 1, 2]) {
     assert.equal((await ui.next('edit')).field, field);
     ui.line('1');
   }
@@ -741,7 +793,7 @@ test('plain integration choice Ask uses saved Codex directly and offers a choice
 
 test('a numbered setup detour preserves the draft, detects an agent installed meanwhile, and an unlisted agent skips the mode question', { timeout: 5000 }, async t => {
   const ui = await interview(t, true);
-  for (const field of [0, 1, 2, 3]) {
+  for (const field of [0, 1, 2]) {
     assert.equal((await ui.next('edit')).field, field);
     ui.line('1');
   }
@@ -781,7 +833,7 @@ async function readiness(t: TestContext) {
   }, {});
   const setup = await ui.next('menu');
   ui.line(String(setup.items.length));
-  for (const field of [0, 1, 2, 3]) {
+  for (const field of [0, 1, 2]) {
     assert.equal((await ui.next('edit')).field, field);
     ui.line('1');
   }

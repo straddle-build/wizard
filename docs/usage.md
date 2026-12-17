@@ -23,11 +23,13 @@ If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` w
 
 Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project without blocking typing or menu navigation. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Home shows the active agent. Choose **Change agent** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
+Home shows the active agent and current session environment (`SANDBOX` or `PRODUCTION · read-only` in the workspace, and `Environment: SANDBOX` or `Environment: PRODUCTION (live account, read-only)` in `--plain` mode, including with `NO_COLOR`). Choose **Change agent** or **Switch environment** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
 
 Type a question and press Enter. With Claude Code or Codex resolved, Wizard sends the question straight to that agent with no extra prompt and displays the actual permissions for the agent that ran. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If your saved agent signed out or doesn't support Ask (such as Cursor), Wizard names why, keeps your question, and offers a supported choice or **Open in your agent** before sending anything. If no agent is ready, Wizard keeps your question, shows relevant documentation links, and shows read-only setup instructions only if you ask for them. Esc clears a draft before it exits Home.
 
-Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare adding webhooks to your project, asking public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) for Dashboard-only endpoint setup and signing secrets. Selecting **Open Dashboard webhooks** shows the environment, account, and remaining steps inside Webhooks first, opens a browser only if you explicitly choose **Open in Dashboard**, and returns to Home with your draft intact. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+Press Ctrl+K or choose **Find an action** to search locally. Search for `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+
+Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment and account to select and what to do in Webhooks. Wizard opens a browser only when you choose **Open in Dashboard**. When you return to Home, your draft is intact.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -40,7 +42,9 @@ For a project task, confirm the directory at **Inspect this project?** or choose
 
 Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
 
-When choosing products, a business model, an SDK, or payment updates, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
+Wizard asks two upfront business questions: products and business model. When your repository declares a Straddle SDK or matches a single published SDK language (TypeScript/JavaScript, Python, Ruby, C#, or Go), Wizard selects that SDK automatically and skips the SDK question; otherwise Wizard asks which SDK to use. Press `3` (or `g3` in numbered mode) in the draft to override the detected SDK, or press `C` to correct the detected language. Payment updates default to an HTTP POST webhook endpoint (see the [webhook guide](https://docs.straddle.com/webhooks/overview/101)), unless your code or saved plan already uses another endpoint. To switch to **FIFO endpoint** (ordered delivery) or **Polling endpoint** (outbound-only, no public URL), press `4` (or `g4` in numbered mode) in the draft, or choose **Advanced: payment updates** at project review or resume in plain-text mode. If your saved plan already confirms an endpoint, that choice takes precedence until you revise and re-approve the plan in your agent (changing payment updates on resume sends you back to Plan to revise it).
+
+When choosing products, a business model, an SDK, or payment updates under Advanced, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
 With a resolved Claude Code or Codex agent (from `--client`, a launching agent, your integration draft, your saved preference, or the only ready Ask agent), pressing `?` sends the question straight to that agent without an extra agent prompt. Wizard never quietly substitutes another agent: if the selected or saved agent is signed out or doesn't support headless Ask (such as Cursor), Wizard names the blocker, keeps your draft, and offers a supported Ask agent or **Open in your agent** (with guide links) before sending anything.
 
@@ -101,7 +105,7 @@ Wizard then offers **Keep the example**, the default, or **Discard the example**
 
 Wizard keeps everything when the folder or a listed file was moved or replaced, when the branch has new commits or staged files, when Git has locked the branch's folder, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example. When your agent exits with an error or you interrupt it, Wizard keeps the example and exits with the agent's status.
 
-`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--mode`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
+`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--env`, `--mode`, `--no-input`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
 
 ## Configure sandbox requests
 
@@ -113,7 +117,7 @@ Wizard only uses the default CLI config at `~/.config/straddle/config.toml`, out
 
 ### Use a shell key or CLI login
 
-Use a saved Straddle CLI login or export a Sandbox key in your shell. To create or copy a key, open [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys) and select Sandbox and the matching account.
+Run `straddle auth login` to sign in through your browser, use a saved Straddle CLI login, or export a Sandbox key in your shell. To create or copy a key, open [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys) and select Sandbox and the matching account.
 
 In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
@@ -139,18 +143,22 @@ An existing `STRADDLE_BASE_URL` overrides the environment's host in the CLI and 
 
 Claude Code settings can override your shell variables inside a session. Check your agent's environment before making requests.
 
-With redirected input or output, or with `--yes`, Wizard doesn't prompt for a key. If credentials are missing, it can run earlier steps such as Setup or Plan, then stops before Integrate or Test. Configure your shell or sign in with the Straddle CLI, then run `straddle-wizard resume`.
+Wizard never prompts for a key with redirected input or output. With `--no-input`, `--ci`, `--yes` or `CI=true`, a journey that needs Sandbox access stops before project review if credentials are missing. Configure your shell or sign in with the Straddle CLI, then run the command again.
 
 ### Connect in the workspace
 
-After project review, Wizard offers Sandbox setup if you need credentials, including in `--plain` and numbered terminals. Choose **Use saved Straddle CLI login** when available. To use a new key, choose **Enter a Sandbox key** and use the hidden field. In the full-screen workspace, type or paste directly in **Sandbox API key**. Never paste a key into agent chat.
+After project review, Wizard offers Sandbox setup if you need credentials, including in `--plain` and numbered terminals. Choose **Sign in with Straddle (opens browser)** to run `straddle auth login`, or **Use saved Straddle CLI login** if available. If your CLI doesn't support browser sign-in, return to the Sandbox menu and use a key instead.
 
-If you need a key, choose **Open Dashboard API keys** and select Sandbox and your account. Wizard opens [Dashboard API keys](https://dashboard.straddle.com/api-keys) only when you choose to and returns to your setup or integration draft.
+To check a key from your shell, choose **Check the key from this shell**. To use a new key, choose **Enter a Sandbox key** and use the hidden field. In the full-screen workspace, type or paste directly in **Sandbox API key**. Never paste a key into agent chat.
 
-1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
-2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
+If you need a key, choose **Open Dashboard API keys** and select Sandbox and your account. Wizard opens [Dashboard API keys](https://dashboard.straddle.com/api-keys) only when you choose to. After you copy the key, choose **Enter a Sandbox key** or **Back to Sandbox menu** to continue.
 
-Press `S` in the draft to change the connection. With verified Direct access, Wizard fills in **Business model** if you haven't chosen one. With Embed access, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
+1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key.
+2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces the Sandbox key for all projects that use the default config. Production credentials stay as they are. Saving the key for the CLI doesn't put it in your project or pass it to the agent.
+
+Press `S` in the draft to change the connection. If you haven't chosen a **Business model**, Wizard fills it in from your saved workspace or verified Direct access. With Embed access and no saved workspace model, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
+
+Before a Sandbox session that includes Integrate or Test, Wizard can offer to write your saved credentials to `.env.local` or `.env`, depending on your project's loader. Choose **Skip** to leave the file alone. If you approve, Wizard runs `straddle auth write-env` on your machine. The CLI requires a Git-ignored file and won't overwrite conflicting values. If the write fails, correct the problem and resume to try again.
 
 If you aren't ready to connect, choose an unfinished step:
 
@@ -158,6 +166,27 @@ If you aren't ready to connect, choose an unfinished step:
 - **Plan without credentials** saves a plan without making Straddle API requests. It leaves unfinished Setup pending and stops before implementation, even if you approve the plan.
 
 Run `straddle-wizard resume` when you're ready to continue. To reopen the integration draft, run `straddle-wizard integration` or `straddle-wizard --preview integration` for numbered menus and choose the saved run.
+
+## Switch environment
+
+Every fresh Wizard launch starts in **Sandbox** unless you pass `--env production` or set `STRADDLE_ENVIRONMENT=production`:
+
+```sh
+straddle-wizard --env production
+straddle-wizard status --env production
+straddle-wizard doctor --env sandbox
+```
+
+`--env` overrides `STRADDLE_ENVIRONMENT` for that run, accepts only `sandbox` or `production` (exiting with code `2` on any other value), and is never saved to `preferences.json`. Non-interactive commands also accept `--no-input` to disable interactive prompts.
+
+In interactive Home, choose **Switch environment** beside **Change agent** or open Ctrl+K Find and search for `env`, `sandbox`, `production`, `prod`, or `live`. Switching keeps any typed draft and forwards `--env production` (or `--env sandbox` when overriding a shell `STRADDLE_ENVIRONMENT=production`) to tasks started from Home. Workspace headers always show explicit `SANDBOX` or `PRODUCTION` text labels alongside color so the active environment stays visible under `NO_COLOR` and narrow terminals.
+
+Production mode is read-only and fail-closed:
+
+- Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
+- Blocked in Production: `quickstart`, `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
+
+Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
 
 ## Configure an agent
 
@@ -212,6 +241,8 @@ The plugin connects your agent to the following services.
 | Docs MCP | `straddle-docs` | Public documentation |
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
+
+With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** in the readiness summary. If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
 
 Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 

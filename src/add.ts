@@ -154,6 +154,9 @@ export function capabilityPickerHint(capability: AddCapability, usage: StraddleU
     if (usage?.notifications.includes('polling_endpoint')) {
       return 'Signed webhook notifications (optional; Polling Endpoint already detected in this repo)';
     }
+    if (usage?.notifications.includes('fifo_endpoint')) {
+      return 'Signed webhook notifications (optional; FIFO endpoint already detected in this repo)';
+    }
   }
   return spec.summary;
 }
@@ -169,6 +172,8 @@ export function addPlanPrompt(
       pollingNote = 'Status polling detected in this repo. Plan how to replace status polling loops with signed webhooks without disrupting existing payment flows.';
     } else if (options.usage?.notifications.includes('polling_endpoint')) {
       pollingNote = 'A Polling Endpoint is already in use. Plan to add signed webhooks alongside it or in its place only if the developer wants real-time push delivery.';
+    } else if (options.usage?.notifications.includes('fifo_endpoint')) {
+      pollingNote = 'A FIFO endpoint is already in use. Plan to add standard webhooks alongside it or in its place only if the developer wants to move off ordered FIFO delivery.';
     }
   }
   const priorPlanNote = options.hasPriorPlan

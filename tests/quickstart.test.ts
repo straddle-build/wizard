@@ -515,7 +515,7 @@ test('Quickstart without a key connects Sandbox in the terminal and keeps the id
   await answer('What do you want to build?', 'a tutoring marketplace');
   await answer('Choose [1]:', '');
   await answer('Choose [1]:', '');
-  await answer('0 Back:', '1');
+  await answer('0 Back:', '2');
   await answer('Key (hidden)', key);
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');

@@ -27,6 +27,7 @@ const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
 const MIN_NODE_REQUIREMENT = '>=22.18';
 const CLI_DOCTOR_TIMEOUT_MS = 20_000;
+
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export type DoctorCliAuthState =
@@ -89,6 +90,7 @@ export interface DoctorOptions {
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   cli?: StraddleCli;
+  environment?: 'sandbox' | 'production';
 }
 
 export interface RunDoctorCommandOptions extends DoctorOptions {
@@ -156,17 +158,33 @@ function parseCapabilities(raw: unknown): DoctorCapabilities | null {
 
 function missingKeyHint(target: 'sandbox' | 'production' | 'selected') {
   const environment = target === 'production' ? 'production' : 'sandbox';
-  return `Pipe a ${environment === 'production' ? 'Production' : 'Sandbox'} key to \`straddle auth set-token --stdin\`, or set \`STRADDLE_API_KEY\` and \`STRADDLE_ENVIRONMENT=${environment}\` in your shell. Dashboard API keys: ${dashboardApiKeysGuidance(environment)}`;
+  const action = environment === 'production' ? 'Pipe a Production key' : 'Run `straddle auth login`, pipe a Sandbox key';
+  return `${action} to \`straddle auth set-token --stdin\`, or set \`STRADDLE_API_KEY\` and \`STRADDLE_ENVIRONMENT=${environment}\` in your shell. Dashboard API keys: ${dashboardApiKeysGuidance(environment)}`;
 }
 
-async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string): Promise<{ cli: DoctorReport['cli']; hints: string[] }> {
-  const shellConfig = straddleConfiguration(env);
+async function checkCli(
+  cli: StraddleCli,
+  env: NodeJS.ProcessEnv,
+  prefix: string,
+  environment?: 'sandbox' | 'production',
+): Promise<{ cli: DoctorReport['cli']; hints: string[] }> {
+  const effectiveEnv: NodeJS.ProcessEnv = environment ? { ...env } : env;
+  if (environment) {
+    for (const key of Object.keys(effectiveEnv)) {
+      if (/^STRADDLE_ENVIRONMENT$/i.test(key)) delete effectiveEnv[key];
+    }
+    effectiveEnv.STRADDLE_ENVIRONMENT = environment;
+  }
+  const declared = effectiveEnv.STRADDLE_ENVIRONMENT?.trim().toLowerCase();
+  const shellTarget = officialEnvironmentName(effectiveEnv.STRADDLE_BASE_URL)
+    ?? (declared === 'production' || declared === 'sandbox' ? declared : 'selected');
+  const shellConfig = straddleConfiguration(effectiveEnv);
   if (cli.kind === 'missing') {
     const hints = [
       'Reinstall @straddlecom/wizard with `--include=optional` (and without `--omit=optional`) to restore the bundled Straddle CLI.',
     ];
     if (shellConfig.key === 'missing') {
-      hints.push(missingKeyHint(officialEnvironmentName(env.STRADDLE_BASE_URL) ?? (env.STRADDLE_ENVIRONMENT === 'production' ? 'production' : 'sandbox')));
+      hints.push(missingKeyHint(shellTarget));
     }
     return {
       cli: { status: 'fail', bundled: false, version: null, auth: 'unavailable', environmentConflict: false, capabilities: null },
@@ -174,7 +192,7 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
     };
   }
 
-  const run = await runProbe(cli.path, ['doctor', '--verify-auth', '--json'], safeSubprocessEnv(env), CLI_DOCTOR_TIMEOUT_MS);
+  const run = await runProbe(cli.path, ['doctor', '--verify-auth', '--json'], safeSubprocessEnv(effectiveEnv), CLI_DOCTOR_TIMEOUT_MS);
   const { stdout, stderr, timedOut } = run;
   const envelope = parseJson(stdout);
   if (!isPlainObject(envelope)) {
@@ -223,7 +241,7 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
   const targetEnv = (isPlainObject(rawVerification) ? officialEnvironmentName(field(rawVerification, 'origin')) : null)
     ?? officialEnvironmentName(field(rawRuntime, 'environment'))
     ?? officialEnvironmentName(field(envelope, 'base_url'))
-    ?? 'selected';
+    ?? shellTarget;
   const capabilities = parseCapabilities(field(envelope, 'capabilities'));
   const hints: string[] = [];
   if (configError) {
@@ -438,7 +456,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const prefix = wizardCommandPrefix({ env });
   const nodeResult = checkNode(options.nodeVersion ?? process.versions.node, prefix);
   const [cliResult, clientsResult] = await Promise.all([
-    checkCli(options.cli ?? bundledCli(), env, prefix), checkClients(env, platform, prefix),
+    checkCli(options.cli ?? bundledCli(), env, prefix, options.environment), checkClients(env, platform, prefix),
   ]);
   const status = worstStatus([nodeResult.node.status, cliResult.cli.status, clientsResult.clients.status]);
   return {

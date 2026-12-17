@@ -10,7 +10,7 @@ const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENV
 const PLAN = '# Straddle integration plan\n\n## Status\n\n- Plan state: Draft\n- Approval: none\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n\n## Future Sandbox writes\n\n| Write | Tool |\n| --- | --- |\n| create customer | SDK |\n\n## Verification\n';
 const APPROVED_PLAN = PLAN.replace('- Plan state: Draft', '- Plan state: Approved')
   .replace('- Approval: none', `- Approval: 2026-09-30, "approved", recorded by straddle-plan, sha256 ${approvalHash(PLAN)}`);
-const PLAN_INPUT = ['1', '1', '3', '', '1', '1', '1'];
+const PLAN_INPUT = ['1', '1', '3', '1', '1', '1'];
 
 test('completed run ignores fenced abort/handoff/progress markers while recording genuine standalone markers in events.jsonl and receipt.json', async () => {
   const repo = nextRepo();
@@ -95,7 +95,7 @@ test('Cursor honors an abort in the next assistant message after an unclosed fen
   const entries = ['```text', 'STRADDLE_ABORT {"skill":"straddle-get-started","reason":"stop here"}']
     .map((text) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } }));
   writeFileSync(bin, readFileSync(bin, 'utf8').replace("echo '{}'", `printf '%s\\n' '${entries.join("' '")}'`));
-  const result = await runWizard(['get-started', '--client', 'cursor', '--mode', 'auto'], { cwd, env: fake.env, input: ['1', '1', '3', '', '1', '1'] });
+  const result = await runWizard(['get-started', '--client', 'cursor', '--mode', 'auto'], { cwd, env: fake.env, input: ['1', '1', '3', '1', '1'] });
   assert.equal(result.code, 130, result.stdout);
   assert.match(readReceipt(cwd).stateReason, /STRADDLE_ABORT for Get Started: stop here/);
 });

@@ -161,14 +161,14 @@ export class Prompter {
     return line?.trim() ?? null;
   }
 
-  async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps, opts?: ConnectSandboxOptions) {
+  async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps, opts?: Pick<ConnectSandboxOptions, 'openUrl'>) {
     if (!this.#input.setRawMode || this.#listening) return undefined;
     const screen = new Numbered({ stdin: this.#input, stdout: this.#output });
     try {
       await screen.discardInput();
       return await connectSandbox(view => new Promise<Action>(resolve => {
-        screen.show({ project: '', stack: '', lines: [], items: [], index: 0, ...view }, resolve);
-      }), repo, env, pending, opts);
+        screen.show({ project: '', stack: '', lines: [], items: [], index: 0, environment: 'sandbox', ...view }, resolve);
+      }), repo, env, pending, { release: () => screen.release(), openUrl: opts?.openUrl });
     } finally {
       screen.release();
     }

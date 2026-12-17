@@ -25,7 +25,8 @@ export interface ReleaseEndpoints {
 }
 
 // What the clients load. Everything else in the repository (evals, tests, scripts) is not part of the plugin.
-export const RUNTIME_PATHS = ['plugin.json', 'mcp.json', '.claude-plugin', '.codex-plugin', '.cursor-plugin', 'assets', 'skills', 'references', 'third_party', 'LICENSE', 'README.md'];
+export const RUNTIME_CONTENT_DIRS = ['assets', 'skills', 'references', 'third_party'] as const;
+export const RUNTIME_PATHS = ['plugin.json', 'mcp.json', '.claude-plugin', '.codex-plugin', '.cursor-plugin', ...RUNTIME_CONTENT_DIRS, 'LICENSE', 'README.md'];
 // A skills checkout's other top-level entries, the kit release manifest directory (kit/, metadata no client loads),
 // Claude Code's own bookkeeping in its installed cache copy (.in_use/ session pid files, .orphaned_at), plus Git
 // metadata. Any other top-level entry (hooks/, commands/, agents/, .mcp.json, settings.json, ...) could be

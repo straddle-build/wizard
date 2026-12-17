@@ -102,7 +102,7 @@ test('help and validation use the launch command without echoing a rejected over
   }
 });
 
-test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1.2.0 in isolated HOME without modifying repo files', async () => {
+test('wizard doctor runs through src/cli.ts with the real bundled CLI in isolated HOME without modifying repo files', async () => {
   const repo = nextRepo();
   const before = snapshotTree(repo);
 
@@ -140,7 +140,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     const healthy = JSON.parse(healthyRes.stdout) as DoctorReport;
     assert.equal(healthy.status, 'ok');
     assert.equal(healthy.cli.bundled, true);
-    assert.equal(healthy.cli.version, '1.2.0');
+    assert.match(healthy.cli.version ?? '', /^v?\d+\.\d+\.\d+/);
     assert.equal(healthy.cli.auth, 'verified');
     assert.deepEqual(healthy.cli.capabilities, {
       charges: 'active',
@@ -162,6 +162,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     assert.equal(missingKey.cli.auth, 'missing_credentials');
     const missingHints = missingKey.hints.join('\n');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
+    assert.match(missingHints, /`straddle auth login`/);
     assert.match(missingHints, /`straddle auth set-token --stdin`/);
     assert.ok(missingHints.includes('https://dashboard.straddle.com/api-keys'));
     assert.match(missingHints, /Select Sandbox and the matching account in the Dashboard\./);
@@ -397,6 +398,16 @@ test('doctor credential hints match the CLI target and explain how to replace an
   });
   assert.equal(missing.cli.auth, 'missing_credentials');
   assert.match(missing.hints.join('\n'), /STRADDLE_ENVIRONMENT=production.*https:\/\/dashboard\.straddle\.com\/api-keys · Select Production and the matching account/);
+  assert.match(missing.hints.join('\n'), /Pipe a Production key to `straddle auth set-token --stdin`/);
+  assert.doesNotMatch(missing.hints.join('\n'), /straddle auth login|--env production/);
+
+  const explicit = await runDoctor({
+    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'sandbox' }),
+    environment: 'production',
+    cli: makeStub({ auth: 'not configured', api: 'unreachable' }),
+  });
+  assert.equal(explicit.cli.auth, 'offline');
+  assert.match(explicit.hints.join('\n'), /STRADDLE_ENVIRONMENT=production.*Select Production and the matching account/);
 
   const wrongEnv = await runDoctor({
     env: isolatedHomeEnv({ STRADDLE_API_KEY: 'sk_live_fixture_key' }),
