@@ -2,7 +2,7 @@ import { bundleLabel, type Bundle } from './bundle.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { outsideFence } from './events.ts';
 import { REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
-import { header, section, tableRows } from './progress.ts';
+import { header, section, tableRows } from './markdown.ts';
 import { sanitize } from './tui.ts';
 
 export const DEFAULT_AUDIT_AREA = 'full';

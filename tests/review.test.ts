@@ -1369,7 +1369,7 @@ test('finishWithoutGoLive preserves active run baseline while pruning stale runs
   writeFileSync(join(staleScope, 'changes.txt'), 'code-hash 0\n');
 
   // Run through Test, stop before payment review (2), then choose Finish here (skip Go Live) (2).
-  const skipped = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '1', '2', '2'] });
+  const skipped = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '2', '2'] });
   assert.equal(skipped.code, 0, skipped.stdout + skipped.stderr);
   const firstReceipt = readReceipt(repo);
   assert.equal(firstReceipt.state, 'completed');
@@ -1383,14 +1383,14 @@ test('finishWithoutGoLive preserves active run baseline while pruning stale runs
   const savedBaseline = readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8');
 
   // Start fresh, walk through choices, then Cancel at agent choice (4): earlier run's ref, scope, and baseline stay untouched!
-  const cancelled = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '4'] });
+  const cancelled = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '4'] });
   assert.equal(cancelled.code, 130, cancelled.stdout + cancelled.stderr);
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), runRef(firstReceipt.runId));
   assert.equal(readFileSync(join(repo, '.straddle-wizard', 'session-baseline.json'), 'utf8'), savedBaseline);
   assert.equal(existsSync(activeScope), true);
 
   // Start fresh and confirm through agent + mode, then stop before starting the session (2): old ref, scope, and baseline are pruned.
-  const confirmed = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '1', '2'] });
+  const confirmed = await runWizard([], { cwd: repo, claude, env, input: ['1', '1', '1', '1', '1', '1', '1', '2'] });
   assert.equal(confirmed.code, 0, confirmed.stdout + confirmed.stderr);
   assert.notEqual(readReceipt(repo).runId, firstReceipt.runId);
   assert.equal(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).trim(), '');

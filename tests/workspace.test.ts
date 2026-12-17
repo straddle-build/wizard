@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
+import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
+import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { cells } from '../src/tui.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
-import { Numbered, type Action } from '../src/workspace-screen.ts';
-import { nextRepo } from './helpers.ts';
+import { Numbered, type Action, type Page } from '../src/workspace-screen.ts';
+import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
   draft.highlights.notificationPath = 1;
@@ -19,11 +23,183 @@ test('a product detour keeps the SDK and previews FIFO without selecting it', ()
   assert.equal(draft.active, 'notificationPath');
   assert.equal(draft.answers.sdk, 'TypeScript');
   const editor = draft.editor('notificationPath', 'TypeScript', 'TypeScript');
+  assert.equal(editor.title, 'Payment updates (Advanced)');
   const item = editor.items[editor.index]!;
   assert.equal(item.label, 'FIFO endpoint');
+  assert.equal(item.tag, 'Advanced');
   assert.match(item.help!, /First in, first out/);
   assert.match(JSON.stringify(item), /payout.event.v1/);
   assert.equal(draft.answers.notificationPath, undefined);
+  const webhook = editor.items[0]!;
+  assert.equal(webhook.tag, 'Default');
+  assert.ok(webhook.help!.includes(WEBHOOK_GUIDE));
+  const polling = editor.items[2]!;
+  assert.equal(polling.tag, 'Advanced');
+  assert.match(polling.help!, /Never poll individual payment endpoints/);
+});
+
+test('pre-seeded default webhook skips field 4 while explicit Advanced selection marks developer provenance', () => {
+  const draft = new IntegrationDraft({
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  }, { notificationSource: 'default' });
+  assert.equal(draft.active, 'client');
+  assert.equal(draft.summary()[3]!.tag, 'Webhook (default)');
+  draft.jump('notificationPath');
+  draft.choose('notificationPath', 1);
+  assert.equal(draft.notificationSource, 'developer');
+  assert.equal(draft.summary()[3]!.tag, 'FIFO endpoint');
+
+  const detected = new IntegrationDraft({
+    notificationPath: 'polling endpoint',
+  }, { notificationSource: 'detected', detectedDeliveries: ['polling endpoint'] });
+  assert.equal(detected.summary()[3]!.tag, 'Polling endpoint · In your code');
+  const editor = detected.editor('notificationPath', 'TypeScript', 'TypeScript');
+  assert.deepEqual(editor.items.map((item) => item.label), ['Webhook endpoint', 'FIFO endpoint', 'Polling endpoint']);
+  assert.equal(editor.items[2]!.tag, 'In your code');
+});
+
+test('Workspace.configure resolves mixed endpoints beside a plan recommendation without looping, preserves developer FIFO over plan defaults, and persists only developer or default', async () => {
+  const scripted = (handlers: Array<(page: Page) => Action>) => {
+    let cursor = 0;
+    const pages: Page[] = [];
+    const workspace = new Workspace({
+      show(page, send) {
+        pages.push(structuredClone(page));
+        if (page.kind === 'busy') return;
+        const handler = handlers[cursor++];
+        assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
+        queueMicrotask(() => send(handler(page)));
+      },
+      release() { },
+    });
+    return { workspace, pages };
+  };
+  const skipSandbox = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
+  const env: NodeJS.ProcessEnv = { HOME: tempDir('ws-delivery-home'), PATH: '/usr/bin:/bin' };
+  const recPlan = [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Notification path | webhook endpoint | assumption (default) | default |',
+  ].join('\n');
+
+  const mixedRepo = nextRepo();
+  writeFileSync(join(mixedRepo, INTEGRATION_PLAN), recPlan);
+  const mixedReceipt = newReceipt({ repo: mixedRepo, program: 'integration', pid: process.pid });
+  mixedReceipt.client = null;
+  mixedReceipt.mode = 'manual';
+  mixedReceipt.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  };
+  mixedReceipt.context.notificationSource = 'default';
+  mixedReceipt.context.straddleUsage = {
+    capabilities: ['charges'],
+    notifications: ['webhook', 'polling_endpoint'],
+    directApi: false,
+    files: ['src/webhooks.ts', 'src/poll.ts'],
+  };
+  const mixedRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.title, 'Resolve payment updates');
+      assert.equal(page.items[0]!.label, 'Edit payment updates');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 3);
+      assert.equal(page.items.length, 3);
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.title, 'Review your integration');
+      assert.equal(page.items[0]!.label, 'Check skills');
+      assert.match(page.lines.join('\n'), /Polling endpoint \(Advanced, your choice\)/);
+      assert.match(page.lines.join('\n'), /Your choice is kept; confirm and update the plan/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'choose', index: 0 };
+    },
+  ]);
+  mixedRun.workspace.project(mixedRepo);
+  const mixedResult = await mixedRun.workspace.configure(mixedReceipt.context, {
+    repo: mixedRepo, env, io: mixedRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, mixedReceipt);
+  assert.ok(mixedResult);
+  assert.equal(mixedResult.choices.notificationPath, 'polling endpoint');
+  assert.equal(mixedResult.notificationSource, 'developer');
+
+  const devFifoRepo = nextRepo();
+  writeFileSync(join(devFifoRepo, INTEGRATION_PLAN), recPlan);
+  const devFifoReceipt = newReceipt({ repo: devFifoRepo, program: 'integration', pid: process.pid });
+  devFifoReceipt.client = null;
+  devFifoReceipt.mode = 'manual';
+  devFifoReceipt.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'FIFO endpoint',
+  };
+  devFifoReceipt.context.notificationSource = 'developer';
+  const devFifoRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint');
+      const body = page.lines.join('\n');
+      assert.match(body, /FIFO endpoint \(Advanced, your choice\)/);
+      assert.match(body, /saved plan recommends HTTP POST webhook endpoint, while you chose FIFO endpoint/);
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  devFifoRun.workspace.project(devFifoRepo);
+  const devFifoResult = await devFifoRun.workspace.configure(devFifoReceipt.context, {
+    repo: devFifoRepo, env, io: devFifoRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, devFifoReceipt);
+  assert.ok(devFifoResult);
+  assert.equal(devFifoResult.choices.notificationPath, 'FIFO endpoint');
+  assert.equal(devFifoResult.notificationSource, 'developer');
+
+  const detectedRepo = nextRepo();
+  const detectedReceipt = newReceipt({ repo: detectedRepo, program: 'integration', pid: process.pid });
+  detectedReceipt.client = null;
+  detectedReceipt.mode = 'manual';
+  detectedReceipt.context.choices = {
+    products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+  };
+  detectedReceipt.context.notificationSource = 'default';
+  detectedReceipt.context.straddleUsage = {
+    capabilities: ['charges'],
+    notifications: ['polling_endpoint'],
+    directApi: false,
+    files: ['src/poll.ts'],
+  };
+  const detectedRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'Polling endpoint · In your code');
+      assert.match(page.lines.join('\n'), /Polling endpoint \(found in your code: src\/poll\.ts\)/);
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  detectedRun.workspace.project(detectedRepo);
+  const detectedResult = await detectedRun.workspace.configure(detectedReceipt.context, {
+    repo: detectedRepo, env, io: detectedRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, detectedReceipt);
+  assert.ok(detectedResult);
+  assert.equal(detectedResult.choices.notificationPath, 'webhook endpoint');
+  assert.equal(detectedResult.notificationSource, 'default');
 });
 
 test('the workspace result uses the current launch command to continue a saved run', async t => {

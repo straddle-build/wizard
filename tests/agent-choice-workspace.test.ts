@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { WEBHOOK_GUIDE } from '../src/delivery.ts';
+import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
 import { Workspace } from '../src/preview.ts';
 import { newReceipt, type Receipt } from '../src/receipt.ts';
@@ -246,4 +248,85 @@ test('Workspace.configure preserves portable manual handoff on resume even when 
     client: undefined, mode: undefined, bundlePath: undefined,
   }, {}, prior);
   assert.equal(pages.some(page => page.kind === 'review'), true);
+});
+
+test('Workspace.configure skips Payment updates by default, shows the webhook guide on review, and preserves Advanced FIFO choices', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-delivery-home');
+  const xdg = tempDir('ws-delivery-xdg');
+  const bin = fakeAgentBin({ claude: true });
+  const env: NodeJS.ProcessEnv = { HOME: home, XDG_CONFIG_HOME: xdg, PATH: `${bin}:/usr/bin:/bin` };
+
+  const fresh = newReceipt({ repo, program: 'integration', pid: process.pid }).context;
+  const { workspace, pages } = scriptedWorkspace([
+    skipSandbox,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 2); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 5);
+      assert.equal(page.summary?.[3]?.tag, 'Webhook (default)');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      const body = page.lines.join('\n');
+      assert.ok(body.includes(WEBHOOK_GUIDE), body);
+      assert.match(body, /HTTP POST webhook endpoint \(default\)/);
+      return { kind: 'jump', index: 3 };
+    },
+    (page) => {
+      assert.equal(page.field, 3);
+      assert.equal(page.title, 'Payment updates (Advanced)');
+      return { kind: 'choose', index: 1 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint');
+      assert.match(page.lines.join('\n'), /FIFO endpoint \(Advanced, your choice\)/);
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  workspace.project(repo);
+  await workspace.configure(fresh, {
+    repo, env, io: workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: undefined,
+  }, {});
+  assert.equal(pages.filter(p => p.kind === 'review').length, 2);
+
+  writeFileSync(join(repo, INTEGRATION_PLAN), [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Notification path | FIFO endpoint | developer | ordered processing |',
+  ].join('\n'));
+  const resumeContext = {
+    ...fresh,
+    choices: { products: 'charges' as const, integrationType: 'direct' as const, sdk: 'TypeScript' as const, notificationPath: 'webhook endpoint' as const },
+    notificationSource: 'default' as const,
+    straddleUsage: { capabilities: ['charges' as const], notifications: ['status_polling' as const], directApi: false, files: ['src/poll.ts'] },
+  };
+  const prior = newReceipt({ repo, program: 'integration', pid: process.pid });
+  prior.client = 'claude';
+  prior.mode = 'manual';
+  prior.context = resumeContext;
+  const resumed = scriptedWorkspace([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.summary?.[3]?.tag, 'FIFO endpoint · Plan');
+      const body = page.lines.join('\n');
+      assert.match(body, /FIFO endpoint \(Advanced, from saved plan\)/);
+      assert.match(body, /status polling detected/i);
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  resumed.workspace.project(repo);
+  await resumed.workspace.configure(resumeContext, {
+    repo, env, io: resumed.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: undefined,
+  }, {}, prior);
 });

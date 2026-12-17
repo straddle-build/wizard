@@ -29,18 +29,21 @@ import {
 import { checklistPage, followCodex } from './codex.ts';
 import { wizardCmd, wizardCommandPrefix, wizardCommandTokens } from './command.ts';
 import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
+import { deliveryContext, deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type DeliveryDecision, type PersistedDeliverySource, type SavedDelivery } from './delivery.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
 import { agentPicker, names, setupCatalog, type AgentChoice } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
+import { header, section, tableRows } from './markdown.ts';
+import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
-import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
-import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
+import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
+import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, nextStep, planApprovalFromText, planApprovalStatus, progress, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
+import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
-import { modelMatches, planModel, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { modelMatches, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, table } from './tui.ts';
@@ -151,22 +154,22 @@ function answerText(answer: Answer, evidence: string[]): string {
   return evidence.length ? `${answer.value} (detected: ${evidence.join(', ')})` : answer.value;
 }
 
-const CHOICE_LABELS: Record<keyof Choices, string> = { products: 'products', integrationType: 'integration type', sdk: 'SDK', notificationPath: 'notification path' };
-const CHOICE_KEYS = Object.keys(CHOICE_LABELS) as (keyof Choices)[];
-export { PLAN_LABELS, RECORDED_IDS };
-
-export function planDecisions(receipt: Pick<Receipt, 'repo' | 'exclude'>): PlanDecisions {
-  const plan = readRepoFile(receipt.repo, INTEGRATION_PLAN, receipt.exclude);
-  return plan.kind === 'read' ? extractPlanDecisions(plan.text) : {};
-}
+export { RECORDED_IDS };
 
 function choicesText(receipt: Receipt): string {
   const c = receipt.context.choices;
   if (!c) return programFor(receipt.program).asksChoices ? "not answered yet; I'll ask before your agent starts" : 'not asked for this program';
-  const plan = planDecisions(receipt);
+  const { planLog, delivery } = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
+  const plan = planLog.settled;
   const decided = CHOICE_KEYS.filter((k) => plan[k]);
-  const values = CHOICE_KEYS.map((k) => plan[k] ?? c[k]).join(', ');
-  return decided.length ? `${values} (${titleList(decided.map((k) => CHOICE_LABELS[k]))} from ${INTEGRATION_PLAN}, which supersedes the choices saved here)` : values;
+  const values = CHOICE_KEYS.map((k) => {
+    if (plan[k]) return plan[k]!;
+    if (k === 'notificationPath' && delivery.value) {
+      return delivery.source === 'default' ? `${delivery.value} (default)` : delivery.value;
+    }
+    return c[k];
+  }).join(', ');
+  return decided.length ? `${values} (${titleList(decided.map((k) => PLAN_LABELS[k]))} from ${INTEGRATION_PLAN}, which supersedes the choices saved here)` : values;
 }
 
 const LANGUAGES = ['TypeScript', 'JavaScript', 'Python', 'Ruby', 'C#', 'Go', 'Other'] as const;
@@ -373,7 +376,78 @@ async function correctContext(io: Prompter, context: Receipt['context']): Promis
   io.say();
 }
 
-async function askChoices(io: Prompter, language: string, opts: JourneyOptions): Promise<Choices | null> {
+async function chooseDeliveryOption(
+  io: Prompter,
+  delivery: DeliveryDecision,
+  opts: JourneyOptions,
+  cancelLabel: 'Back' | 'Cancel' = 'Back',
+): Promise<Delivery | null> {
+  const options = [
+    {
+      label: 'Webhook endpoint (default)',
+      value: 'webhook endpoint' as const,
+      hint: 'Straddle sends one signed HTTP POST per event to your public HTTPS endpoint.',
+    },
+    {
+      label: 'Advanced: FIFO endpoint (ordered delivery)',
+      value: 'FIFO endpoint' as const,
+      hint: 'Straddle sends ordered event batches to your public HTTPS endpoint; a rejected batch delays later updates.',
+    },
+    {
+      label: 'Advanced: Polling endpoint (outbound-only, no public URL)',
+      value: 'polling endpoint' as const,
+      hint: 'Your app pulls ordered event batches over outbound HTTPS and commits its offset after storing each batch.',
+    },
+    { label: cancelLabel, value: null },
+  ];
+  const currentIndex = delivery.value ? options.findIndex((o) => o.value === delivery.value) : 0;
+  const picked = await io.choose<Delivery | null>(
+    'Payment updates (Advanced)',
+    options,
+    currentIndex >= 0 ? currentIndex : 0,
+    undefined,
+    () => io.askChoice('notificationPath', opts),
+  );
+  io.say();
+  return picked;
+}
+
+function printPlainDelivery(io: Prompter, decision: DeliveryDecision, indent: boolean): void {
+  for (const line of deliveryLines(decision, 'plain')) io.say(indent ? `  ${line}` : line);
+  if (indent) io.say();
+}
+
+async function reviewPlainDelivery(
+  io: Prompter,
+  currentDelivery: () => DeliveryDecision,
+  onPick: (picked: SavedDelivery) => void,
+  opts: JourneyOptions,
+  continueLabel: string,
+): Promise<boolean> {
+  for (; ;) {
+    printPlainDelivery(io, currentDelivery(), !opts.workspace);
+    const next = await io.choose('Next', [
+      { label: continueLabel, value: 'continue' as const },
+      { label: 'Advanced: payment updates', value: 'delivery' as const },
+      { label: 'Cancel', value: 'cancel' as const },
+    ], 0);
+    io.say();
+    if (next === 'delivery') {
+      const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+      if (picked) onPick({ value: picked, source: 'developer' });
+      continue;
+    }
+    return next === 'continue';
+  }
+}
+
+async function askChoices(
+  io: Prompter,
+  language: string,
+  opts: JourneyOptions,
+  delivery: DeliveryDecision,
+  selectedDelivery?: SavedDelivery | null,
+): Promise<{ choices: Choices; notificationSource: PersistedDeliverySource } | null> {
   const ask = (field: keyof Choices) => () => io.askChoice(field, opts);
   const notDecided = { label: 'Not decided yet (your agent asks later)', value: 'not decided' as const };
   const cancel = { label: 'Cancel', value: null };
@@ -397,15 +471,18 @@ async function askChoices(io: Prompter, language: string, opts: JourneyOptions):
   const sdk = await io.choose(suggested ? `Which Straddle SDK? (suggested: ${suggested})` : 'Which Straddle SDK?',
     [...sdkOptions, notDecided, cancel], suggestedIndex >= 0 ? suggestedIndex : undefined, undefined, ask('sdk'));
   if (!sdk) return null;
-  const notificationPath = await io.choose('How should your app learn about payment status?', [
-    { label: 'Webhook endpoint (Straddle sends events)', value: 'webhook endpoint' as const },
-    { label: 'FIFO endpoint', value: 'FIFO endpoint' as const },
-    { label: 'Polling endpoint (your app pulls events)', value: 'polling endpoint' as const },
-    notDecided, cancel,
-  ], undefined, undefined, ask('notificationPath'));
-  if (!notificationPath) return null;
+  let selected: SavedDelivery | null = selectedDelivery?.source === 'developer'
+    ? selectedDelivery
+    : (delivery.source === 'developer' && delivery.value ? { value: delivery.value, source: 'developer' } : null);
+  if (!delivery.value || delivery.conflicts.some((c) => c.kind === 'mixed')) {
+    printPlainDelivery(io, delivery, true);
+    const picked = await chooseDeliveryOption(io, delivery, opts, 'Cancel');
+    if (!picked) return null;
+    selected = { value: picked, source: 'developer' };
+  }
+  const persisted = persistDelivery(selected);
   io.say();
-  return { products, integrationType, sdk, notificationPath };
+  return { choices: { products, integrationType, sdk, notificationPath: persisted.notificationPath }, notificationSource: persisted.notificationSource };
 }
 
 function addCapabilityOptions(usage: StraddleUsage | null | undefined): Array<{ label: string; value: AddCapability; hint: string }> {
@@ -927,10 +1004,14 @@ interface Progress { items: StepProgress[]; skipped: number; eventProblem?: stri
 // Claude Code and Codex in Auto show the Wizard the agent's handoffs; Cursor and Manual don't.
 const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
 
+function isLegacyAdoptedReceipt(receipt: Receipt): boolean {
+  return receipt.program === 'adopt' || receipt.context.existingGoal === 'adopt';
+}
+
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const { events, skipped, problem: eventProblem } = readObservedEvents(eventsPath(receipt.repo));
   const observed = observedRun(receipt);
-  const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program, receipt.context.addCapability);
+  const items = progress(receipt.repo, receipt.exclude, steps, events, observed, receipt.program, receipt.context.addCapability, isLegacyAdoptedReceipt(receipt));
   // Get Started produces no file. In Cursor or Manual the saved clean completion is its evidence.
   if (!observed && receipt.state === 'completed') {
     for (const item of items) if (!skillRecordFor(item.skill, receipt.program) && !skillReportFor(item.skill, receipt.program)) Object.assign(item, { done: true, finished: true });
@@ -1081,18 +1162,44 @@ function renderAdoptDraftVisual(planText: string, env: NodeJS.ProcessEnv): strin
   const planState = header(planText, 'Plan state') ?? 'Draft';
   const planOrigin = header(planText, 'Plan origin') ?? 'adopted';
   const approval = header(planText, 'Approval') ?? 'none';
-  const decisions = tableRows(section(planText, 'Decisions'));
+  const log = planDecisionLog(planText);
   const unresolved = section(planText, 'Unresolved decisions')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .map((line) => line.trim().replace(/^- +/, ''))
+    .filter((line) => line.length > 0 && !/^none\.?$/i.test(line));
+  const blockersSection = section(planText, 'Blockers')
+    .map((line) => line.trim().replace(/^- +/, ''))
+    .filter((line) => line.length > 0 && !/^none\.?$/i.test(line));
   const fileChanges = tableRows(section(planText, 'File changes'));
   const sandboxWrites = tableRows(section(planText, 'Future Sandbox writes'));
 
-  const decisionRows = decisions.length
-    ? decisions.map((row) => `<tr><td>${escapeHtml(row.Decision ?? '')}</td><td>${escapeHtml(row.Answer ?? '')}</td><td>${escapeHtml(row.Source ?? '')}</td><td>${escapeHtml(row.Why ?? '')}</td></tr>`).join('')
+  const formatSummaryList = (items: readonly string[]): string =>
+    items.length ? items.map(escapeHtml).join('; ') : 'None';
+
+  const whatChanges = fileChanges.length
+    ? fileChanges.map((row) => `${row.File ?? ''}${row.Change ? `: ${row.Change}` : ''}`).filter(Boolean).join('; ')
+    : 'Baseline adoption is read-only; no application code changes or Sandbox writes authorized while Draft.';
+  const openItems = [
+    ...log.rows.filter((r) => r.kind === 'open').map((r) => `${r.topic}: ${r.answer || 'open'}`),
+    ...unresolved,
+  ];
+  const confirmedItems = log.rows
+    .filter((r) => r.kind === 'answer' || r.kind === 'evidence')
+    .map((r) => `${r.topic}: ${r.answer}${r.source ? ` (${r.source})` : ''}`);
+  const recommendedItems = log.rows
+    .filter((r) => r.kind === 'recommendation')
+    .map((r) => `${r.topic}: ${r.answer}${r.source ? ` (${r.source})` : ''}`);
+  const blockerItems = [
+    ...blockersSection,
+    ...(log.adoptionPending.length
+      ? [`${log.adoptionPending.length} unconfirmed inferred or assumed ${log.adoptionPending.length === 1 ? 'decision' : 'decisions'} in adopted baseline`]
+      : []),
+  ];
+
+  const decisionRows = log.rows.length
+    ? log.rows.map((row) => `<tr><td>${escapeHtml(row.topic)}</td><td>${escapeHtml(row.answer)}</td><td>${escapeHtml(row.source)}</td><td>${escapeHtml(row.why)}</td></tr>`).join('')
     : '<tr><td colspan="4">No decisions recorded yet.</td></tr>';
   const unresolvedItems = unresolved.length
-    ? unresolved.map((line) => `<li>${escapeHtml(line.replace(/^- +/, ''))}</li>`).join('')
+    ? unresolved.map((line) => `<li>${escapeHtml(line)}</li>`).join('')
     : '<li>Review all inferred choices and open questions in straddle-integration-plan.md before approval.</li>';
   const fileRows = fileChanges.length
     ? fileChanges.map((row) => `<tr><td>${escapeHtml(row.File ?? '')}</td><td>${escapeHtml(row.Change ?? '')}</td></tr>`).join('')
@@ -1115,6 +1222,10 @@ function renderAdoptDraftVisual(planText: string, env: NodeJS.ProcessEnv): strin
     .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; margin-bottom: 1.5rem; }
     .meta div { border: 1px solid #d1d5db; border-radius: 6px; padding: 0.75rem; }
     .label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; }
+    #decision-summary { border: 1px solid #d1d5db; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; }
+    #decision-summary dl { display: grid; gap: 0.75rem; margin: 0; }
+    #decision-summary dt { font-weight: 600; }
+    #decision-summary dd { margin: 0.2rem 0 0; }
     table { width: 100%; border-collapse: collapse; margin: 0.75rem 0 1.5rem; }
     th, td { border: 1px solid #d1d5db; text-align: left; padding: 0.5rem 0.65rem; vertical-align: top; }
     h2 { margin-top: 1.75rem; }
@@ -1131,6 +1242,15 @@ function renderAdoptDraftVisual(planText: string, env: NodeJS.ProcessEnv): strin
     <div><div class="label">Plan state</div><div>${escapeHtml(planState)}</div></div>
     <div><div class="label">Plan origin</div><div>${escapeHtml(planOrigin)}</div></div>
     <div><div class="label">Approval</div><div>${escapeHtml(approval)}</div></div>
+  </section>
+  <section id="decision-summary" aria-label="Decision summary">
+    <dl>
+      <div><dt>What changes</dt><dd>${escapeHtml(whatChanges)}</dd></div>
+      <div><dt>What needs a decision</dt><dd>${formatSummaryList(openItems)}</dd></div>
+      <div><dt>Confirmed choices</dt><dd>${formatSummaryList(confirmedItems)}</dd></div>
+      <div><dt>Recommendations and assumptions</dt><dd>${formatSummaryList(recommendedItems)}</dd></div>
+      <div><dt>Blockers</dt><dd>${formatSummaryList(blockerItems)}</dd></div>
+    </dl>
   </section>
   <h2>Decisions</h2>
   <table>
@@ -1159,7 +1279,7 @@ function ensureAdoptDraftVisual(repo: string, exclude: readonly string[], env: N
   const dest = join(repo, PLAN_VISUAL);
   if (lstatSync(dest, { throwIfNoEntry: false })) return false;
   const plan = readRepoFile(repo, INTEGRATION_PLAN, exclude);
-  if (plan.kind !== 'read' || planApprovalFromText(INTEGRATION_PLAN, plan.text).state === 'approved') return false;
+  if (plan.kind !== 'read' || planApprovalFromText(INTEGRATION_PLAN, plan.text, undefined, true).state === 'approved') return false;
   const html = renderAdoptDraftVisual(plan.text, env);
   const tmp = join(repo, `.${PLAN_VISUAL}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   try {
@@ -1184,10 +1304,10 @@ function planBlockForRequests(receipt: Receipt, skill: SkillName): PlanApprovalS
   }
   const planFile = skillRequiresFor(skill, receipt.program).find((f) => existsSync(join(receipt.repo, f)));
   if (!planFile) return null;
-  const status = planApprovalStatus(receipt.repo, receipt.exclude, planFile);
+  const legacyAdopted = planFile === INTEGRATION_PLAN && isLegacyAdoptedReceipt(receipt);
+  const status = planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted);
   if (status.state === 'skipped') return status;
-  const adopted = status.adopted || (planFile === INTEGRATION_PLAN && receipt.context.existingGoal === 'adopt');
-  return adopted && status.state !== 'approved' ? status : null;
+  return status.adopted && status.state !== 'approved' ? status : null;
 }
 
 // Everything the developer confirmed in the Wizard, with where each value came from. Skill instructions stay in the skill.
@@ -1195,19 +1315,29 @@ function contextForAgent(receipt: Receipt, env: NodeJS.ProcessEnv): string {
   const { language, framework, choices: c } = receipt.context;
   const origin = (a: Answer) => (a.source === 'developer' ? 'corrected by the developer' : 'detected');
   const link = receipt.context.bankLink;
-  const plan = planDecisions(receipt);
+  const asksDelivery = Boolean(c) || programFor(receipt.program).asksChoices;
+  const { planLog, delivery } = asksDelivery
+    ? repoDelivery(receipt.repo, receipt.exclude, receipt.context)
+    : { planLog: readPlanDecisionLog(receipt.repo, receipt.exclude), delivery: null };
+  const plan = planLog.settled;
   // A bank connection the plan settled supersedes the detected one, so the agent isn't told both.
   const bank = link && !plan.bankConnection ? ` Bank connection already in the repo: Plaid Link${link.processorTokens ? ' with processor tokens' : ''} (detected; a Plan decision, not part of a migration).` : '';
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
   const migrate = migrationContext(receipt);
   const existing = existingStraddleContext(receipt, env);
-  const saved = c ? CHOICE_KEYS.filter((k) => !plan[k]).map((k) => `${CHOICE_LABELS[k]} ${c[k]}`) : [];
+  const saved = c ? CHOICE_KEYS.filter((k) => {
+    if (plan[k]) return false;
+    if (k === 'notificationPath') return delivery?.source === 'developer';
+    return true;
+  }).map((k) => `${PLAN_LABELS[k]} ${k === 'notificationPath' && delivery?.value ? delivery.value : c[k]}`) : [];
+  const deliveryNote = delivery ? deliveryContext(delivery) : null;
   const decided = (Object.keys(PLAN_LABELS) as (keyof typeof PLAN_LABELS)[]).filter((k) => plan[k] && (c || k === 'bankConnection')).map((k) => `${PLAN_LABELS[k]} ${plan[k]}`);
   return [
     context,
     ...existing ? [existing] : [],
     ...migrate ? [migrate] : [],
     ...saved.length ? [`Developer choices from the Straddle Wizard: ${saved.join('; ')}.`] : [],
+    ...deliveryNote ? [deliveryNote] : [],
     ...decided.length ? [`Decided in ${INTEGRATION_PLAN}, which supersedes the Wizard's saved choices: ${decided.join('; ')}.`] : [],
   ].join(' ');
 }
@@ -1926,7 +2056,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox);
   if (!sessionPlan) return finish(receipt, 'blocked', `Run \`${prefix} resume\` and connect to Sandbox before continuing.`);
   if (sandbox?.kind === 'connected') {
-    const model = planModel(planDecisions(receipt).integrationType) ?? receipt.context.choices?.integrationType;
+    const model = planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? receipt.context.choices?.integrationType;
     if (model && !modelMatches(sandbox.access, model)) return finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
   }
   const { run: planned, sends, missing, runnable: run, blockedPlan } = sessionPlan;
@@ -2691,7 +2821,15 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     io.say(upgradeProgress(saved, opts.env));
     return saved.state === 'completed' ? 0 : 1;
   }
-  const receipt = withRunFacts(saved);
+  const baseReceipt = withRunFacts(saved);
+  const liveUsage = discover(baseReceipt.repo, baseReceipt.exclude).straddleUsage;
+  const receipt: Receipt = {
+    ...baseReceipt,
+    context: {
+      ...baseReceipt.context,
+      ...(liveUsage !== null || baseReceipt.context.straddleUsage !== undefined ? { straddleUsage: liveUsage } : {}),
+    },
+  };
   const pending = receipt.sessions.at(-1);
   if (pending?.priorContracts) {
     checkPriorContracts(io, receipt.repo, pending);
@@ -2700,9 +2838,32 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   const providers = receipt.context.providers!;
   const now = savedProgress(receipt, providers);
   const start = nextStep(now.items);
+  const usesConfigure = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration');
+  const asksChoices = programFor(receipt.program).asksChoices;
+  let selectedDelivery = savedDelivery(receipt.context);
+  let deliveryChanged = false;
+  const initialDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context, { saved: selectedDelivery });
+  const currentDelivery = () => resolveDelivery({
+    planRow: initialDelivery.planLog.byKey.notificationPath,
+    migrationPath: initialDelivery.migrationPath,
+    saved: selectedDelivery,
+    usage: receipt.context.straddleUsage,
+  });
+  const previewReceipt = (): Receipt => (
+    deliveryChanged && selectedDelivery?.source === 'developer' && receipt.context.choices
+      ? {
+        ...receipt,
+        context: {
+          ...receipt.context,
+          choices: { ...receipt.context.choices, notificationPath: selectedDelivery.value },
+          notificationSource: 'developer',
+        },
+      }
+      : receipt
+  );
   if (confirm) {
-    printSaved(io, receipt, now);
     if (!start && (receipt.program !== 'add' || receipt.state === 'completed')) {
+      printSaved(io, receipt, now);
       if (!now.items.some((p) => p.skipped)) {
         io.say(`Everything in the saved ${receipt.program} run is done and on file. There's nothing to resume.`);
         return 0;
@@ -2712,23 +2873,57 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       io.say();
       return fresh ? newRun(receipt.program, opts, { kind: 'found', receipt }, true) : 0;
     }
-    const skippable = goLiveSkippable(now.items);
-    const go = await io.choose('Next', [
-      { label: start ? `Resume at ${skillRoute(start).title}` : 'Finish the additive run and check payment review', value: 'resume' as const },
-      ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
-      { label: 'Cancel', value: 'cancel' as const },
-    ], 0);
-    io.say();
-    if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
-    if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
+    for (; ;) {
+      printSaved(io, previewReceipt(), now);
+      if (asksChoices && !usesConfigure) printPlainDelivery(io, currentDelivery(), !opts.workspace);
+      const skippable = goLiveSkippable(now.items);
+      const go = await io.choose('Next', [
+        { label: start ? `Resume at ${skillRoute(start).title}` : 'Finish the additive run and check payment review', value: 'resume' as const },
+        ...(skippable ? [{ label: FINISH_HERE, value: 'finish' as const }] : []),
+        ...(asksChoices && !usesConfigure ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
+        { label: 'Cancel', value: 'cancel' as const },
+      ], 0);
+      io.say();
+      if (go === 'delivery') {
+        const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+        if (picked) {
+          selectedDelivery = { value: picked, source: 'developer' };
+          deliveryChanged = true;
+        }
+        continue;
+      }
+      if (go === 'finish') return finishWithoutGoLive(io, receipt, skippable!, opts.env);
+      if (go !== 'resume') { io.say('Cancelled. The saved run is unchanged.'); return 130; }
+      break;
+    }
+  } else if (asksChoices && !usesConfigure) {
+    const resumeLabel = start ? `Resume at ${skillRoute(start).title}` : 'Continue';
+    const confirmed = await reviewPlainDelivery(
+      io,
+      currentDelivery,
+      (picked) => {
+        selectedDelivery = picked;
+        deliveryChanged = true;
+      },
+      opts,
+      resumeLabel,
+    );
+    if (!confirmed) { io.say('Cancelled. The saved run is unchanged.'); return 130; }
   }
-  if (opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration') {
-    const setup = await opts.workspace.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
+  if (deliveryChanged && selectedDelivery?.source === 'developer') {
+    receipt.context.notificationSource = 'developer';
+    if (receipt.context.choices) {
+      receipt.context.choices = { ...receipt.context.choices, notificationPath: selectedDelivery.value };
+    }
+  }
+  if (usesConfigure) {
+    const setup = await opts.workspace!.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
     if (!setup) return 130;
     receipt.context.choices = setup.choices;
+    receipt.context.notificationSource = setup.notificationSource;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
-    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
+    opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace!.sandbox };
   } else {
     const prepared = await prepareSandbox(opts, now.items.filter(item => !item.finished).map(item => item.skill), false);
     if (typeof prepared === 'number') return prepared;
@@ -2737,9 +2932,11 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   active.receipt = receipt;
   receipt.wizardPid = process.pid;
   // Choices the first run didn't finish are finished now, before any readiness check or agent session.
-  if (programFor(receipt.program).asksChoices && !receipt.context.choices) {
-    receipt.context.choices = await askChoices(io, receipt.context.language.value, opts);
-    if (!receipt.context.choices) return finish(receipt, 'aborted', 'you cancelled while choosing');
+  if (asksChoices && !receipt.context.choices) {
+    const answered = await askChoices(io, receipt.context.language.value, opts, currentDelivery(), selectedDelivery);
+    if (!answered) return finish(receipt, 'aborted', 'you cancelled while choosing');
+    receipt.context.choices = answered.choices;
+    receipt.context.notificationSource = answered.notificationSource;
     saveReceipt(receipt);
   }
   const bundle = await journeyBundle(opts, receipt);
@@ -3018,14 +3215,33 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const hasExistingIntegration = program === 'integration' && loaded.kind === 'none' && fresh && hasExistingStraddle(facts);
   const hasProviderChoice = !hasExistingIntegration && program === 'integration' && facts.providers.length > 0;
   let selectedProgram: ProgramName = program;
+  let selectedDelivery: SavedDelivery | null = null;
+  const ignoreExistingPlans = fresh && program === 'integration';
+  const initialDelivery = repoDelivery(repo, exclude, context, {
+    fresh: ignoreExistingPlans,
+    saved: null,
+    usage: facts.straddleUsage,
+  });
+  const currentDelivery = () => resolveDelivery({
+    planRow: initialDelivery.planLog.byKey.notificationPath,
+    migrationPath: initialDelivery.migrationPath,
+    saved: selectedDelivery,
+    usage: facts.straddleUsage,
+  });
   for (; ;) {
+    const usesConfigure = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && selectedProgram === 'integration');
+    const showDeliveryReview = !hasExistingIntegration && programFor(selectedProgram).asksChoices && !usesConfigure;
     if (opts.workspace) {
       opts.workspace.review(facts, context, formatProviderEvidence(facts));
       if (opts.workspace.section) {
         if (context.addCapability) io.say(formatAddCapabilityRow(context.addCapability, facts.straddleUsage));
         io.say(programFor(selectedProgram).purpose);
       }
-    } else printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
+      if (showDeliveryReview) printPlainDelivery(io, currentDelivery(), false);
+    } else {
+      printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
+      if (showDeliveryReview) printPlainDelivery(io, currentDelivery(), true);
+    }
     if (hasExistingIntegration) {
       const pick = await io.choose('What would you like to do?', [
         {
@@ -3134,6 +3350,16 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         }
         selectedProgram = 'integration';
         delete context.existingGoal;
+        if (!usesConfigure) {
+          const confirmed = await reviewPlainDelivery(
+            io,
+            currentDelivery,
+            (picked) => { selectedDelivery = picked; },
+            opts,
+            'Continue',
+          );
+          if (!confirmed) { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
+        }
         break;
       }
       if (pick === 'change') await correctContext(io, context);
@@ -3173,12 +3399,14 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         },
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
+        ...(showDeliveryReview ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
         { label: 'Cancel', value: 'cancel' as const },
       ], 0)
       : await io.choose('Ready?', [
         { label: 'Continue', value: 'continue' as const },
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
+        ...(showDeliveryReview ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
         { label: 'Cancel', value: 'cancel' as const },
       ], 0, opts.fix && selectedProgram === 'audit' ? 'continue' : undefined);
     io.say();
@@ -3193,6 +3421,11 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       context.providerDetails = [];
       break;
     }
+    if (pick === 'delivery') {
+      const picked = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+      if (picked) selectedDelivery = { value: picked, source: 'developer' };
+      continue;
+    }
     if (pick === 'change') await correctContext(io, context);
     else if (pick === 'privacy') printPrivacy(io, facts);
     else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
@@ -3202,6 +3435,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     const setup = await opts.workspace.configure(context, opts, SDK_FOR_LANGUAGE, undefined, () => correctContext(io, context), fresh);
     if (!setup) return 130;
     context.choices = setup.choices;
+    context.notificationSource = setup.notificationSource;
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace.sandbox };
@@ -3246,9 +3480,10 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   };
 
   if (programFor(selectedProgram).asksChoices && !context.choices) {
-    const choices = await askChoices(io, context.language.value, opts);
-    if (!choices) return cancel('you cancelled while choosing');
-    receipt.context.choices = choices;
+    const answered = await askChoices(io, context.language.value, opts, currentDelivery(), selectedDelivery);
+    if (!answered) return cancel('you cancelled while choosing');
+    receipt.context.choices = answered.choices;
+    receipt.context.notificationSource = answered.notificationSource;
     if (!deferReceipt) saveReceipt(receipt);
   }
   const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);

@@ -21,8 +21,9 @@ import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { withFileLock } from './file-lock.ts';
 import { field, parseJson } from './json.ts';
 import { redact } from './log.ts';
+import { decisionNumber, planDecisionLog } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, PLAN_VISUAL } from './programs.ts';
-import { planApprovalFromText, section, tableRows } from './progress.ts';
+import { planApprovalFromText } from './progress.ts';
 import { sanitize } from './tui.ts';
 
 interface Owner { client: CompanionClientName; sessionId: string; agentPid: number }
@@ -421,15 +422,13 @@ const labels: Record<CompanionPlanViewState, string> = {
 
 function decisions(file: RepoFile): CompanionDecisionRow[] {
   if (file.kind !== 'read') return [];
-  return tableRows(section(file.text, 'Decisions')).map(row => {
-    const choice = display(row.Answer ?? row.Choice ?? '');
-    const source = display(row.Source ?? '');
-    const open = [choice, source].some(value => /^`?open`?(?:\s*\(.*\))?$/i.test(value));
-    return {
-      number: display(row['#'] ?? ''), topic: display(row.Decision ?? row.Topic ?? ''), choice, source,
-      status: row.Status ? display(row.Status).toLowerCase() : open ? 'open' : 'settled'
-    };
-  });
+  return planDecisionLog(file.text).rows.map(row => ({
+    number: display(row.number),
+    topic: display(row.topic),
+    choice: display(row.answer),
+    source: display(row.source),
+    kind: row.kind,
+  }));
 }
 
 function planSnapshot(repo: string, file: RepoFile): CompanionPlanSnapshot {
@@ -463,12 +462,10 @@ function fingerprint(file: RepoFile): string | null {
   return file.kind === 'read' ? file.sha256 : null;
 }
 
-const decisionNumber = (value: string) => value.replace(/^q(?=\d)/i, '').replace(/\.$/, '').toLowerCase();
-
 function isQuestionSettled(question: CompanionQuestion | null, file: RepoFile): boolean {
   if (!question) return false;
   const target = decisionNumber(question.number ?? question.id);
-  return target.length > 0 && decisions(file).some(row => row.number.length > 0 && decisionNumber(row.number) === target && row.status !== 'open');
+  return target.length > 0 && decisions(file).some(row => row.number.length > 0 && decisionNumber(row.number) === target && row.kind !== 'open');
 }
 
 function selectionProblem(run: Run, revision: number, exclude: readonly string[]): string | null {

@@ -505,7 +505,7 @@ test('the disk plan and visual drive the view, never a self-reported approval or
   const draft = host.refresh();
   assert.equal(draft.plan.state, 'draft');
   assert.equal(draft.plan.visualExists, true);
-  assert.deepEqual(draft.decisions[1], { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', status: 'open' });
+  assert.deepEqual(draft.decisions[1], { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', kind: 'open' });
   const claimed = plan.replace('Draft', 'Approved');
   writeFileSync(join(repo, INTEGRATION_PLAN), claimed);
   assert.equal(host.refresh().plan.state, 'missing-hash');
@@ -527,6 +527,37 @@ test('the disk plan and visual drive the view, never a self-reported approval or
     assert.deepEqual(linked.decisions, []);
     assert.equal(host.select(1, 'bridge').accepted, false);
   }
+});
+
+test('Companion classifies recommendations separately from confirmed choices and refuses Ready on adoption-pending plans', async t => {
+  const { repo, open, attach } = fixture(t);
+  const host = attach(await open());
+  const adopted = [
+    '# Straddle integration plan',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '- Plan origin: adopted',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | SDK | TypeScript | developer | confirmed |',
+    '| | Notification path | webhook endpoint | assumption (default) | default |',
+    '| 2 | Bank connection | Bridge widget | inferred from src/bridge.ts:12 | widget call |',
+    '',
+  ].join('\n');
+  const hash = approvalHash(adopted);
+  const claimed = adopted
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-10, "approved", recorded by straddle-plan, sha256 ${hash}`);
+  writeFiles(repo, { [INTEGRATION_PLAN]: claimed });
+  const view = host.refresh();
+  assert.equal(view.plan.state, 'draft');
+  assert.equal(view.plan.approvalHash, null);
+  assert.deepEqual(
+    view.decisions.map(d => [d.topic, d.kind]),
+    [['SDK', 'answer'], ['Notification path', 'recommendation'], ['Bank connection', 'recommendation']],
+  );
 });
 
 test('a pane exclusion hides plan data and refuses to bind a selection', async t => {

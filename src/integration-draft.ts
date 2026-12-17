@@ -1,5 +1,6 @@
 import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerDetection } from './clients.ts';
-import { CHOICE_VALUES, type Choices, type Mode } from './receipt.ts';
+import { WEBHOOK_GUIDE, type Delivery } from './delivery.ts';
+import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode } from './receipt.ts';
 import { modelMatches, type Access } from './sandbox.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
@@ -10,7 +11,11 @@ export const labels: Readonly<Record<Field, string>> = {
   products: 'Products', integrationType: 'Business model', sdk: 'SDK', notificationPath: 'Payment updates',
   client: 'Coding agent', mode: 'Handoff',
 };
-const values: { [K in Exclude<Field, 'client'>]: readonly Answers[K][] } = { ...CHOICE_VALUES, mode: ['manual', 'auto'] };
+const values: { [K in Exclude<Field, 'client'>]: readonly Answers[K][] } = {
+  ...CHOICE_VALUES,
+  notificationPath: CHOICE_VALUES.notificationPath.filter((value): value is Delivery => value !== 'not decided'),
+  mode: ['manual', 'auto'],
+};
 export const names: Readonly<Record<Answers[Field], string>> = {
   charges: 'Charges', payouts: 'Payouts only', 'charges and payouts': 'Charges and payouts', 'not decided': 'Decide with my agent',
   direct: 'Direct', SaaS: 'SaaS platform', marketplace: 'Marketplace',
@@ -20,6 +25,10 @@ export const names: Readonly<Record<Answers[Field], string>> = {
 };
 
 export interface Item { label: string; hint?: string; detail?: string; help?: string; tag?: string }
+export interface DraftOptions {
+  notificationSource?: DeliverySource;
+  detectedDeliveries?: readonly Delivery[];
+}
 
 const statusLabel = { ready: 'Can start here', 'needs-setup': 'Needs setup', 'not-found': 'Not found' };
 const setupTitle = 'Install or configure an agent';
@@ -69,15 +78,18 @@ export function setupCatalog({ agents, antigravityApp }: PickerDetection, env?: 
 export class IntegrationDraft {
   readonly answers: { -readonly [K in keyof Answers]?: Answers[K] };
   readonly highlights: Partial<Record<Field, number>> = {};
+  notificationSource: DeliverySource;
+  private readonly detectedDeliveries: ReadonlySet<Delivery>;
   active: Field | 'review';
   origin?: Field | 'review';
   private detectedDirect = false;
 
-  constructor(answers: Partial<Answers>) {
+  constructor(answers: Partial<Answers>, options?: DraftOptions) {
     this.answers = answers;
+    this.notificationSource = options?.notificationSource ?? (answers.notificationPath ? 'developer' : 'default');
+    this.detectedDeliveries = new Set(options?.detectedDeliveries ?? []);
     this.active = this.next();
   }
-
   private next(): Field | 'review' {
     return fields.find((key) => !this.answers[key]) ?? 'review';
   }
@@ -128,6 +140,7 @@ export class IntegrationDraft {
     const answer = values[key][index];
     if (!answer) return;
     if (key === 'integrationType') this.detectedDirect = false;
+    if (key === 'notificationPath') this.notificationSource = 'developer';
     if (key === 'mode' && answer === 'auto' && this.answers.client === 'existing') {
       delete this.answers.client;
       delete this.highlights.client;
@@ -140,6 +153,16 @@ export class IntegrationDraft {
   summary() {
     return fields.map((key) => {
       const value = this.answers[key];
+      if (key === 'notificationPath') {
+        const delivery = value as Answers['notificationPath'] | undefined;
+        const tag = !delivery ? 'Choose'
+          : delivery === 'not decided' ? 'Open'
+            : delivery === 'webhook endpoint' && this.notificationSource === 'default' ? 'Webhook (default)'
+              : this.notificationSource === 'detected' ? `${names[delivery]} · In your code`
+                : this.notificationSource === 'plan' ? `${names[delivery]} · Plan`
+                  : names[delivery];
+        return { label: labels[key], tag };
+      }
       const tag = value === 'not decided' ? 'Open' : value === 'charges and payouts' ? 'Both' : value ? names[value] : 'Choose';
       return { label: labels[key], tag };
     });
@@ -159,13 +182,14 @@ export class IntegrationDraft {
     const agent = client && client !== 'existing' ? names[client] : 'your coding agent';
     const titles: Record<keyof typeof values, string> = {
       products: 'Which payments will you support?', integrationType: 'Whose payments will you handle?',
-      sdk: 'Which SDK will your app use?', notificationPath: `How will your app get ${subject} updates?`,
+      sdk: 'Which SDK will your app use?', notificationPath: 'Payment updates (Advanced)',
       mode: `How will you use ${agent}?`,
     };
     const items = values[key].map((value): Item => {
       const label = names[value];
       switch (value) {
-        case 'not decided': return { label, hint: 'Leave this open for the planning interview.', detail: 'Your agent will ask before implementing it.' };
+        case 'not decided':
+          return { label, hint: 'Leave this open for the planning interview.', detail: 'Your agent will ask before implementing it.' };
         case 'charges': return { label, hint: 'Customer  ── payment ──▶  Business', detail: 'Collect Pay by Bank payments from customers. Your app will handle charge events.' };
         case 'payouts': return { label, hint: 'Customer  ◀── payout ───  Business', detail: `Send money${sdk && sdk !== 'not decided' ? ` with the ${sdk} SDK` : ''}. Handle payout events instead of charge events.` };
         case 'charges and payouts': return { label, hint: 'Customer  ◀────────────▶  Business', detail: 'Collect payments and send money. Plan for both charge and payout events.' };
@@ -176,16 +200,25 @@ export class IntegrationDraft {
           return { label, tag, hint: 'You move money between parties you onboard.', detail: 'Your agent will ask which party owns each account and how funds move between them.' };
         }
         case 'webhook endpoint': return {
-          label, hint: 'Straddle sends individual events to your public HTTPS endpoint.', detail: events,
-          help: 'Choose a webhook if you can handle events arriving out of order. Verify each request and ignore duplicate events.',
+          label,
+          tag: this.detectedDeliveries.has('webhook endpoint') ? 'In your code' : 'Default',
+          hint: 'Default. Straddle sends one signed HTTP POST per event to your public HTTPS endpoint.',
+          detail: events,
+          help: `Default for most apps. Verify each signed HTTP POST and ignore duplicate events. Guide: ${WEBHOOK_GUIDE}`,
         };
         case 'FIFO endpoint': return {
-          label, hint: 'Straddle sends ordered batches to your public HTTPS endpoint.', detail: events,
-          help: 'First in, first out. Straddle sends each batch in order. Store all its events before acknowledging it. A rejected batch delays later updates. If your app can’t accept inbound requests, use polling instead.',
+          label,
+          tag: this.detectedDeliveries.has('FIFO endpoint') ? 'In your code' : 'Advanced',
+          hint: 'Advanced. Straddle sends ordered batches to your public HTTPS endpoint.',
+          detail: events,
+          help: 'First in, first out. Choose when strict ordered delivery matters more than throughput. Store all events in a batch before acknowledging it; a rejected batch delays later updates. If your app can’t accept inbound HTTPS requests, use Polling endpoint instead.',
         };
         case 'polling endpoint': return {
-          label, hint: 'Your app fetches ordered batches. No public URL needed.', detail: events,
-          help: 'Use polling when your app can make outbound requests but can’t receive webhooks. Commit the offset after storing a batch. Don’t poll individual payments.',
+          label,
+          tag: this.detectedDeliveries.has('polling endpoint') ? 'In your code' : 'Advanced',
+          hint: 'Advanced. Your app pulls ordered event batches over outbound HTTPS. No public URL needed.',
+          detail: events,
+          help: 'Choose when your app can make outbound HTTPS requests but cannot expose a public HTTPS endpoint (such as behind a firewall or in a batch worker). Commit the offset after storing each batch. Never poll individual payment endpoints for status.',
         };
         case 'manual': return { label, hint: `Copy the handoff into your conversation with ${agent}.`, detail: 'Wizard starts no session. Return if you want Wizard to check the saved files.' };
         case 'auto': return { label, hint: client === 'existing' ? 'Choose an agent to launch in this terminal.' : `Start ${agent} in this terminal after review.`, detail: 'You still approve the plan and each Sandbox write in the agent.' };

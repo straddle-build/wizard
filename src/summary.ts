@@ -3,19 +3,21 @@ import { closeSync, constants, existsSync, lstatSync, openSync, renameSync, rmSy
 import { join, posix } from 'node:path';
 import type { AddCapability } from './add.ts';
 import { EVENT_SURFACE } from './clients.ts';
+import { migrationNotificationPath, repoDelivery } from './delivery.ts';
 import { globPattern, readRepoFile, type RepoFile } from './discovery.ts';
 import { readObservedEvents, type ObservedEvent } from './events.ts';
 import { redact } from './log.ts';
+import { header, section, tableRows } from './markdown.ts';
+import { PLAN_LABELS, decisionKind, displayLabel, planDecisionLog, type PlanDecisionKey, type PlanDecisionRow } from './plan-decisions.ts';
 import {
   ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, MIGRATION_REPORT,
   programSkills, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName,
 } from './programs.ts';
 import {
-  ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, extractPlanDecisions, extractRecordedSandboxIds,
-  header, planApprovalFromText, progress, section, tableRows,
-  type PlanApprovalState, type PlanDecisionKey, type SandboxIdRecord,
+  ADD_RECORDED_IDS, RECORDED_IDS, extractRecordedSandboxIds, planApprovalFromText, progress,
+  type PlanApprovalState, type SandboxIdRecord,
 } from './progress.ts';
-import { WIZARD_DIR, loadReceipt, type Choices, type Receipt, type RunState } from './receipt.ts';
+import { CHOICE_KEYS, WIZARD_DIR, loadReceipt, type Receipt, type RunState } from './receipt.ts';
 import { REVIEW_REPORT, parseReviewFindings, type FindingCounts, type ReviewFinding } from './review.ts';
 import { sanitize } from './tui.ts';
 import { wizardCmd, wizardCommandPrefix } from './command.ts';
@@ -117,6 +119,8 @@ export interface PrSummary {
   openSteps: string[];
   scope: {
     decisions: DecisionSummary[];
+    recommendations: DecisionSummary[];
+    openDecisions: DecisionSummary[];
     changedFiles: ChangedFileSummary[];
     plannedFiles: ChangedFileSummary[];
     evidenceLimits: string[];
@@ -138,15 +142,6 @@ export interface PrSummary {
 export type SummaryResult = { ok: true; summary: PrSummary } | { ok: false; reason: string };
 export type WriteSummaryResult = { ok: true; path: string } | { ok: false; reason: string };
 
-const DECISION_DISPLAY_LABELS: Record<PlanDecisionKey, string> = {
-  products: 'Products',
-  integrationType: 'Integration type',
-  sdk: 'SDK',
-  notificationPath: 'Notification path',
-  bankConnection: 'Bank connection',
-};
-
-const CHOICE_KEYS: readonly (keyof Choices)[] = ['products', 'integrationType', 'sdk', 'notificationPath'];
 const CHECKLIST_FILES = [
   'straddle-go-live-report.md',
   'straddle-test-evidence.md',
@@ -206,6 +201,7 @@ function inspectPlanApproval(
   file: string,
   entry: RepoFile,
   capability?: AddCapability,
+  adoptedOverride?: boolean,
 ): { summary: PlanApprovalSummary; approvedFullHash: string | null } {
   if (entry.kind === 'absent') {
     return {
@@ -219,7 +215,7 @@ function inspectPlanApproval(
       approvedFullHash: null,
     };
   }
-  const status = planApprovalFromText(file, entry.text, capability);
+  const status = planApprovalFromText(file, entry.text, capability, adoptedOverride);
   if (status.state === 'unapproved') {
     const detail = status.adopted
       ? `${status.detail} (adopted baseline; requires review and approval)`
@@ -257,27 +253,73 @@ function inspectPlanApproval(
   };
 }
 
-function extractDecisions(files: ReadonlyMap<string, RepoFile>, receipt: Receipt | null): DecisionSummary[] {
+function extractDecisions(
+  repo: string,
+  exclude: readonly string[],
+  files: ReadonlyMap<string, RepoFile>,
+  receipt: Receipt | null,
+): { decisions: DecisionSummary[]; recommendations: DecisionSummary[]; openDecisions: DecisionSummary[] } {
   const decisions: DecisionSummary[] = [];
-  const seenLabels = new Set<string>();
-  const add = (label: string, value: string, source: string) => {
-    const cleaned = cleanOneLine(value);
+  const recommendations: DecisionSummary[] = [];
+  const openDecisions: DecisionSummary[] = [];
+  const reserved = new Set<string>();
+  const addConfirmed = (rawLabel: string, rawValue: string, rawSource: string) => {
+    const label = cleanOneLine(rawLabel);
+    const value = cleanOneLine(rawValue);
     const key = label.toLowerCase();
-    if (!cleaned || isPlaceholderValue(cleaned) || seenLabels.has(key)) return;
-    seenLabels.add(key);
-    decisions.push({ label, value: cleaned, source });
+    if (!label || !value || isPlaceholderValue(value) || reserved.has(key)) return;
+    reserved.add(key);
+    decisions.push({ label, value, source: cleanOneLine(rawSource) });
+  };
+  const addRecommended = (rawLabel: string, rawValue: string, rawSource: string) => {
+    const label = cleanOneLine(rawLabel);
+    const value = cleanOneLine(rawValue);
+    const key = label.toLowerCase();
+    if (!label || !value || isPlaceholderValue(value) || reserved.has(key)) return;
+    reserved.add(key);
+    recommendations.push({ label, value, source: cleanOneLine(rawSource) });
+  };
+  const addOpen = (rawLabel: string, rawValue: string, rawSource: string) => {
+    const label = cleanOneLine(rawLabel);
+    const key = label.toLowerCase();
+    if (!label || reserved.has(key)) return;
+    reserved.add(key);
+    const value = cleanOneLine(rawValue) || 'open';
+    openDecisions.push({ label, value, source: cleanOneLine(rawSource) });
   };
 
   const planFile = files.has(ADD_PLAN) ? ADD_PLAN : INTEGRATION_PLAN;
   const plan = files.get(planFile);
-  if (plan?.kind === 'read') {
-    const settled = extractPlanDecisions(plan.text);
+  const planLog = plan?.kind === 'read' ? planDecisionLog(plan.text) : null;
+  if (planLog) {
+    const addPlanRow = (label: string, row: PlanDecisionRow) => {
+      const cleanedAnswer = cleanOneLine(row.answer);
+      if ((row.kind === 'answer' || row.kind === 'evidence') && !isPlaceholderValue(cleanedAnswer)) {
+        addConfirmed(label, row.answer, planFile);
+      } else if (row.kind === 'recommendation' && !isPlaceholderValue(cleanedAnswer)) {
+        addRecommended(label, row.answer, row.source ? `${planFile} (${row.source})` : `${planFile} (recommendation)`);
+      } else {
+        addOpen(label, row.answer || 'open', row.source ? `${planFile} (${row.source})` : `${planFile} (open)`);
+      }
+    };
     for (const key of Object.keys(PLAN_LABELS) as PlanDecisionKey[]) {
-      if (settled[key]) add(DECISION_DISPLAY_LABELS[key], settled[key]!, planFile);
+      const row = planLog.byKey[key];
+      if (row) addPlanRow(displayLabel(key), row);
+    }
+    const nonKeyed = new Map<string, PlanDecisionRow>();
+    for (const row of planLog.rows) {
+      if (row.key) continue;
+      const topicKey = cleanOneLine(row.topic).toLowerCase();
+      if (!topicKey) continue;
+      nonKeyed.set(topicKey, row);
+    }
+    for (const row of nonKeyed.values()) {
+      addPlanRow(row.topic, row);
     }
   }
 
   const migrationPlan = files.get(MIGRATION_PLAN);
+  const migrationPath = migrationPlan?.kind === 'read' ? migrationNotificationPath(migrationPlan.text) : null;
   if (migrationPlan?.kind === 'read') {
     const migrationHeaders: ReadonlyArray<[string, string]> = [
       ['Provider', 'Migration provider'],
@@ -287,18 +329,35 @@ function extractDecisions(files: ReadonlyMap<string, RepoFile>, receipt: Receipt
       ['Switch', 'Migration switch'],
     ];
     for (const [hdr, label] of migrationHeaders) {
-      const value = header(migrationPlan.text, hdr);
-      if (value) add(label, stripWrappingCode(value), MIGRATION_PLAN);
+      const raw = header(migrationPlan.text, hdr);
+      if (!raw) continue;
+      const cleaned = stripWrappingCode(raw);
+      const kind = decisionKind(cleaned, '');
+      if (kind === 'open') addOpen(label, cleaned || 'open', MIGRATION_PLAN);
+      else if (kind === 'recommendation') addRecommended(label, cleaned, `${MIGRATION_PLAN} (recommended)`);
+      else addConfirmed(label, cleaned, MIGRATION_PLAN);
     }
   }
 
   if (receipt?.context.choices) {
+    const { delivery } = repoDelivery(repo, exclude, receipt.context, {
+      planLog: planLog ?? { rows: [], settled: {}, byKey: {}, adoptionPending: [] },
+      migrationPath,
+    });
     for (const key of CHOICE_KEYS) {
-      add(DECISION_DISPLAY_LABELS[key], receipt.context.choices[key], 'saved run');
+      if (key === 'notificationPath') {
+        const raw = receipt.context.choices.notificationPath;
+        if (raw === 'not decided') continue;
+        if (delivery.source === 'developer' && delivery.value) addConfirmed(displayLabel(key), delivery.value, 'saved run');
+        else if (delivery.source === 'detected' && delivery.value) addRecommended(displayLabel(key), delivery.value, 'detected in repo');
+        else if (delivery.source === 'default' && delivery.value) addRecommended(displayLabel(key), delivery.value, 'Wizard default');
+        continue;
+      }
+      addConfirmed(displayLabel(key), receipt.context.choices[key], 'saved run');
     }
   }
 
-  return decisions;
+  return { decisions, recommendations, openDecisions };
 }
 
 function addFileEntry(
@@ -563,7 +622,22 @@ function renderMarkdown(summary: Omit<PrSummary, 'markdown'>): string {
   } else {
     lines.push('- No settled payment decisions recorded.');
   }
-
+  if (summary.scope.recommendations.length) {
+    lines.push('');
+    lines.push('### Recommendations and assumptions');
+    lines.push('');
+    for (const r of summary.scope.recommendations) {
+      lines.push(`- ${r.label}: ${r.value} (${r.source})`);
+    }
+  }
+  if (summary.scope.openDecisions.length) {
+    lines.push('');
+    lines.push('### Open decisions');
+    lines.push('');
+    for (const o of summary.scope.openDecisions) {
+      lines.push(`- ${o.label}: ${o.value} (${o.source})`);
+    }
+  }
   lines.push('');
   lines.push('### Changed files');
   lines.push('');
@@ -755,8 +829,9 @@ function buildPrSummaryWithExcludes(
   const providers = receipt?.context.providers ?? (hasMigrationFile ? ['migration'] : []);
   const skills = programSkills(program, providers);
   const observed = receipt !== null && receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
+  const legacyAdopted = Boolean(receipt && (receipt.program === 'adopt' || receipt.context.existingGoal === 'adopt'));
   const events = readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events;
-  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program, receipt?.context.addCapability);
+  const items = progress(repo, effectiveExclude, skills.map((skill) => ({ skill, total: 0 })), events, observed, program, receipt?.context.addCapability, legacyAdopted);
   if (!observed && receipt?.state === 'completed') {
     for (const item of items) {
       if (!item.finished && !skillRecordFor(item.skill, program) && !skillReportFor(item.skill, program)) {
@@ -798,7 +873,7 @@ function buildPrSummaryWithExcludes(
     if (inspected.approvedFullHash) approvedFullHashes.set(ADD_PLAN, inspected.approvedFullHash);
   }
   if (includeIntegrationPlan) {
-    const inspected = inspectPlanApproval(INTEGRATION_PLAN, files.get(INTEGRATION_PLAN)!);
+    const inspected = inspectPlanApproval(INTEGRATION_PLAN, files.get(INTEGRATION_PLAN)!, undefined, legacyAdopted);
     plans.push(inspected.summary);
     if (inspected.approvedFullHash) approvedFullHashes.set(INTEGRATION_PLAN, inspected.approvedFullHash);
   }
@@ -809,7 +884,7 @@ function buildPrSummaryWithExcludes(
   }
 
   const scope = {
-    decisions: extractDecisions(files, receipt),
+    ...extractDecisions(repo, effectiveExclude, files, receipt),
     ...extractFileChanges(files, receipt),
   };
 

@@ -1,3 +1,5 @@
+import type { DecisionKind } from './plan-decisions.ts';
+
 export interface CompanionFlowStep {
   id: string;
   title: string;
@@ -27,7 +29,7 @@ export interface CompanionDecisionRow {
   topic: string;
   choice: string;
   source: string;
-  status: string;
+  kind: DecisionKind;
 }
 
 export type CompanionPlanViewState =

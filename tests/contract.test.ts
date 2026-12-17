@@ -7,8 +7,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { API_MCP_URL, DOCS_MCP_URL } from '../src/clients.ts';
+import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { PROVIDER_NAMES, providerReference } from '../src/discovery.ts';
-import { PLAN_LABELS, RECORDED_IDS, findBundle } from '../src/journey.ts';
+import { RECORDED_IDS, findBundle } from '../src/journey.ts';
+import { section, tableRows } from '../src/markdown.ts';
+import { DECISION_GROUPS, PLAN_LABELS, decisionKind, type DecisionKind } from '../src/plan-decisions.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
 import { codeHash, ensureBaseline, parseReport, writeReviewScope } from '../src/review.ts';
@@ -281,6 +284,46 @@ test('PLAN_LABELS match the Decisions table labels in straddle-plan/references/p
   for (const label of Object.values(PLAN_LABELS)) {
     assert.ok(decisions.has(label.toLowerCase()), `plan-template.md Decisions table is missing "${label}"`);
   }
+});
+
+test('01-decisions.md canonical Recording answers table aligns with decisionKind and DECISION_GROUPS', (t) => {
+  const rows = tableRows(section(skillFile('straddle-plan/steps/01-decisions.md'), 'Recording answers'));
+  const hasShownAs = rows.length > 0 && Object.hasOwn(rows[0]!, 'Shown as');
+  if (!hasShownAs) {
+    t.skip('this skills release predates the canonical Shown as column');
+    return;
+  }
+  const groupByTitle = new Map<string, readonly DecisionKind[]>(
+    DECISION_GROUPS.map((group) => [group.title.toLowerCase(), group.kinds]),
+  );
+  groupByTitle.set('what needs a decision', ['open']);
+  for (const row of rows) {
+    const shownAs = (row['Shown as'] ?? '').replace(/`/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    const kinds = groupByTitle.get(shownAs.toLowerCase());
+    assert.ok(kinds, `unexpected Shown as group "${shownAs}" in 01-decisions.md`);
+    const recordCol = row['Answer / Source to record'] ?? row.Record ?? '';
+    const tokens = [...recordCol.matchAll(/`([^`]+)`/g)].map((m) => m[1]!);
+    for (const token of tokens) {
+      const normalized = token.replace(/<file:line>/g, 'src/app.ts:12').replace(/<reference>\.md/g, 'charges.md');
+      if (/^(?:open|unresolved)\b/i.test(normalized)) {
+        assert.ok(kinds.includes(decisionKind(normalized, normalized)), `${token} -> ${shownAs}`);
+      } else if (!kinds.includes('open') && /^(?:developer\b|assumption\b|default\b|inferred\b|recommended\b|recommendation\b|unverified\b|setup$|src\/|[a-z0-9-]+\.md$)/i.test(normalized)) {
+        assert.ok(kinds.includes(decisionKind('charges', normalized)), `${token} -> ${shownAs}`);
+      }
+    }
+  }
+});
+
+test('notifications.md references WEBHOOK_GUIDE and Advanced endpoints when ## Advanced is present', (t) => {
+  const doc = skillFile('straddle-best-practices/references/notifications.md');
+  if (!/^## +Advanced\b/m.test(doc)) {
+    t.skip('this skills release predates the notifications Advanced section');
+    return;
+  }
+  assert.ok(doc.includes(WEBHOOK_GUIDE), `notifications.md must reference ${WEBHOOK_GUIDE}`);
+  const advanced = section(doc, 'Advanced').join('\n');
+  assert.match(advanced, /FIFO endpoint/i);
+  assert.match(advanced, /Polling endpoint/i);
 });
 
 test('RECORDED_IDS match the files, headings, and table columns in the Integrate and Test report templates', () => {

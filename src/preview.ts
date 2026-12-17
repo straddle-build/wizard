@@ -10,13 +10,15 @@ import {
 } from './choice-ask.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
+import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
-import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
+import { planChoice } from './plan-decisions.ts';
 import { stepRecord } from './progress.ts';
 import { loadReceipt, type Choices, type Receipt } from './receipt.ts';
-import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
@@ -418,7 +420,15 @@ export class Workspace extends Prompter {
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
     const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
-    const savedModel = fresh ? undefined : planModel(planDecisions(scope).integrationType);
+    const savedChoice = savedDelivery(context);
+    let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
+    const { planLog, migrationPath, delivery: initialDelivery } = repoDelivery(scope.repo, scope.exclude, context, {
+      fresh,
+      saved: developerDelivery,
+    });
+    const savedModel = planChoice('integrationType', planLog.settled.integrationType);
+    const savedProducts = planChoice('products', planLog.settled.products);
+    const savedSdk = planChoice('sdk', planLog.settled.sdk);
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
     const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
@@ -428,9 +438,21 @@ export class Workspace extends Prompter {
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
     const draft = new IntegrationDraft({
       ...context.choices,
+      ...(savedProducts ? { products: savedProducts } : {}),
       ...(savedModel ? { integrationType: savedModel } : {}),
+      ...(savedSdk ? { sdk: savedSdk } : {}),
+      notificationPath: initialDelivery.value ?? undefined,
       client: fixedClient,
       mode: opts.mode ?? saved?.mode ?? undefined,
+    }, {
+      notificationSource: initialDelivery.source,
+      detectedDeliveries: detectedDeliveries(context.straddleUsage),
+    });
+    const resolveDraftDelivery = () => resolveDelivery({
+      planRow: planLog.byKey.notificationPath,
+      migrationPath,
+      saved: developerDelivery,
+      usage: context.straddleUsage,
     });
     const readinessPromise = fixedClient ? null : detectAgentReadiness(opts.env, probeSignal);
     let readinessApplied = !readinessPromise;
@@ -480,9 +502,13 @@ export class Workspace extends Prompter {
           : undefined;
         const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
         let client = draft.answers.client;
+        const deliveryConflictLines = field === 'notificationPath'
+          ? deliveryLines(resolveDraftDelivery(), 'tui').filter((line) => line.startsWith('Conflict:') || line.startsWith('Warning:'))
+          : [];
         const pageLines = [
           ...(saveWarning ? [saveWarning] : []),
           ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
+          ...deliveryConflictLines,
         ];
         saveWarning = undefined;
         const page = this.page({
@@ -513,7 +539,12 @@ export class Workspace extends Prompter {
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
         else if (action.kind === 'sandbox') changeConnection = true;
         else if (action.kind === 'choose') {
-          if (field !== 'client') draft.choose(field, action.index);
+          if (field !== 'client') {
+            draft.choose(field, action.index);
+            if (field === 'notificationPath' && draft.answers.notificationPath && draft.answers.notificationPath !== 'not decided') {
+              developerDelivery = { value: draft.answers.notificationPath as Delivery, source: 'developer' };
+            }
+          }
           else {
             const choice = clientPicker!.items[action.index]!.value;
             if (choice === 'catalog') {
@@ -550,12 +581,18 @@ export class Workspace extends Prompter {
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
         : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
+      const currentDelivery = resolveDraftDelivery();
+      const mixedDelivery = currentDelivery.conflicts.some((c) => c.kind === 'mixed');
+      const deliveryReviewLines = deliveryLines(currentDelivery, 'tui');
       const warningLines = saveWarning ? [saveWarning] : [];
       saveWarning = undefined;
       const review = this.page({
-        ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
+        ...shared, kind: 'review',
+        title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : mixedDelivery ? 'Resolve payment updates' : 'Review your integration',
+        lines: [
           ...warningLines,
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
+          ...deliveryReviewLines,
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
@@ -563,7 +600,7 @@ export class Workspace extends Prompter {
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
           'Returning to Wizard is optional. Companion won’t start automatically.',
         ], items: [
-          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
+          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : mixedDelivery ? 'Edit payment updates' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
           { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
           { label: 'Discard draft and go Home' },
         ]
@@ -580,6 +617,7 @@ export class Workspace extends Prompter {
       }
       if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
       if (mismatch || needKey) { changeConnection = true; continue; }
+      if (mixedDelivery) { draft.jump('notificationPath'); continue; }
       for (; ;) {
         const result = await this.check({ ...opts, env }, answers);
         if (!result) break;
@@ -623,7 +661,9 @@ export class Workspace extends Prompter {
         this.sandbox = session;
         this.notice = connectionLabel(session);
         this.checked = result.state;
-        return { client, mode, choices, bundle: result.bundle, env };
+        const persisted = persistDelivery(developerDelivery);
+        const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
+        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, bundle: result.bundle, env };
       }
     }
   }

@@ -4,6 +4,7 @@ import { renderFlow } from './companion-flow.ts';
 import type {
   CompanionDisclosureRequest, CompanionOption, CompanionUiOptions, CompanionViewSnapshot, CompanionWorkbenchHost,
 } from './companion-view.ts';
+import { DECISION_GROUPS, decisionNumber, type DecisionKind } from './plan-decisions.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { sanitize, wrap } from './tui.ts';
 import { heldReturnBase, isEnter } from './tui-app.ts';
@@ -187,10 +188,17 @@ class Workbench {
         add(`${selected ? '>' : ' '} ${index + 1}. ${option.label}${tag}`);
       });
     } else add('Waiting for a question.');
-    const confirmed = decisions.filter(row => row.status !== 'open');
-    if (confirmed.length) {
-      lines.push('', 'Confirmed decisions');
-      for (const row of confirmed) add(`${row.number ? `${row.number}. ` : '• '}${row.topic}: ${row.choice}`);
+    const activeNumber = question ? decisionNumber(question.number ?? question.id) : '';
+    const visible = decisions.filter(row => !(activeNumber && row.kind === 'open' && row.number && decisionNumber(row.number) === activeNumber));
+    for (const group of DECISION_GROUPS) {
+      const rows = visible.filter(row => (group.kinds as readonly DecisionKind[]).includes(row.kind));
+      if (!rows.length) continue;
+      lines.push('', group.title);
+      for (const row of rows) {
+        const prefix = row.number ? `${row.number}. ` : '• ';
+        const sourceTag = row.source && (row.kind === 'recommendation' || row.kind === 'evidence') ? ` (${row.source})` : '';
+        add(`${prefix}${row.topic}: ${row.choice}${sourceTag}`);
+      }
     }
     if (plan.visualPath) add(`${plan.visualExists ? 'Visual' : 'Not yet saved'}: ${plan.visualPath}`);
     if (plan.detail) add(plan.detail);

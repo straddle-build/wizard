@@ -355,6 +355,96 @@ test('a saved greenfield run keeps its steps and lists only settled payment choi
   assert.deepEqual(result.summary.scope.decisions.map((d) => d.value), ['direct', 'Go']);
 });
 
+test('summary keeps recommended defaults and Wizard defaults out of confirmed decisions', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.providers = [];
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  receipt.context.notificationSource = 'default';
+  saveReceipt(receipt);
+  const planText = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | buyer checkout |',
+    '| | Notification path | webhook endpoint | assumption (default) | public HTTPS endpoint |',
+    '',
+  ].join('\n');
+  writeFiles(repo, { 'straddle-integration-plan.md': planText });
+  const result = buildPrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.summary.scope.decisions.some((d) => d.label === 'Notification path'), false);
+  assert.deepEqual(
+    result.summary.scope.recommendations,
+    [{ label: 'Notification path', value: 'webhook endpoint', source: 'straddle-integration-plan.md (assumption (default))' }],
+  );
+  assert.match(result.summary.markdown, /### Recommendations and assumptions\n\n- Notification path: webhook endpoint \(straddle-integration-plan\.md \(assumption \(default\)\)\)/);
+});
+
+test('summary captures all plan decision rows (confirmed, recommendations, open), never re-promotes reopened rows from receipts, and vetoes legacy adopted plans', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.providers = [];
+  receipt.context.existingGoal = 'adopt';
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  receipt.context.notificationSource = 'default';
+  saveReceipt(receipt);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | initial |',
+    '| 1 | Products | open (round 2) | open | revisiting scope |',
+    '| 2 | Integration type | direct | inferred from src/client.ts:8 | single key |',
+    '| 3 | Customer phone | E.164 required | developer | KYC rule |',
+    '| | Duplicate events | store event_id durably | default (receiving-webhooks.md) | idempotent consumer |',
+    '| 4 | Retry policy | open (round 1) | open | awaiting ops |',
+    '',
+  ].join('\n');
+  const planHash = approvalHash(draftPlan);
+  const legacyApproved = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${planHash}`);
+  writeFiles(repo, { 'straddle-integration-plan.md': legacyApproved });
+
+  const result = buildPrSummary(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.summary.plans[0]!.state, 'unapproved');
+  assert.deepEqual(
+    result.summary.scope.decisions.map((d) => [d.label, d.value]),
+    [['Customer phone', 'E.164 required'], ['SDK', 'TypeScript']],
+  );
+  assert.deepEqual(
+    result.summary.scope.recommendations.map((d) => [d.label, d.value]),
+    [
+      ['Integration type', 'direct'],
+      ['Duplicate events', 'store event_id durably'],
+      ['Notification path', 'webhook endpoint'],
+    ],
+  );
+  assert.deepEqual(
+    result.summary.scope.openDecisions.map((d) => [d.label, d.value]),
+    [['Products', 'open (round 2)'], ['Retry policy', 'open (round 1)']],
+  );
+  assert.match(result.summary.markdown, /### Open decisions\n\n- Products: open \(round 2\) \(straddle-integration-plan\.md \(open\)\)\n- Retry policy: open \(round 1\) \(straddle-integration-plan\.md \(open\)\)/);
+});
+
 test('unapproved Draft plan is explicitly flagged as NOT APPROVED', () => {
   const repo = nextRepo();
   const draft = makePlan({ approved: false });
@@ -398,7 +488,11 @@ test('hostile redaction suite strips all secret, PII, paykey, path, and ANSI can
 
   const plan = makePlan({
     approved: true,
-    extraDecision: `| 6 | Bank connection | Bridge via ${canaries.homeUser} and ${canaries.email} | developer | contact ${canaries.phoneUs} |`,
+    extraDecision: [
+      `| 6 | Bank connection | Bridge via ${canaries.homeUser} and ${canaries.email} | developer | contact ${canaries.phoneUs} |`,
+      `| 7 | Retry policy | exponential backoff | inferred from ${canaries.homeUser}/src/retry.ts:4 (${canaries.skLive}) | ops |`,
+      `| 8 | Open item ${canaries.homeUser} | open (${canaries.email}) | open (${canaries.whsec}) | pending |`,
+    ].join('\n'),
   });
   const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
   receipt.client = 'cursor';
