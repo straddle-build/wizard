@@ -13,7 +13,7 @@ permissions:
 # state-file templates tests/contract.test.ts checks. The Wizard itself runs the newest 0.1.x plugin release; move
 # this ref when the skills change the state-file contract (wizard-program.md).
 env:
-  SKILLS_REF: e8602b8653c48a10479a6697945a346a2abde3e8
+  SKILLS_REF: ad99398130503b2384f772b658d3b4228c1ab4b3
 
 jobs:
   # Fork PRs default to ubuntu-latest to avoid Blacksmith charges for public contributions.
