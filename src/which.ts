@@ -1,4 +1,5 @@
 import type { buildAgentContext } from './agent-context.ts';
+import { ASK_SKILL, QUICKSTART_SKILL } from './programs.ts';
 
 type Catalog = ReturnType<typeof buildAgentContext>;
 type Action = Catalog['actions'][number];
@@ -12,7 +13,8 @@ function candidates(catalog: Catalog) {
   const actions = new Map<string, Match>(catalog.actions.map(action => [action.id, action]));
   const routes = new Map(catalog.skills.items.map(skill => [skill.name, skill.route]));
   for (const skill of catalog.skills.items) {
-    if (skill.name === 'straddle-ask' && actions.has('ask')) continue;
+    // A skill with its own command is listed once, as that command.
+    if ((skill.name === ASK_SKILL && actions.has('ask')) || (skill.name === QUICKSTART_SKILL && actions.has('quickstart'))) continue;
     const route = actions.get(skill.route);
     const id = skill.name.startsWith('straddle-') ? skill.name : `skill:${skill.name}`;
     actions.set(id, {

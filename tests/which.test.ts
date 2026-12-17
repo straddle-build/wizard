@@ -165,6 +165,20 @@ test('search uses catalog aliases, titles and summaries, including skills and au
   assert.ok(review.effects.includes('review_scope_write'));
 });
 
+test('trying Straddle with an example finds Quickstart once, and adding Straddle still finds the integration', () => {
+  const root = tempDir('quickstart-bundle');
+  writeFiles(root, { 'plugin.json': '{"version":"0.1.7"}', 'skills/straddle-quickstart/SKILL.md': '---\ndescription: Build an example.\n---\n' });
+  const local = buildAgentContext(inspectAgentBundle({}, root));
+  assert.deepEqual(local.skills.items.map(skill => skill.route), ['quickstart']);
+  for (const query of ['try straddle with an example app', 'build a quickstart demo', 'quickstart']) {
+    const result = findActions(query, local);
+    assert.equal(result.matches[0]?.id, 'quickstart', query);
+    assert.deepEqual(result.matches[0]?.argv, ['straddle-wizard', 'quickstart']);
+    assert.ok(!result.matches.some(match => match.id === 'straddle-quickstart'), query);
+  }
+  assert.equal(findActions('integrate straddle into my app', catalog).matches[0]?.id, 'integrate');
+});
+
 test('unmatched queries include a usable offline recovery and never include the query', () => {
   for (const query of ['deploy kubernetes cluster', 'xyzzy gibberish', '__proto__', 'constructor', 'toString', 'sk_test_123456789']) {
     const result = findActions(query, catalog);

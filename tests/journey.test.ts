@@ -2251,7 +2251,7 @@ const revisedPlan = (sandboxHeading = '## Future Sandbox writes') => PLAN_TEMPLA
   .replace(/\| \| Bank connection \| (?:Bridge widget \/ Plaid \/ Quiltt \/ bank details|one or more of Bridge widget [^|]+) \| \| \|/, '| 3 | Bank connection | Bridge widget | developer | |')
   .replace('| | Notification path | webhook endpoint / FIFO endpoint / polling endpoint | | |', '| 5 | Notification path | polling endpoint | developer | changed course from webhooks |')
   .replace('## Future Sandbox writes', sandboxHeading)
-  .replace('| | | SDK method / CLI command / permitted MCP operation | | | |', '| 1 | create customer | SDK | platform | cust-1 | external ID |');
+  .replace(/\| \| \| (?:Verified )?SDK method[^|]*\| \| \| \|/, '| 1 | create customer | SDK | platform | cust-1 | external ID |');
 const approved = (plan: string) => plan.replace('- Plan state: Draft | Approved | Blocked', '- Plan state: Approved')
   .replace(/^- Approval: none \|.*$/m, `- Approval: 2026-10-05, "approved", recorded by straddle-plan, sha256 ${approvalHash(plan)}`);
 
