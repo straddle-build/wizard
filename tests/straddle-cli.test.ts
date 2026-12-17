@@ -1,6 +1,7 @@
 // The Straddle CLI the Wizard installs with itself, seen from inside a launched session (the scripted Claude Code in
 // tests/fixtures/fake-claude.mjs) and from the status command.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -82,3 +83,73 @@ for (const layout of ['no platform package', 'no package'] as const) {
     assert.ok(status.stdout.includes(`  Straddle CLI   ${missing}`), status.stdout);
   });
 }
+
+test('cliStore parses workspace metadata, runs interactive auth login, and maps auth write-env with secret redaction via bundled stub CLI', () => {
+  const root = realpathSync(tempDir('cli-store-stub'));
+  const { binary } = wizardInstall('platform package', root);
+  const stateDir = tempDir('cli-stub-state');
+  const stubScript = [
+    '#!/bin/sh',
+    'if [ "$1" = "--version" ]; then echo "straddle 1.4.0"; exit 0; fi',
+    'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+    `  if [ -f "${stateDir}/authed" ]; then`,
+    '    echo \'{"authenticated":true,"verified":false,"source":"config","environment":"sandbox","environments_configured":["sandbox"],"workspace":{"business_name":"Stub Corp","workspace_type":"marketplace","organization_id":null,"account_id":null,"platform_id":"plat_stub_1"}}\'',
+    '    exit 0',
+    '  fi',
+    '  echo \'{"authenticated":false,"verified":false,"source":"","environment":"sandbox","environments_configured":[]}\'',
+    '  exit 4',
+    'fi',
+    'if [ "$1" = "auth" ] && [ "$2" = "login" ]; then',
+    '  if [ "$3" = "--help" ]; then echo "Usage: straddle auth login [flags]"; exit 0; fi',
+    `  if [ "$STUB_LOGIN_MODE" = "cancel" ]; then exit 130; fi`,
+    `  if [ "$STUB_LOGIN_MODE" = "fail" ]; then exit 4; fi`,
+    `  touch "${stateDir}/authed"`,
+    '  exit 0',
+    'fi',
+    'if [ "$1" = "auth" ] && [ "$2" = "write-env" ]; then',
+    '  if [ "$STUB_WRITE_MODE" = "already" ]; then echo \'{"written":false,"path":"/tmp/.env.local","keys":["STRADDLE_ENVIRONMENT","STRADDLE_API_KEY"],"reason":"already_set"}\'; exit 0; fi',
+    '  if [ "$STUB_WRITE_MODE" = "err" ]; then echo "Error: refused sk_test_secret_1234567890abcdef" >&2; exit 10; fi',
+    '  echo \'{"written":true,"path":"/tmp/.env.local","keys":["STRADDLE_ENVIRONMENT","STRADDLE_API_KEY"]}\'',
+    '  exit 0',
+    'fi',
+    'exit 1',
+  ].join('\n');
+  writeFiles(root, { [binary.slice(root.length + 1)]: `${stubScript}\n` });
+  chmodSync(binary, 0o755);
+
+  const repo = nextRepo();
+  const home = tempDir('cli-stub-home');
+  const probe = spawnSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+    import assert from 'node:assert/strict';
+    import { cliStore } from ${JSON.stringify(join(root, 'src', 'sandbox.ts'))};
+    const repo = ${JSON.stringify(repo)};
+    const home = ${JSON.stringify(home)};
+    const initial = cliStore(repo, { HOME: home });
+    assert.equal(initial.present, false);
+    assert.deepEqual(initial.environmentsConfigured, []);
+    assert.equal(initial.login?.().kind, 'authenticated');
+    const after = cliStore(repo, { HOME: home });
+    assert.equal(after.present, true);
+    assert.deepEqual(after.workspace, {
+      business_name: 'Stub Corp',
+      workspace_type: 'marketplace',
+      organization_id: null,
+      account_id: null,
+      platform_id: 'plat_stub_1',
+    });
+    assert.deepEqual(after.environmentsConfigured, ['sandbox']);
+    assert.equal(after.writeEnv?.('.env.local').kind, 'written');
+    const already = cliStore(repo, { HOME: home, STUB_WRITE_MODE: 'already' }).writeEnv?.('.env.local');
+    assert.equal(already?.kind, 'already_set');
+    const failed = cliStore(repo, { HOME: home, STUB_WRITE_MODE: 'err' }).writeEnv?.('.env.local');
+    assert.equal(failed?.kind, 'failed');
+    assert.doesNotMatch(failed.reason, /sk_test_secret_1234567890abcdef/);
+    const cancelled = cliStore(repo, { HOME: home, STUB_LOGIN_MODE: 'cancel' }).login?.();
+    assert.equal(cancelled?.kind, 'cancelled');
+    `,
+  ], { encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+});

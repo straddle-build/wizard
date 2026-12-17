@@ -260,10 +260,14 @@ export interface WorkspaceApp {
   framework: string;
 }
 
+export type EnvFile = '.env.local' | '.env';
+
 export interface RepoFacts {
   root: string;
   language: Detected;
   framework: Detected;
+  // Env file matched to the project's detected env loader from manifests (never reads .env* files).
+  envFile: EnvFile | null;
   straddleSdk: StraddleSdk | null;
   // Active Straddle SDK and direct API usage found in non-test application source files. Null when none was found.
   straddleUsage: StraddleUsage | null;
@@ -285,7 +289,7 @@ export interface RepoFacts {
 type Ecosystem = 'node' | 'python' | 'ruby' | 'go' | 'csharp' | 'java' | 'php' | 'rust';
 
 const FRAMEWORKS: Record<Ecosystem, Array<[string | RegExp, string]>> = {
-  node: [['next', 'Next.js'], ['@nestjs/core', 'NestJS'], ['@remix-run/node', 'Remix'], ['@sveltejs/kit', 'SvelteKit'], ['nuxt', 'Nuxt'], ['express', 'Express'], ['fastify', 'Fastify'], ['hono', 'Hono'], ['koa', 'Koa'], ['react', 'React'], ['vue', 'Vue']],
+  node: [['next', 'Next.js'], ['@nestjs/core', 'NestJS'], ['@remix-run/node', 'Remix'], ['@sveltejs/kit', 'SvelteKit'], ['nuxt', 'Nuxt'], ['express', 'Express'], ['fastify', 'Fastify'], ['hono', 'Hono'], ['koa', 'Koa'], ['react', 'React'], ['vue', 'Vue'], ['vite', 'Vite']],
   python: [['django', 'Django'], ['fastapi', 'FastAPI'], ['flask', 'Flask']],
   ruby: [['rails', 'Rails'], ['sinatra', 'Sinatra']],
   go: [['github.com/gin-gonic/gin', 'Gin'], ['github.com/labstack/echo', 'Echo'], ['github.com/go-chi/chi', 'chi'], ['github.com/gofiber/fiber', 'Fiber']],
@@ -312,6 +316,18 @@ const FRAMEWORKS: Record<Ecosystem, Array<[string | RegExp, string]>> = {
     ['warp', 'Warp'],
     ['poem', 'Poem'],
   ],
+};
+
+const ENV_LOCAL_DEPS: Partial<Record<Ecosystem, readonly string[]>> = {
+  node: ['next', 'vite', '@sveltejs/kit'],
+};
+
+const DOTENV_DEPS: Partial<Record<Ecosystem, readonly (string | RegExp)[]>> = {
+  node: ['nuxt', 'dotenv'],
+  python: [/^python[-_]dotenv$/],
+  ruby: ['dotenv', 'dotenv-rails'],
+  go: ['github.com/joho/godotenv'],
+  csharp: ['DotNetEnv'],
 };
 
 interface ProviderSpec {
@@ -1142,7 +1158,7 @@ function readManifests(root: string, files: readonly string[]): { manifests: Man
     }
 
     const first = manifests[0];
-    if (manifests.length > 1 && first?.ecosystem === 'node' && !FRAMEWORKS.node.some(([dep]) => matchDep(first, dep))) {
+    if (manifests.length > 1 && first?.ecosystem === 'node' && !FRAMEWORKS.node.some(([dep]) => dep !== 'vite' && matchDep(first, dep))) {
       // Frontend build tooling beside a recognized backend is not the primary app.
       const backend = manifests.findIndex((m) => m !== first && FRAMEWORKS[m.ecosystem].some(([dep]) => matchDep(m, dep)));
       if (backend > 0) manifests.unshift(...manifests.splice(backend, 1));
@@ -1216,11 +1232,21 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   const unknown: Detected = { value: 'unknown', evidence: [] };
 
   let framework = unknown;
+  let envFile: EnvFile | null = null;
   let straddleSdk: StraddleSdk | null = null;
   const declared = new Map<ProviderName, { manifests: Set<string>; packages: Set<string> }>();
   for (const m of manifests) {
     const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
+    if (envFile !== '.env.local') {
+      const localDeps = ENV_LOCAL_DEPS[m.ecosystem];
+      if (localDeps?.some((dep) => matchDep(m, dep) !== undefined)) {
+        envFile = '.env.local';
+      } else if (envFile === null) {
+        const dotenvDeps = DOTENV_DEPS[m.ecosystem];
+        if (dotenvDeps?.some((dep) => matchDep(m, dep) !== undefined)) envFile = '.env';
+      }
+    }
     if (!straddleSdk) {
       for (const p of SDK_PACKAGES[m.ecosystem]) {
         const found = matchDep(m, p);
@@ -1276,6 +1302,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
     root,
     language: primary ? { value: primary.language, evidence: primary.evidence } : unknown,
     framework,
+    envFile,
     straddleSdk,
     straddleUsage,
     providers,
