@@ -153,3 +153,122 @@ test('cliStore parses workspace metadata, runs interactive auth login, and maps 
   ], { encoding: 'utf8' });
   assert.equal(probe.status, 0, probe.stdout + probe.stderr);
 });
+
+test('real merged straddle-cli binary: auth status/set-token/login --no-input/write-env/mcp stdio end-to-end', {
+  skip: !process.env.STRADDLE_REAL_CLI_BINARY,
+}, () => {
+  const realBinary = process.env.STRADDLE_REAL_CLI_BINARY!;
+  const root = realpathSync(tempDir('real-cli-e2e'));
+  wizardInstall('no package', root);
+  mkdirSync(join(root, 'node_modules', '@straddlecom', 'cli'), { recursive: true });
+  writeFiles(join(root, 'node_modules', '@straddlecom', 'cli'), {
+    'package.json': JSON.stringify({ name: '@straddlecom/cli', version: '1.4.0', exports: { '.': './resolve.js', './resolve': './resolve.js', './package.json': './package.json' } }),
+    'resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(realBinary)} };\n`,
+  });
+
+  const repo = realpathSync(tempDir('real-cli-repo'));
+  writeFiles(repo, {
+    'package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
+    '.gitignore': '.env.local\n',
+  });
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const home = realpathSync(tempDir('real-cli-home'));
+  const configPath = join(home, '.config', 'straddle', 'config.toml');
+  const platformPath = join(home, '.config', 'straddle', 'platform.toml');
+  const secret = 'sk_test_real_binary_e2e_fixture_secret_98765';
+
+  // 1. auth login --no-input exits 4 immediately with STRADDLE_API_KEY hint.
+  const loginNi = spawnSync(realBinary, ['auth', 'login', '--no-input', '--config', configPath], {
+    env: { HOME: home, STRADDLE_ENVIRONMENT: 'sandbox' },
+    encoding: 'utf8',
+  });
+  assert.equal(loginNi.status, 4, loginNi.stdout + loginNi.stderr);
+  assert.match(loginNi.stdout + loginNi.stderr, /STRADDLE_API_KEY/);
+
+  // 2. mcp stdio with empty config exits 4 immediately before reading stdin.
+  const mcpEmpty = spawnSync(realBinary, ['mcp', 'stdio', '--config', configPath], {
+    env: { HOME: home },
+    input: '',
+    encoding: 'utf8',
+  });
+  assert.equal(mcpEmpty.status, 4, mcpEmpty.stdout + mcpEmpty.stderr);
+
+  // 3. Drive Wizard's real cliStore() and writeSandboxEnv() against the real binary.
+  const probe = spawnSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+    import assert from 'node:assert/strict';
+    import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { cliStore, writeSandboxEnv } from ${JSON.stringify(join(root, 'src', 'sandbox.ts'))};
+    const repo = ${JSON.stringify(repo)};
+    const home = ${JSON.stringify(home)};
+    const secret = ${JSON.stringify(secret)};
+
+    const before = cliStore(repo, { HOME: home });
+    assert.equal(before.present, false);
+    assert.equal(before.save?.(secret), true);
+
+    // Write non-secret workspace metadata into platform.toml as auth login does.
+    mkdirSync(join(home, '.config', 'straddle'), { recursive: true });
+    writeFileSync(${JSON.stringify(platformPath)}, [
+      'integration_type = "saas"',
+      '[workspace]',
+      'business_name = "Real Binary Co"',
+      'workspace_type = "saas"',
+      'platform_id = "plat_real_01"',
+      '',
+    ].join('\\n'));
+
+    const after = cliStore(repo, { HOME: home });
+    assert.equal(after.present, true);
+    assert.deepEqual(after.environmentsConfigured, ['sandbox']);
+    assert.deepEqual(after.workspace, {
+      business_name: 'Real Binary Co',
+      workspace_type: 'saas',
+      organization_id: null,
+      account_id: null,
+      platform_id: 'plat_real_01',
+    });
+
+    // First write-env writes .env.local; second write-env is idempotent already_set.
+    const envWithPath = { HOME: home, PATH: process.env.PATH };
+    const first = writeSandboxEnv(repo, '.env.local', envWithPath, process.platform, 'sandbox');
+    assert.equal(first.kind, 'written', JSON.stringify(first));
+    const writtenContent = readFileSync(join(repo, '.env.local'), 'utf8');
+    assert.match(writtenContent, /STRADDLE_ENVIRONMENT=sandbox/);
+    assert.match(writtenContent, new RegExp(secret));
+
+    const second = writeSandboxEnv(repo, '.env.local', envWithPath, process.platform, 'sandbox');
+    assert.equal(second.kind, 'already_set', JSON.stringify(second));
+
+    // Unignored file fails closed; Production refuses before invoking CLI.
+    const unignored = writeSandboxEnv(repo, '.env.unignored', envWithPath, process.platform, 'sandbox');
+    assert.equal(unignored.kind, 'failed');
+    assert.doesNotMatch(unignored.reason, new RegExp(secret));
+
+    const prod = writeSandboxEnv(repo, '.env.local', envWithPath, process.platform, 'production');
+    assert.equal(prod.kind, 'failed');
+    `,
+  ], { encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+
+  // 4. mcp stdio with saved sandbox slot starts cleanly and exits 0 on stdin EOF!
+  const mcpSaved = spawnSync(realBinary, ['mcp', 'stdio', '--config', configPath], {
+    env: { HOME: home },
+    input: '',
+    encoding: 'utf8',
+  });
+  assert.equal(mcpSaved.status, 0, mcpSaved.stdout + mcpSaved.stderr);
+  assert.doesNotMatch(mcpSaved.stdout + mcpSaved.stderr, new RegExp(secret));
+
+  // 5. mcp stdio --env production with ONLY sandbox slot saved fails closed with exit 4!
+  const mcpProdMissing = spawnSync(realBinary, ['mcp', 'stdio', '--env', 'production', '--config', configPath], {
+    env: { HOME: home },
+    input: '',
+    encoding: 'utf8',
+  });
+  assert.equal(mcpProdMissing.status, 4, mcpProdMissing.stdout + mcpProdMissing.stderr);
+  assert.doesNotMatch(mcpProdMissing.stdout + mcpProdMissing.stderr, new RegExp(secret));
+});
