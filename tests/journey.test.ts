@@ -1102,15 +1102,15 @@ test('plain resume rejects unsafe keys and needs fresh consent for both the chec
   const done = resume(opts);
   await answer('Choose [1]:', '1');
   for (const invalid of ['sk_live_private', 'SK_LIVE_private', ' padded ', '\x1b[200~two\nlines\x1b[201~']) {
-    await answer('0 Back:', '1');
+    await answer('0 Back:', '2');
     await answer('Key (hidden)', invalid);
     await answer('Enter to return:', '');
   }
-  await answer('0 Back:', '1');
+  await answer('0 Back:', '2');
   await answer('Key (hidden)', key);
   await answer('0 Back:', '2');
   assert.deepEqual(auth, []);
-  await answer('0 Back:', '1');
+  await answer('0 Back:', '2');
   await answer('Key (hidden)', `\x1b[200~${key}\x1b[201~`);
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');
@@ -1151,11 +1151,12 @@ test('numbered Integrate saves only with consent and reuses the CLI login withou
   const { opts, answer, input, text } = sandboxTerminal(repo, env, false);
   const done = start('integrate', opts);
   await answer('Choose [1]:', '1');
-  await answer('0 Back:', '1');
+  await answer('0 Back:', '2');
   await answer('Key (hidden)', key);
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');
   await answer('Choose [2]:', '1');
+  await answer('Choose [2]:', '2');
   await answer('Choose [1]:', '1');
   assert.equal(await done, 0, text());
   assert.equal(request.mock.callCount(), 1);
@@ -1181,7 +1182,7 @@ test('plain integration can defer Setup, and add stops after an approved Plan wi
   const integration = sandboxTerminal(nextRepo(), { HOME: tempDir('sandbox-integration') });
   const first = start('integration', integration.opts);
   await integration.answer('Choose [1]:', '1');
-  await integration.answer('0 Back:', '3');
+  await integration.answer('0 Back:', '5');
   for (const choice of CHOICES.slice(1)) await integration.answer('Choose', choice);
   await integration.answer('Choose [1]:', '2');
   assert.equal(await first, 0, integration.text());
@@ -1192,7 +1193,7 @@ test('plain integration can defer Setup, and add stops after an approved Plan wi
   const add = sandboxTerminal(repo, { HOME: tempDir('sandbox-add') });
   const done = start('add', { ...add.opts, addCapability: 'payouts' });
   await add.answer('Choose [1]:', '1');
-  await add.answer('0 Back:', '2');
+  await add.answer('0 Back:', '4');
   await add.answer('Choose [1]:', '1', () => writeFiles(repo, { 'straddle-add-plan.md': makeAddPlan('payouts', 'src/payouts.ts', true).text }));
   assert.equal(await done, 0, add.text());
   assert.match(add.text(), /program: straddle-plan\./);
@@ -1213,7 +1214,7 @@ test('Auto add honors Plan only even if the agent approves the plan', { timeout:
   });
   const done = start('add', { ...opts, addCapability: 'payouts', mode: 'auto', bundlePath: bundleWithoutReview() });
   await answer('Choose [1]:', '1');
-  await answer('0 Back:', '2');
+  await answer('0 Back:', '4');
   await answer('Choose [1]:', '1');
   assert.equal(await done, 0, text());
   assert.deepEqual(readReceipt(repo).sessions.map(session => session.skills), [['straddle-plan']]);
@@ -1285,7 +1286,7 @@ test('a saved login cannot override conflicting settings, unsafe credentials or 
       cwd, env: { ...home, ...conflict }, input: ['1', '1', '2'],
     });
     assert.equal(result.code, 1, result.stdout);
-    assert.match(result.stdout, /Configuration error/);
+    assert.match(result.stdout, /Configuration error|blocked in Production/);
     assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(readReceipt(cwd)), /sk_test_saved_fixture|private|padded|two\nlines|Wizard program:/);
   }
 });
@@ -1313,10 +1314,10 @@ test('a missing key or environment is an explicit configuration error before any
   const claude = fakeClaude();
   claude.setState({ marketplace: '/b', installed: true });
 
-  const r = await runWizard(['test'], { cwd: repo, claude, env: { STRADDLE_ENVIRONMENT: 'production' }, input: ['1', '1', '1'] });
+  const r = await runWizard(['test'], { cwd: repo, claude, env: { STRADDLE_BASE_URL: 'https://production.straddle.com', STRADDLE_ENVIRONMENT: 'sandbox' }, input: ['1', '1', '1'] });
 
   assert.equal(r.code, 1);
-  assert.match(r.stdout, /Configuration error: STRADDLE_API_KEY is not set; STRADDLE_ENVIRONMENT is production, not sandbox\./);
+  assert.match(r.stdout, /Configuration error: STRADDLE_API_KEY is not set; STRADDLE_BASE_URL is https:\/\/production\.straddle\.com/);
   assert.match(r.stdout, /zero Straddle requests/);
   assert.equal(launches(claude).length, 0);
   assert.match(readReceipt(repo).stateReason, /configuration error/);
@@ -5631,6 +5632,173 @@ async function upgradeEdgeCases(t: TestContext) {
     assert.equal(readReceipt(ctrlcRepo).state, 'aborted');
   });
 }
+
+test('non-interactive noInput and CI runs for API-requiring tasks exit 1 promptly with STRADDLE_API_KEY instructions and zero prompts', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+  for (const caseOpts of [
+    { label: 'noInput', noInput: true, env: { HOME: tempDir('noinput-home'), STRADDLE_WIZARD_OFFLINE: '1' } },
+    { label: 'CI', noInput: false, env: { HOME: tempDir('ci-home'), CI: 'true', STRADDLE_WIZARD_OFFLINE: '1' } },
+  ]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    input.end();
+    const code = await start('integrate', {
+      repo,
+      io: new Prompter(input, output, true),
+      exclude: [],
+      client: 'claude',
+      mode: 'manual',
+      env: caseOpts.env,
+      bundlePath: SKILLS_SOURCE,
+      explicitDir: true,
+      noInput: caseOpts.noInput,
+      offerLog: false,
+    });
+    assert.equal(code, 1, `${caseOpts.label}: ${out}`);
+    assert.match(out, /STRADDLE_API_KEY/, caseOpts.label);
+    assert.match(out, /STRADDLE_ENVIRONMENT=sandbox/, caseOpts.label);
+    assert.doesNotMatch(out, /Enter a Sandbox key|Sign in with Straddle|Wizard program:/, caseOpts.label);
+  }
+});
+
+test('Production gating blocks write tasks non-interactively, offers Sandbox switch interactively, and permits Go Live with honest warning copy', { timeout: 30000 }, async (t) => {
+  t.after(await acquireRunner(t.signal));
+  if (t.signal.aborted) return;
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+
+  // Non-interactive blocked task -> exit 1, zero launches.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    input.end();
+    const code = await start('test', {
+      repo,
+      io: new Prompter(input, output, true),
+      exclude: [],
+      client: 'claude',
+      mode: 'manual',
+      env: { HOME: tempDir('prod-block-ni'), STRADDLE_WIZARD_OFFLINE: '1' },
+      bundlePath: SKILLS_SOURCE,
+      explicitDir: true,
+      environment: 'production',
+      noInput: true,
+      offerLog: false,
+    });
+    assert.equal(code, 1, out);
+    assert.match(out, /blocked in Production/i);
+    assert.match(out, /zero Straddle requests/i);
+  }
+
+  // Interactive blocked task -> offers Switch to Sandbox / Cancel; choosing Cancel exits 130.
+  {
+    const { opts, answer, text } = sandboxTerminal(repo, { HOME: tempDir('prod-block-int') });
+    const done = start('test', { ...opts, environment: 'production' });
+    await answer('Choose [1]:', '2');
+    assert.equal(await done, 130, text());
+    assert.match(text(), /Switch to Sandbox and continue/);
+  }
+
+  // Allowed read-only task (`go-live`) in Production -> prints honest Production warning copy.
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    input.end('1\n2\n');
+    const code = await start('go-live', {
+      repo,
+      io: new Prompter(input, output, true),
+      exclude: [],
+      client: 'claude',
+      mode: 'manual',
+      env: { HOME: tempDir('prod-golive'), STRADDLE_WIZARD_OFFLINE: '1' },
+      bundlePath: SKILLS_SOURCE,
+      explicitDir: true,
+      environment: 'production',
+      offerLog: false,
+    });
+    assert.equal(code, 0, out);
+    assert.match(out, /Production · live account, read-only\. Your coding agent can still run the Straddle CLI\. Wizard does not sandbox it from the CLI\./);
+  }
+});
+
+test('saved CLI login launches Claude with inline managed straddle mcp stdio config, readiness row, and zero leaked secrets', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+  const env = savedLogin();
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-integrate': {
+      steps: ['01-begin'],
+      writes: [{ path: 'straddle-integration-report.md', content: '# Integration report\n\nStatus: complete\n' }],
+      text: handoff('straddle-integrate', 'complete'),
+    },
+  });
+  const r = await runWizard(['integrate', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: repo,
+    claude,
+    env,
+    input: ['1', '1'],
+  });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /API MCP\s+Managed by Wizard \(straddle mcp stdio, Sandbox\)/);
+  const mcpConfig = JSON.parse(readFileSync(join(claude.state, 'mcp-config.json'), 'utf8'));
+  assert.equal(mcpConfig.mcpServers['straddle-api'].type, 'stdio');
+  assert.deepEqual(mcpConfig.mcpServers['straddle-api'].args, [
+    'mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml'),
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')), {
+    keyPresent: false,
+    sandbox: true,
+  });
+  assert.doesNotMatch(
+    r.stdout + r.stderr + readFileSync(join(claude.state, 'mcp-config.json'), 'utf8') + JSON.stringify(readReceipt(repo)),
+    /sk_test_saved_fixture/,
+  );
+});
+
+test('saved CLI login with workspace metadata skips repeating business-model choice in askChoices', async () => {
+  const repo = nextRepo();
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let out = '';
+  output.on('data', (chunk) => { out += String(chunk); });
+  // Ready? -> 1, Products -> 1 (charges), SDK -> '' (TypeScript), Notification -> 1 (webhook), Manual Next -> 2.
+  // Notice NO answer for "How does your business use Straddle?" because workspace_type seeds SaaS!
+  input.end('1\n1\n\n1\n2\n');
+  const code = await start('plan', {
+    repo,
+    io: new Prompter(input, output, true),
+    exclude: [],
+    client: 'claude',
+    mode: 'manual',
+    env: { HOME: tempDir('workspace-seed'), STRADDLE_WIZARD_OFFLINE: '1' },
+    sandbox: {
+      kind: 'saved',
+      access: 'Embed',
+      workspace: {
+        business_name: 'Acme SaaS',
+        workspace_type: 'saas',
+        organization_id: null,
+        account_id: null,
+        platform_id: 'plat_saas_01',
+      },
+    },
+    bundlePath: SKILLS_SOURCE,
+    explicitDir: true,
+    offerLog: false,
+  });
+  assert.equal(code, 0, out);
+  assert.doesNotMatch(out, /How does your business use Straddle\?/);
+  assert.match(out, /Using business model from your Straddle CLI login: SaaS\./);
+  assert.equal(readReceipt(repo).context.choices?.integrationType, 'SaaS');
+});
 
 });
 

@@ -3,8 +3,12 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
-import { cliStore, modelMatches, planModel, sandboxEnv, verifySandbox } from '../src/sandbox.ts';
+import {
+  cliStore, environmentEnv, modelMatches, parseCliWorkspace, planModel, sandboxEnv, verifySandbox,
+  workspaceAccess, workspaceIntegrationType, writeSandboxEnv,
+} from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
+import { DASHBOARD_API_KEYS_URL, connectSandbox, connectionLabel } from '../src/workspace-sandbox.ts';
 import { nextRepo, tempDir } from './helpers.ts';
 
 for (const [responses, expected] of [
@@ -94,4 +98,87 @@ test('the saved-login check reads the home directory the Straddle CLI resolves o
   assert.equal(cliStore(repo, { HOME: signedIn, USERPROFILE: empty }, 'win32').present, false);
   assert.equal(cliStore(repo, { HOME: signedIn, USERPROFILE: empty }, 'linux').present, true);
   assert.equal(cliStore(repo, { HOME: empty, USERPROFILE: signedIn }, 'linux').present, false);
+});
+
+test('parseCliWorkspace allowlists non-secret fields and maps workspace types to access and integration type', () => {
+  const saas = parseCliWorkspace({
+    business_name: '  Acme\tPayments\nInc ',
+    workspace_type: 'saas',
+    organization_id: null,
+    account_id: 'not valid secret value with spaces',
+    platform_id: 'plat_12345',
+    api_key: 'sk_test_must_not_be_copied',
+  });
+  assert.deepEqual(saas, {
+    business_name: 'Acme Payments Inc',
+    workspace_type: 'saas',
+    organization_id: null,
+    account_id: null,
+    platform_id: 'plat_12345',
+  });
+  assert.equal(workspaceAccess(saas!), 'Embed');
+  assert.equal(workspaceIntegrationType(saas!), 'SaaS');
+  assert.equal(connectionLabel({ kind: 'saved', workspace: saas }), 'Acme Payments Inc · SaaS');
+  assert.doesNotMatch(JSON.stringify(saas), /sk_test_must_not_be_copied/);
+
+  const direct = parseCliWorkspace({ business_name: 'Direct Co', workspace_type: 'direct', account_id: 'acct_01' });
+  assert.equal(workspaceAccess(direct!), 'Direct');
+  assert.equal(workspaceIntegrationType(direct!), 'direct');
+  assert.equal(connectionLabel({ kind: 'saved', workspace: direct }), 'Direct Co · Direct');
+
+  const marketplace = parseCliWorkspace({ business_name: 'Market Co', workspace_type: 'marketplace', platform_id: 'plat_02' });
+  assert.equal(workspaceAccess(marketplace!), 'Embed');
+  assert.equal(workspaceIntegrationType(marketplace!), 'marketplace');
+
+  assert.equal(parseCliWorkspace({ business_name: '', workspace_type: 'direct' }), undefined);
+  assert.equal(parseCliWorkspace({ business_name: 'Bad', workspace_type: 'unknown' }), undefined);
+  assert.equal(parseCliWorkspace(null), undefined);
+});
+
+test('environmentEnv isolates production environment without leaking shell keys', () => {
+  const env = { PATH: '/bin', STRADDLE_API_KEY: 'sk_test_private', straddle_environment: 'sandbox', STRADDLE_BASE_URL: 'https://sandbox.straddle.com' };
+  assert.deepEqual(environmentEnv(env, 'production'), {
+    PATH: '/bin',
+    STRADDLE_ENVIRONMENT: 'production',
+    STRADDLE_BASE_URL: 'https://production.straddle.com',
+  });
+});
+
+test('writeSandboxEnv refuses Production even when invoked directly', () => {
+  const repo = nextRepo();
+  const result = writeSandboxEnv(repo, '.env.local', { HOME: tempDir('prod-env') }, process.platform, 'production');
+  assert.equal(result.kind, 'failed');
+  assert.match(result.reason, /Sandbox/i);
+});
+
+test('connectSandbox offers Sign in, Dashboard API keys opener, and graceful fallback on bundled 1.2.0 CLI', async () => {
+  const repo = nextRepo();
+  const home = tempDir('connect-menu');
+  const opened: string[] = [];
+  const titles: string[] = [];
+  let step = 0;
+  const connection = await connectSandbox(async (page) => {
+    titles.push(page.title);
+    if (page.kind === 'info') return { kind: 'choose', index: 0 };
+    if (step === 0) {
+      step++;
+      const labels = (page.items ?? []).map((item) => item.label);
+      assert.ok(labels.includes('Sign in with Straddle (opens browser)'), labels.join(', '));
+      assert.ok(labels.includes('Open Dashboard API keys'), labels.join(', '));
+      assert.ok(labels.includes('Enter a Sandbox key'), labels.join(', '));
+      return { kind: 'choose', index: labels.indexOf('Open Dashboard API keys') };
+    }
+    if (step === 1) {
+      step++;
+      const labels = (page.items ?? []).map((item) => item.label);
+      return { kind: 'choose', index: labels.indexOf('Sign in with Straddle (opens browser)') };
+    }
+    const labels = (page.items ?? []).map((item) => item.label);
+    return { kind: 'choose', index: labels.indexOf('Plan without credentials') };
+  }, repo, { HOME: home }, { setup: false, plan: true }, { openUrl: (url) => opened.push(url) });
+
+  assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
+  assert.ok(titles.includes('Opened Straddle Dashboard'), titles.join(', '));
+  assert.ok(titles.includes('Browser sign-in needs a newer Straddle CLI'), titles.join(', '));
+  assert.deepEqual(connection, { session: { kind: 'plan' } });
 });
