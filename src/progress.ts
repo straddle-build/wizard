@@ -394,7 +394,7 @@ export function runningAppRows(evidenceText: string): RunningAppRow[] {
 export function testEvidenceIncompleteReason(evidenceText: string): string | null {
   const run = latestTestRun(evidenceText);
   const latest = header(evidenceText, 'Latest run');
-  if (latest !== undefined && !run) return `the latest run ${oneLine(latest) || '(unnamed)'} has no section in the file`;
+  if (latest !== undefined && (!run || !/^## Run /m.test(evidenceText))) return `the latest run ${oneLine(latest) || '(unnamed)'} has no section in the file`;
   const required = header(run, 'Required flow');
   if (required !== undefined || /^#{2,6} +running-app checks/im.test(run)) {
     if (statusWord(required) !== 'passed') return `the latest run's required flow is ${oneLine(required ?? '') || 'not recorded'}`;

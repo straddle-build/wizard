@@ -115,7 +115,7 @@ test('Quickstart runs from the current folder with its own approval and writes n
   assert.deepEqual(quickstart.aliases, [['straddle-wizard', 'skill', 'straddle-quickstart'], ['straddle-wizard', 'skill', 'run', 'straddle-quickstart']]);
   assert.equal(quickstart.interactive_only, true);
   for (const flag of ['--dir', '--exclude', '--json']) assert.ok(!quickstart.flags.includes(flag), flag);
-  for (const effect of ['folder_create', 'optional_git_branch', 'sandbox_write']) assert.ok(quickstart.effects.includes(effect), effect);
+  for (const effect of ['client_check', 'client_configuration', 'folder_create', 'optional_git_branch', 'credential_save', 'sandbox_write', 'optional_folder_delete']) assert.ok(quickstart.effects.includes(effect), effect);
   for (const effect of ['run_record_write', 'project_read', 'optional_transcript_read', 'optional_browser_open', 'code_edit']) assert.ok(!quickstart.effects.includes(effect), effect);
   assert.match(quickstart.approval, /before anything is created.*each Sandbox write.*never changes Sandbox data/);
   assert.doesNotMatch([quickstart.title, quickstart.summary, quickstart.approval, quickstart.handoff].join(' '), /\b(destination|isolated|disposable|worktree)\b/i);

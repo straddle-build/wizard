@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Bundle } from '../src/bundle.ts';
@@ -198,6 +198,7 @@ test('Test stays incomplete when the latest run is missing or its running-app ch
   assert.match(testEvidenceIncompleteReason(headingOnly)!, /required flow is not recorded/);
   const missingRun = `${header}Latest run: r3\n\n## Run r1, 2026-12-17\n\n${checks('passed', 'passed')}`;
   assert.match(testEvidenceIncompleteReason(missingRun)!, /latest run r3 has no section/);
+  assert.match(testEvidenceIncompleteReason(`${header}Latest run: r1\n`)!, /latest run r1 has no section/);
   assert.equal(testEvidenceIncompleteReason(`${header}Latest run: r1\n\n## Run r1, 2026-12-17\n\n- Status: passed\n`), null);
   assert.equal(testEvidenceIncompleteReason(`${header}\n### Scenarios\n\n| Scenario | Result |\n| --- | --- |\n| Happy path | passed |\n`), null);
 });
@@ -241,6 +242,16 @@ test('an outcome experiment checks the test evidence and receipt afterwards and 
   assert.match(changed.stdout, /Warning: the experiment changed straddle-test-evidence\.md\./);
   assert.doesNotMatch(changed.stdout, /Verified:/);
 
+  const receiptChanged = await experiment(setup(), "fs.appendFileSync('.straddle-wizard/receipt.json', ' ');");
+  assert.equal(receiptChanged.code, 0, receiptChanged.stderr + receiptChanged.stdout);
+  assert.match(receiptChanged.stdout, /Warning: the experiment changed your saved Wizard receipt\./);
+  assert.doesNotMatch(receiptChanged.stdout, /Verified:/);
+
+  const addChanged = await experiment(setup(), "fs.writeFileSync('straddle-add-test-evidence.md', '# Straddle test evidence\\n');");
+  assert.equal(addChanged.code, 0, addChanged.stderr + addChanged.stdout);
+  assert.match(addChanged.stdout, /Warning: the experiment changed straddle-add-test-evidence\.md\./);
+  assert.doesNotMatch(addChanged.stdout, /Verified:/);
+
   symlinkSync(join(repo, 'straddle-test-evidence.md'), join(repo, 'straddle-test-experiments.md'));
   const linked = await experiment(repo, 'process.exit(0);');
   assert.equal(linked.code, 1, linked.stdout);
@@ -267,4 +278,51 @@ test('when both plans are approved, required verification keeps the plan the dev
   });
   assert.match(result.stdout, /Required checks from straddle-migration-plan\.md/, result.stdout);
   assert.match(result.stdout, /The developer chose straddle-migration-plan\.md as the approved plan for Test\. Verify its required checks\./, result.stdout);
+});
+
+test('an own-words outcome that holds a key is refused and never echoed or sent to the agent', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN, 'straddle-test-evidence.md': evidence(checks('passed', 'passed')) });
+  const secret = 'sk_test_abc123';
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['2', '4', `refund with ${secret}`, 'the refund bounces after payout', '', ''], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_002', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Remove the credential, payment ID or personal detail and describe it again\. Nothing was saved\./);
+  const prompt = result.stdout.split('\n').map((line) => line.trim()).find((line) => line.startsWith('Use the straddle-test skill for an optional payment outcome experiment'));
+  assert.ok(prompt, result.stdout);
+  assert.match(prompt, /Selected outcome: "the refund bounces after payout"\./);
+  assert.ok(!(result.stdout + result.stderr).includes(secret));
+});
+
+test('an older skills bundle says why Test offers required verification only', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['1', '', '', '', '', ''], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_003', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(false).path },
+  });
+  assert.match(result.stdout, /This skills bundle doesn't include payment outcome experiments\. Test runs required verification only\.\n\n/, result.stdout);
+  assert.doesNotMatch(result.stdout, /Try a payment outcome/);
+});
+
+test('from a monorepo root, Test picks the workspace app once and offers its outcome experiment', async () => {
+  const root = tempDir('test-monorepo');
+  writeFiles(root, {
+    'package.json': JSON.stringify({ name: 'acme', private: true, workspaces: ['apps/*', 'services/*'] }),
+    'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+    'apps/web/straddle-integration-plan.md': PLAN,
+    'services/api/pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115"]\n',
+  });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: root, input: ['1', '1', '', '', '', '', '', ''], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_004', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
+  });
+  assert.equal(result.stdout.match(/Which workspace app should I work in\?/g)?.length, 1, result.stdout);
+  const picker = result.stdout.indexOf('Which workspace app should I work in?');
+  const required = result.stdout.indexOf('Required checks from straddle-integration-plan.md');
+  assert.ok(picker >= 0 && required > picker, result.stdout);
+  assert.match(result.stdout, /Try a payment outcome \(optional experiment\)/);
+  assert.equal(existsSync(join(root, '.straddle-wizard')), false);
 });

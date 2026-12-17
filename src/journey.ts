@@ -820,6 +820,77 @@ function useExistingSession(receipt: Receipt) {
   saveReceipt(receipt);
 }
 
+type ClientReadiness =
+  | { readonly kind: 'ready' | 'switch' | 'cancelled' }
+  | { readonly kind: 'missing'; readonly label: string }
+  | { readonly kind: 'unavailable' | 'stopped'; readonly reason: string };
+
+interface ReadinessPrompt {
+  readonly manual: boolean;
+  readonly switchOption: Option<'switch'>;
+  readonly stopOption: Option<'stop'>;
+  readonly accept?: (client: ClientState) => boolean;
+}
+
+async function checkClient(opts: JourneyOptions, inspect: ClientInspector, name: ClientName, bundle: Bundle, prompt: ReadinessPrompt): Promise<ClientReadiness> {
+  const { io } = opts;
+  const { manual, switchOption, stopOption } = prompt;
+  let repaired = false;
+  for (; ;) {
+    const client = await inspect(name);
+    if (prompt.accept?.(client)) return { kind: 'ready' };
+    if (!client.version) return { kind: 'missing', label: client.label };
+    // Manual: you log in to your own agent; I start none.
+    if (!manual && name === 'cursor' && client.loggedIn === null) {
+      const reason = `I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` before starting Auto.`;
+      io.say(reason);
+      return { kind: 'unavailable', reason };
+    }
+    if (!manual && client.loggedIn === false) {
+      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
+      const next = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, stopOption, switchOption]);
+      io.say();
+      if (next === 'recheck') { inspect.invalidate(name); continue; }
+      return next === 'switch' ? { kind: 'switch' } : { kind: 'stopped', reason: `${client.label} is not logged in` };
+    }
+    if ((!manual && PLUGIN_LOAD_MODE[name] === 'session') || client.plugin.verified) return { kind: 'ready' };
+    if (repaired) {
+      io.say(`The Straddle plugin ${client.label} would load still differs from the Wizard's bundle after the repair.`);
+      return { kind: 'unavailable', reason: `the Straddle plugin in ${client.label} differs from the Wizard's bundle` };
+    }
+    const pluginState: string = client.plugin.state;
+    const outdated = pluginState === 'installed';
+    const disabled = pluginState === 'disabled';
+    const plan = outdated || disabled ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
+    io.say(disabled
+      ? `The Straddle plugin in ${client.label} (${client.plugin.version ?? 'unknown version'}) is disabled.`
+      : outdated
+        ? `The Straddle plugin ${client.label} would load (${client.plugin.version ?? 'unknown version'}) differs from the Wizard's bundle.`
+        : `The Straddle plugin isn't installed in ${client.label}.`);
+    const options: Array<Option<'apply' | 'manual' | 'cancel' | 'switch'>> = [];
+    if (plan.kind === 'commands') options.push({ label: disabled ? 'Re-enable and update it with these commands' : outdated ? 'Update it with these commands' : 'Install it with these commands', value: 'apply' });
+    options.push({ label: 'Show manual steps and stop', value: 'manual' }, { label: 'Cancel', value: 'cancel' });
+    if (!manual) options.push(switchOption);
+    printPlan((line) => io.say(line), plan);
+    const repair = await io.choose('How should I get the plugin?', options, 0);
+    io.say();
+    if (repair === 'switch') return { kind: 'switch' };
+    if (repair === 'apply' && plan.kind === 'commands') {
+      opts.workspace?.release();
+      if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return { kind: 'unavailable', reason: 'plugin installation failed' };
+      io.say();
+      inspect.invalidate(name);
+      repaired = true;
+      continue;
+    }
+    if (repair !== 'manual') return { kind: 'cancelled' };
+    io.say('Manual steps:');
+    if (plan.kind === 'commands') for (const command of plan.commands) io.say(sanitize(`  ${displayCommand(command)}`));
+    else printPlan((line) => io.say(line), plan);
+    return { kind: 'stopped', reason: 'Straddle plugin not installed' };
+  }
+}
+
 async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions, inspect: ClientInspector, bundle: Bundle): Promise<Ready | number> {
   receipt.bundle = { kind: bundle.kind, pluginVersion: bundle.pluginVersion, contentSha256: bundle.contentSha256, path: bundle.path };
   const name = receipt.client;
@@ -838,75 +909,28 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
     useExistingSession(receipt);
     return { bundle };
   };
-  const unavailable = async (reason: string) => {
-    if (!manual && await io.choose('Next', [switchOption, stopOption]) === 'switch') return fallback();
-    return finish(receipt, 'blocked', reason);
-  };
-  let repaired = false;
-  for (; ;) {
-    const client = await inspect(name);
-    printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox);
-    // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
-    if (manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified')) return { bundle };
-    if (!client.version) {
-      io.say(`${client.label} isn't installed or isn't on your PATH. Install it, or run \`${prefix}\` again and pick another agent.`);
-      if (await io.choose('Next', [switchOption, stopOption]) !== 'switch') return finish(receipt, 'blocked', `${client.label} not found`);
+  const result = await checkClient(opts, inspect, name, bundle, {
+    manual, switchOption, stopOption,
+    accept: (client) => {
+      printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox);
+      // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
+      return manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified');
+    },
+  });
+  switch (result.kind) {
+    case 'ready': return { bundle };
+    case 'switch': return fallback();
+    case 'stopped': return finish(receipt, 'blocked', result.reason);
+    case 'cancelled': return finish(receipt, 'aborted', 'you cancelled at the readiness check');
+    case 'unavailable':
+      if (!manual && await io.choose('Next', [switchOption, stopOption]) === 'switch') return fallback();
+      return finish(receipt, 'blocked', result.reason);
+    case 'missing':
+      io.say(`${result.label} isn't installed or isn't on your PATH. Install it, or run \`${prefix}\` again and pick another agent.`);
+      if (await io.choose('Next', [switchOption, stopOption]) !== 'switch') return finish(receipt, 'blocked', `${result.label} not found`);
       // The existing session can't be in a CLI that isn't installed, so the handoff names no agent.
       receipt.client = null;
       return fallback();
-    }
-    // Manual: you log in to your own agent; I start none.
-    if (!manual && name === 'cursor' && client.loggedIn === null) {
-      const reason = `I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` before starting Auto.`;
-      io.say(reason);
-      return unavailable(reason);
-    }
-    if (!manual && client.loggedIn === false) {
-      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
-      const next = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, stopOption, switchOption]);
-      if (next === 'switch') return fallback();
-      if (next === 'recheck') { inspect.invalidate(name); continue; }
-      return finish(receipt, 'blocked', `${client.label} is not logged in`);
-    }
-    if (receipt.pluginLoad === 'session' || client.plugin.verified) return { bundle };
-    if (repaired) {
-      io.say(`The Straddle plugin ${client.label} would load still differs from the Wizard's bundle after the repair.`);
-      return unavailable(`the Straddle plugin in ${client.label} differs from the Wizard's bundle`);
-    }
-
-    const pluginState: string = client.plugin.state;
-    const outdated = pluginState === 'installed';
-    const disabled = pluginState === 'disabled';
-    const plan = outdated || disabled ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
-    io.say(disabled
-      ? `The Straddle plugin in ${client.label} (${client.plugin.version ?? 'unknown version'}) is disabled.`
-      : outdated
-        ? `The Straddle plugin ${client.label} would load (${client.plugin.version ?? 'unknown version'}) differs from the Wizard's bundle.`
-        : `The Straddle plugin isn't installed in ${client.label}.`);
-    type Repair = 'apply' | 'manual' | 'cancel' | 'switch';
-    const options: Array<{ label: string; value: Repair }> = [];
-    if (plan.kind === 'commands') options.push({ label: disabled ? 'Re-enable and update it with these commands' : outdated ? 'Update it with these commands' : 'Install it with these commands', value: 'apply' });
-    options.push({ label: 'Show manual steps and stop', value: 'manual' }, { label: 'Cancel', value: 'cancel' });
-    if (!manual) options.push(switchOption);
-    printPlan((line) => io.say(line), plan);
-    const repair = await io.choose('How should I get the plugin?', options, 0);
-    io.say();
-    if (repair === 'switch') return fallback();
-    if (repair === 'apply' && plan.kind === 'commands') {
-      opts.workspace?.release();
-      if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return unavailable('plugin installation failed');
-      io.say();
-      inspect.invalidate(name);
-      repaired = true;
-      continue;
-    }
-    if (repair === 'manual') {
-      io.say('Manual steps:');
-      if (plan.kind === 'commands') for (const command of plan.commands) io.say(sanitize(`  ${displayCommand(command)}`));
-      else printPlan((line) => io.say(line), plan);
-      return finish(receipt, 'blocked', 'Straddle plugin not installed');
-    }
-    return finish(receipt, 'aborted', 'you cancelled at the readiness check');
   }
 }
 
@@ -1375,49 +1399,15 @@ export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill
   const name = slot.client;
   const existing = { label: 'Use an existing session instead', value: 'switch' as const };
   const stop = { label: 'Stop', value: 'stop' as const };
-  const next = async (options: Option<'switch' | 'stop'>[]) => {
-    const picked = await io.choose('Next', options, 0);
-    io.say();
-    return picked === 'switch' ? { client: null, mode: 'manual' } as const : picked === null ? 130 : 1;
-  };
-  let repaired = false;
-  for (; ;) {
-    const client = await inspect(name);
-    if (!client.version) {
-      io.say(`${client.label} isn't installed or isn't on your PATH.`);
-      return next([existing, stop]);
-    }
-    if (name === 'cursor' && client.loggedIn === null) {
-      io.say(`I couldn't verify Cursor sign-in. Run \`${LOGIN_COMMAND[name]}\` first.`);
-      return next([existing, stop]);
-    }
-    if (client.loggedIn === false) {
-      io.say(`${client.label} isn't logged in. Run \`${LOGIN_COMMAND[name]}\` in your terminal, then choose Recheck. I never handle your agent's credentials.`);
-      const picked = await io.choose('Next', [{ label: 'Recheck', value: 'recheck' as const }, existing, stop], 0);
-      io.say();
-      if (picked === 'recheck') { inspect.invalidate(name); continue; }
-      return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
-    }
-    if (PLUGIN_LOAD_MODE[name] === 'session' || client.plugin.verified) return { client: name, mode: 'auto' };
-    if (repaired) {
-      io.say(`The Straddle plugin in ${client.label} still differs from the Wizard's skills.`);
-      return next([existing, stop]);
-    }
-    const pluginState: string = client.plugin.state;
-    const installed = pluginState === 'installed' || pluginState === 'disabled';
-    const plan = installed ? updatePlan(client, bundle, opts.env) : installPlan(client, bundle, opts.env);
-    io.say(installed ? `The Straddle plugin in ${client.label} is disabled or differs from the Wizard's skills.` : `The Straddle plugin isn't installed in ${client.label}.`);
-    printPlan((line) => io.say(line), plan);
-    if (plan.kind !== 'commands') return next([existing, stop]);
-    const picked = await io.choose('How should I get the plugin?', [{ label: 'Install it with these commands', value: 'apply' as const }, existing, stop], 0);
-    io.say();
-    if (picked !== 'apply') return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
-    opts.workspace?.release();
-    if (!printCommandResults(io, runCommands(plan.commands, opts.env))) return 1;
-    io.say();
-    inspect.invalidate(name);
-    repaired = true;
-  }
+  const result = await checkClient(opts, inspect, name, bundle, { manual: false, switchOption: existing, stopOption: stop });
+  if (result.kind === 'ready') return { client: name, mode: 'auto' };
+  if (result.kind === 'switch') return { client: null, mode: 'manual' };
+  if (result.kind === 'stopped') return 1;
+  if (result.kind === 'cancelled') return 130;
+  if (result.kind === 'missing') io.say(`${result.label} isn't installed or isn't on your PATH.`);
+  const picked = await io.choose('Next', [existing, stop], 0);
+  io.say();
+  return picked === 'switch' ? { client: null, mode: 'manual' } : picked === null ? 130 : 1;
 }
 
 export async function requireSandbox(opts: JourneyOptions, skill: SkillName, task: string, rerun: string): Promise<JourneyOptions | number> {
@@ -2979,13 +2969,20 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
 
 export async function runTestCommand(opts: JourneyOptions): Promise<number> {
   if (opts.yes || !opts.io.isInteractive) return start('test', opts);
-  const plans = inspectApprovedPlans(opts.repo, receiptExcludes(loadReceipt(opts.repo), opts.exclude));
-  if (plans.kind === 'none') return start('test', opts);
-  const bundle = await journeyBundle(opts, null);
+  const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs('test'));
+  if (typeof target === 'number') return target;
+  const scoped: JourneyOptions = { ...target, explicitDir: true };
+  const plans = inspectApprovedPlans(scoped.repo, receiptExcludes(loadReceipt(scoped.repo), scoped.exclude));
+  if (plans.kind === 'none') return start('test', scoped);
+  const bundle = await journeyBundle(scoped, null);
   if (typeof bundle === 'number') return bundle;
-  const withBundle = { ...opts, resolvedBundle: bundle };
+  const withBundle = { ...scoped, resolvedBundle: bundle };
   const catalog = loadOutcomeCatalog(bundle);
-  if (catalog.kind === 'unavailable') return start('test', withBundle);
+  if (catalog.kind === 'unavailable') {
+    opts.io.say(sanitizeOneLine(`${catalog.reason} Test runs required verification only.`));
+    opts.io.say();
+    return start('test', withBundle);
+  }
   const { io } = opts;
   let scope = plans.kind === 'one' ? plans.scope : null;
   if (plans.kind === 'both') {

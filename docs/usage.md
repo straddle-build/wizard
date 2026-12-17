@@ -457,7 +457,7 @@ Run `straddle-wizard test` after Integrate or a migration. Test needs an approve
 
 Test runs every required scenario from the plan's Verification table through your running app: a browser checkout or a real HTTP or command entry point. It doesn't count direct Straddle API calls, sample webhook deliveries, unit tests, or an HTTP 200 as a pass. For each flow, your agent matches the app's state with the delivered event and the Straddle record, and writes the result under `### Running-app checks` in `straddle-test-evidence.md`.
 
-Wizard marks Test finished only when the latest run says `Status: complete` for the current approved plan and every required flow passed. Any of these keeps Test open, and keeps **Finish here (skip Go Live)** off the menu:
+Wizard marks Test finished only when the evidence header says `Status: complete` for the current approved plan and every required flow passed. Any of these keeps Test open, and keeps **Finish here (skip Go Live)** off the menu:
 
 - `Required flow: failed` or `Required flow: unverified`
 - A running-app check that failed, didn't run, or couldn't be verified

@@ -148,7 +148,7 @@ async function chooseOutcome(io: Prompter, entries: readonly OutcomeEntry[]): Pr
 export async function chooseTestIntent(io: Prompter, scope: ApprovedPlanScope, entries: readonly OutcomeEntry[]): Promise<TestIntent | null> {
   const checks = requiredChecks(scope.text);
   io.say(io.bold(`Required checks from ${scope.file}`));
-  if (!checks.length) io.say('  The plan lists no Sandbox scenarios. Test still runs the verification the plan describes.');
+  if (!checks.length) io.say(`  ${scope.file} has no Verification table to list here. Test still runs every check its Verification section describes.`);
   for (const check of checks) {
     io.say(`  ${check.scenario}: create with ${check.createWith}. Must observe ${check.mustObserve}. Proves ${check.proves}.`);
   }

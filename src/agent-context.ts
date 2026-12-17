@@ -165,7 +165,7 @@ const quickstartSpec = {
   summary: 'Build and run a small Sandbox example app from your idea in this empty folder, a new folder, or a new Git branch. Your project, plans and Wizard files stay as they are. Not production-ready.',
   argv: ['quickstart'], aliases: [['skill', QUICKSTART_SKILL], ['skill', 'run', QUICKSTART_SKILL]],
   inputs: [client, mode], flags: ['--bundle', '--client', '--mode', '--plain', '--preview', '--yes'], output: 'interactive',
-  effects: [...pluginEffects, 'client_check', 'folder_create', 'optional_git_branch', 'agent_session', 'account_read', 'sandbox_write', 'optional_folder_delete'],
+  effects: [...pluginEffects, 'client_check', 'client_configuration', 'folder_create', 'optional_git_branch', 'agent_session', 'account_read', 'credential_save', 'sandbox_write', 'optional_folder_delete'],
   approval: 'Confirm where Quickstart writes before anything is created. The example previews each Sandbox write and asks before sending it. Discarding the example needs its own confirmation and never changes Sandbox data.',
   handoff: 'Let the developer describe the idea and choose where the example goes. Use --mode manual without --client to copy the message into any compatible agent. Neither copying nor --yes approves Sandbox writes.',
   prerequisites: ['Coding agent in Auto or Manual mode', 'Sandbox credentials', `Straddle plugin bundle with ${QUICKSTART_SKILL}`],

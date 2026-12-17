@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { buildAgentContext } from '../src/agent-context.ts';
 import { looksPrivate } from '../src/log.ts';
 import {
   PATH_PROBLEM, SANDBOX_STAYS, acquireWorkspace, checkNewFolder, confirmLines, destinationOptions, discard, inspectStart,
-  introLines, keptLine, planDiscard, quickstartPrompt, readReport, slugFor, type AcquiredWorkspace, type DestinationChoice, type StartingPoint,
+  introLines, keptLine, planDiscard, quickstartPrompt, readReport, runQuickstart, slugFor, type AcquiredWorkspace, type DestinationChoice, type StartingPoint,
 } from '../src/quickstart.ts';
+import { Prompter } from '../src/ui.ts';
 import { ROOT, bundleWithoutReview, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const BANNED = /\b(destination|isolated|disposable|worktree)\b/i;
@@ -428,6 +432,7 @@ if (a[0] === '--version') { console.log('2.1.283 (Claude Code)'); process.exit(0
 if (a[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
 if (a[0] === 'plugin' || a[0] === 'mcp') { console.log('[]'); process.exit(0); }
 fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), gitDir: process.env.GIT_DIR ?? null }));
+console.log('quickstart agent started');
 fs.writeFileSync('server.js', 'x');
 process.exit(${exit});
 `, { mode: 0o755 });
@@ -447,6 +452,8 @@ test('Quickstart keeps the example with --yes or after the agent fails, and exit
   assert.doesNotMatch(kept.stdout, /Keep or discard the example\?/);
   assert.match(kept.stdout, /Kept\. Quickstart created .* It stays in place\./);
   assert.ok(existsSync(join(session.cwd, 'server.js')));
+  const confirmed = kept.stdout.indexOf(`Quickstart will create ${session.cwd} and write only there.`);
+  assert.ok(confirmed >= 0 && confirmed < kept.stdout.indexOf('quickstart agent started'), kept.stdout);
 
   const failed = project();
   const failedLog = join(failed.parent, 'failed.json');
@@ -458,4 +465,61 @@ test('Quickstart keeps the example with --yes or after the agent fails, and exit
   assert.match(crashed.stdout, /Your agent exited with code 3\./);
   assert.doesNotMatch(crashed.stdout, /Keep or discard the example\?|Discarded/);
   assert.ok(existsSync(join(JSON.parse(readFileSync(failedLog, 'utf8')).cwd, 'server.js')));
+});
+
+test('choosing Discard and then keeping the example at the second confirmation removes nothing', async () => {
+  const { repo, home, parent } = project();
+  const log = join(parent, 'kept.json');
+  const result = await runWizard(['quickstart', '--plain', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo, input: ['a bakery', '', '', '', '2', '1'],
+    env: quickstartEnv(home, { PATH: [quickstartAgent(log, 0), dirname(process.execPath), '/usr/bin', '/bin'].join(':') }),
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Delete these now\?/);
+  assert.match(result.stdout, /Kept\. Nothing was removed\./);
+  assert.doesNotMatch(result.stdout, /Discarded/);
+  const { cwd } = JSON.parse(readFileSync(log, 'utf8'));
+  assert.ok(existsSync(join(cwd, 'server.js')));
+});
+
+test('Quickstart without a key connects Sandbox in the terminal and keeps the idea and agent for the handoff', { timeout: 30000 }, async t => {
+  const { repo, home } = project();
+  const key = 'sk_test_quickstart_connect_456';
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 200, rows: 40 });
+  let text = '';
+  let consumed = 0;
+  output.on('data', chunk => { text += chunk; });
+  const answer = async (prompt: string, value: string) => {
+    while (!stripAnsi(text.slice(consumed)).includes(prompt)) {
+      await once(output, 'data', { signal: AbortSignal.timeout(4000) }).catch(() => assert.fail(`Waiting for ${prompt}: ${stripAnsi(text.slice(consumed))}`));
+    }
+    consumed = text.length;
+    if (value) input.write(value);
+    input.write('\r');
+  };
+  const done = runQuickstart({
+    repo, env: { HOME: home, PATH: process.env.PATH }, io: new Prompter(input, output, true), bundlePath: bundleWithQuickstart(),
+    client: 'claude', mode: 'manual', exclude: [], offerLog: false,
+  });
+  await answer('What do you want to build?', 'a tutoring marketplace');
+  await answer('Choose [1]:', '');
+  await answer('Choose [1]:', '');
+  await answer('0 Back:', '1');
+  await answer('Key (hidden)', key);
+  await answer('0 Back:', '1');
+  await answer('0 Back:', '2');
+  await answer('Choose [2]:', '1');
+  await answer('Choose [1]:', '');
+  await answer('Choose [1]:', '2');
+  assert.equal(await done, 0, stripAnsi(text));
+  const out = stripAnsi(text);
+  assert.equal(request.mock.callCount(), 1);
+  assert.ok(existsSync(join(home, '.config', 'straddle', 'config.toml')));
+  assert.equal(out.match(/What do you want to build\?/g)?.length, 1, out);
+  const handoff = out.indexOf('Use Claude Code yourself');
+  assert.ok(handoff > out.indexOf('Sandbox verified'), out);
+  assert.ok(out.includes('Straddle Wizard quickstart brief: {"idea":"a tutoring marketplace","location":"new folder"}', handoff), out);
+  assert.ok(!out.includes(key));
 });

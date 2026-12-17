@@ -608,8 +608,12 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     io.say('Your Sandbox key is saved for the Straddle CLI only. Set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your terminal before starting the example server so it can send Sandbox requests.');
     io.say();
   }
-  for (; !opts.yes;) {
+  for (; ;) {
     for (const line of confirmLines(choice, start)) io.say(sanitizeOneLine(line));
+    if (opts.yes) {
+      io.say();
+      break;
+    }
     const next = await io.choose('Start Quickstart?', [
       { label: 'Start Quickstart', value: 'start' as const },
       { label: 'Change where it writes', value: 'change' as const },
