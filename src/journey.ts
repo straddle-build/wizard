@@ -100,7 +100,7 @@ function resolveManagedMcp(
   return check.status === 0 ? server : undefined;
 }
 
-async function gateProduction(opts: JourneyOptions, skills: readonly SkillName[], label: string): Promise<JourneyOptions | number> {
+export async function gateProduction(opts: JourneyOptions, skills: readonly SkillName[], label: string): Promise<JourneyOptions | number> {
   if (journeyEnvironment(opts) !== 'production') return opts;
   const blocked = skills.filter((s) => !isProductionAllowedSkill(s));
   if (!blocked.length && !(opts.fix && skills.includes('straddle-audit'))) {
@@ -1452,6 +1452,28 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
 
 interface Ready { bundle: Bundle }
 
+function prepareClientMcp(
+  client: ClientName,
+  dir: string,
+  env: NodeJS.ProcessEnv,
+  bundlePath: string,
+  mcp: ManagedMcpServer | undefined,
+  io: Prompter,
+  mcpRoot: () => string,
+): { mcp?: ManagedMcpServer; codexMcpConfig?: readonly string[]; mcpPluginDir?: string } {
+  if (!mcp) return {};
+  if (client === 'codex') {
+    const resolved = codexManagedMcp(dir, env, mcp);
+    if (resolved.ok) return { mcp, codexMcpConfig: resolved.config };
+    io.say(`${resolved.reason} Continuing with your own Codex MCP configuration.`);
+    return {};
+  }
+  if (client === 'cursor' || client === 'omp') {
+    return { mcp, mcpPluginDir: writeManagedMcpPluginDir(mcpRoot(), client, mcp, bundlePath) };
+  }
+  return { mcp };
+}
+
 async function launchSession(
   session: SessionRun,
   opts: JourneyOptions,
@@ -1467,27 +1489,21 @@ async function launchSession(
   const sessionId = client === 'pi' || client === 'omp' ? resume ?? randomUUID() : null;
   const openCode = client === 'opencode' ? listOpenCodeSessions(env, repo) : null;
   const antigravity = client === 'antigravity' ? listAntigravityConversations(env) : null;
-  let codexMcpConfig: readonly string[] | undefined;
-  let mcpPluginDir: string | undefined;
-  if (mcp) {
-    if (client === 'codex') {
-      const resolved = codexManagedMcp(repo, env, mcp);
-      if (resolved.ok) codexMcpConfig = resolved.config;
-      else {
-        opts.io.say(`${resolved.reason} Continuing with your own Codex MCP configuration.`);
-        mcp = undefined;
-      }
-    } else if (client === 'cursor' || client === 'omp') {
-      const sessionMcpRoot = join(dirname(settingsPath), `mcp-${randomUUID()}`);
-      mcpPluginDir = writeManagedMcpPluginDir(sessionMcpRoot, client, mcp, bundle.path);
-    }
-  }
+  const mcpConfig = prepareClientMcp(
+    client,
+    repo,
+    env,
+    bundle.path,
+    mcp,
+    opts.io,
+    () => join(dirname(settingsPath), `mcp-${randomUUID()}`),
+  );
   const command = launchCommand({
     client, skill: session.skills[0]!, repo, context, settingsPath, pluginDir: bundle.path,
-    resume, sessionId, env, mcp, codexMcpConfig, mcpPluginDir,
+    resume, sessionId, env, ...mcpConfig,
   });
   opts.workspace?.release();
-  const childEnv = opts.sandbox || environment === 'production' || mcp ? environmentEnv(env, environment) : env;
+  const childEnv = opts.sandbox || environment === 'production' || mcpConfig.mcp ? environmentEnv(env, environment) : env;
   const exit = await runInteractive(command, repo, sessionEnv(childEnv, bundledCli(), process.platform));
   if (!exit.error) {
     session.sessionId = openCode ? findOpenCodeSession(env, repo, resume, openCode)
@@ -1619,12 +1635,33 @@ export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bund
   const label = CLIENT_LABEL[agent.client];
   io.say(`${label} opens in ${dir}. To stop, exit ${label} (${EXIT_HINT[agent.client]}).`);
   io.say();
+  const environment = journeyEnvironment(opts);
   const sessionId = agent.client === 'pi' || agent.client === 'omp' ? randomUUID() : null;
-  const command = agentCommand({ client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env }, prompt);
-  opts.workspace?.release();
-  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !GIT_REDIRECTS.has(key.toUpperCase())));
-  const exit = await runInteractive(command, dir, sessionEnv(childEnv, cli, process.platform));
-  return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code, signal: exit.signal };
+  let tempMcpRoot: string | undefined;
+  try {
+    const mcpConfig = prepareClientMcp(
+      agent.client,
+      dir,
+      env,
+      bundle.path,
+      resolveManagedMcp(dir, env, environment, opts.sandbox),
+      io,
+      () => {
+        tempMcpRoot = mkdtempSync(join(tmpdir(), 'straddle-wizard-mcp-'));
+        return tempMcpRoot;
+      },
+    );
+    const command = agentCommand({
+      client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env, ...mcpConfig,
+    }, prompt);
+    opts.workspace?.release();
+    const baseEnv = opts.sandbox || environment === 'production' || mcpConfig.mcp ? environmentEnv(env, environment) : env;
+    const childEnv = Object.fromEntries(Object.entries(baseEnv).filter(([key]) => !GIT_REDIRECTS.has(key.toUpperCase())));
+    const exit = await runInteractive(command, dir, sessionEnv(childEnv, cli, process.platform));
+    return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code, signal: exit.signal };
+  } finally {
+    if (tempMcpRoot) rmSync(tempMcpRoot, { recursive: true, force: true });
+  }
 }
 
 // `Setup, Plan and Integrate`.
@@ -3158,7 +3195,10 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
 }
 
 export async function runTestCommand(opts: JourneyOptions): Promise<number> {
-  if (opts.yes || !opts.io.isInteractive) return start('test', opts);
+  const gated = await gateProduction(opts, programFor('test').skills, stepTitles(programFor('test').skills));
+  if (typeof gated === 'number') return gated;
+  opts = gated;
+  if (opts.yes || opts.noInput || !opts.io.isInteractive || isCiEnv(opts.env)) return start('test', opts);
   const target = await resolveWorkspaceTarget(opts, opts.commandArgs ?? programCommandArgs('test'));
   if (typeof target === 'number') return target;
   const scoped: JourneyOptions = { ...target, explicitDir: true };

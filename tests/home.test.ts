@@ -1028,6 +1028,7 @@ test('Production blocks write/build Home tasks with a one-step Switch to Sandbox
   const cwd = directory(t);
   const env = { PATH: '', HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
   const blockedCases: Array<{ steps: Step[]; expectedCmd: string[]; scoped?: boolean }> = [
+    { steps: ['Build an integration', 'Try a Quickstart example'], expectedCmd: ['quickstart'] },
     { steps: ['Build an integration', 'Start a new integration'], expectedCmd: ['integration'], scoped: true },
     { steps: ['Build an integration', 'Migrate from another provider'], expectedCmd: ['migrate'], scoped: true },
     { steps: ['Build an integration', 'Adopt an existing Straddle integration'], expectedCmd: ['adopt'], scoped: true },
@@ -1035,10 +1036,10 @@ test('Production blocks write/build Home tasks with a one-step Switch to Sandbox
     { steps: ['Build an integration', 'Plan an integration'], expectedCmd: ['plan'], scoped: true },
     { steps: ['Build an integration', 'Implement an approved plan'], expectedCmd: ['integrate'], scoped: true },
     { steps: ['Build an integration', 'Test in Sandbox'], expectedCmd: ['test'], scoped: true },
+    { steps: ['Manage an integration', 'Try payment outcomes in Sandbox'], expectedCmd: ['test'], scoped: true },
     { steps: ['Manage an integration', 'Add a capability'], expectedCmd: ['add', 'charges'], scoped: true },
     { steps: ['Developer tools', 'Add MCP servers'], expectedCmd: ['mcp', 'add', '--client', 'claude'] },
   ];
-
   // First verify Cancel stays in Production and runs nothing across blocked tasks.
   for (const tc of blockedCases) {
     const { commands, screens } = await visit(cwd, [
@@ -1066,6 +1067,24 @@ test('Production blocks write/build Home tasks with a one-step Switch to Sandbox
     },
   ], 0, env);
   assert.deepEqual(switched.commands, [['plan']]);
+
+  const quickstartFromFind = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Ctrl+K', { type: 'quickstart' }, 'Try a Quickstart example',
+    'Cancel',
+    view => {
+      assert.equal(view.home?.environment, 'production');
+      return 'Ctrl+K';
+    },
+    'Try a Quickstart example',
+    'Switch to Sandbox and continue',
+    view => {
+      assert.equal(view.home?.environment, 'sandbox');
+      return 'Exit';
+    },
+  ], 0, { ...env, STRADDLE_ENVIRONMENT: 'production' });
+  assert.deepEqual(quickstartFromFind.commands, [['quickstart', '--env', 'sandbox']]);
+  assert.deepEqual(quickstartFromFind.projects, [undefined]);
 
   // Verify Production allows go-live, audit, upgrade, and review with --env production.
   const allowed = await visit(cwd, [

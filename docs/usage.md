@@ -101,7 +101,7 @@ Wizard then offers **Keep the example**, the default, or **Discard the example**
 
 Wizard keeps everything when the folder or a listed file was moved or replaced, when the branch has new commits or staged files, when Git has locked the branch's folder, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example. When your agent exits with an error or you interrupt it, Wizard keeps the example and exits with the agent's status.
 
-`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--mode`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
+`straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--env`, `--mode`, `--no-input`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
 
 ## Configure sandbox requests
 
@@ -168,7 +168,7 @@ In interactive Home, choose **Switch environment** beside **Change agent** or op
 Production mode is read-only and fail-closed:
 
 - Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
-- Blocked in Production: `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
+- Blocked in Production: `quickstart`, `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
 
 Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
 
