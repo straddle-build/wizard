@@ -2,6 +2,7 @@ import {
   align, defaultTheme, Input, inset, Listbox, paint, runApp, ScrollArea, split, text, truncate, widthOf, wrap,
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
+import { DASHBOARD_API_KEYS_URL } from './dashboard.ts';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { landscape } from './workspace-art.ts';
 import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type PagePatch, type Screen } from './workspace-screen.ts';
@@ -458,8 +459,10 @@ export class Terminal implements Screen {
     const p = this.page;
     const intro = linesFor(p.lines, rect.columns);
     const others = p.items.slice(keyIndex + 1);
-    const privacy = linesFor([p.items[keyIndex]!.hint!], rect.columns);
-    const hints = others.map(item => linesFor([item.hint!], rect.columns - 3));
+    const keyHint = p.items[keyIndex]?.hint;
+    const privacy = keyHint ? linesFor([keyHint], rect.columns) : [];
+    const hintWidth = Math.max(1, rect.columns - 3);
+    const hints = others.map(item => (item.hint ? linesFor([item.hint], hintWidth) : []));
     // Budget the field, privacy note and every route before adding space or secondary copy.
     const room = rect.rows - p.items.length - 1 - privacy.length;
     const lead = Math.max(0, Math.min(room, intro.length));
@@ -478,15 +481,13 @@ export class Terminal implements Screen {
     const leadIn = take(lead);
     for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, muted);
     if (padding >= 1) y += spacious ? 2 : 1;
-    if (keyIndex === 1) {
-      slots.push(take());
-      if (spacious) y++;
-    }
+    for (let i = 0; i < keyIndex; i++) slots.push(take());
+    if (keyIndex && spacious) y++;
     const label = take();
     line(frame, label, 0, 'Sandbox API key', bold);
     const link = 'Get a key ↗';
     text(frame, label.x + label.columns - widthOf(link), label.y, link,
-      { bg: night, fg: sea, link: 'https://dashboard.straddle.com' }, label);
+      { bg: night, fg: sea, link: DASHBOARD_API_KEYS_URL }, label);
     slots.push(take(padding >= 5 ? 3 : 1));
     privacy.forEach(s => line(frame, take(), 0, s, muted));
     if (others.length) {
@@ -500,8 +501,11 @@ export class Terminal implements Screen {
         }
         if (padding >= 6 && i === 0) y++;
       });
-      if (!showHints && p.index > keyIndex) {
-        const hint = linesFor([p.items[p.index]!.hint!], rect.columns);
+    }
+    if (!showHints && p.index !== keyIndex) {
+      const activeHint = p.items[p.index]?.hint;
+      if (activeHint) {
+        const hint = linesFor([activeHint], rect.columns);
         if (hint.length <= rect.y + rect.rows - y) hint.forEach(s => line(frame, take(), 0, s, muted));
         else if (hint.length <= lead) {
           paint(frame, leadIn, base);

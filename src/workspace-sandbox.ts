@@ -1,9 +1,18 @@
+import {
+  DASHBOARD_API_KEYS_URL,
+  dashboardApiKeysGuidance,
+  dashboardSelectionNote,
+  openDashboardUrl,
+} from './dashboard.ts';
 import { cliStore, sandboxConflict, validSandboxKey, verifySandbox, type SandboxSession } from './sandbox.ts';
 import type { Action, View } from './workspace-screen.ts';
 
 type Show = (page: View) => Promise<Action>;
 export type Connection = { session: SandboxSession; save?: () => boolean };
 export type PendingSteps = { setup: boolean; plan: boolean };
+export interface ConnectSandboxOptions {
+  openUrl?: (url: string) => void;
+}
 
 export function connectionLabel({ kind, access }: SandboxSession) {
   if (kind === 'plan') return 'Plan only · No API requests';
@@ -15,7 +24,45 @@ export function connectionLabel({ kind, access }: SandboxSession) {
 const setup: Connection = { session: { kind: 'setup' } };
 const plan: Connection = { session: { kind: 'plan' } };
 
-async function verify(show: Show, key: string, store: ReturnType<typeof cliStore>, pending: PendingSteps): Promise<Connection | null> {
+async function openApiKeys(show: Show, openUrl: (url: string) => unknown): Promise<'enter' | 'menu'> {
+  const opened = openUrl(DASHBOARD_API_KEYS_URL);
+  const after = await show({
+    kind: 'menu',
+    title: 'Dashboard API keys',
+    lines: [
+      opened === false
+        ? `Open ${DASHBOARD_API_KEYS_URL} in your browser.`
+        : `Opened ${DASHBOARD_API_KEYS_URL}.`,
+      dashboardSelectionNote('sandbox'),
+      'Copy a Sandbox key, then enter it to continue without starting over.',
+    ],
+    items: [
+      { label: 'Enter a Sandbox key' },
+      { label: 'Back to Sandbox menu' },
+    ],
+  });
+  return after.kind === 'choose' && after.index === 0 ? 'enter' : 'menu';
+}
+
+async function promptSandboxKey(show: Show): Promise<string | null> {
+  const entry = await show({
+    kind: 'secret',
+    title: 'Sandbox API key',
+    lines: [
+      `Use a Sandbox key from ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}`,
+      'Enter it only on a trusted device. Wizard asks before checking or saving it, and keeps it out of the agent handoff.',
+    ],
+  });
+  return entry.kind === 'input' ? entry.value : null;
+}
+
+async function verify(
+  show: Show,
+  key: string,
+  store: ReturnType<typeof cliStore>,
+  pending: PendingSteps,
+  openUrl: (url: string) => unknown,
+): Promise<Connection | 'enter' | null> {
   const defer = pending.setup ? setup : pending.plan ? plan : null;
   const consent = await show({
     kind: 'menu', title: 'Check Sandbox access?', lines: [
@@ -32,13 +79,25 @@ async function verify(show: Show, key: string, store: ReturnType<typeof cliStore
     const result = await verifySandbox(key, controller.signal);
     if (controller.signal.aborted) return null;
     if ('reason' in result) {
+      const retryItems: Array<{ label: string; hint?: string; value: 'retry' | 'change' | 'open' | 'setup' | 'plan' }> = [
+        { label: 'Retry', value: 'retry' },
+        { label: 'Change key', value: 'change' },
+        { label: 'Open Dashboard API keys', hint: dashboardApiKeysGuidance('sandbox'), value: 'open' },
+        ...(pending.setup ? [{ label: 'Continue with Setup', value: 'setup' as const }] : []),
+        ...(pending.plan ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+      ];
       const retry = await show({
         kind: 'menu', title: 'Sandbox · Not verified', lines: [result.reason, 'Wizard didn’t save this key.'],
-        items: [{ label: 'Retry' }, { label: 'Change key' }, ...(pending.setup ? [{ label: 'Continue with Setup' }] : []), ...(pending.plan ? [{ label: 'Plan without credentials' }] : [])],
+        items: retryItems,
       });
-      if (retry.kind !== 'choose' || retry.index === 1) return null;
-      if (retry.index === 0) continue;
-      return retry.index === 2 ? defer : plan;
+      if (retry.kind !== 'choose') return null;
+      const choice = retryItems[retry.index]?.value;
+      if (choice === 'change') return null;
+      if (choice === 'retry') continue;
+      if (choice === 'open') return await openApiKeys(show, openUrl) === 'enter' ? 'enter' : null;
+      if (choice === 'setup') return setup;
+      if (choice === 'plan') return plan;
+      return null;
     }
     const { access } = result;
     const use = await show({
@@ -57,64 +116,94 @@ async function verify(show: Show, key: string, store: ReturnType<typeof cliStore
   }
 }
 
-export async function connectSandbox(show: Show, repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps): Promise<Connection | null> {
+export async function connectSandbox(
+  show: Show,
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  pending: PendingSteps,
+  opts?: ConnectSandboxOptions,
+): Promise<Connection | null> {
   const conflict = sandboxConflict(env);
   const shell = env.STRADDLE_API_KEY;
   const useShell = shell && validSandboxKey(shell);
   const store = cliStore(repo, env);
   const saved = !conflict && !shell?.trim() && store.present;
+  const openUrl = opts?.openUrl ?? ((url: string) => openDashboardUrl(url, env));
+  let enterImmediately = false;
   for (; ;) {
-    const items = [
-      ...(!conflict && useShell ? [{ label: 'Check the key from this shell', value: 'shell' }] : []),
-      ...(!conflict ? [{
-        label: 'Enter a Sandbox key', value: 'enter',
-        hint: 'Confirm before sending your key to sandbox.straddle.com or saving it.',
-      }] : []),
-      ...(saved ? [{
-        label: 'Use saved Straddle CLI login', value: 'saved', hint: 'Not verified. Your agent must confirm Sandbox credentials before requests.',
-      }] : []),
-      ...(pending.setup ? [{
-        label: 'Run Setup without a key', value: 'setup',
-        hint: 'Setup reports what you need to fix.',
-      }] : []),
-      ...(pending.plan ? [{
-        label: 'Plan without credentials', value: 'plan',
-        hint: 'Code changes and Sandbox writes wait.',
-      }] : []),
-      ...(conflict ? [{ label: 'Go back', value: 'back' }] : []),
-    ];
-    const pick = await show({
-      kind: 'menu', title: pending.setup ? 'Set up Sandbox first' : 'Connect to Sandbox', items,
-      keyIndex: conflict ? undefined : items.findIndex(item => item.value === 'enter'),
-      lines: [
-        ...(conflict ? ['Your shell targets another host or environment. Unset STRADDLE_BASE_URL, set STRADDLE_ENVIRONMENT=sandbox and restart Wizard.']
-          : shell && !useShell ? ['Live or malformed key ignored. Use a Sandbox key.'] : []),
-        pending.setup ? 'Setup checks your project, CLI and key before Plan.'
-          : 'Use a saved CLI login or verify and save a Sandbox key before sending requests.',
-      ],
-    });
-    if (pick.kind !== 'choose' && pick.kind !== 'input') return null;
-    const source = pick.kind === 'input' ? 'key' : items[pick.index]!.value;
-    if (source === 'back') return null;
-    if (source === 'saved') return { session: { kind: 'saved' } };
-    if (source === 'plan') return plan;
-    if (source === 'setup') return setup;
-    let key = pick.kind === 'input' ? pick.value : shell;
-    if (source === 'enter') {
-      const entry = await show({
-        kind: 'secret', title: 'Sandbox API key', lines: [
-          'Use a key from dashboard.straddle.com in Sandbox. Enter it only on a trusted device.',
-          'Wizard asks before checking or saving it. Your key stays out of the agent handoff.',
+    let key: string | undefined;
+    if (enterImmediately) {
+      enterImmediately = false;
+      const entered = await promptSandboxKey(show);
+      if (entered === null) continue;
+      key = entered;
+    } else {
+      const items = [
+        ...(!conflict && useShell ? [{ label: 'Check the key from this shell', value: 'shell' }] : []),
+        ...(saved ? [{
+          label: 'Use saved Straddle CLI login', value: 'saved', hint: 'Not verified. Your agent must confirm Sandbox credentials before requests.',
+        }] : []),
+        ...(!conflict ? [{
+          label: 'Enter a Sandbox key', value: 'enter',
+          hint: 'Confirm before sending your key to sandbox.straddle.com or saving it.',
+        }] : []),
+        ...(pending.setup ? [{
+          label: 'Run Setup without a key', value: 'setup',
+          hint: 'Setup reports what you need to fix.',
+        }] : []),
+        ...(pending.plan ? [{
+          label: 'Plan without credentials', value: 'plan',
+          hint: 'Code changes and Sandbox writes wait.',
+        }] : []),
+        ...(!conflict ? [{
+          label: 'Open Dashboard API keys', value: 'open',
+          hint: dashboardApiKeysGuidance('sandbox'),
+        }] : []),
+        ...(conflict ? [{ label: 'Go back', value: 'back' }] : []),
+      ];
+      const pick = await show({
+        kind: 'menu', title: pending.setup ? 'Set up Sandbox first' : 'Connect to Sandbox', items,
+        keyIndex: conflict ? undefined : items.findIndex(item => item.value === 'enter'),
+        lines: [
+          ...(conflict ? ['Your shell targets another host or environment. Unset STRADDLE_BASE_URL, set STRADDLE_ENVIRONMENT=sandbox and restart Wizard.']
+            : shell && !useShell ? [`Live or malformed key ignored. Use a Sandbox key from ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}`] : []),
+          pending.setup ? 'Setup checks your project, CLI and key before Plan.'
+            : 'Use a saved CLI login or verify and save a Sandbox key before sending requests.',
         ],
       });
-      if (entry.kind !== 'input') continue;
-      key = entry.value;
+      if (pick.kind !== 'choose' && pick.kind !== 'input') return null;
+      const source = pick.kind === 'input' ? 'key' : items[pick.index]!.value;
+      if (source === 'back') return null;
+      if (source === 'saved') return { session: { kind: 'saved' } };
+      if (source === 'plan') return plan;
+      if (source === 'setup') return setup;
+      if (source === 'open') {
+        if (await openApiKeys(show, openUrl) === 'enter') enterImmediately = true;
+        continue;
+      }
+      key = pick.kind === 'input' ? pick.value : shell;
+      if (source === 'enter') {
+        const entered = await promptSandboxKey(show);
+        if (entered === null) continue;
+        key = entered;
+      }
     }
     if (!key || !validSandboxKey(key)) {
-      await show({ kind: 'info', title: 'Check the Sandbox key', lines: ['Enter one Sandbox key without spaces or line breaks. Nothing was sent or saved.'] });
+      await show({
+        kind: 'info',
+        title: 'Check the Sandbox key',
+        lines: [
+          'Enter one Sandbox key without spaces or line breaks. Nothing was sent or saved.',
+          `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+        ],
+      });
       continue;
     }
-    const connection = await verify(show, key, store, pending);
+    const connection = await verify(show, key, store, pending, openUrl);
+    if (connection === 'enter') {
+      enterImmediately = true;
+      continue;
+    }
     if (connection) return connection;
   }
 }

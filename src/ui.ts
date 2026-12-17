@@ -7,7 +7,7 @@ import { CLIENT_LABEL, type AskClientName } from './clients.ts';
 import type { Choices } from './receipt.ts';
 import { numberedLine, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
-import { connectSandbox, type PendingSteps } from './workspace-sandbox.ts';
+import { connectSandbox, type ConnectSandboxOptions, type PendingSteps } from './workspace-sandbox.ts';
 import { Numbered, type Action } from './workspace-screen.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
@@ -161,14 +161,14 @@ export class Prompter {
     return line?.trim() ?? null;
   }
 
-  async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps) {
+  async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps, opts?: ConnectSandboxOptions) {
     if (!this.#input.setRawMode || this.#listening) return undefined;
     const screen = new Numbered({ stdin: this.#input, stdout: this.#output });
     try {
       await screen.discardInput();
       return await connectSandbox(view => new Promise<Action>(resolve => {
         screen.show({ project: '', stack: '', lines: [], items: [], index: 0, ...view }, resolve);
-      }), repo, env, pending);
+      }), repo, env, pending, opts);
     } finally {
       screen.release();
     }

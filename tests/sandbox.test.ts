@@ -95,3 +95,20 @@ test('the saved-login check reads the home directory the Straddle CLI resolves o
   assert.equal(cliStore(repo, { HOME: signedIn, USERPROFILE: empty }, 'linux').present, true);
   assert.equal(cliStore(repo, { HOME: empty, USERPROFILE: signedIn }, 'linux').present, false);
 });
+
+test('verifySandbox errors link directly to Dashboard API keys with Sandbox and account selection', async t => {
+  const invalid = await verifySandbox('sk_live_not_a_real_key', new AbortController().signal);
+  assert.ok('reason' in invalid);
+  assert.ok(invalid.reason.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(invalid.reason, /Sandbox/);
+  assert.match(invalid.reason, /account/i);
+  assert.doesNotMatch(invalid.reason, /Production/i);
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'unauthorized' }, { status: 401 }));
+  const rejected = await verifySandbox('test-only', new AbortController().signal);
+  assert.ok('reason' in rejected);
+  assert.ok(rejected.reason.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(rejected.reason, /Sandbox/);
+  assert.match(rejected.reason, /account/i);
+  assert.doesNotMatch(rejected.reason, /Production/i);
+});

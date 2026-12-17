@@ -747,3 +747,30 @@ test('promptIfIdle fires only when Home is idle on an empty question field and n
   assert.equal(idle.terminal.promptIfIdle({ kind: 'agent' }), true);
   assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
 });
+
+test('Sandbox connection links Get a key directly to /api-keys and renders multiple items before keyIndex without crashing on missing hints', rich, async t => {
+  const { input, actions, screen, resize, written } = await terminal(t, {
+    kind: 'menu',
+    title: 'Connect to Sandbox',
+    keyIndex: 2,
+    lines: ['Use a saved CLI login or verify and save a Sandbox key before sending requests.'],
+    items: [
+      { label: 'Check the key from this shell' },
+      { label: 'Use saved Straddle CLI login', hint: 'Not verified.' },
+      { label: 'Enter a Sandbox key', hint: 'Confirm before sending your key.' },
+      { label: 'Plan without credentials' },
+      { label: 'Open Dashboard API keys', hint: 'https://dashboard.straddle.com/api-keys · Select Sandbox and the matching account in the Dashboard.' },
+    ],
+  });
+  for (const [columns, rows] of [[40, 12], [100, 30]] as const) {
+    resize(columns, rows);
+    assert.match(screen(), /Check the key from this shell/);
+    assert.match(screen(), /Use saved Straddle CLI login/);
+    assert.match(screen(), /Get a key ↗/);
+    assert.match(screen(), /Open Dashboard API keys/);
+  }
+  assert.match(written(), /\x1b\]8;;https:\/\/dashboard\.straddle\.com\/api-keys\x1b\\/);
+  assert.doesNotMatch(written(), /\x1b\]8;;https:\/\/dashboard\.straddle\.com\x1b\\/);
+  input.write('\x1b[B\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});

@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { DASHBOARD_API_KEYS_URL, dashboardSelectionNote } from './dashboard.ts';
 import { field, parseJson } from './json.ts';
 import type { Choices } from './receipt.ts';
 import { bundledCli } from './straddle-cli.ts';
@@ -52,7 +53,7 @@ export function validSandboxKey(key: string) {
 // A denied accounts read alone says nothing about the validity of the key.
 export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{ access: Access } | { reason: string }> {
   if (!validSandboxKey(key)) {
-    return { reason: 'Use one Sandbox key from the dashboard. Wizard sent no request.' };
+    return { reason: `Use one Sandbox key from ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')} Wizard sent no request.` };
   }
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(8000)]);
   const read = async (collection: 'accounts' | 'customers') => {
@@ -73,8 +74,10 @@ export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{
       status = await read('customers');
       if (status === 200) return { access: 'Direct' };
     }
-    if (status === 401) return { reason: 'Sandbox rejected this key. Check the key and environment in the dashboard.' };
-    return { reason: 'Sandbox couldn’t confirm account access. Try again or change the key.' };
+    if (status === 401) {
+      return { reason: `Sandbox rejected this key. Check your key at ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}` };
+    }
+    return { reason: `Sandbox couldn’t confirm account access. Try again, change the key, or check ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}` };
   } catch {
     return { reason: signal.aborted ? 'The Sandbox check timed out.' : 'Wizard couldn’t read the Sandbox response. Check your connection and try again.' };
   }
