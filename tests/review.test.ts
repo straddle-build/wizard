@@ -1354,7 +1354,7 @@ test('finishWithoutGoLive preserves active run baseline while pruning stale runs
     'straddle-setup': { steps: ['01-begin'], writes: [{ path: 'straddle-setup.md', content: '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n' }], text: handoff('straddle-setup', 'ready') },
     'straddle-plan': { steps: ['01-decisions'], writes: [{ path: 'straddle-integration-plan.md', content: approvedPlan }], text: handoff('straddle-plan', 'draft') },
     'straddle-integrate': { steps: ['01-begin'], writes: [{ path: 'src/pay.ts', content: 'export const pay = 1;\n' }, { path: 'straddle-integration-report.md', content: `# Straddle integration report\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\n` }], text: handoff('straddle-integrate', 'complete') },
-    'straddle-test': { steps: ['01-begin'], writes: [{ path: 'straddle-test-evidence.md', content: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r1\n` }], text: handoff('straddle-test', 'passed') },
+    'straddle-test': { steps: ['01-begin'], writes: [{ path: 'straddle-test-evidence.md', content: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r1\n\n## Run r1, 2026-09-30\n\n- Status: passed\n` }], text: handoff('straddle-test', 'passed') },
   });
   const env = { STRADDLE_API_KEY: 'sk_sandbox_test', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE };
 

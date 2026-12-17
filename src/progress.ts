@@ -9,7 +9,9 @@ import { stepEntries, type ObservedEvent, type ReportedMarker } from './events.t
 import { header, section, tableRows } from './markdown.ts';
 import { planDecisionLog } from './plan-decisions.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName } from './programs.ts';
+import { sanitize } from './tui.ts';
 
+export const oneLine = (value: string) => sanitize(value).replace(/\s+/g, ' ').trim();
 
 // `not ready (2 gaps)` → `not ready`.
 const statusWord = (value: string | undefined) => value?.split(' (')[0]!.trim().toLowerCase();
@@ -123,6 +125,8 @@ function reportRecord(read: Read, file: string, complete: string, forPlan: boole
   const plan = planRecord(read, planFile, capability, adoptedOverride);
   if (!plan.done) return { done: false, detail: `Status: ${status}, but ${planFile} is not approved as it stands`, hash };
   if (hash !== plan.hash) return { done: false, detail: `Status: ${status}, but for an earlier version of ${planFile}`, hash };
+  const gap = file === 'straddle-test-evidence.md' || file === ADD_TEST_EVIDENCE ? testEvidenceIncompleteReason(report.text) : null;
+  if (gap) return { done: false, detail: `Status: ${status}, but ${gap}`, hash };
   return { done: true, detail: `Status: ${status}, for the current approved plan`, hash };
 }
 
@@ -245,6 +249,37 @@ export function latestTestRun(text: string): string {
   if (start === undefined) return '';
   const end = lines.findIndex((l, i) => i > start && l.startsWith('## '));
   return lines.slice(start, end < 0 ? undefined : end).join('\n');
+}
+
+export interface RunningAppRow { readonly flow: string; readonly entry: string; readonly verdict: 'passed' | 'failed' | "couldn't verify" }
+
+function verdict(result: string): RunningAppRow['verdict'] {
+  const word = result.replace(/[`*_]/g, '').trim().toLowerCase();
+  return /^passed\b/.test(word) ? 'passed' : /^failed\b/.test(word) ? 'failed' : "couldn't verify";
+}
+
+const runningAppTable = (run: string): RunningAppRow[] => tableRows(section(run, 'Running-app checks')).map((row) => ({
+  flow: oneLine(row.Flow ?? ''), entry: oneLine(row.Entry ?? ''), verdict: verdict(row.Result ?? ''),
+}));
+
+export function runningAppRows(evidenceText: string): RunningAppRow[] {
+  return runningAppTable(latestTestRun(evidenceText));
+}
+
+export function testEvidenceIncompleteReason(evidenceText: string): string | null {
+  const run = latestTestRun(evidenceText);
+  const latest = header(evidenceText, 'Latest run');
+  if (latest !== undefined && (!run || !/^## Run /m.test(evidenceText))) return `the latest run ${oneLine(latest) || '(unnamed)'} has no section in the file`;
+  const required = header(run, 'Required flow');
+  if (required !== undefined || /^#{2,6} +running-app checks/im.test(run)) {
+    if (statusWord(required) !== 'passed') return `the latest run's required flow is ${oneLine(required ?? '') || 'not recorded'}`;
+    const rows = runningAppTable(run);
+    if (!rows.length) return 'the latest run lists no running-app checks';
+    const gap = rows.find((row) => row.verdict !== 'passed');
+    if (gap) return `the running-app check ${gap.flow || 'for a required flow'} is ${gap.verdict}`;
+  }
+  if (/not run: needs the widget completed in a browser/i.test(run)) return 'a required bank connection was not completed in a browser';
+  return null;
 }
 
 // `synthetic`: the files whose run targeted an offline synthetic upstream (`Target: offline synthetic localhost ...`),

@@ -7,7 +7,7 @@ import { CLIENT_NAMES, CODEX_ASK_PERMISSIONS, HEADLESS_ASK_CLIENTS, MCP_CLIENT_N
 import { wizardCommandTokens } from './command.ts';
 import { investigationChoices, investigationOptions } from './investigate.ts';
 import { PLAYBOOKS } from './playbooks.ts';
-import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
+import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, QUICKSTART_SKILL, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 type Argv = readonly string[];
@@ -118,7 +118,8 @@ const programs: Record<keyof typeof PROGRAMS, Pick<ActionSpec, 'title' | 'effect
     recovery: { argv: ['plan'], note: 'Create or refresh the plan and approve it.' },
   },
   test: {
-    title: 'Test in Sandbox', effects: ['sandbox_write', 'report_write'], approval: 'Preview and approve each Sandbox write.',
+    title: 'Test in Sandbox', effects: ['sandbox_write', 'report_write', 'optional_experiment_write'],
+    approval: 'Preview and approve each Sandbox write. An optional payment outcome experiment writes only straddle-test-experiments.md and never changes required verification or the saved run.',
     prerequisites: [...project, `Approved ${INTEGRATION_PLAN} or ${MIGRATION_PLAN}`, sandbox], next: ['go-live'],
   },
   audit: {
@@ -155,6 +156,20 @@ const askSpec = {
   prerequisites: ['Installed and signed-in coding agent (Claude Code or Codex)', 'Straddle plugin bundle with straddle-ask'],
   recovery: { argv: ['doctor'], note: 'Check installed coding agents or browse docs.straddle.com. Doctor also verifies configured Straddle credentials with Straddle.' },
   next: ['playbook.list', 'agent-context', 'which'],
+} satisfies ActionSpec;
+
+// Quickstart starts from the current folder and runs once in the folder or branch the developer picks. It keeps no
+// run record there or in the project, so it has no --dir, --exclude or resume.
+const quickstartSpec = {
+  id: 'quickstart', title: 'Try a Quickstart example',
+  summary: 'Build and run a small Sandbox example app from your idea in this empty folder, a new folder, or a new Git branch. Your project, plans and Wizard files stay as they are. Not production-ready.',
+  argv: ['quickstart'], aliases: [['skill', QUICKSTART_SKILL], ['skill', 'run', QUICKSTART_SKILL]],
+  inputs: [client, mode], flags: ['--bundle', '--client', '--mode', '--plain', '--preview', '--yes'], output: 'interactive',
+  effects: [...pluginEffects, 'client_check', 'client_configuration', 'folder_create', 'optional_git_branch', 'agent_session', 'account_read', 'credential_save', 'sandbox_write', 'optional_folder_delete'],
+  approval: 'Confirm where Quickstart writes before anything is created. The example previews each Sandbox write and asks before sending it. Discarding the example needs its own confirmation and never changes Sandbox data.',
+  handoff: 'Let the developer describe the idea and choose where the example goes. Use --mode manual without --client to copy the message into any compatible agent. Neither copying nor --yes approves Sandbox writes.',
+  prerequisites: ['Coding agent in Auto or Manual mode', 'Sandbox credentials', `Straddle plugin bundle with ${QUICKSTART_SKILL}`],
+  next: ['integration', 'get-started'],
 } satisfies ActionSpec;
 
 function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
@@ -328,7 +343,7 @@ const reviewOptions = { flags: skillFlags, inputs: withPathInputs([reviewClient,
 const journeyOptions = { flags: journeyFlags, inputs: withPathInputs(journey.inputs, journeyFlags) };
 const fullAuditOptions = { flags: auditFlags, inputs: withPathInputs(journey.inputs, auditFlags) };
 
-function bundleCapabilities(command: Argv, ask: ReturnType<typeof buildAction>, bundle?: Bundle) {
+function bundleCapabilities(command: Argv, ask: ReturnType<typeof buildAction>, quickstart: ReturnType<typeof buildAction>, bundle?: Bundle) {
   const areas = new Map<string, string>();
   const auditAreas = [];
   for (const [area, skill] of bundle?.auditAreas ?? []) {
@@ -347,7 +362,8 @@ function bundleCapabilities(command: Argv, ask: ReturnType<typeof buildAction>, 
       // Report the presence of descriptions, not arbitrary text from a local file.
       description: info.description.trim() ? 'available' : 'unknown',
       argv: name === 'list' || name === 'run' ? [...command, 'skill', 'run', name] : [...command, 'skill', name],
-      ...(name === ASK_SKILL ? { flags: ask.flags, inputs: ask.inputs } : name === REVIEW_SKILL ? reviewOptions : journeyOptions),
+      ...(name === ASK_SKILL ? { flags: ask.flags, inputs: ask.inputs }
+        : name === QUICKSTART_SKILL ? { flags: quickstart.flags, inputs: quickstart.inputs } : name === REVIEW_SKILL ? reviewOptions : journeyOptions),
     };
   });
   const recovery = recoveryCommand(command, listSkills);
@@ -366,6 +382,8 @@ export function buildAgentContext(bundle?: Bundle, command = wizardCommandTokens
     handoff: 'Open Wizard in a terminal. Choose a project before starting project work.',
     next: ['ask', 'which', 'integration', 'resume', 'playbook.list'],
   }));
+  const quickstart = buildAction(command, quickstartSpec);
+  actions.push(quickstart);
   const addInputs = add.inputs.filter(input => input.name !== 'capability');
   for (const slug of ADD_CAPABILITIES) {
     const spec = ADD_CAPABILITY_SPECS[slug];
@@ -376,7 +394,7 @@ export function buildAgentContext(bundle?: Bundle, command = wizardCommandTokens
   }
   const ask = buildAction(command, askSpec);
   actions.push(...toolActions(command, ask));
-  return { schema_version: 1, wizard_version: WIZARD_VERSION, actions, ...bundleCapabilities(command, ask, bundle) };
+  return { schema_version: 1, wizard_version: WIZARD_VERSION, actions, ...bundleCapabilities(command, ask, quickstart, bundle) };
 }
 
 export function formatAgentContext(context: ReturnType<typeof buildAgentContext>): string {

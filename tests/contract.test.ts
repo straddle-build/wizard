@@ -83,20 +83,21 @@ test('state files written from the skills\' own templates carry the program thro
   const migrationHash = approvedPlan(repo, 'straddle-migration-plan.md', skillFile('straddle-migrate/references/plan-template.md'), migrationApproval);
 
   // Reports: each header template, and the Status alternative the Wizard counts as finished.
-  const reports: Array<{ skill: SkillName; file: string; block: string[]; hash: string; finished: string }> = [
+  // The header names the latest run, so the evidence also carries that run's section.
+  const reports: Array<{ skill: SkillName; file: string; block: string[]; hash: string; finished: string; run?: string }> = [
     { skill: 'straddle-setup', file: 'straddle-setup.md', block: headerTemplate('straddle-setup/steps/05-report.md', '# Straddle Setup report'), hash: planHash, finished: 'complete' },
     { skill: 'straddle-migrate', file: 'straddle-migration-report.md', block: headerTemplate('straddle-migrate/steps/08-report.md', '# Straddle migration report'), hash: migrationHash, finished: 'migrated' },
     { skill: 'straddle-integrate', file: 'straddle-integration-report.md', block: headerTemplate('straddle-integrate/steps/07-handoff.md', '# Straddle integration report'), hash: planHash, finished: 'complete' },
-    { skill: 'straddle-test', file: 'straddle-test-evidence.md', block: headerTemplate('straddle-test/steps/06-evidence.md', '# Straddle test evidence'), hash: planHash, finished: 'complete' },
+    { skill: 'straddle-test', file: 'straddle-test-evidence.md', block: headerTemplate('straddle-test/steps/06-evidence.md', '# Straddle test evidence'), hash: planHash, finished: 'complete', run: '\n## Run <run ID>, 2026-12-17\n\n- Status: passed\n' },
     { skill: 'straddle-go-live', file: 'straddle-go-live-report.md', block: headerTemplate('straddle-go-live/steps/06-report.md', '# Straddle Go Live review'), hash: planHash, finished: 'ready' },
   ];
   for (const r of reports) {
     const finishing = statusAlternatives(r.block).filter((status) => {
-      writeFileSync(join(repo, r.file), fill(r.block, r.hash, { Status: () => status }));
+      writeFileSync(join(repo, r.file), fill(r.block, r.hash, { Status: () => status }) + (r.run ?? ''));
       return stepRecord(repo, [], r.skill)!.done;
     });
     assert.deepEqual(finishing.map((s) => s.split(' (')[0]), [r.finished], `${r.file}: only Status: ${r.finished} finishes ${r.skill}`);
-    writeFileSync(join(repo, r.file), fill(r.block, r.hash, { Status: (a) => a.find((s) => s.startsWith(r.finished))! }));
+    writeFileSync(join(repo, r.file), fill(r.block, r.hash, { Status: (a) => a.find((s) => s.startsWith(r.finished))! }) + (r.run ?? ''));
   }
 
   const steps = PROGRAM.map((skill) => ({ skill, total: 0 }));

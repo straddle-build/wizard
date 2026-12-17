@@ -258,8 +258,13 @@ export function bundleWithoutReview(): string {
   return cachedBundleWithoutReview;
 }
 
-// `cli`: the Wizard to run, by default this checkout's.
-export function runWizard(args: string[], opts: { cwd: string; input?: string[]; env?: Record<string, string>; claude?: FakeClaude; cli?: string }): Promise<RunResult> {
+const FAKE_TERMINAL = `data:text/javascript,${encodeURIComponent(`
+  Object.assign(process.stdin, { isTTY: true, setRawMode: undefined });
+  Object.assign(process.stdout, { isTTY: true, columns: 120, rows: 40 });
+`)}`;
+
+// `cli`: the Wizard to run, by default this checkout's. `tty`: stdin and stdout report a terminal, while the input stays scripted.
+export function runWizard(args: string[], opts: { cwd: string; input?: string[]; env?: Record<string, string>; claude?: FakeClaude; cli?: string; tty?: boolean }): Promise<RunResult> {
   const path = [opts.claude?.bin, dirname(process.execPath), '/usr/bin', '/bin'].filter(Boolean).join(':');
   const env: Record<string, string> = {
     PATH: path,
@@ -274,7 +279,7 @@ export function runWizard(args: string[], opts: { cwd: string; input?: string[];
     ...opts.env,
   };
   const { promise, resolve } = Promise.withResolvers<RunResult>();
-  const child = spawn(process.execPath, [opts.cli ?? CLI, ...args], { cwd: opts.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [...(opts.tty ? ['--import', FAKE_TERMINAL] : []), opts.cli ?? CLI, ...args], { cwd: opts.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (d) => { stdout += d; });

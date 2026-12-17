@@ -16,7 +16,7 @@ const approve = (plan: string) => plan.replace('- Plan state: Draft', '- Plan st
 const approvedPlan = approve(draftPlan);
 const hash = approvalHash(approvedPlan);
 const report = (status: string, planHash = hash) => `# Straddle integration report\n\nStatus: ${status}\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\n\n## Changed files\n`;
-const evidence = (status: string, planHash = hash) => `# Straddle test evidence\n\nStatus: ${status}\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r2\nTest charge: 0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e\n\n## Run r1, 2026-09-29\n\n- Status: partial\n`;
+const evidence = (status: string, planHash = hash) => `# Straddle test evidence\n\nStatus: ${status}\nPlan: straddle-integration-plan.md\nPlan hash: ${planHash}\nLatest run: r1\nTest charge: 0b6f3c0e-8a51-4c6f-9d0e-5b1f2a3c4d5e\n\n## Run r1, 2026-09-29\n\n- Status: partial\n`;
 const PROGRAM: SkillName[] = ['straddle-setup', 'straddle-plan', 'straddle-integrate', 'straddle-test', 'straddle-go-live'];
 const steps = PROGRAM.map((skill) => ({ skill, total: 5 }));
 
