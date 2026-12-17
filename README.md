@@ -49,21 +49,29 @@ npx @straddlecom/wizard@latest
 The guided run takes you through the following steps:
 
 1. Confirm the detected language, framework, and existing payment providers.
-2. Choose charges, payouts, or both; your integration type; an SDK; and a notification method. Leave a choice undecided if you need help during planning.
+2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Review or change those choices in the draft. Leave a choice undecided if you need help during planning.
 3. Choose your coding agent and Auto or Manual mode.
 4. Review the plugin download and any setup commands Wizard proposes.
 5. Work with your agent to approve the integration plan, implement it, test it in sandbox, and check production readiness.
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 
-You can plan without a key. Before implementation or testing, use a Sandbox key from the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh, replace the placeholder with your key:
+You can plan without a key. Before implementation or testing, run `straddle auth login`, use a saved Straddle CLI login, or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
+
+In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
 ```sh
-export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
+read -rs STRADDLE_API_KEY && export STRADDLE_API_KEY
 ```
 
-You can also use a saved Straddle CLI login. Leave `STRADDLE_API_KEY` unset so Wizard can find it. If neither is available, Wizard offers a hidden key field in an interactive terminal, including with `--plain`. It asks before checking access and again before saving the key for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
+To save the exported key for the Straddle CLI, pipe it to the CLI. This replaces the key in the current CLI config.
+
+```sh
+printf '%s\n' "$STRADDLE_API_KEY" | straddle auth set-token --stdin
+```
+
+Leave `STRADDLE_API_KEY` unset to use a saved login. In an interactive terminal, including with `--plain`, Wizard offers **Sign in with Straddle (opens browser)** or a hidden key field. It asks before checking an entered key and again before saving it for the CLI. See [Configure sandbox requests](docs/usage.md#configure-sandbox-requests) for PowerShell, base URLs, and scripts.
 
 ## Choose how your agent runs
 

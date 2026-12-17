@@ -296,13 +296,22 @@ test('CI and dumb interactive terminals retain scripted journey prompts', async 
 
 type Step = string | { type: string } | ((view: View) => Step);
 
-async function visit(cwd: string, steps: Step[], unanswered = 0, env: NodeJS.ProcessEnv = {}) {
+async function visit(
+  cwd: string,
+  steps: Step[],
+  unanswered = 0,
+  env: NodeJS.ProcessEnv = {},
+  extra: { openUrl?: (url: string) => boolean | void; cli?: Parameters<typeof runHome>[0]['cli'] } = {},
+) {
   const commands: string[][] = [];
   const projects: (string | undefined)[] = [];
   const questions: string[] = [];
   const screens: string[] = [];
+  const opened: string[] = [];
   const code = await runHome({
     cwd, env,
+    cli: extra.cli,
+    openUrl: extra.openUrl ?? (url => { opened.push(url); return true; }),
     async show(view) {
       const items = view.items ?? [];
       screens.push([view.title, view.project, view.notice, ...view.lines ?? [], ...items.flatMap(i => [i.label, i.hint])].join('\n'));
@@ -328,7 +337,7 @@ async function visit(cwd: string, steps: Step[], unanswered = 0, env: NodeJS.Pro
   });
   assert.equal(code, 0);
   assert.deepEqual(steps, []);
-  return { screens, commands, projects, questions };
+  return { screens, commands, projects, questions, opened };
 }
 
 test('Home asks a sentence as public text with a resolved agent, keeps follow-ups in context and does not start a command', async t => {
@@ -987,6 +996,113 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
   assert.doesNotMatch(output, /Partial Codex answer/);
   assert.match(output, /Fresh Claude answer\./);
   assert.ok(new RegExp(askPermissionNotice('claude').split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*')).test(output));
+});
+
+test('Home payment live read offers opt-in Open in Dashboard without auto-opening and returns to Investigate without starting over', async t => {
+  const chargeId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11';
+  const cwd = directory(t);
+  const cliPath = join(cwd, 'fake-straddle.cjs');
+  writeFiles(cwd, { '.config/straddle/platform.toml': "integration_type = 'account'\n" });
+  writeFileSync(cliPath, `#!${process.execPath}
+process.stdout.write(${JSON.stringify(JSON.stringify({
+    meta: { source: 'live' },
+    results: {
+      response_type: 'object',
+      meta: { api_request_id: 'req_home', api_request_timestamp: '2026-12-17T10:00:00Z' },
+      data: {
+        id: chargeId, status: 'paid', amount: 2500, currency: 'USD',
+        payment_date: '2026-12-17', created_at: '2026-12-17T09:00:00Z',
+        external_id: 'ord-1', paykey: '********1234',
+        status_details: { code: 'paid', reason: 'settled', source: 'bank', message: 'Paid', changed_at: '2026-12-17T09:30:00Z' },
+      },
+    },
+  }))});
+`, { mode: 0o755 });
+  const opened: string[] = [];
+  const { screens, commands } = await visit(cwd, [
+    'Investigate',
+    'Check a payment',
+    'Charge by ID',
+    { type: chargeId },
+    'Read once in Sandbox',
+    view => {
+      assert.equal(view.kind, 'menu');
+      assert.equal(view.title, 'Payment results');
+      assert.equal(view.index, 0);
+      assert.deepEqual(view.items?.map(item => item.label), ['Back', 'Open in Dashboard']);
+      assert.deepEqual(opened, [], 'must never auto-open a browser');
+      return 'Open in Dashboard';
+    },
+    view => {
+      assert.equal(view.title, 'Payment results');
+      assert.deepEqual(opened, [`https://dashboard.straddle.com/charges/${chargeId}`]);
+      assert.match(view.notice ?? '', new RegExp(`Opened https://dashboard\\.straddle\\.com/charges/${chargeId}`));
+      return 'Back';
+    },
+    view => {
+      assert.equal(view.title, 'Investigate payments');
+      return 'Back';
+    },
+    'Exit',
+  ], 0, { HOME: cwd, USERPROFILE: cwd, PATH: '', STRADDLE_API_KEY: 'sk_test_home' }, {
+    cli: { kind: 'bundled', path: cliPath },
+    openUrl: url => { opened.push(url); return true; },
+  });
+  assert.deepEqual(commands, []);
+  assert.match(screens.join('\n'), new RegExp(`Dashboard: https://dashboard\\.straddle\\.com/charges/${chargeId} · Select Sandbox and the matching account in the Dashboard\\.`));
+});
+
+test('Find for webhooks offers opt-in Dashboard webhooks with remaining navigation, preserves the Home draft, and reference lists verified Dashboard pages', async t => {
+  const cwd = directory(t);
+  const opened: string[] = [];
+  const { screens, commands } = await visit(cwd, [
+    'Ctrl+K',
+    { type: 'webhook setup' },
+    view => {
+      const labels = view.items?.map(item => item.label) ?? [];
+      assert.ok(labels.includes('Add webhooks to this project'), labels.join(', '));
+      assert.ok(labels.includes('Open Dashboard webhooks'), labels.join(', '));
+      assert.ok(labels.includes('Webhook docs'), labels.join(', '));
+      assert.deepEqual(opened, []);
+      return 'Open Dashboard webhooks';
+    },
+    view => {
+      assert.equal(view.title, 'Dashboard webhooks');
+      assert.equal(view.index, 0);
+      assert.deepEqual(view.items?.map(item => item.label), ['Back', 'Open in Dashboard']);
+      assert.deepEqual(opened, [], 'selecting from Find must not auto-open before explicit consent');
+      const body = view.lines?.join('\n') ?? '';
+      assert.match(body, /https:\/\/dashboard\.straddle\.com\/webhooks/);
+      assert.match(body, /Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\./);
+      assert.match(body, /Inside Webhooks, create or open the endpoint/);
+      return 'Open in Dashboard';
+    },
+    view => {
+      assert.equal(view.title, 'Dashboard webhooks');
+      assert.deepEqual(opened, ['https://dashboard.straddle.com/webhooks']);
+      assert.match(view.notice ?? '', /Could not open a browser automatically\. Open https:\/\/dashboard\.straddle\.com\/webhooks manually\./);
+      return 'Back';
+    },
+    view => {
+      assert.equal(view.kind, 'home');
+      assert.equal(view.home?.draft, 'webhook setup');
+      return 'Developer tools';
+    },
+    'Docs, CLI and SDK reference',
+    view => {
+      const body = view.lines?.join('\n') ?? '';
+      assert.match(body, /API keys: https:\/\/dashboard\.straddle\.com\/api-keys/);
+      assert.match(body, /Webhooks: https:\/\/dashboard\.straddle\.com\/webhooks/);
+      assert.match(body, /Payments: https:\/\/dashboard\.straddle\.com\/payments/);
+      assert.match(body, /Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\./);
+      return 'Back';
+    },
+    'Exit',
+  ], 0, { HOME: cwd, USERPROFILE: cwd, PATH: '' }, {
+    openUrl: url => { opened.push(url); return false; },
+  });
+  assert.deepEqual(commands, []);
+  assert.ok(screens.length > 0);
 });
 
 test('Switch environment on Home and via Ctrl+K Find toggles session environment without persisting to preferences.json', async t => {

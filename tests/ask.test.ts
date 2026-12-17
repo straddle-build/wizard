@@ -301,6 +301,11 @@ test('a handoff alone is not an answer, and webhook instructions use the launch 
   const env = { ...f.env, STRADDLE_WIZARD_COMMAND: 'straddle wizard' };
   assert.equal(await runAsk({ question, env, write: f.write }), 1);
   assert.match(f.chunks.join(''), /straddle wizard add webhooks/);
+  f.chunks.length = 0;
+  f.agent('claude', `answer('account-check');`);
+  assert.equal(await runAsk({ question, env, write: f.write }), 1);
+  const accountOut = f.chunks.join('');
+  assert.match(accountOut, /Run `straddle wizard investigate` \(or `straddle payments --data-source live`\)[\s\S]*https:\/\/dashboard\.straddle\.com\/payments · Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\. Filter or open the payment from the Payments list\./);
 });
 
 test('a source conflict withholds payment instructions regardless of marker order', async t => {
@@ -992,7 +997,7 @@ answer('account-check');
   const out = f.chunks.join('');
   assert.match(out, /^I removed sensitive data\. Rotate any credentials/);
   assert.match(out, /Holds delay processing until release\. https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
-  assert.match(out, /I haven’t read your account\. Check the payment details in the Straddle Dashboard\./);
+  assert.match(out, /I haven’t read your account\. Run `straddle-wizard investigate` \(or `straddle payments --data-source live`\) for a masked live read, or open the charge or payout in the Straddle Dashboard: https:\/\/dashboard\.straddle\.com\/payments · Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\. Filter or open the payment from the Payments list\./);
   const launched = f.launch();
   assert.ok(launched.stdin.includes('chg_12345'));
   assert.doesNotMatch(out + JSON.stringify(launched), /sk_test_private123|private-credential/);

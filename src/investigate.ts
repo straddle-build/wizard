@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { displayCommand } from './clients.ts';
+import { dashboardApiKeysGuidance, dashboardPaymentGuidance, isAllowedDashboardUrl, safeDashboardResourceId } from './dashboard.ts';
 import { safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
@@ -45,7 +46,7 @@ type Show = (view: View) => Promise<Action>;
 type EnvironmentName = keyof typeof environments;
 type Target = { kind: 'charge' | 'payout'; id: string } | { kind: 'payments'; limit: number; filters: string[] };
 type Scope = { integrationType: 'direct'; accountId?: never } | { integrationType: 'saas' | 'marketplace'; accountId: string };
-type InvestigationPlan = Readonly<Scope & { environment: EnvironmentName; target: Target; cliArgs: readonly string[]; previewLines: string[] }>;
+type InvestigationPlan = Readonly<Scope & { environment: EnvironmentName; loopback: boolean; target: Target; cliArgs: readonly string[]; previewLines: string[] }>;
 
 class InvalidInput extends Error { }
 
@@ -207,16 +208,17 @@ function planFor(environment: EnvironmentName, scope: Scope, target: Target, env
     ? ['payments', ...liveArgs, '--page-size', String(target.limit), ...newestFirst, ...target.filters]
     : [`${target.kind}s`, 'get', target.id, ...liveArgs];
   if (scope.accountId) cliArgs.push('--account', scope.accountId);
+  const loopback = env.STRADDLE_BASE_URL?.startsWith('http:') ? env.STRADDLE_BASE_URL : undefined;
   const previewLines = [
     environments[environment].preview,
-    ...(env.STRADDLE_BASE_URL?.startsWith('http:') ? [`Loopback target: ${redact(sanitize(env.STRADDLE_BASE_URL))}`] : []),
+    ...(loopback ? [`Loopback target: ${redact(sanitize(loopback))}`] : []),
     `Scope: ${scopeLabel(scope)}`,
     `Command: ${displayCommand({ bin: 'straddle', args: cliArgs })}`,
     'Terminal only (masked live read · no LLM context · no local sync)',
     'Retries: the bundled CLI may repeat this read up to 3 times after HTTP 429 or 5xx.',
     'Fields: id, type, status, amount, payment_date, created_at, external_id, masked paykey, status_details (code/reason/source/message/changed_at), request ID and timestamp.',
   ];
-  return { ...scope, environment, target, cliArgs, previewLines };
+  return { ...scope, environment, loopback: Boolean(loopback), target, cliArgs, previewLines };
 }
 
 function detail(value: unknown) {
@@ -246,23 +248,36 @@ function count(meta: unknown, key: string) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function checkAuth(environment: EnvironmentName) {
-  return `With STRADDLE_ENVIRONMENT=${environment} set, run \`straddle doctor --verify-auth\` to check ${environments[environment].label} access.`;
+function recoveryEnvironment({ environment, loopback }: InvestigationPlan) {
+  // A saved CLI base URL overrides STRADDLE_ENVIRONMENT. Keep a loopback override in the shell, never in the command.
+  const host = loopback ? '' : `STRADDLE_BASE_URL=${environments[environment].origin} `;
+  return `${host}STRADDLE_ENVIRONMENT=${environment}`;
 }
 
-function formatResult(plan: InvestigationPlan, stdout: string, stderr: string) {
+function checkAuth(plan: InvestigationPlan) {
+  return `Run \`${recoveryEnvironment(plan)} straddle doctor --verify-auth\` to check ${environments[plan.environment].label} access, or check keys in Dashboard: ${dashboardApiKeysGuidance(plan.environment, plan.accountId)}`;
+}
+
+export interface InvestigationResult {
+  readonly code: number;
+  readonly lines: string[];
+  readonly dashboardUrl?: string;
+}
+
+function formatResult(plan: InvestigationPlan, stdout: string, stderr: string): InvestigationResult {
   const envelope = parseJson(stdout);
   const results = field(envelope, 'results');
   const meta = field(results, 'meta');
   const data = field(results, 'data');
   const { target } = plan;
-  const unexpected = { code: 1, lines: [`Unexpected response. The CLI did not return the requested live payment data. ${checkAuth(plan.environment)}`] };
+  const unexpected = { code: 1, lines: [`Unexpected response. The CLI did not return the requested live payment data. ${checkAuth(plan)}`] };
   if (field(field(envelope, 'meta'), 'source') !== 'live') return unexpected;
   const lines = [
     `${environments[plan.environment].label} · ${scopeLabel(plan)}`, 'Source: live · straddle CLI · masked read · no local sync',
     `Request ID: ${detail(field(meta, 'api_request_id'))} · Timestamp: ${detail(field(meta, 'api_request_timestamp'))}`,
   ];
   const isPayment = (item: unknown) => Boolean(item) && typeof item === 'object' && !Array.isArray(item);
+  let dashboard: ReturnType<typeof dashboardPaymentGuidance>;
   if (target.kind === 'payments') {
     if (field(results, 'response_type') !== 'array' || !Array.isArray(data) || data.length > target.limit || !data.every(isPayment)) return unexpected;
     const total = count(meta, 'total_items');
@@ -275,26 +290,40 @@ function formatResult(plan: InvestigationPlan, stdout: string, stderr: string) {
     else if (total === undefined || pages === undefined) lines.push('The CLI did not report complete pagination. The total may be unknown.');
     else if (!data.length) lines.push('No matching payments.');
     for (const payment of data) lines.push(...paymentLines(payment, target));
+    dashboard = dashboardPaymentGuidance({ environment: plan.environment, accountId: plan.accountId });
   } else {
     if (field(results, 'response_type') !== 'object' || !isPayment(data)) return unexpected;
     lines.push(...paymentLines(data, target));
+    const paymentId = text(field(data, 'id')) ?? target.id;
+    dashboard = dashboardPaymentGuidance({ environment: plan.environment, kind: target.kind, id: paymentId, accountId: plan.accountId });
   }
-  return { code: 0, lines };
+  lines.push('', `Dashboard: ${dashboard.line}`);
+  return isAllowedDashboardUrl(dashboard.url) ? { code: 0, lines, dashboardUrl: dashboard.url } : { code: 0, lines };
 }
 
 // The CLI reports an API failure as `<method> <path> returned HTTP <status>: <body>`. The path and body can hold other numbers.
-function failure(environment: EnvironmentName, status: number | null, diagnostic: string) {
+function failure(plan: InvestigationPlan, status: number | null, diagnostic: string) {
+  const { environment, accountId } = plan;
   const { label } = environments[environment];
   const http = /\breturned HTTP (\d{3})\b/.exec(diagnostic)?.[1];
-  if (http === '401') return `${label} returned 401. Check your credentials. ${checkAuth(environment)}`;
-  if (http === '403') return `${label} returned 403. Check account permissions. ${checkAuth(environment)}`;
-  if (http === '404') return `${label} returned 404. Check the payment ID, acting account, and environment.`;
+  if (http === '401') return `${label} returned 401. Check your credentials. ${checkAuth(plan)}`;
+  if (http === '403') return `${label} returned 403. Check account permissions. ${checkAuth(plan)}`;
+  if (http === '404') {
+    const payments = dashboardPaymentGuidance({ environment, accountId });
+    const account = safeDashboardResourceId(accountId);
+    const recovery = accountId && !account
+      ? 'Retry with a valid embedded account ID for `--account`'
+      : `List recent payments with \`${recoveryEnvironment(plan)} straddle payments --data-source live${account ? ` --account ${account}` : ''}\``;
+    return `${label} returned 404. Check the payment ID, acting account, and environment. ${recovery}, or view in Dashboard: ${payments.line}`;
+  }
   if (http === '429' || http?.startsWith('5')) return `${label} returned ${http}. Wait before trying again.`;
-  if (status === 4 || /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(diagnostic)) return `Set ${label} credentials with \`straddle auth set-token --stdin\`.`;
+  if (status === 4 || /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(diagnostic)) {
+    return `Pipe your ${label} key to \`straddle auth set-token --stdin\`, or get a key in Dashboard: ${dashboardApiKeysGuidance(environment, accountId)}`;
+  }
   if (/ETIMEDOUT|timed? out|timeout|deadline exceeded/i.test(diagnostic)) return `The ${label} read timed out. Check your network connection.`;
   if (/unreachable|connection refused|no such host|dial tcp|ENOTFOUND|ECONN/i.test(diagnostic)) return `Cannot reach ${label}. Check your network connection and STRADDLE_BASE_URL.`;
   if (/ENOENT|EACCES/.test(diagnostic)) return missingCli;
-  return `The bundled Straddle CLI could not read the payment. ${checkAuth(environment)}`;
+  return `The bundled Straddle CLI could not read the payment. ${checkAuth(plan)}`;
 }
 
 function retryNotice(stderr: string) {
@@ -304,7 +333,7 @@ function retryNotice(stderr: string) {
 
 export async function runInvestigation({ env, show, cli, positionals = [], values = {} }: {
   env: NodeJS.ProcessEnv; show?: Show; cli?: ReturnType<typeof bundledCliBinary>; positionals?: string[]; values?: Values;
-}) {
+}): Promise<InvestigationResult> {
   try {
     const requested = targetFor(positionals, values);
     if (values.account !== undefined) account(values.account);
@@ -316,7 +345,12 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
       const environment = preset ?? 'sandbox';
       const { label, origin } = environments[environment];
       const command = requested?.kind === 'charge' ? 'straddle charges get <id>' : requested?.kind === 'payout' ? 'straddle payouts get <id>' : 'straddle payments';
-      throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>.`);
+      const dashboard = dashboardPaymentGuidance({
+        environment,
+        ...(requested?.kind === 'charge' || requested?.kind === 'payout' ? { kind: requested.kind, id: requested.id } : {}),
+        accountId: values.account,
+      });
+      throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>. Or view in Dashboard: ${dashboard.line}`);
     }
     const cancelled = { code: 0, lines: [] };
     const environment = preset ?? await pickEnvironment(show);
@@ -341,10 +375,11 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
     });
     // A process that never started has no output streams.
     const stderr = result.stderr ?? '';
-    const outcome = result.status !== 0 || result.error
-      ? { code: 1, lines: [failure(environment, result.status, `${field(result.error, 'code')}\n${stderr}\n${result.stdout}`)] }
+    const outcome: InvestigationResult = result.status !== 0 || result.error
+      ? { code: 1, lines: [failure(plan, result.status, `${field(result.error, 'code')}\n${stderr}\n${result.stdout}`)] }
       : formatResult(plan, result.stdout, stderr);
-    return { code: outcome.code, lines: [...retryNotice(stderr), ...outcome.lines] };
+    const lines = [...retryNotice(stderr), ...outcome.lines];
+    return outcome.dashboardUrl ? { code: outcome.code, lines, dashboardUrl: outcome.dashboardUrl } : { code: outcome.code, lines };
   } catch (error) {
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;

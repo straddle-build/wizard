@@ -1,20 +1,25 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
+import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
+import { bundledCli } from '../src/straddle-cli.ts';
 import { cells } from '../src/tui.ts';
+import { Prompter } from '../src/ui.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
-import { Numbered, type Action, type Page } from '../src/workspace-screen.ts';
+import { Numbered, type Action, type Page, type View } from '../src/workspace-screen.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
+
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
   draft.highlights.notificationPath = 1;
@@ -781,4 +786,174 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   input.write(Buffer.from('2'));
   input.write(Buffer.from('\r'));
   assert.equal(await choice, false);
+});
+
+test('connectSandbox orders saved Straddle CLI login before Enter a Sandbox key and never auto-opens a browser', async () => {
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const home = tempDir('cli-first-order');
+  const config = join(home, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], { env: {}, input: 'sk_test_saved_fixture' }).status, 0);
+  const repo = nextRepo();
+  const opened: string[] = [];
+  let seen!: View;
+  const result = await connectSandbox(async page => {
+    seen = page;
+    const savedIndex = page.items!.findIndex(item => item.label === 'Use saved Straddle CLI login');
+    return { kind: 'choose', index: savedIndex };
+  }, repo, { HOME: home, USERPROFILE: home }, { setup: true, plan: true }, { openUrl: url => { opened.push(url); } });
+
+  const labels = seen.items!.map(item => item.label);
+  assert.deepEqual(labels, [
+    'Sign in with Straddle (opens browser)',
+    'Use saved Straddle CLI login',
+    'Enter a Sandbox key',
+    'Open Dashboard API keys',
+    'Run Setup without a key',
+    'Plan without credentials',
+  ]);
+  assert.equal(seen.keyIndex, 2);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(result, { session: { kind: 'saved' } });
+});
+
+test('connectSandbox opens Dashboard API keys only on explicit choice and returns to key entry or menu without restarting', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  const repo = nextRepo();
+  const env = { HOME: tempDir('sandbox-open-keys') };
+  const opened: string[] = [];
+  const titles: string[] = [];
+  let openVisits = 0;
+  const result = await connectSandbox(async page => {
+    titles.push(page.title);
+    if (page.keyIndex !== undefined) {
+      const openIndex = page.items!.findIndex(item => item.label === 'Open Dashboard API keys');
+      assert.ok(openIndex > page.keyIndex);
+      return { kind: 'choose', index: openIndex };
+    }
+    if (page.title === 'Dashboard API keys') {
+      openVisits++;
+      const body = page.lines!.join('\n');
+      assert.ok(body.includes(DASHBOARD_API_KEYS_URL));
+      assert.match(body, /Sandbox/);
+      assert.match(body, /account/i);
+      assert.doesNotMatch(body, /Production/i);
+      return { kind: 'choose', index: openVisits === 1 ? 1 : 0 };
+    }
+    if (page.kind === 'secret') {
+      const body = page.lines!.join('\n');
+      assert.ok(body.includes(DASHBOARD_API_KEYS_URL));
+      assert.match(body, /Sandbox/);
+      assert.match(body, /account/i);
+      return { kind: 'input', value: 'fixture-key' };
+    }
+    if (page.title === 'Check Sandbox access?') return { kind: 'choose', index: 0 };
+    if (page.kind === 'busy') return new Promise<never>(() => { });
+    assert.equal(page.title, 'Sandbox verified · Embed');
+    return { kind: 'choose', index: 0 };
+  }, repo, env, { setup: true, plan: true }, { openUrl: url => { opened.push(url); } });
+
+  assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL, DASHBOARD_API_KEYS_URL]);
+  assert.deepEqual(titles, [
+    'Set up Sandbox first',
+    'Dashboard API keys',
+    'Set up Sandbox first',
+    'Dashboard API keys',
+    'Sandbox API key',
+    'Check Sandbox access?',
+    'Checking Sandbox access…',
+    'Sandbox verified · Embed',
+  ]);
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(result?.session.access, 'Embed');
+});
+
+test('verify failure recovery offers opt-in Dashboard API keys and returns directly to key entry without starting over', async t => {
+  let attempt = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    attempt++;
+    if (attempt === 1) return Response.json({ error: 'unauthorized' }, { status: 401 });
+    return Response.json({ data: [] }, { status: 200 });
+  });
+  const repo = nextRepo();
+  const env = { HOME: tempDir('sandbox-verify-recover') };
+  const opened: string[] = [];
+  const titles: string[] = [];
+  const result = await connectSandbox(async page => {
+    titles.push(page.title);
+    if (page.keyIndex !== undefined) return { kind: 'input', value: 'bad-key' };
+    if (page.title === 'Check Sandbox access?') return { kind: 'choose', index: 0 };
+    if (page.kind === 'busy') return new Promise<never>(() => { });
+    if (page.title === 'Sandbox · Not verified') {
+      assert.deepEqual(opened, []);
+      assert.ok(page.lines!.join('\n').includes(DASHBOARD_API_KEYS_URL));
+      const openIndex = page.items!.findIndex(item => item.label === 'Open Dashboard API keys');
+      assert.ok(openIndex >= 0);
+      return { kind: 'choose', index: openIndex };
+    }
+    if (page.title === 'Dashboard API keys') {
+      assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
+      return { kind: 'choose', index: 0 };
+    }
+    if (page.kind === 'secret') return { kind: 'input', value: 'good-key' };
+    assert.equal(page.title, 'Sandbox verified · Embed');
+    return { kind: 'choose', index: 0 };
+  }, repo, env, { setup: true, plan: true }, { openUrl: url => { opened.push(url); } });
+
+  assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
+  assert.deepEqual(titles, [
+    'Set up Sandbox first',
+    'Check Sandbox access?',
+    'Checking Sandbox access…',
+    'Sandbox · Not verified',
+    'Dashboard API keys',
+    'Sandbox API key',
+    'Check Sandbox access?',
+    'Checking Sandbox access…',
+    'Sandbox verified · Embed',
+  ]);
+  assert.equal(result?.session.access, 'Embed');
+});
+
+test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain numbered mode', { timeout: 10000 }, async t => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  let out = '';
+  output.on('data', chunk => { out += String(chunk); });
+  const prompter = new Prompter(input, output, true);
+  const opened: string[] = [];
+  const waitFor = async (text: string) => {
+    while (!out.includes(text)) await sleep(10, undefined, { signal: t.signal });
+  };
+  const typeLine = (value: string) => {
+    if (value) input.write(value);
+    input.write('\r');
+  };
+  const pending = prompter.connectSandbox(
+    nextRepo(),
+    { HOME: tempDir('plain-connect-sandbox') },
+    { setup: true, plan: true },
+    { openUrl: url => { opened.push(url); } },
+  );
+  await waitFor('0 Back:');
+  assert.ok(out.includes('1) Sign in with Straddle (opens browser)'));
+  assert.ok(out.includes('3) Open Dashboard API keys'));
+  assert.ok(out.includes('5) Plan without credentials'));
+  assert.deepEqual(opened, []);
+  out = '';
+  typeLine('3');
+  await waitFor('0 Back:');
+  assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
+  assert.ok(out.includes(`Opened ${DASHBOARD_API_KEYS_URL}.`));
+  assert.match(out, /Select Sandbox and the matching account in the Dashboard\./);
+  out = '';
+  typeLine('1');
+  await waitFor('Key (hidden)');
+  out = '';
+  typeLine('fixture-plain-key');
+  await waitFor('0 Back:');
+  assert.ok(out.includes('Check Sandbox access?'));
+  typeLine('2');
+  const connection = await pending;
+  assert.deepEqual(connection, { session: { kind: 'setup' } });
 });

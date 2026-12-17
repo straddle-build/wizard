@@ -762,6 +762,52 @@ test('promptIfIdle fires only when Home is idle on an empty question field and n
   assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
 });
 
+test('a roomy Sandbox screen shows the unverified warning beside the selected saved login', rich, async t => {
+  const { screen, resize } = await terminal(t, {
+    kind: 'menu', title: 'Set up Sandbox first', index: 1, keyIndex: 2,
+    lines: ['Setup checks your project, CLI and key before Plan.'],
+    items: [
+      { label: 'Sign in with Straddle (opens browser)', hint: 'Connect Sandbox through your browser and save for the Straddle CLI.' },
+      { label: 'Use saved Straddle CLI login', hint: 'Not verified. Your agent must confirm Sandbox credentials before requests.' },
+      { label: 'Enter a Sandbox key', hint: 'Confirm before sending your key to sandbox.straddle.com or saving it.' },
+      { label: 'Open Dashboard API keys', hint: 'Select Sandbox and the matching account in the Dashboard.' },
+      { label: 'Run Setup without a key', hint: 'Setup reports what you need to fix.' },
+      { label: 'Plan without credentials', hint: 'Code changes and Sandbox writes wait.' },
+    ],
+  });
+  resize(100, 30);
+  assert.match(screen(), /Sign in with Straddle \(opens browser\)\s+Connect Sandbox through your browser and save for the Straddle CLI\./);
+  assert.match(screen(), /> Use saved Straddle CLI login\s+Not verified\. Your agent must confirm Sandbox credentials before requests\.\s+Sandbox API key/);
+  assert.match(screen(), /Confirm before sending your key[\s\S]*Open Dashboard API keys[\s\S]*Code changes and Sandbox writes wait\./);
+});
+
+test('Sandbox connection links Get a key directly to /api-keys and renders multiple items before keyIndex without crashing on missing hints', rich, async t => {
+  const { input, actions, screen, resize, written } = await terminal(t, {
+    kind: 'menu',
+    title: 'Connect to Sandbox',
+    keyIndex: 2,
+    lines: ['Use a saved CLI login or verify and save a Sandbox key before sending requests.'],
+    items: [
+      { label: 'Check the key from this shell' },
+      { label: 'Use saved Straddle CLI login', hint: 'Not verified.' },
+      { label: 'Enter a Sandbox key', hint: 'Confirm before sending your key.' },
+      { label: 'Plan without credentials' },
+      { label: 'Open Dashboard API keys', hint: 'https://dashboard.straddle.com/api-keys · Select Sandbox and the matching account in the Dashboard.' },
+    ],
+  });
+  for (const [columns, rows] of [[40, 12], [100, 30]] as const) {
+    resize(columns, rows);
+    assert.match(screen(), /Check the key from this shell/);
+    assert.match(screen(), /Use saved Straddle CLI login/);
+    assert.match(screen(), /Get a key ↗/);
+    assert.match(screen(), /Open Dashboard API keys/);
+  }
+  assert.match(written(), /\x1b\]8;;https:\/\/dashboard\.straddle\.com\/api-keys\x1b\\/);
+  assert.doesNotMatch(written(), /\x1b\]8;;https:\/\/dashboard\.straddle\.com\x1b\\/);
+  input.write('\x1b[B\r');
+  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
+});
+
 test('Home and non-Home headers show explicit SANDBOX and PRODUCTION text labels across sizes and NO_COLOR, and bare e types into the Home question field', rich, async t => {
   const home = {
     draft: '',

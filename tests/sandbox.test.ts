@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { planChoice } from '../src/plan-decisions.ts';
 import {
@@ -9,7 +10,7 @@ import {
   workspaceAccess, workspaceIntegrationType, writeSandboxEnv,
 } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
-import { DASHBOARD_API_KEYS_URL, connectSandbox, connectionLabel } from '../src/workspace-sandbox.ts';
+import { connectSandbox, connectionLabel } from '../src/workspace-sandbox.ts';
 import { nextRepo, tempDir } from './helpers.ts';
 
 for (const [responses, expected] of [
@@ -101,6 +102,23 @@ test('the saved-login check reads the home directory the Straddle CLI resolves o
   assert.equal(cliStore(repo, { HOME: empty, USERPROFILE: signedIn }, 'linux').present, false);
 });
 
+test('verifySandbox errors link directly to Dashboard API keys with Sandbox and account selection', async t => {
+  const invalid = await verifySandbox('sk_live_not_a_real_key', new AbortController().signal);
+  assert.ok('reason' in invalid);
+  assert.ok(invalid.reason.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(invalid.reason, /Sandbox/);
+  assert.match(invalid.reason, /account/i);
+  assert.doesNotMatch(invalid.reason, /Production/i);
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'unauthorized' }, { status: 401 }));
+  const rejected = await verifySandbox('test-only', new AbortController().signal);
+  assert.ok('reason' in rejected);
+  assert.ok(rejected.reason.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(rejected.reason, /Sandbox/);
+  assert.match(rejected.reason, /account/i);
+  assert.doesNotMatch(rejected.reason, /Production/i);
+});
+
 test('parseCliWorkspace allowlists non-secret fields and maps workspace types to access and integration type', () => {
   const saas = parseCliWorkspace({
     business_name: '  Acme\tPayments\nInc ',
@@ -170,6 +188,13 @@ test('connectSandbox offers browser login, Dashboard API keys and a route back a
   const connection = await connectSandbox(async (page) => {
     titles.push(page.title);
     if (page.kind === 'info') return { kind: 'choose', index: 0 };
+    if (page.title === 'Dashboard API keys') {
+      assert.equal(page.kind, 'menu');
+      assert.deepEqual(page.items?.map(item => item.label), ['Enter a Sandbox key', 'Back to Sandbox menu']);
+      assert.ok(page.lines?.includes(`Open ${DASHBOARD_API_KEYS_URL} in your browser.`));
+      assert.match(page.lines!.join('\n'), /Select Sandbox and the matching account/);
+      return { kind: 'choose', index: 1 };
+    }
     if (step === 0) {
       step++;
       const labels = (page.items ?? []).map((item) => item.label);
@@ -185,11 +210,11 @@ test('connectSandbox offers browser login, Dashboard API keys and a route back a
     }
     const labels = (page.items ?? []).map((item) => item.label);
     return { kind: 'choose', index: labels.indexOf('Plan without credentials') };
-  }, repo, { HOME: home, CI: '1' }, { setup: false, plan: true }, { openUrl: (url) => opened.push(url) });
+  }, repo, { HOME: home, CI: '1' }, { setup: false, plan: true }, { openUrl: url => { opened.push(url); return false; } });
 
   assert.deepEqual(opened, [DASHBOARD_API_KEYS_URL]);
   assert.equal(new URL(opened[0]!).pathname, '/api-keys');
-  assert.ok(titles.includes('Opened Straddle Dashboard'), titles.join(', '));
+  assert.ok(titles.includes('Dashboard API keys'), titles.join(', '));
   assert.ok(titles.some(title => title === 'Browser sign-in needs a newer Straddle CLI' || title === 'Sign-in did not complete'), titles.join(', '));
   assert.deepEqual(connection, { session: { kind: 'plan' } });
 });

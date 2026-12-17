@@ -8,6 +8,7 @@ import {
   hasRequiredAskFlags, HEADLESS_ASK_CLIENTS, LOGIN_ARGS, LOGIN_COMMAND,
   type AskClientName, type ClientName,
 } from './clients.ts';
+import { dashboardPaymentGuidance } from './dashboard.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
@@ -208,10 +209,11 @@ export function loadAskInstructions(pluginDir: string, question: string, passage
 
 type Passage = { source: string; body: string; hasList: boolean };
 
+const accountCheckDashboard = dashboardPaymentGuidance({ environment: 'selected' });
 const handoffs = {
   'unverified-sdk': 'I couldn’t verify that SDK release’s method signature and response shape. Check api.md or the type definitions in the installed package before using it.',
   'conflicting-sources': 'The sources disagree. Don’t rely on the disputed behavior.',
-  'account-check': 'I haven’t read your account. Check the payment details in the Straddle Dashboard.',
+  'account-check': `I haven’t read your account. Run \`straddle-wizard investigate\` (or \`straddle payments --data-source live\`) for a masked live read, or open the charge or payout in the Straddle Dashboard: ${accountCheckDashboard.line}`,
   'project-check': 'I haven’t opened or changed your project. Use straddle-plan in your coding agent to review the change.',
   'add-webhooks': 'I haven’t opened or changed your project. Run straddle-wizard add webhooks to prepare a plan for review.',
 } as const;

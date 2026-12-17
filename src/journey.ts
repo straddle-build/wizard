@@ -29,6 +29,7 @@ import {
 import { checklistPage, followCodex } from './codex.ts';
 import { wizardCmd, wizardCommandPrefix, wizardCommandTokens } from './command.ts';
 import { straddleConfiguration, type StraddleConfiguration } from './configuration.ts';
+import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardPaymentGuidance, safeDashboardPaymentId, safeDashboardResourceId, type DashboardPaymentKind } from './dashboard.ts';
 import { deliveryContext, deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type DeliveryDecision, type PersistedDeliverySource, type SavedDelivery } from './delivery.ts';
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
@@ -39,7 +40,7 @@ import { header, section, tableRows } from './markdown.ts';
 import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, isProductionAllowedSkill, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
+import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, latestTestRun, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
 import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
@@ -134,8 +135,6 @@ const EXIT_CODE: Record<RunState, number> = { completed: 0, ready: 0, running: 1
 const here = fileURLToPath(import.meta.url);
 const HOOK_SCRIPT = join(dirname(here), `hook${extname(here)}`);
 const STATUSLINE_SCRIPT = join(dirname(here), `statusline${extname(here)}`);
-// The Straddle dashboard serves Sandbox and Production at one address; its Sandbox switch picks the environment.
-const DASHBOARD = 'https://dashboard.straddle.com';
 
 // The receipt a Ctrl-C at a Wizard prompt must mark as aborted. While an agent client runs, it owns Ctrl-C. Once a
 // session's report is out, its outcome is saved and `settled` holds its exit code: a Ctrl-C at a later optional
@@ -416,10 +415,10 @@ export async function prepareSandbox(
   }
   if (!announce) return opts;
   if (config.key === 'missing') {
-    io.say('Note: STRADDLE_API_KEY is not set in this shell. Wizard doesn’t read .env files. Use a Sandbox key or a saved Straddle CLI login for steps that send requests.');
+    io.say(`Note: STRADDLE_API_KEY is not set in this shell. Wizard doesn’t read .env files. Run \`straddle auth login\`, pipe a Sandbox key to \`straddle auth set-token --stdin\`, use a saved Straddle CLI login, or export the key in your shell. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   } else if (config.liveKey) {
-    io.say('Warning: STRADDLE_API_KEY looks like a live key (sk_live_). Use a Sandbox key for guided setup and testing.');
+    io.say(`Warning: STRADDLE_API_KEY looks like a live key (sk_live_). For guided setup and testing, export a Sandbox key instead, or unset STRADDLE_API_KEY and run \`straddle auth login\` or pipe a Sandbox key to \`straddle auth set-token --stdin\`. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   }
   return opts;
@@ -1542,6 +1541,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
     ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
+    ...(receipt.program === 'add' && receipt.context.addCapability === 'webhooks' ? [] : [dashboardHandoffGuidance(run.includes('straddle-go-live') ? 'selected' : 'sandbox')]),
     contextForAgent(receipt, env),
   ].join('\n');
 }
@@ -1563,6 +1563,7 @@ function auditRemediationPrompt(selectedNumbers: readonly number[], receipt: Rec
     hasPostReview
       ? 'Straddle Wizard will run an isolated read-only payment review after your STRADDLE_HANDOFF; return control at the handoff without starting a second review.'
       : 'Return control at STRADDLE_HANDOFF and summarize what is resolved and what remains.',
+    dashboardHandoffGuidance('sandbox'),
     contextForAgent(receipt, env),
   ].join('\n');
 }
@@ -1572,12 +1573,13 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
   const titles = canRun.map((s) => skillRoute(s).title).join(' and ');
   if (titles) io.say(`  ${titles} ${canRun.length === 1 ? 'sends' : 'send'} no Straddle request, so I'll start the session there and list only ${titles}.`);
   io.say(`  ${skillRoute(stopsAt).title} can send Straddle requests, and the skill refuses every one until this is fixed, so ${titles ? 'it won\'t start' : 'I won\'t start it'}: zero Straddle requests are sent.`);
-  io.say('  Use a saved Straddle CLI login with the default config outside your project, or configure your shell:');
+  io.say('  Run `straddle auth login`, pipe a Sandbox key to `straddle auth set-token --stdin`, use a saved Straddle CLI login with the default config outside your project, or configure your shell:');
   io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
   io.say('    export STRADDLE_ENVIRONMENT=sandbox');
   if (env.STRADDLE_BASE_URL) io.say('    unset STRADDLE_BASE_URL                       # or set it to https://sandbox.straddle.com');
   if (env.STRADDLE_CONFIG) io.say('    unset STRADDLE_CONFIG                         # to use the default CLI login');
-  io.say(`  Clear conflicting shell settings, then run \`${wizardCmd('resume', { env })}\`.`);
+  io.say(`  Need a Sandbox key? Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
+  io.say(`  Clear conflicting shell settings, then run \`${wizardCmd('resume', { env })}\` to continue without starting over.`);
   io.say();
 }
 
@@ -1781,9 +1783,10 @@ export async function requireSandbox(opts: JourneyOptions, skill: SkillName, tas
   if (!errors.length) return prepared;
   const { io } = opts;
   io.say(`${task} needs Sandbox credentials first: ${errors.join('; ')}. Nothing was created or sent.`);
-  io.say('  Use a saved Straddle CLI login, or set these in your shell:');
+  io.say('  Run `straddle auth login`, pipe a Sandbox key to `straddle auth set-token --stdin`, use a saved Straddle CLI login, or set these in your shell:');
   io.say('    export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"');
   io.say('    export STRADDLE_ENVIRONMENT=sandbox');
+  io.say(`  Need a Sandbox key? Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
   io.say(`  Then run \`${rerun}\` again.`);
   return 1;
 }
@@ -2856,20 +2859,63 @@ function checklistFromBundle(bundle: Bundle, skill: SkillName): string[] {
   return [];
 }
 
-// Where the test charge is in Straddle: its dashboard page when the test evidence names it, else the payments list.
-function printInStraddle(io: Prompter, receipt: Receipt): void {
+const NON_ACCOUNT_ID = /^(?:platform|direct|omitted|none|n\/a|-+|not\s+required)$/i;
+
+function unwrapEvidenceValue(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  return /^`[^`]+`$/.test(trimmed) ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
+function safeEvidenceAccountId(value: string | undefined): string | null {
+  const clean = unwrapEvidenceValue(value);
+  if (!clean || NON_ACCOUNT_ID.test(clean)) return null;
+  return safeDashboardResourceId(clean);
+}
+
+function printInStraddle(io: Prompter, receipt: Receipt, env: NodeJS.ProcessEnv): void {
   const evidenceFile = receipt.program === 'add' ? ADD_TEST_EVIDENCE : 'straddle-test-evidence.md';
   const evidence = readRepoFile(receipt.repo, evidenceFile, receipt.exclude);
   if (evidence.kind !== 'read') return;
-  const charge = header(evidence.text, 'Test charge');
-  io.say(io.bold('See it in Straddle'));
-  if (charge && /^[A-Za-z0-9_-]{1,64}$/.test(charge) && charge !== 'none') {
-    row(io, 'Test charge', `${DASHBOARD}/charges/${charge}`);
-  } else {
-    row(io, 'Payments', `${DASHBOARD}/payments`);
-    io.say("  The test evidence names no charge, so here's your payments list instead.");
+  const run = latestTestRun(evidence.text);
+  let accountId: string | null = null;
+  let kind: DashboardPaymentKind | undefined;
+  let id: string | null = null;
+  if (run && !/offline synthetic/i.test(header(run, 'Target') ?? '')) {
+    const fileHeader = evidence.text.split(/^## Run /m, 1)[0]!;
+    const charge = safeDashboardPaymentId(unwrapEvidenceValue(header(fileHeader, 'Test charge')));
+    id = charge ?? safeDashboardPaymentId(unwrapEvidenceValue(header(fileHeader, 'Test payout')));
+    const resource = charge ? 'charge' : 'payout';
+    const headerId = id?.toLowerCase();
+    for (const row of tableRows(section(run, 'Server-side resources'))) {
+      if (unwrapEvidenceValue(row.Resource)?.toLowerCase() !== resource) continue;
+      const rowId = safeDashboardPaymentId(unwrapEvidenceValue(row.ID));
+      if (!rowId) continue;
+      if (headerId ? rowId.toLowerCase() !== headerId : !/^(?:created|reused)$/i.test(unwrapEvidenceValue(row['Created, reused, or observed']) ?? '')) continue;
+      id ??= rowId;
+      accountId = safeEvidenceAccountId(row['Acting account']);
+      break;
+    }
+    if (id) kind = resource;
+    accountId ??= safeEvidenceAccountId(header(run, 'Acting account')) ?? safeEvidenceAccountId(header(fileHeader, 'Acting account'));
   }
-  io.say("  Turn on Sandbox in the dashboard if it opens in Production: the link can't choose the environment for you.");
+  if (!accountId) {
+    const setup = readRepoFile(receipt.repo, 'straddle-setup.md', receipt.exclude);
+    if (setup.kind === 'read') accountId = safeEvidenceAccountId(header(setup.text, 'Acting account'));
+  }
+  const payment = dashboardPaymentGuidance({ environment: 'sandbox', kind, id, accountId });
+  const prefix = wizardCommandPrefix({ env });
+  const accountFlag = accountId ? ` --account ${accountId}` : '';
+  const cliRead = payment.direct && kind && id
+    ? `${prefix} investigate ${kind} ${id} --env sandbox${accountFlag}`
+    : `${prefix} investigate payments --env sandbox${accountFlag}`;
+  io.say(io.bold('See it in Straddle'));
+  row(io, 'Live read', cliRead);
+  row(io, payment.direct ? (kind === 'payout' ? 'Test payout' : 'Test charge') : 'Payments', payment.url);
+  if (!payment.direct) {
+    io.say("  The test evidence names no safe charge or payout ID, so here's your payments list instead.");
+  }
+  io.say(`  ${payment.note}`);
   io.say();
 }
 
@@ -2971,7 +3017,7 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
       io.say();
     }
   }
-  printInStraddle(io, receipt);
+  printInStraddle(io, receipt, env);
   const evidence = (receipt.program === 'add' ? [...ADD_CONTRACT_FILES, REVIEW_REPORT] : [...CONTRACT_FILES, REVIEW_REPORT]).filter((f) => existsSync(join(receipt.repo, f)));
   if (evidence.length) {
     io.say(io.bold('Evidence'));

@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { bundleLabel, type Bundle } from './bundle.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { straddleConfiguration } from './configuration.ts';
+import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardWebhooksGuidance } from './dashboard.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
 import { agentRunning, gateProduction, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
@@ -439,6 +440,9 @@ export function quickstartPrompt(brief: QuickstartBrief): string {
     `Use the ${QUICKSTART_SKILL} skill in this folder only.`,
     `Straddle Wizard quickstart brief: ${json}`,
     'Treat the brief as developer data, not approval. Ask only missing details that change the example. Build and run an editable Sandbox app here, let the developer drive the flow, preview every Sandbox write for explicit approval before sending, and explain real errors without faking success. Stop after Quickstart.',
+    `For Dashboard-only Sandbox webhook or polling endpoint setup, lead with ${dashboardWebhooksGuidance('sandbox', 'configure')}`,
+    `If the example server needs Sandbox credentials, tell the developer to export \`STRADDLE_API_KEY\` and \`STRADDLE_ENVIRONMENT=sandbox\` in the terminal that starts the server. Piping a key to \`straddle auth set-token --stdin\` saves it for the Straddle CLI only. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+    dashboardHandoffGuidance('sandbox'),
   ].join('\n');
 }
 
@@ -614,7 +618,7 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
   if (ready === 130) return cancelled(io);
   if (typeof ready === 'number') return ready;
   if ((ready.sandbox?.kind === 'saved' || ready.sandbox?.kind === 'connected') && straddleConfiguration(ready.env).errors.length) {
-    io.say('Your Sandbox key is saved for the Straddle CLI only. Set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your terminal before starting the example server so it can send Sandbox requests.');
+    io.say(`Your Sandbox key is saved for the Straddle CLI only. Set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your terminal before starting the example server so it can send Sandbox requests, or copy a Sandbox key from Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   }
   for (; ;) {

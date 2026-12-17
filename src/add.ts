@@ -1,4 +1,5 @@
 import { wizardCmd } from './command.ts';
+import { dashboardHandoffGuidance, dashboardWebhooksGuidance } from './dashboard.ts';
 import type { StraddleUsage } from './discovery.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN } from './programs.ts';
 import { sanitize } from './tui.ts';
@@ -178,15 +179,20 @@ export function addPlanPrompt(
   const priorPlanNote = options.hasPriorPlan
     ? `Read \`${INTEGRATION_PLAN}\` for context if helpful, and never modify or overwrite \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`
     : `Never modify or overwrite any existing \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`;
-  return [
+  const webhookDashboardNote = capability === 'webhooks'
+    ? `For Dashboard-only webhook endpoint setup and \`whsec_\` signing secret retrieval, lead with ${dashboardWebhooksGuidance('sandbox', 'configure')} Offer Straddle CLI verification in place (\`straddle webhook fire\` and \`straddle events tail\`) where supported.`
+    : undefined;
+  const body = [
     `Additive capability mode (\`${wizardCmd('add', { env: options.env })} ${spec.slug}\`): add ${spec.label} (${spec.summary}) to the existing Straddle integration.`,
     `Inspect the existing Straddle client, auth, environment setup, error handling, and repo conventions instead of re-asking Day-0 setup questions (SDK, integration model, language, framework).`,
     `Consult straddle-best-practices references: ${spec.references.join(', ')}.`,
     ...(pollingNote ? [pollingNote] : []),
+    ...(webhookDashboardNote ? [webhookDashboardNote] : []),
     priorPlanNote,
     `Write ONLY \`${ADD_PLAN}\` with these lines under \`## Status\`: \`- Plan origin: additive\`, \`- Target capability: ${spec.slug}\`, \`- Plan state: Draft\`, \`- Approval: none\`. Scope \`## File changes\` and \`## Future Sandbox writes\` strictly to ${spec.label}.`,
     `Keep application source files read-only and send zero Straddle requests during this planning phase. Only after the developer reviews and explicitly approves \`${ADD_PLAN}\`, follow straddle-plan step 6 to record \`- Plan state: Approved\` and \`- Approval: <YYYY-MM-DD>, "<words>", recorded by straddle-plan, sha256 <64 hex>\` (computed on \`${ADD_PLAN}\` without its \`- Plan state:\` and \`- Approval:\` lines), then emit STRADDLE_HANDOFF for straddle-plan so Straddle Wizard can verify approval before starting Integrate and Test.`,
   ].join(' ');
+  return capability === 'webhooks' ? `${body}\n${dashboardHandoffGuidance('sandbox')}` : body;
 }
 
 export function addBuildPrompt(
@@ -194,9 +200,13 @@ export function addBuildPrompt(
   options: { hasPostReview?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): string {
   const spec = ADD_CAPABILITY_SPECS[capability];
-  return [
+  const webhookDashboardNote = capability === 'webhooks'
+    ? `For Dashboard-only webhook endpoint setup and \`whsec_\` signing secret retrieval, lead with ${dashboardWebhooksGuidance('sandbox', 'configure')} Offer Straddle CLI verification in place (\`straddle webhook fire\` and \`straddle events tail\`) where supported.`
+    : undefined;
+  const body = [
     `Additive build and Sandbox test mode (\`${wizardCmd('add', { env: options.env })} ${spec.slug}\`): implement and test ONLY ${spec.label} (${spec.summary}) from the approved additive plan \`${ADD_PLAN}\`.`,
     `Consult straddle-best-practices references: ${spec.references.join(', ')}.`,
+    ...(webhookDashboardNote ? [webhookDashboardNote] : []),
     `Verify approval against \`${ADD_PLAN}\` (not \`${INTEGRATION_PLAN}\`), reuse the existing Straddle client, auth, and repo conventions, and edit only files authorized in \`${ADD_PLAN}\`.`,
     `Write the additive integration report to \`${ADD_INTEGRATION_REPORT}\` and additive test evidence to \`${ADD_TEST_EVIDENCE}\`, each with \`Plan: ${ADD_PLAN}\` and \`Plan hash: <approved sha256 of ${ADD_PLAN}>\`. Never modify or overwrite \`${INTEGRATION_PLAN}\`, \`straddle-integration-report.md\`, \`straddle-test-evidence.md\`, or \`straddle-go-live-report.md\`.`,
     `Show a preview and get explicit developer approval before every Sandbox write, and scope Sandbox testing strictly to ${spec.label}.`,
@@ -204,4 +214,5 @@ export function addBuildPrompt(
       ? 'Straddle Wizard will run an isolated read-only payment review on the additive diff after straddle-test STRADDLE_HANDOFF; return control at the handoff without starting a second review.'
       : 'Return control at straddle-test STRADDLE_HANDOFF with a concise summary of the additive changes and Sandbox evidence.',
   ].join(' ');
+  return capability === 'webhooks' ? `${body}\n${dashboardHandoffGuidance('sandbox')}` : body;
 }

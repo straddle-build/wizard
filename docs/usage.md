@@ -27,7 +27,9 @@ Home shows the active agent and current session environment (`SANDBOX` or `PRODU
 
 Type a question and press Enter. With Claude Code or Codex resolved, Wizard sends the question straight to that agent with no extra prompt and displays the actual permissions for the agent that ran. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If your saved agent signed out or doesn't support Ask (such as Cursor), Wizard names why, keeps your question, and offers a supported choice or **Open in your agent** before sending anything. If no agent is ready, Wizard keeps your question, shows relevant documentation links, and shows read-only setup instructions only if you ask for them. Esc clears a draft before it exits Home.
 
-Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project, or search `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+Press Ctrl+K or choose **Find an action** to search locally. Search for `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+
+Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment and account to select and what to do in Webhooks. Wizard opens a browser only when you choose **Open in Dashboard**. When you return to Home, your draft is intact.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -113,13 +115,21 @@ If the Straddle CLI already has your Sandbox login, leave `STRADDLE_API_KEY` uns
 
 Wizard only uses the default CLI config at `~/.config/straddle/config.toml`, outside your project and without symlinks. Unset `STRADDLE_CONFIG` to use it. A shell key takes precedence. Wizard rejects live keys and conflicting environment or host settings instead of falling back to a saved login.
 
-### Use a shell key
+### Use a shell key or CLI login
 
-In Bash or Zsh, select sandbox and supply your sandbox key:
+Run `straddle auth login` to sign in through your browser, use a saved Straddle CLI login, or export a Sandbox key in your shell. To create or copy a key, open [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys) and select Sandbox and the matching account.
+
+In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
 ```sh
-export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
+read -rs STRADDLE_API_KEY && export STRADDLE_API_KEY
+```
+
+To save the exported key for the Straddle CLI, pipe it to the CLI. This replaces the saved key. After the command succeeds, run `unset STRADDLE_API_KEY` to use the saved login instead of the shell key.
+
+```sh
+printf '%s\n' "$STRADDLE_API_KEY" | straddle auth set-token --stdin
 ```
 
 In PowerShell, set the same values:
@@ -137,12 +147,16 @@ Wizard never prompts for a key with redirected input or output. With `--no-input
 
 ### Connect in the workspace
 
-After project review, Wizard offers Sandbox setup if you need credentials, including in `--plain` and numbered terminals. Choose **Enter a Sandbox key** and use the hidden field. In the full-screen workspace, type or paste directly in **Sandbox API key**. Never paste a key into agent chat.
+After project review, Wizard offers Sandbox setup if you need credentials, including in `--plain` and numbered terminals. Choose **Sign in with Straddle (opens browser)** to run `straddle auth login`, or **Use saved Straddle CLI login** if available. If your CLI doesn't support browser sign-in, return to the Sandbox menu and use a key instead.
 
-1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key. You can also check a Sandbox key from your shell.
-2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces CLI credentials for all projects that use the default config. Wizard doesn't put the entered key in your project or pass it to the agent. Configure your app separately.
+To check a key from your shell, choose **Check the key from this shell**. To use a new key, choose **Enter a Sandbox key** and use the hidden field. In the full-screen workspace, type or paste directly in **Sandbox API key**. Never paste a key into agent chat.
 
-You can also choose **Use saved Straddle CLI login** in the integration workspace. Press `S` in the draft to change the connection. Wizard fills in **Business model** from your saved workspace if you haven't chosen one. If the key and the model disagree, edit the model or change the connection.
+If you need a key, choose **Open Dashboard API keys** and select Sandbox and your account. Wizard opens [Dashboard API keys](https://dashboard.straddle.com/api-keys) only when you choose to. After you copy the key, choose **Enter a Sandbox key** or **Back to Sandbox menu** to continue.
+
+1. Choose **Verify access** to let Wizard read up to one account or customer from `sandbox.straddle.com`. This check doesn't save the key.
+2. To use the new key for implementation or testing, choose **Save for Straddle CLI** and confirm. In the integration draft, confirm with **Save key and draft**. This replaces the Sandbox key for all projects that use the default config. Production credentials stay as they are. Saving the key for the CLI doesn't put it in your project or pass it to the agent.
+
+Press `S` in the draft to change the connection. If you haven't chosen a **Business model**, Wizard fills it in from your saved workspace or verified Direct access. With Embed access and no saved workspace model, choose SaaS or Marketplace. If the key and the model disagree, edit the model or change the connection.
 
 Before a Sandbox session that includes Integrate or Test, Wizard can offer to write your saved credentials to `.env.local` or `.env`, depending on your project's loader. Choose **Skip** to leave the file alone. If you approve, Wizard runs `straddle auth write-env` on your machine. The CLI requires a Git-ignored file and won't overwrite conflicting values. If the write fails, correct the problem and resume to try again.
 
@@ -412,6 +426,26 @@ The preview names the environment, the account scope, the exact CLI command, and
 `investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
 
 The read needs an interactive terminal. Piped input and `--yes` exit with `2` without reading payments. Invalid input also exits with `2`, and a failed read exits with `1`.
+
+Each live read runs the Straddle CLI command first and prints a Dashboard link as an alternative: `https://dashboard.straddle.com/charges/<id>` or `https://dashboard.straddle.com/payouts/<id>` for a canonical UUID, or `https://dashboard.straddle.com/payments` otherwise.
+
+If authentication fails, Wizard suggests `straddle doctor --verify-auth` or piping a key to `straddle auth set-token --stdin` and links to [Dashboard API keys](https://dashboard.straddle.com/api-keys). For a `404`, it suggests `straddle payments --data-source live` with the selected environment and acting account, or the [Payments list](https://dashboard.straddle.com/payments).
+
+In Home, choose **Open in Dashboard** to open a browser. The default is **Back**. After you open the link, Wizard returns to the payment results.
+
+### Verified Dashboard links and browser handoffs
+
+Wizard and its agent handoffs offer supported Straddle CLI or authorized Straddle API MCP actions first, keeping Dashboard links as alternatives. For Dashboard-only tasks (creating or rotating API keys, configuring webhook or polling endpoints, copying `whsec_` signing secrets or polling tokens, and replaying deliveries), Wizard leads with the verified Dashboard link and the remaining steps on that page.
+
+| Task | Verified Dashboard page | Notes |
+| --- | --- | --- |
+| API keys | `https://dashboard.straddle.com/api-keys` | Direct page. If you already have a key, export it in your shell or pipe it to `straddle auth set-token --stdin`. |
+| Webhooks and polling endpoints | `https://dashboard.straddle.com/webhooks` | Verified parent page (Dashboard-only). Inside Webhooks, create or open the endpoint to set the URL/events, copy the `whsec_` signing secret or polling URL/token, or replay deliveries. |
+| Charge detail | `https://dashboard.straddle.com/charges/<id>` | Direct page only when `<id>` is a canonical UUID; otherwise falls back to `/payments`. |
+| Payout detail | `https://dashboard.straddle.com/payouts/<id>` | Direct page only when `<id>` is a canonical UUID; otherwise falls back to `/payments`. |
+| Payments list | `https://dashboard.straddle.com/payments` | Verified parent page. Filter or open the payment from the Payments list. |
+
+Dashboard URLs never select your environment or account, and never carry API keys, tokens, or personal data. Wizard states the matching environment (Sandbox or Production) and account to select, opens a browser only on explicit developer choice, and returns to the interrupted task or draft without starting over.
 
 ## Diagnose setup without an agent
 
