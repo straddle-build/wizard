@@ -159,6 +159,16 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
   assert.match(webhookPlan, /Status polling.*replace status polling loops with signed webhooks/);
   assert.match(webhookPlan, /never modify or overwrite `straddle-integration-plan\.md`/);
   assert.match(webhookPlan, /references\/webhooks\.md/);
+  assert.match(webhookPlan, /https:\/\/dashboard\.straddle\.com\/webhooks · Select Sandbox and the matching account in the Dashboard\. Inside Webhooks, create or open the endpoint/);
+  assert.match(webhookPlan, /`straddle webhook fire` and `straddle events tail`/);
+  assert.match(webhookPlan, /Dashboard handoffs:[\s\S]*Never link to the bare Dashboard homepage\.[\s\S]*Never open a browser automatically/);
+  assert.doesNotMatch(webhookPlan, /Production/i);
+
+  const webhookBuild = addBuildPrompt('webhooks', { hasPostReview: true });
+  assert.match(webhookBuild, /https:\/\/dashboard\.straddle\.com\/webhooks · Select Sandbox and the matching account in the Dashboard\. Inside Webhooks, create or open the endpoint/);
+  assert.match(webhookBuild, /`straddle webhook fire` and `straddle events tail`/);
+  assert.match(webhookBuild, /Dashboard handoffs:/);
+  assert.doesNotMatch(webhookBuild, /Production/i);
 
   const buildWithReview = addBuildPrompt('payouts', { hasPostReview: true });
   assert.match(buildWithReview, /`straddle-wizard add payouts`/);
@@ -171,6 +181,7 @@ test('addPlanPrompt and addBuildPrompt target additive contract files and preser
   const buildWithoutReview = addBuildPrompt('returns', { hasPostReview: false });
   assert.match(buildWithoutReview, /references\/returns-and-disputes\.md/);
   assert.doesNotMatch(buildWithoutReview, /isolated read-only payment review/);
+  assert.doesNotMatch(buildWithReview, /https:\/\/dashboard\.straddle\.com\/webhooks/);
 });
 
 test('add uses the wrapper in capability errors and both agent prompts', () => {

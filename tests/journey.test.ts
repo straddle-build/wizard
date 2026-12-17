@@ -312,8 +312,9 @@ test('default journey: one agent session walks the whole program, with a live ch
   assert.match(r.stdout, /✓ Plan\s+straddle-integration-plan\.md: Plan state: Approved\. The plan is unchanged\. · reported draft · 6 of \d+ step files opened/);
   assert.match(r.stdout, /✓ Test\s+straddle-test-evidence\.md: Status: complete, for the current approved plan · reported passed/);
   assert.match(r.stdout, /Changed files \(I compared them before and after each session\)\n\s+src\/straddle\.ts\n\s+straddle-go-live-report\.md\n\s+straddle-integration-plan\.md\n\s+straddle-integration-report\.md\n\s+straddle-setup\.md\n\s+straddle-test-evidence\.md\n/);
+  assert.match(r.stdout, new RegExp(`Live read\\s+straddle-wizard investigate charge ${CHARGE} --env sandbox`));
   assert.match(r.stdout, new RegExp(`Test charge\\s+https://dashboard\\.straddle\\.com/charges/${CHARGE}`));
-  assert.match(r.stdout, /Turn on Sandbox in the dashboard if it opens in Production/);
+  assert.match(r.stdout, /Select Sandbox and the matching account in the Dashboard\./);
   assert.match(r.stdout, /Verify before merging \(as your agent last printed it\)\n\s+- \[ \] Evidence names only scenarios that ran\./);
   assert.match(r.stdout, /That's the whole program/);
   assert.equal(existsSync(join(repo, 'src', 'early.ts')), false);
@@ -324,6 +325,7 @@ test('default journey: one agent session walks the whole program, with a live ch
   // N1: the program line begins a line of its own, after the skill invocation.
   assert.ok(launch!.at(-1)!.startsWith(`/straddle:straddle-setup\n${PROGRAM_LINE}\n`), launch!.at(-1));
   assert.ok(!launch!.at(-1)!.includes(REOPENED), 'a new session has no earlier approvals to disown');
+  assert.match(launch!.at(-1)!, /Dashboard handoffs:[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys[\s\S]*https:\/\/dashboard\.straddle\.com\/webhooks[\s\S]*Never open a browser automatically/);
   assert.ok(!launch!.some((a) => /--resume|--continue|dangerously|bypass|--permission-mode/.test(a)), `native approvals stay interactive: ${launch}`);
   // The Wizard never changes the developer's settings: its settings file adds only the status line and the progress
   // hooks, no permission, default mode or sandbox key, and the developer's own sources load.
@@ -1337,6 +1339,7 @@ test('Integrate stops with a configuration error when credentials are missing', 
   assert.match(readReceipt(repo).stateReason, /configuration error/);
   // Integrate is the only step here, so the help promises no step that could continue.
   assert.match(r.stdout, /saved Straddle CLI login/i);
+  assert.match(r.stdout, /straddle auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\./);
   assert.match(r.stdout, /Clear conflicting shell settings, then run `npx @straddlecom\/wizard@latest resume`/);
   assert.doesNotMatch(r.stdout, /can run now|never into the Wizard|only these shell variables|Enter a Sandbox key/);
 });
@@ -2338,7 +2341,8 @@ test('the report lists the Sandbox IDs the agent recorded apart from what the Wi
     "  I left out 4 rows that don't look like a Sandbox resource record.",
     'Checks',
   ].join('\n')), r.stdout);
-  assert.doesNotMatch(r.stdout, /tok\.secret\.value|sk_test_leaked|whsec_|sk_live_label_leak|4a5e/);
+  assert.doesNotMatch(r.stdout, /tok\.secret\.value|sk_test_leaked|whsec_leaked123|whsec_origin_leak|sk_live_label_leak|4a5e/);
+  assert.doesNotMatch(r.stdout.slice(r.stdout.indexOf('Server-side resources')), /whsec_/);
 });
 
 test("the report never calls a record a Sandbox ID when the latest run's target was offline synthetic, or when the record is from an older run", async () => {
@@ -2470,6 +2474,7 @@ test('right after Welcome, Wizard shows a non-blocking notice for missing shell 
   const betweenMissing = missing.stdout.slice(welcomeEnd, choicesStart);
   assert.match(betweenMissing, /STRADDLE_API_KEY is not set in this shell/);
   assert.match(betweenMissing, /\.env/);
+  assert.match(betweenMissing, /straddle auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\./);
 
   const liveSecret = 'sk_live_never_echo_this_token_42';
   const liveRepo = nextRepo();
@@ -2478,6 +2483,7 @@ test('right after Welcome, Wizard shows a non-blocking notice for missing shell 
   const betweenLive = live.stdout.slice(live.stdout.indexOf('Ready?'), live.stdout.indexOf('What do you want to build?'));
   assert.match(betweenLive, /sk_live_/);
   assert.match(betweenLive, /Sandbox key/);
+  assert.match(betweenLive, /straddle auth set-token --stdin[\s\S]*https:\/\/dashboard\.straddle\.com\/api-keys · Select Sandbox and the matching account in the Dashboard\./);
   assert.ok(!live.stdout.includes(liveSecret) && !live.stderr.includes(liveSecret), 'live key value must never be printed');
 });
 
@@ -4220,6 +4226,7 @@ test('wizard audit --fix runs opt-in remediation for selected finding numbers, o
   assert.match(fixLaunch!.at(-1)!, /open `steps\/06-recover\.md` directly/);
   assert.match(fixLaunch!.at(-1)!, /Developer-approved finding numbers to fix: #1\./);
   assert.match(fixLaunch!.at(-1)!, /--dry-run/);
+  assert.match(fixLaunch!.at(-1)!, /Dashboard handoffs:[\s\S]*https:\/\/dashboard\.straddle\.com\/webhooks[\s\S]*Never open a browser automatically/);
 
   // Session 3 ran isolated read-only payment review and saved straddle-payment-review.md with Plan hash: none.
   assert.deepEqual(reviewLaunch!.slice(0, 4), ['--restricted', '--strict-mcp-config', '--tools', 'Read,Glob,Grep,Skill']);
@@ -5632,6 +5639,64 @@ async function upgradeEdgeCases(t: TestContext) {
   });
 }
 
+test('See it in Straddle offers CLI live read first and links verified payout, acting account, or safe /payments fallback', async () => {
+  const payoutId = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a77';
+  const accountId = 'acc_embed_42';
+  const cases = [
+    {
+      name: 'Test payout header with acting account',
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\nTest payout: ${payoutId}\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: Straddle Sandbox\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | ${payoutId} | po-1 | ${accountId} | paid | SDK | no | created |\n`,
+      expected: [
+        new RegExp(`Live read\\s+straddle-wizard investigate payout ${payoutId} --env sandbox --account ${accountId}`),
+        new RegExp(`Test payout\\s+https://dashboard\\.straddle\\.com/payouts/${payoutId}`),
+        new RegExp(`Select Sandbox and account ${accountId} in the Dashboard\\.`),
+      ],
+      forbidden: [/Production/i, /\/charges\//],
+    },
+    {
+      name: 'created payout row in Server-side resources when Test charge is none',
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: Straddle Sandbox\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | \`${payoutId}\` | po-2 | platform | paid | SDK | no | reused |\n`,
+      expected: [
+        new RegExp(`Live read\\s+straddle-wizard investigate payout ${payoutId} --env sandbox`),
+        new RegExp(`Test payout\\s+https://dashboard\\.straddle\\.com/payouts/${payoutId}`),
+        /Select Sandbox and the matching account in the Dashboard\./,
+      ],
+      forbidden: [/account platform/i, /Production/i],
+    },
+    {
+      name: 'unsafe credential-like Test charge falls back to /payments without interpolation',
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: sk_test_secret_999\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: Straddle Sandbox\n`,
+      expected: [
+        /Live read\s+straddle-wizard investigate payments --env sandbox/,
+        /Payments\s+https:\/\/dashboard\.straddle\.com\/payments/,
+        /Select Sandbox and the matching account in the Dashboard\. Filter or open the payment from the Payments list\./,
+      ],
+      forbidden: [/sk_test_secret_999/, /\/charges\//, /Production/i],
+    },
+    {
+      name: 'offline synthetic run never treats synthetic payout IDs as live Sandbox records',
+      evidence: `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${PLAN_HASH}\nLatest run: r1\nTest charge: none\n\n## Run r1, 2026-12-17\n\n- Status: passed\n- Target: offline synthetic localhost http://127.0.0.1:4010\n\n### Server-side resources\n| Resource | ID | External ID | Acting account | Status | Executing tool | Replayed | Created, reused, or observed |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| payout | ${payoutId} | po-3 | ${accountId} | paid | SDK | no | created |\n`,
+      expected: [
+        /Live read\s+straddle-wizard investigate payments --env sandbox/,
+        /Payments\s+https:\/\/dashboard\.straddle\.com\/payments/,
+      ],
+      forbidden: [new RegExp(payoutId), /\/payouts\//],
+    },
+  ];
+  for (const item of cases) {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-setup.md': SETUP_FILE, 'straddle-test-evidence.md': item.evidence });
+    const r = await runWizard(['setup', '--client', 'cursor', '--mode', 'manual'], {
+      cwd: repo,
+      env: { ...CONFIGURED, ...fakeClients('✓ Logged in as dev@example.com').env },
+      input: [...CHOICES, '1'],
+    });
+    const sectionText = r.stdout.slice(r.stdout.indexOf('See it in Straddle'));
+    assert.ok(sectionText.startsWith('See it in Straddle'), `${item.name}: ${r.stdout}`);
+    for (const pattern of item.expected) assert.match(sectionText, pattern, `${item.name}: ${sectionText}`);
+    for (const pattern of item.forbidden) assert.doesNotMatch(sectionText, pattern, `${item.name}: ${sectionText}`);
+  }
+});
 });
 
 test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
