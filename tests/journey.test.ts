@@ -1183,7 +1183,7 @@ test('plain integration can defer Setup, and add stops after an approved Plan wi
   const integration = sandboxTerminal(nextRepo(), { HOME: tempDir('sandbox-integration') });
   const first = start('integration', integration.opts);
   await integration.answer('Choose [1]:', '1');
-  await integration.answer('0 Back:', '3');
+  await integration.answer('0 Back:', '4');
   for (const choice of CHOICES.slice(1)) await integration.answer('Choose', choice);
   await integration.answer('Choose [1]:', '2');
   assert.equal(await first, 0, integration.text());
@@ -1194,7 +1194,7 @@ test('plain integration can defer Setup, and add stops after an approved Plan wi
   const add = sandboxTerminal(repo, { HOME: tempDir('sandbox-add') });
   const done = start('add', { ...add.opts, addCapability: 'payouts' });
   await add.answer('Choose [1]:', '1');
-  await add.answer('0 Back:', '2');
+  await add.answer('0 Back:', '3');
   await add.answer('Choose [1]:', '1', () => writeFiles(repo, { 'straddle-add-plan.md': makeAddPlan('payouts', 'src/payouts.ts', true).text }));
   assert.equal(await done, 0, add.text());
   assert.match(add.text(), /program: straddle-plan\./);
@@ -1215,7 +1215,7 @@ test('Auto add honors Plan only even if the agent approves the plan', { timeout:
   });
   const done = start('add', { ...opts, addCapability: 'payouts', mode: 'auto', bundlePath: bundleWithoutReview() });
   await answer('Choose [1]:', '1');
-  await answer('0 Back:', '2');
+  await answer('0 Back:', '3');
   await answer('Choose [1]:', '1');
   assert.equal(await done, 0, text());
   assert.deepEqual(readReceipt(repo).sessions.map(session => session.skills), [['straddle-plan']]);
