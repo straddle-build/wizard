@@ -54,7 +54,7 @@ The guided run takes you through the following steps:
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 
-You can plan without a key. Before implementation or testing, use a Sandbox key from the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh, replace the placeholder with your key:
+You can plan without a key. Before implementation or testing, save a Sandbox key with `straddle auth set-token --stdin` (or export one in your shell). If you need a Sandbox key, copy it from [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys) after selecting Sandbox and your account. In Bash or Zsh, replace the placeholder with your key:
 
 ```sh
 export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
