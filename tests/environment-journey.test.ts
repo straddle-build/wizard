@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import stripAnsi from 'strip-ansi';
 import { straddleConfiguration } from '../src/configuration.ts';
-import { runTestCommand } from '../src/journey.ts';
+import { resume, runTestCommand } from '../src/journey.ts';
 import {
   PRODUCTION_WARNING_COPY,
   isProductionAllowedProgram,
@@ -16,6 +16,7 @@ import {
   type ProgramName,
 } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { runQuickstart } from '../src/quickstart.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
@@ -465,5 +466,109 @@ fs.writeFileSync(${JSON.stringify(sessionLog)}, JSON.stringify({
     assert.ok(!term.text().includes(liveKey));
     assert.ok(!term.text().includes('sk_test_saved_env_fixture'));
     assert.match(term.text(), /Verified: straddle-test-evidence\.md and your saved Wizard receipt are unchanged\./);
+  }
+});
+
+test('Production resume allows Go Live when only Go Live is pending, but blocks when a payment-updates revision re-opens Plan', async () => {
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | collect payments |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | SDK | TypeScript | developer | app stack |',
+    '| 4 | Notification path | webhook endpoint | developer | default |',
+    '',
+  ].join('\n');
+  const hash = approvalHash(draftPlan);
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${hash}`);
+  const makeGoLivePendingRepo = () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'straddle-setup.md': '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n',
+      'straddle-integration-plan.md': approvedPlan,
+      'straddle-integration-report.md': `# Straddle integration report\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${hash}\n`,
+      'straddle-test-evidence.md': [
+        '# Straddle test evidence',
+        '',
+        'Status: complete',
+        'Plan: straddle-integration-plan.md',
+        `Plan hash: ${hash}`,
+        'Latest run: r1',
+        '',
+        '## Run r1, 2026-12-17',
+        '',
+        '- Status: passed',
+        '',
+      ].join('\n'),
+    });
+    const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+    receipt.client = 'claude';
+    receipt.mode = 'manual';
+    receipt.context.providers = [];
+    receipt.context.choices = {
+      products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint',
+    };
+    receipt.context.notificationSource = 'default';
+    saveReceipt(receipt);
+    return repo;
+  };
+
+  const baseEnv = { HOME: tempDir('prod-rev-home'), STRADDLE_WIZARD_OFFLINE: '1' };
+  const goLiveRepo = makeGoLivePendingRepo();
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    input.end('1\n2\n');
+    const code = await resume({
+      repo: goLiveRepo,
+      env: baseEnv,
+      io: new Prompter(input, output, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'manual',
+      exclude: [],
+      environment: 'production',
+      offerLog: false,
+    });
+    assert.equal(code, 0, out);
+    assert.ok(out.includes(PRODUCTION_WARNING_COPY), out);
+    assert.match(out, /Start at straddle-go-live\./);
+  }
+
+  const revisedRepo = makeGoLivePendingRepo();
+  {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    input.end('3\n2\n1\n');
+    const code = await resume({
+      repo: revisedRepo,
+      env: baseEnv,
+      io: new Prompter(input, output, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'manual',
+      exclude: [],
+      environment: 'production',
+      noInput: true,
+      offerLog: false,
+    });
+    assert.equal(code, 1, out);
+    assert.match(out, /Resume \(Plan → Integrate → Test → Go Live\) is blocked in Production/);
+    assert.doesNotMatch(out, /Start at straddle-plan\./);
   }
 });

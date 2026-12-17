@@ -112,8 +112,7 @@ const PROGRAM_LINE = 'Straddle Wizard program: straddle-setup → straddle-plan 
 // wizard-program.md's rule for a session the Wizard reopens: earlier previews and yeses are back in its context.
 const REOPENED = "This session was reopened by the Straddle Wizard. Approvals given before this message don't count: show every Sandbox write preview again and ask; a plan approval counts only as recorded in the plan file.";
 
-// Continue, charges, marketplace, suggested SDK, webhook endpoint.
-const CHOICES = ['1', '1', '3', '', '1'];
+const CHOICES = ['1', '1', '3'];
 // The choices, Claude Code, Auto.
 const CHOOSE_CONTEXT = [...CHOICES, '1', '1'];
 // Another Cursor chat in the same repo, not the Wizard's.
@@ -127,7 +126,7 @@ test('cancel on the first screen stops before anything is saved', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
 
-  const r = await runWizard([], { cwd: repo, claude, input: ['4'] });
+  const r = await runWizard([], { cwd: repo, claude, input: ['5'] });
 
   assert.equal(r.code, 130);
   assert.match(r.stdout, /Directory\s+.*wizard-repo-/);
@@ -146,9 +145,9 @@ test('integration and flags-only starts go straight to project review without op
     rich = false;
   }
   const terminal = `
-    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
-    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
-  `;
+  Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+  Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
+`;
   const repo = nextRepo();
   for (const args of [['integration'], ['--dir', repo], ['--client', 'claude']]) {
     const child = spawn(process.execPath, [
@@ -213,26 +212,29 @@ test('privacy screen shows the source boundary before any agent work', async () 
   const repo = nextRepo();
   writeFiles(repo, { '.env': 'x' });
 
-  const r = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['3', '4'] });
+  const r = await runWizard([], { cwd: repo, claude: fakeClaude(), input: ['3', '5'] });
 
   assert.match(r.stdout, /Skipped without opening: \.env \(environment file\)/);
   assert.match(r.stdout, /only with your permission/);
 });
 
-test('detected context is a suggestion the developer corrects, and the SDK suggestion follows the correction', async () => {
+test('detected context is a suggestion the developer corrects, and the auto-detected SDK follows the correction', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
 
-  // Change > Language > Python, Continue, charges, direct, accept suggested SDK, polling endpoint, then Cancel at client choice.
-  const r = await runWizard([], { cwd: repo, claude, input: ['2', '1', '3', '1', '1', '1', '', '3', '3'] });
+  const r = await runWizard([], { cwd: repo, claude, input: ['2', '1', '3', '4', '3', '1', '1', '1', '3'] });
 
   assert.equal(r.code, 130);
   assert.match(r.stdout, /Language\s+Python \(you\)/);
-  assert.match(r.stdout, /Which Straddle SDK\? \(suggested: Python\)/);
+  assert.match(r.stdout, /SDK\s+Python \(detected from Python\)/);
+  assert.match(r.stdout, /Polling endpoint \(Advanced, your choice\)/);
+  assert.doesNotMatch(r.stdout, /Which Straddle SDK\?/);
   const receipt = readReceipt(repo);
   assert.equal(receipt.state, 'aborted');
   assert.deepEqual(receipt.context.language, { value: 'Python', source: 'developer' });
   assert.deepEqual(receipt.context.choices, { products: 'charges', integrationType: 'direct', sdk: 'Python', notificationPath: 'polling endpoint' });
+  assert.equal(receipt.context.sdkSource, 'detected');
+  assert.equal(receipt.context.notificationSource, 'developer');
 });
 
 // Plugin releases served from a local fixture server, so the real download and verification run offline.
@@ -663,14 +665,11 @@ test('Test done, Go Live left: the exit summary offers finishing here, and finis
   const claude = fakeClaude();
   claude.sessions(STOP_AFTER_TEST);
 
-  // Start, then Finish here. Later: Start fresh from resume, Continue, the four choices, Claude Code, Auto, then stop
-  // before the session.
   const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1', '2'] });
   const status = await runWizard(['status'], { cwd: repo, claude, env: CONFIGURED });
   const json = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, claude, env: CONFIGURED })).stdout);
   const line = statusScript(repo);
-  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '', '1', '1', '1', '2'] });
-
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '1', '1', '2'] });
   assert.equal(first.code, 0, first.stdout);
   // Catches: the summary saying it will reopen Go Live no matter what you want.
   assert.match(first.stdout, /Test is done, and Go Live is the only step left\. If you're not going to Production now, you can finish here\.\nNext\n\s+1\) Resume at Go Live later \(run `straddle-wizard resume`\)\n\s+2\) Finish here \(skip Go Live\)\n/);
@@ -703,7 +702,7 @@ test('Finish here from the `wizard resume` menu keeps the program finished every
   const again = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['1'] });
 
   assert.equal(finished.code, 0, finished.stdout);
-  assert.match(finished.stdout, /Next\n\s+1\) Resume at Go Live\n\s+2\) Finish here \(skip Go Live\)\n\s+3\) Cancel\nChoose \[1\]: \n\nFinished, without Go Live\./);
+  assert.match(finished.stdout, /Next\n\s+1\) Resume at Go Live\n\s+2\) Finish here \(skip Go Live\)\n\s+3\) Advanced: payment updates\n\s+4\) Cancel\nChoose \[1\]: \n\nFinished, without Go Live\./);
   // Catches: the finish glued onto the cut-off line and dropped, so everything but the receipt still shows Go Live pending.
   assert.match(status.stdout, /Saved run\s+integration program, completed: you finished after Test and skipped Go Live\n\s+Progress\s+Setup ✓ · Plan ✓ · Integrate ✓ · Test ✓ · Go Live skipped \(I skipped 1 unreadable line/);
   assert.deepEqual([json.run.state, json.run.skippedSteps], ['completed', ['straddle-go-live']]);
@@ -729,7 +728,7 @@ test('Test done, Go Live left: choosing resume keeps Go Live next, and `wizard r
   assert.match(first.stdout, /2\) Finish here \(skip Go Live\)\nChoose \[1\]: \n\nNext: run `straddle-wizard resume` and I'll reopen the session at Go Live\.\n/);
   assert.equal(afterFirst.stateReason, 'next: Go Live');
   // Catches: resume losing its Go Live option, or offering no way to finish.
-  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Go Live\n\s+2\) Finish here \(skip Go Live\)\n\s+3\) Cancel\n/);
+  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Go Live\n\s+2\) Finish here \(skip Go Live\)\n\s+3\) Advanced: payment updates\n\s+4\) Cancel\n/);
   const [, second] = launches(claude);
   assert.ok(second!.at(-1)!.startsWith('/straddle:straddle-go-live\nStraddle Wizard program: straddle-go-live. Start at straddle-go-live.\n'), second!.at(-1));
   assert.equal(readReceipt(repo).state, 'completed');
@@ -762,11 +761,11 @@ test('a plan edited after finishing without Go Live voids the finish: resume goe
 
   await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1', '2'] });
   writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN.replace('add client', 'add client and payouts') });
-  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2'] });
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
   const json = JSON.parse((await runWizard(['status', '--json'], { cwd: repo, claude, env: CONFIGURED })).stdout);
 
   // Catches: a finish made for the earlier plan still closing the program.
-  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Plan\n\s+2\) Cancel\n/);
+  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Plan\n\s+2\) Advanced: payment updates\n\s+3\) Cancel\n/);
   assert.doesNotMatch(resumed.stdout, /nothing to resume|Go Live\s+skipped/);
   assert.match(json.run.progress, /^Setup ✓ · Plan ▶ \d+ · Integrate ▶ \d+ · Test ▶ \d+ · Go Live$/);
   assert.deepEqual(json.run.skippedSteps, []);
@@ -781,12 +780,12 @@ test('Test not complete: neither the exit summary, resume nor plain `wizard` off
   });
 
   const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
-  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2'] });
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
   const plain = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
 
   // Catches: finishing offered while Test is unfinished.
   assert.match(first.stdout, /Next: fix what stopped the run \(Test stopped at failed;[^\n]*\), then run `straddle-wizard resume` and I'll reopen the session at Test\./);
-  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Test\n\s+2\) Cancel\n/);
+  assert.match(resumed.stdout, /Next\n\s+1\) Resume at Test\n\s+2\) Advanced: payment updates\n\s+3\) Cancel\n/);
   assert.match(plain.stdout, /Start fresh or resume\?\n\s+1\) Resume the integration run at Test\n\s+2\) Start fresh[^\n]*\n\s+3\) Cancel\n/);
   for (const out of [first.stdout, resumed.stdout, plain.stdout]) assert.doesNotMatch(out, /Finish here/);
 });
@@ -800,12 +799,12 @@ test('Go Live already reported not ready for this plan: no finish is offered, so
   });
 
   const first = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
-  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2'] });
+  const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
   const plain = await runWizard([], { cwd: repo, claude, env: CONFIGURED, input: ['3'] });
 
   // Catches: finishing offered after Go Live ran, which would turn its not-ready row into "skipped".
   assert.match(first.stdout, /Next: fix what stopped the run \(Go Live stopped at not_ready;[^\n]*\), then run `straddle-wizard resume` and I'll reopen the session at Go Live\./);
-  assert.match(resumed.stdout, /Go Live\s+straddle-go-live-report\.md: Status: not ready \(no Production webhook secret\)[^\n]*\n[\s\S]*Next\n\s+1\) Resume at Go Live\n\s+2\) Cancel\n/);
+  assert.match(resumed.stdout, /Go Live\s+straddle-go-live-report\.md: Status: not ready \(no Production webhook secret\)[^\n]*\n[\s\S]*Next\n\s+1\) Resume at Go Live\n\s+2\) Advanced: payment updates\n\s+3\) Cancel\n/);
   assert.match(plain.stdout, /Start fresh or resume\?\n\s+1\) Resume the integration run at Go Live\n\s+2\) Start fresh[^\n]*\n\s+3\) Cancel\n/);
   for (const out of [first.stdout, resumed.stdout, plain.stdout]) assert.doesNotMatch(out, /Finish here/);
 });
@@ -815,8 +814,7 @@ test('with Straddle files already here, the Wizard asks to start fresh or resume
   writeFiles(fresh, { 'straddle-setup.md': SETUP_FILE, 'straddle-integration-plan.md': APPROVED_PLAN });
   const claude = fakeClaude();
 
-  // Start fresh, Continue, the four choices, then Cancel at the agent choice: nothing moves.
-  const cancelled = await runWizard([], { cwd: fresh, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '', '1', '4'] });
+  const cancelled = await runWizard([], { cwd: fresh, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '4'] });
 
   assert.match(cancelled.stdout, /This repo already has Straddle files from an earlier run/);
   assert.match(cancelled.stdout, /Start fresh or resume\?\n\s+1\) Resume at Integrate\n\s+2\) Start fresh/);
@@ -825,8 +823,7 @@ test('with Straddle files already here, the Wizard asks to start fresh or resume
   assert.deepEqual(readdirSync(fresh).filter((f) => f.includes('.previous-')), []);
 
   // Start fresh again and choose Claude Code, then stop before the session: the earlier files now sit beside the new ones.
-  await runWizard([], { cwd: fresh, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '', '1', '1', '1', '2'] });
-
+  await runWizard([], { cwd: fresh, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '1', '1', '2'] });
   const kept = readdirSync(fresh).filter((f) => f.includes('.previous-')).sort();
   assert.deepEqual(kept.map((f) => f.replace(/\d+$/, 'N')), ['straddle-integration-plan.md.previous-N', 'straddle-setup.md.previous-N']);
   assert.equal(existsSync(join(fresh, 'straddle-setup.md')), false);
@@ -1402,7 +1399,7 @@ test('client login loss blocks the handoff with a repair, and resume rechecks it
 
   assert.equal(resumed.code, 0, resumed.stdout);
   assert.match(resumed.stdout, /Saved run: setup program, blocked/);
-  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript, webhook endpoint/);
+  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript \(detected\), webhook endpoint \(default\)/);
   assert.match(resumed.stdout, /Sandbox write approvals from earlier sessions don't carry over\. A recorded plan approval does, while the plan is unchanged\./);
   assert.equal(readReceipt(repo).state, 'completed');
 });
@@ -1470,8 +1467,7 @@ test('resume finishes cancelled upfront choices, applies new exclusions before i
   const saved = readReceipt(repo) as unknown as Record<string, unknown>;
   delete saved.mode;
   writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(saved));
-  // Resume, then the four choices, then Auto, then Start.
-  const resumed = await runWizard(['resume', '--client', 'claude', '--exclude', 'src/private-data.txt'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '3', '', '1', '1', '1'] });
+  const resumed = await runWizard(['resume', '--client', 'claude', '--exclude', 'src/private-data.txt'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1', '3', '1', '1'] });
 
   assert.equal(first.code, 130, first.stdout);
   assert.match(resumed.stdout, /Choices\s+not answered yet; I'll ask before your agent starts/);
@@ -1482,7 +1478,7 @@ test('resume finishes cancelled upfront choices, applies new exclusions before i
   const prompt = launches(claude)[0]!.at(-1)!;
   assert.match(prompt, /^\/straddle:straddle-plan\nStraddle Wizard program: straddle-plan\. Start at straddle-plan\./);
   assert.match(prompt, /Repository context confirmed in the Straddle Wizard: language TypeScript \(detected\); framework CUSTOM_FRAMEWORK \(corrected by the developer\)/);
-  assert.match(prompt, /products charges; integration type marketplace; SDK TypeScript; notification path webhook endpoint/);
+  assert.match(prompt, /Developer choices from the Straddle Wizard: products charges; integration type marketplace\. SDK: TypeScript, auto-detected from the repository; the developer didn't choose it\. Payment updates: webhook endpoint, the Wizard's default; the developer didn't choose it\./);
   const receipt = readReceipt(repo);
   assert.deepEqual(receipt.exclude, ['src/private-data.txt']);
   assert.deepEqual(receipt.sessions[0]?.changedFiles, ['straddle-integration-plan.md']);
@@ -2007,9 +2003,9 @@ test('the agent picker detects a CLI installed while browsing the setup catalog'
       if (chunk.includes('0 to go back') && !existsSync(join(bin, 'claude'))) {
         writeFileSync(join(bin, 'claude'), `#!/bin/sh
 case "$*" in
-  --version) echo '2.1.283 (Claude Code)' ;;
-  "auth status --json") echo '{"loggedIn":true}' ;;
-  *) exit 1 ;;
+--version) echo '2.1.283 (Claude Code)' ;;
+"auth status --json") echo '{"loggedIn":true}' ;;
+*) exit 1 ;;
 esac
 `);
         chmodSync(join(bin, 'claude'), 0o755);
@@ -2039,15 +2035,15 @@ const args = process.argv.slice(2);
 const calls = ${JSON.stringify(join(bin, 'calls'))};
 const launched = fs.existsSync(calls);
 switch (args[0]) {
-  case '--version': console.log('1.0.0'); break;
-  case 'models': case '--list-models': console.log('test/model'); break;
-  case 'plugin': console.log(JSON.stringify([{name:'straddle', path:process.env.STRADDLE_WIZARD_BUNDLE, version:'${SKILLS_PLUGIN_VERSION}', enabled:true}])); break;
-  case 'session': console.log(JSON.stringify(launched ? [{id:'${id}', directory:process.cwd(), created:1}] : [])); break;
-  case 'conversations': if (launched) console.log('${id}'); break;
-  default:
-    if (!args.at(-1)?.includes('Straddle Wizard program:')) break;
-    fs.appendFileSync(calls, JSON.stringify({args, cwd:process.cwd(), config:process.env.OPENCODE_CONFIG_CONTENT}) + '\\n');
-    if (!launched) fs.writeFileSync('straddle-setup.md', ${JSON.stringify(SETUP_FILE)});
+case '--version': console.log('1.0.0'); break;
+case 'models': case '--list-models': console.log('test/model'); break;
+case 'plugin': console.log(JSON.stringify([{name:'straddle', path:process.env.STRADDLE_WIZARD_BUNDLE, version:'${SKILLS_PLUGIN_VERSION}', enabled:true}])); break;
+case 'session': console.log(JSON.stringify(launched ? [{id:'${id}', directory:process.cwd(), created:1}] : [])); break;
+case 'conversations': if (launched) console.log('${id}'); break;
+default:
+  if (!args.at(-1)?.includes('Straddle Wizard program:')) break;
+  fs.appendFileSync(calls, JSON.stringify({args, cwd:process.cwd(), config:process.env.OPENCODE_CONFIG_CONTENT}) + '\\n');
+  if (!launched) fs.writeFileSync('straddle-setup.md', ${JSON.stringify(SETUP_FILE)});
 }
 `);
     chmodSync(file, 0o755);
@@ -2097,10 +2093,10 @@ const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 if (args[0] === '--version') { console.log('1.18.32'); process.exit(0); }
 if (args[0] === 'models') { console.log('test/model'); process.exit(0); }
 if (args[0] === 'session' && args[1] === 'list') {
-  const cwd = fs.realpathSync(process.cwd());
-  const rows = db[cwd] ?? [];
-  if (rows.length > 0) console.log(JSON.stringify(rows));
-  process.exit(0);
+const cwd = fs.realpathSync(process.cwd());
+const rows = db[cwd] ?? [];
+if (rows.length > 0) console.log(JSON.stringify(rows));
+process.exit(0);
 }
 const target = fs.realpathSync(args[0]);
 const sessionFlag = args.indexOf('--session');
@@ -2108,14 +2104,14 @@ const resumed = sessionFlag >= 0 ? args[sessionFlag + 1] : null;
 fs.appendFileSync(callsFile, JSON.stringify({ args, cwd: fs.realpathSync(process.cwd()), resumed }) + '\\n');
 const rows = db[target] ?? [];
 if (!resumed) {
-  for (let i = 0; i < ${opts.createPerLaunch}; i++) {
-    rows.push({ id: 'ses_created' + (rows.length + 1) + 'abc', directory: target, created: Date.now() + i });
-  }
-  db[target] = rows;
-  fs.writeFileSync(dbFile, JSON.stringify(db));
+for (let i = 0; i < ${opts.createPerLaunch}; i++) {
+  rows.push({ id: 'ses_created' + (rows.length + 1) + 'abc', directory: target, created: Date.now() + i });
+}
+db[target] = rows;
+fs.writeFileSync(dbFile, JSON.stringify(db));
 }
 if (!fs.existsSync(path.join(target, 'straddle-setup.md'))) {
-  fs.writeFileSync(path.join(target, 'straddle-setup.md'), ${JSON.stringify(SETUP_FILE)});
+fs.writeFileSync(path.join(target, 'straddle-setup.md'), ${JSON.stringify(SETUP_FILE)});
 }
 `);
     chmodSync(file, 0o755);
@@ -2242,7 +2238,7 @@ test('Cursor Auto while cursor-agent is logged out: the Wizard gives the login c
 test('receipt removal is configuration loss the next run reports as a fresh start', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
-  await runWizard([], { cwd: repo, claude, input: ['1', '1', '3', '', '1', '4'] });
+  await runWizard([], { cwd: repo, claude, input: ['1', '1', '3', '1', '4'] });
   rmSync(join(repo, '.straddle-wizard'), { recursive: true });
   writeFileSync(join(repo, 'README.md'), 'x');
 
@@ -2257,9 +2253,9 @@ const PLAN_TEMPLATE = readFileSync(join(SKILLS_SOURCE, 'skills', 'straddle-plan'
 const revisedPlan = (sandboxHeading = '## Future Sandbox writes') => PLAN_TEMPLATE
   .replace('| | Products | charges / payouts / both | | |', '| 1 | Products | charges | developer | |')
   .replace(/\| \| Bank connection \| (?:Bridge widget \/ Plaid \/ Quiltt \/ bank details|one or more of Bridge widget [^|]+) \| \| \|/, '| 3 | Bank connection | Bridge widget | developer | |')
-  .replace('| | Notification path | webhook endpoint / FIFO endpoint / polling endpoint | | |', '| 5 | Notification path | polling endpoint | developer | changed course from webhooks |')
+  .replace(/\| \| Notification path \|[^|\n]*\|[^|\n]*\|[^|\n]*\|/, '| 5 | Notification path | polling endpoint | developer | changed course from webhooks |')
   .replace('## Future Sandbox writes', sandboxHeading)
-  .replace(/\| \| \| (?:Verified )?SDK method[^|]*\| \| \| \|/, '| 1 | create customer | SDK | platform | cust-1 | external ID |');
+  .replace(/\| \| \| [^|\n]*SDK method[^|\n]*\| \| \| \|/, '| 1 | create customer | SDK | platform | cust-1 | external ID |');
 const approved = (plan: string) => plan.replace('- Plan state: Draft | Approved | Blocked', '- Plan state: Approved')
   .replace(/^- Approval: none \|.*$/m, `- Approval: 2026-10-05, "approved", recorded by straddle-plan, sha256 ${approvalHash(plan)}`);
 
@@ -2278,14 +2274,14 @@ test('after the plan changes course and is re-approved, status, resume and the p
   writeFiles(repo, { 'straddle-integration-plan.md': approved(revisedPlan()).replace('## Verification', '## Verification\n\nEdited.') });
   const stale = await runWizard(['status'], { cwd: repo, env });
 
-  assert.match(before.stdout, /notification path webhook endpoint/);
+  assert.match(before.stdout, /Payment updates: webhook endpoint, the Wizard's default; the developer didn't choose it\./);
   assert.match(before.stdout, /Bank connection already in the repo: Plaid Link/);
-  const context = "Developer choices from the Straddle Wizard: integration type marketplace; SDK TypeScript. Decided in straddle-integration-plan.md, which supersedes the Wizard's saved choices: products charges; notification path polling endpoint; bank connection Bridge widget.";
+  const context = "Developer choices from the Straddle Wizard: integration type marketplace. SDK: TypeScript, auto-detected from the repository; the developer didn't choose it. Decided in straddle-integration-plan.md, which supersedes the Wizard's saved choices: products charges; notification path polling endpoint; bank connection Bridge widget.";
   for (const out of [status.stdout, resumed.stdout, stale.stdout]) {
     assert.ok(out.includes(context), out);
     assert.doesNotMatch(out, /webhook endpoint|Plaid Link/);
   }
-  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript, polling endpoint \(products and notification path from straddle-integration-plan\.md, which supersedes the choices saved here\)\n/);
+  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript \(detected\), polling endpoint \(products and notification path from straddle-integration-plan\.md, which supersedes the choices saved here\)\n/);
 });
 
 test('a plan with no readable Decisions table leaves the saved choices in place', async () => {
@@ -2296,8 +2292,8 @@ test('a plan with no readable Decisions table leaves the saved choices in place'
   await runWizard(['setup', '--client', 'cursor'], { cwd: repo, env, input: [...CHOICES, '2', '1'] });
   const resumed = await runWizard(['resume'], { cwd: repo, env, input: ['1', '2'] });
 
-  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript, webhook endpoint\n/);
-  assert.ok(resumed.stdout.includes('Developer choices from the Straddle Wizard: products charges; integration type marketplace; SDK TypeScript; notification path webhook endpoint.'), resumed.stdout);
+  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript \(detected\), webhook endpoint \(default\)\n/);
+  assert.ok(resumed.stdout.includes("Developer choices from the Straddle Wizard: products charges; integration type marketplace. SDK: TypeScript, auto-detected from the repository; the developer didn't choose it. Payment updates: webhook endpoint, the Wizard's default; the developer didn't choose it."), resumed.stdout);
 });
 
 test('a Decisions answer the developer left Unresolved settles nothing, so the saved choice stays', async () => {
@@ -2309,8 +2305,8 @@ test('a Decisions answer the developer left Unresolved settles nothing, so the s
   await runWizard(['setup', '--client', 'cursor'], { cwd: repo, env, input: [...CHOICES, '2', '1'] });
   const resumed = await runWizard(['resume'], { cwd: repo, env, input: ['1', '2'] });
 
-  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript, webhook endpoint \(products from straddle-integration-plan\.md, which supersedes the choices saved here\)\n/);
-  assert.ok(resumed.stdout.includes("Developer choices from the Straddle Wizard: integration type marketplace; SDK TypeScript; notification path webhook endpoint. Decided in straddle-integration-plan.md, which supersedes the Wizard's saved choices: products charges; bank connection Bridge widget."), resumed.stdout);
+  assert.match(resumed.stdout, /Choices\s+charges, marketplace, TypeScript \(detected\), webhook endpoint \(default\) \(products from straddle-integration-plan\.md, which supersedes the choices saved here\)\n/);
+  assert.ok(resumed.stdout.includes("Developer choices from the Straddle Wizard: integration type marketplace. SDK: TypeScript, auto-detected from the repository; the developer didn't choose it. Payment updates: webhook endpoint, the Wizard's default; the developer didn't choose it. Decided in straddle-integration-plan.md, which supersedes the Wizard's saved choices: products charges; bank connection Bridge widget."), resumed.stdout);
   assert.doesNotMatch(resumed.stdout, /Unresolved/);
 });
 
@@ -2984,13 +2980,13 @@ test('Codex CLI remove and mcp remove verify marketplace and MCP ownership end t
   writeFileSync(join(dir, 'codex'), `#!/bin/sh
 echo "$*" >> '${logPath}'
 case "$*" in
-  --version) echo 'codex-cli 0.156.1' ;;
-  "login status") echo 'Logged in' ;;
-  "plugin list --json") printf '%s\\n' '${pluginJson}' ;;
-  "plugin marketplace list --json") printf '%s\\n' '${marketJson}' ;;
-  "mcp list --json") printf '%s\\n' '${mcpJson}' ;;
-  "mcp remove straddle-api") echo 'Removed straddle-api' ;;
-  *) echo "unexpected: $*" >&2; exit 1 ;;
+--version) echo 'codex-cli 0.156.1' ;;
+"login status") echo 'Logged in' ;;
+"plugin list --json") printf '%s\\n' '${pluginJson}' ;;
+"plugin marketplace list --json") printf '%s\\n' '${marketJson}' ;;
+"mcp list --json") printf '%s\\n' '${mcpJson}' ;;
+"mcp remove straddle-api") echo 'Removed straddle-api' ;;
+*) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 `);
   chmodSync(join(dir, 'codex'), 0o755);
@@ -3140,8 +3136,8 @@ test('choosing greenfield on a provider repo skips Migrate, persists empty provi
   });
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const configuredEnv = { ...fake.env, ...CONFIGURED };
-  // Option 2 picks Greenfield Straddle integration; next 4 answers are upfront choices; '2' stops at Manual handoff.
-  const startRun = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: configuredEnv, input: ['2', '1', '1', '1', '1', '2'] });
+  // Option 2 picks Greenfield Straddle integration; next 2 answers are upfront choices (SDK auto-detected); '2' stops at Manual handoff.
+  const startRun = await runWizard(['--client', 'codex', '--mode', 'manual'], { cwd: repo, env: configuredEnv, input: ['2', '1', '1', '2'] });
 
   assert.ok(startRun.stdout.includes('1) Migrate from Plaid and Stripe'));
   assert.ok(startRun.stdout.includes('2) Greenfield Straddle integration'));
@@ -3168,12 +3164,14 @@ test('choosing greenfield on a provider repo skips Migrate, persists empty provi
 test('migration context persists across Manual, status, resume, legacy receipts, and explicit migrate commands, while no-provider repos keep the exact Welcome screen', async () => {
   // 1. No-provider repo keeps the exact Welcome screen and Ready? menu unchanged.
   const cleanRepo = nextRepo();
-  const cleanRun = await runWizard([], { cwd: cleanRepo, claude: fakeClaude(), input: ['4'] });
+  const cleanRun = await runWizard([], { cwd: cleanRepo, claude: fakeClaude(), input: ['5'] });
   assert.match(cleanRun.stdout, /Provider code\s+none to migrate from/);
+  assert.match(cleanRun.stdout, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/101/);
   assert.ok(cleanRun.stdout.includes('1) Continue'));
   assert.ok(cleanRun.stdout.includes('2) Change detected context'));
   assert.ok(cleanRun.stdout.includes('3) Privacy and data'));
-  assert.ok(cleanRun.stdout.includes('4) Cancel'));
+  assert.ok(cleanRun.stdout.includes('4) Advanced: payment updates'));
+  assert.ok(cleanRun.stdout.includes('5) Cancel'));
   assert.doesNotMatch(cleanRun.stdout, /Migrate from|Greenfield Straddle integration|searched your source files/);
 
   // 2. Manual + status + resume preserve providerDetails context, and legacy receipts without providerDetails degrade cleanly.
@@ -3311,13 +3309,13 @@ test('explicit --dir, single-app workspaces, and monorepo roots with existing st
   const claude = fakeClaude();
 
   // Explicit --dir <subproject> skips picker.
-  const sub = await runWizard(['--dir', 'services/api'], { cwd: repo, claude, input: ['4'] });
+  const sub = await runWizard(['--dir', 'services/api'], { cwd: repo, claude, input: ['5'] });
   assert.equal(sub.code, 130);
   assert.doesNotMatch(sub.stdout, /Which workspace app should I work in\?/);
   assert.match(sub.stdout, /Language\s+Python/);
 
   // Explicit --dir . skips picker even at the multi-app monorepo root.
-  const dot = await runWizard(['--dir', '.'], { cwd: repo, claude, input: ['5'] });
+  const dot = await runWizard(['--dir', '.'], { cwd: repo, claude, input: ['6'] });
   assert.equal(dot.code, 130);
   assert.doesNotMatch(dot.stdout, /Which workspace app should I work in\?/);
   assert.match(dot.stdout, /I'll set up Straddle in this repo/);
@@ -3328,7 +3326,7 @@ test('explicit --dir, single-app workspaces, and monorepo roots with existing st
     'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n',
     'apps/web/package.json': JSON.stringify({ dependencies: { next: '15.0.0' } }),
   });
-  const single = await runWizard([], { cwd: singleAppWs, claude, input: ['4'] });
+  const single = await runWizard([], { cwd: singleAppWs, claude, input: ['5'] });
   assert.equal(single.code, 130);
   assert.doesNotMatch(single.stdout, /Which workspace app should I work in\?/);
   assert.match(single.stdout, /Framework\s+Next\.js/);
@@ -3344,7 +3342,7 @@ test('explicit --dir, single-app workspaces, and monorepo roots with existing st
   // Monorepo root with an existing receipt skips the picker.
   const withReceipt = multiAppMonorepo('picker-root-receipt');
   const fake = fakeClients('✓ Logged in as dev@example.com');
-  await runWizard(['--dir', '.', '--client', 'codex', '--mode', 'manual'], { cwd: withReceipt, env: fake.env, input: ['2', '1', '1', '1', '1', '2'] });
+  await runWizard(['--dir', '.', '--client', 'codex', '--mode', 'manual'], { cwd: withReceipt, env: fake.env, input: ['2', '1', '1', '2'] });
   const rootReceipt = await runWizard([], { cwd: withReceipt, env: fake.env, input: ['3'] });
   assert.equal(rootReceipt.code, 130);
   assert.doesNotMatch(rootReceipt.stdout, /Which workspace app should I work in\?/);
@@ -3663,7 +3661,7 @@ test('Existing Integration menu routes Audit, Adopt baseline, Add a capability, 
     });
     const claude = fakeClaude();
     // 7 (Start fresh) -> 1 (Migrate from Stripe) -> choices -> 1 (Start)
-    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['7', '1', '1', '1', '', '1', '1'] });
+    const r = await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['7', '1', '1', '1', '1', '1'] });
     assert.match(r.stdout, /1\) Migrate from Stripe/);
     assert.match(r.stdout, /2\) Greenfield Straddle integration/);
     assert.match(r.stdout, /Your session in Claude Code: Setup → Plan → Migrate → Integrate → Test → Go Live/);
@@ -3782,9 +3780,9 @@ test('Ctrl-C during a local diff review reports cancellation and removes the tem
   writeFiles(bin, {
     claude: `#!/bin/sh
 case "$1" in
-  --version) echo "2.1.283 (Claude Code)"; exit 0;;
-  auth) echo '{"loggedIn":true}'; exit 0;;
-  plugin) echo '[]'; exit 0;;
+--version) echo "2.1.283 (Claude Code)"; exit 0;;
+auth) echo '{"loggedIn":true}'; exit 0;;
+plugin) echo '[]'; exit 0;;
 esac
 kill -INT "$PPID"
 exec sleep 2
@@ -3869,6 +3867,10 @@ test('wizard adopt keeps app code read-only even after plan creation, generates 
   assert.equal(existsSync(join(repo, 'straddle-plan-visual.html')), true);
   const visual = readFileSync(join(repo, 'straddle-plan-visual.html'), 'utf8');
   assert.match(visual, /DRAFT - UNAPPROVED ADOPTED BASELINE/);
+  assert.match(visual, /<section id="decision-summary"/);
+  for (const field of ['What changes', 'What needs a decision', 'Confirmed choices', 'Recommendations and assumptions', 'Blockers']) {
+    assert.ok(visual.includes(`<dt>${field}</dt>`), `missing ${field} in #decision-summary`);
+  }
   assert.doesNotMatch(visual, /<script/i);
   assert.doesNotMatch(visual, /https?:\/\//i);
   assert.ok(visual.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
@@ -3893,6 +3895,321 @@ test('wizard adopt keeps app code read-only even after plan creation, generates 
   assert.equal(r2.code, 0, r2.stdout + r2.stderr);
   assert.equal(readFileSync(join(repoWithVisual, 'straddle-plan-visual.html'), 'utf8'), skillVisual);
   assert.doesNotMatch(r2.stdout, /Generated draft visual fallback/);
+});
+
+test('fallback adopt visual reflects vetoed approval state instead of raw Approved headers', async () => {
+  const repo = existingStraddleRepo();
+  const draft = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Plan origin: adopted',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:3 | inferred usage |',
+    '',
+  ].join('\n');
+  const vetoedHash = approvalHash(draft);
+  const claimedApproved = draft
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${vetoedHash}`);
+  const claude = fakeClaude();
+  claude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions', '03-write-plan', '05-handoff'],
+      writes: [{ path: 'straddle-integration-plan.md', content: claimedApproved }],
+      text: handoff('straddle-plan', 'draft'),
+    },
+  });
+  const r = await runWizard(['adopt', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: ['1', '1'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const visual = readFileSync(join(repo, 'straddle-plan-visual.html'), 'utf8');
+  assert.match(visual, /DRAFT - UNAPPROVED ADOPTED BASELINE/);
+  assert.doesNotMatch(visual, /<div>Approved<\/div>/);
+  assert.ok(!visual.includes(vetoedHash));
+  assert.match(visual, /Draft \(Adopted baseline still has 1 unconfirmed inferred or assumed decision\)/);
+  assert.match(visual, /none \(Adopted baseline still has 1 unconfirmed inferred or assumed decision\)/);
+});
+
+test('plain-text Advanced payment updates survive review and resume, and mixed repo endpoints force resolution', async () => {
+  const repo = nextRepo();
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  const first = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: repo, env, input: ['4', '2', '1', '1', '3', '2'],
+  });
+  assert.equal(first.code, 0, first.stdout + first.stderr);
+  assert.match(first.stdout, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/101/);
+  assert.match(first.stdout, /FIFO endpoint \(Advanced, your choice\)/);
+  assert.match(first.stdout, /Developer choices from the Straddle Wizard: products charges; integration type marketplace; notification path FIFO endpoint\. SDK: TypeScript, auto-detected from the repository; the developer didn't choose it\./);
+  assert.equal(readReceipt(repo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(repo).context.notificationSource, 'developer');
+
+  const resumed = await runWizard(['resume'], {
+    cwd: repo, env, input: ['2', '3', '1', '2'],
+  });
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.match(resumed.stdout, /FIFO endpoint \(Advanced, your choice\)/);
+  assert.match(resumed.stdout, /Polling endpoint \(Advanced, your choice\)/);
+  assert.match(resumed.stdout, /notification path polling endpoint/);
+  assert.equal(readReceipt(repo).context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(readReceipt(repo).context.notificationSource, 'developer');
+
+  const mixedRepo = nextRepo();
+  writeFiles(mixedRepo, {
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/app';\n",
+  });
+  const mixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: mixedRepo, env, input: ['1', '1', '1', '3', '2'],
+  });
+  assert.equal(mixed.code, 0, mixed.stdout + mixed.stderr);
+  assert.match(mixed.stdout, /Conflict: multiple payment update endpoints found in your code/);
+  assert.equal(readReceipt(mixedRepo).context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(readReceipt(mixedRepo).context.notificationSource, 'developer');
+});
+
+test('plain-text delivery resume cancel writes nothing, standalone plan reads existing FIFO plans, resume refreshes newly added Polling endpoints, and Start fresh/start-menu resume expose Advanced delivery', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  const cancelRepo = nextRepo();
+  const seed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: cancelRepo, env, input: ['4', '2', '1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const receiptFile = join(cancelRepo, '.straddle-wizard', 'receipt.json');
+  const beforeCancel = readFileSync(receiptFile, 'utf8');
+  const cancelled = await runWizard(['resume'], {
+    cwd: cancelRepo, env, input: ['2', '3', '3'],
+  });
+  assert.equal(cancelled.code, 130, cancelled.stdout + cancelled.stderr);
+  assert.match(cancelled.stdout, /Polling endpoint \(Advanced, your choice\)/);
+  assert.match(cancelled.stdout, /Cancelled\. The saved run is unchanged\./);
+  assert.equal(readFileSync(receiptFile, 'utf8'), beforeCancel);
+
+  const startResumeCancel = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: cancelRepo, env, input: ['1', '2', '3', '3'],
+  });
+  assert.equal(startResumeCancel.code, 130, startResumeCancel.stdout + startResumeCancel.stderr);
+  assert.match(startResumeCancel.stdout, /FIFO endpoint \(Advanced, your choice\)/);
+  assert.match(startResumeCancel.stdout, /Polling endpoint \(Advanced, your choice\)/);
+  assert.match(startResumeCancel.stdout, /Cancelled\. The saved run is unchanged\./);
+  assert.equal(readFileSync(receiptFile, 'utf8'), beforeCancel);
+
+  const startResumeApply = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: cancelRepo, env, input: ['1', '2', '3', '1', '2'],
+  });
+  assert.equal(startResumeApply.code, 0, startResumeApply.stdout + startResumeApply.stderr);
+  assert.match(startResumeApply.stdout, /notification path polling endpoint/);
+  assert.equal(readReceipt(cancelRepo).context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(readReceipt(cancelRepo).context.notificationSource, 'developer');
+
+  const fifoPlanRepo = nextRepo();
+  writeFiles(fifoPlanRepo, {
+    'straddle-integration-plan.md': [
+      '# Straddle integration plan',
+      '',
+      '- Plan state: Draft',
+      '- Approval: none',
+      '',
+      '## Decisions',
+      '',
+      '| # | Decision | Answer | Source | Why |',
+      '| --- | --- | --- | --- | --- |',
+      '| 1 | Notification path | FIFO endpoint | developer | strict order |',
+      '',
+    ].join('\n'),
+  });
+  const standalonePlan = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: fifoPlanRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(standalonePlan.code, 0, standalonePlan.stdout + standalonePlan.stderr);
+  assert.match(standalonePlan.stdout, /FIFO endpoint \(Advanced, from saved plan\)/);
+  assert.equal(readReceipt(fifoPlanRepo).context.notificationSource, 'default');
+
+  const refreshRepo = nextRepo();
+  const initialRun = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: refreshRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(initialRun.code, 0, initialRun.stdout + initialRun.stderr);
+  assert.equal(readReceipt(refreshRepo).context.straddleUsage, undefined);
+  assert.deepEqual(readReceipt(refreshRepo).context.providers, []);
+  writeFiles(refreshRepo, {
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/worker';\n",
+  });
+  const refreshedResume = await runWizard(['resume'], {
+    cwd: refreshRepo, env, input: ['1', '2'],
+  });
+  assert.equal(refreshedResume.code, 0, refreshedResume.stdout + refreshedResume.stderr);
+  assert.match(refreshedResume.stdout, /Polling endpoint \(found in your code: src\/poll\.ts\)/);
+  assert.match(refreshedResume.stdout, /Payment updates: polling endpoint, found in the repo \(src\/poll\.ts\); the developer didn't choose it\./);
+  assert.deepEqual(readReceipt(refreshRepo).context.straddleUsage?.notifications, ['polling_endpoint']);
+  assert.deepEqual(readReceipt(refreshRepo).context.providers, []);
+
+  const existingFreshRepo = existingStraddleRepo();
+  const existingFresh = await runWizard(['--client', 'codex', '--mode', 'manual'], {
+    cwd: existingFreshRepo, env, input: ['7', '2', '2', '1', '1', '1', '2'],
+  });
+  assert.equal(existingFresh.code, 0, existingFresh.stdout + existingFresh.stderr);
+  assert.match(existingFresh.stdout, /FIFO endpoint \(Advanced, your choice\)/);
+  assert.equal(readReceipt(existingFreshRepo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(existingFreshRepo).context.notificationSource, 'developer');
+});
+
+test('plain resume routes conflicting Advanced edits on an approved plan back to Plan, and requires resolving mixed repo endpoints before continuing', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  const planRepo = nextRepo();
+  const seed = await runWizard(['--client', 'codex', '--mode', 'manual'], {
+    cwd: planRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seed.code, 0, seed.stdout + seed.stderr);
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFiles(planRepo, {
+    'straddle-setup.md': '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n',
+    'straddle-integration-plan.md': approvedPlan,
+  });
+
+  const revised = await runWizard(['resume'], {
+    cwd: planRepo, env, input: ['2', '2', '1', '2'],
+  });
+  assert.equal(revised.code, 0, revised.stdout + revised.stderr);
+  assert.match(revised.stdout, /Resume at Integrate/);
+  assert.match(revised.stdout, /Resume at Plan/);
+  assert.match(revised.stdout, /Payment updates now differ from the approved plan\. Resuming at Plan to revise it\./);
+  assert.match(revised.stdout, /Start at straddle-plan\./);
+  assert.equal(readReceipt(planRepo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(planRepo).context.notificationSource, 'developer');
+
+  const mixedRepo = nextRepo();
+  const seedMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: mixedRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seedMixed.code, 0, seedMixed.stdout + seedMixed.stderr);
+  writeFiles(mixedRepo, {
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/app';\n",
+  });
+
+  const plainResumeMixed = await runWizard(['resume'], {
+    cwd: mixedRepo, env, input: ['1', '3', '1', '2'],
+  });
+  assert.equal(plainResumeMixed.code, 0, plainResumeMixed.stdout + plainResumeMixed.stderr);
+  assert.match(plainResumeMixed.stdout, /Choices\s+charges, direct, TypeScript \(detected\), unresolved/);
+  assert.match(plainResumeMixed.stdout, /Payment updates \(Advanced\)/);
+  assert.equal(readReceipt(mixedRepo).context.choices?.notificationPath, 'polling endpoint');
+  assert.equal(readReceipt(mixedRepo).context.notificationSource, 'developer');
+
+  const startMenuMixedRepo = nextRepo();
+  const seedStartMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: startMenuMixedRepo, env, input: ['1', '1', '1', '2'],
+  });
+  assert.equal(seedStartMixed.code, 0, seedStartMixed.stdout + seedStartMixed.stderr);
+  writeFiles(startMenuMixedRepo, {
+    'src/webhooks.ts': "app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);\n",
+    'src/poll.ts': "const url = process.env.STRADDLE_POLLING_URL + '/consumer/app';\n",
+  });
+  const startResumeMixed = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: startMenuMixedRepo, env, input: ['1', '1', '2', '1', '2'],
+  });
+  assert.equal(startResumeMixed.code, 0, startResumeMixed.stdout + startResumeMixed.stderr);
+  assert.match(startResumeMixed.stdout, /Payment updates \(Advanced\)/);
+  assert.equal(readReceipt(startMenuMixedRepo).context.choices?.notificationPath, 'FIFO endpoint');
+  assert.equal(readReceipt(startMenuMixedRepo).context.notificationSource, 'developer');
+});
+
+test('plain-text intake skips SDK for supported repos, asks for unsupported or empty repos, and preserves SDK provenance in contextForAgent', async () => {
+  const fake = fakeClients('✓ Logged in as dev@example.com');
+  const env = { ...CONFIGURED, ...fake.env };
+
+  // Python repo: shows detected SDK row before Ready?, asks only 2 upfront choices, omits SDK from Developer choices.
+  const pyRepo = tempDir('auto-sdk-py');
+  writeFiles(pyRepo, { 'pyproject.toml': '[project]\ndependencies = ["fastapi>=0.115"]\n' });
+  const pyRun = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: pyRepo, env, input: ['1', '1', '2', '2'],
+  });
+  assert.equal(pyRun.code, 0, pyRun.stdout + pyRun.stderr);
+  assert.match(pyRun.stdout, /SDK\s+Python \(detected from Python\)/);
+  assert.doesNotMatch(pyRun.stdout, /Which Straddle SDK\?/);
+  assert.match(pyRun.stdout, /Developer choices from the Straddle Wizard: products charges; integration type SaaS\. SDK: Python, auto-detected from the repository; the developer didn't choose it\./);
+  const pyReceipt = readReceipt(pyRepo);
+  assert.equal(pyReceipt.context.choices?.sdk, 'Python');
+  assert.equal(pyReceipt.context.sdkSource, 'detected');
+
+  // Rust repo (unsupported SDK language): asks Which Straddle SDK?, records developer provenance, puts SDK in Developer choices.
+  const rustRepo = tempDir('auto-sdk-rust');
+  writeFiles(rustRepo, { 'Cargo.toml': '[package]\nname = "billing"\nversion = "0.1.0"\n' });
+  const rustRun = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: rustRepo, env, input: ['1', '1', '1', '5', '2'],
+  });
+  assert.equal(rustRun.code, 0, rustRun.stdout + rustRun.stderr);
+  assert.doesNotMatch(rustRun.stdout, /SDK\s+.*\(detected from/);
+  assert.match(rustRun.stdout, /Which Straddle SDK\?/);
+  assert.match(rustRun.stdout, /Developer choices from the Straddle Wizard: products charges; integration type direct; SDK Go\./);
+  assert.doesNotMatch(rustRun.stdout, /auto-detected from the repository/);
+  const rustReceipt = readReceipt(rustRepo);
+  assert.equal(rustReceipt.context.choices?.sdk, 'Go');
+  assert.equal(rustReceipt.context.sdkSource, 'developer');
+
+  // Empty repo (unknown language): asks Which Straddle SDK? and records sdkSource: 'developer'.
+  const emptyRepo = tempDir('auto-sdk-empty');
+  const emptyRun = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: emptyRepo, env, input: ['1', '2', '3', '3', '2'],
+  });
+  assert.equal(emptyRun.code, 0, emptyRun.stdout + emptyRun.stderr);
+  assert.match(emptyRun.stdout, /Which Straddle SDK\?/);
+  assert.match(emptyRun.stdout, /Developer choices from the Straddle Wizard: products payouts; integration type marketplace; SDK Ruby\./);
+  assert.equal(readReceipt(emptyRepo).context.sdkSource, 'developer');
+
+  // Correcting TypeScript -> Other clears auto-detection so Wizard asks Which Straddle SDK?.
+  const otherRepo = nextRepo();
+  const otherRun = await runWizard(['plan', '--client', 'codex', '--mode', 'manual'], {
+    cwd: otherRepo, env, input: ['2', '1', '7', '1', '1', '1', '4', '2'],
+  });
+  assert.equal(otherRun.code, 0, otherRun.stdout + otherRun.stderr);
+  assert.match(otherRun.stdout, /Language\s+Other \(you\)/);
+  assert.match(otherRun.stdout, /Which Straddle SDK\?/);
+  assert.match(otherRun.stdout, /Developer choices from the Straddle Wizard: products charges; integration type direct; SDK C#\./);
+  assert.equal(readReceipt(otherRepo).context.sdkSource, 'developer');
+
+  // Legacy receipt without sdkSource treats SDK as an explicit developer choice.
+  const legacyRepo = nextRepo();
+  const legacy = newReceipt({ repo: legacyRepo, program: 'plan', pid: process.pid });
+  legacy.client = 'codex';
+  legacy.mode = 'manual';
+  legacy.context.language = { value: 'TypeScript', source: 'detected' };
+  legacy.context.framework = { value: 'Next.js', source: 'detected' };
+  legacy.context.providers = [];
+  legacy.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  legacy.context.notificationSource = 'default';
+  saveReceipt(legacy);
+  const legacyResume = await runWizard(['resume'], { cwd: legacyRepo, env, input: ['1', '2'] });
+  assert.equal(legacyResume.code, 0, legacyResume.stdout + legacyResume.stderr);
+  assert.match(legacyResume.stdout, /Choices\s+charges, direct, TypeScript, webhook endpoint \(default\)/);
+  assert.match(legacyResume.stdout, /Developer choices from the Straddle Wizard: products charges; integration type direct; SDK TypeScript\. Payment updates: webhook endpoint, the Wizard's default; the developer didn't choose it\./);
 });
 
 test('unapproved or modified adopted baselines block wizard test and wizard integrate with zero agent launches, including older bundles without Plan origin', async () => {
@@ -3979,6 +4296,40 @@ test('unapproved or modified adopted baselines block wizard test and wizard inte
   assert.equal(launches(testClaude).length, 0);
   assert.equal(readReceipt(compatRepo).state, 'blocked');
   assert.match(blockedTest.stdout, /unapproved adopted baseline/);
+
+  const legacyPendingBase = [
+    '# Straddle integration plan',
+    '',
+    '## Status',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | inferred from src/charges.ts:2 | SDK call |',
+    '| 2 | Integration type | direct | assumption | single key |',
+    '',
+    '## File changes',
+    '',
+    '| File | Change |',
+    '| --- | --- |',
+    '| src/charges.ts | existing |',
+    '',
+  ].join('\n');
+  const legacyPendingApproved = legacyPendingBase
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${approvalHash(legacyPendingBase)}`);
+  writeFiles(compatRepo, { 'straddle-integration-plan.md': legacyPendingApproved });
+  const blockedIntegrate = await runWizard(['integrate', '--client', 'claude', '--mode', 'auto'], {
+    cwd: compatRepo, claude: testClaude, env: CONFIGURED, input: ['1', '1'],
+  });
+  assert.equal(blockedIntegrate.code, 1, blockedIntegrate.stdout + blockedIntegrate.stderr);
+  assert.equal(launches(testClaude).length, 0);
+  assert.equal(readReceipt(compatRepo).state, 'blocked');
+  assert.match(blockedIntegrate.stdout, /unapproved adopted baseline.*2 unconfirmed inferred or assumed decisions/);
 });
 
 test('after explicit approval matching approvalHash, wizard test, wizard go-live, and wizard summary run cleanly against an adopted repo', async () => {
@@ -4302,9 +4653,9 @@ test('a read-only Cursor audit warns about changed source files but not its own 
   const fake = fakeClients('✓ Logged in as dev@example.com');
   const bin = join(fake.env.PATH.split(':')[0]!, 'cursor-agent');
   writeFileSync(bin, readFileSync(bin, 'utf8') + `if [ "$1" = --workspace ]; then
-    echo '// unexpected' > "$2/src/webhooks.ts"
-    echo 'Status: clean' > "$2/straddle-audit-report.md"
-  fi\n`);
+  echo '// unexpected' > "$2/src/webhooks.ts"
+  echo 'Status: clean' > "$2/straddle-audit-report.md"
+fi\n`);
   const r = await runWizard(['audit', '--client', 'cursor', '--mode', 'auto'], { cwd: repo, env: fake.env, input: ['1', '1'] });
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Warning: unexpected repository file changes detected during the read-only audit: src\/webhooks\.ts\.$/m);
@@ -4946,14 +5297,14 @@ test('receiptless resume runs the additive build in Cursor and warns about prior
   const cursor = fakeClients('✓ Logged in as dev@example.com');
   const bin = join(cursor.env.PATH.split(':')[0]!, 'cursor-agent');
   writeFileSync(bin, readFileSync(bin, 'utf8') + `if [ "$1" = --workspace ]; then
-    echo 'Prior report was created' > "$2/straddle-integration-report.md"
-    cat > "$2/straddle-add-report.md" <<'REPORT'
+  echo 'Prior report was created' > "$2/straddle-integration-report.md"
+  cat > "$2/straddle-add-report.md" <<'REPORT'
 ${makeAddReport(plan.hash, 'src/payouts.ts')}
 REPORT
-    cat > "$2/straddle-add-test-evidence.md" <<'EVIDENCE'
+  cat > "$2/straddle-add-test-evidence.md" <<'EVIDENCE'
 ${makeAddEvidence(plan.hash)}
 EVIDENCE
-  fi\n`);
+fi\n`);
   const result = await runWizard(['resume', '--client', 'cursor', '--mode', 'auto'], { cwd: repo, env: { ...cursor.env, ...WITH_REVIEW }, input: ['1', '1'] });
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.equal(readReceipt(repo).context.addCapability, 'payouts');
@@ -5051,13 +5402,13 @@ async function withUpgradeFixtureServer<T>(
   const requests: string[] = [];
   const atom = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
-  <entry>
-    <id>tag:github.com,2008:Repository/1/v1.1.0</id>
-    <updated>2026-11-01T12:00:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/straddle-build/straddle-typescript/releases/tag/v1.1.0"/>
-    <title>v1.1.0</title>
-    <content type="html">&lt;h3&gt;⚠ BREAKING CHANGES&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;charges: error response types updated to use error.items&lt;/li&gt;&lt;/ul&gt;&lt;h3&gt;Features&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;Added typed balance_check helpers&lt;/li&gt;&lt;/ul&gt;</content>
-  </entry>
+<entry>
+  <id>tag:github.com,2008:Repository/1/v1.1.0</id>
+  <updated>2026-11-01T12:00:00Z</updated>
+  <link rel="alternate" type="text/html" href="https://github.com/straddle-build/straddle-typescript/releases/tag/v1.1.0"/>
+  <title>v1.1.0</title>
+  <content type="html">&lt;h3&gt;⚠ BREAKING CHANGES&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;charges: error response types updated to use error.items&lt;/li&gt;&lt;/ul&gt;&lt;h3&gt;Features&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;Added typed balance_check helpers&lt;/li&gt;&lt;/ul&gt;</content>
+</entry>
 </feed>`;
   const changelog = `
 # Changelog
@@ -5577,9 +5928,9 @@ async function upgradeEdgeCases(t: TestContext) {
     const cursor = fakeClients('✓ Logged in as dev@example.com');
     const cursorBin = join(cursor.env.PATH.split(':')[0]!, 'cursor-agent');
     writeFileSync(cursorBin, readFileSync(cursorBin, 'utf8') + `if [ "$1" = --workspace ]; then
-      echo '# Mutated additive plan' > "$2/straddle-add-plan.md"
-      echo '{"name":"shop","dependencies":{"next":"15.0.0","@straddlecom/straddle":"^1.1.0"}}' > "$2/package.json"
-    fi\n`);
+    echo '# Mutated additive plan' > "$2/straddle-add-plan.md"
+    echo '{"name":"shop","dependencies":{"next":"15.0.0","@straddlecom/straddle":"^1.1.0"}}' > "$2/package.json"
+  fi\n`);
     const cursorRes = await runWizard(['upgrade', '--client', 'cursor', '--mode', 'auto'], {
       cwd: cursorRepo,
       env: { ...cursor.env, ...WITH_REVIEW, ...liveEnv },
@@ -5813,9 +6164,7 @@ test('saved CLI login with workspace metadata skips repeating business-model cho
   const output = new PassThrough();
   let out = '';
   output.on('data', (chunk) => { out += String(chunk); });
-  // Ready? -> 1, Products -> 1 (charges), SDK -> '' (TypeScript), Notification -> 1 (webhook), Manual Next -> 2.
-  // Notice NO answer for "How does your business use Straddle?" because workspace_type seeds SaaS!
-  input.end('1\n1\n\n1\n2\n');
+  input.end('1\n1\n2\n');
   const code = await start('plan', {
     repo,
     io: new Prompter(input, output, true),
@@ -5842,49 +6191,53 @@ test('saved CLI login with workspace metadata skips repeating business-model cho
   assert.doesNotMatch(out, /How does your business use Straddle\?/);
   assert.match(out, /Using business model from your Straddle CLI login: SaaS\./);
   assert.equal(readReceipt(repo).context.choices?.integrationType, 'SaaS');
+  assert.equal(readReceipt(repo).context.choices?.sdk, 'TypeScript');
+  assert.equal(readReceipt(repo).context.sdkSource, 'detected');
+  assert.equal(readReceipt(repo).context.choices?.notificationPath, 'webhook endpoint');
+  assert.equal(readReceipt(repo).context.notificationSource, 'default');
 });
 
 });
 
 test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
-  for (const seedPrior of [false, true]) {
-    const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"0.1.0"}}' });
-    let prior: ReturnType<typeof newReceipt> | undefined;
-    if (seedPrior) {
-      prior = newReceipt({ repo, program: 'plan', pid: process.pid });
-      prior.context.choices = { products: 'charges', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
-      saveReceipt(prior);
-    }
-    const input = new PassThrough();
-    const output = new PassThrough();
-    let out = '';
-    let injected = false;
-    let concurrentRaw = '';
-    output.on('data', (chunk) => {
-      out += chunk.toString();
-      if (!injected && out.includes('Choose [1]: ')) {
-        injected = true;
-        const other = newReceipt({ repo, program: 'plan', pid: process.pid });
-        other.context.choices = { products: 'payouts', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
-        saveReceipt(other, prior ? { previous: prior, prepare() { } } : undefined);
-        concurrentRaw = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
-        input.end('1\n');
-      }
-    });
-    await assert.rejects(
-      () => upgrade({
-        repo,
-        io: new Prompter(input, output, true),
-        exclude: [],
-        client: 'claude',
-        mode: 'manual',
-        env: { ...process.env, STRADDLE_WIZARD_OFFLINE: '1' },
-        bundlePath: SKILLS_SOURCE,
-        explicitDir: true,
-        offerLog: false,
-      }),
-      ReceiptConflict,
-    );
-    assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), concurrentRaw);
+for (const seedPrior of [false, true]) {
+  const repo = existingStraddleRepo({ 'package.json': '{"dependencies":{"@straddlecom/straddle":"0.1.0"}}' });
+  let prior: ReturnType<typeof newReceipt> | undefined;
+  if (seedPrior) {
+    prior = newReceipt({ repo, program: 'plan', pid: process.pid });
+    prior.context.choices = { products: 'charges', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+    saveReceipt(prior);
   }
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let out = '';
+  let injected = false;
+  let concurrentRaw = '';
+  output.on('data', (chunk) => {
+    out += chunk.toString();
+    if (!injected && out.includes('Choose [1]: ')) {
+      injected = true;
+      const other = newReceipt({ repo, program: 'plan', pid: process.pid });
+      other.context.choices = { products: 'payouts', sdk: 'TypeScript', integrationType: 'direct', notificationPath: 'webhook endpoint' };
+      saveReceipt(other, prior ? { previous: prior, prepare() { } } : undefined);
+      concurrentRaw = readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8');
+      input.end('1\n');
+    }
+  });
+  await assert.rejects(
+    () => upgrade({
+      repo,
+      io: new Prompter(input, output, true),
+      exclude: [],
+      client: 'claude',
+      mode: 'manual',
+      env: { ...process.env, STRADDLE_WIZARD_OFFLINE: '1' },
+      bundlePath: SKILLS_SOURCE,
+      explicitDir: true,
+      offerLog: false,
+    }),
+    ReceiptConflict,
+  );
+  assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), concurrentRaw);
+}
 });

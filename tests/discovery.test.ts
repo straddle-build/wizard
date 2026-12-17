@@ -1380,6 +1380,107 @@ while True:
   });
 });
 
+test('detects Straddle FIFO endpoints without double-counting webhooks or false-positiving on SQS .fifo queues or generic svix', () => {
+  const fifoRepo = tempDir('straddle-fifo');
+  writeFiles(fifoRepo, {
+    'src/fifo.ts': `
+      import { Webhook } from 'svix';
+      app.post('/webhooks/straddle/fifo', async (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        const batch = wh.verify(req.rawBody, req.headers);
+        for (const event of batch) await handleEvent(event);
+        res.status(200).end();
+      });
+    `,
+  });
+  assert.deepEqual(discover(fifoRepo, []).straddleUsage?.notifications, ['fifo_endpoint']);
+
+  const sqsRepo = tempDir('straddle-sqs-fifo');
+  writeFiles(sqsRepo, {
+    'src/charges.ts': `
+      import Straddle from '@straddlecom/straddle';
+      const queueUrl = 'https://sqs.us-east-1.amazonaws.com/123456/payments.fifo';
+      const client = new Straddle();
+      await client.charges.create({ amount: 1000 } as never);
+    `,
+  });
+  assert.deepEqual(discover(sqsRepo, []).straddleUsage?.notifications, []);
+
+  const genericSvix = tempDir('generic-svix');
+  writeFiles(genericSvix, {
+    'src/webhooks.ts': `
+      import { Webhook } from 'svix';
+      const wh = new Webhook(process.env.WEBHOOK_SECRET!);
+      wh.verify(body, headers);
+    `,
+  });
+  assert.equal(discover(genericSvix, []).straddleUsage, null);
+
+  const mixedRepo = tempDir('straddle-mixed-fifo');
+  writeFiles(mixedRepo, {
+    'src/webhooks.ts': `app.post('/webhooks/straddle', (req) => req.headers['straddle-signature']);`,
+    'src/fifo.ts': `const secret = process.env.STRADDLE_FIFO_WEBHOOK_SECRET;`,
+  });
+  assert.deepEqual(discover(mixedRepo, []).straddleUsage?.notifications, ['webhook', 'fifo_endpoint']);
+});
+
+test('FIFO detection ignores non-Straddle FIFO routes and SQS helpers, and detects same-file mixed webhook + FIFO handlers', () => {
+  const nonStraddleFifo = tempDir('non-straddle-fifo');
+  writeFiles(nonStraddleFifo, {
+    'src/routes.ts': `
+      app.post('/webhooks/fifo', handleFifo);
+      app.post('/fifo-webhook', handleFifo);
+      app.post('/fifowebhooks', handleFifo);
+    `,
+  });
+  assert.equal(discover(nonStraddleFifo, []).straddleUsage, null);
+
+  const sqsHelperInStraddleWebhook = tempDir('straddle-webhook-sqs-helper');
+  writeFiles(sqsHelperInStraddleWebhook, {
+    'src/webhooks.ts': `
+      import Straddle from '@straddlecom/straddle';
+      async function processFifoEvents(messages: unknown[]) { return messages.length; }
+      app.post('/webhooks/straddle', async (req, res) => {
+        const sig = req.headers['straddle-signature'];
+        await processFifoEvents([sig]);
+        res.sendStatus(200);
+      });
+    `,
+  });
+  assert.deepEqual(discover(sqsHelperInStraddleWebhook, []).straddleUsage?.notifications, ['webhook']);
+
+  const sameFileMixed = tempDir('straddle-same-file-mixed');
+  writeFiles(sameFileMixed, {
+    'src/routes.ts': `
+      import { Webhook } from 'svix';
+      app.post('/webhooks/straddle', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        wh.verify(req.rawBody, req.headers);
+        res.sendStatus(200);
+      });
+      app.post('/webhooks/straddle/fifo', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_FIFO_WEBHOOK_SECRET!);
+        wh.verify(req.rawBody, req.headers);
+        res.sendStatus(200);
+      });
+    `,
+  });
+  assert.deepEqual(discover(sameFileMixed, []).straddleUsage?.notifications, ['webhook', 'fifo_endpoint']);
+
+  const svixBatchOnly = tempDir('straddle-svix-batch');
+  writeFiles(svixBatchOnly, {
+    'src/events.ts': `
+      import { Webhook } from 'svix';
+      app.post('/events', (req, res) => {
+        const wh = new Webhook(process.env.STRADDLE_WEBHOOK_SECRET!);
+        const { data } = wh.verify(req.rawBody, req.headers) as { data: Array<{ eventType: string; payload: unknown }> };
+        res.json({ count: data.length });
+      });
+    `,
+  });
+  assert.deepEqual(discover(svixBatchOnly, []).straddleUsage?.notifications, ['fifo_endpoint']);
+});
+
 test('detects direct Straddle HTTP API usage without a declared SDK and leaves greenfield repos null', () => {
   const directRepo = tempDir('straddle-direct-http');
   writeFiles(directRepo, {

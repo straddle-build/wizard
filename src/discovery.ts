@@ -204,10 +204,11 @@ export const STRADDLE_CAPABILITY_LABEL: Record<StraddleCapability, string> = {
   embed: 'Embed',
   returns: 'Returns & reversals',
 };
-export const STRADDLE_NOTIFICATIONS = ['webhook', 'polling_endpoint', 'status_polling'] as const;
+export const STRADDLE_NOTIFICATIONS = ['webhook', 'fifo_endpoint', 'polling_endpoint', 'status_polling'] as const;
 export type StraddleNotification = (typeof STRADDLE_NOTIFICATIONS)[number];
 export const STRADDLE_NOTIFICATION_LABEL: Record<StraddleNotification, string> = {
   webhook: 'Webhooks',
+  fifo_endpoint: 'FIFO endpoint',
   polling_endpoint: 'Polling endpoint',
   status_polling: 'Status polling',
 };
@@ -545,6 +546,9 @@ const STRADDLE_API_HOST = /\b(?:sandbox|production|api|bridge|embed)\.straddle\.
 const STRADDLE_API_HEADER = /\bStraddle-(?:Account-Id|Request-Id|Correlation-Id)\b/i;
 
 const STRADDLE_POLLING_CONFIG = String.raw`\bSTRADDLE_POLLING_(?:URL|TOKEN|ENDPOINT|CONSUMER(?:_ID)?)\b`;
+const STRADDLE_FIFO_CONFIG = String.raw`\bSTRADDLE_FIFO_(?:WEBHOOK_)?(?:SECRET|ENDPOINT|URL)\b`;
+const STRADDLE_FIFO_ROUTE = String.raw`\/(?:webhooks?\/straddle\/fifo|straddle\/(?:webhooks?\/)?fifo|straddle[-_]fifo[-_]webhooks?)\b`;
+const FIFO_WEBHOOK_ROUTE = String.raw`\/(?:webhooks?\/fifo|fifo[-_]?webhooks?)\b`;
 const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
   String.raw`from\s+['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]`,
   String.raw`require\s*\(\s*['"]@straddlecom\/straddle(?:\/[^'"]*)?['"]\s*\)`,
@@ -558,6 +562,8 @@ const STRADDLE_SDK_SOURCE_PATTERN = new RegExp([
   String.raw`\busing\s+Straddle(?:\.[A-Za-z0-9_]+)?\s*;`,
   String.raw`\bSTRADDLE_(?:API_KEY|WEBHOOK_SECRET|ENVIRONMENT|BASE_URL|ACCOUNT_ID)\b`,
   STRADDLE_POLLING_CONFIG,
+  STRADDLE_FIFO_CONFIG,
+  STRADDLE_FIFO_ROUTE,
   String.raw`\bStraddle-(?:Webhook-)?Signature\b`,
   String.raw`\b[A-Za-z0-9_]*straddle[A-Za-z0-9_]*\.(?:charges|payouts|paykeys|bridge|embed|customers|funding_?events|reports|webhooks|events)\b`,
   String.raw`\/webhooks?\/straddle\b`,
@@ -632,6 +638,31 @@ const STRADDLE_WEBHOOK_PATTERN = new RegExp([
   String.raw`['"\x60](?:\/[A-Za-z0-9_.-]*)*\/webhooks?(?:\/[A-Za-z0-9_.:/-]*)?['"\x60]`,
 ].join('|'), 'i');
 
+const WEBHOOK_ROUTE_LITERAL = /['"`](?:\/[A-Za-z0-9_.-]*)*\/webhooks?(?:\/[A-Za-z0-9_.:/-]*)?['"`]/gi;
+const STANDARD_WEBHOOK_ONLY_PATTERN = /\bStraddle-(?:Webhook-)?Signature\b|\.webhooks\.(?:unwrap|parsed)\b|\b(?:standardwebhooks|standard-webhooks)\b/i;
+
+const STRADDLE_FIFO_ENDPOINT = new RegExp([
+  STRADDLE_FIFO_CONFIG,
+  STRADDLE_FIFO_ROUTE,
+  FIFO_WEBHOOK_ROUTE,
+  String.raw`\bfifo_?endpoint\b`,
+  String.raw`\bfifo_?webhooks?\b`,
+  String.raw`\bwebhooks?_?fifo\b`,
+  String.raw`\bstraddle_?fifo\b`,
+  String.raw`\b(?:handle|process|verify|receive)_?(?:straddle_?fifo(?:_?(?:batch|events?|webhooks?))?|fifo_?webhooks?)\b`,
+].join('|'), 'i');
+
+const SVIX_VERIFIER = /\bsvix(?:\b|-(?:id|timestamp|signature)\b)/i;
+const SVIX_FIFO_BATCH = /\b(?:input\.events\b|(?:fifo|svix)[_-]?batch\b|batch[_-]?(?:fifo|svix)\b)/i;
+const SVIX_BATCH_ENVELOPE = /\beventType\b[\s\S]{0,200}\bpayload\b|\bpayload\b[\s\S]{0,200}\beventType\b/;
+
+function hasSeparateWebhookHandler(live: string): boolean {
+  if (STANDARD_WEBHOOK_ONLY_PATTERN.test(live)) return true;
+  for (const match of live.matchAll(WEBHOOK_ROUTE_LITERAL)) {
+    if (!/(?:^|[/_-])fifo(?:$|[/_'"`-])/i.test(match[0])) return true;
+  }
+  return false;
+}
 const STRADDLE_POLLING_ENDPOINT = new RegExp([
   STRADDLE_POLLING_CONFIG,
   String.raw`\/consumer\/[A-Za-z0-9._-]+(?:\/commit)?(?:\b|[/?#'"\x60])`,
@@ -711,10 +742,17 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
         for (const [capability, pattern] of STRADDLE_CAPABILITY_PATTERNS) {
           if (pattern.test(live)) straddle.capabilities.add(capability);
         }
-        if (STRADDLE_WEBHOOK_PATTERN.test(live)) straddle.notifications.add('webhook');
         // A Polling Endpoint consumer's own timer loop is not status polling, so only an explicit poller counts there.
         const endpoint = STRADDLE_POLLING_ENDPOINT.test(live);
         if (endpoint) straddle.notifications.add('polling_endpoint');
+        const fifo = STRADDLE_FIFO_ENDPOINT.test(live)
+          || (SVIX_VERIFIER.test(live) && (SVIX_FIFO_BATCH.test(live) || (!endpoint && SVIX_BATCH_ENVELOPE.test(live))));
+        if (fifo) {
+          straddle.notifications.add('fifo_endpoint');
+          if (hasSeparateWebhookHandler(live)) straddle.notifications.add('webhook');
+        } else if (STRADDLE_WEBHOOK_PATTERN.test(live)) {
+          straddle.notifications.add('webhook');
+        }
         const timedRead = !endpoint && STRADDLE_SCHEDULED_STATUS_CHECK.test(live) && STRADDLE_STATUS_GET.test(live);
         if (timedRead || STRADDLE_STATUS_POLLER.test(live)) straddle.notifications.add('status_polling');
       }

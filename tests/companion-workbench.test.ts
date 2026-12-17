@@ -40,7 +40,7 @@ function session() {
       state: 'draft', label: 'Draft', detail: '', approvalHash: null, planPath: 'straddle-plan.md',
       visualPath: 'straddle-plan-visual.html', visualExists: true,
     },
-    decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', status: 'Confirmed' }],
+    decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', kind: 'answer' }],
   };
   let listener: ((next: CompanionViewSnapshot) => void) | undefined;
   const send = (patch: Partial<CompanionViewSnapshot>) => {
@@ -346,14 +346,24 @@ test('numbered mode previews locally, accepts a number, follows changes and disc
   assert.doesNotMatch(io.bytes(), /\x1b/);
 });
 
-test('numbered mode lists only settled decisions as confirmed, before and after a disconnect', { timeout: 3000 }, async t => {
+test('numbered mode renders Confirmed choices, Recommendations and assumptions, and Open decisions without mixing them', { timeout: 3000 }, async t => {
   const io = streams(t, false);
   const s = session();
-  const open = { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', status: 'open' };
-  s.send({ decisions: [open] });
+  const activeOpen = { number: '2', topic: 'Bank connection', choice: 'open (round 1)', source: 'open', kind: 'open' as const };
+  const otherOpen = { number: '3', topic: 'Refunds', choice: 'open (round 1)', source: 'open', kind: 'open' as const };
+  const recommendation = { number: '', topic: 'Notification path', choice: 'webhook endpoint', source: 'assumption (default)', kind: 'recommendation' as const };
+  s.send({ decisions: [activeOpen] });
   const result = runCompanionWorkbench(s.host, { ...io, plain: true });
   await io.see('Redirect buyer');
-  s.send({ decisions: [{ number: '1', topic: 'Business model', choice: 'Marketplace', source: 'Developer', status: 'settled' }, open] });
+  s.send({
+    decisions: [
+      { number: '1', topic: 'Business model', choice: 'Marketplace', source: 'developer', kind: 'answer' },
+      { number: '', topic: 'SDK', choice: 'TypeScript', source: 'package.json:4', kind: 'evidence' },
+      recommendation,
+      activeOpen,
+      otherOpen,
+    ],
+  });
   await io.see('Marketplace');
   s.send({ connection: 'disconnected', question: null, disconnectedBy: 'agent' });
   await io.see('Disconnected by agent');
@@ -361,9 +371,12 @@ test('numbered mode lists only settled decisions as confirmed, before and after 
   assert.equal(await result, 0);
   const [pending, connected, disconnected, ...rest] = io.bytes().split('Straddle Wizard · Companion').slice(1);
   assert.deepEqual(rest, []);
-  assert.doesNotMatch(pending!, /Confirmed decisions/);
-  for (const frame of [connected!, disconnected!]) assert.match(frame, /\n\nConfirmed decisions\n1\. Business model: Marketplace\nVisual: /);
-  assert.doesNotMatch(io.bytes(), /Bank connection/);
+  assert.doesNotMatch(pending!, /Confirmed choices|Recommendations and assumptions|Open decisions/);
+  assert.match(connected!, /\n\nConfirmed choices\n1\. Business model: Marketplace\n• SDK: TypeScript \(package\.json:4\)\n\nRecommendations and assumptions\n• Notification path: webhook endpoint \(assumption \(default\)\)\n\nOpen decisions\n3\. Refunds: open \(round 1\)\nVisual: /);
+  assert.doesNotMatch(connected!, /2\. Bank connection/);
+  assert.match(disconnected!, /Confirmed choices\n1\. Business model: Marketplace/);
+  assert.match(disconnected!, /Recommendations and assumptions\n• Notification path: webhook endpoint \(assumption \(default\)\)/);
+  assert.doesNotMatch(disconnected!, /Ready for Integrate or Test/);
 });
 
 test('a numbered terminal accepts Ctrl+C without turning a paste into an answer', { timeout: 3000 }, async t => {

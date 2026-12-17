@@ -11,8 +11,7 @@ import { Prompter } from '../src/ui.ts';
 import { ROOT, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
-// Continue, charges, marketplace, suggested SDK, webhook endpoint, Auto, Start.
-const AUTO_START = ['1', '1', '3', '', '1', '1', '1'];
+const AUTO_START = ['1', '1', '3', '1', '1'];
 const SETUP_SESSION = { 'straddle-setup': { steps: ['01-begin'], text: 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready","report":"ready"}' } };
 
 const TARGET = `${process.platform}-${process.arch}`;
@@ -216,7 +215,7 @@ test('a combined Setup through Test journey writes only on consent and retries a
       const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
       let text = '';
       output.on('data', chunk => { text += chunk; });
-      input.end(again ? '1\n1\n2\n' : `1\n1\n3\n\n1\n${choice === 'skip' ? '2' : '1'}\n2\n`);
+      input.end(again ? '1\n1\n2\n' : `1\n1\n3\n${choice === 'skip' ? '2' : '1'}\n2\n`);
       const opts = { repo, env, io: new Prompter(input, output, true), client: 'claude', mode: 'manual', exclude: [], bundlePath: SKILLS_SOURCE, offerLog: false };
       const code = await (again ? resume(opts) : start('integration', opts));
       assert.equal(code, 0, text);

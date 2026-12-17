@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { IntegrationDraft } from '../src/integration-draft.ts';
+import { planChoice } from '../src/plan-decisions.ts';
 import {
-  cliStore, environmentEnv, modelMatches, parseCliWorkspace, planModel, sandboxEnv, verifySandbox,
+  cliStore, environmentEnv, modelMatches, parseCliWorkspace, sandboxEnv, verifySandbox,
   workspaceAccess, workspaceIntegrationType, writeSandboxEnv,
 } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
@@ -41,10 +42,10 @@ test('never sends a live or multiline key and never treats malformed success as 
 
 test('Embed supports both platform models, but not Direct or an unresolved saved decision', () => {
   assert.equal(modelMatches('Direct', 'marketplace'), false);
-  assert.equal(modelMatches('Direct', planModel('`account`')!), true);
+  assert.equal(modelMatches('Direct', planChoice('integrationType', '`account`')!), true);
   assert.equal(modelMatches('Embed', 'direct'), false);
-  assert.equal(planModel('platform'), undefined);
-  assert.equal(planModel('not decided'), undefined);
+  assert.equal(planChoice('integrationType', 'platform'), undefined);
+  assert.equal(planChoice('integrationType', 'not decided'), undefined);
   assert.equal(modelMatches('Embed', 'not decided'), false);
   assert.equal(modelMatches('Embed', 'SaaS'), true);
   assert.equal(modelMatches('Embed', 'marketplace'), true);

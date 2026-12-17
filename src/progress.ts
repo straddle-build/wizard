@@ -5,123 +5,13 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { resolveAddCapability, type AddCapability } from './add.ts';
 import { readRepoFile } from './discovery.ts';
-import { outsideFence, stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
+import { stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
+import { header, section, tableRows } from './markdown.ts';
+import { planDecisionLog } from './plan-decisions.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName } from './programs.ts';
 import { sanitize } from './tui.ts';
 
-// The first `Label: value` line, plain or as a list item, as the skills write their status headers.
-export function header(textContent: string, label: string): string | undefined {
-  return new RegExp(`^[ \\t]*(?:- )?${label}:[ \\t]*(.*?)[ \\t]*$`, 'm').exec(textContent)?.[1];
-}
-
 export const oneLine = (value: string) => sanitize(value).replace(/\s+/g, ' ').trim();
-
-const TABLE_SEPARATOR_CELL = /^:?-{1,}:?$/;
-
-// The first section whose heading starts with `heading`, at any level from `##`, so a revised plan's
-// `## Future Sandbox writes (revised)` or a run's `### Server-side resources` still matches. It ends at the next heading
-// of the same or a higher level outside fenced code blocks.
-export function section(textContent: string, heading: string): string[] {
-  const lines = textContent.split(/\r?\n/);
-  const name = heading.toLowerCase();
-  const outside = outsideFence();
-  let start = -1;
-  let level = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!outside(line)) continue;
-    const match = /^(#{2,6}) +(.*)$/.exec(line.trim());
-    if (match && match[2]!.toLowerCase().startsWith(name)) {
-      start = i;
-      level = match[1]!.length;
-      break;
-    }
-  }
-  if (start < 0) return [];
-  const closes = new RegExp(`^#{1,${level}} `);
-  const body: string[] = [];
-  for (let i = start + 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (outside(line) && closes.test(line.trim())) break;
-    body.push(line);
-  }
-  return body;
-}
-
-// Splits one Markdown pipe-table row without breaking on pipes inside inline backtick code spans (single or
-// multi-backtick) or escaped `\|`.
-export function splitTableRow(line: string): string[] {
-  let s = line.trim();
-  if (s.startsWith('|')) s = s.slice(1);
-  const cells: string[] = [];
-  let current = '';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (ch === '`') {
-      let ticks = 1;
-      while (s[i + ticks] === '`') ticks++;
-      let close = -1;
-      for (let j = i + ticks; j < s.length;) {
-        if (s[j] === '`') {
-          let run = 1;
-          while (s[j + run] === '`') run++;
-          if (run === ticks) { close = j; break; }
-          j += run;
-        } else {
-          j++;
-        }
-      }
-      if (close >= 0) {
-        current += s.slice(i, close + ticks);
-        i = close + ticks - 1;
-      } else {
-        current += s.slice(i, i + ticks);
-        i += ticks - 1;
-      }
-      continue;
-    }
-    if (ch === '\\' && s[i + 1] === '|') {
-      current += '|';
-      i++;
-      continue;
-    }
-    if (ch === '|') {
-      if (i === s.length - 1) break;
-      cells.push(current.trim());
-      current = '';
-      continue;
-    }
-    current += ch;
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-export function tableRows(lines: readonly string[]): Record<string, string>[] {
-  const outside = outsideFence();
-  const table: string[] = [];
-  let inTable = false;
-  for (const line of lines) {
-    if (!outside(line)) {
-      if (inTable) break;
-      continue;
-    }
-    if (line.trim().startsWith('|')) {
-      inTable = true;
-      table.push(line);
-    } else if (inTable) {
-      break;
-    }
-  }
-  if (table.length < 2) return [];
-  const head = splitTableRow(table[0]!);
-  const sep = splitTableRow(table[1]!);
-  const startRow = sep.length > 0 && sep.every((c) => TABLE_SEPARATOR_CELL.test(c)) ? 2 : 1;
-  return table.slice(startRow).map((l) => {
-    const row = splitTableRow(l);
-    return Object.fromEntries(head.map((h, i) => [h, row[i] ?? '']));
-  });
-}
 
 // `not ready (2 gaps)` → `not ready`.
 const statusWord = (value: string | undefined) => value?.split(' (')[0]!.trim().toLowerCase();
@@ -157,11 +47,25 @@ export function isAdoptedBaseline(planText: string): boolean {
   return statusWord(header(planText, 'Plan origin')) === 'adopted';
 }
 
-export function planApprovalFromText(file: string, text: string, capability?: AddCapability): PlanApprovalStatus {
-  const adopted = isAdoptedBaseline(text);
+export function planApprovalFromText(file: string, text: string, capability?: AddCapability, adoptedOverride?: boolean): PlanApprovalStatus {
+  const adopted = isAdoptedBaseline(text) || Boolean(adoptedOverride);
   const planState = header(text, 'Plan state') ?? 'not recorded';
   if (statusWord(planState) !== 'approved') {
     return { file, state: 'unapproved', adopted, planState, hash: null, detail: `Plan state: ${planState}` };
+  }
+  if (adopted) {
+    const pending = planDecisionLog(text).adoptionPending;
+    if (pending.length > 0) {
+      const count = pending.length;
+      return {
+        file,
+        state: 'unapproved',
+        adopted,
+        planState,
+        hash: null,
+        detail: `Adopted baseline still has ${count} unconfirmed inferred or assumed ${count === 1 ? 'decision' : 'decisions'}`,
+      };
+    }
   }
   if (file === ADD_PLAN) {
     const rawTarget = header(text, 'Target capability');
@@ -181,11 +85,11 @@ export function planApprovalFromText(file: string, text: string, capability?: Ad
   return { file, state: 'approved', adopted, planState, hash, detail: 'Plan state: Approved. The plan is unchanged.' };
 }
 
-export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN, capability?: AddCapability): PlanApprovalStatus {
+export function planApprovalStatus(repo: string, exclude: readonly string[], file: string = INTEGRATION_PLAN, capability?: AddCapability, adoptedOverride?: boolean): PlanApprovalStatus {
   const plan = readRepoFile(repo, file, exclude);
-  if (plan.kind === 'absent') return { file, state: 'missing', adopted: false, planState: null, hash: null, detail: 'not written yet' };
-  if (plan.kind === 'skipped') return { file, state: 'skipped', adopted: false, planState: null, hash: null, detail: `not opened: ${plan.reason}` };
-  return planApprovalFromText(file, plan.text, capability);
+  if (plan.kind === 'absent') return { file, state: 'missing', adopted: Boolean(adoptedOverride), planState: null, hash: null, detail: 'not written yet' };
+  if (plan.kind === 'skipped') return { file, state: 'skipped', adopted: Boolean(adoptedOverride), planState: null, hash: null, detail: `not opened: ${plan.reason}` };
+  return planApprovalFromText(file, plan.text, capability, adoptedOverride);
 }
 
 // `hash`: the plan hash the file is for: a finished plan's approved hash, or the `Plan hash:` a report names.
@@ -193,10 +97,10 @@ export interface StepRecord { done: boolean; detail: string; hash?: string }
 type Read = (name: string) => { text: string } | { missing: string };
 
 // A plan is done when it says Approved and its recorded hash is the current content's: an edit after approval voids it.
-function planRecord(read: Read, file: string, capability?: AddCapability): StepRecord {
+function planRecord(read: Read, file: string, capability?: AddCapability, adoptedOverride?: boolean): StepRecord {
   const plan = read(file);
   if ('missing' in plan) return { done: false, detail: plan.missing };
-  const status = planApprovalFromText(file, plan.text, capability);
+  const status = planApprovalFromText(file, plan.text, capability, file === INTEGRATION_PLAN && Boolean(adoptedOverride));
   return status.state === 'approved'
     ? { done: true, detail: status.detail, hash: status.hash! }
     : { done: false, detail: status.detail };
@@ -204,7 +108,7 @@ function planRecord(read: Read, file: string, capability?: AddCapability): StepR
 
 // A report is done when its Status says so and, where it names a plan, it was made for the current approved plan: the
 // plan its `Plan:` line names.
-function reportRecord(read: Read, file: string, complete: string, forPlan: boolean, requiredPlanFile?: string, capability?: AddCapability): StepRecord {
+function reportRecord(read: Read, file: string, complete: string, forPlan: boolean, requiredPlanFile?: string, capability?: AddCapability, adoptedOverride?: boolean): StepRecord {
   const report = read(file);
   if ('missing' in report) return { done: false, detail: report.missing };
   const status = header(report.text, 'Status') ?? 'not recorded';
@@ -218,7 +122,7 @@ function reportRecord(read: Read, file: string, complete: string, forPlan: boole
   }
   // `./straddle-migration-plan.md` names the same file.
   const planFile = requiredPlanFile ?? (normalizedPlan === MIGRATION_PLAN ? MIGRATION_PLAN : INTEGRATION_PLAN);
-  const plan = planRecord(read, planFile, capability);
+  const plan = planRecord(read, planFile, capability, adoptedOverride);
   if (!plan.done) return { done: false, detail: `Status: ${status}, but ${planFile} is not approved as it stands`, hash };
   if (hash !== plan.hash) return { done: false, detail: `Status: ${status}, but for an earlier version of ${planFile}`, hash };
   const gap = file === 'straddle-test-evidence.md' || file === ADD_TEST_EVIDENCE ? testEvidenceIncompleteReason(report.text) : null;
@@ -227,16 +131,17 @@ function reportRecord(read: Read, file: string, complete: string, forPlan: boole
 }
 
 // What the step's contract file says, read under discovery's boundary: never a symlink or an excluded path.
-export function stepRecord(repo: string, exclude: readonly string[], skill: SkillName, program?: ProgramName, capability?: AddCapability): StepRecord | null {
+export function stepRecord(repo: string, exclude: readonly string[], skill: SkillName, program?: ProgramName, capability?: AddCapability, adoptedOverride?: boolean): StepRecord | null {
   const record = skillRecordFor(skill, program);
   if (!record) return null;
   const read: Read = (name) => {
     const f = readRepoFile(repo, name, exclude);
     return f.kind === 'read' ? { text: f.text } : { missing: f.kind === 'absent' ? 'not written yet' : `not opened: ${f.reason}` };
   };
-  if (!record.finished) return planRecord(read, record.file, capability);
+  const adopted = Boolean(adoptedOverride || program === 'adopt');
+  if (!record.finished) return planRecord(read, record.file, capability, adopted);
   // Setup comes before any plan; every later report counts only for the current approved plan.
-  return reportRecord(read, record.file, record.finished, skill !== 'straddle-setup', record.planFile, capability);
+  return reportRecord(read, record.file, record.finished, skill !== 'straddle-setup', record.planFile, capability, adopted);
 }
 
 export interface StepProgress {
@@ -257,9 +162,9 @@ export interface StepProgress {
 }
 
 // `observed`: the client shows the Wizard the agent's handoffs (Claude Code and Codex in Auto).
-export function progress(repo: string, exclude: readonly string[], steps: ReadonlyArray<{ skill: SkillName; total: number }>, events: readonly ObservedEvent[], observed: boolean, program?: ProgramName, capability?: AddCapability): StepProgress[] {
+export function progress(repo: string, exclude: readonly string[], steps: ReadonlyArray<{ skill: SkillName; total: number }>, events: readonly ObservedEvent[], observed: boolean, program?: ProgramName, capability?: AddCapability, adoptedOverride?: boolean): StepProgress[] {
   const items = steps.map(({ skill, total }) => {
-    const record = stepRecord(repo, exclude, skill, program, capability);
+    const record = stepRecord(repo, exclude, skill, program, capability, adoptedOverride);
     const entered = stepEntries(events, skill).length;
     const reported = events.findLast((e) => e.kind === 'marker' && e.marker.skill === skill && e.marker.kind !== 'progress');
     const marker = reported?.kind === 'marker' ? reported.marker : undefined;
@@ -297,36 +202,6 @@ export function statusLine(items: readonly StepProgress[], start?: SkillName): s
   const from = Math.max(0, items.findIndex((p) => p.skill === start));
   const current = items.findIndex((p, i) => i >= from && !p.finished);
   return items.map((p, i) => `${skillRoute(p.skill).title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
-}
-
-export const PLAN_LABELS = {
-  products: 'products',
-  integrationType: 'integration type',
-  sdk: 'SDK',
-  notificationPath: 'notification path',
-  bankConnection: 'bank connection',
-} as const;
-
-export type PlanDecisionKey = keyof typeof PLAN_LABELS;
-export type PlanDecisions = Partial<Record<PlanDecisionKey, string>>;
-
-const UNSETTLED_ANSWER = /^(?:open(?:\s|\(|$)|unresolved\b|unverified\b|inferred\b|assumption\b|not decided\b|unknown\b|tbd\b|none$|n\/a$|-+$)/i;
-const UNSETTLED_QUALIFIER = /\((?:inferred|unverified|assumption|open|unresolved)\b/i;
-const UNSETTLED_SOURCE = /^(?:inferred\b|assumption\b|unverified\b|open(?:\s|\(|$)|unresolved\b)/i;
-
-// What the integration plan's Decisions table settles, in any plan state. Template placeholders (`a / b`),
-// `open (round N)`, `Unresolved`, and unverified/inferred/assumed entries settle nothing (plan-template.md, Decisions).
-export function extractPlanDecisions(planText: string): PlanDecisions {
-  const settled: PlanDecisions = {};
-  for (const row of tableRows(section(planText, 'Decisions'))) {
-    const key = (Object.keys(PLAN_LABELS) as PlanDecisionKey[]).find((k) => PLAN_LABELS[k].toLowerCase() === row.Decision?.toLowerCase());
-    const answer = sanitize(row.Answer ?? '').trim();
-    const bareAnswer = answer.replace(/`/g, '').trim();
-    if (!key || !bareAnswer || bareAnswer.includes(' / ') || bareAnswer.startsWith('<') || UNSETTLED_ANSWER.test(bareAnswer) || UNSETTLED_QUALIFIER.test(bareAnswer)) continue;
-    if (UNSETTLED_SOURCE.test(sanitize(row.Source ?? '').replace(/`/g, '').trim())) continue;
-    settled[key] = answer;
-  }
-  return settled;
 }
 
 // Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each

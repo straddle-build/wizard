@@ -10,14 +10,16 @@ import {
 } from './choice-ask.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
+import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
-import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
-import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
+import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
-import type { WizardEnvironment } from './programs.ts';
-import { stepRecord } from './progress.ts';
-import { loadReceipt, type Choices, type Receipt } from './receipt.ts';
-import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { planChoice } from './plan-decisions.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, type WizardEnvironment } from './programs.ts';
+import { planApprovalStatus, stepRecord } from './progress.ts';
+import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
+import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type Option } from './ui.ts';
@@ -430,8 +432,22 @@ export class Workspace extends Prompter {
     let detection: PickerDetection | undefined;
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
-    const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan')?.done;
-    const savedModel = fresh ? undefined : planModel(planDecisions(scope).integrationType);
+    const legacyAdopted = isAdoptedReceipt(saved);
+    const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan', saved?.program, saved?.context.addCapability, legacyAdopted)?.done;
+    const savedChoice = savedDelivery(context);
+    let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
+    let deliveryEdited = false;
+    const { planLog, migrationPath, delivery: initialDelivery } = repoDelivery(scope.repo, scope.exclude, context, {
+      fresh,
+      saved: developerDelivery,
+    });
+    const savedModel = planChoice('integrationType', planLog.settled.integrationType);
+    const savedProducts = planChoice('products', planLog.settled.products);
+    const savedSdk = planChoice('sdk', planLog.settled.sdk);
+    const detectedSdk = detectSdkForContext(context);
+    const developerSdk = context.choices?.sdk && context.sdkSource !== 'detected' ? context.choices.sdk : undefined;
+    const initialSdk = savedSdk ?? developerSdk ?? detectedSdk;
+    const initialSdkSource: SdkSource = savedSdk || developerSdk ? 'developer' : 'detected';
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
     const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
@@ -439,11 +455,26 @@ export class Workspace extends Prompter {
       ?? (portableManual ? 'existing' as const : undefined)
       ?? launcher
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
-    const draft = new IntegrationDraft({
+    const initialAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = {
       ...context.choices,
+      ...(savedProducts ? { products: savedProducts } : {}),
       ...(savedModel ? { integrationType: savedModel } : {}),
+      notificationPath: initialDelivery.value ?? undefined,
       client: fixedClient,
       mode: opts.mode ?? saved?.mode ?? undefined,
+    };
+    if (initialSdk) initialAnswers.sdk = initialSdk;
+    else delete initialAnswers.sdk;
+    const draft = new IntegrationDraft(initialAnswers, {
+      notificationSource: initialDelivery.source,
+      detectedDeliveries: detectedDeliveries(context.straddleUsage),
+      sdkSource: initialSdkSource,
+    });
+    const resolveDraftDelivery = () => resolveDelivery({
+      planRow: planLog.byKey.notificationPath,
+      migrationPath,
+      saved: developerDelivery,
+      usage: context.straddleUsage,
     });
     const readinessPromise = fixedClient ? null : detectAgentReadiness(opts.env, probeSignal);
     let readinessApplied = !readinessPromise;
@@ -491,11 +522,15 @@ export class Workspace extends Prompter {
         const clientPicker = field === 'client'
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
-        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, sdkForLanguage[language], access);
+        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, detectSdkForContext(context) ?? sdkForLanguage[language], access);
         let client = draft.answers.client;
+        const deliveryConflictLines = field === 'notificationPath'
+          ? deliveryLines(resolveDraftDelivery(), 'tui').filter((line) => line.startsWith('Conflict:') || line.startsWith('Warning:'))
+          : [];
         const pageLines = [
           ...(saveWarning ? [saveWarning] : []),
           ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
+          ...deliveryConflictLines,
         ];
         saveWarning = undefined;
         const page = this.page({
@@ -526,7 +561,16 @@ export class Workspace extends Prompter {
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
         else if (action.kind === 'sandbox') changeConnection = true;
         else if (action.kind === 'choose') {
-          if (field !== 'client') draft.choose(field, action.index);
+          if (field !== 'client') {
+            draft.choose(field, action.index);
+            if (field === 'notificationPath' && draft.answers.notificationPath && draft.answers.notificationPath !== 'not decided') {
+              developerDelivery = { value: draft.answers.notificationPath as Delivery, source: 'developer' };
+              deliveryEdited = true;
+              const resolved = resolveDraftDelivery();
+              if (resolved.value) draft.answers.notificationPath = resolved.value;
+              draft.notificationSource = resolved.source;
+            }
+          }
           else {
             const choice = clientPicker!.items[action.index]!.value;
             if (choice === 'catalog') {
@@ -546,7 +590,11 @@ export class Workspace extends Prompter {
               }
             }
           }
-        } else if (action.kind === 'correct') await correct?.();
+        } else if (action.kind === 'correct') {
+          await correct?.();
+          draft.setDetectedSdk(detectSdkForContext(context));
+          this.summary = draft.summary();
+        }
         continue;
       }
       const answers = draft.complete()!;
@@ -554,8 +602,22 @@ export class Workspace extends Prompter {
       const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
       const model = savedModel ?? choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
-      const needKey = setupDone && planDone && session.kind !== 'connected' && session.kind !== 'saved';
-      const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan' : !setupDone ? 'straddle-setup' : 'the next unfinished step';
+      const currentDelivery = resolveDraftDelivery();
+      const planApproval = !fresh && currentDelivery.conflicts.some((c) => c.kind === 'plan')
+        ? (currentDelivery.planOrigin === 'migration-plan'
+          ? { skill: 'straddle-migrate' as const, approval: planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN) }
+          : planDone
+            ? { skill: 'straddle-plan' as const, approval: planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted) }
+            : null)
+        : null;
+      const planRevision = planApproval?.approval.state === 'approved' && planApproval.approval.hash
+        && (deliveryEdited || saved?.context.planRevisionFor === planApproval.approval.hash)
+        ? planApproval.skill
+        : null;
+      const needKey = setupDone && planDone && !planRevision && session.kind !== 'connected' && session.kind !== 'saved';
+      const first = session.kind === 'plan' || (setupDone && !planDone) ? 'straddle-plan'
+        : !setupDone ? 'straddle-setup'
+          : planRevision ?? 'the next unfinished step';
       const handoff = session.kind === 'plan' ? `Plan only. ${setupDone ? 'Setup complete.' : 'Setup stays pending.'} No Straddle API requests.`
         : session.kind === 'setup' ? 'Setup stops on blockers. Connect a verified CLI key before implementation.'
           : session.kind === 'saved' ? 'Your agent must confirm the saved CLI login targets Sandbox before requests.'
@@ -563,12 +625,20 @@ export class Workspace extends Prompter {
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
         : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
+      const mixedDelivery = currentDelivery.conflicts.some((c) => c.kind === 'mixed');
+      const deliveryReviewLines = deliveryLines(currentDelivery, 'tui');
       const warningLines = saveWarning ? [saveWarning] : [];
       saveWarning = undefined;
       const review = this.page({
-        ...shared, kind: 'review', title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : 'Review your integration', lines: [
+        ...shared, kind: 'review',
+        title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : mixedDelivery ? 'Resolve payment updates' : 'Review your integration',
+        lines: [
           ...warningLines,
           ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
+          ...deliveryReviewLines,
+          ...(planRevision ? [first === planRevision
+            ? `Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
+            : `Payment updates now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
@@ -576,13 +646,18 @@ export class Workspace extends Prompter {
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
           'Returning to Wizard is optional. Companion won’t start automatically.',
         ], items: [
-          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
+          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : mixedDelivery ? 'Edit payment updates' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
           { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
           { label: 'Discard draft and go Home' },
         ]
       });
       const action = await this.show(review);
-      if (action.kind === 'correct') { await correct?.(); continue; }
+      if (action.kind === 'correct') {
+        await correct?.();
+        draft.setDetectedSdk(detectSdkForContext(context));
+        this.summary = draft.summary();
+        continue;
+      }
       if (action.kind === 'jump') { draft.jump(fields[action.index]!); continue; }
       if (action.kind === 'sandbox') { changeConnection = true; continue; }
       if (action.kind === 'choose' && action.index === 2) return null;
@@ -593,6 +668,7 @@ export class Workspace extends Prompter {
       }
       if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
       if (mismatch || needKey) { changeConnection = true; continue; }
+      if (mixedDelivery) { draft.jump('notificationPath'); continue; }
       for (; ;) {
         const result = await this.check({ ...opts, env }, answers);
         if (!result) break;
@@ -636,7 +712,9 @@ export class Workspace extends Prompter {
         this.sandbox = session;
         this.notice = connectionLabel(session);
         this.checked = result.state;
-        return { client, mode, choices, bundle: result.bundle, env };
+        const persisted = persistDelivery(developerDelivery);
+        const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
+        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, deliveryEdited, bundle: result.bundle, env };
       }
     }
   }

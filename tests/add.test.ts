@@ -142,6 +142,20 @@ test('webhooks are optional for Polling Endpoints unless a status loop also need
   assert.match(addPlanPrompt('webhooks', { usage }), /replace status polling loops with signed webhooks/);
 });
 
+test('webhooks are optional for FIFO endpoints unless a status loop also needs replacing', () => {
+  const usage: StraddleUsage = {
+    capabilities: ['charges'], notifications: ['fifo_endpoint'], directApi: false, files: ['src/fifo.ts'],
+  };
+  assert.equal(isCapabilityDetected('webhooks', usage), false);
+  assert.match(capabilityPickerHint('webhooks', usage), /optional; FIFO endpoint already detected/);
+  const plan = addPlanPrompt('webhooks', { usage });
+  assert.match(plan, /FIFO endpoint.*already in use/i);
+  assert.doesNotMatch(plan, /status polling|deprecated/i);
+
+  usage.notifications.push('status_polling');
+  assert.match(capabilityPickerHint('webhooks', usage), /recommended; status polling detected/);
+});
+
 test('addPlanPrompt and addBuildPrompt target additive contract files and preserve prior integration reports', () => {
   const pollingUsage: StraddleUsage = {
     capabilities: ['charges'],
