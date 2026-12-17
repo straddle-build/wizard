@@ -21,13 +21,13 @@ import { field, parseJson, text } from './json.ts';
 import { bundledCli, type StraddleCli } from './straddle-cli.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { wizardCommandPrefix } from './command.ts';
+import { dashboardApiKeysGuidance } from './dashboard.ts';
 
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
 const MIN_NODE_REQUIREMENT = '>=22.18';
 const CLI_DOCTOR_TIMEOUT_MS = 20_000;
-const MISSING_KEY_HINT = 'Set `STRADDLE_API_KEY` and `STRADDLE_ENVIRONMENT=sandbox` in your shell. For instructions on obtaining a key, run `straddle auth setup`.';
-
+const MISSING_KEY_HINT = `Save a Sandbox key with \`straddle auth set-token --stdin\`, or set \`STRADDLE_API_KEY\` and \`STRADDLE_ENVIRONMENT=sandbox\` in your shell. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`;
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export type DoctorCliAuthState =
@@ -216,8 +216,10 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
   const rawVerification = field(envelope, 'auth_verification');
   const verificationStatus = isPlainObject(rawVerification) ? text(field(rawVerification, 'status')) : undefined;
   const keyEnv = isPlainObject(rawVerification) ? officialEnvironmentName(field(rawVerification, 'key_origin')) : null;
+  const targetEnv = (isPlainObject(rawVerification) ? officialEnvironmentName(field(rawVerification, 'origin')) : null)
+    ?? officialEnvironmentName(field(envelope, 'base_url'))
+    ?? 'selected';
   const capabilities = parseCapabilities(field(envelope, 'capabilities'));
-
   const hints: string[] = [];
   if (configError) {
     hints.push('Fix or recreate the Straddle CLI configuration file reported by `straddle doctor`.');
@@ -251,12 +253,14 @@ async function checkCli(cli: StraddleCli, env: NodeJS.ProcessEnv, prefix: string
     auth = 'wrong_environment';
     hints.push(
       keyEnv
-        ? `The configured key authenticates against ${keyEnv}. Set \`STRADDLE_ENVIRONMENT=${keyEnv}\` or use a key for the selected environment.`
-        : 'The configured key belongs to the other Straddle environment. Align `STRADDLE_ENVIRONMENT` with your key.',
+        ? `The configured key authenticates against ${keyEnv}. Run \`straddle auth status --agent\` and set \`STRADDLE_ENVIRONMENT=${keyEnv}\`, or use a key for the selected environment (${dashboardApiKeysGuidance(targetEnv)}).`
+        : `The configured key belongs to the other Straddle environment. Run \`straddle auth status --agent\` and align \`STRADDLE_ENVIRONMENT\` with your key, or check Dashboard API keys: ${dashboardApiKeysGuidance(targetEnv)}`,
     );
   } else if (verificationStatus === 'invalid') {
     auth = 'invalid_credentials';
-    hints.push('Straddle rejected `STRADDLE_API_KEY`. Verify the key is active and belongs to the selected environment.');
+    hints.push(
+      `Straddle rejected \`STRADDLE_API_KEY\`. Run \`straddle auth status --agent\` or save a replacement key with \`straddle auth set-token --stdin\`, or check Dashboard API keys: ${dashboardApiKeysGuidance(targetEnv)}`,
+    );
   } else {
     auth = 'error';
     hints.push(`Credential verification failed. Check Straddle API connectivity and configuration, then re-run \`${prefix} doctor\`.`);

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import type { DoctorReport } from '../src/doctor.ts';
+import { runDoctor, type DoctorReport } from '../src/doctor.ts';
+import { runMcpTutorial } from '../src/mcp-tutorial.ts';
 import { fakeClaude, nextRepo, runWizard, tempDir } from './helpers.ts';
-
 function snapshotTree(root: string): Record<string, string> {
   const entries: Record<string, string> = {};
   const walk = (rel: string): void => {
@@ -159,9 +160,14 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     assert.equal(missingKeyRes.code, 1, missingKeyRes.stdout + missingKeyRes.stderr);
     const missingKey = JSON.parse(missingKeyRes.stdout) as DoctorReport;
     assert.equal(missingKey.cli.auth, 'missing_credentials');
+    const missingHints = missingKey.hints.join('\n');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
-    assert.match(missingKey.hints.join('\n'), /`straddle auth setup`/);
-    assert.match(missingKey.hints.join('\n'), /`straddle wizard mcp add --client/);
+    assert.match(missingHints, /`straddle auth set-token --stdin`/);
+    assert.ok(missingHints.includes('https://dashboard.straddle.com/api-keys'));
+    assert.match(missingHints, /Select Sandbox and the matching account in the Dashboard\./);
+    assert.ok(missingHints.indexOf('straddle auth set-token --stdin') < missingHints.indexOf('https://dashboard.straddle.com/api-keys'));
+    assert.doesNotMatch(missingHints, /`straddle auth setup`/);
+    assert.match(missingHints, /`straddle wizard mcp add --client/);
 
     const plainMissing = await runWizard(['doctor'], {
       cwd: repo,
@@ -170,6 +176,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     assert.equal(plainMissing.code, 1);
     assert.match(plainMissing.stdout, /Overall: FAIL/);
     assert.match(plainMissing.stdout, /missing credentials/);
+    assert.ok(plainMissing.stdout.includes('https://dashboard.straddle.com/api-keys'));
   } finally {
     await healthyApi.close();
   }
@@ -199,18 +206,24 @@ test('wizard mcp tutorial refuses Production environment in plain and JSON modes
   assert.equal(parsed.endpoint, 'https://mcp.straddle.com/mcp');
   assert.equal(parsed.tool, 'straddle_get_account_context');
   assert.equal(parsed.environment, undefined);
-  assert.match(parsed.remediation.join('\n'), /`straddle wizard mcp tutorial`/);
+  const prodRemediation = parsed.remediation.join('\n');
+  assert.match(prodRemediation, /`straddle wizard mcp tutorial`/);
+  assert.match(prodRemediation, /`straddle wizard mcp add --client <client>`/);
+  assert.ok(prodRemediation.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(prodRemediation, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(prodRemediation.indexOf('mcp add --client') < prodRemediation.indexOf('https://dashboard.straddle.com/api-keys'));
 
   const plainRes = await runWizard(['mcp', 'tutorial'], {
     cwd: repo,
-    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production', npm_command: 'exec', npm_execpath: '/usr/bin/npm' }),
+    env: isolatedHomeEnv({ STRADDLE_ENVIRONMENT: 'production', npm_command: 'exec', npm_execpath: '/bin/npm' }),
   });
   assert.equal(plainRes.code, 1);
   assert.match(plainRes.stdout, /production_refused|STRADDLE_ENVIRONMENT/i);
   assert.match(plainRes.stdout, /`npx @straddlecom\/wizard@latest mcp tutorial`/);
+  assert.ok(plainRes.stdout.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(plainRes.stdout, /Select Sandbox and the matching account in the Dashboard\./);
   assert.deepEqual(snapshotTree(repo), before);
 });
-
 test('plugin commands for session-only clients explain how to load skills without downloading or writing files', async () => {
   const repo = nextRepo();
   const before = snapshotTree(repo);
@@ -361,4 +374,105 @@ test('machine routes reject unexpected positionals and undeclared flags consiste
   assert.equal(parsed.ok, false);
   assert.equal(parsed.exitCode, 2);
   assert.match(parsed.reason ?? '', /--preview.*not supported.*straddle-wizard review/);
+});
+
+test('doctor wrong_environment and invalid_credentials hints offer CLI checks first and link directly to /api-keys', async () => {
+  const makeStub = (payload: Record<string, unknown>) => {
+    const dir = tempDir('doctor-stub');
+    const script = join(dir, 'straddle');
+    const escaped = JSON.stringify(payload).replaceAll("'", "'\\''");
+    writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${escaped}'\nexit 1\n`, 'utf8');
+    chmodSync(script, 0o755);
+    return { kind: 'bundled' as const, path: script, version: '1.2.0', packageName: '@straddlecom/cli' };
+  };
+
+  const wrongEnv = await runDoctor({
+    env: isolatedHomeEnv({ STRADDLE_API_KEY: 'sk_live_fixture_key' }),
+    cli: makeStub({
+      version: '1.2.0',
+      config: 'ok',
+      base_url: 'https://sandbox.straddle.com',
+      auth: 'configured',
+      api: 'reachable',
+      auth_verification: { status: 'wrong_environment', origin: 'https://sandbox.straddle.com', key_origin: 'https://production.straddle.com' },
+      capabilities: { charges: null, payouts: null, embed: null, account_id: null },
+    }),
+  });
+  assert.equal(wrongEnv.cli.auth, 'wrong_environment');
+  const wrongHints = wrongEnv.hints.join('\n');
+  assert.match(wrongHints, /`straddle auth status --agent`/);
+  assert.match(wrongHints, /`STRADDLE_ENVIRONMENT=production`/);
+  assert.ok(wrongHints.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(wrongHints, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(wrongHints.indexOf('straddle auth status --agent') < wrongHints.indexOf('https://dashboard.straddle.com/api-keys'));
+
+  const invalid = await runDoctor({
+    env: isolatedHomeEnv({ STRADDLE_API_KEY: 'sk_test_fixture_bad' }),
+    cli: makeStub({
+      version: '1.2.0',
+      config: 'ok',
+      base_url: 'https://sandbox.straddle.com',
+      auth: 'configured',
+      api: 'reachable',
+      auth_verification: { status: 'invalid', origin: 'https://sandbox.straddle.com' },
+      capabilities: { charges: null, payouts: null, embed: null, account_id: null },
+    }),
+  });
+  assert.equal(invalid.cli.auth, 'invalid_credentials');
+  const invalidHints = invalid.hints.join('\n');
+  assert.match(invalidHints, /`straddle auth status --agent`/);
+  assert.match(invalidHints, /`straddle auth set-token --stdin`/);
+  assert.ok(invalidHints.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(invalidHints, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(invalidHints.indexOf('straddle auth status --agent') < invalidHints.indexOf('https://dashboard.straddle.com/api-keys'));
+});
+
+test('mcp tutorial authFailure and live-key production_refused offer CLI/OAuth actions first and link directly to /api-keys', async () => {
+  const runCapture = async (env: NodeJS.ProcessEnv, fetchImpl: typeof globalThis.fetch) => {
+    const stream = new PassThrough();
+    let out = '';
+    stream.on('data', chunk => { out += String(chunk); });
+    const code = await runMcpTutorial({ env, json: true, stdout: stream, fetch: fetchImpl });
+    return { code, parsed: JSON.parse(out) as { ok: boolean; code: string; remediation: string[] } };
+  };
+
+  const bearerFail = await runCapture(
+    { STRADDLE_API_KEY: 'sk_test_rejected_key' },
+    async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } }),
+  );
+  assert.equal(bearerFail.code, 1);
+  assert.equal(bearerFail.parsed.code, 'auth_failed');
+  const bearerText = bearerFail.parsed.remediation.join('\n');
+  assert.match(bearerText, /`straddle auth status --agent`/);
+  assert.ok(bearerText.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(bearerText, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(bearerText.indexOf('straddle auth status --agent') < bearerText.indexOf('https://dashboard.straddle.com/api-keys'));
+  assert.doesNotMatch(bearerText, /in the Straddle Dashboard\./);
+
+  const oauthChallenge = await runCapture(
+    {},
+    async () => new Response(JSON.stringify({ error: 'unauthorized' }), {
+      status: 401,
+      headers: { 'content-type': 'application/json', 'www-authenticate': 'Bearer resource_metadata="https://mcp.straddle.com/.well-known/oauth-protected-resource"' },
+    }),
+  );
+  assert.equal(oauthChallenge.code, 1);
+  assert.equal(oauthChallenge.parsed.code, 'auth_required');
+  const oauthText = oauthChallenge.parsed.remediation.join('\n');
+  assert.match(oauthText, /`straddle-wizard mcp add --client <client>`/);
+  assert.ok(oauthText.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(oauthText, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(oauthText.indexOf('mcp add --client') < oauthText.indexOf('https://dashboard.straddle.com/api-keys'));
+
+  const liveKeyRefused = await runCapture(
+    { STRADDLE_API_KEY: 'sk_live_never_send_fixture' },
+    async () => { throw new Error('must not fetch'); },
+  );
+  assert.equal(liveKeyRefused.code, 1);
+  assert.equal(liveKeyRefused.parsed.code, 'production_refused');
+  const liveText = liveKeyRefused.parsed.remediation.join('\n');
+  assert.match(liveText, /`straddle-wizard mcp add --client <client>`/);
+  assert.ok(liveText.includes('https://dashboard.straddle.com/api-keys'));
+  assert.match(liveText, /Select Sandbox and the matching account in the Dashboard\./);
+  assert.ok(liveText.indexOf('mcp add --client') < liveText.indexOf('https://dashboard.straddle.com/api-keys'));
 });

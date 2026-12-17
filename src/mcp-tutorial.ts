@@ -1,4 +1,5 @@
 import { API_MCP_URL, CONNECT_MCP_GUIDE } from './clients.ts';
+import { dashboardApiKeysGuidance } from './dashboard.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { parseJson, text } from './json.ts';
 import { WIZARD_VERSION } from './version.ts';
@@ -94,7 +95,7 @@ function authFailure({ authMode, prefix }: RequestContext, httpStatus: number, w
       `Hosted Straddle API MCP (${API_MCP_URL}) requires authentication${challenged ? ' (OAuth challenge received)' : ''}. Wizard does not extract client OAuth tokens or read .env/credential stores.`,
       [
         `Keyless OAuth (coding client): run \`${prefix} mcp add --client <client>\` or install the Straddle plugin, sign in via Clerk OAuth choosing Sandbox, and run \`straddle_get_account_context\` in your client.`,
-        `Direct Bearer (terminal check): \`export STRADDLE_API_KEY=<your-sandbox-key>\` and \`export STRADDLE_ENVIRONMENT=sandbox\`, then re-run \`${prefix} mcp tutorial\`.`,
+        `Direct Bearer (terminal check): \`export STRADDLE_API_KEY=<your-sandbox-key>\` and \`export STRADDLE_ENVIRONMENT=sandbox\`, then re-run \`${prefix} mcp tutorial\`. Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
         `MCP auth guide: ${CONNECT_MCP_GUIDE}`,
       ],
       httpStatus,
@@ -105,8 +106,8 @@ function authFailure({ authMode, prefix }: RequestContext, httpStatus: number, w
     'bearer',
     `Hosted Straddle API MCP rejected the bearer credential in STRADDLE_API_KEY (HTTP ${httpStatus}).`,
     [
-      'Verify STRADDLE_API_KEY is an active Sandbox API key in the Straddle Dashboard.',
-      'Run `straddle auth status --agent` to check key presence without printing its value, or unset STRADDLE_API_KEY to use keyless OAuth in your coding client.',
+      `Run \`straddle auth status --agent\` to check key presence without printing its value, or unset STRADDLE_API_KEY to use keyless OAuth in your coding client (\`${prefix} mcp add --client <client>\`).`,
+      `Or verify your active Sandbox API key in the Dashboard: ${dashboardApiKeysGuidance('sandbox')}`,
       `MCP auth guide: ${CONNECT_MCP_GUIDE}`,
     ],
     httpStatus,
@@ -148,8 +149,8 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'bearer',
         'Refusing to run MCP tutorial: STRADDLE_API_KEY looks like a Production key (sk_live_).',
         [
-          'Export a Sandbox API key (`export STRADDLE_API_KEY=<sandbox-key>` and `export STRADDLE_ENVIRONMENT=sandbox`) and retry.',
-          `Or unset STRADDLE_API_KEY to connect with keyless OAuth in your coding client (\`${prefix} mcp add --client <client>\`).`,
+          `Unset STRADDLE_API_KEY to connect with keyless OAuth in your coding client (\`${prefix} mcp add --client <client>\`), or export a Sandbox API key (\`export STRADDLE_API_KEY=<sandbox-key>\` and \`export STRADDLE_ENVIRONMENT=sandbox\`) and retry \`${prefix} mcp tutorial\`.`,
+          `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
         ],
       ),
     };
@@ -163,7 +164,10 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'production_refused',
         authMode,
         'Refusing to run MCP tutorial: STRADDLE_ENVIRONMENT is not set to sandbox.',
-        [`Switch your shell to Sandbox (\`export STRADDLE_ENVIRONMENT=sandbox\` or unset it) before running \`${prefix} mcp tutorial\`.`],
+        [
+          `Switch your shell to Sandbox (\`export STRADDLE_ENVIRONMENT=sandbox\` or unset it) or connect with keyless OAuth (\`${prefix} mcp add --client <client>\`) before running \`${prefix} mcp tutorial\`.`,
+          `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+        ],
       ),
     };
   }
@@ -176,7 +180,10 @@ function prepareContext(options: McpTutorialOptions): { ok: true; ctx: RequestCo
         'production_refused',
         authMode,
         `Refusing to run MCP tutorial: STRADDLE_BASE_URL does not target ${SANDBOX_API_BASE_URL}.`,
-        [`Unset STRADDLE_BASE_URL or set it to ${SANDBOX_API_BASE_URL} before running \`${prefix} mcp tutorial\`.`],
+        [
+          `Unset STRADDLE_BASE_URL or set it to ${SANDBOX_API_BASE_URL} before running \`${prefix} mcp tutorial\`.`,
+          `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+        ],
       ),
     };
   }
@@ -208,13 +215,13 @@ async function readBoundedUtf8(response: Response): Promise<string | null> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => {});
+        await reader.cancel().catch(() => { });
         return null;
       }
       chunks.push(value);
@@ -326,7 +333,7 @@ async function postMcp(
   }
 
   if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     return {
       ok: false,
       failure: fail(
@@ -340,7 +347,7 @@ async function postMcp(
   }
 
   if (response.status === 401 || response.status === 403) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     return {
       ok: false,
       failure: authFailure(ctx, response.status, response.headers.get('www-authenticate') ?? ''),
@@ -348,12 +355,12 @@ async function postMcp(
   }
 
   if (expectedId === null && (response.status === 202 || response.status === 204)) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     return { ok: true, message: null, response };
   }
 
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel().catch(() => { });
     return {
       ok: false,
       failure: fail(
@@ -504,7 +511,10 @@ function verifySandboxResult(callResult: Record<string, unknown>, { authMode, pr
       'production_refused',
       authMode,
       'Refusing Production MCP session: straddle_get_account_context reported a Production environment.',
-      ['Reconnect Straddle MCP in Sandbox (select Sandbox on the Clerk OAuth consent screen or export a Sandbox STRADDLE_API_KEY) and retry.'],
+      [
+        `Reconnect Straddle MCP in Sandbox (\`${prefix} mcp add --client <client>\` and select Sandbox on the Clerk OAuth consent screen, or export a Sandbox STRADDLE_API_KEY) and retry \`${prefix} mcp tutorial\`.`,
+        `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+      ],
     );
   }
 
@@ -523,7 +533,10 @@ function verifySandboxResult(callResult: Record<string, unknown>, { authMode, pr
       'production_refused',
       authMode,
       'Refusing Production MCP session: straddle_get_account_context reported a Production policy.',
-      [`Reconnect Straddle MCP in Sandbox and retry \`${prefix} mcp tutorial\`.`],
+      [
+        `Reconnect Straddle MCP in Sandbox (\`${prefix} mcp add --client <client>\`) or export a Sandbox STRADDLE_API_KEY and retry \`${prefix} mcp tutorial\`.`,
+        `Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`,
+      ],
     );
   }
 
