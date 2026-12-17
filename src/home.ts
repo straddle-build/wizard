@@ -13,6 +13,10 @@ import {
   clientSetupCatalog, type AskClientName, type ClientName, type McpClientName,
 } from './clients.ts';
 import { wizardCmd, wizardCommandTokens } from './command.ts';
+import {
+  DASHBOARD_API_KEYS_URL, DASHBOARD_PAYMENTS_URL, DASHBOARD_WEBHOOKS_URL,
+  dashboardSelectionNote, dashboardWebhooksGuidance, isAllowedDashboardUrl, openDashboardUrl,
+} from './dashboard.ts';
 import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
 import { looksPrivate } from './log.ts';
@@ -33,6 +37,8 @@ interface HomeOptions {
   wait?: <T>(title: string, promise: Promise<T>) => Promise<T | null>;
   ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
+  openUrl?: (url: string) => boolean | void;
+  cli?: Parameters<typeof runInvestigation>[0]['cli'];
 }
 
 const groups = [
@@ -299,7 +305,42 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
   return '';
 }
 
-async function investigate({ show, env }: HomeOptions, id?: string) {
+function launchDashboardUrl(opts: Pick<HomeOptions, 'env' | 'openUrl'>, url: string): boolean {
+  if (!isAllowedDashboardUrl(url)) return false;
+  const launched = opts.openUrl ? opts.openUrl(url) : openDashboardUrl(url, opts.env);
+  return launched !== false;
+}
+
+async function showDashboardLinkMenu(
+  opts: Pick<HomeOptions, 'show' | 'env' | 'openUrl'>,
+  title: string,
+  lines: string[],
+  url: string,
+  openLabel: string,
+) {
+  let notice: string | undefined;
+  for (; ;) {
+    const pick = await opts.show({
+      kind: 'menu',
+      title,
+      lines,
+      index: 0,
+      detour: true,
+      notice,
+      items: [
+        { label: 'Back' },
+        { label: openLabel, hint: url },
+      ],
+    });
+    if (pick.kind !== 'choose' || pick.index !== 1) return;
+    notice = launchDashboardUrl(opts, url)
+      ? `Opened ${url} in your browser.`
+      : `Could not open a browser automatically. Open ${url} manually.`;
+  }
+}
+
+async function investigate(opts: HomeOptions, id?: string) {
+  const { show, env, cli } = opts;
   const items = [
     ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
     { value: 'investigate.live', label: 'Check a payment (live read)', hint: 'Preview environment (Sandbox or Production), scope, and target before one masked CLI read' },
@@ -307,8 +348,17 @@ async function investigate({ show, env }: HomeOptions, id?: string) {
   for (; ;) {
     const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the live read asks to read your account.']);
     if (selected === 'investigate.live') {
-      const result = await runInvestigation({ show, env });
-      if (result.lines.length) await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
+      const result = await runInvestigation({ show, env, cli });
+      if (result.lines.length) {
+        const dashboardUrl = !result.code && result.dashboardUrl && isAllowedDashboardUrl(result.dashboardUrl)
+          ? result.dashboardUrl
+          : undefined;
+        if (dashboardUrl) {
+          await showDashboardLinkMenu(opts, 'Payment results', result.lines, dashboardUrl, 'Open in Dashboard');
+        } else {
+          await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
+        }
+      }
     } else {
       const guide = PLAYBOOKS.find(g => g.id === selected);
       if (!guide) return;
@@ -338,7 +388,11 @@ async function find(show: Show, draft: string, catalog: Catalog) {
         value: 'ask', label: webhook ? 'Understand webhook events · Ask' : 'Ask about public docs',
         hint: `${ask}\nRequires: Claude Code or Codex for an answer in Wizard, or another agent for a handoff.\nEffects: Search public docs or show a message to copy.\nApproval: Uses your selected agent and asks before any download.`
       },
-      ...(webhook ? [{ value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
+      ...(webhook ? [{
+        value: 'dashboard.webhooks',
+        label: 'Open Dashboard webhooks',
+        hint: `${DASHBOARD_WEBHOOKS_URL} · Dashboard-only: create or manage endpoints, copy whsec_ signing secrets or polling tokens, or replay deliveries.`,
+      }, { value: 'reference', label: 'Webhook docs', hint: 'https://docs.straddle.com/webhooks/overview/101' }] : []),
       { value: 'home', label: 'Browse tasks' },
       { value: 'edit', label: 'Edit search' },
     ], [query, ...(results.length ? [] : ['No matching tasks. Ask about public docs or browse tasks.'])]);
@@ -532,12 +586,34 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       await investigate(opts, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }
+    if (id === 'dashboard.webhooks') {
+      await showDashboardLinkMenu(
+        opts,
+        'Dashboard webhooks',
+        [
+          dashboardWebhooksGuidance('selected', 'configure'),
+          'Dashboard URLs cannot select your environment or account. Nothing opens automatically.',
+        ],
+        DASHBOARD_WEBHOOKS_URL,
+        'Open in Dashboard',
+      );
+      continue;
+    }
     if (id === 'reference') {
       await show({
         kind: 'info', title: 'Docs, CLI and SDK reference', lines: [
-          'Docs: https://docs.straddle.com/guides/overview', 'Webhooks: https://docs.straddle.com/webhooks/overview/101',
-          'SDKs: https://docs.straddle.com/developer-tools/sdks', 'Straddle CLI: straddle --help', `Wizard: ${prefix} --help`,
-        ]
+          'Docs: https://docs.straddle.com/guides/overview',
+          'Webhook docs: https://docs.straddle.com/webhooks/overview/101',
+          'SDKs: https://docs.straddle.com/developer-tools/sdks',
+          'Straddle CLI: straddle --help',
+          `Wizard: ${prefix} --help`,
+          '',
+          'Dashboard:',
+          `API keys: ${DASHBOARD_API_KEYS_URL}`,
+          `Webhooks: ${DASHBOARD_WEBHOOKS_URL}`,
+          `Payments: ${DASHBOARD_PAYMENTS_URL}`,
+          dashboardSelectionNote('selected'),
+        ],
       });
       continue;
     }
