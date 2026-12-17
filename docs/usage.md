@@ -23,11 +23,11 @@ If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` w
 
 Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project without blocking typing or menu navigation. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
 
-Home shows the active agent. Choose **Change agent** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
+Home shows the active agent and current session environment (`SANDBOX` or `PRODUCTION · read-only` in the workspace, and `Environment: SANDBOX` or `Environment: PRODUCTION (live account, read-only)` in `--plain` mode, including with `NO_COLOR`). Choose **Change agent** or **Switch environment** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
 
 Type a question and press Enter. With Claude Code or Codex resolved, Wizard sends the question straight to that agent with no extra prompt and displays the actual permissions for the agent that ran. Leave out keys, payment IDs, and private data. Ask a follow-up, or press Enter with an empty follow-up to return to Home. If your saved agent signed out or doesn't support Ask (such as Cursor), Wizard names why, keeps your question, and offers a supported choice or **Open in your agent** before sending anything. If no agent is ready, Wizard keeps your question, shows relevant documentation links, and shows read-only setup instructions only if you ask for them. Esc clears a draft before it exits Home.
 
-Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
+Press Ctrl+K or choose **Find an action** to search locally. Try `webhook` to compare public docs with adding webhooks to your project, or search `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -99,6 +99,27 @@ If you aren't ready to connect, choose an unfinished step:
 - **Plan without credentials** saves a plan without making Straddle API requests. It leaves unfinished Setup pending and stops before implementation, even if you approve the plan.
 
 Run `straddle-wizard resume` when you're ready to continue. To reopen the integration draft, run `straddle-wizard integration` or `straddle-wizard --preview integration` for numbered menus and choose the saved run.
+
+## Switch environment
+
+Every fresh Wizard launch starts in **Sandbox** unless you pass `--env production` or set `STRADDLE_ENVIRONMENT=production`:
+
+```sh
+straddle-wizard --env production
+straddle-wizard status --env production
+straddle-wizard doctor --env sandbox
+```
+
+`--env` overrides `STRADDLE_ENVIRONMENT` for that run, accepts only `sandbox` or `production` (exiting with code `2` on any other value), and is never saved to `preferences.json`. Non-interactive commands also accept `--no-input` to disable interactive prompts.
+
+In interactive Home, choose **Switch environment** beside **Change agent** or open Ctrl+K Find and search for `env`, `sandbox`, `production`, `prod`, or `live`. Switching keeps any typed draft and forwards `--env production` (or `--env sandbox` when overriding a shell `STRADDLE_ENVIRONMENT=production`) to tasks started from Home. Workspace headers always show explicit `SANDBOX` or `PRODUCTION` text labels alongside color so the active environment stays visible under `NO_COLOR` and narrow terminals.
+
+Production mode is read-only and fail-closed:
+
+- Allowed in Production: `go-live`, `audit` (without `--fix`), `upgrade`, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, and offline playbooks, plus `resume` when the next unfinished step is production-allowed.
+- Blocked in Production: `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, `audit --fix`, `mcp add`, and `mcp remove`. In interactive sessions, picking a blocked task offers **Switch to Sandbox and continue** or **Cancel**.
+
+Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
 
 ## Configure an agent
 
