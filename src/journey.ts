@@ -2426,9 +2426,12 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     && atEnd.items.every((p) => p.finished || (!skillRecordFor(p.skill, receipt.program) && !skillReportFor(p.skill, receipt.program) && leg.includes(p.skill)));
   let advanced = false;
   let advanceToAddBuild = false;
+  const reviseSaid = reviseFrom ? markers.findLast((m) => m.skill === reviseFrom && m.kind === 'handoff') : undefined;
+  const reviseObserved = !observedRun(receipt) || Boolean(reviseSaid && skillRoute(reviseFrom!).advanceOn.includes(reviseSaid.status ?? ''));
   const revisionCompleted = !exit.error && !exit.signal && exit.code === 0 && !sessionAbort
     && !(sandbox && setupBlocked(leg, atEnd.items))
-    && Boolean(reviseFrom && leg.includes(reviseFrom) && atEnd.items.find((p) => p.skill === reviseFrom)?.finished);
+    && Boolean(reviseFrom && leg.includes(reviseFrom) && atEnd.items.find((p) => p.skill === reviseFrom)?.finished)
+    && reviseObserved;
   if (revisionCompleted) delete receipt.context.planRevisionFor;
   if (exit.error) finish(receipt, 'blocked', ended);
   else if (exit.signal) interrupted(io, receipt, session, `${ended} during ${skillRoute(activeSkill).title}`, opts.env);

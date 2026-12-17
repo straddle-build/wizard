@@ -7,7 +7,7 @@ import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '.
 import { start } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
-import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
+import { SKILLS_PLUGIN_VERSION, bundleWithoutReview, fakeClaude, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 const PLAN_CHOICES = ['1', '1', '3'];
@@ -441,19 +441,19 @@ test('pending Plan revision persists across Stop here and clears once the plan i
   assert.equal(readReceipt(repo).context.planRevisionFor, undefined);
 });
 
-test('auto-mode revision session clears planRevisionFor even when the approved plan content stays unchanged', async () => {
+test('auto-mode revision keeps planRevisionFor on early quit and clears it after an observed Plan handoff even when plan text stays unchanged', async () => {
   const repo = nextRepo();
   const home = tempDir('journey-plan-rev-auto-home');
   const xdg = tempDir('journey-plan-rev-auto-xdg');
-  const pair = fakePair({ claudeLoggedIn: false, codexLoggedIn: true });
-  installCodexPlugin(home);
+  const claude = fakeClaude();
   const env: Record<string, string> = {
     ...CONFIGURED,
     HOME: home,
     XDG_CONFIG_HOME: xdg,
-    PATH: `${pair.bin}:/usr/bin:/bin`,
+    FAKE_CLAUDE_STATE: claude.state,
+    PATH: `${claude.bin}:/usr/bin:/bin`,
   };
-  const seed = await runWizard(['--client', 'codex', '--mode', 'auto', '--plain'], {
+  const seed = await runWizard(['--client', 'claude', '--mode', 'auto', '--plain'], {
     cwd: repo, env, input: ['1', '1', '1', '2'],
   });
   assert.equal(seed.code, 0, seed.stdout + seed.stderr);
@@ -484,6 +484,20 @@ test('auto-mode revision session clears planRevisionFor even when the approved p
   assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
   assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
 
+  claude.sessions({});
+  const quitEarly = await runWizard(['resume', '--plain'], {
+    cwd: repo, env, input: ['1', '1'],
+  });
+  assert.equal(quitEarly.code, 0, quitEarly.stdout + quitEarly.stderr);
+  assert.match(quitEarly.stdout, /1\) Resume at Plan/);
+  assert.equal(readReceipt(repo).context.planRevisionFor, firstHash);
+
+  claude.sessions({
+    'straddle-plan': {
+      steps: ['01-decisions'],
+      text: 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"straddle-plan draft"}',
+    },
+  });
   const ran = await runWizard(['resume', '--plain'], {
     cwd: repo, env, input: ['1', '1'],
   });
