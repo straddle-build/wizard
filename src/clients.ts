@@ -1450,7 +1450,6 @@ export function launchCommand(req: LaunchRequest): Command {
   return agentCommand(req, startPrompt(req.client, req.skill, req.context));
 }
 
-// `settingsPath` absent: Claude Code starts with only the developer's own settings, so no Wizard hook runs.
 export type AgentRequest = Omit<LaunchRequest, 'skill' | 'context' | 'settingsPath'> & { settingsPath?: string };
 
 export function agentCommand(req: AgentRequest, prompt: string): Command {
@@ -1858,7 +1857,6 @@ function prependPath(dir: string, platform: NodeJS.Platform): string {
 // the agent's own environment, and Wizard's process environment never reaches a session it doesn't start.
 type HandoffSetup = { client: ClientName | null; cliDir: string | null; platform: NodeJS.Platform; sandbox?: boolean; env?: NodeJS.ProcessEnv };
 
-// How to get the developer's own agent ready: the plugin, the Wizard's Straddle CLI first on PATH, and Sandbox selected.
 function agentSetup(req: HandoffSetup): string {
   const prefix = wizardCommandPrefix({ env: req.env });
   const install = req.client === 'cursor' ? `Import ${SKILLS_REPOSITORY_URL} as a team marketplace and install the Straddle plugin.`
@@ -1871,7 +1869,6 @@ function agentSetup(req: HandoffSetup): string {
   return `${install}${path}${select}`;
 }
 
-// A one-shot task in a folder of its own: the message goes to a new session started there, and nothing is resumed later.
 export function oneShotHandoff(req: HandoffSetup & { dir: string; prompt: string }): Handoff {
   const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
   const cd = req.platform === 'win32' ? `cd '${req.dir.replace(/'/g, "''")}'` : `cd ${shellQuote(req.dir)}`;

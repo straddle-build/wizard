@@ -7,7 +7,7 @@ import { buildAgentContext } from '../src/agent-context.ts';
 import { looksPrivate } from '../src/log.ts';
 import {
   PATH_PROBLEM, SANDBOX_STAYS, acquireWorkspace, checkNewFolder, confirmLines, destinationOptions, discard, inspectStart,
-  introLines, keptLine, planDiscard, quickstartPrompt, slugFor, type AcquiredWorkspace, type DestinationChoice, type StartingPoint,
+  introLines, keptLine, planDiscard, quickstartPrompt, readReport, slugFor, type AcquiredWorkspace, type DestinationChoice, type StartingPoint,
 } from '../src/quickstart.ts';
 import { ROOT, bundleWithoutReview, runWizard, tempDir, writeFiles } from './helpers.ts';
 
@@ -21,7 +21,6 @@ function run(cwd: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
-// A repository with a commit, a plan and a Wizard receipt, and an uncommitted edit, inside its own parent folder.
 function project(commit = true): { parent: string; repo: string; home: string } {
   const parent = realpathSync(tempDir('qs-parent'));
   const repo = join(parent, 'shop');
@@ -351,4 +350,112 @@ test('cancelling before the start, or an older skills bundle, creates nothing', 
   assert.match(noKey.stdout, /needs Sandbox credentials first/);
   assert.deepEqual(readdirSync(parent), listing);
   assert.equal(run(repo, 'branch', '--list'), '* main');
+});
+
+test('a branch discard handles a large ignored node_modules, and refuses staged files or a locked branch folder in plain words', () => {
+  const { repo, home, parent } = project();
+  const start = inspectStart(repo, env);
+  const big = acquireWorkspace({ mode: 'new-branch', branchDir: join(parent, 'shop-big'), branch: 'straddle-quickstart/big' }, start, env, home);
+  writeFiles(big.path, { '.gitignore': 'node_modules/\n' });
+  const deep = join(big.path, 'node_modules', 'p'.repeat(200));
+  mkdirSync(deep, { recursive: true });
+  for (let i = 0; i < 6000; i++) writeFileSync(join(deep, `${String(i).padStart(6, '0')}-${'f'.repeat(40)}.js`), '');
+  const check = planDiscard(big, env, home);
+  assert.ok(check.ok, check.ok ? '' : check.reason);
+  assert.deepEqual(discard(check.plan, env, home), { ok: true });
+  assert.equal(existsSync(big.branchDir), false);
+
+  const staged = acquireWorkspace({ mode: 'new-branch', branchDir: join(parent, 'shop-s'), branch: 'straddle-quickstart/s' }, start, env, home);
+  writeFileSync(join(staged.path, 'a.js'), 'x');
+  run(staged.branchDir, 'add', '.');
+  const stagedRefusal = planDiscard(staged, env, home);
+  assert.ok(!stagedRefusal.ok && /staged/.test(stagedRefusal.reason));
+
+  const locked = acquireWorkspace({ mode: 'new-branch', branchDir: join(parent, 'shop-l'), branch: 'straddle-quickstart/l' }, start, env, home);
+  run(repo, 'worktree', 'lock', locked.branchDir);
+  const lockedRefusal = planDiscard(locked, env, home);
+  assert.ok(!lockedRefusal.ok && /locked/.test(lockedRefusal.reason));
+  for (const refusal of [stagedRefusal, lockedRefusal]) {
+    for (const line of [refusal.reason, ...refusal.kept]) assert.doesNotMatch(line, BANNED, line);
+  }
+  assert.ok(existsSync(staged.path) && existsSync(locked.path));
+});
+
+test('a confirmed discard in this folder refuses when a listed item was replaced after the preview', () => {
+  const { home } = project();
+  const empty = realpathSync(tempDir('qs-empty'));
+  const here = acquireWorkspace({ mode: 'this-folder' }, inspectStart(empty, env), env, home);
+  writeFiles(empty, { 'server.js': 'mine', 'app/page.js': 'x', 'evil\u001b]0;title\u0007\nname.js': 'x' });
+  const check = planDiscard(here, env, home);
+  assert.ok(check.ok);
+  for (const line of check.plan.lines) assert.doesNotMatch(line, /[\u0000-\u001f\u007f]/, line);
+  writeFileSync(join(empty, 'swap.tmp'), 'theirs');
+  renameSync(join(empty, 'swap.tmp'), join(empty, 'server.js'));
+  const done = discard(check.plan, env, home);
+  assert.ok(!done.ok && /changed after you confirmed/.test(done.reason));
+  assert.equal(readFileSync(join(empty, 'server.js'), 'utf8'), 'theirs');
+  assert.ok(existsSync(join(empty, 'app/page.js')));
+});
+
+test('the Quickstart report is read only from the example folder, never through a link, and with secrets redacted', () => {
+  const { repo, home, parent } = project();
+  const folder = acquireWorkspace({ mode: 'new-folder', path: join(parent, 'qs-report') }, inspectStart(repo, env), env, home);
+  writeFileSync(join(folder.path, 'straddle-quickstart.md'), `Status: ready\u001b[31m\nApp: STRADDLE_API_KEY=${KEY} npm start\n`);
+  const report = readReport(folder);
+  assert.equal(report.status, 'ready');
+  assert.ok(report.app && !report.app.includes(KEY), report.app);
+  const elsewhere = join(parent, 'elsewhere.md');
+  writeFileSync(elsewhere, 'Status: ready\nApp: npm start\n');
+  rmSync(join(folder.path, 'straddle-quickstart.md'));
+  symlinkSync(elsewhere, join(folder.path, 'straddle-quickstart.md'));
+  assert.deepEqual(readReport(folder), {});
+});
+
+test('the starting point fails closed: without Git, a folder inside a repository is never offered as this folder', () => {
+  const { repo } = project();
+  mkdirSync(join(repo, 'empty-sub'));
+  assert.deepEqual(inspectStart(join(repo, 'empty-sub'), { ...env, PATH: '' }), { kind: 'folder', dir: join(repo, 'empty-sub') });
+  const empty = realpathSync(tempDir('qs-empty'));
+  assert.deepEqual(inspectStart(empty, { ...env, PATH: '' }), { kind: 'empty', dir: empty });
+});
+
+function quickstartAgent(log: string, exit: number): string {
+  const bin = tempDir('qs-bin');
+  writeFileSync(join(bin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+if (a[0] === '--version') { console.log('2.1.283 (Claude Code)'); process.exit(0); }
+if (a[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (a[0] === 'plugin' || a[0] === 'mcp') { console.log('[]'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), gitDir: process.env.GIT_DIR ?? null }));
+fs.writeFileSync('server.js', 'x');
+process.exit(${exit});
+`, { mode: 0o755 });
+  return bin;
+}
+
+test('Quickstart keeps the example with --yes or after the agent fails, and exits with the agent status', async () => {
+  const yes = project();
+  const yesLog = join(yes.parent, 'yes.json');
+  const kept = await runWizard(['quickstart', '--plain', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cwd: yes.repo, input: ['a bakery'],
+    env: quickstartEnv(yes.home, { GIT_DIR: join(yes.repo, '.git'), PATH: [quickstartAgent(yesLog, 0), dirname(process.execPath), '/usr/bin', '/bin'].join(':') }),
+  });
+  assert.equal(kept.code, 0, kept.stderr + kept.stdout);
+  const session = JSON.parse(readFileSync(yesLog, 'utf8'));
+  assert.equal(session.gitDir, null);
+  assert.doesNotMatch(kept.stdout, /Keep or discard the example\?/);
+  assert.match(kept.stdout, /Kept\. Quickstart created .* It stays in place\./);
+  assert.ok(existsSync(join(session.cwd, 'server.js')));
+
+  const failed = project();
+  const failedLog = join(failed.parent, 'failed.json');
+  const crashed = await runWizard(['quickstart', '--plain', '--client', 'claude', '--mode', 'auto'], {
+    cwd: failed.repo, input: ['a bakery', '', '', '', '2', '2'],
+    env: quickstartEnv(failed.home, { PATH: [quickstartAgent(failedLog, 3), dirname(process.execPath), '/usr/bin', '/bin'].join(':') }),
+  });
+  assert.equal(crashed.code, 3, crashed.stderr + crashed.stdout);
+  assert.match(crashed.stdout, /Your agent exited with code 3\./);
+  assert.doesNotMatch(crashed.stdout, /Keep or discard the example\?|Discarded/);
+  assert.ok(existsSync(join(JSON.parse(readFileSync(failedLog, 'utf8')).cwd, 'server.js')));
 });

@@ -32,7 +32,8 @@ export type OutcomeCatalog =
   | { readonly kind: 'available'; readonly entries: readonly OutcomeEntry[] }
   | { readonly kind: 'unavailable'; readonly reason: string };
 
-export interface ApprovedPlanScope { readonly file: typeof INTEGRATION_PLAN | typeof MIGRATION_PLAN; readonly hash: string; readonly text: string }
+export type ApprovedPlanFile = typeof INTEGRATION_PLAN | typeof MIGRATION_PLAN;
+export interface ApprovedPlanScope { readonly file: ApprovedPlanFile; readonly hash: string; readonly text: string }
 
 export type ApprovedPlans =
   | { readonly kind: 'none' }
@@ -47,7 +48,6 @@ export type TestIntent =
   | { readonly kind: 'required'; readonly scope?: ApprovedPlanScope }
   | { readonly kind: 'experiment'; readonly scope: ApprovedPlanScope; readonly choice: TestChoice; readonly runId: string };
 
-// The plan's Sandbox scenario table. Optional rows, such as a live Payout scenario, are never required for Test.
 export function requiredChecks(planText: string): RequiredCheck[] {
   return tableRows(section(planText, 'Verification')).flatMap((row) => {
     const scenario = oneLine(row.Scenario ?? '');
@@ -57,7 +57,6 @@ export function requiredChecks(planText: string): RequiredCheck[] {
   });
 }
 
-// An older skills bundle has neither reference, so it offers required verification only.
 export function loadOutcomeCatalog(bundle: Bundle): OutcomeCatalog {
   if (!lstatSync(join(bundle.path, RUNNING_APP), { throwIfNoEntry: false })?.isFile()) {
     return { kind: 'unavailable', reason: "This skills bundle doesn't include payment outcome experiments." };
@@ -90,10 +89,16 @@ export function inspectApprovedPlans(repo: string, exclude: readonly string[]): 
   return scopes.length ? { kind: 'one', scope: scopes[0]! } : { kind: 'none' };
 }
 
-// Ten lowercase letters and digits. The 256 % 36 bias doesn't matter for a run label.
+const RUN_ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
 function newRunId(): string {
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  return [...randomBytes(10)].map((byte) => alphabet[byte % alphabet.length]).join('');
+  let id = '';
+  while (id.length < 10) {
+    for (const byte of randomBytes(16)) {
+      if (byte < 252 && id.length < 10) id += RUN_ID_ALPHABET[byte % RUN_ID_ALPHABET.length];
+    }
+  }
+  return id;
 }
 
 async function askOwnWords(io: Prompter): Promise<string | null> {
@@ -140,7 +145,6 @@ async function chooseOutcome(io: Prompter, entries: readonly OutcomeEntry[]): Pr
   return text === null ? null : { kind: 'own-words', text };
 }
 
-// Required verification first, and always separate: an optional experiment never counts towards it.
 export async function chooseTestIntent(io: Prompter, scope: ApprovedPlanScope, entries: readonly OutcomeEntry[]): Promise<TestIntent | null> {
   const checks = requiredChecks(scope.text);
   io.say(io.bold(`Required checks from ${scope.file}`));
@@ -154,7 +158,7 @@ export async function chooseTestIntent(io: Prompter, scope: ApprovedPlanScope, e
     { label: 'Verify required checks (recommended)', value: 'required' as const },
     { label: 'Try a payment outcome (optional experiment)', value: 'experiment' as const, hint: `Writes ${EXPERIMENTS_FILE} only` },
     { label: 'Cancel', value: 'cancel' as const },
-  ], 0);
+  ], 0, 'required');
   io.say();
   if (pick === 'required') return { kind: 'required', scope };
   if (pick !== 'experiment') return null;

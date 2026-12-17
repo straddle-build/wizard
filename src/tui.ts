@@ -22,6 +22,10 @@ export function sanitize(text: string): string {
   return stripAnsi(text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ')).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
 }
 
+export function sanitizeOneLine(value: string): string {
+  return sanitize(value).replace(/\n+/g, ' ');
+}
+
 // Width is measured per grapheme cluster, so a ZWJ family, a skin-toned emoji or a flag is one glyph. A cluster takes
 // two cells when it's an emoji shown as emoji (Unicode's Emoji_Presentation, an Extended_Pictographic character
 // followed by U+FE0F, or a regional-indicator flag) or an East Asian Wide/Fullwidth character (the CJK, Hangul, kana

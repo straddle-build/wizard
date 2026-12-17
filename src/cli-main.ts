@@ -928,7 +928,6 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
   return emit(result);
 }
 
-// Quickstart starts from the current folder and writes only where the developer chooses, so it takes no --dir.
 function quickstart(): Promise<number> {
   rejectUnsupportedOptions(`${prefix} quickstart`, ['bundle', 'client', 'mode', 'plain', 'preview', 'yes']);
   return journey(runQuickstart, undefined, handleQuickstartInterrupt);

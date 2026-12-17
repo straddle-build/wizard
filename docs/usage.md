@@ -99,7 +99,7 @@ Wizard then offers **Keep the example**, the default, or **Discard the example**
 - With **Create a new folder**, Wizard deletes that folder.
 - With **Create a new branch**, Wizard deletes the example, the branch's folder, and the branch.
 
-Wizard keeps everything when the folder was moved or replaced, when the branch has new commits, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example.
+Wizard keeps everything when the folder or a listed file was moved or replaced, when the branch has new commits or staged files, when Git has locked the branch's folder, or when a file outside `straddle-quickstart` changed on the branch. It then tells you what's left so you can remove it yourself. `--yes` and closed input always keep the example. When your agent exits with an error or you interrupt it, Wizard keeps the example and exits with the agent's status.
 
 `straddle-wizard skill straddle-quickstart` runs the same flow. Quickstart accepts `--bundle`, `--client`, `--mode`, `--plain`, `--preview`, and `--yes`. It always starts from the current folder, so it doesn't take `--dir`.
 
@@ -462,6 +462,8 @@ Wizard marks Test finished only when the latest run says `Status: complete` for 
 - `Required flow: failed` or `Required flow: unverified`
 - A running-app check that failed, didn't run, or couldn't be verified
 - A bank connection recorded as `not run: needs the widget completed in a browser`
+- `Required flow: passed` or a `### Running-app checks` heading without a table of checks
+- A `Latest run:` that names a run with no section in the file
 
 Evidence written before `### Running-app checks` existed still counts when it says `Status: complete` for the current plan. The end-of-session report lists each running-app check with its result.
 
@@ -475,9 +477,9 @@ With an approved plan and a skills release that includes payment outcomes, `stra
 
 Before an experiment starts, Wizard shows what to expect, what the outcome needs, and what will change. Your agent previews each Sandbox write and asks before it sends it. When you describe your own outcome, your agent checks whether Sandbox can produce it. If it can't, your agent says so and stops instead of trying a different case. Signed sample webhook deliveries aren't live Sandbox transactions.
 
-An experiment writes only `straddle-test-experiments.md`. It never changes `straddle-test-evidence.md`, never counts as Test passing, and leaves your saved Wizard run as it is. You can run one at any time after the plan is approved, including after Go Live, without repeating Plan or Integrate. Leave keys, payment IDs, and personal details out of your own words. Wizard asks again if it finds one.
+An experiment writes only `straddle-test-experiments.md`, and Wizard refuses to start one when that file is a link. It shouldn't change `straddle-test-evidence.md`: afterwards Wizard checks that file and your saved Wizard run, and warns you if either changed. An experiment never counts as Test passing. You can run one at any time after the plan is approved, including after Go Live, without repeating Plan or Integrate. Leave keys, payment IDs, and personal details out of your own words. Wizard asks again if it finds one.
 
-Home lists this as **Manage an integration** > **Try payment outcomes in Sandbox**. With `--yes`, with no approved plan, or with an older skills release, `straddle-wizard test` runs required verification only.
+Home lists this as **Manage an integration** > **Try payment outcomes in Sandbox**. With `--yes`, without an interactive terminal, with no approved plan, or with an older skills release, `straddle-wizard test` runs required verification only.
 
 ## Resume and inspect a run
 

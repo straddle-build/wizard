@@ -1,7 +1,7 @@
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, homedir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -43,11 +43,11 @@ import { StateFileError } from './state-files.ts';
 import { modelMatches, planModel, sandboxConflict, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
-import { card, paint, sanitize, table } from './tui.ts';
+import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
 import type { Option, Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
-import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type TestIntent } from './test-scenarios.ts';
+import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
 import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { matchingItems } from './workspace-screen.ts';
@@ -66,6 +66,7 @@ export interface JourneyOptions {
   mode: Mode | undefined;
   exclude: string[];
   yes?: boolean;
+  testPlan?: ApprovedPlanFile;
   fix?: boolean;
   addCapability?: AddCapability;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
@@ -1219,7 +1220,7 @@ const REOPENED = "This session was reopened by the Straddle Wizard. Approvals gi
 const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
 
 // The skills recognize a line beginning `Straddle Wizard program:` and walk the listed steps in this one session.
-function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.ProcessEnv, reopened: boolean, hasPostReview = false, sandbox?: SandboxSession): string {
+function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.ProcessEnv, reopened: boolean, hasPostReview = false, sandbox?: SandboxSession, testPlan?: ApprovedPlanFile): string {
   const addGuidance = receipt.program === 'add' && receipt.context.addCapability
     ? [run[0] === 'straddle-plan'
       ? addPlanPrompt(receipt.context.addCapability, {
@@ -1236,16 +1237,20 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...(sandbox && receipt.context.choices ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
     ...(sandbox && sandbox.kind !== 'plan' ? [
       'The developer selected Sandbox. Stop on any Setup blocker. Continue to Plan only if listed and Setup is complete. Never ask for a key in chat.',
-      sandbox.kind === 'saved' || sandbox.kind === 'connected'
-        ? `${sandbox.kind === 'saved' ? 'Wizard found a saved Straddle CLI login but did not verify it.' : `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only.`} Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https://sandbox.straddle.com. Stop on a mismatch. App and MCP credentials are separate.`
-        : `${sandbox.access ? `Wizard confirmed ${sandbox.access} access for a check only. ` : ''}The CLI connection is not verified. Skip optional Straddle API reads. Do not implement or make Sandbox writes.`,
+      savedSandboxCheck(sandbox) ?? `${sandbox.access ? `Wizard confirmed ${sandbox.access} access for a check only. ` : ''}The CLI connection is not verified. Skip optional Straddle API reads. Do not implement or make Sandbox writes.`,
     ] : []),
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
-    ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE] : []),
+    ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
     contextForAgent(receipt, env),
   ].join('\n');
+}
+
+function savedSandboxCheck(sandbox: SandboxSession | undefined): string | null {
+  if (sandbox?.kind !== 'saved' && sandbox?.kind !== 'connected') return null;
+  const found = sandbox.kind === 'saved' ? 'Wizard found a saved Straddle CLI login but did not verify it.' : `Wizard verified ${sandbox.access} access and saved the key for the Straddle CLI only.`;
+  return `${found} Before any request, confirm that the CLI uses saved Sandbox credentials, not a shell override, and targets https://sandbox.straddle.com. Stop on a mismatch. App and MCP credentials are separate.`;
 }
 
 function auditRemediationPrompt(selectedNumbers: readonly number[], receipt: Receipt, hasPostReview: boolean, env: NodeJS.ProcessEnv): string {
@@ -1277,7 +1282,7 @@ function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.Pro
   io.say();
 }
 
-interface ClientExit { code: number | null; signal: string | null; error: string | null }
+interface ClientExit { code: number | null; signal: NodeJS.Signals | null; error: string | null }
 
 export function claudeHook(eventsFile: string, repo: string, gate: string, protect: string[] = [], platform: NodeJS.Platform = process.platform) {
   return claudeCommandHook([process.execPath, HOOK_SCRIPT, '--events', eventsFile, '--repo', repo, '--gate', gate, ...protect], platform);
@@ -1339,21 +1344,25 @@ async function launchSession(session: SessionRun, opts: JourneyOptions, bundle: 
   return exit;
 }
 
-// ---------- One-shot ----------
-// A task that runs once in a folder of its own, such as Quickstart: no receipt, no hooks, no transcript and no Companion.
-// The files the skill writes in that folder are its only record.
-
 export interface OneShotAgent { readonly client: ClientName | null; readonly mode: Mode }
 export type OneShotResult =
-  | { readonly kind: 'exited'; readonly code: number | null }
+  | { readonly kind: 'exited'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
   | { readonly kind: 'failed'; readonly error: string }
   | { readonly kind: 'handed-off'; readonly done: boolean };
+
+export function oneShotExitCode(result: OneShotResult): number {
+  if (result.kind === 'failed') return 1;
+  if (result.kind !== 'exited') return 0;
+  if (result.signal) return 128 + (osConstants.signals[result.signal] ?? 0);
+  return result.code ?? 1;
+}
+
+const GIT_REDIRECTS = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']);
 
 export function agentRunning(): boolean {
   return active.clientRunning;
 }
 
-// Picks the agent and checks that it can start, so a task stops before it creates anything when the agent can't run.
 export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill: SkillName): Promise<OneShotAgent | number> {
   const { io } = opts;
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
@@ -1411,7 +1420,6 @@ export async function prepareOneShot(opts: JourneyOptions, bundle: Bundle, skill
   }
 }
 
-// A one-shot task that sends Sandbox requests settles credentials before it creates or sends anything.
 export async function requireSandbox(opts: JourneyOptions, skill: SkillName, task: string, rerun: string): Promise<JourneyOptions | number> {
   const prepared = await prepareSandbox(opts, [skill], false);
   if (typeof prepared === 'number') return prepared;
@@ -1427,10 +1435,11 @@ export async function requireSandbox(opts: JourneyOptions, skill: SkillName, tas
   return 1;
 }
 
-// Auto starts the agent in `dir` with the developer's own settings; Manual shows the message to paste there.
-export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bundle: Bundle, dir: string, prompt: string): Promise<OneShotResult> {
+export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bundle: Bundle, dir: string, task: string): Promise<OneShotResult> {
   const { io, env } = opts;
   const cli = bundledCli();
+  const check = savedSandboxCheck(opts.sandbox);
+  const prompt = check ? `${task}\n${check}` : task;
   if (agent.mode === 'manual' || !agent.client) {
     const { steps } = oneShotHandoff({
       client: agent.client, dir, prompt, cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, env,
@@ -1451,8 +1460,9 @@ export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bund
   const sessionId = agent.client === 'pi' || agent.client === 'omp' ? randomUUID() : null;
   const command = agentCommand({ client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env }, prompt);
   opts.workspace?.release();
-  const exit = await runInteractive(command, dir, sessionEnv(env, cli, process.platform));
-  return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code };
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !GIT_REDIRECTS.has(key.toUpperCase())));
+  const exit = await runInteractive(command, dir, sessionEnv(childEnv, cli, process.platform));
+  return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code, signal: exit.signal };
 }
 
 // `Setup, Plan and Integrate`.
@@ -2185,7 +2195,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     chatsBefore = client === 'cursor' ? cursorTranscripts(opts.env, repo) : null;
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
     if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
-    const context = programPrompt(leg, receipt, opts.env, previous !== undefined, addBaseline.ready, sandbox);
+    const context = programPrompt(leg, receipt, opts.env, previous !== undefined, addBaseline.ready, sandbox, opts.testPlan);
     exit = await launchSession(session, opts, ready.bundle, settingsPath, context, previous?.sessionId ?? null);
     rollout = follower?.stop();
   } finally {
@@ -2353,10 +2363,10 @@ function cursorChat(env: NodeJS.ProcessEnv, repo: string, resumed: string | null
   return found;
 }
 
-function handoffFor(receipt: Receipt, run: readonly SkillName[], env: NodeJS.ProcessEnv, hasPostReview = false, sandbox?: SandboxSession, preview = false): Handoff {
+function handoffFor(receipt: Receipt, run: readonly SkillName[], env: NodeJS.ProcessEnv, hasPostReview = false, sandbox?: SandboxSession, preview = false, testPlan?: ApprovedPlanFile): Handoff {
   const cli = bundledCli();
   return manualHandoff({
-    env, client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, env, false, hasPostReview, sandbox),
+    env, client: receipt.client, skill: run[0]!, repo: receipt.repo, context: programPrompt(run, receipt, env, false, hasPostReview, sandbox, testPlan),
     cliDir: cli.kind === 'bundled' ? cli.dir : null, platform: process.platform, preview,
     sandbox: sandbox?.kind === 'saved' || sandbox?.kind === 'connected',
   });
@@ -2381,7 +2391,7 @@ async function manualSession(
     session.priorContracts = priorContractSnapshot(receipt.repo);
     saveReceipt(receipt);
   }
-  const { prompt, steps: todo } = handoffFor(receipt, run, env, addBaseline.ready, opts.sandbox, !!opts.workspace && !opts.workspace.section);
+  const { prompt, steps: todo } = handoffFor(receipt, run, env, addBaseline.ready, opts.sandbox, !!opts.workspace && !opts.workspace.section, opts.testPlan);
   const earlier = afterReview ? `Paste it into your earlier ${label} session, the one that ran Test, not the review session.` : '';
   let back: boolean | null;
   if (opts.workspace) {
@@ -2677,10 +2687,6 @@ function existingAddContractFiles(repo: string): string[] {
   return ADD_CONTRACT_FILES.filter((f) => existsSync(join(repo, f)));
 }
 
-function sanitizeOneLine(value: string): string {
-  return sanitize(value).replace(/\n+/g, ' ');
-}
-
 function formatWorkspaceStack(app: WorkspaceApp): string {
   return app.framework !== 'unknown' ? `${app.language}, ${app.framework}` : app.language;
 }
@@ -2971,12 +2977,9 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
   return newRun(program, opts, loaded, true);
 }
 
-// `straddle-wizard test`: with an approved plan and skills that know payment outcomes, the developer picks required
-// verification or an optional experiment first. An experiment runs on its own and leaves the saved run, its receipt
-// and the test evidence as they are, so it works after Integrate or Go Live without resuming anything.
 export async function runTestCommand(opts: JourneyOptions): Promise<number> {
-  if (opts.yes) return start('test', opts);
-  const plans = inspectApprovedPlans(opts.repo, opts.exclude);
+  if (opts.yes || !opts.io.isInteractive) return start('test', opts);
+  const plans = inspectApprovedPlans(opts.repo, receiptExcludes(loadReceipt(opts.repo), opts.exclude));
   if (plans.kind === 'none') return start('test', opts);
   const bundle = await journeyBundle(opts, null);
   if (typeof bundle === 'number') return bundle;
@@ -2986,12 +2989,13 @@ export async function runTestCommand(opts: JourneyOptions): Promise<number> {
   const { io } = opts;
   let scope = plans.kind === 'one' ? plans.scope : null;
   if (plans.kind === 'both') {
-    scope = await io.choose('Which approved plan should Test use?', plans.scopes.map((s) => ({ label: s.file, value: s })), 0);
+    scope = await io.choose('Which approved plan should Test use?', plans.scopes.map((s) => ({ label: s.file, value: s })), 0, plans.scopes[0]);
     io.say();
   }
   const intent = scope ? await chooseTestIntent(io, scope, catalog.entries) : null;
   if (!intent) return cancelled(io);
-  return intent.kind === 'required' ? start('test', withBundle) : runExperiment(withBundle, bundle, intent);
+  if (intent.kind === 'experiment') return runExperiment(withBundle, bundle, intent);
+  return start('test', plans.kind === 'both' ? { ...withBundle, testPlan: intent.scope?.file } : withBundle);
 }
 
 const cancelled = (io: Prompter) => {
@@ -2999,18 +3003,43 @@ const cancelled = (io: Prompter) => {
   return 130;
 };
 
+function fingerprint(path: string): string {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return 'absent';
+  if (info.isSymbolicLink()) return `link:${readlinkSync(path)}`;
+  if (!info.isFile()) return `other:${info.ino}`;
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
 async function runExperiment(opts: JourneyOptions, bundle: Bundle, intent: Extract<TestIntent, { kind: 'experiment' }>): Promise<number> {
-  const { io } = opts;
-  const ready = await requireSandbox(opts, 'straddle-test', 'A payment outcome experiment', `${wizardCommandPrefix(opts)} test`);
+  const { io, repo } = opts;
+  const rerun = `${wizardCommandPrefix(opts)} test`;
+  if (lstatSync(join(repo, EXPERIMENTS_FILE), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    io.say(`${EXPERIMENTS_FILE} is a symlink, so the experiment can't write its results there. Remove the link or replace it with a regular file, then run \`${rerun}\` again.`);
+    return 1;
+  }
+  const ready = await requireSandbox(opts, 'straddle-test', 'A payment outcome experiment', rerun);
   if (typeof ready === 'number') return ready === 130 ? cancelled(io) : ready;
   const agent = await prepareOneShot(ready, bundle, 'straddle-test');
   if (typeof agent === 'number') return agent === 130 ? cancelled(io) : agent;
-  const result = await runOneShot(ready, agent, bundle, ready.repo, experimentPrompt(intent));
+  const watched = [
+    ['straddle-test-evidence.md', join(repo, 'straddle-test-evidence.md')],
+    [ADD_TEST_EVIDENCE, join(repo, ADD_TEST_EVIDENCE)],
+    ['your saved Wizard receipt', receiptPath(repo)],
+  ] as const;
+  const before = watched.map(([, path]) => fingerprint(path));
+  const result = await runOneShot(ready, agent, bundle, repo, experimentPrompt(intent));
+  const changed = watched.filter(([, path], i) => fingerprint(path) !== before[i]).map(([label]) => label);
+  const code = oneShotExitCode(result);
   if (result.kind === 'failed') io.say(sanitize(`I couldn't start the agent: ${result.error}`));
+  if (result.kind === 'exited' && code !== 0) io.say(result.signal ? 'Your agent was interrupted.' : `Your agent exited with code ${code}.`);
   io.say(io.bold('Payment outcome experiment'));
-  io.say(`  Run ${intent.runId}. Your agent writes the results to ${EXPERIMENTS_FILE} in ${sanitizeOneLine(ready.repo)}.`);
-  io.say('  Required verification in straddle-test-evidence.md was left untouched. The experiment never counts as Test passing.');
-  return result.kind === 'failed' ? 1 : 0;
+  io.say(`  Run ${intent.runId}. Your agent writes the results to ${EXPERIMENTS_FILE} in ${sanitizeOneLine(repo)}.`);
+  io.say(changed.length
+    ? `  Warning: the experiment changed ${changed.join(', ')}. Check ${changed.length > 1 ? 'them' : 'it'} before you rely on required verification.`
+    : '  Verified: straddle-test-evidence.md and your saved Wizard receipt are unchanged.');
+  io.say('  The experiment never counts as Test passing.');
+  return code;
 }
 
 // Renames each existing file to `<name>.<suffix>` beside it, and names the kept copies.

@@ -391,14 +391,18 @@ export function runningAppRows(evidenceText: string): RunningAppRow[] {
   return runningAppTable(latestTestRun(evidenceText));
 }
 
-// Why the latest test run doesn't prove the required flow, or null. Evidence written before `### Running-app checks`
-// existed has neither the header nor the table, so a clean older report still counts.
 export function testEvidenceIncompleteReason(evidenceText: string): string | null {
   const run = latestTestRun(evidenceText);
+  const latest = header(evidenceText, 'Latest run');
+  if (latest !== undefined && !run) return `the latest run ${oneLine(latest) || '(unnamed)'} has no section in the file`;
   const required = header(run, 'Required flow');
-  if (required !== undefined && statusWord(required) !== 'passed') return `the latest run's required flow is ${oneLine(required) || 'not recorded'}`;
-  const gap = runningAppTable(run).find((row) => row.verdict !== 'passed');
-  if (gap) return `the running-app check ${gap.flow || 'for a required flow'} is ${gap.verdict}`;
+  if (required !== undefined || /^#{2,6} +running-app checks/im.test(run)) {
+    if (statusWord(required) !== 'passed') return `the latest run's required flow is ${oneLine(required ?? '') || 'not recorded'}`;
+    const rows = runningAppTable(run);
+    if (!rows.length) return 'the latest run lists no running-app checks';
+    const gap = rows.find((row) => row.verdict !== 'passed');
+    if (gap) return `the running-app check ${gap.flow || 'for a required flow'} is ${gap.verdict}`;
+  }
   if (/not run: needs the widget completed in a browser/i.test(run)) return 'a required bank connection was not completed in a browser';
   return null;
 }

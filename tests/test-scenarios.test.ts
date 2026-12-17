@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { cpSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Bundle } from '../src/bundle.ts';
 import { approvalHash, runningAppRows, stepRecord, testEvidenceIncompleteReason } from '../src/progress.ts';
@@ -137,6 +137,7 @@ test('Test is finished only when the latest run proves the required flow through
 
 test('the experiment prompt names the plan, run and outcome, and never carries credentials', () => {
   const key = 'sk_test_experiment_secret_123';
+  const saved = process.env.STRADDLE_API_KEY;
   process.env.STRADDLE_API_KEY = key;
   try {
     const catalog = loadOutcomeCatalog(bundle(true));
@@ -153,7 +154,8 @@ test('the experiment prompt names the plan, run and outcome, and never carries c
       assert.doesNotMatch(prompt, /STRADDLE_API_KEY|\n/);
     }
   } finally {
-    delete process.env.STRADDLE_API_KEY;
+    if (saved === undefined) delete process.env.STRADDLE_API_KEY;
+    else process.env.STRADDLE_API_KEY = saved;
   }
 });
 
@@ -165,7 +167,7 @@ test('straddle-wizard test runs an outcome experiment after a finished run witho
   const receipt = readFileSync(receiptPath(repo));
   const key = 'sk_test_experiment_secret_456';
   const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
-    cwd: repo, input: ['2', '3', '', ''],
+    cwd: repo, input: ['2', '3', '', ''], tty: true,
     env: { STRADDLE_API_KEY: key, STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
   });
   assert.equal(result.code, 0, result.stderr + result.stdout);
@@ -183,7 +185,86 @@ test('straddle-wizard test runs an outcome experiment after a finished run witho
   assert.match(prompt, /Selected outcome: return-after-shipment\./);
   assert.match(prompt, /Run ID: [a-z0-9]{10}\./);
   assert.ok(!out.includes(key));
-  assert.match(out, /Required verification in straddle-test-evidence\.md was left untouched\./);
+  assert.match(out, /Verified: straddle-test-evidence\.md and your saved Wizard receipt are unchanged\./);
   assert.equal(readFileSync(join(repo, 'straddle-test-evidence.md'), 'utf8'), evidenceText);
   assert.deepEqual(readFileSync(receiptPath(repo)), receipt);
+});
+
+test('Test stays incomplete when the latest run is missing or its running-app checks have no rows', () => {
+  const header = `# Straddle test evidence\n\nStatus: complete\nPlan: straddle-integration-plan.md\nPlan hash: ${HASH}\n`;
+  const noRows = `${header}Latest run: r1\n\n## Run r1, 2026-12-17\n\nRequired flow: passed\n\n### Running-app checks\n\nEvery flow passed.\n`;
+  assert.match(testEvidenceIncompleteReason(noRows)!, /no running-app checks/);
+  const headingOnly = `${header}Latest run: r1\n\n## Run r1, 2026-12-17\n\n### Running-app checks\n\n### Scenarios\n`;
+  assert.match(testEvidenceIncompleteReason(headingOnly)!, /required flow is not recorded/);
+  const missingRun = `${header}Latest run: r3\n\n## Run r1, 2026-12-17\n\n${checks('passed', 'passed')}`;
+  assert.match(testEvidenceIncompleteReason(missingRun)!, /latest run r3 has no section/);
+  assert.equal(testEvidenceIncompleteReason(`${header}Latest run: r1\n\n## Run r1, 2026-12-17\n\n- Status: passed\n`), null);
+  assert.equal(testEvidenceIncompleteReason(`${header}\n### Scenarios\n\n| Scenario | Result |\n| --- | --- |\n| Happy path | passed |\n`), null);
+});
+
+function fakeClaude(script: string): string {
+  const bin = tempDir('experiment-bin');
+  writeFileSync(join(bin, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+if (a[0] === '--version') { console.log('2.1.283 (Claude Code)'); process.exit(0); }
+if (a[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }
+if (a[0] === 'plugin' || a[0] === 'mcp') { console.log('[]'); process.exit(0); }
+${script}
+`, { mode: 0o755 });
+  return bin;
+}
+
+test('an outcome experiment checks the test evidence and receipt afterwards and keeps the agent exit status', async () => {
+  const setup = () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-integration-plan.md': PLAN, 'straddle-test-evidence.md': evidence(checks('passed', 'passed')) });
+    saveReceipt({ ...newReceipt({ repo, program: 'integration', pid: process.pid }), state: 'completed', stateReason: 'finished' });
+    return repo;
+  };
+  const experiment = (repo: string, script: string) => runWizard(['test', '--plain', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo, input: ['2', '1', ''], tty: true,
+    env: {
+      STRADDLE_API_KEY: 'sk_test_experiment_secret_789', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path,
+      PATH: [fakeClaude(script), dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    },
+  });
+
+  const clean = await experiment(setup(), "fs.writeFileSync('straddle-test-experiments.md', '# Experiments\\n');");
+  assert.equal(clean.code, 0, clean.stderr + clean.stdout);
+  assert.match(clean.stdout, /Verified: straddle-test-evidence\.md and your saved Wizard receipt are unchanged\./);
+
+  const repo = setup();
+  const changed = await experiment(repo, "fs.appendFileSync('straddle-test-evidence.md', 'Required flow: passed\\n'); process.exit(3);");
+  assert.equal(changed.code, 3, changed.stderr + changed.stdout);
+  assert.match(changed.stdout, /Your agent exited with code 3\./);
+  assert.match(changed.stdout, /Warning: the experiment changed straddle-test-evidence\.md\./);
+  assert.doesNotMatch(changed.stdout, /Verified:/);
+
+  symlinkSync(join(repo, 'straddle-test-evidence.md'), join(repo, 'straddle-test-experiments.md'));
+  const linked = await experiment(repo, 'process.exit(0);');
+  assert.equal(linked.code, 1, linked.stdout);
+  assert.match(linked.stdout, /straddle-test-experiments\.md is a symlink/);
+});
+
+test('without a terminal, straddle-wizard test runs required verification and never offers or cancels an experiment', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['1', '', '', '', '', '', ''], env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_000', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
+  });
+  assert.equal(result.code, 0, result.stdout);
+  assert.match(result.stdout, /Straddle Wizard program: straddle-test\./);
+  assert.doesNotMatch(result.stdout, /Try a payment outcome|Cancelled/);
+});
+
+test('when both plans are approved, required verification keeps the plan the developer chose', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN, 'straddle-migration-plan.md': PLAN });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['2', '1', '1', '', '', '', '', '', ''], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_001', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
+  });
+  assert.match(result.stdout, /Required checks from straddle-migration-plan\.md/, result.stdout);
+  assert.match(result.stdout, /The developer chose straddle-migration-plan\.md as the approved plan for Test\. Verify its required checks\./, result.stdout);
 });
