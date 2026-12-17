@@ -158,7 +158,7 @@ test('opening Home allows only neutral version and sign-in probes and never read
   for (const args of [[], ['--plain'], ['--preview']]) {
     const waitResolved = richHome && !args.length;
     const text = await interactive(cwd, args, [
-      [/No account needed[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
+      [/SANDBOX[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
       [waitResolved ? /Agent: Claude Code/ : /webhook/i, '\x1b'],
       [/(?:Try "How|0 Exit:)/, '\x1b'],
     ], { isolated: bin, env: { PATH: bin, TMPDIR: cwd, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
@@ -570,7 +570,7 @@ test('only a selected project shows progress, including finished and unreadable 
       'Select project', 'Choose another directory', { type: project }, 'Inspect',
       ...(state === 'invalid' ? [] : [state === 'ready' ? 'Continue' : 'Finished']), 'Switch', 'Clear', 'Exit',
     ]);
-    assert.match(screens[0]!, /No project selected[\s\S]*No account needed/);
+    assert.match(screens[0]!, /No project selected[\s\S]*SANDBOX/);
     assert.ok(screens[4]!.includes(basename(project)));
     assert.match(screens[4]!, state === 'invalid' ? /receipt.*unreadable/i : state === 'ready' ? /Setup ▶/ : /Setup ✓/);
     assert.match(screens.at(-1)!, /No project selected/);
@@ -973,4 +973,150 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
   assert.doesNotMatch(output, /Partial Codex answer/);
   assert.match(output, /Fresh Claude answer\./);
   assert.ok(new RegExp(askPermissionNotice('claude').split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*')).test(output));
+});
+
+test('Switch environment on Home and via Ctrl+K Find toggles session environment without persisting to preferences.json', async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const env = { PATH: '', HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
+  const { screens, commands } = await visit(cwd, [
+    'Switch environment',
+    'Production',
+    view => {
+      assert.equal(view.home?.environment, 'production');
+      assert.match(view.lines?.join('\n') ?? '', /Wizard does not sandbox it from the CLI/);
+      return 'Developer tools';
+    },
+    'Project status',
+    'Inspect',
+    'Ctrl+K',
+    { type: 'sandbox' },
+    'Switch environment',
+    'Sandbox',
+    view => {
+      assert.equal(view.home?.environment, 'sandbox');
+      return 'Developer tools';
+    },
+    'Project status',
+    'Exit',
+  ], 0, env);
+  assert.deepEqual(commands, [['status', '--env', 'production'], ['status']]);
+  assert.ok(screens.some(s => s.includes('Switch environment (this session only)')));
+  assert.equal(existsSync(join(homeDir, '.config', 'straddle-wizard', 'preferences.json')), false);
+});
+
+test('Production blocks write/build Home tasks with a one-step Switch to Sandbox offer and allows read-only tasks', async t => {
+  const cwd = directory(t);
+  const env = { PATH: '', HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+  const blockedCases: Array<{ steps: Step[]; expectedCmd: string[]; scoped?: boolean }> = [
+    { steps: ['Build an integration', 'Start a new integration'], expectedCmd: ['integration'], scoped: true },
+    { steps: ['Build an integration', 'Migrate from another provider'], expectedCmd: ['migrate'], scoped: true },
+    { steps: ['Build an integration', 'Adopt an existing Straddle integration'], expectedCmd: ['adopt'], scoped: true },
+    { steps: ['Build an integration', 'Check project setup'], expectedCmd: ['setup'], scoped: true },
+    { steps: ['Build an integration', 'Plan an integration'], expectedCmd: ['plan'], scoped: true },
+    { steps: ['Build an integration', 'Implement an approved plan'], expectedCmd: ['integrate'], scoped: true },
+    { steps: ['Build an integration', 'Test in Sandbox'], expectedCmd: ['test'], scoped: true },
+    { steps: ['Manage an integration', 'Add a capability'], expectedCmd: ['add', 'charges'], scoped: true },
+    { steps: ['Developer tools', 'Add MCP servers'], expectedCmd: ['mcp', 'add', '--client', 'claude'] },
+  ];
+
+  // First verify Cancel stays in Production and runs nothing across blocked tasks.
+  for (const tc of blockedCases) {
+    const { commands, screens } = await visit(cwd, [
+      'Switch environment', 'Production',
+      ...tc.steps,
+      'Cancel',
+      view => {
+        assert.equal(view.home?.environment, 'production');
+        return 'Exit';
+      },
+    ], 0, env);
+    assert.deepEqual(commands, []);
+    assert.ok(screens.some(s => s.includes('Switch to Sandbox and continue') && s.includes('Wizard does not sandbox it from the CLI')));
+  }
+
+  // Verify one-step Switch to Sandbox and continue runs the task in Sandbox without --env production.
+  const switched = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Build an integration', 'Plan an integration',
+    'Switch to Sandbox and continue',
+    'Inspect',
+    view => {
+      assert.equal(view.home?.environment, 'sandbox');
+      return 'Exit';
+    },
+  ], 0, env);
+  assert.deepEqual(switched.commands, [['plan']]);
+
+  // Verify Production allows go-live, audit, upgrade, and review with --env production.
+  const allowed = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Build an integration', 'Check production readiness', 'Inspect',
+    'Manage an integration', 'Audit an integration',
+    'Manage an integration', 'Upgrade the Straddle SDK',
+    'Manage an integration', 'Review payment changes', { type: '' },
+    'Exit',
+  ], 0, env);
+  assert.deepEqual(allowed.commands, [
+    ['go-live', '--env', 'production'],
+    ['audit', '--env', 'production'],
+    ['upgrade', '--env', 'production'],
+    ['review', '--base', 'HEAD^', '--env', 'production'],
+  ]);
+});
+
+test('Production gates Resume based on the next unfinished step and forwards --env sandbox when overriding STRADDLE_ENVIRONMENT=production', async t => {
+  const cwd = directory(t);
+  const blockedProject = directory(t);
+  const setupReceipt = newReceipt({ repo: blockedProject, program: 'integration', pid: process.pid });
+  setupReceipt.context.providers = [];
+  saveReceipt(setupReceipt);
+
+  // Unfinished Setup step -> blocked in Production, Cancel runs nothing, Switch to Sandbox runs with --env sandbox.
+  const blocked = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Select project', 'Choose another directory', { type: blockedProject }, 'Inspect',
+    'Continue', 'Cancel',
+    'Continue', 'Switch to Sandbox and continue',
+    'Exit',
+  ], 0, { PATH: '', HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config'), STRADDLE_ENVIRONMENT: 'production' });
+  assert.deepEqual(blocked.commands, [['resume', '--env', 'sandbox']]);
+
+  // Receipt whose only unfinished step is Go Live -> allowed in Production.
+  const goLiveProject = directory(t);
+  const goLiveReceipt = newReceipt({ repo: goLiveProject, program: 'go-live', pid: process.pid });
+  goLiveReceipt.context.providers = [];
+  saveReceipt(goLiveReceipt);
+  const allowed = await visit(cwd, [
+    'Switch environment', 'Production',
+    'Select project', 'Choose another directory', { type: goLiveProject }, 'Inspect',
+    'Continue',
+    'Exit',
+  ], 0, { PATH: '', HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') });
+  assert.deepEqual(allowed.commands, [['resume', '--env', 'production']]);
+});
+
+test('plain Home prints explicit Environment labels, Switch environment updates it, and bare e still types a question', async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const prodOut = await interactive(cwd, ['--env', 'production', '--plain'], [
+    [/Environment: PRODUCTION \(live account, read-only\)[\s\S]*Wizard does not sandbox it from the CLI[\s\S]*9\) Switch environment[\s\S]*No agent ready[\s\S]*0 Exit:/, 'e'],
+    [/e/, '\r'],
+    [/No agent ready for Ask[\s\S]*Choose \[1\]/, '\r'],
+    [/0 Exit:[\s\S]*e/, '\x7f9'],
+    [/9/, '\r'],
+    [/Switch environment \(this session only\)[\s\S]*1\) Sandbox[\s\S]*2\) Production/, '1'],
+    [/1/, '\r'],
+    [/Environment: SANDBOX[\s\S]*0 Exit: e/, '\x1b'],
+    [/0 Exit:/, '\x1b'],
+  ], { homeDir });
+  assert.match(prodOut, /Environment: PRODUCTION \(live account, read-only\)/);
+  assert.match(prodOut, /Environment: SANDBOX/);
+
+  // Fresh launch with no --env always starts back in SANDBOX.
+  const freshOut = await interactive(cwd, ['--plain'], [
+    [/Environment: SANDBOX[\s\S]*0 Exit:/, '\x1b'],
+  ], { homeDir });
+  assert.match(freshOut, /Environment: SANDBOX/);
+  assert.doesNotMatch(freshOut, /Environment: PRODUCTION/);
 });

@@ -119,7 +119,7 @@ const PRODUCTION_ALLOWED_EXTRA_SKILLS: ReadonlySet<string> = new Set([
 
 export function isProductionAllowedSkill(skill: SkillName): boolean {
   if (isKnownSkill(skill)) return Boolean(SKILLS[skill].productionAllowed);
-  return PRODUCTION_ALLOWED_EXTRA_SKILLS.has(skill) || /^straddle-audit-[a-z0-9-]+$/.test(skill);
+  return PRODUCTION_ALLOWED_EXTRA_SKILLS.has(skill);
 }
 
 export function isProductionAllowedProgram(name: ProgramName): boolean {

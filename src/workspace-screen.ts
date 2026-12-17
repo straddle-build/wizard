@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fields, type Item } from './integration-draft.ts';
+import type { WizardEnvironment } from './programs.ts';
 import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize } from './tui.ts';
 
@@ -10,6 +11,7 @@ export interface HomePageState {
   draft: string;
   placeholder: string;
   agent?: string;
+  environment?: WizardEnvironment;
   suggest: (draft: string) => { warning?: string; shortcuts?: string };
 }
 
@@ -17,6 +19,7 @@ export interface Page {
   kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
   title: string;
   section?: string;
+  environment?: WizardEnvironment;
   project: string;
   stack: string;
   lines: string[];
@@ -133,6 +136,11 @@ export class Numbered implements Screen {
     if (page.home) {
       say(page.project);
       if (page.home.agent) say(page.home.agent);
+      say(page.home.environment === 'production'
+        ? 'Environment: PRODUCTION (live account, read-only)'
+        : 'Environment: SANDBOX');
+    } else if (page.environment === 'production') {
+      say('Environment: PRODUCTION (live account, read-only)');
     }
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));

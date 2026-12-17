@@ -14,6 +14,7 @@ import type { RepoFacts } from './discovery.ts';
 import { agentPicker, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { planDecisions, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
+import type { WizardEnvironment } from './programs.ts';
 import { stepRecord } from './progress.ts';
 import { loadReceipt, type Choices, type Receipt } from './receipt.ts';
 import { modelMatches, planModel, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -27,6 +28,7 @@ import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatc
 export class Workspace extends Prompter {
   private readonly screen: Screen;
   readonly section?: string;
+  private readonly environment: WizardEnvironment;
   private lifecycle: 'initial' | 'active' | 'released' = 'initial';
   private repo = '';
   private stack = '';
@@ -39,9 +41,10 @@ export class Workspace extends Prompter {
   sandbox?: SandboxSession;
   logAvailable = false;
 
-  constructor(screen: Screen, section?: string) {
+  constructor(screen: Screen, section?: string, environment: WizardEnvironment = 'sandbox') {
     super(process.stdin, process.stdout, true);
     this.section = section;
+    this.environment = environment;
     this.screen = screen;
   }
 
@@ -84,7 +87,7 @@ export class Workspace extends Prompter {
   private page(view: View): Page {
     return {
       project: clean(basename(this.repo)), stack: this.stack, lines: [], items: [], index: 0,
-      section: this.section, summary: this.summary, notice: this.notice, ...view
+      section: this.section, environment: this.environment, summary: this.summary, notice: this.notice, ...view
     };
   }
 
@@ -257,10 +260,13 @@ export class Workspace extends Prompter {
     });
   }
 
-  async home(opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'>, run: (args: string[], project?: string) => Promise<void>) {
+  async home(
+    opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
+    run: (args: string[], project?: string) => Promise<void>,
+  ) {
     const { runHome } = await import('./home.ts');
     return runHome({
-      cwd: opts.repo, env: opts.env, run,
+      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
       show: view => this.show(this.page(view)),
       update: patch => this.update(patch),
       promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,

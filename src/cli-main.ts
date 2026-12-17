@@ -642,7 +642,7 @@ async function status(environment: WizardEnvironment): Promise<number> {
     Promise.all(CLIENT_NAMES.map((name) => inspectClient(name, env, check.ok ? check.bundle : null, process.platform, { diagnostic: true }))),
     Promise.all(MCP_ONLY_CLIENT_NAMES.map((name) => inspectExtraMcpClient(name, env, process.platform, { diagnostic: true }))),
   ]);
-  const config = straddleConfiguration(env, repo);
+  const config = straddleConfiguration(env, repo, environment);
   const cli = bundledCli();
   const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
   const run = mergedReceipt
@@ -693,7 +693,16 @@ async function status(environment: WizardEnvironment): Promise<number> {
     say(sanitize(`  ${c.label.padEnd(24)}${version}${c.version ? `, ${pluginInfo}, API MCP ${c.apiMcp}, progress ${EVENT_SURFACE[c.name]}` : ''}`));
   }
   say(`  Straddle CLI   ${cliSummary(cli)}`);
-  say(`  Straddle key   ${config.savedLogin ? 'Saved Straddle CLI login (not verified)' : `STRADDLE_API_KEY ${config.key === 'present' ? (config.liveKey && environment === 'sandbox' ? 'is a live key. Use a Sandbox key' : 'is set') : 'is not set'}`}`);
+  const keyNote = config.savedLogin
+    ? 'Saved Straddle CLI login (not verified)'
+    : config.key === 'present'
+      ? environment === 'sandbox' && config.liveKey
+        ? 'STRADDLE_API_KEY is a live key. Use a Sandbox key'
+        : environment === 'production' && /^sk_test_/i.test(env.STRADDLE_API_KEY?.trim() ?? '')
+          ? 'STRADDLE_API_KEY is a Sandbox key. Use a Production key'
+          : 'STRADDLE_API_KEY is set'
+      : 'STRADDLE_API_KEY is not set';
+  say(`  Straddle key   ${keyNote}`);
   say(`  Environment    ${environment === 'production' ? `PRODUCTION · live account, read-only (${config.environment})` : config.environment}`);
   if (config.errors.length) say(`  Configuration error for Straddle requests: ${config.errors.join('; ')}`);
   say(`  Saved run      ${run === null ? 'none' : 'error' in run ? run.error : `${run.program} program, ${run.state}: ${run.reason}`}`);
@@ -1067,8 +1076,8 @@ async function main(): Promise<number> {
       const screen = display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
       const section = openHome ? 'Home' : !command || command === 'integration' ? undefined
         : command === 'mcp' ? 'MCP' : command[0]!.toUpperCase() + command.slice(1).replaceAll('-', ' ');
-      workspace = new Workspace(screen, section);
-      if (openHome) return workspace.home({ repo, env, bundlePath }, runFromHome);
+      workspace = new Workspace(screen, section, environment);
+      if (openHome) return workspace.home({ repo, env, bundlePath, environment }, runFromHome);
       workspace.project(repo);
     }
   }

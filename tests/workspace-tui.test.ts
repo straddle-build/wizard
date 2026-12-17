@@ -376,7 +376,7 @@ test('Home focuses the question first, keeps all groups visible and preserves th
     assert.match(screen(), /Straddle Wizard/);
     assert.match(screen(), /> Try "How do payment holds work\?"/);
     assert.match(screen(), /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
-    assert.match(screen(), /No project selected\s+No account needed/);
+    assert.match(screen(), /No project selected\s+SANDBOX/);
     assert.match(screen(), /Ctrl\+K/);
   }
   assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
@@ -719,7 +719,7 @@ test('Home renders active agent across terminal sizes and NO_COLOR, updates live
   assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
   delete process.env.NO_COLOR;
   resize(80, 24);
-  assert.match(screen(), /Agent: Codex · No account needed/);
+  assert.match(screen(), /Agent: Codex · SANDBOX/);
   app.type('sk_test_123');
   assert.match(screen(), /credential or payment ID/);
   assert.match(screen(), /Agent: Codex/);
@@ -746,4 +746,54 @@ test('promptIfIdle fires only when Home is idle on an empty question field and n
   });
   assert.equal(idle.terminal.promptIfIdle({ kind: 'agent' }), true);
   assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
+});
+
+test('Home and non-Home headers show explicit SANDBOX and PRODUCTION text labels across sizes and NO_COLOR, and bare e types into the Home question field', rich, async t => {
+  const home = {
+    draft: '',
+    placeholder: 'Try "How do payment holds work?"',
+    agent: 'Agent: Codex',
+    environment: 'production' as const,
+    suggest: () => ({}),
+  };
+  const items = [
+    { label: 'Ask about public docs' },
+    { label: 'Build an integration' },
+    { label: 'Change agent', hint: 'Codex' },
+    { label: 'Switch environment', hint: 'PRODUCTION · Live account, read-only · Switch to Sandbox' },
+  ];
+  const prodHome = await terminal(t, {
+    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', environment: 'production', home, items,
+  });
+  for (const [cols, rows] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
+    prodHome.resize(cols, rows);
+    assert.match(prodHome.screen(), /PRODUCTION · read-only/);
+  }
+  assert.doesNotMatch(prodHome.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  // Pressing bare `e` on Home must type into the question field, never toggle environment.
+  prodHome.app.type('explain holds');
+  assert.deepEqual(prodHome.actions, []);
+  assert.match(prodHome.screen(), /explain holds/);
+  assert.match(prodHome.screen(), /PRODUCTION · read-only/);
+  prodHome.app.press('enter');
+  assert.deepEqual(prodHome.actions, [{ kind: 'input', value: 'explain holds' }]);
+  prodHome.terminal.release();
+
+  // Non-Home headers keep explicit SANDBOX / PRODUCTION labels even at narrow 40x12 with a long project name.
+  for (const [environment, expected] of [['sandbox', /· SANDBOX/], ['production', /· PRODUCTION/]] as const) {
+    const page = await terminal(t, {
+      kind: 'menu',
+      section: 'Audit',
+      environment,
+      project: 'very-long-monorepo-workspace-project-name',
+      title: 'Check integration',
+      items: [{ label: 'Continue' }, { label: 'Cancel' }],
+    });
+    for (const [cols, rows] of [[40, 12], [80, 24]] as const) {
+      page.resize(cols, rows);
+      assert.match(page.screen(), expected);
+    }
+    assert.doesNotMatch(page.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+    page.terminal.release();
+  }
 });

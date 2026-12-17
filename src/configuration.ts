@@ -1,3 +1,4 @@
+import type { WizardEnvironment } from './programs.ts';
 import { cliStore, sandboxConflict, validSandboxKey } from './sandbox.ts';
 
 export interface StraddleConfiguration {
@@ -9,11 +10,47 @@ export interface StraddleConfiguration {
   errors: string[];
 }
 
-export function straddleConfiguration(env: NodeJS.ProcessEnv, repo?: string): StraddleConfiguration {
+function validProductionKey(key: string): boolean {
+  return key.length <= 4096 && /^[\x21-\x7e]+$/.test(key) && !/^sk_test_/i.test(key);
+}
+
+export function straddleConfiguration(
+  env: NodeJS.ProcessEnv,
+  repo?: string,
+  targetEnvironment: WizardEnvironment = 'sandbox',
+): StraddleConfiguration {
   const errors: string[] = [];
   const rawKey = env.STRADDLE_API_KEY?.trim() ?? '';
   const key = rawKey ? 'present' : 'missing';
   const liveKey = /^sk_live_/i.test(rawKey);
+  if (targetEnvironment === 'production') {
+    const sandboxKey = /^sk_test_/i.test(rawKey);
+    if (key === 'missing') errors.push('STRADDLE_API_KEY is not set');
+    else if (sandboxKey) errors.push('STRADDLE_API_KEY is a Sandbox key. Use a Production key');
+    else if (!validProductionKey(env.STRADDLE_API_KEY!)) errors.push('Use one Production key without spaces or line breaks');
+
+    const declared = env.STRADDLE_ENVIRONMENT?.trim() || undefined;
+    const baseUrl = env.STRADDLE_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
+    let environment: string;
+    if (baseUrl) {
+      const production = baseUrl === 'https://production.straddle.com';
+      const local = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(baseUrl);
+      environment = production ? 'production (STRADDLE_BASE_URL)' : local ? `offline synthetic target ${baseUrl} (the skill checks its conditions)` : `${baseUrl} (STRADDLE_BASE_URL)`;
+      if (!production && !local) errors.push(`STRADDLE_BASE_URL is ${baseUrl}, not the Production host`);
+      if (declared && (declared === 'production') !== (production || local)) {
+        environment = `conflicting: STRADDLE_ENVIRONMENT is ${declared}, STRADDLE_BASE_URL is ${baseUrl}`;
+        errors.push(`STRADDLE_ENVIRONMENT (${declared}) and STRADDLE_BASE_URL (${baseUrl}) disagree`);
+      }
+    } else if (declared === 'production') {
+      environment = 'production (STRADDLE_ENVIRONMENT)';
+    } else if (declared) {
+      environment = `${declared} (STRADDLE_ENVIRONMENT)`;
+      errors.push(`STRADDLE_ENVIRONMENT is ${declared}, not production`);
+    } else {
+      environment = 'production (session, read-only)';
+    }
+    return { key, liveKey, savedLogin: false, environment, errors };
+  }
   if (key === 'missing' && repo && !sandboxConflict(env) && cliStore(repo, env).present) {
     return { key, liveKey, savedLogin: true, environment: 'sandbox (saved Straddle CLI login, not verified)', errors };
   }
