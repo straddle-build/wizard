@@ -160,7 +160,7 @@ test('wizard doctor runs through src/cli.ts with real bundled @straddlecom/cli 1
     const missingKey = JSON.parse(missingKeyRes.stdout) as DoctorReport;
     assert.equal(missingKey.cli.auth, 'missing_credentials');
     assert.ok(missingKey.hints.some((hint) => hint.includes('STRADDLE_API_KEY')));
-    assert.match(missingKey.hints.join('\n'), /`straddle auth setup`/);
+    assert.match(missingKey.hints.join('\n'), /`straddle auth login`/);
     assert.match(missingKey.hints.join('\n'), /`straddle wizard mcp add --client/);
 
     const plainMissing = await runWizard(['doctor'], {

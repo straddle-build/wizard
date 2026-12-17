@@ -405,7 +405,7 @@ export class Workspace extends Prompter {
   }
 
   override connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps) {
-    return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending);
+    return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending, { release: () => this.release() });
   }
 
   async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,

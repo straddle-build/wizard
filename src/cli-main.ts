@@ -1041,9 +1041,8 @@ async function main(): Promise<number> {
     rejectUnsupportedOptions(`${prefix} doctor`, ['json', 'plain', 'env', 'no-input']);
     const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
     if (!envChoice.ok) fail(envChoice.message, 2);
-    const doctorEnv = values.env !== undefined ? { ...env, STRADDLE_ENVIRONMENT: envChoice.environment } : env;
-    const doctorOpts = { env: doctorEnv, json: Boolean(values.json), environment: envChoice.environment };
-    return runDoctorCommand(doctorOpts);
+    const explicitEnvironment = values.env !== undefined ? envChoice.environment : undefined;
+    return runDoctorCommand({ env, json: Boolean(values.json), ...(explicitEnvironment ? { environment: explicitEnvironment } : {}) });
   }
   if (isMcpTutorial) {
     rejectUnsupportedOptions(`${prefix} mcp tutorial`, ['json', 'plain']);

@@ -35,7 +35,7 @@ import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellComman
 import { agentPicker, names, setupCatalog, type AgentChoice } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
-import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName, type SkillRoute } from './programs.ts';
+import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, PLAN_VISUAL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, isProductionAllowedSkill, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, PLAN_LABELS, RECORDED_IDS, approvalHash, extractPlanDecisions, extractRecordedSandboxIds, goLiveSkippable, header, nextStep, planApprovalFromText, planApprovalStatus, progress, section, statusLine, tableRows, type PlanApprovalStatus, type PlanDecisions, type StepProgress } from './progress.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
@@ -73,26 +73,11 @@ export interface JourneyOptions {
   offerLog: boolean;
 }
 
-const PRODUCTION_WARNING_COPY = 'Production · live account, read-only. Your coding agent can still run the Straddle CLI. Wizard does not sandbox it from the CLI.';
-const PRODUCTION_ALLOWED_SKILLS = new Set<string>([
-  'straddle-go-live',
-  'straddle-audit',
-  'straddle-upgrade',
-  'straddle-ask',
-  'straddle-payment-review',
-  'straddle-investigate',
-]);
-
 type EnvWriteDecision = 'written' | 'already_set' | 'skipped';
 type ReceiptContextWithEnv = Receipt['context'] & { envWriteDecision?: EnvWriteDecision };
 
 function journeyEnvironment(opts: JourneyOptions): 'sandbox' | 'production' {
   return opts.environment ?? 'sandbox';
-}
-
-function isProductionAllowedSkillLocal(skill: SkillName): boolean {
-  const route = skillRoute(skill) as SkillRoute & { productionAllowed?: boolean };
-  return route.productionAllowed !== undefined ? Boolean(route.productionAllowed) : PRODUCTION_ALLOWED_SKILLS.has(skill);
 }
 
 function resolveManagedMcp(
@@ -112,7 +97,7 @@ function resolveManagedMcp(
 
 async function gateProduction(opts: JourneyOptions, skills: readonly SkillName[], label: string): Promise<JourneyOptions | number> {
   if (journeyEnvironment(opts) !== 'production') return opts;
-  const blocked = skills.filter((s) => !isProductionAllowedSkillLocal(s));
+  const blocked = skills.filter((s) => !isProductionAllowedSkill(s));
   if (!blocked.length && !(opts.fix && skills.includes('straddle-audit'))) {
     opts.io.say(PRODUCTION_WARNING_COPY);
     opts.io.say();

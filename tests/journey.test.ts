@@ -1286,8 +1286,12 @@ test('a saved login cannot override conflicting settings, unsafe credentials or 
       cwd, env: { ...home, ...conflict }, input: ['1', '1', '2'],
     });
     assert.equal(result.code, 1, result.stdout);
-    assert.match(result.stdout, /Configuration error|blocked in Production/);
-    assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(readReceipt(cwd)), /sk_test_saved_fixture|private|padded|two\nlines|Wizard program:/);
+    const isProductionBlocked = conflict.STRADDLE_ENVIRONMENT === 'production';
+    assert.match(result.stdout, isProductionBlocked ? /blocked in Production/ : /Configuration error/);
+    const loaded = loadReceipt(cwd);
+    assert.equal(loaded.kind, isProductionBlocked ? 'none' : 'found');
+    const receiptText = loaded.kind === 'found' ? JSON.stringify(loaded.receipt) : '';
+    assert.doesNotMatch(result.stdout + result.stderr + receiptText, /sk_test_saved_fixture|private|padded|two\nlines|Wizard program:/);
   }
 });
 
