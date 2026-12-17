@@ -333,7 +333,11 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
       const environment = preset ?? 'sandbox';
       const { label, origin } = environments[environment];
       const command = requested?.kind === 'charge' ? 'straddle charges get <id>' : requested?.kind === 'payout' ? 'straddle payouts get <id>' : 'straddle payments';
-      const dashboard = dashboardPaymentGuidance({ environment });
+      const dashboard = dashboardPaymentGuidance({
+        environment,
+        ...(requested?.kind === 'charge' || requested?.kind === 'payout' ? { kind: requested.kind, id: requested.id } : {}),
+        accountId: values.account,
+      });
       throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>. Or view in Dashboard: ${dashboard.line}`);
     }
     const cancelled = { code: 0, lines: [] };

@@ -172,13 +172,27 @@ test('without a terminal, even a valid lookup cannot run or prompt for approval'
     for (const [env, origin] of [['sandbox', 'https://sandbox.straddle.com'], ['production', 'https://production.straddle.com']] as const) {
       const f = fixture(t);
       const result = await runInvestigation({ ...f.options, show: undefined, positionals: [...positionals], values: { env } });
+      const output = result.lines.join('\n');
       assert.equal(result.code, 2);
-      assert.match(result.lines.join('\n'), /interactive approval/i);
-      assert.ok(result.lines.join('\n').includes(`STRADDLE_ENVIRONMENT=${env} STRADDLE_BASE_URL=${origin} ${command}`));
-      assert.ok(result.lines.join('\n').includes('https://dashboard.straddle.com/payments'));
-      if (env === 'sandbox') assert.doesNotMatch(result.lines.join('\n'), /Production/i);
+      assert.match(output, /interactive approval/i);
+      assert.ok(output.includes(`STRADDLE_ENVIRONMENT=${env} STRADDLE_BASE_URL=${origin} ${command}`));
+      assert.ok(output.includes('https://dashboard.straddle.com/payments'));
+      assert.doesNotMatch(output, /dashboard\.straddle\.com\/(?:charges|payouts)\//);
+      if (env === 'sandbox') assert.doesNotMatch(output, /Production/i);
       assert.equal(existsSync(f.log), false);
     }
+  }
+  for (const [kind, id, env, label] of [
+    ['charge', '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11', 'sandbox', 'Sandbox'],
+    ['payout', '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a22', 'production', 'Production'],
+  ] as const) {
+    const f = fixture(t);
+    const result = await runInvestigation({ ...f.options, show: undefined, positionals: [kind, id], values: { env, account: 'tenantA' } });
+    const output = result.lines.join('\n');
+    assert.equal(result.code, 2);
+    assert.ok(output.includes(`https://dashboard.straddle.com/${kind}s/${id} · Select ${label} and account tenantA in the Dashboard.`), output);
+    assert.doesNotMatch(output, env === 'sandbox' ? /Production/i : /Sandbox/i);
+    assert.equal(existsSync(f.log), false);
   }
 });
 
