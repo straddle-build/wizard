@@ -1460,7 +1460,10 @@ test('workspace-check worker emits completed milestones across confirm, checking
     await new Promise<void>((resolve, reject) => {
       worker.on('message', (message: CheckMessage) => {
         messages.push(message);
-        if (message.kind === 'confirm') worker.postMessage(0);
+        if (message.kind === 'confirm') {
+          assert.deepEqual(server.requests, [], 'zero network requests may run before upfront confirmation');
+          worker.postMessage(0);
+        }
         if (message.kind === 'ready' || message.kind === 'failed') resolve();
       });
       worker.once('error', reject);
@@ -1472,19 +1475,32 @@ test('workspace-check worker emits completed milestones across confirm, checking
   const confirm = messages.find((m): m is Extract<CheckMessage, { kind: 'confirm' }> => m.kind === 'confirm');
   const checking = messages.find((m): m is Extract<CheckMessage, { kind: 'checking' }> => m.kind === 'checking');
   const ready = messages.find((m): m is Extract<CheckMessage, { kind: 'ready' }> => m.kind === 'ready');
-  assert.deepEqual(confirm?.completed, ['Plugin release checked']);
+  assert.deepEqual(confirm?.completed, ['Local cache checked']);
+  assert.ok(confirm?.lines.some(line => line.includes(new URL(server.url).origin)));
   assert.deepEqual(checking?.completed, ['Bundle verified']);
   assert.deepEqual(ready?.completed, ['Bundle verified', 'Claude Code checked']);
 
-  // Drive Workspace.configure -> Workspace.check on a fresh cache so both busy and confirm pages carry statusLines.
+  // Drive Workspace.configure -> Workspace.check on a fresh cache so declining sends zero requests and approving downloads once, then reuses cache offline.
   const freshCache = tempDir('check-workspace-cache');
   const repo = nextRepo();
+  const declineServer = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+  t.after(() => declineServer.close());
   const seenPages: Page[] = [];
+  let downloadPrompts = 0;
   const workspace = new Workspace({
     show(page, send) {
       seenPages.push(page);
       if (page.kind === 'busy') return;
-      if (page.title === 'Download the Straddle skills?') return send({ kind: 'choose', index: 0 });
+      if (page.title === 'Download the Straddle skills?') {
+        downloadPrompts++;
+        if (downloadPrompts === 1) {
+          assert.deepEqual(declineServer.requests, [], 'zero requests before declining download');
+          const backIdx = page.items.findIndex((item) => item.label === 'Back to draft');
+          return send({ kind: 'choose', index: backIdx });
+        }
+        assert.deepEqual(declineServer.requests, [], 'still zero requests after declining once');
+        return send({ kind: 'choose', index: 0 });
+      }
       if (page.keyIndex !== undefined) {
         const planIdx = page.items.findIndex((item) => item.label === 'Plan without credentials');
         return send({ kind: 'choose', index: planIdx });
@@ -1499,26 +1515,24 @@ test('workspace-check worker emits completed milestones across confirm, checking
   workspace.project(repo);
   const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
   receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
-  await workspace.configure(receipt.context, {
+  const configured = await workspace.configure(receipt.context, {
     repo,
-    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache },
+    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: declineServer.url },
     io: workspace,
     exclude: [],
     offerLog: false,
     client: 'claude',
     mode: 'auto',
   }, {}, receipt);
+  assert.ok(configured);
+  assert.equal(downloadPrompts, 2);
+  const requestCountAfterFirstRun = declineServer.requests.length;
+  assert.ok(requestCountAfterFirstRun > 0);
 
-  const firstBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Straddle skills…');
   const confirmPage = seenPages.find((p) => p.kind === 'menu' && p.title === 'Download the Straddle skills?');
   const agentBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Claude Code…');
-  assert.deepEqual(firstBusy?.statusLines, [
-    'Complete: None yet',
-    'Now: Checking Straddle skills',
-    'Waiting on you: No — readiness check in progress; press Esc to go back without saving.',
-  ]);
   assert.deepEqual(confirmPage?.statusLines, [
-    'Complete: Plugin release checked',
+    'Complete: Local tools and cache checked',
     'Now: Download the Straddle skills',
     'Waiting on you: Yes — choose whether to download and verify the Straddle skills or cancel.',
   ]);
@@ -1533,6 +1547,25 @@ test('workspace-check worker emits completed milestones across confirm, checking
     'Now: Readiness checks done',
     'Waiting on you: Yes — choose whether to save the draft or go back.',
   ]);
+
+  // Re-running with the verified cached release sends zero additional requests and shows no download prompt.
+  const cachedRun = scriptedWorkspace(t, [
+    (page) => ({ kind: 'choose', index: page.items.findIndex((item) => item.label === 'Plan without credentials') }),
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.title, 'Continue with Claude Code?'); return { kind: 'choose', index: 0 }; },
+  ]);
+  cachedRun.project(repo);
+  const second = await cachedRun.configure(receipt.context, {
+    repo,
+    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: declineServer.url },
+    io: cachedRun,
+    exclude: [],
+    offerLog: false,
+    client: 'claude',
+    mode: 'auto',
+  }, {}, receipt);
+  assert.ok(second);
+  assert.equal(declineServer.requests.length, requestCountAfterFirstRun, 'cached release must be reused offline without network calls');
 });
 
 test('a failed agent check keeps the completed milestones visible while the developer chooses how to proceed', async t => {
@@ -2076,4 +2109,79 @@ test('retryStep preserves workspace Plan without credentials without upgrading t
   assert.match(handoffPrompt, /The developer chose Plan without credentials\. Save the plan without making any Straddle API requests\. Stop after Plan\./);
   assert.match(handoffPrompt, /Retrying is not permission to write/);
   assert.doesNotMatch(handoffPrompt, /straddle-integrate|straddle-setup/);
+});
+
+test('Workspace leaves unscoped logins to Setup and preserves verified access when replacing a key', async (t) => {
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const home = tempDir('ws-upfront-saved');
+  const config = join(home, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], { env: {}, input: 'sk_test_saved_fixture' }).status, 0);
+  const claude = fakeClaude();
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    FAKE_CLAUDE_STATE: claude.state,
+  };
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+
+  const unscoped = scriptedWorkspace(t, [
+    useSavedLogin,
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.title, 'Continue with Claude Code?'); return { kind: 'choose', index: 0 }; },
+  ]);
+  unscoped.project(repo);
+  const current = await unscoped.configure(receipt.context, {
+    repo, env, io: unscoped, exclude: [], offerLog: false,
+    client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
+  }, {}, receipt);
+  assert.equal(current?.readiness?.accountScope, 'unknown');
+  assert.equal(current?.readiness?.cliAuth, 'not-run');
+
+  const read = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  receipt.context.choices.integrationType = 'SaaS';
+  const replacement = scriptedWorkspace(t, [
+    () => ({ kind: 'input', value: 'sk_test_replacement_fixture' }),
+    page => { assert.equal(page.title, 'Check Sandbox access?'); return { kind: 'choose', index: 0 }; },
+    page => { assert.equal(page.title, 'Sandbox verified · Embed'); return { kind: 'choose', index: 1 }; },
+    page => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.title, 'Continue with Claude Code?'); return { kind: 'choose', index: 0 }; },
+  ]);
+  replacement.project(repo);
+  const saved = await replacement.configure(receipt.context, {
+    repo, env, io: replacement, exclude: [], offerLog: false,
+    client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
+  }, {}, receipt);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(saved?.readiness?.credentials, 'saved-cli-sandbox');
+  assert.equal(saved?.readiness?.access, 'embed');
+  assert.equal(saved?.readiness?.cliAuth, 'not-run');
+  assert.equal(saved?.keyReplaced, false);
+  assert.equal(saved?.invalidateEnvWriteDecision, true);
+  assert.doesNotMatch(JSON.stringify(saved?.readiness), /sk_test_/);
+});
+
+test('connectSandbox catches shell-cli conflicts offline without sending network requests while keeping Plan available', async (t) => {
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const home = tempDir('ws-shell-cli-conflict');
+  const config = join(home, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], { env: {}, input: 'sk_test_saved_fixture' }).status, 0);
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  const repo = nextRepo();
+  let seen!: View;
+  const result = await connectSandbox(async (page) => {
+    seen = page;
+    const planIdx = page.items!.findIndex((item) => item.label === 'Plan without credentials');
+    assert.ok(planIdx >= 0);
+    return { kind: 'choose', index: planIdx };
+  }, repo, { HOME: home, USERPROFILE: home, STRADDLE_API_KEY: 'sk_test_shell_override' }, { setup: true, plan: true });
+
+  assert.equal(fetchMock.mock.callCount(), 0);
+  assert.match(seen.lines!.join('\n'), /Both a shell STRADDLE_API_KEY and a saved Straddle CLI Sandbox login are present/);
+  assert.ok(seen.items!.some((item) => item.label === 'Go back'));
+  assert.deepEqual(result, { session: { kind: 'plan' } });
 });

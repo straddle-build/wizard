@@ -14,6 +14,19 @@ import { section, tableRows } from '../src/markdown.ts';
 import { DECISION_GROUPS, PLAN_LABELS, decisionKind, type DecisionKind } from '../src/plan-decisions.ts';
 import type { SkillName } from '../src/programs.ts';
 import { approvalHash, nextStep, progress, stepRecord } from '../src/progress.ts';
+import {
+  READINESS_ACCESS,
+  READINESS_API_MCP_STATUSES,
+  READINESS_APP_ENV_STATUSES,
+  READINESS_CHECK_STATUSES,
+  READINESS_CREDENTIALS,
+  READINESS_DESTINATIONS,
+  READINESS_ENVIRONMENTS,
+  READINESS_HANDOFF_PREFIX,
+  READINESS_SESSIONS,
+  formatReadinessHandoff,
+  type ReadinessSnapshot,
+} from '../src/readiness.ts';
 import { codeHash, ensureBaseline, parseReport, writeReviewScope } from '../src/review.ts';
 import { cells, markdown, tableCells } from '../src/tui.ts';
 import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
@@ -364,5 +377,84 @@ test('every provider in PROVIDER_NAMES maps to an existing straddle-migrate prov
     const doc = skillFile(rel);
     assert.ok(doc.startsWith('# '), `${rel} should start with a markdown heading`);
     assert.ok(doc.includes('## Find it'), `${rel} should include a ## Find it section`);
+  }
+});
+
+test('Straddle Wizard readiness handoff schema matches wizard-program.md and downstream Setup step files verbatim', () => {
+  const programDoc = skillFile('straddle-best-practices/references/wizard-program.md');
+  const templateLine = programDoc.split('\n').find((line) => line.startsWith(`${READINESS_HANDOFF_PREFIX} `));
+  assert.ok(templateLine, 'wizard-program.md must define the Straddle Wizard readiness: schema line');
+
+  const pairs = templateLine.slice(`${READINESS_HANDOFF_PREFIX} `.length).split('; ').map((segment) => {
+    const eq = segment.indexOf('=');
+    assert.ok(eq > 0, `invalid readiness segment: ${segment}`);
+    return [segment.slice(0, eq), segment.slice(eq + 1)] as const;
+  });
+  assert.deepEqual(pairs.map(([key]) => key), [
+    'session',
+    'environment',
+    'destination',
+    'credentials',
+    'account_scope',
+    'access',
+    'cli_reachability',
+    'cli_auth',
+    'api_mcp',
+    'app_env',
+  ]);
+
+  const enumFor = (key: string): string[] => {
+    const raw = pairs.find(([k]) => k === key)?.[1] ?? '';
+    assert.ok(raw.startsWith('<') && raw.endsWith('>'), `${key} placeholder must be wrapped in angle brackets: ${raw}`);
+    return raw.slice(1, -1).split('|');
+  };
+  assert.deepEqual(enumFor('session'), [...READINESS_SESSIONS]);
+  assert.deepEqual(enumFor('environment'), [...READINESS_ENVIRONMENTS]);
+  assert.deepEqual(enumFor('destination'), [...READINESS_DESTINATIONS]);
+  assert.deepEqual(enumFor('credentials'), [...READINESS_CREDENTIALS]);
+  assert.deepEqual(enumFor('access'), [...READINESS_ACCESS]);
+  assert.deepEqual(enumFor('cli_reachability'), [...READINESS_CHECK_STATUSES]);
+  assert.deepEqual(enumFor('cli_auth'), [...READINESS_CHECK_STATUSES]);
+  assert.deepEqual(enumFor('api_mcp'), [...READINESS_API_MCP_STATUSES]);
+  assert.deepEqual(enumFor('app_env'), [...READINESS_APP_ENV_STATUSES]);
+
+  const sample: ReadinessSnapshot = {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    destination: 'https://sandbox.straddle.com',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_contract_123',
+    access: 'embed',
+    cliReachability: 'passed',
+    cliAuth: 'passed',
+    apiMcp: 'managed-stdio-verified',
+    appEnv: 'written',
+  };
+  const formatted = formatReadinessHandoff(sample);
+  assert.equal(
+    formatted,
+    'Straddle Wizard readiness: session=wizard-managed; environment=sandbox; destination=https://sandbox.straddle.com; credentials=saved-cli-sandbox; account_scope=plat_contract_123; access=embed; cli_reachability=passed; cli_auth=passed; api_mcp=managed-stdio-verified; app_env=written',
+  );
+
+  const cliStep = skillFile('straddle-setup/steps/03-cli-and-context.md');
+  const mcpStep = skillFile('straddle-setup/steps/04-mcp.md');
+  for (const token of [
+    'session=wizard-managed',
+    'session=existing-session',
+    'cli_reachability=passed',
+    'cli_auth=passed',
+    'app_env=written',
+    'app_env=already-set',
+  ]) {
+    assert.ok(cliStep.includes(token), `03-cli-and-context.md must reference ${token}`);
+  }
+  for (const token of [
+    'api_mcp=managed-stdio-verified',
+    'api_mcp=managed-stdio-configured',
+    'api_mcp=oauth-default',
+    'session=wizard-managed',
+    'session=existing-session',
+  ]) {
+    assert.ok(mcpStep.includes(token), `04-mcp.md must reference ${token}`);
   }
 });

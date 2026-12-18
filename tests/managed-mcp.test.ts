@@ -17,7 +17,8 @@ import {
   supportsClientManagedMcp,
   writeManagedMcpPluginDir,
 } from '../src/clients.ts';
-import { cliSupportsManagedMcp, launchSession, prepareClientMcp, usesManagedMcp, type JourneyOptions } from '../src/journey.ts';
+import { launchSession, prepareClientMcp, usesManagedMcp, type JourneyOptions } from '../src/journey.ts';
+import { cliSupportsManagedMcp } from '../src/readiness.ts';
 import type { SessionRun } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { ROOT, SKILLS_SOURCE, tempDir, writeFiles } from './helpers.ts';

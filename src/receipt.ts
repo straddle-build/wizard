@@ -10,6 +10,7 @@ import { MAX_PROVIDER_FILES, MAX_PROVIDER_MANIFESTS, MAX_PROVIDER_PACKAGES, MAX_
 import { field } from './json.ts';
 import { redact } from './log.ts';
 import { CONTRACT_FILES, PROGRAMS, REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
+import { ENV_WRITE_DECISIONS, validReadinessSnapshot, type EnvWriteDecision, type ReadinessSnapshot } from './readiness.ts';
 
 export const RECEIPT_SCHEMA = 'straddle-wizard/receipt@2';
 export const WIZARD_DIR = '.straddle-wizard';
@@ -78,7 +79,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; planRevisionFor?: string; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability };
+  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; planRevisionFor?: string; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability; envWriteDecision?: EnvWriteDecision; readiness?: ReadinessSnapshot };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -267,6 +268,10 @@ function receiptProblem(r: unknown): string | null {
   const addCapability = field(context, 'addCapability');
   if (addCapability !== undefined && !isAddCapability(addCapability)) return 'invalid add capability';
   if (program === 'add' && !isAddCapability(addCapability)) return 'missing add capability';
+  const envWriteDecision = field(context, 'envWriteDecision');
+  if (envWriteDecision !== undefined && !(ENV_WRITE_DECISIONS as readonly unknown[]).includes(envWriteDecision)) return 'invalid env write decision';
+  const readiness = field(context, 'readiness');
+  if (readiness !== undefined && !validReadinessSnapshot(readiness)) return 'invalid readiness snapshot';
   const bundlePath = field(field(r, 'bundle'), 'path');
   if (field(r, 'bundle') !== null && typeof bundlePath !== 'string') return 'invalid bundle';
   const sessions = field(r, 'sessions');
