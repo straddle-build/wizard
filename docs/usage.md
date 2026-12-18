@@ -599,6 +599,20 @@ The end-of-session report shows step evidence and the verification checklist. Wh
 
 `NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
 
+### Recover from a stopped step
+
+When a step stops, Wizard tells you what to fix and which checks to run again. Choose **View full report** to see the evidence.
+
+- **Straddle CLI or managed MCP:** If a required Sandbox login expires, choose **Reconnect Sandbox and retry**. This also applies when Wizard manages `straddle mcp stdio`. For a permissions error, check the account and its permissions first.
+- **Remote MCP:** If `straddle-api` OAuth expires, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional or declined connections.
+- **Shell configuration:** If a shell setting blocks launch, fix it and run `straddle-wizard resume` from that shell. The running Wizard can't read changes to its parent shell.
+
+**Retry** runs the stopped step without repeating project review, earlier questions, or agent selection. If a new Sandbox key conflicts with your business model, Wizard asks you to update only **Business model**. It keeps the other answers. If the change conflicts with an approved plan, Wizard returns to Plan for revision.
+
+Retrying doesn't approve a plan or grant permission to edit files or write to Sandbox. Each Sandbox write needs a fresh preview and an explicit yes. A plan approval counts only when recorded in the plan file with a matching hash.
+
+In piped and non-interactive runs, end-of-session reports for stopped steps start with `Action to unblock` and `Checks to re-run`. If a shell configuration error prevents launch, Wizard prints the error directly instead. Production and Plan without credentials never prompt you to sign in to Sandbox.
+
 ### Finish after testing
 
 When Test is complete for the approved plan and Go Live is the only unfinished step, Wizard offers **Finish here (skip Go Live)** if Go Live has not reported for that plan. Status then shows `Go Live skipped`. Editing the plan or replacing its test evidence makes Go Live pending again. Run `straddle-wizard go-live` to perform the readiness review separately.

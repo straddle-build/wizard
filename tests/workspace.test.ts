@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -11,10 +11,11 @@ import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { discover } from '../src/discovery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
+import { diagnoseSavedStop, resume, retryStep } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { approvalHash, formatRunStatus } from '../src/progress.ts';
-import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { cells } from '../src/tui.ts';
@@ -965,7 +966,7 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
   assert.deepEqual(connection, { session: { kind: 'setup' } });
 });
 
-function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>) {
+function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>, section?: string) {
   let cursor = 0;
   const workspace = new Workspace({
     show(page, send) {
@@ -975,7 +976,7 @@ function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Actio
       send(handler(page));
     },
     release() { },
-  });
+  }, section);
   t.after(() => workspace.release());
   return workspace;
 }
@@ -1645,4 +1646,434 @@ test('a completed guided SDK upgrade shows the upgrade milestone without a progr
   ]);
   workspace.project(repo);
   await workspace.result(0);
+});
+
+test('a stopped guided SDK upgrade directs the developer to upgrade instead of offering a dead Retry', async t => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'skill:straddle-best-practices', pid: process.pid });
+  receipt.context.existingGoal = 'upgrade-sdk';
+  receipt.state = 'aborted';
+  receipt.stateReason = 'The agent stopped during the SDK upgrade.';
+  receipt.sessions.push({
+    client: 'claude', sessionId: null, skills: ['straddle-best-practices'], startedAt: receipt.createdAt,
+    endedAt: receipt.updatedAt, exit: { code: 1, signal: null }, changedFiles: [], evidenceLimits: [], checklist: [],
+  });
+  saveReceipt(receipt);
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.doesNotMatch(page.items.map(item => item.label).join('\n'), /retry/i);
+      assert.match(page.lines.join('\n'), /straddle-wizard upgrade/);
+      return { kind: 'back' };
+    },
+  ]);
+  workspace.project(repo);
+  await workspace.result(130, { STRADDLE_WIZARD_COMMAND: 'straddle-wizard' });
+});
+
+test('an interactive Resume section offers recovery when Integrate cannot find its plan', async t => {
+  const repo = nextRepo();
+  const saved = newReceipt({ repo, program: 'integrate', pid: process.pid });
+  saved.mode = 'manual';
+  saveReceipt(saved);
+  let recovered = false;
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.equal(page.items[0]?.label, 'Resume at Integrate');
+      return { kind: 'choose', index: 0 };
+    },
+    page => {
+      assert.equal(page.section, 'Resume');
+      assert.match(page.lines.join('\n'), /Action to unblock:/);
+      assert.equal(page.items[0]?.label, 'Retry Integrate');
+      recovered = true;
+      return { kind: 'choose', index: page.items.length - 1 };
+    },
+  ], 'Resume');
+  t.mock.getter(workspace, 'isInteractive', () => true);
+  const code = await resume({
+    repo, io: workspace, workspace, exclude: [], offerLog: false, explicitDir: true,
+    env: { STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_API_KEY: 'sk_test_resume' },
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(code, 1);
+  assert.ok(recovered, 'Resume exited without offering recovery');
+});
+
+for (const [sandbox, shellKey] of [
+  [{ kind: 'connected', access: 'Direct' }, 'sk_live_ignored'],
+  [{ kind: 'saved' }, 'malformed key'],
+] as const) {
+  test(`Workspace keeps the Setup failure and retry choices when a ${sandbox.kind} Sandbox session bypasses the shell key`, async t => {
+    const repo = nextRepo();
+    const home = tempDir('ws-recovery-shell-home');
+    const env = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin', STRADDLE_API_KEY: shellKey };
+    assert.equal(cliStore(repo, env).save?.('sk_test_sandbox'), true);
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.state = 'blocked';
+    saved.stateReason = 'Setup blocked.';
+    saveReceipt(saved);
+    writeFileSync(join(repo, 'straddle-setup.md'), 'Status: blocked (Authenticated request (CLI) failed (403 forbidden))\n');
+
+    const workspace = scriptedWorkspace(t, [
+      page => {
+        assert.match(page.title, /HTTP 403/);
+        assert.match(page.lines.join('\n'), /Check Sandbox account permissions/);
+        const labels = page.items.map(item => item.label);
+        assert.ok(labels.includes('Reconnect Sandbox and retry Setup'));
+        return { kind: 'choose', index: labels.indexOf('Retry Setup') };
+      },
+    ]);
+    workspace.project(repo);
+    workspace.sandbox = sandbox;
+    assert.deepEqual(await workspace.result(1, env), {
+      kind: 'retry', repo, reconnectSandbox: false, step: 'straddle-setup',
+    });
+  });
+}
+
+test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and retry, shows View full report on demand, and saves the replacement Sandbox key cleanly', async (t) => {
+  const repo = nextRepo();
+  const home = tempDir('ws-recovery-save-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  const replacementKey = 'sk_sandbox_replacement_secret_123';
+  writeFileSync(join(repo, 'straddle-setup.md'), [
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '## Checks',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Authenticated request (CLI) | Failed: HTTP 401 Unauthorized (token expired) | straddle accounts list |',
+    '',
+  ].join('\n'));
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  saved.stateReason = 'Setup blocked.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.language = { value: 'Python', source: 'developer' };
+  saved.context.framework = { value: 'FastAPI', source: 'developer' };
+  saved.context.choices = {
+    products: 'charges and payouts',
+    integrationType: 'marketplace',
+    sdk: 'Go',
+    notificationPath: 'FIFO endpoint',
+  };
+  saved.context.sdkSource = 'developer';
+  saved.context.notificationSource = 'developer';
+  saveReceipt(saved);
+
+  let resultShows = 0;
+  const workspace = scriptedWorkspace(t, [
+    (page) => {
+      resultShows++;
+      assert.equal(page.kind, 'result');
+      const labels = page.items.map((item) => item.label);
+      assert.equal(labels[0], 'Reconnect Sandbox and retry Setup');
+      assert.equal(labels[1], 'Retry Setup');
+      assert.equal(labels[2], 'View full report');
+      assert.ok(labels.includes('Edit saved answers'));
+      assert.equal(labels.at(-1), 'Exit to terminal');
+      const bodyText = page.lines.join('\n');
+      assert.match(bodyText, /Action to unblock:/);
+      assert.match(bodyText, /Sign in to: Straddle Sandbox/);
+      assert.match(bodyText, /Checks to re-run:/);
+      assert.match(bodyText, /Kept answers:/);
+      assert.doesNotMatch(bodyText, /Detailed Setup report body/);
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Run report');
+      assert.match(page.lines.join('\n'), /Detailed Setup report body/);
+      return { kind: 'back' };
+    },
+    (page) => {
+      resultShows++;
+      assert.equal(page.kind, 'result');
+      assert.equal(page.items[0]?.label, 'Reconnect Sandbox and retry Setup');
+      return { kind: 'choose', index: 0 };
+    },
+  ]);
+  workspace.project(repo);
+  workspace.say('Detailed Setup report body');
+  const action = await workspace.result(1, env);
+  assert.equal(resultShows, 2);
+  assert.deepEqual(action, {
+    kind: 'retry',
+    repo,
+    reconnectSandbox: true,
+    step: 'straddle-setup',
+  });
+
+  const cliAvailable = cliStore(repo, env).save !== undefined;
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ id: 'acc_1' }] }));
+  let handoffPrompt = '';
+  const seenTitles: string[] = [];
+  const retryWorkspace = new Workspace({
+    show(page, send) {
+      seenTitles.push(page.title);
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.title === 'Set up Sandbox first' || page.title === 'Connect to Sandbox') {
+          send({ kind: 'input', value: replacementKey });
+        } else if (page.title === 'Check Sandbox access?') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Sandbox verified · Embed') {
+          const saveIdx = page.items.findIndex((item) => item.label.startsWith('Save for Straddle CLI'));
+          assert.ok(cliAvailable ? saveIdx > 0 : saveIdx === -1, `unexpected items: ${page.items.map((i) => i.label).join(', ')}`);
+          send({ kind: 'choose', index: cliAvailable ? saveIdx : 0 });
+        } else if (page.title.startsWith('Save this Sandbox key for the Straddle CLI?')) {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  t.after(() => retryWorkspace.release());
+  const code = await retryStep({
+    repo, env, io: retryWorkspace, workspace: retryWorkspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: action.reconnectSandbox, step: action.step });
+
+  assert.equal(code, 0);
+  assert.ok(fetchMock.mock.callCount() >= 1);
+  if (cliAvailable) {
+    assert.equal(retryWorkspace.sandbox?.kind, 'connected');
+    assert.equal(cliStore(repo, env).present, true);
+    const savedConfig = readFileSync(join(home, '.config', 'straddle', 'config.toml'), 'utf8');
+    assert.ok(savedConfig.includes(replacementKey), 'replacement Sandbox key should be saved to the Straddle CLI config');
+  }
+  assert.ok(!handoffPrompt.includes(replacementKey), 'replacement Sandbox key must never appear in the agent handoff');
+  assert.match(handoffPrompt, /This step is being retried after an earlier stop\. Retrying is not permission to write: earlier conversational approvals do not count, every Sandbox write requires a fresh preview and explicit yes, and a plan approval counts only as recorded in the plan file with a matching hash\./);
+  assert.ok(!seenTitles.includes('Review your project'));
+  assert.ok(!seenTitles.includes('Which payments will you support?'));
+  assert.ok(!seenTitles.includes('Which SDK will your app use?'));
+});
+
+test('Workspace.result on a blocked audit run omits Edit saved answers', async (t) => {
+  const repo = nextRepo();
+  const saved = newReceipt({ repo, program: 'audit', pid: process.pid });
+  saved.state = 'blocked';
+  saved.stateReason = 'Audit blocked.';
+  saveReceipt(saved);
+
+  let labels: string[] = [];
+  const workspace = scriptedWorkspace(t, [
+    (page) => {
+      assert.equal(page.kind, 'result');
+      labels = page.items.map((item) => item.label);
+      const exitIdx = labels.indexOf('Exit to terminal');
+      return { kind: 'choose', index: exitIdx >= 0 ? exitIdx : 0 };
+    },
+  ]);
+  workspace.project(repo);
+  workspace.say('Audit full report details');
+  await workspace.result(1, { STRADDLE_API_KEY: 'sk_test_audit', STRADDLE_ENVIRONMENT: 'sandbox' });
+
+  assert.equal(labels[0], 'Retry Audit');
+  assert.ok(labels.includes('View full report'));
+  assert.ok(!labels.includes('Edit saved answers'), `audit result menu must omit Edit saved answers: ${labels.join(', ')}`);
+  assert.equal(labels.at(-1), 'Exit to terminal');
+});
+
+test('stop diagnosis uses the settled plan model even when the saved answer matches the key', () => {
+  const { saved, env } = approvedPlanWorkspace();
+  saved.state = 'blocked';
+  saved.stateReason = 'The business model no longer matches the Sandbox key.';
+  saved.context.choices!.integrationType = 'marketplace';
+  const { recovery } = diagnoseSavedStop(saved, { env, sandbox: { kind: 'connected', access: 'Embed' } });
+  assert.equal(recovery.canReconnectSandbox, true);
+  assert.match(recovery.action, /Direct/);
+});
+
+test('retry explains a pending payment update revision and restarts at Plan instead of Integrate', async t => {
+  const { repo, env, saved, hash } = approvedPlanWorkspace();
+  saved.state = 'blocked';
+  saved.context.choices!.notificationPath = 'FIFO endpoint';
+  saved.context.notificationSource = 'developer';
+  saved.context.planRevisionFor = hash;
+  saveReceipt(saved);
+  let handoff = '';
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.equal(page.kind, 'handoff');
+      handoff = page.lines.join('\n');
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { step: 'straddle-integrate' });
+  assert.equal(code, 0);
+  assert.match(handoff, /Payment updates now differ from the approved plan/);
+  assert.match(handoff, /Start at straddle-plan\./);
+});
+
+test('reconnecting a Direct key updates only Business model and records the plan revision', async t => {
+  await retryDirectKey(t, 'marketplace');
+});
+
+test('reconnecting a Direct key still revises a Marketplace plan when Direct is already saved', async t => {
+  await retryDirectKey(t, 'direct');
+});
+
+async function retryDirectKey(t: TestContext, savedModel: 'direct' | 'marketplace') {
+  const repo = nextRepo();
+  const home = tempDir('ws-retry-model-mismatch-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges and payouts | developer | checkout |',
+    '| 2 | Integration type | Marketplace | developer | platform |',
+    '| 3 | SDK | Go | developer | service |',
+    '| 4 | Notification path | FIFO endpoint | developer | ordered |',
+    '',
+  ].join('\n');
+  const planHash = approvalHash(draftPlan);
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-18, "approved", recorded by straddle-plan, sha256 ${planHash}`);
+  writeFileSync(join(repo, INTEGRATION_PLAN), approvedPlan);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\n');
+
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  saved.stateReason = 'Integrate blocked.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.language = { value: 'Python', source: 'developer' };
+  saved.context.framework = { value: 'FastAPI', source: 'developer' };
+  saved.context.choices = {
+    products: 'charges and payouts',
+    integrationType: savedModel,
+    sdk: 'Go',
+    notificationPath: 'FIFO endpoint',
+  };
+  saved.context.sdkSource = 'developer';
+  saved.context.notificationSource = 'developer';
+  saveReceipt(saved);
+
+  // Direct access: /v1/accounts returns 403, /v1/customers returns 200.
+  t.mock.method(globalThis, 'fetch', async (url: string | URL) => {
+    if (String(url).includes('/accounts')) return new Response('{}', { status: 403 });
+    return Response.json({ data: [] });
+  });
+  let handoffPrompt = '';
+  const seenTitles: string[] = [];
+  const workspace = new Workspace({
+    show(page, send) {
+      seenTitles.push(page.title);
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.title === 'Set up Sandbox first' || page.title === 'Connect to Sandbox') {
+          send({ kind: 'input', value: 'sk_sandbox_direct_key_456' });
+        } else if (page.title === 'Check Sandbox access?') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Sandbox verified · Direct') {
+          const saveIdx = page.items.findIndex((item) => item.label.startsWith('Save for Straddle CLI'));
+          send({ kind: 'choose', index: saveIdx >= 0 ? saveIdx : 0 });
+        } else if (page.title.startsWith('Save this Sandbox key for the Straddle CLI?')) {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Update Business model to match your Sandbox key?') {
+          assert.equal(page.items[0]?.label, 'Direct: payments for your own business');
+          send({ kind: 'choose', index: 0 });
+        } else if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: true, step: 'straddle-integrate' });
+
+  assert.equal(code, 0);
+  assert.ok(seenTitles.includes('Update Business model to match your Sandbox key?'), seenTitles.join(', '));
+  assert.ok(!seenTitles.includes('Review your project'));
+  const reloaded = loadReceipt(repo);
+  assert.equal(reloaded.kind, 'found');
+  if (reloaded.kind !== 'found') return;
+  assert.deepEqual(reloaded.receipt.context.choices, {
+    products: 'charges and payouts',
+    integrationType: 'direct',
+    sdk: 'Go',
+    notificationPath: 'FIFO endpoint',
+  });
+  assert.equal(reloaded.receipt.context.planRevisionFor, planHash);
+  assert.equal(reloaded.receipt.context.language.value, 'Python');
+  assert.equal(reloaded.receipt.context.framework.value, 'FastAPI');
+  assert.match(handoffPrompt, /Start at straddle-plan\./);
+  assert.match(handoffPrompt, /Retrying is not permission to write/);
+}
+
+test('retryStep preserves workspace Plan without credentials without upgrading to a saved CLI login', async (t) => {
+  const repo = nextRepo();
+  const home = tempDir('ws-retry-plan-only-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  cliStore(repo, env).save?.('sk_sandbox_saved_should_not_override');
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'aborted';
+  saved.stateReason = 'Plan stopped early.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.choices = {
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+  };
+  saveReceipt(saved);
+
+  let handoffPrompt = '';
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  workspace.sandbox = { kind: 'plan' };
+
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: false });
+
+  assert.equal(code, 0);
+  assert.deepEqual(workspace.sandbox, { kind: 'plan' });
+  assert.match(handoffPrompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+  assert.match(handoffPrompt, /The developer chose Plan without credentials\. Save the plan without making any Straddle API requests\. Stop after Plan\./);
+  assert.match(handoffPrompt, /Retrying is not permission to write/);
+  assert.doesNotMatch(handoffPrompt, /straddle-integrate|straddle-setup/);
 });

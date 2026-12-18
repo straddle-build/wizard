@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { availableParallelism } from 'node:os';
@@ -14,11 +14,12 @@ import stripAnsi from 'strip-ansi';
 import { API_MCP_URL, CLIENT_LABEL, launchCommand } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import { appendEvents } from '../src/events.ts';
-import { claudeHook, claudeStatusLine, cursorProjectSlug, resume, start, upgrade, type JourneyOptions } from '../src/journey.ts';
+import { claudeHook, claudeStatusLine, cursorProjectSlug, diagnoseSavedStop, resume, retryStep, start, upgrade, type JourneyOptions } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { approvalHash } from '../src/progress.ts';
 import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { ReceiptConflict } from '../src/receipt-store.ts';
+import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { bundleWithoutReview, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
@@ -710,6 +711,31 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
   // The session stops after Test, so Go Live is the only step left.
   const STOP_AFTER_TEST = { ...DEFAULT_SESSIONS, 'straddle-test': { ...DEFAULT_SESSIONS['straddle-test'], stop: true } };
   const statusScript = (repo: string) => spawnSync(process.execPath, [join(ROOT, 'src', 'statusline.ts'), '--repo', repo, '--steps', 'straddle-setup:5,straddle-plan:6,straddle-integrate:7,straddle-test:6,straddle-go-live:6'], { encoding: 'utf8' }).stdout;
+
+  test('Finish here inside the recovery report completes the run without offering Retry Go Live again', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'straddle-setup.md': SETUP_FILE, 'straddle-integration-plan.md': APPROVED_PLAN,
+      'straddle-integration-report.md': report('complete'), 'straddle-test-evidence.md': EVIDENCE,
+    });
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.state = 'blocked';
+    saved.client = 'claude';
+    saved.mode = 'auto';
+    saved.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+    saveReceipt(saved);
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-go-live': { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-go-live","reason":"developer stopped"}' },
+    });
+    const result = await runWizard(['resume', '--plain'], {
+      cwd: repo, claude, env: CONFIGURED, tty: true, input: ['1', '1', '2', '2'],
+    });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /Retry Go Live[\s\S]*View full report[\s\S]*Finished, without Go Live/);
+    assert.doesNotMatch(result.stdout.slice(result.stdout.indexOf('Finished, without Go Live')), /Retry Go Live/);
+    assert.equal(readReceipt(repo).state, 'completed');
+  });
 
   test('Test done, Go Live left: the exit summary offers finishing here, and finishing shows the program finished everywhere and never reopens Go Live', async () => {
     const repo = nextRepo();
@@ -2495,6 +2521,26 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.ok(!screen.includes('Go Live gaps'), screen);
     assert.match(pipe.stdout, /Go Live gaps \(straddle-go-live-report\.md\)\n  \| Gap \| Fix \|\n  \| --- \| --- \|\n  \| No Production webhook secret \| Set STRADDLE_WEBHOOK_SECRET in Production \|\n/);
     assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
+  });
+
+  test('an old Go Live report does not replace the current agent sign-in action', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-go-live-report.md': '# Go Live\n\nStatus: not ready (missing webhook secret)\n' });
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-go-live': { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-go-live","reason":"Claude Code is not logged in"}' },
+    });
+    const env = {
+      ...CONFIGURED, HOME: repo, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state, STRADDLE_WIZARD_OFFLINE: '1',
+    };
+    const screen = await inTerminal(opts => start('go-live', opts), {
+      repo, env, bundlePath: bundleWithoutReview(), client: 'claude', mode: 'auto', exclude: [], offerLog: false,
+    }, ['1', '1']);
+    assert.match(screen, /Go Live report \(straddle-go-live-report\.md\)/);
+    assert.match(screen, /Action to unblock: .*claude auth login/);
+    assert.doesNotMatch(screen, /Action to unblock: Resolve the blocking items/);
+    assert.doesNotMatch(screen, /It never approves a plan or edits project files/);
   });
 
   test('straddleConfiguration trims whitespace keys, detects sk_live_ without storing it, and accepts IPv6 loopback [::1]', () => {
@@ -6931,6 +6977,434 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     assert.match(fetchedHtml, /Steps: Setup · Plan ▶ 0\/6 · Integrate · Test · Go Live/);
   });
 
+
+  test('interactive plain blocked Setup leads with Reconnect Sandbox and retry, reveals full report on request, retries without repeating interview with settled RETRIED, and skips reconnect for non-auth stops', async () => {
+    const expiredSetup = [
+      '# Straddle setup report',
+      '',
+      'Status: blocked',
+      '',
+      '## Checks',
+      '| Check | Result | Evidence |',
+      '| --- | --- | --- |',
+      '| Authenticated request (CLI) | Failed: HTTP 401 Unauthorized (token expired) | straddle accounts list |',
+      '',
+    ].join('\n');
+    const completeSetup = '# Straddle setup report\n\nStatus: complete\nEnvironment: sandbox\n';
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-setup': [
+        {
+          steps: ['01-check'],
+          writes: [{ path: 'straddle-setup.md', content: expiredSetup }],
+          text: handoff('straddle-setup', 'blocked'),
+        },
+        {
+          steps: ['01-check'],
+          writes: [{ path: 'straddle-setup.md', content: completeSetup }],
+          text: handoff('straddle-setup', 'ready'),
+        },
+      ],
+    });
+    const home = tempDir('me2268-plain-stop-home');
+    const env: NodeJS.ProcessEnv = {
+      ...CONFIGURED,
+      HOME: home,
+      USERPROFILE: home,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state,
+    };
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    // Ready?: 1, Products: 1, Model: 1, Start: 1 -> blocked -> recovery menu: 3 (View full report), 2 (Retry Setup) -> Start: 1 -> completes
+    input.end(['1', '1', '1', '1', '3', '2', '1'].join('\n') + '\n');
+    const code = await start('setup', {
+      repo, env, io: new Prompter(input, output, true),
+      bundlePath: SKILLS_SOURCE, client: 'claude', mode: 'auto', exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(code, 0, out);
+    const firstRecoveryIdx = out.indexOf('1) Reconnect Sandbox and retry Setup');
+    const fullReportIdx = out.indexOf('Straddle Wizard report: setup program, blocked');
+    assert.ok(firstRecoveryIdx > 0, out);
+    assert.ok(fullReportIdx > firstRecoveryIdx, 'full report must stay hidden until View full report is chosen');
+    assert.match(out, /Action to unblock:/);
+    assert.match(out, /Sign in to: Straddle Sandbox/);
+    assert.match(out, /Checks to re-run:/);
+    assert.match(out, /2\) Retry Setup/);
+    assert.match(out, /3\) View full report/);
+    assert.equal(out.split('Ready?').length - 1, 1, 'retry must not repeat welcome/Ready?');
+    const calls = launches(claude);
+    assert.equal(calls.length, 2);
+    const retryPrompt = calls[1]!.at(-1)!;
+    assert.match(
+      retryPrompt,
+      /This step is being retried after an earlier stop\. Retrying is not permission to write: earlier conversational approvals do not count, every Sandbox write requires a fresh preview and explicit yes, and a plan approval counts only as recorded in the plan file with a matching hash\./,
+    );
+
+    const nonAuthRepo = nextRepo();
+    const nonAuthClaude = fakeClaude();
+    nonAuthClaude.sessions({
+      'straddle-setup': {
+        steps: ['01-check'],
+        writes: [{
+          path: 'straddle-setup.md',
+          content: [
+            '# Straddle setup report',
+            '',
+            'Status: blocked',
+            '',
+            '## Checks',
+            '| Check | Result | Evidence |',
+            '| --- | --- | --- |',
+            '| Node.js version | Failed: Node 18 found (requires >= 22) | node -v |',
+            '| API MCP (straddle-api) | Declined (optional) | Optional MCP declined |',
+            '',
+          ].join('\n'),
+        }],
+        text: handoff('straddle-setup', 'blocked'),
+      },
+    });
+    const nonAuthEnv: NodeJS.ProcessEnv = {
+      ...CONFIGURED,
+      HOME: tempDir('me2268-nonauth-home'),
+      PATH: [nonAuthClaude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: nonAuthClaude.state,
+    };
+    const naIn = Object.assign(new PassThrough(), { isTTY: true });
+    const naOut = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let naText = '';
+    naOut.on('data', (chunk) => { naText += String(chunk); });
+    // Ready?: 1, Products: 1, Model: 1, Start: 1 -> blocked -> recovery menu: 3 (Stop here)
+    naIn.end(['1', '1', '1', '1', '3'].join('\n') + '\n');
+    const naCode = await start('setup', {
+      repo: nonAuthRepo, env: nonAuthEnv, io: new Prompter(naIn, naOut, true),
+      bundlePath: SKILLS_SOURCE, client: 'claude', mode: 'auto', exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(naCode, 1, naText);
+    assert.match(naText, /1\) Retry Setup/);
+    assert.doesNotMatch(naText, /Reconnect Sandbox and retry Setup/);
+    assert.match(naText, /Node\.js version/);
+  });
+
+  test('a pre-launch shell conflict tells the developer to rerun resume instead of retrying the same shell', async () => {
+    const claude = fakeClaude();
+    const conflictEnv = (home: string): NodeJS.ProcessEnv => ({
+      HOME: home,
+      USERPROFILE: home,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state,
+      STRADDLE_API_KEY: 'sk_test_conflict',
+      STRADDLE_ENVIRONMENT: 'sandbox',
+      STRADDLE_BASE_URL: 'https://api.example.com',
+    });
+
+    const interactiveRepo = nextRepo();
+    writeFiles(interactiveRepo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+    const inStream = Object.assign(new PassThrough(), { isTTY: true });
+    const outStream = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let interactiveOut = '';
+    outStream.on('data', (chunk) => { interactiveOut += String(chunk); });
+    inStream.end('1\n1\n2\n');
+    const interactiveCode = await start('integrate', {
+      repo: interactiveRepo,
+      env: conflictEnv(tempDir('me2268-prelaunch-tty-home')),
+      io: new Prompter(inStream, outStream, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'auto',
+      exclude: [],
+      offerLog: false,
+      explicitDir: true,
+    });
+    assert.equal(interactiveCode, 1, interactiveOut);
+    assert.equal(launches(claude).length, 0);
+    assert.match(interactiveOut, /unset STRADDLE_BASE_URL/i);
+    assert.match(interactiveOut, /straddle-wizard resume/);
+    assert.doesNotMatch(interactiveOut, /Retry Integrate/);
+    assert.match(interactiveOut, /Action to unblock: .*STRADDLE_BASE_URL.*straddle-wizard resume/);
+    assert.match(interactiveOut, /View full report[\s\S]*Straddle Wizard report: integrate program, blocked/);
+    const { recovery } = diagnoseSavedStop(readReceipt(interactiveRepo), { env: conflictEnv(interactiveRepo) });
+    assert.equal(recovery.canRetryStep, false);
+
+    const pipedRepo = nextRepo();
+    writeFiles(pipedRepo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+    const pipedIn = new PassThrough();
+    const pipedOutStream = new PassThrough();
+    let pipedOut = '';
+    pipedOutStream.on('data', (chunk) => { pipedOut += String(chunk); });
+    pipedIn.end('1\n');
+    const pipedCode = await start('integrate', {
+      repo: pipedRepo,
+      env: conflictEnv(tempDir('me2268-prelaunch-pipe-home')),
+      io: new Prompter(pipedIn, pipedOutStream, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'auto',
+      exclude: [],
+      offerLog: false,
+      explicitDir: true,
+    });
+    assert.equal(pipedCode, 1, pipedOut);
+    assert.match(pipedOut, /Configuration error:/);
+    assert.doesNotMatch(pipedOut, /Retry Integrate|Action to unblock:|Checks to re-run:/);
+  });
+
+  test('piped stopped reports forward environment and sandbox so Production and Plan-only never suggest Sandbox sign-in, while Sandbox leads with Action to unblock and Checks to re-run', async () => {
+    const expiredSetup = [
+      '# Straddle setup report',
+      '',
+      'Status: blocked',
+      '',
+      '## Checks',
+      '| Check | Result | Evidence |',
+      '| --- | --- | --- |',
+      '| Authenticated request (CLI) | Failed: HTTP 401 Unauthorized (token expired) | straddle accounts list |',
+      '',
+    ].join('\n');
+
+    const sandboxRepo = nextRepo();
+    const sandboxClaude = fakeClaude();
+    sandboxClaude.sessions({
+      'straddle-setup': {
+        steps: ['01-check'],
+        writes: [{ path: 'straddle-setup.md', content: expiredSetup }],
+        text: handoff('straddle-setup', 'blocked'),
+      },
+    });
+    const piped = await runWizard(['setup'], { cwd: sandboxRepo, claude: sandboxClaude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+    assert.equal(piped.code, 1, piped.stdout + piped.stderr);
+    const actionIdx = piped.stdout.indexOf('Action to unblock:');
+    const recheckIdx = piped.stdout.indexOf('Checks to re-run:');
+    const reportIdx = piped.stdout.indexOf('Straddle Wizard report: setup program, blocked');
+    assert.ok(actionIdx > 0 && recheckIdx > actionIdx && reportIdx > recheckIdx, piped.stdout);
+    assert.match(piped.stdout, /Sign in to: Straddle Sandbox/);
+    assert.match(piped.stdout, /Next: fix what stopped the run/);
+
+    const prodRepo = nextRepo();
+    writeFiles(prodRepo, { 'straddle-setup.md': expiredSetup });
+    const prodClaude = fakeClaude();
+    prodClaude.sessions({
+      'straddle-go-live': {
+        steps: ['01-begin'],
+        writes: [{
+          path: 'straddle-go-live-report.md',
+          content: [
+            '# Straddle Go Live review',
+            '',
+            'Status: not ready (missing webhook secret)',
+            '',
+            '## Blocking gaps',
+            '| Gap | Fix |',
+            '| --- | --- |',
+            '| Missing Production webhook secret | Configure STRADDLE_WEBHOOK_SECRET in Production |',
+            '',
+          ].join('\n'),
+        }],
+        text: handoff('straddle-go-live', 'not_ready'),
+      },
+    });
+    const prodIn = new PassThrough();
+    const prodOutStream = new PassThrough();
+    let prodOut = '';
+    prodOutStream.on('data', (chunk) => { prodOut += String(chunk); });
+    prodIn.end(['1', '1'].join('\n') + '\n');
+    const prodCode = await start('go-live', {
+      repo: prodRepo,
+      environment: 'production',
+      env: {
+        HOME: tempDir('me2268-prod-piped-home'),
+        PATH: [prodClaude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+        FAKE_CLAUDE_STATE: prodClaude.state,
+        STRADDLE_ENVIRONMENT: 'production',
+      },
+      io: new Prompter(prodIn, prodOutStream, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'auto',
+      exclude: [],
+      offerLog: false,
+      explicitDir: true,
+    });
+    assert.equal(prodCode, 1, prodOut);
+    assert.match(prodOut, /Action to unblock:/);
+    assert.doesNotMatch(prodOut, /Sign in to: Straddle Sandbox|Reconnect Sandbox|straddle auth login/i);
+
+    const planRepo = nextRepo();
+    writeFiles(planRepo, { 'straddle-setup.md': expiredSetup });
+    const planClaude = fakeClaude();
+    planClaude.sessions({
+      'straddle-plan': {
+        steps: ['01-begin'],
+        text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"waiting on architecture decision"}',
+      },
+    });
+    const planIn = new PassThrough();
+    const planOutStream = new PassThrough();
+    let planOut = '';
+    planOutStream.on('data', (chunk) => { planOut += String(chunk); });
+    // Start fresh or resume?: 1, Ready?: 1, Products: 1, Model: 1, Start: 1
+    planIn.end(['1', '1', '1', '1', '1'].join('\n') + '\n');
+    const planCode = await start('integration', {
+      repo: planRepo,
+      sandbox: { kind: 'plan' },
+      env: {
+        HOME: tempDir('me2268-plan-piped-home'),
+        PATH: [planClaude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+        FAKE_CLAUDE_STATE: planClaude.state,
+      },
+      io: new Prompter(planIn, planOutStream, true),
+      bundlePath: SKILLS_SOURCE,
+      client: 'claude',
+      mode: 'auto',
+      exclude: [],
+      offerLog: false,
+      explicitDir: true,
+    });
+    assert.equal(planCode, 130, planOut);
+    const planReport = planOut.slice(planOut.indexOf('Session ended'));
+    assert.match(planReport, /Action to unblock:/);
+    assert.doesNotMatch(planReport, /Sign in to: Straddle Sandbox|Reconnect Sandbox|straddle auth login/i);
+    assert.match(planReport, /Next: .*straddle-wizard plan/);
+    assert.doesNotMatch(planReport, /Next: .*straddle-wizard resume/);
+  });
+
+  test('retryStep preserves priorSandbox and forwards the explicit target step', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.state = 'blocked';
+    saved.stateReason = 'Test blocked.';
+    saved.client = null;
+    saved.mode = 'manual';
+    saved.context.choices = {
+      products: 'charges',
+      integrationType: 'direct',
+      sdk: 'TypeScript',
+      notificationPath: 'webhook endpoint',
+    };
+    saveReceipt(saved);
+    let handoffPrompt = '';
+    const workspace = new Workspace({
+      show(page, send) {
+        if (page.kind === 'busy') return;
+        queueMicrotask(() => {
+          if (page.kind === 'handoff') {
+            handoffPrompt = page.lines.join('\n');
+            send({ kind: 'choose', index: 2 });
+          } else {
+            send({ kind: 'choose', index: 0 });
+          }
+        });
+      },
+      release() { },
+    });
+    const retryHome = tempDir('me2268-retry-step-home');
+    const retryEnv: NodeJS.ProcessEnv = { HOME: retryHome, USERPROFILE: retryHome, PATH: '/usr/bin:/bin' };
+    const savedCli = cliStore(repo, retryEnv).save?.('sk_sandbox_connected_prior_123') === true;
+    workspace.project(repo);
+    workspace.sandbox = savedCli ? { kind: 'connected', access: 'Direct' } : { kind: 'setup', access: 'Direct' };
+    try {
+      const code = await retryStep({
+        repo,
+        env: savedCli ? retryEnv : { ...CONFIGURED, ...retryEnv },
+        io: workspace,
+        workspace,
+        exclude: [],
+        offerLog: false,
+        client: undefined,
+        mode: undefined,
+        bundlePath: SKILLS_SOURCE,
+      }, { reconnectSandbox: false, step: 'straddle-test' });
+      assert.equal(code, 0);
+      assert.deepEqual(workspace.sandbox, savedCli ? { kind: 'connected', access: 'Direct' } : { kind: 'setup', access: 'Direct' });
+      assert.match(handoffPrompt, /Straddle Wizard program: straddle-test → straddle-go-live\. Start at straddle-test\./);
+      assert.match(handoffPrompt, /This step is being retried after an earlier stop\. Retrying is not permission to write: earlier conversational approvals do not count, every Sandbox write requires a fresh preview and explicit yes, and a plan approval counts only as recorded in the plan file with a matching hash\./);
+      assert.doesNotMatch(handoffPrompt, /Start at straddle-setup\./);
+    } finally {
+      workspace.release();
+    }
+  });
+
+  test('remote OAuth and managed MCP launches persist the connection used for recovery', async () => {
+    const mcpRepo = nextRepo();
+    const apiMcp401Setup = [
+      '# Straddle setup report',
+      '',
+      'Status: blocked',
+      '',
+      '## Checks',
+      '| Check | Result | Evidence |',
+      '| --- | --- | --- |',
+      '| API MCP authenticated (straddle-api) | Failed: HTTP 401 Unauthorized (OAuth token expired) | mcp_straddle_api |',
+      '',
+    ].join('\n');
+    const mcpClaude = fakeClaude();
+    mcpClaude.sessions({
+      'straddle-setup': {
+        steps: ['01-check'],
+        writes: [{ path: 'straddle-setup.md', content: apiMcp401Setup }],
+        text: handoff('straddle-setup', 'blocked'),
+      },
+    });
+    const mcpRun = await runWizard(['setup'], { cwd: mcpRepo, claude: mcpClaude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+    assert.equal(mcpRun.code, 1, mcpRun.stdout + mcpRun.stderr);
+    const loadedRemote = loadReceipt(mcpRepo);
+    assert.equal(loadedRemote.kind, 'found');
+    if (loadedRemote.kind !== 'found') return;
+    assert.equal(loadedRemote.receipt.sessions[0]?.managedMcp, false);
+    const remoteDiag = diagnoseSavedStop(loadedRemote.receipt, { env: CONFIGURED });
+    assert.equal(remoteDiag.recovery.kind, 'mcp-oauth');
+    assert.match(remoteDiag.recovery.action, /in your coding agent/);
+    assert.equal(remoteDiag.recovery.canReconnectSandbox, false);
+
+    const root = realpathSync(tempDir('managed-wizard'));
+    const binary = join(root, 'bin', 'straddle');
+    cpSync(join(ROOT, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(join(ROOT, 'package.json'), join(root, 'package.json'));
+    writeFiles(root, {
+      'node_modules/@straddlecom/cli/resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(binary)} };`,
+      'bin/straddle': `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo 'straddle 1.4.0' ;;
+  "auth status") test -s "$5" && echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio") test -s "$4" ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    chmodSync(binary, 0o755);
+    for (const entry of readdirSync(join(ROOT, 'node_modules'))) {
+      if (entry !== '@straddlecom') symlinkSync(join(ROOT, 'node_modules', entry), join(root, 'node_modules', entry));
+    }
+    const managedRepo = nextRepo();
+    const env = savedLogin();
+    const managed = await runWizard(['setup'], {
+      cli: join(root, 'src', 'cli.ts'), cwd: managedRepo, claude: mcpClaude, env, input: [...CHOOSE_CONTEXT, '1'],
+    });
+    assert.equal(managed.code, 1, managed.stdout + managed.stderr);
+    const args = launches(mcpClaude).at(-1)!;
+    assert.ok(args.includes('--mcp-config'), managed.stdout);
+    const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'];
+    assert.deepEqual(server.args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+    const launched = readReceipt(managedRepo);
+    assert.equal(launched.sessions[0]?.managedMcp, true);
+    const managedDiag = diagnoseSavedStop(launched, { env });
+    assert.equal(managedDiag.recovery.kind, 'mcp-oauth');
+    assert.equal(managedDiag.recovery.canReconnectSandbox, true);
+
+    const receiptFile = join(mcpRepo, '.straddle-wizard', 'receipt.json');
+    const tampered = JSON.parse(readFileSync(receiptFile, 'utf8'));
+    tampered.sessions[0].managedMcp = 'yes';
+    writeFileSync(receiptFile, JSON.stringify(tampered, null, 2));
+    const loadedTampered = loadReceipt(mcpRepo);
+    assert.equal(loadedTampered.kind, 'invalid');
+    if (loadedTampered.kind === 'invalid') {
+      assert.match(loadedTampered.reason, /invalid session managedMcp/);
+    }
+  });
 });
 
 test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
