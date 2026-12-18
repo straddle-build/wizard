@@ -3032,7 +3032,6 @@ export function diagnoseSavedStop(
     readonly environment?: 'sandbox' | 'production';
   } = {},
 ): { readonly items: StepProgress[]; readonly recovery: StopRecovery } {
-  const env = opts.env ?? process.env;
   const hydrated = withRunFacts(receipt);
   const items = opts.items
     ? [...opts.items]
@@ -3045,6 +3044,8 @@ export function diagnoseSavedStop(
     return result.kind === 'read' ? result.text : null;
   };
   const environment = opts.environment ?? 'sandbox';
+  const shellEnv = opts.env ?? process.env;
+  const env = environment === 'sandbox' && opts.sandbox ? sandboxEnv(shellEnv) : shellEnv;
   const config = straddleConfiguration(env, receipt.repo, environment);
   const recovery = diagnoseStop({
     receipt: hydrated,

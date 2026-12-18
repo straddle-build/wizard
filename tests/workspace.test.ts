@@ -1699,6 +1699,38 @@ test('an interactive Resume section offers recovery when Integrate cannot find i
   assert.ok(recovered, 'Resume exited without offering recovery');
 });
 
+for (const [sandbox, shellKey] of [
+  [{ kind: 'connected', access: 'Direct' }, 'sk_live_ignored'],
+  [{ kind: 'saved' }, 'malformed key'],
+] as const) {
+  test(`Workspace keeps the Setup failure and retry choices when a ${sandbox.kind} Sandbox session bypasses the shell key`, async t => {
+    const repo = nextRepo();
+    const home = tempDir('ws-recovery-shell-home');
+    const env = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin', STRADDLE_API_KEY: shellKey };
+    assert.equal(cliStore(repo, env).save?.('sk_test_sandbox'), true);
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.state = 'blocked';
+    saved.stateReason = 'Setup blocked.';
+    saveReceipt(saved);
+    writeFileSync(join(repo, 'straddle-setup.md'), 'Status: blocked (Authenticated request (CLI) failed (403 forbidden))\n');
+
+    const workspace = scriptedWorkspace(t, [
+      page => {
+        assert.match(page.title, /HTTP 403/);
+        assert.match(page.lines.join('\n'), /Check Sandbox account permissions/);
+        const labels = page.items.map(item => item.label);
+        assert.ok(labels.includes('Reconnect Sandbox and retry Setup'));
+        return { kind: 'choose', index: labels.indexOf('Retry Setup') };
+      },
+    ]);
+    workspace.project(repo);
+    workspace.sandbox = sandbox;
+    assert.deepEqual(await workspace.result(1, env), {
+      kind: 'retry', repo, reconnectSandbox: false, step: 'straddle-setup',
+    });
+  });
+}
+
 test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and retry, shows View full report on demand, and saves the replacement Sandbox key cleanly', async (t) => {
   const repo = nextRepo();
   const home = tempDir('ws-recovery-save-home');
