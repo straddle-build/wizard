@@ -97,7 +97,7 @@ test('diagnoseStop separates 401 expired Sandbox CLI auth from 403 forbidden per
   assert.ok(rec401.recheckItems.some((item) => item.includes('Authenticated request (CLI)')));
   assert.equal(
     rec401.permissionNote,
-    'Retrying resumes from this step without repeating the interview. It never approves a plan, edits project files, or authorizes any Sandbox write.',
+    'Retrying resumes from this step without repeating the interview. It never counts as approving a plan, permission to edit files, or permission for any Sandbox write.',
   );
   assert.ok(rec401.plainContinueHint.includes('straddle wizard resume'));
 
@@ -192,6 +192,7 @@ test('optional, declined, skipped, and not-run checks never prompt sign-in in ta
   const receipt = makeReceipt();
   const items = integrationSteps(0);
   const cases = [
+    'Status: blocked (Docs MCP not registered)\n## Next actions\n- Sign in to optional API MCP.',
     'Status: blocked (Docs MCP not registered, API MCP authenticated: declined)',
     'Status: blocked (Docs MCP not registered, API MCP authenticated failed (401, not required))',
     'Status: blocked (Docs MCP not registered)\n## Blocking\n- API MCP authenticated: skipped (OAuth expired)',
@@ -210,6 +211,7 @@ test('optional, declined, skipped, and not-run checks never prompt sign-in in ta
     assert.match(recovery.summary, /Docs MCP/i);
     assert.equal(recovery.signInTarget, undefined);
     assert.equal(recovery.canReconnectSandbox, false);
+    assert.match(recovery.action, /Fix the blocking checks in straddle-setup\.md/);
   }
 });
 
@@ -227,6 +229,7 @@ test('429, 5xx, rate-limit, network, and unknown failures never classify as auth
     'ECONNREFUSED',
     'timed out',
     'unknown error',
+    'unknown OAuth error',
   ];
 
   for (const failure of nonAuthFailures) {
@@ -277,6 +280,8 @@ test('never prompts sign-in for environment conflicts, Docs MCP, ready_with_warn
   assert.equal(recEnv.signInTarget, undefined);
   assert.equal(recEnv.signInReason, undefined);
   assert.match(recEnv.action, /STRADDLE_ENVIRONMENT=sandbox/);
+  assert.equal(recEnv.canRetryStep, false);
+  assert.match(recEnv.action, /resume` again/);
 
   const docsMissing = [
     '# Straddle Setup report',
@@ -352,12 +357,14 @@ test('Plan-only mode retries Plan without inspecting deferred Setup credentials'
     sandbox: { kind: 'plan' },
     config: straddleConfiguration({}),
     setupReportText: missingKeySetup,
+    env: { STRADDLE_WIZARD_COMMAND: 'straddle wizard' },
   });
   assert.equal(blockedPlan.step, 'straddle-plan');
   assert.equal(blockedPlan.kind, 'step-blocked');
   assert.equal(blockedPlan.canReconnectSandbox, false);
   assert.equal(blockedPlan.signInTarget, undefined);
   assert.match(blockedPlan.action, /retry Plan/i);
+  assert.match(blockedPlan.plainContinueHint, /`straddle wizard plan` to retry Plan/);
   assert.doesNotMatch(formatStopRecoveryLines(blockedPlan, 'workspace').join('\n'), /Setup|straddle auth login/i);
 
   const interruptedPlan = diagnoseStop({
@@ -367,7 +374,7 @@ test('Plan-only mode retries Plan without inspecting deferred Setup credentials'
       sessions: [{
         client: 'claude',
         sessionId: null,
-        skills: ['straddle-plan'],
+        skills: ['straddle-setup'],
         startedAt: '2026-12-18T00:00:00Z',
         endedAt: '2026-12-18T00:01:00Z',
         exit: { code: 1, signal: null },
@@ -386,7 +393,7 @@ test('Plan-only mode retries Plan without inspecting deferred Setup credentials'
   assert.equal(interruptedPlan.canRetryStep, true);
   assert.equal(interruptedPlan.canReconnectSandbox, false);
   assert.deepEqual(interruptedPlan.recheckItems, ['Plan step']);
-  assert.match(interruptedPlan.plainContinueHint, /retry from Plan/);
+  assert.match(interruptedPlan.plainContinueHint, / plan` to retry Plan/);
   assert.doesNotMatch(formatStopRecoveryLines(interruptedPlan, 'plain').join('\n'), /Setup|Sign in to Sandbox|live key/i);
 });
 
@@ -418,6 +425,56 @@ test('diagnoseStop classifies Auto-mode coding agent CLI sign-out with exact LOG
   assert.notEqual(sandboxReason.kind, 'agent-auth');
 });
 
+test('a current shell error takes precedence over a stale Setup report and requires a new process', () => {
+  const env = { STRADDLE_API_KEY: 'sk_test_bad key', STRADDLE_WIZARD_COMMAND: 'straddle wizard' };
+  const recovery = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'configuration error' }),
+    items: integrationSteps(0),
+    env,
+    config: straddleConfiguration(env),
+    setupReportText: 'Status: blocked (API MCP authenticated failed (401))',
+  });
+  assert.equal(recovery.kind, 'config');
+  assert.equal(recovery.canRetryStep, false);
+  assert.equal(recovery.canReconnectSandbox, false);
+  assert.match(recovery.action, /Set STRADDLE_API_KEY.*run `straddle wizard resume` again/);
+  assert.doesNotMatch(formatStopRecoveryLines(recovery, 'workspace').join('\n'), /Sign in to:|In this workspace:/);
+});
+
+test('a missing Sandbox key allows reconnect only without conflicting shell settings', () => {
+  const receipt = makeReceipt({ stateReason: 'configuration error' });
+  const items = integrationSteps(2);
+  const missing = diagnoseStop({ receipt, items, config: straddleConfiguration({}) });
+  assert.equal(missing.kind, 'sandbox-auth');
+  assert.equal(missing.canReconnectSandbox, true);
+  assert.equal(missing.canRetryStep, true);
+
+  for (const env of [{ STRADDLE_ENVIRONMENT: 'Production' }, { STRADDLE_BASE_URL: 'http://localhost:8000' }]) {
+    const conflict = diagnoseStop({ receipt, items, env, environment: 'sandbox', config: straddleConfiguration(env) });
+    assert.equal(conflict.kind, 'config');
+    assert.equal(conflict.canReconnectSandbox, false);
+    assert.equal(conflict.canRetryStep, false);
+    assert.match(conflict.action, /STRADDLE_ENVIRONMENT=sandbox.*resume` again/);
+  }
+});
+
+test('the business model in the plan takes precedence over the saved Direct answer', () => {
+  const receipt = makeReceipt({ stateReason: 'The business model no longer matches the Sandbox key.' });
+  const items = integrationSteps(2);
+  const mismatch = diagnoseStop({
+    receipt, items, planIntegrationType: 'marketplace', sandbox: { kind: 'connected', access: 'Direct' },
+  });
+  assert.equal(mismatch.kind, 'config');
+  assert.equal(mismatch.canReconnectSandbox, true);
+  assert.match(mismatch.summary, /Direct.*marketplace.*plan/i);
+  assert.match(mismatch.action, /Embed Sandbox key/);
+
+  const matching = diagnoseStop({
+    receipt, items, planIntegrationType: 'marketplace', sandbox: { kind: 'connected', access: 'Embed' },
+  });
+  assert.equal(matching.canReconnectSandbox, false);
+});
+
 test('diagnoseStop handles Sandbox config conflicts, live keys, business model mismatch, and malformed keys', () => {
   const hostConflict = diagnoseStop({
     receipt: makeReceipt({ state: 'blocked', stateReason: 'configuration error' }),
@@ -430,6 +487,7 @@ test('diagnoseStop handles Sandbox config conflicts, live keys, business model m
   });
   assert.equal(hostConflict.kind, 'config');
   assert.equal(hostConflict.canReconnectSandbox, false);
+  assert.equal(hostConflict.canRetryStep, false);
   assert.equal(hostConflict.signInTarget, undefined);
   assert.match(hostConflict.action, /STRADDLE_BASE_URL/);
 
@@ -442,7 +500,9 @@ test('diagnoseStop handles Sandbox config conflicts, live keys, business model m
     }),
   });
   assert.equal(liveKey.kind, 'config');
-  assert.equal(liveKey.canReconnectSandbox, true);
+  assert.equal(liveKey.canReconnectSandbox, false);
+  assert.equal(liveKey.canRetryStep, false);
+  assert.match(liveKey.action, /Unset.*STRADDLE_API_KEY.*resume` again/);
   assert.equal(liveKey.signInTarget, undefined);
   assert.match(liveKey.headline, /Live API key/i);
 
@@ -484,6 +544,7 @@ test('diagnoseStop handles Sandbox config conflicts, live keys, business model m
     assert.ok(recovery.action.includes(`Set STRADDLE_API_KEY to one ${production ? 'Production' : 'Sandbox'} key without spaces or line breaks`));
     assert.doesNotMatch(formatStopRecoveryLines(recovery, 'plain').join('\n'), /STRADDLE_BASE_URL|STRADDLE_ENVIRONMENT|sk_live_|sk_test_/);
     assert.equal(recovery.canReconnectSandbox, false);
+    assert.equal(recovery.canRetryStep, false);
   }
 });
 
@@ -544,6 +605,11 @@ test('Production runs never prompt Sandbox sign-in or offer Sandbox reconnect', 
   assert.equal(hostConflictInProd.canReconnectSandbox, false);
   assert.match(hostConflictInProd.action, /https:\/\/production\.straddle\.com/);
   assert.match(hostConflictInProd.action, /STRADDLE_ENVIRONMENT=production/);
+
+  for (const stop of [missingProd, sandboxKeyInProd, hostConflictInProd]) {
+    assert.equal(stop.canRetryStep, false);
+    assert.match(stop.action, /resume` again/);
+  }
 });
 
 test('diagnoseStop classifies unapproved and modified plans with Plan approval hash check in recheckItems', () => {
@@ -586,6 +652,38 @@ test('diagnoseStop classifies unapproved and modified plans with Plan approval h
   });
   assert.equal(integrateBlockedOnPlan.kind, 'plan-approval');
   assert.ok(integrateBlockedOnPlan.recheckItems.includes('Integrate'));
+});
+
+test('stale reports for an earlier approved plan require rerunning the step, not reapproving the plan', () => {
+  for (const [step, finished] of [['straddle-integrate', 2], ['straddle-test', 3]] as const) {
+    const detail = 'Status: complete, but for an earlier version of straddle-integration-plan.md';
+    const recovery = diagnoseStop({
+      receipt: makeReceipt({ stateReason: detail }),
+      items: integrationSteps(finished, { [step]: { record: { done: false, detail } } }),
+      integrationReportText: 'Status: complete',
+      testEvidenceText: 'Status: complete',
+    });
+    assert.equal(recovery.kind, 'step-blocked');
+    assert.equal(recovery.step, step);
+    assert.equal(recovery.canRetryStep, true);
+    assert.doesNotMatch(recovery.action, /approve/i);
+  }
+});
+
+test('pre-launch blockers take precedence over aborts from the previous session', () => {
+  const stateReason = 'Integrate needs straddle-integration-plan.md';
+  for (const reason of ['Earlier agent stopped', 'Claude Code signed out']) {
+    const recovery = diagnoseStop({
+      receipt: makeReceipt({ stateReason }),
+      items: integrationSteps(2),
+      events: [{
+        kind: 'marker', at: '2026-12-18T00:00:00Z', key: 'previous',
+        marker: { kind: 'abort', skill: 'straddle-integrate', reason },
+      }],
+    });
+    assert.equal(recovery.summary, stateReason);
+    assert.equal(recovery.signInTarget, undefined);
+  }
 });
 
 test('diagnoseStop distinguishes Test evidence MCP vs Sandbox CLI auth and treats 5xx/429 as non-auth blockers', () => {
@@ -649,6 +747,74 @@ test('diagnoseStop distinguishes Test evidence MCP vs Sandbox CLI auth and treat
     assert.equal(nonAuth.kind, 'step-blocked', transient);
     assert.equal(nonAuth.canReconnectSandbox, false);
     assert.equal(nonAuth.signInTarget, undefined);
+  }
+});
+
+test('Test lists only required Sandbox scenarios, including those not run yet', () => {
+  const recovery = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Test incomplete' }),
+    items: integrationSteps(3),
+    testEvidenceText: [
+      'Status: partial',
+      '### Sandbox scenarios',
+      '| Scenario | Result |',
+      '| --- | --- |',
+      '| Refund | not run (declined) |',
+      '| Cancellation | failed (optional) |',
+      '| Return | not observed (not required) |',
+      '| Retry | not run (skipped) |',
+      '| Dispute | not run (not applicable) |',
+      '| Charge | not run |',
+      '| Payout | failed |',
+      '| Webhook | not observed |',
+    ].join('\n'),
+  });
+  assert.deepEqual(recovery.recheckItems, [
+    'Sandbox scenario: Charge', 'Sandbox scenario: Payout', 'Sandbox scenario: Webhook',
+    'Test verification (straddle-test-evidence.md)',
+  ]);
+});
+
+test('add recovery points to the additive report for Integrate and Test, including failed reads', () => {
+  const receipt = makeReceipt({ program: 'add', stateReason: 'Add incomplete' });
+  const integrate = diagnoseStop({
+    receipt, items: [makeStep('straddle-integrate')], integrationReportText: 'Status: partial',
+  });
+  assert.match(integrate.action, /straddle-add-report\.md/);
+  assert.ok(integrate.recheckItems.includes('Integrate (straddle-add-report.md)'));
+
+  const items = [makeStep('straddle-test')];
+  const partial = diagnoseStop({ receipt, items, testEvidenceText: 'Status: partial' });
+  assert.match(partial.action, /straddle-add-test-evidence\.md/);
+  assert.ok(partial.recheckItems.includes('Test verification (straddle-add-test-evidence.md)'));
+  for (const transport of ['straddle-api', 'Sandbox CLI']) {
+    const read = diagnoseStop({
+      receipt, items,
+      testEvidenceText: [
+        'Status: blocked',
+        '### Discovery and authenticated execution',
+        '| Check | Result |',
+        '| --- | --- |',
+        `| Authenticated read (${transport}) | failed (401) |`,
+      ].join('\n'),
+    });
+    assert.ok(read.signInTarget);
+    assert.ok(read.recheckItems.includes('Test verification (straddle-add-test-evidence.md)'));
+  }
+});
+
+test('reported shell conflicts direct developers to resume from a corrected shell', () => {
+  const receipt = makeReceipt({ stateReason: 'configuration error' });
+  const stops = [
+    diagnoseStop({ receipt, items: integrationSteps(0), setupReportText: 'Status: blocked (live key)' }),
+    diagnoseStop({ receipt, items: integrationSteps(2), integrationReportText: 'Status: blocked (STRADDLE_BASE_URL conflict)' }),
+    diagnoseStop({ receipt, items: integrationSteps(3), testEvidenceText: 'Status: blocked\nEnvironment: configuration error' }),
+    diagnoseStop({ receipt, items: integrationSteps(4), goLiveReportText: 'Status: blocked (STRADDLE_ENVIRONMENT conflict)' }),
+  ];
+  for (const stop of stops) {
+    assert.equal(stop.canReconnectSandbox, false);
+    assert.equal(stop.canRetryStep, false);
+    assert.match(stop.action, /resume` again/);
   }
 });
 

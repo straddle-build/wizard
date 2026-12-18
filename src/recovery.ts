@@ -4,10 +4,10 @@ import type { StraddleConfiguration } from './configuration.ts';
 import type { ObservedEvent, ReportedMarker } from './events.ts';
 import { redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
-import { skillRoute, type SkillName } from './programs.ts';
+import { ADD_INTEGRATION_REPORT, ADD_TEST_EVIDENCE, skillRoute, type SkillName } from './programs.ts';
 import { latestTestRun, nextStep, runningAppRows, testEvidenceIncompleteReason, type StepProgress } from './progress.ts';
-import type { Receipt } from './receipt.ts';
-import { modelMatches, workspaceAccess, type SandboxSession } from './sandbox.ts';
+import type { Choices, Receipt } from './receipt.ts';
+import { modelMatches, sandboxConflict, workspaceAccess, type SandboxSession } from './sandbox.ts';
 import { sanitize } from './tui.ts';
 
 export type StopRecoveryKind =
@@ -37,11 +37,12 @@ export interface StopRecovery {
   readonly plainContinueHint: string;
 }
 
-const RETRY_PERMISSION_NOTE = 'Retrying resumes from this step without repeating the interview. It never approves a plan, edits project files, or authorizes any Sandbox write.';
+const RETRY_PERMISSION_NOTE = 'Retrying resumes from this step without repeating the interview. It never counts as approving a plan, permission to edit files, or permission for any Sandbox write.';
 const COMPLETE_PERMISSION_NOTE = 'No further writes or approvals are needed. Review the changed files and checklist before you merge.';
 
 const NON_BLOCKING_RESULT = /^(?:pass(?:ed)?|ok|ready|search passed|warning\b|warn\b|n\/a\b)/i;
-const OMITTED_CHECK = /\b(?:not run|skipped|declined|optional|not required|not applicable)\b/i;
+const OMITTED_SCENARIO = /\b(?:skipped|declined|optional|not required|not applicable)\b/i;
+const OMITTED_CHECK = new RegExp(`\\bnot run\\b|${OMITTED_SCENARIO.source}`, 'i');
 const PLACEHOLDER_CELL = /^(?:none|-|n\/a|\.+)$/i;
 const NETWORK_OR_SERVER_FAILURE = /\b(?:429|5\d\d|timeout|timed out|econnrefused|enotfound|econnreset|network|unreachable|dns|offline|rate[ -]?limit(?:ed|ing|s)?|too many requests)\b/i;
 
@@ -54,7 +55,8 @@ interface StopContext {
   readonly keptAnswers: readonly string[];
   readonly planOnly: boolean;
   readonly production: boolean;
-  readonly plainContinueHint: string;
+  readonly program: Receipt['program'];
+  readonly continueCommand: string;
 }
 
 interface StopDraft {
@@ -119,7 +121,7 @@ function classifyHttpAuthCode(detail: string): AuthSignal['code'] | 'other' {
   const status = /\b4\d\d\b/.exec(detail)?.[0];
   if (status) return status === '401' || status === '403' ? status : 'other';
   if (/\bforbidden\b|insufficient permissions?|permission denied|access denied|account scope|wrong account/i.test(detail)) return '403';
-  if (/\bunauthorized\b|\bexpired\b|invalid (?:token|key|credentials?)|revoked|re-?authenticate|not authenticated|auth(?:entication)? failed|oauth/i.test(detail)) return '401';
+  if (/\bunauthorized\b|\bexpired\b|invalid (?:token|key|credentials?)|revoked|re-?authenticate|not authenticated|\bauth(?:entication)? failed/i.test(detail)) return '401';
   return 'other';
 }
 
@@ -198,9 +200,8 @@ function sandboxAuthDraft(
   };
 }
 
-function mcpOauthDraft(auth: AuthSignal, stepTitle: 'Setup' | 'Test', managedMcp: boolean): StopDraft {
+function mcpOauthDraft(auth: AuthSignal, stepTitle: 'Setup' | 'Test', managedMcp: boolean, report: string): StopDraft {
   const check = stepTitle === 'Setup' ? 'API MCP authenticated (straddle-api)' : 'Authenticated read (straddle-api MCP)';
-  const report = stepTitle === 'Setup' ? 'Setup (straddle-setup.md)' : 'Test verification (straddle-test-evidence.md)';
   if (auth.code === '403') {
     return {
       kind: 'mcp-oauth',
@@ -229,33 +230,26 @@ function mcpOauthDraft(auth: AuthSignal, stepTitle: 'Setup' | 'Test', managedMcp
   };
 }
 
-type ParsedSetupReport =
-  | { readonly isBlocked: false; readonly nextActions: readonly string[] }
-  | {
-    readonly isBlocked: true;
-    readonly statusDetail: string;
-    readonly blockingBullets: readonly string[];
-    readonly nextActions: readonly string[];
-    readonly cliAuthFailure: AuthSignal | null;
-    readonly apiMcpAuthFailure: AuthSignal | null;
-    readonly missingApiKey: boolean;
-    readonly configConflict: ConfigSignal | null;
-    readonly otherBlockers: readonly { readonly check: string; readonly detail: string }[];
-  };
+interface ParsedSetupReport {
+  readonly statusDetail: string;
+  readonly blockingBullets: readonly string[];
+  readonly cliAuthFailure: AuthSignal | null;
+  readonly apiMcpAuthFailure: AuthSignal | null;
+  readonly missingApiKey: boolean;
+  readonly configConflict: ConfigSignal | null;
+  readonly otherBlockers: readonly { readonly check: string; readonly detail: string }[];
+}
 
-function parseSetupReport(rawText: string): ParsedSetupReport {
+function parseSetupReport(rawText: string): ParsedSetupReport | null {
   const sanitized = sanitize(rawText);
   const status = parseStatusHeader(sanitized);
   const setupResult = (header(sanitized, 'Setup result') ?? '').trim().toLowerCase();
   const isComplete = status.word === 'complete'
     || (status.word === '' && (setupResult === 'ready' || setupResult === 'ready_with_warnings'));
   const isBlocked = !isComplete && (status.word === 'blocked' || setupResult === 'blocked');
+  if (!isBlocked) return null;
 
   const blockingBullets = sectionBullets(sanitized, 'Blocking');
-  const nextActions = sectionBullets(sanitized, 'Next actions').map(cleanUntrusted).filter(Boolean);
-  if (!isBlocked) {
-    return { isBlocked: false, nextActions };
-  }
 
   let cliAuthFailure: AuthSignal | null = null;
   let apiMcpAuthFailure: AuthSignal | null = null;
@@ -342,10 +336,8 @@ function parseSetupReport(rawText: string): ParsedSetupReport {
   }
 
   return {
-    isBlocked: true,
     statusDetail: cleanUntrusted(status.detail),
     blockingBullets: blockingBullets.map(cleanUntrusted).filter(Boolean),
-    nextActions,
     cliAuthFailure,
     apiMcpAuthFailure,
     missingApiKey,
@@ -354,28 +346,44 @@ function parseSetupReport(rawText: string): ParsedSetupReport {
   };
 }
 
+function shellConfigDraft(
+  ctx: StopContext,
+  headline: string,
+  summary: string,
+  fix: string,
+  recheckItems: readonly string[],
+): StopDraft {
+  return {
+    kind: 'config',
+    headline,
+    summary,
+    action: `${fix}, then run \`${ctx.continueCommand}\` again.`,
+    canRetryStep: false,
+    recheckItems,
+  };
+}
+
 function diagnoseSetupReport(
   setupReportText: string | null | undefined,
   items: readonly StepProgress[],
-  step: SkillName | null,
+  ctx: StopContext,
   managedMcp: boolean,
 ): StopDraft | null {
   if (!setupReportText) return null;
   const setupItem = items.find((p) => p.skill === 'straddle-setup');
-  if (setupItem ? setupItem.finished : step !== 'straddle-setup') return null;
+  if (setupItem ? setupItem.finished : ctx.step !== 'straddle-setup') return null;
   const setup = parseSetupReport(setupReportText);
-  if (!setup.isBlocked) return null;
+  if (!setup) return null;
+  const report = 'Setup (straddle-setup.md)';
 
   if (setup.configConflict) {
     if (setup.configConflict.kind === 'live-key') {
-      return {
-        kind: 'config',
-        headline: 'Live API key used in Sandbox',
-        summary: `Setup blocked because a live API key is configured for Sandbox (${setup.configConflict.detail}).`,
-        action: 'Unset the live key and switch to a Sandbox key or Straddle CLI Sandbox login, then retry Setup without starting over.',
-        canReconnectSandbox: true,
-        recheckItems: ['Sandbox API key environment check', 'Authenticated request (CLI)', 'Setup (straddle-setup.md)'],
-      };
+      return shellConfigDraft(ctx,
+        'Live API key used in Sandbox',
+        `Setup blocked because a live API key is configured for Sandbox (${setup.configConflict.detail}).`,
+        'Unset the live STRADDLE_API_KEY and switch to a Sandbox key or Straddle CLI Sandbox login',
+        ['Sandbox API key environment check', 'Authenticated request (CLI)', report],
+      );
     }
     if (setup.configConflict.kind === 'model-mismatch') {
       return {
@@ -384,32 +392,31 @@ function diagnoseSetupReport(
         summary: `Setup blocked on a business model mismatch (${setup.configConflict.detail}).`,
         action: 'Update your business model answer or connect a Sandbox key that matches your account type, then retry Setup without starting over.',
         canReconnectSandbox: true,
-        recheckItems: ['Business model vs Sandbox access check', 'Authenticated request (CLI)', 'Setup (straddle-setup.md)'],
+        recheckItems: ['Business model vs Sandbox access check', 'Authenticated request (CLI)', report],
       };
     }
-    return {
-      kind: 'config',
-      headline: 'Sandbox environment configuration conflict',
-      summary: `Setup blocked on environment configuration (${setup.configConflict.detail || setup.statusDetail}).`,
-      action: 'Set STRADDLE_ENVIRONMENT=sandbox and clear any conflicting STRADDLE_BASE_URL, then retry Setup without starting over.',
-      recheckItems: ['STRADDLE_ENVIRONMENT=sandbox check', 'STRADDLE_BASE_URL check', 'Setup (straddle-setup.md)'],
-    };
+    return shellConfigDraft(ctx,
+      'Sandbox environment configuration conflict',
+      `Setup blocked on environment configuration (${setup.configConflict.detail || setup.statusDetail}).`,
+      'Set STRADDLE_ENVIRONMENT=sandbox and clear any conflicting STRADDLE_BASE_URL',
+      ['STRADDLE_ENVIRONMENT=sandbox check', 'STRADDLE_BASE_URL check', report],
+    );
   }
 
   if (setup.cliAuthFailure) {
     return sandboxAuthDraft(setup.cliAuthFailure, 'Setup', 'Authenticated request (CLI)', [
       ...(setup.apiMcpAuthFailure ? ['API MCP authenticated (straddle-api)'] : []),
-      'Setup (straddle-setup.md)',
+      report,
     ]);
   }
   if (setup.missingApiKey) {
     return sandboxAuthDraft('missing', 'Setup', 'Authenticated request (CLI)', [
       ...(setup.apiMcpAuthFailure ? ['API MCP authenticated (straddle-api)'] : []),
-      'Setup (straddle-setup.md)',
+      report,
     ]);
   }
   if (setup.apiMcpAuthFailure) {
-    return mcpOauthDraft(setup.apiMcpAuthFailure, 'Setup', managedMcp);
+    return mcpOauthDraft(setup.apiMcpAuthFailure, 'Setup', managedMcp, report);
   }
 
   return {
@@ -418,8 +425,8 @@ function diagnoseSetupReport(
     summary: setup.otherBlockers.length
       ? setup.otherBlockers.map((b) => `${b.check}: ${b.detail}`).join('; ')
       : setup.blockingBullets[0] || setup.statusDetail || 'Setup reported blocking checks',
-    action: setup.nextActions[0] ?? 'Fix the blocking checks in straddle-setup.md, then retry Setup without starting over.',
-    recheckItems: [...setup.otherBlockers.map((b) => b.check), 'Setup (straddle-setup.md)'],
+    action: 'Fix the blocking checks in straddle-setup.md, then retry Setup without starting over.',
+    recheckItems: [...setup.otherBlockers.map((b) => b.check), report],
   };
 }
 
@@ -433,20 +440,13 @@ function diagnoseAgentAuth(
   const client: ClientName = receipt.client;
   const loginCommand = LOGIN_COMMAND[client];
   const label = CLIENT_LABEL[client];
-  const reasons = [
-    receipt.stateReason,
-    ...events.flatMap((e) => (e.kind === 'marker' && e.marker.kind === 'abort' && e.marker.reason ? [e.marker.reason] : [])),
-  ];
-  const signedOut = reasons.some((raw) => {
-    const text = sanitize(raw);
-    if (!text) return false;
-    if (/straddle auth login|STRADDLE_API_KEY|straddle-api|sandbox/i.test(text) && !text.toLowerCase().includes(loginCommand.toLowerCase())) {
-      return false;
-    }
-    return text.toLowerCase().includes(loginCommand.toLowerCase())
-      || /loggedIn\s*===?\s*false|\bnot logged in\b|\bsigned out\b|\blogged out\b|\bneeds sign[- ]in\b|\bsign in with\b/i.test(text)
-      || new RegExp(`${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*(?:sign in|login|not authenticated|auth)`, 'i').test(text);
-  });
+  const abort = receipt.stateReason ? undefined : events.findLast((e) => e.kind === 'marker' && e.marker.kind === 'abort');
+  const text = sanitize(receipt.stateReason || (abort?.kind === 'marker' && abort.marker.reason) || '');
+  const mentionsLogin = text.toLowerCase().includes(loginCommand.toLowerCase());
+  if (!mentionsLogin && /straddle auth login|STRADDLE_API_KEY|straddle-api|sandbox/i.test(text)) return null;
+  const signedOut = mentionsLogin
+    || /loggedIn\s*===?\s*false|\bnot logged in\b|\bsigned out\b|\blogged out\b|\bneeds sign[- ]in\b|\bsign in with\b/i.test(text)
+    || new RegExp(`${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*(?:sign in|login|not authenticated|auth)`, 'i').test(text);
   if (!signedOut) return null;
   const manualResume = wizardCmd('resume --mode manual', { env });
   return {
@@ -482,8 +482,8 @@ function diagnosePlanApproval(
 
   if (!detail && step) {
     const activeDetail = items.find((p) => p.skill === step)?.record?.detail ?? '';
-    if (/not approved as it stands|earlier version of|plan not approved|changed after you approved it/i.test(activeDetail)) {
-      modified = /earlier version of|changed after you approved it/i.test(activeDetail);
+    if (/not approved as it stands|plan not approved|changed after you approved it/i.test(activeDetail)) {
+      modified = /changed after you approved it/i.test(activeDetail);
       detail = cleanUntrusted(activeDetail);
       blockedSteps.push(skillRoute(step).title);
     }
@@ -514,126 +514,106 @@ function diagnosePlanApproval(
 function diagnoseStraddleConfig(
   config: StraddleConfiguration | undefined,
   receipt: Receipt,
-  step: SkillName | null,
-  stepTitle: string,
-  environment?: 'sandbox' | 'production',
+  ctx: StopContext,
+  env?: NodeJS.ProcessEnv,
 ): StopDraft | null {
   if (!config?.errors.length) return null;
+  const { step, stepTitle, production } = ctx;
   if (step !== null && step !== 'straddle-setup' && !skillRoute(step).sendsStraddleRequests && !/configuration error/i.test(receipt.stateReason)) {
     return null;
   }
-  const isProduction = environment === 'production'
-    || config.errors.some((error) => /\bProduction\b|\bnot production\b/.test(error));
-
-  const malformedKey = config.errors.find((error) => /without spaces or line breaks/i.test(error));
-  if (malformedKey) {
-    const target = isProduction || /production key/i.test(malformedKey) ? 'Production' : 'Sandbox';
-    return {
-      kind: 'config',
-      headline: `${target} API key is malformed`,
-      summary: `STRADDLE_API_KEY is not a valid ${target} key.`,
-      action: `Set STRADDLE_API_KEY to one ${target} key without spaces or line breaks, then retry ${stepTitle} without starting over.`,
-      recheckItems: [`${target} API key format`, ...(step ? [`${stepTitle} step`] : [])],
-    };
+  const target = production ? 'Production' : 'Sandbox';
+  const environment = production ? 'production' : 'sandbox';
+  const stepChecks = step ? [`${stepTitle} step`] : [];
+  if (config.errors.some((error) => /without spaces or line breaks/i.test(error))) {
+    return shellConfigDraft(ctx,
+      `${target} API key is malformed`,
+      `STRADDLE_API_KEY is not a valid ${target} key.`,
+      `Set STRADDLE_API_KEY to one ${target} key without spaces or line breaks`,
+      [`${target} API key format`, ...stepChecks],
+    );
   }
 
   const joined = config.errors.map(cleanUntrusted).join('; ');
-  if (isProduction) {
-    if (config.errors.some((e) => /STRADDLE_API_KEY is a Sandbox key|Use a Production key/i.test(e))) {
-      return {
-        kind: 'config',
-        headline: 'Sandbox API key used in Production',
-        summary: `STRADDLE_API_KEY is a Sandbox key (${joined}). Production runs require a Production key.`,
-        action: `Unset the Sandbox STRADDLE_API_KEY and pipe a Production key to \`straddle auth set-token --stdin\` or set a Production STRADDLE_API_KEY, then retry ${stepTitle} without starting over.`,
-        recheckItems: ['Production API key environment check', 'STRADDLE_ENVIRONMENT=production check', ...(step ? [`${stepTitle} step`] : [])],
-      };
-    }
-    if (config.errors.some((e) => /STRADDLE_BASE_URL|disagree|not production|not the Production host/i.test(e))) {
-      return {
-        kind: 'config',
-        headline: 'Production configuration conflict',
-        summary: `Shell configuration conflicts with Production (${joined}).`,
-        action: `Unset STRADDLE_BASE_URL (or set it to https://production.straddle.com) and set STRADDLE_ENVIRONMENT=production, then retry ${stepTitle} without starting over.`,
-        recheckItems: ['STRADDLE_ENVIRONMENT=production check', 'STRADDLE_BASE_URL check', ...(step ? [`${stepTitle} step`] : [])],
-      };
-    }
-    if (config.key === 'missing' && !config.savedLogin) {
-      return {
-        kind: 'config',
-        headline: 'Production credentials needed',
-        summary: `${stepTitle} needs Production credentials, and no Production API key or saved Production Straddle CLI login is configured.`,
-        action: `Pipe a Production key to \`straddle auth set-token --stdin\` or set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=production in your shell, then retry ${stepTitle} without starting over.`,
-        recheckItems: ['Production API key / Straddle CLI login', ...(step ? [`${stepTitle} step`] : [])],
-      };
-    }
-    return {
-      kind: 'config',
-      headline: 'Production configuration conflict',
-      summary: `Production environment is not explicitly configured (${joined}).`,
-      action: `Set STRADDLE_ENVIRONMENT=production in your shell, then retry ${stepTitle} without starting over.`,
-      recheckItems: ['STRADDLE_ENVIRONMENT=production check', ...(step ? [`${stepTitle} step`] : [])],
-    };
+  if (production && config.errors.some((e) => /STRADDLE_API_KEY is a Sandbox key|Use a Production key/i.test(e))) {
+    return shellConfigDraft(ctx,
+      'Sandbox API key used in Production',
+      `STRADDLE_API_KEY is a Sandbox key (${joined}). Production runs require a Production key.`,
+      'Unset the Sandbox STRADDLE_API_KEY and pipe a Production key to `straddle auth set-token --stdin` or set a Production STRADDLE_API_KEY',
+      ['Production API key environment check', 'STRADDLE_ENVIRONMENT=production check', ...stepChecks],
+    );
   }
-
-  if (config.liveKey || /live key/i.test(joined)) {
-    return {
-      kind: 'config',
-      headline: 'Live API key used in Sandbox',
-      summary: `STRADDLE_API_KEY is a live key (${joined}). Guided setup and Sandbox steps refuse live keys.`,
-      action: `Unset the live STRADDLE_API_KEY and connect a Sandbox key or Straddle CLI Sandbox login, then retry ${stepTitle} without starting over.`,
-      canReconnectSandbox: true,
-      recheckItems: ['Sandbox API key environment check', 'STRADDLE_ENVIRONMENT=sandbox check', ...(step ? [`${stepTitle} step`] : [])],
-    };
+  if (!production && config.liveKey) {
+    return shellConfigDraft(ctx,
+      'Live API key used in Sandbox',
+      `STRADDLE_API_KEY is a live key (${joined}). Guided setup and Sandbox steps refuse live keys.`,
+      'Unset the live STRADDLE_API_KEY and connect a Sandbox key or Straddle CLI Sandbox login',
+      ['Sandbox API key environment check', 'STRADDLE_ENVIRONMENT=sandbox check', ...stepChecks],
+    );
   }
-  if (config.errors.some((e) => /STRADDLE_BASE_URL|disagree|not sandbox|not the Sandbox host/i.test(e))) {
-    return {
-      kind: 'config',
-      headline: 'Sandbox configuration conflict',
-      summary: `Shell configuration conflicts with Sandbox (${joined}).`,
-      action: `Unset STRADDLE_BASE_URL (or set it to https://sandbox.straddle.com) and set STRADDLE_ENVIRONMENT=sandbox, then retry ${stepTitle} without starting over.`,
-      recheckItems: ['STRADDLE_ENVIRONMENT=sandbox check', 'STRADDLE_BASE_URL check', ...(step ? [`${stepTitle} step`] : [])],
-    };
+  if (config.errors.some((e) => /STRADDLE_BASE_URL|not sandbox|not production/i.test(e))
+    || (!production && env && sandboxConflict(env))) {
+    return shellConfigDraft(ctx,
+      `${target} configuration conflict`,
+      `Shell configuration conflicts with ${target} (${joined}).`,
+      `Unset STRADDLE_BASE_URL (or set it to https://${environment}.straddle.com) and set STRADDLE_ENVIRONMENT=${environment}`,
+      [`STRADDLE_ENVIRONMENT=${environment} check`, 'STRADDLE_BASE_URL check', ...stepChecks],
+    );
   }
   if (config.key === 'missing' && !config.savedLogin) {
-    return sandboxAuthDraft('missing', stepTitle, `${stepTitle} step`);
+    if (!production) return sandboxAuthDraft('missing', stepTitle, `${stepTitle} step`);
+    return shellConfigDraft(ctx,
+      'Production credentials needed',
+      `${stepTitle} needs Production credentials, and no Production API key or saved Production Straddle CLI login is configured.`,
+      'Pipe a Production key to `straddle auth set-token --stdin` or set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=production in your shell',
+      ['Production API key / Straddle CLI login', ...stepChecks],
+    );
   }
-  return {
-    kind: 'config',
-    headline: 'Sandbox configuration conflict',
-    summary: `Sandbox environment is not explicitly configured (${joined}).`,
-    action: `Set STRADDLE_ENVIRONMENT=sandbox in your shell, then retry ${stepTitle} without starting over.`,
-    recheckItems: ['STRADDLE_ENVIRONMENT=sandbox check', ...(step ? [`${stepTitle} step`] : [])],
-  };
+  return shellConfigDraft(ctx,
+    `${target} configuration conflict`,
+    `${target} environment is not explicitly configured (${joined}).`,
+    `Set STRADDLE_ENVIRONMENT=${environment} in your shell`,
+    [`STRADDLE_ENVIRONMENT=${environment} check`, ...stepChecks],
+  );
 }
 
 function diagnoseModelMismatch(
   sandbox: SandboxSession | undefined,
   receipt: Receipt,
   stepTitle: string,
+  planIntegrationType?: Choices['integrationType'],
 ): StopDraft | null {
   if (!sandbox) return null;
   const access = sandbox.access ?? (sandbox.workspace ? workspaceAccess(sandbox.workspace) : undefined);
-  const chosenModel = receipt.context.choices?.integrationType;
+  const chosenModel = planIntegrationType ?? receipt.context.choices?.integrationType;
   if (!access || !chosenModel || chosenModel === 'not decided' || modelMatches(access, chosenModel)) return null;
   if (receipt.state !== 'blocked' && !/mismatch|model|direct|embed/i.test(receipt.stateReason)) return null;
   return {
     kind: 'config',
     headline: 'Business model does not match Sandbox key',
-    summary: `Your Sandbox connection has ${access} access, which does not match your ${chosenModel} business model choice.`,
-    action: `Change your business model answer or connect a ${chosenModel === 'direct' ? 'Direct' : 'Embed'} Sandbox key, then retry ${stepTitle} without starting over.`,
+    summary: `Your Sandbox connection has ${access} access, which does not match the ${chosenModel} business model in ${planIntegrationType ? 'the plan' : 'your saved answers'}.`,
+    action: `Change ${planIntegrationType ? 'the business model in your plan' : 'your business model answer'} or connect a ${chosenModel === 'direct' ? 'Direct' : 'Embed'} Sandbox key, then retry ${stepTitle} without starting over.`,
     canReconnectSandbox: true,
     recheckItems: ['Business model vs Sandbox access check', `${stepTitle} step`],
   };
 }
 
-function diagnoseGoLiveReport(step: SkillName | null, rawText?: string | null): StopDraft | null {
-  if (step !== 'straddle-go-live' || !rawText) return null;
+function diagnoseGoLiveReport(ctx: StopContext, rawText?: string | null): StopDraft | null {
+  if (ctx.step !== 'straddle-go-live' || !rawText) return null;
   const sanitized = sanitize(rawText);
   const status = parseStatusHeader(sanitized);
   const result = (header(sanitized, 'Result') ?? '').trim().toLowerCase();
   if (status.word === 'ready' || (status.word === '' && result === 'ready')) return null;
 
-  if (result === 'blocked' || /configuration error|STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL/i.test(status.detail)) {
+  if (/STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL/i.test(status.detail)) {
+    return shellConfigDraft(ctx,
+      'Go Live blocked on configuration',
+      cleanUntrusted(status.detail),
+      'Fix the shell variables reported in straddle-go-live-report.md',
+      ['Environment configuration check', 'Go Live (straddle-go-live-report.md)'],
+    );
+  }
+  if (result === 'blocked' || /configuration error/i.test(status.detail)) {
     return {
       kind: 'config',
       headline: 'Go Live blocked on configuration',
@@ -664,13 +644,15 @@ function diagnoseGoLiveReport(step: SkillName | null, rawText?: string | null): 
   };
 }
 
-function diagnoseTestEvidence(step: SkillName | null, rawText: string | null | undefined, managedMcp: boolean): StopDraft | null {
-  if (step !== 'straddle-test' || !rawText) return null;
+function diagnoseTestEvidence(ctx: StopContext, rawText: string | null | undefined, managedMcp: boolean): StopDraft | null {
+  if (ctx.step !== 'straddle-test' || !rawText) return null;
   const sanitized = sanitize(rawText);
   const status = parseStatusHeader(sanitized);
   const incompleteReason = testEvidenceIncompleteReason(sanitized);
   if (status.word === 'complete' && !incompleteReason) return null;
 
+  const file = ctx.program === 'add' ? ADD_TEST_EVIDENCE : 'straddle-test-evidence.md';
+  const report = `Test verification (${file})`;
   const run = latestTestRun(sanitized);
   for (const row of tableRows(section(run, 'Discovery and authenticated execution'))) {
     const check = (row.Check ?? '').trim();
@@ -680,19 +662,18 @@ function diagnoseTestEvidence(step: SkillName | null, rawText: string | null | u
     const code = classifyHttpAuthCode(result);
     if (code === 'other') continue;
     const auth: AuthSignal = { code, detail: cleanUntrusted(`${check}: ${result}`) };
-    if (rowMentions(row, /straddle-api|\bmcp\b/i)) return mcpOauthDraft(auth, 'Test', managedMcp);
-    return sandboxAuthDraft(auth, 'Test', 'Authenticated Sandbox read', ['Test verification (straddle-test-evidence.md)']);
+    if (rowMentions(row, /straddle-api|\bmcp\b/i)) return mcpOauthDraft(auth, 'Test', managedMcp, report);
+    return sandboxAuthDraft(auth, 'Test', 'Authenticated Sandbox read', [report]);
   }
 
   const envLine = (header(run, 'Environment') ?? '').trim();
   if (/configuration error/i.test(envLine)) {
-    return {
-      kind: 'config',
-      headline: 'Test blocked on Sandbox configuration',
-      summary: cleanUntrusted(envLine),
-      action: 'Set STRADDLE_ENVIRONMENT=sandbox and clear conflicting host overrides, then retry Test without starting over.',
-      recheckItems: ['STRADDLE_ENVIRONMENT=sandbox check', 'Test verification (straddle-test-evidence.md)'],
-    };
+    return shellConfigDraft(ctx,
+      'Test blocked on Sandbox configuration',
+      cleanUntrusted(envLine),
+      'Set STRADDLE_ENVIRONMENT=sandbox and clear conflicting STRADDLE_BASE_URL overrides',
+      ['STRADDLE_ENVIRONMENT=sandbox check', report],
+    );
   }
 
   const failedAppRows = runningAppRows(sanitized)
@@ -703,7 +684,8 @@ function diagnoseTestEvidence(step: SkillName | null, rawText: string | null | u
       scenario: cleanUntrusted(row.Scenario ?? ''),
       result: cleanUntrusted(row['Result (passed, failed, not run, not observed)'] ?? row.Result ?? ''),
     }))
-    .filter((s) => s.scenario && s.result && !PLACEHOLDER_CELL.test(s.scenario) && /^(?:failed|not observed|not run)/i.test(s.result));
+    .filter((s) => s.scenario && !PLACEHOLDER_CELL.test(s.scenario)
+      && /^(?:failed|not observed|not run)\b/i.test(s.result) && !OMITTED_SCENARIO.test(s.result));
 
   const firstApp = failedAppRows[0];
   const firstScenario = failedScenarios[0];
@@ -719,30 +701,30 @@ function diagnoseTestEvidence(step: SkillName | null, rawText: string | null | u
           : `Test stopped before completion (${cleanUntrusted(status.detail) || cleanUntrusted(status.word) || 'partial'}).`,
     action: firstApp
       ? `Fix the "${firstApp.flow}" running-app flow and retry Test without starting over.`
-      : 'Address the failed or unverified checks in straddle-test-evidence.md, then retry Test without starting over.',
+      : `Address the failed or unverified checks in ${file}, then retry Test without starting over.`,
     recheckItems: [
       ...failedAppRows.map((r) => `Running-app check: ${r.flow}`),
       ...failedScenarios.slice(0, 3).map((s) => `Sandbox scenario: ${s.scenario}`),
-      'Test verification (straddle-test-evidence.md)',
+      report,
     ],
   };
 }
 
-function diagnoseIntegrationReport(step: SkillName | null, rawText: string | null | undefined): StopDraft | null {
-  if (step !== 'straddle-integrate' || !rawText) return null;
+function diagnoseIntegrationReport(ctx: StopContext, rawText: string | null | undefined): StopDraft | null {
+  if (ctx.step !== 'straddle-integrate' || !rawText) return null;
   const sanitized = sanitize(rawText);
   const status = parseStatusHeader(sanitized);
   if (status.word === 'complete') return null;
 
+  const file = ctx.program === 'add' ? ADD_INTEGRATION_REPORT : 'straddle-integration-report.md';
+  const report = `Integrate (${file})`;
   if (/configuration error|STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL|live key/i.test(status.detail)) {
-    return {
-      kind: 'config',
-      headline: 'Integrate blocked on Sandbox configuration',
-      summary: cleanUntrusted(status.detail),
-      action: 'Fix your Sandbox environment configuration, then retry Integrate without starting over.',
-      canReconnectSandbox: /live key/i.test(status.detail),
-      recheckItems: ['Sandbox configuration check', 'Integrate (straddle-integration-report.md)'],
-    };
+    return shellConfigDraft(ctx,
+      'Integrate blocked on Sandbox configuration',
+      cleanUntrusted(status.detail),
+      `Fix the Sandbox configuration reported in ${file}`,
+      ['Sandbox configuration check', report],
+    );
   }
 
   const deferred = tableRows(section(sanitized, 'Not done or deferred'))
@@ -759,8 +741,8 @@ function diagnoseIntegrationReport(step: SkillName | null, rawText: string | nul
     summary: firstDeferred
       ? `Integrate left "${firstDeferred.planRow}" unfinished${firstDeferred.reason ? ` (${firstDeferred.reason})` : ''}.`
       : `Integrate stopped before completion (${cleanUntrusted(status.detail) || cleanUntrusted(status.word) || 'partial'}).`,
-    action: nextLines[0] ?? 'Finish the deferred rows in straddle-integration-report.md, then retry Integrate without starting over.',
-    recheckItems: [...deferred.slice(0, 4).map((r) => r.planRow), 'Integrate (straddle-integration-report.md)'],
+    action: nextLines[0] ?? `Finish the deferred rows in ${file}, then retry Integrate without starting over.`,
+    recheckItems: [...deferred.slice(0, 4).map((r) => r.planRow), report],
   };
 }
 
@@ -778,7 +760,7 @@ function diagnoseBlockedOrAborted(
   const abortMarker: ReportedMarker | null = anyAbort?.kind === 'marker' ? anyAbort.marker : null;
 
   if (abortMarker || receipt.state === 'blocked') {
-    const cleanReason = cleanUntrusted(abortMarker?.reason || receipt.stateReason || `${stepTitle} reported a blocker`);
+    const cleanReason = cleanUntrusted(receipt.stateReason || abortMarker?.reason || `${stepTitle} reported a blocker`);
     return {
       kind: 'step-blocked',
       headline: step ? `${stepTitle} blocked` : 'Run blocked',
@@ -840,6 +822,7 @@ function buildStopRecovery(ctx: StopContext, draft: StopDraft): StopRecovery {
   const step = draft.step !== undefined ? draft.step : ctx.step;
   const stepTitle = step ? skillRoute(step).title : 'Complete';
   const isAuthKind = draft.kind === 'sandbox-auth' || draft.kind === 'mcp-oauth' || draft.kind === 'agent-auth';
+  const continuation = ctx.planOnly ? 'retry Plan' : step ? `retry from ${stepTitle}` : 'continue';
   return {
     kind: draft.kind,
     step,
@@ -854,7 +837,7 @@ function buildStopRecovery(ctx: StopContext, draft: StopDraft): StopRecovery {
     keptAnswers: ctx.keptAnswers,
     recheckItems: dedupe(draft.recheckItems),
     permissionNote: draft.permissionNote ?? (draft.kind === 'complete' ? COMPLETE_PERMISSION_NOTE : RETRY_PERMISSION_NOTE),
-    plainContinueHint: cleanLine(draft.plainContinueHint ?? ctx.plainContinueHint),
+    plainContinueHint: cleanLine(draft.plainContinueHint ?? `Run \`${ctx.continueCommand}\` to ${continuation} without starting over.`),
   };
 }
 
@@ -864,6 +847,7 @@ export function diagnoseStop(opts: {
   events?: readonly ObservedEvent[];
   config?: StraddleConfiguration;
   sandbox?: SandboxSession;
+  readonly planIntegrationType?: Choices['integrationType'];
   environment?: 'sandbox' | 'production';
   managedMcp?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -877,21 +861,19 @@ export function diagnoseStop(opts: {
   const planOnly = sandbox?.kind === 'plan';
   const production = environment === 'production';
   const next = planOnly && receipt.state !== 'completed'
-    ? receipt.sessions.at(-1)?.skills[0] ?? 'straddle-plan'
+    ? 'straddle-plan'
     : nextStep(items);
   const step: SkillName | null = next
     ?? (receipt.state === 'completed' ? null : (receipt.sessions.at(-1)?.skills[0] ?? null));
   const stepTitle = step ? skillRoute(step).title : 'Complete';
-  const resumeCommand = wizardCmd('resume', { env });
   const ctx: StopContext = {
     step,
     stepTitle,
     keptAnswers: collectKeptAnswers(receipt, items, sandbox, environment),
     planOnly,
     production,
-    plainContinueHint: step
-      ? `Run \`${resumeCommand}\` to retry from ${stepTitle} without starting over.`
-      : `Run \`${resumeCommand}\` to continue without starting over.`,
+    program: receipt.program,
+    continueCommand: wizardCmd(planOnly ? 'plan' : 'resume', { env }),
   };
 
   if (receipt.state === 'completed' && next === null) {
@@ -913,13 +895,13 @@ export function diagnoseStop(opts: {
 
   const draft =
     diagnoseAgentAuth(receipt, events, stepTitle, env)
-    ?? (planOnly || production ? null : diagnoseSetupReport(opts.setupReportText, items, step, managedMcp))
-    ?? diagnosePlanApproval(items, step, opts.integrationReportText)
-    ?? (planOnly ? null : diagnoseStraddleConfig(config, receipt, step, stepTitle, environment))
-    ?? (planOnly || production ? null : diagnoseModelMismatch(sandbox, receipt, stepTitle))
-    ?? (planOnly ? null : diagnoseGoLiveReport(step, opts.goLiveReportText))
-    ?? (planOnly || production ? null : diagnoseTestEvidence(step, opts.testEvidenceText, managedMcp))
-    ?? (planOnly || production ? null : diagnoseIntegrationReport(step, opts.integrationReportText))
+    ?? (step === 'straddle-setup' ? null : diagnosePlanApproval(items, step, opts.integrationReportText))
+    ?? (planOnly ? null : diagnoseStraddleConfig(config, receipt, ctx, env))
+    ?? (planOnly || production ? null : diagnoseSetupReport(opts.setupReportText, items, ctx, managedMcp))
+    ?? (planOnly || production ? null : diagnoseModelMismatch(sandbox, receipt, stepTitle, opts.planIntegrationType))
+    ?? (planOnly ? null : diagnoseGoLiveReport(ctx, opts.goLiveReportText))
+    ?? (planOnly || production ? null : diagnoseTestEvidence(ctx, opts.testEvidenceText, managedMcp))
+    ?? (planOnly || production ? null : diagnoseIntegrationReport(ctx, opts.integrationReportText))
     ?? diagnoseBlockedOrAborted(receipt, items, events, ctx);
 
   return buildStopRecovery(ctx, draft);
@@ -952,12 +934,11 @@ export function formatStopRecoveryLines(
 
   if (recovery.kind !== 'complete') {
     if (surface === 'workspace') {
-      const workspaceHint = recovery.canReconnectSandbox && recovery.canRetryStep
-        ? 'In this workspace: reconnect Sandbox or retry this step without repeating your answers.'
-        : recovery.canRetryStep
-          ? 'In this workspace: retry this step without repeating your answers.'
-          : 'In this workspace: reopen the saved run to continue.';
-      lines.push(workspaceHint);
+      if (recovery.canRetryStep) {
+        lines.push(recovery.canReconnectSandbox
+          ? 'In this workspace: reconnect Sandbox or retry this step without repeating your answers.'
+          : 'In this workspace: retry this step without repeating your answers.');
+      }
       lines.push(`From your terminal: ${recovery.plainContinueHint}`);
     } else {
       lines.push(`Continue: ${recovery.plainContinueHint}`);
