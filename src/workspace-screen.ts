@@ -24,6 +24,7 @@ export interface Page {
   stack: string;
   lines: string[];
   blocks?: readonly BodyLine[];
+  readonly statusLines?: readonly string[];
   items: Item[];
   index: number;
   selected?: number;
@@ -144,6 +145,10 @@ export class Numbered implements Screen {
       : 'Environment: SANDBOX');
     if (page.summary && page.kind !== 'info' && (!short || page.kind === 'review')) {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
+    }
+    if (page.statusLines?.length) {
+      for (const status of page.statusLines) say(clean(status));
+      if ((page.blocks ?? page.lines).length) say('');
     }
     const columns = stdout.columns ?? 0;
     formatBody(page.blocks ?? page.lines, Math.min(columns > 0 ? columns : 80, 100)).forEach(say);

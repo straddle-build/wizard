@@ -6,7 +6,7 @@ import type { ObservedEvent } from '../src/events.ts';
 import { section, splitTableRow, tableRows } from '../src/markdown.ts';
 import { planDecisionLog } from '../src/plan-decisions.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, CONTRACT_FILES, PROGRAMS, SKILL_ARTIFACTS, skillEditGateFor, skillRecordFor, skillRequiresFor, skillRoute, type SkillName } from '../src/programs.ts';
-import { approvalHash, extractRecordedSandboxIds, isAdoptedBaseline, nextStep, planApprovalFromText, planApprovalStatus, progress, statusLine } from '../src/progress.ts';
+import { approvalHash, extractRecordedSandboxIds, formatProgramRunStatus, formatRunStatus, isAdoptedBaseline, nextStep, planApprovalFromText, planApprovalStatus, progress, statusLine } from '../src/progress.ts';
 import { ROOT, nextRepo, writeFiles } from './helpers.ts';
 
 const PLAN_BODY = '# Straddle integration plan\n\n## Status\n\n- Plan state: {state}\n- Approval: {approval}\n- Last reviewed: 2026-09-30\n\n## File changes\n\n| File | Change |\n| --- | --- |\n| src/straddle.ts | add client |\n';
@@ -130,8 +130,16 @@ test('the checklist ticks a step only when its file and the reported handoff agr
   // Setup's file is complete and it reported ready: ticked. Plan is approved on file but its handoff isn't reported yet.
   const events = [entered('straddle-setup', '01-begin'), handoff('straddle-setup', 'ready'), entered('straddle-plan', '01-decisions'), entered('straddle-plan', '02-sources')];
   assert.equal(statusLine(progress(repo, [], steps, events, true)), 'Setup ✓ · Plan ▶ 2/5 · Integrate · Test · Go Live');
-  // A reported handoff alone never ticks: Integrate says complete, but no report is on file.
   writeFiles(repo, { 'straddle-integration-plan.md': approvedPlan });
+  const status = formatProgramRunStatus({
+    items: progress(repo, [], steps, events, true),
+    currentAction: '',
+    waitingForUser: 'unknown',
+    waitingDetail: '',
+  });
+  assert.equal(status[0], 'Complete: Setup');
+  assert.equal(status[3], 'Steps: Setup ✓ · Plan ▶ 2/5 · Integrate ▶ 0/5 · Test · Go Live');
+  // A reported handoff alone never ticks: Integrate says complete, but no report is on file.
   const later = [...events, handoff('straddle-plan', 'draft'), entered('straddle-integrate', '01-begin'), handoff('straddle-integrate', 'complete')];
   assert.equal(statusLine(progress(repo, [], steps, later, true)), 'Setup ✓ · Plan ✓ · Integrate ▶ 1/5 · Test · Go Live');
   // A later abort outranks an earlier handoff.
@@ -556,4 +564,102 @@ test('add program tracks dedicated additive artifacts independently from existin
   );
   assert.equal(line.status, 0, line.stderr);
   assert.equal(line.stdout.trim(), 'Straddle: Plan ▶ 0/5 · Integrate · Test');
+});
+
+test('formatRunStatus formats boolean and unknown waiting states, empty completed lists, and redacts ANSI and secrets', () => {
+  assert.deepEqual(
+    formatRunStatus({ completed: [], current: '', waitingForUser: false, waitingDetail: '' }),
+    ['Complete: None yet', 'Now: Idle', 'Waiting on you: No'],
+  );
+  assert.deepEqual(
+    formatRunStatus({
+      completed: ['Sandbox key ready', 'Bundle verified'],
+      current: 'Confirming launch',
+      waitingForUser: true,
+      waitingDetail: 'choose Start or Stop',
+    }),
+    [
+      'Complete: Sandbox key ready, Bundle verified',
+      'Now: Confirming launch',
+      'Waiting on you: Yes — choose Start or Stop',
+    ],
+  );
+  assert.deepEqual(
+    formatRunStatus({
+      completed: ['Setup'],
+      current: 'Plan',
+      waitingForUser: 'unknown',
+      waitingDetail: 'Check Codex for prompts or approvals',
+    }),
+    [
+      'Complete: Setup',
+      'Now: Plan',
+      'Waiting on you: Check Codex for prompts or approvals',
+    ],
+  );
+  assert.deepEqual(
+    formatRunStatus({ completed: [], current: 'Plan', waitingForUser: 'unknown', waitingDetail: '' }),
+    ['Complete: None yet', 'Now: Plan', 'Waiting on you: Check your agent for prompts or approvals'],
+  );
+
+  const dirty = formatRunStatus({
+    completed: ['\x1b[31mSetup\x1b[0m', '   ', 'Key sk_test_1234567890abcdef'],
+    current: '\x1b]0;pwn\x07Plan\nwith Bearer superSecretToken99',
+    waitingForUser: false,
+    waitingDetail: 'check\tAPI_KEY=sk_test_abcdef1234567890',
+  });
+  assert.equal(dirty.some((line) => /\x1b|pwn|1234567890abcdef|superSecretToken99|abcdef1234567890/.test(line)), false, dirty.join('\n'));
+  assert.equal(dirty[0], 'Complete: Setup, Key [redacted]');
+  assert.match(dirty[1]!, /^Now: Plan with Bearer \[redacted\]$/);
+  assert.match(dirty[2]!, /^Waiting on you: No — check API_KEY=\[redacted\]$/);
+});
+
+test('formatProgramRunStatus anchors Now at start to skip deferred Setup, marks skipped Go Live, and appends Steps', () => {
+  const deferredRepo = nextRepo();
+  const deferredItems = progress(deferredRepo, [], steps, [], true);
+  assert.deepEqual(
+    formatProgramRunStatus({
+      items: deferredItems,
+      start: 'straddle-plan',
+      currentAction: '',
+      waitingForUser: 'unknown',
+      waitingDetail: 'Check Codex for prompts or approvals',
+    }),
+    [
+      'Complete: None yet',
+      'Now: Plan',
+      'Waiting on you: Check Codex for prompts or approvals',
+      'Steps: Setup · Plan ▶ 0/5 · Integrate · Test · Go Live',
+    ],
+  );
+
+  const { 'straddle-go-live-report.md': _goLive, ...testedFiles } = done;
+  const skippedRepo = nextRepo();
+  writeFiles(skippedRepo, testedFiles);
+  const skipEvent: ObservedEvent = { at: 't', kind: 'go-live-skipped', planHash: hash };
+  const skippedItems = progress(skippedRepo, [], steps, [skipEvent], false);
+  assert.deepEqual(
+    formatProgramRunStatus({
+      items: skippedItems,
+      currentAction: '',
+      waitingForUser: false,
+      waitingDetail: 'run complete',
+    }),
+    [
+      'Complete: Setup, Plan, Integrate, Test, Go Live (skipped)',
+      'Now: All steps complete',
+      'Waiting on you: No — run complete',
+      'Steps: Setup ✓ · Plan ✓ · Integrate ✓ · Test ✓ · Go Live skipped',
+    ],
+  );
+
+  assert.deepEqual(
+    formatProgramRunStatus({
+      items: [],
+      currentAction: '',
+      waitingForUser: false,
+      waitingDetail: '',
+    }),
+    ['Complete: None yet', 'Now: Idle', 'Waiting on you: No'],
+  );
 });

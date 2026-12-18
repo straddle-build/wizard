@@ -4,6 +4,7 @@ import {
   dashboardSelectionNote,
   openDashboardUrl,
 } from './dashboard.ts';
+import { formatRunStatus } from './progress.ts';
 import {
   cliStore, sandboxConflict, validSandboxKey, verifySandbox, workspaceAccess, workspaceTypeLabel,
   type SandboxSession,
@@ -72,16 +73,38 @@ async function verify(
 ): Promise<Connection | 'enter' | null> {
   const defer = pending.setup ? setup : pending.plan ? plan : null;
   const consent = await show({
-    kind: 'menu', title: 'Check Sandbox access?', lines: [
+    kind: 'menu',
+    title: 'Check Sandbox access?',
+    statusLines: formatRunStatus({
+      completed: ['Sandbox key ready'],
+      current: 'Confirming read-only Sandbox check',
+      waitingForUser: true,
+      waitingDetail: defer
+        ? 'Choose whether to verify access, skip verification, or change the key.'
+        : 'Choose whether to verify access, go back without checking, or change the key.',
+    }),
+    lines: [
       '••••••••  Sandbox key',
       'Wizard will read up to one account or customer from sandbox.straddle.com. It won’t save the key or any records.',
-    ], index: 1, items: [{ label: 'Verify access' }, { label: defer ? 'Skip verification' : 'Back without checking' }, { label: 'Change key' }],
+    ],
+    index: 1,
+    items: [{ label: 'Verify access' }, { label: defer ? 'Skip verification' : 'Back without checking' }, { label: 'Change key' }],
   });
   if (consent.kind !== 'choose' || consent.index === 2) return null;
   if (consent.index === 1) return defer;
   for (; ;) {
     const controller = new AbortController();
-    const waiting = show({ kind: 'busy', title: 'Checking Sandbox access…', lines: ['Read only · sandbox.straddle.com', 'Esc cancels the check and keeps your draft.'] });
+    const waiting = show({
+      kind: 'busy',
+      title: 'Checking Sandbox access…',
+      statusLines: formatRunStatus({
+        completed: ['Sandbox key ready'],
+        current: 'Checking Sandbox access at sandbox.straddle.com',
+        waitingForUser: false,
+        waitingDetail: 'read-only check in progress; Esc cancels and keeps your draft.',
+      }),
+      lines: ['Read only · sandbox.straddle.com', 'Esc cancels the check and keeps your draft.'],
+    });
     void waiting.then(() => controller.abort());
     const result = await verifySandbox(key, controller.signal);
     if (controller.signal.aborted) return null;
@@ -94,7 +117,17 @@ async function verify(
         ...(pending.plan ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
       ];
       const retry = await show({
-        kind: 'menu', title: 'Sandbox · Not verified', lines: [result.reason, 'Wizard didn’t save this key.'],
+        kind: 'menu',
+        title: 'Sandbox · Not verified',
+        statusLines: formatRunStatus({
+          completed: ['Sandbox key ready'],
+          current: 'Sandbox verification failed',
+          waitingForUser: true,
+          waitingDetail: defer
+            ? 'Choose whether to retry, change the key, open Dashboard API keys, or continue without a key.'
+            : 'Choose whether to retry, change the key, or open Dashboard API keys.',
+        }),
+        lines: [result.reason, 'Wizard didn’t save this key.'],
         items: retryItems,
       });
       if (retry.kind !== 'choose') return null;
@@ -108,10 +141,25 @@ async function verify(
     }
     const { access } = result;
     const use = await show({
-      kind: 'menu', title: `Sandbox verified · ${access}`, lines: [
+      kind: 'menu',
+      title: `Sandbox verified · ${access}`,
+      statusLines: formatRunStatus({
+        completed: ['Sandbox key ready', `Sandbox access verified (${access})`],
+        current: store.save ? 'Confirming whether to save the Sandbox key' : 'Sandbox access verified; choose how to continue',
+        waitingForUser: true,
+        waitingDetail: store.save
+          ? (defer
+            ? 'Choose whether to save this key for the Straddle CLI, continue without saving, or change the key.'
+            : 'Choose whether to save this key for the Straddle CLI, return without saving, or change the key.')
+          : (defer
+            ? 'Choose whether to continue without saving or change the key.'
+            : 'Choose whether to return without saving or change the key.'),
+      }),
+      lines: [
         ...(access === 'Embed' ? ['Embed supports SaaS and Marketplace.'] : []),
         store.reason ?? 'Save this Sandbox key for the Straddle CLI? Production credentials stay as they are.',
-      ], items: [{ label: defer ? 'Continue without saving' : 'Return without saving' }, ...(store.save ? [{ label: 'Save for Straddle CLI…' }] : []), { label: 'Change key' }],
+      ],
+      items: [{ label: defer ? 'Continue without saving' : 'Return without saving' }, ...(store.save ? [{ label: 'Save for Straddle CLI…' }] : []), { label: 'Change key' }],
     });
     if (use.kind !== 'choose') return null;
     if (use.index === 0) return pending.setup ? { session: { kind: 'setup', access } } : defer;

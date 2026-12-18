@@ -5,17 +5,17 @@ import { prepareBundle } from './journey.ts';
 import { Prompter, type Option } from './ui.ts';
 
 export type CheckMessage =
-  | { kind: 'confirm'; title: string; lines: string[]; options: string[] }
-  | { kind: 'checking'; title: string }
+  | { kind: 'confirm'; title: string; lines: string[]; options: string[]; readonly completed?: readonly string[] }
+  | { kind: 'checking'; title: string; readonly completed?: readonly string[] }
   | { kind: 'failed'; reason: string }
-  | { kind: 'ready'; bundle: Bundle; state?: ClientState; lines: string[] };
+  | { kind: 'ready'; bundle: Bundle; state?: ClientState; lines: string[]; readonly completed?: readonly string[] };
 
 class CheckPrompter extends Prompter {
   readonly lines: string[] = [];
   override say(line = '') { this.lines.push(line); }
   override async choose<T>(title: string, options: readonly Option<T>[]) {
     const answer = new Promise<number | null>((resolve) => parentPort!.once('message', resolve));
-    parentPort!.postMessage({ kind: 'confirm', lines: this.lines.splice(0), title, options: options.map((o) => o.label) } satisfies CheckMessage);
+    parentPort!.postMessage({ kind: 'confirm', lines: this.lines.splice(0), title, options: options.map((o) => o.label), completed: ['Plugin release checked'] } satisfies CheckMessage);
     const index = await answer;
     return index === null ? null : options[index]?.value ?? null;
   }
@@ -30,9 +30,11 @@ parentPort!.on('message', choice => {
 const { signal } = controller;
 const result = await prepareBundle(io, { env: process.env, override: bundlePath, signal }, Boolean(yes));
 if (result?.ok) {
-  if (client) parentPort!.postMessage({ kind: 'checking', title: `Checking ${label}…` } satisfies CheckMessage);
+  const completed = ['Bundle verified'];
+  if (client) parentPort!.postMessage({ kind: 'checking', title: `Checking ${label}…`, completed: [...completed] } satisfies CheckMessage);
   const state = client ? await inspectClient(client, process.env, result.bundle, process.platform, { signal }) : undefined;
-  parentPort!.postMessage({ kind: 'ready', bundle: result.bundle, state, lines: io.lines } satisfies CheckMessage);
+  if (client) completed.push(`${label} checked`);
+  parentPort!.postMessage({ kind: 'ready', bundle: result.bundle, state, lines: io.lines, completed } satisfies CheckMessage);
 } else if (result) {
   parentPort!.postMessage({ kind: 'failed', reason: result.reason } satisfies CheckMessage);
 }

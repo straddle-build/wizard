@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { runHome } from '../src/home.ts';
 import { agentPicker, IntegrationDraft, setupCatalog } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
+import { formatRunStatus } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import type { Action, Page, View } from '../src/workspace-screen.ts';
 
@@ -884,4 +885,51 @@ test('Home and non-Home headers show explicit SANDBOX and PRODUCTION text labels
     assert.doesNotMatch(page.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
     page.terminal.release();
   }
+});
+
+test('Terminal renders statusLines across busy, menu, review, info, handoff, and result at narrow width and NO_COLOR without altering connection pages', rich, async t => {
+  const statusLines = formatRunStatus({
+    completed: ['Bundle verified'],
+    current: 'Checking Claude Code',
+    waitingForUser: false,
+    waitingDetail: 'readiness check in progress',
+  });
+  const kinds: Array<Pick<View, 'kind' | 'items'>> = [
+    { kind: 'busy', items: [] },
+    { kind: 'menu', items: [{ label: 'Continue' }, { label: 'Cancel' }] },
+    { kind: 'review', items: [{ label: 'Start' }, { label: 'Edit' }] },
+    { kind: 'info', items: [] },
+    { kind: 'handoff', items: [{ label: 'Print handoff and exit' }, { label: 'Stop' }] },
+    { kind: 'result', items: [{ label: 'Exit to terminal' }] },
+  ];
+  for (const spec of kinds) {
+    const view = await terminal(t, {
+      ...spec,
+      title: `Status check (${spec.kind})`,
+      statusLines: [...statusLines, 'Steps: Setup ✓ · Plan ▶ 1/5'],
+      lines: ['Details below.'],
+    });
+    for (const [cols, rows] of [[40, 12], [80, 24]] as const) {
+      view.resize(cols, rows);
+      const out = view.screen();
+      assert.match(out, /Complete: Bundle verified/, `${spec.kind} @ ${cols}x${rows}`);
+      assert.match(out, /Now: Checking Claude Code/, `${spec.kind} @ ${cols}x${rows}`);
+      assert.match(out, /Waiting on you: No —/, `${spec.kind} @ ${cols}x${rows}`);
+      assert.match(out, /Steps: Setup ✓ · Plan ▶ 1\/5/, `${spec.kind} @ ${cols}x${rows}`);
+    }
+    assert.doesNotMatch(view.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+    view.terminal.release();
+  }
+
+  const connection = await terminal(t, {
+    kind: 'menu',
+    title: 'Connect to Sandbox',
+    keyIndex: 0,
+    statusLines: ['Complete: Should not render on connection'],
+    lines: ['Enter a Sandbox key.'],
+    items: [{ label: 'Enter a Sandbox key', hint: 'Read only check.' }, { label: 'Plan without credentials' }],
+  });
+  connection.resize(80, 24);
+  assert.doesNotMatch(connection.screen(), /Should not render on connection/);
+  connection.terminal.release();
 });

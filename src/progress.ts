@@ -6,6 +6,7 @@ import { posix } from 'node:path';
 import { resolveAddCapability, type AddCapability } from './add.ts';
 import { readRepoFile } from './discovery.ts';
 import { stepEntries, type ObservedEvent, type ReportedMarker } from './events.ts';
+import { redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
 import { planDecisionLog } from './plan-decisions.ts';
 import { ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, INTEGRATION_PLAN, MIGRATION_PLAN, isKnownSkill, skillRecordFor, skillReportFor, skillRoute, type ProgramName, type SkillName } from './programs.ts';
@@ -202,6 +203,58 @@ export function statusLine(items: readonly StepProgress[], start?: SkillName): s
   const from = Math.max(0, items.findIndex((p) => p.skill === start));
   const current = items.findIndex((p, i) => i >= from && !p.finished);
   return items.map((p, i) => `${skillRoute(p.skill).title}${p.done ? ' ✓' : p.skipped ? ' skipped' : i === current || p.entered ? ` ▶ ${p.total ? `${p.entered}/${p.total}` : p.entered}` : ''}`).join(' · ');
+}
+
+export interface RunStatusInput {
+  readonly completed: readonly string[];
+  readonly current: string;
+  readonly waitingForUser: boolean | 'unknown';
+  readonly waitingDetail: string;
+}
+
+function cleanStatusText(raw: string): string {
+  return redact(sanitize(raw), { prose: true }).replace(/\s+/g, ' ').trim();
+}
+
+export function formatRunStatus(input: RunStatusInput): string[] {
+  const completed = input.completed.map(cleanStatusText).filter(Boolean);
+  const current = cleanStatusText(input.current);
+  const detail = cleanStatusText(input.waitingDetail);
+  const waiting = input.waitingForUser === 'unknown'
+    ? detail || 'Check your agent for prompts or approvals'
+    : `${input.waitingForUser ? 'Yes' : 'No'}${detail ? ` — ${detail}` : ''}`;
+  return [
+    `Complete: ${completed.length ? completed.join(', ') : 'None yet'}`,
+    `Now: ${current || 'Idle'}`,
+    `Waiting on you: ${waiting}`,
+  ];
+}
+
+export function formatProgramRunStatus(opts: {
+  items: readonly StepProgress[];
+  start?: SkillName;
+  currentAction: string;
+  waitingForUser: RunStatusInput['waitingForUser'];
+  waitingDetail: string;
+}): string[] {
+  const completed = opts.items
+    .filter((p) => p.done || p.skipped)
+    .map((p) => `${skillRoute(p.skill).title}${p.skipped ? ' (skipped)' : ''}`);
+  const startIndex = opts.start ? Math.max(0, opts.items.findIndex((p) => p.skill === opts.start)) : 0;
+  const active = opts.items.find((p, i) => i >= startIndex && !p.finished);
+  const allFinished = opts.items.length > 0 && opts.items.every((p) => p.finished);
+  const current = cleanStatusText(opts.currentAction)
+    || (active ? skillRoute(active.skill).title : allFinished ? 'All steps complete' : 'Idle');
+  const lines = formatRunStatus({
+    completed,
+    current,
+    waitingForUser: opts.waitingForUser,
+    waitingDetail: opts.waitingDetail,
+  });
+  if (opts.items.length > 0) {
+    lines.push(`Steps: ${statusLine(opts.items, opts.start)}`);
+  }
+  return lines;
 }
 
 // Where the skills record the Sandbox resources the agent created: the file, its section, and the column naming each
