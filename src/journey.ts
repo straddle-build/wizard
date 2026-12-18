@@ -3973,7 +3973,7 @@ function resumeStart(items: readonly StepProgress[], computedStart: SkillName | 
   return nextIndex >= 0 && nextIndex < reviseIndex ? computedStart : reviseFrom;
 }
 
-async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle, reviseFrom?: SkillName): Promise<number> {
+async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, providers: readonly string[], inspect: ClientInspector, bundle: Bundle, reviseFrom?: SkillName, startOverride?: SkillName): Promise<number> {
   active.receipt = receipt;
   active.settled = null;
   const ready = await ensureReady(io, receipt, opts, inspect, bundle);
@@ -3984,8 +3984,9 @@ async function runProgram(io: Prompter, receipt: Receipt, opts: JourneyOptions, 
   saveReceipt(receipt);
   const steps = stepCounts(ready.bundle, programSkills(receipt.program, providers));
   const now = currentProgress(receipt, steps);
-  // A single-skill program always runs its skill; the integration program starts at its first unfinished step.
-  const computedStart = steps.length === 1 ? steps[0]!.skill : nextStep(now.items);
+  // A single-skill program always runs its skill; the integration program starts at its first unfinished step unless overridden.
+  const overrideStart = startOverride && steps.some((s) => s.skill === startOverride) ? startOverride : null;
+  const computedStart = overrideStart ?? (steps.length === 1 ? steps[0]!.skill : nextStep(now.items));
   const revise = reviseFrom && steps.some((s) => s.skill === reviseFrom) ? reviseFrom : null;
   const start = resumeStart(now.items, computedStart, revise);
   if (!start) {
@@ -4340,6 +4341,7 @@ export interface RetryStepOptions {
 export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOptions = {}): Promise<number> {
   active.settled = null;
   const { io, repo } = opts;
+  const priorSandbox = opts.sandbox ?? opts.workspace?.sandbox;
   opts.workspace?.project(repo);
   const loaded = loadReceipt(repo);
   if (loaded.kind === 'invalid') {
@@ -4377,7 +4379,10 @@ export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOption
   if (!targetStep) {
     return printReport(io, receipt, now, null, opts.env, { leadRecovery: false });
   }
-  const pendingSkills = now.items.filter((item) => !item.finished).map((item) => item.skill);
+  const targetIndex = now.items.findIndex((item) => item.skill === targetStep);
+  const pendingSkills = (targetIndex >= 0 ? now.items.slice(targetIndex) : now.items)
+    .filter((item) => !item.finished || item.skill === targetStep)
+    .map((item) => item.skill);
   const skillsToRun = pendingSkills.length ? pendingSkills : [targetStep];
   const gated = await gateProduction(opts, skillsToRun, `Retry (${stepTitles(skillsToRun)})`);
   if (typeof gated === 'number') return gated;
@@ -4412,6 +4417,7 @@ export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOption
         const workspace = store.workspace;
         const access = workspace ? workspaceAccess(workspace) : undefined;
         opts = { ...opts, env: sandboxEnv(opts.env), sandbox: { kind: 'saved', ...(workspace ? { workspace, access } : {}) } };
+        if (opts.workspace) opts.workspace.sandbox = opts.sandbox;
       }
     }
     const newAccess = opts.sandbox?.access ?? (opts.sandbox?.workspace ? workspaceAccess(opts.sandbox.workspace) : undefined);
@@ -4438,8 +4444,9 @@ export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOption
       receipt.context.choices = { ...receipt.context.choices, integrationType: updated };
       modelUpdated = true;
     }
-  } else if (!opts.sandbox && opts.workspace?.sandbox) {
-    opts = { ...opts, sandbox: opts.workspace.sandbox };
+  } else if (priorSandbox?.kind === 'plan') {
+    opts = { ...opts, sandbox: priorSandbox };
+    if (opts.workspace) opts.workspace.sandbox = priorSandbox;
   } else if (!opts.sandbox && journeyEnvironment(opts) === 'sandbox') {
     const store = !sandboxConflict(opts.env) && !opts.env.STRADDLE_API_KEY?.trim()
       ? cliStore(repo, opts.env, process.platform, 'sandbox')
@@ -4448,7 +4455,12 @@ export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOption
       const workspace = store.workspace;
       const access = workspace ? workspaceAccess(workspace) : undefined;
       opts = { ...opts, env: sandboxEnv(opts.env), sandbox: { kind: 'saved', ...(workspace ? { workspace, access } : {}) } };
+    } else if (priorSandbox) {
+      opts = { ...opts, sandbox: priorSandbox };
     }
+    if (opts.workspace && opts.sandbox) opts.workspace.sandbox = opts.sandbox;
+  } else if (opts.workspace && opts.sandbox) {
+    opts.workspace.sandbox = opts.sandbox;
   }
 
   const afterDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
@@ -4475,7 +4487,8 @@ export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOption
   }
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
-  return runProgram(io, receipt, { ...opts, retry: true }, providers, inspect, bundle, reviseTarget?.skill ?? undefined);
+  const startOverride = retryOpts.step ?? (nextStep(now.items) ? undefined : targetStep);
+  return runProgram(io, receipt, { ...opts, retry: true }, providers, inspect, bundle, reviseTarget?.skill ?? undefined, startOverride);
 }
 
 export async function resume(opts: JourneyOptions, confirm = true): Promise<number> {

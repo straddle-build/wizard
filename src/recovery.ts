@@ -44,7 +44,7 @@ export interface StopRecovery {
   readonly plainContinueHint: string;
 }
 
-const RETRY_PERMISSION_NOTE = 'Retrying re-runs only this step. It never approves a plan, edits project files, or authorizes any Sandbox write.';
+const RETRY_PERMISSION_NOTE = 'Retrying resumes from this step without repeating the interview. It never approves a plan, edits project files, or authorizes any Sandbox write.';
 const COMPLETE_PERMISSION_NOTE = 'No further writes or approvals are needed. Review the changed files and checklist before you merge.';
 
 const NON_BLOCKING_RESULT = /^(?:pass(?:ed)?|ok|ready|search passed|not run\b|warning\b|warn\b|skipped\b|declined\b|optional\b|not required\b|n\/a\b|not applicable\b)/i;

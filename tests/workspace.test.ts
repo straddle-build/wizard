@@ -1508,3 +1508,123 @@ test('retryStep after Sandbox reconnect with mismatched Direct vs Marketplace ac
   assert.equal(reloaded.receipt.context.notificationSource, 'developer');
   assert.match(handoffPrompt, /Retrying is not permission to write/);
 });
+
+test('retryStep preserves workspace Plan without credentials across workspace.project reset without upgrading to a saved CLI login or leaking Integrate', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-retry-plan-only-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  assert.equal(cliStore(repo, env).save?.('sk_sandbox_saved_should_not_override'), true);
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'aborted';
+  saved.stateReason = 'Plan stopped early.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.choices = {
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+  };
+  saveReceipt(saved);
+
+  let handoffPrompt = '';
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  workspace.project(repo);
+  workspace.sandbox = { kind: 'plan' };
+
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: false });
+
+  assert.equal(code, 0);
+  assert.deepEqual(workspace.sandbox, { kind: 'plan' });
+  assert.match(handoffPrompt, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+  assert.match(handoffPrompt, /The developer chose Plan without credentials\. Save the plan without making any Straddle API requests\. Stop after Plan\./);
+  assert.match(handoffPrompt, /Retrying is not permission to write/);
+  assert.doesNotMatch(handoffPrompt, /straddle-integrate|straddle-setup/);
+});
+
+test('retryStep forwards an explicit later targetStep to runProgram and carries RETRIED even when Setup is unfinished', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-retry-later-step-home');
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: '/usr/bin:/bin',
+    STRADDLE_API_KEY: 'sk_test_later_step_retry',
+    STRADDLE_ENVIRONMENT: 'sandbox',
+  };
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | charges | developer | checkout |',
+    '| 2 | Integration type | direct | developer | own business |',
+    '| 3 | SDK | TypeScript | developer | repo language |',
+    '| 4 | Notification path | webhook endpoint | developer | default |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-18, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFileSync(join(repo, INTEGRATION_PLAN), approvedPlan);
+
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  saved.stateReason = 'Test blocked.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.choices = {
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+  };
+  saveReceipt(saved);
+
+  let handoffPrompt = '';
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  workspace.project(repo);
+
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: false, step: 'straddle-test' });
+
+  assert.equal(code, 0);
+  assert.match(handoffPrompt, /Straddle Wizard program: straddle-test → straddle-go-live\. Start at straddle-test\./);
+  assert.match(handoffPrompt, /Retrying is not permission to write/);
+  assert.doesNotMatch(handoffPrompt, /Start at straddle-setup\./);
+});
