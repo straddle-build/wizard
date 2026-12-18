@@ -599,6 +599,16 @@ The end-of-session report shows step evidence and the verification checklist. Wh
 
 `NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
 
+### Recover from a stopped step
+
+When a run stops blocked or aborted, Wizard leads with the action that unblocks the current step instead of burying it beneath the full report:
+
+- **Primary unblock action first:** For a failed or expired required Sandbox connection, Wizard explains what to sign in to and why (distinguishing an expired token from an account permission error) and puts **Reconnect Sandbox and retry** first. Wizard never prompts you to sign in for an optional or declined connection, such as optional API MCP or Docs MCP.
+- **Step-level retry without repeating the interview:** Choose **Retry** (or **Reconnect Sandbox and retry**) to run the stopped step directly without repeating project review, upfront questions, or agent selection. Wizard keeps all valid saved answers and lists the checks that run again.
+- **Minimal conflict updates:** If a reconnected Sandbox key conflicts with your saved business model (for example, switching from Embed to Direct while Marketplace is saved), Wizard asks only to update Business model and keeps every other saved answer. If that update conflicts with an approved plan, Wizard routes back to revise the plan first.
+- **No implicit write permission:** Retrying is never permission to write. Earlier conversational approvals do not carry over, every Sandbox write requires a fresh preview and explicit yes, and a plan approval counts only when recorded in the plan file with a matching hash.
+- **Detailed report on demand and piped headers:** Choose **View full report** whenever you want the complete step report and evidence without leaving the recovery menu. Non-interactive and piped runs print `Action to unblock` and `Checks to re-run` at the top of the plain-text report, honoring Production and Plan-only modes so they never suggest signing in to Sandbox.
+
 ### Finish after testing
 
 When Test is complete for the approved plan and Go Live is the only unfinished step, Wizard offers **Finish here (skip Go Live)** if Go Live has not reported for that plan. Status then shows `Go Live skipped`. Editing the plan or replacing its test evidence makes Go Live pending again. Run `straddle-wizard go-live` to perform the readiness review separately.
