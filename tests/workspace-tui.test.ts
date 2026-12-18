@@ -584,9 +584,10 @@ test('View full report lays out Markdown tables at panel width across wide and n
   process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
   const ui = new Terminal(input, output);
   let app: ReturnType<typeof ui.show> | undefined;
+  let currentPage: Page | undefined;
   const workspace = new Workspace({
     release: () => ui.release(),
-    show(page, send) { app = ui.show(page, send); },
+    show(page, send) { currentPage = page; app = ui.show(page, send); },
   });
   t.after(() => {
     workspace.release();
@@ -617,7 +618,10 @@ test('View full report lays out Markdown tables at panel width across wide and n
   };
   const done = workspace.result(1);
   await waitFor(/View full report/);
-  app!.press('down');
+  const viewIndex = currentPage!.items.findIndex((item) => item.label === 'View full report');
+  assert.ok(viewIndex > 0, 'blocked result screen should place unblocking action before View full report');
+  assert.match(currentPage!.items[0]!.label, /retry Setup/i);
+  for (let i = 0; i < viewIndex; i++) app!.press('down');
   app!.press('enter');
   await waitFor(/Run report/);
   const borderWidths: number[] = [];
@@ -661,6 +665,9 @@ test('View full report lays out Markdown tables at panel width across wide and n
   assert.doesNotMatch(bytes, /unsafe|\x1b\]0;/);
   app!.press('escape');
   await waitFor(/Exit to terminal/);
+  const exitIndex = currentPage!.items.findIndex((item) => item.label === 'Exit to terminal');
+  assert.ok(exitIndex > 0);
+  for (let i = 0; i < exitIndex; i++) app!.press('down');
   app!.press('enter');
   await done;
 });

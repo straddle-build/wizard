@@ -2,23 +2,26 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
+import { discover } from '../src/discovery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
-import { Workspace } from '../src/preview.ts';
+import { retryStep, start } from '../src/journey.ts';
+import { Workspace, preview } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
-import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { approvalHash } from '../src/progress.ts';
+import { loadReceipt, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { cells } from '../src/tui.ts';
 import { Prompter } from '../src/ui.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
 import { Numbered, type Action, type Page, type View } from '../src/workspace-screen.ts';
-import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
+import { SKILLS_SOURCE, fakeClaude, nextRepo, tempDir } from './helpers.ts';
 
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
@@ -956,4 +959,552 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
   typeLine('2');
   const connection = await pending;
   assert.deepEqual(connection, { session: { kind: 'setup' } });
+});
+
+test('Workspace onboarding overview, non-committing Privacy and Configuration details detours, supplier-payouts revision scope, and check statusLines', async () => {
+  const scripted = (handlers: Array<(page: Page) => Action>) => {
+    let cursor = 0;
+    const pages: Page[] = [];
+    const workspace = new Workspace({
+      show(page, send) {
+        pages.push(structuredClone(page));
+        if (page.kind === 'busy') return;
+        const handler = handlers[cursor++];
+        assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
+        queueMicrotask(() => send(handler(page)));
+      },
+      release() { },
+    });
+    return { workspace, pages };
+  };
+  const skipSandbox = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
+  const env: NodeJS.ProcessEnv = { HOME: tempDir('ws-me2268-rev-home'), PATH: '/usr/bin:/bin' };
+
+  // 1. Workspace.review uses onboardingOverview and showPrivacy returns without changing state.
+  const reviewRepo = nextRepo();
+  const facts = discover(reviewRepo, []);
+  const reviewContext = newReceipt({ repo: reviewRepo, program: 'integration', pid: process.pid }).context;
+  reviewContext.language = { value: 'TypeScript', source: 'detected' };
+  reviewContext.framework = { value: 'Next.js', source: 'detected' };
+  const reviewRun = scripted([
+    (page) => {
+      assert.equal(page.title, 'Review your project');
+      const body = page.lines.join('\n');
+      assert.match(body, /What happens next:/);
+      assert.match(body, /Permissions:/);
+      assert.match(body, /Press 1–6 to change any answer/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      assert.equal(page.detour, true);
+      assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
+      return { kind: 'back' };
+    },
+  ]);
+  reviewRun.workspace.project(reviewRepo);
+  reviewRun.workspace.review(facts, reviewContext, 'none to migrate from', 'integration');
+  assert.equal(await reviewRun.workspace.choose('Ready?', [{ label: 'Continue', value: 'continue' }]), 'continue');
+  await reviewRun.workspace.showPrivacy(facts);
+
+  // 2. Normal unrevised fresh run shows zero Revised scope noise and marks Recommended beside matching SDK.
+  const cleanRepo = nextRepo();
+  const cleanContext = newReceipt({ repo: cleanRepo, program: 'integration', pid: process.pid }).context;
+  cleanContext.language = { value: 'TypeScript', source: 'detected' };
+  const cleanRun = scripted([
+    skipSandbox,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      return { kind: 'choose', index: page.items.findIndex((i) => i.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.doesNotMatch(page.lines.join('\n'), /Revised scope:|Changed:/);
+      return { kind: 'jump', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 2);
+      const tsItem = page.items.find((i) => i.label === 'TypeScript');
+      assert.equal(tsItem?.tag, 'Recommended');
+      assert.match(tsItem?.hint ?? '', /Matches your TypeScript project/);
+      return { kind: 'back' };
+    },
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 2 }; },
+  ]);
+  cleanRun.workspace.project(cleanRepo);
+  assert.equal(await cleanRun.workspace.configure(cleanContext, {
+    repo: cleanRepo, env, io: cleanRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {}), null);
+
+  // 3. Revising charges -> charges and payouts after explicit SDK keeps valid answers, shows revised scope,
+  //    supports Privacy and Configuration details detours without committing, and renders check statusLines.
+  const rustRepo = nextRepo();
+  const rustContext = newReceipt({ repo: rustRepo, program: 'integration', pid: process.pid }).context;
+  rustContext.language = { value: 'Rust', source: 'detected' };
+  const revRun = scripted([
+    skipSandbox,
+    (page) => {
+      assert.equal(page.field, 0);
+      assert.equal(page.privacy, true);
+      return { kind: 'privacy' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      assert.equal(page.detour, true);
+      return { kind: 'back' };
+    },
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 2); return { kind: 'choose', index: 4 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      return { kind: 'jump', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.field, 0);
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.field, 4);
+      assert.match(page.lines.join('\n'), /Changed: Products: Charges → Charges and payouts/);
+      return { kind: 'choose', index: page.items.findIndex((i) => i.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.privacy, true);
+      const body = page.lines.join('\n');
+      assert.match(body, /Revised scope:/);
+      assert.match(body, /Changed: Products: Charges → Charges and payouts/);
+      assert.match(body, /Kept:.*Business model: Direct.*SDK: Go/);
+      assert.match(body, /charge\.event\.v1 and payout\.event\.v1/);
+      assert.match(body, /Direct pays from your own Straddle account/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      const body = page.lines.join('\n');
+      assert.doesNotMatch(body, /Skill bundle:|Straddle plugin:|API MCP:/);
+      assert.equal(page.items[2]?.label, 'Configuration details');
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Configuration details');
+      assert.equal(page.detour, true);
+      assert.match(page.lines.join('\n'), /Skill bundle:/);
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'privacy' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'choose', index: 0 };
+    },
+  ]);
+  revRun.workspace.project(rustRepo);
+  const result = await revRun.workspace.configure(rustContext, {
+    repo: rustRepo, env, io: revRun.workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {});
+  assert.ok(result);
+  assert.deepEqual(result.choices, {
+    products: 'charges and payouts',
+    integrationType: 'direct',
+    sdk: 'Go',
+    notificationPath: 'webhook endpoint',
+  });
+  assert.equal(result.choicesEdited, true);
+  const busyCheckPages = revRun.pages.filter((page) => page.kind === 'busy');
+  assert.ok(busyCheckPages.length > 0, 'expected busy check page');
+  for (const busy of busyCheckPages) {
+    const status = (busy.statusLines ?? []).join('\n');
+    assert.match(status, /^Complete:/m);
+    assert.match(status, /^Now:/m);
+    assert.match(status, /^Waiting on you: No/m);
+  }
+});
+
+test('Workspace.configure routes approved-plan product edits back to Plan', async () => {
+  const repo = nextRepo();
+  const home = tempDir('ws-plan-prod-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  assert.equal(cliStore(repo, env).save?.('sk_sandbox_test'), true);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | payouts | developer | disbursements |',
+    '| 2 | Integration type | direct | developer | own account |',
+    '| 3 | SDK | Go | developer | backend service |',
+    '| 4 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-18, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFileSync(join(repo, INTEGRATION_PLAN), approvedPlan);
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.choices = { products: 'payouts', integrationType: 'direct', sdk: 'Go', notificationPath: 'webhook endpoint' };
+  saved.context.notificationSource = 'default';
+  let reviewLines = '';
+  const handlers: Array<(page: Page) => Action> = [
+    (page) => ({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Use saved Straddle CLI login') }),
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'jump', index: 0 }; },
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 2 }; },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      reviewLines = page.lines.join('\n');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ];
+  let cursor = 0;
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => send(handlers[cursor++]!(page)));
+    },
+    release() { },
+  });
+  workspace.project(repo);
+  const configured = await workspace.configure(saved.context, {
+    repo, env, io: workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, saved);
+  assert.ok(configured);
+  assert.equal(configured.choicesEdited, true);
+  assert.match(reviewLines, /Choices now differ from the approved plan\. Wizard will resume at Plan to revise it\./);
+  assert.match(reviewLines, /Start with straddle-plan\./);
+});
+
+test('Workspace.launch exposes statusLines, Configuration details, Privacy, and Change an answer before starting', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  claude.sessions({});
+  const home = tempDir('ws-launch-edit-home');
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    FAKE_CLAUDE_STATE: claude.state,
+    STRADDLE_API_KEY: 'sk_test_launch_edit',
+    STRADDLE_ENVIRONMENT: 'sandbox',
+  };
+  let sawDetails = false;
+  let sawPrivacy = false;
+  let editedOnce = false;
+  let launchStatusLines: readonly string[] = [];
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.title === 'Review your project') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Set up Sandbox first' || page.title === 'Connect to Sandbox') {
+          const idx = page.items.findIndex((i) => i.label === 'Run Setup without a key');
+          send({ kind: 'choose', index: idx >= 0 ? idx : page.items.length - 1 });
+        } else if (page.kind === 'edit' && page.field === 0) {
+          send({ kind: 'choose', index: editedOnce ? 2 : 0 });
+        } else if (page.kind === 'edit' && page.field === 1) {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.kind === 'edit' && page.field === 4) {
+          send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Claude Code') });
+        } else if (page.kind === 'edit' && page.field === 5) {
+          send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Launch agent') });
+        } else if (page.kind === 'review') {
+          if (editedOnce && !page.lines.join('\n').includes('Charges and payouts')) {
+            send({ kind: 'jump', index: 0 });
+          } else {
+            send({ kind: 'choose', index: 0 });
+          }
+        } else if (page.title.startsWith('Continue with')) {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title.startsWith('Start ') && page.title.endsWith(' here?')) {
+          launchStatusLines = page.statusLines ?? [];
+          assert.doesNotMatch(page.lines.join('\n'), /Skill bundle:|Straddle plugin:|API MCP:|Session settings:/);
+          if (!sawDetails) {
+            sawDetails = true;
+            send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Configuration details') });
+          } else if (!sawPrivacy) {
+            sawPrivacy = true;
+            send({ kind: 'privacy' });
+          } else if (!editedOnce) {
+            editedOnce = true;
+            send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Change an answer') });
+          } else {
+            send({ kind: 'choose', index: 1 });
+          }
+        } else if (page.kind === 'info' && page.title === 'Configuration details') {
+          assert.match(page.lines.join('\n'), /Skill bundle:/);
+          send({ kind: 'back' });
+        } else if (page.kind === 'info' && page.title === 'Privacy and data') {
+          assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
+          send({ kind: 'back' });
+        } else {
+          assert.notEqual(page.title, 'Readiness check failed', page.lines.join('\n'));
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  const code = await start('integration', {
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(code, 0);
+  assert.equal(sawDetails, true);
+  assert.equal(sawPrivacy, true);
+  assert.equal(editedOnce, true);
+  assert.match(launchStatusLines.join('\n'), /^Complete:/m);
+  assert.match(launchStatusLines.join('\n'), /^Now:/m);
+  assert.match(launchStatusLines.join('\n'), /^Waiting on you: Yes/m);
+  const saved = loadReceipt(repo);
+  assert.equal(saved.kind, 'found');
+  assert.equal(saved.receipt.context.choices?.products, 'charges and payouts');
+});
+
+test('Workspace stop recovery leads with Sandbox sign-in on 401 expiry, reconnects and retries Setup without repeating interview, and never offers sign-in for optional MCP', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }, { status: 200 }));
+  const repo = nextRepo();
+  const home = tempDir('ws-stop-401-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  const expiredSetup = [
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '## Checks',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Authenticated request (CLI) | Failed: HTTP 401 Unauthorized (token expired) | straddle accounts list returned 401 |',
+    '| API MCP (straddle-api) | Declined (optional) | Developer declined optional MCP |',
+    '',
+  ].join('\n');
+  let reviewVisits = 0;
+  let configureVisits = 0;
+  let handoffCount = 0;
+  let secondHandoffPrompt = '';
+  let sawResultLead = '';
+  let sawReportDetour = false;
+  let firstResultItems: string[] = [];
+
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      queueMicrotask(() => {
+        if (page.title === 'Review your project') {
+          reviewVisits++;
+          send({ kind: 'choose', index: 0 });
+        } else if (page.kind === 'handoff') {
+          handoffCount++;
+          if (handoffCount === 1) {
+            writeFileSync(join(repo, 'straddle-setup.md'), expiredSetup);
+            send({ kind: 'choose', index: 1 });
+          } else {
+            secondHandoffPrompt = page.lines.join('\n');
+            writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup report\n\nStatus: complete\nEnvironment: sandbox\n');
+            send({ kind: 'choose', index: 2 });
+          }
+        } else if (page.kind === 'result') {
+          if (handoffCount === 1) {
+            firstResultItems = page.items.map((i) => i.label);
+            sawResultLead = [...(page.statusLines ?? []), ...page.lines].join('\n');
+            if (!sawReportDetour) {
+              sawReportDetour = true;
+              send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'View full report') });
+            } else {
+              send({ kind: 'choose', index: 0 });
+            }
+          } else {
+            send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Exit to terminal') });
+          }
+        } else if (page.kind === 'info' && page.title === 'Run report') {
+          send({ kind: 'back' });
+        } else if (page.keyIndex !== undefined) {
+          send({ kind: 'input', value: 'sk_sandbox_reconnected_123' });
+        } else if (page.title === 'Check Sandbox access?') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title.startsWith('Sandbox verified')) {
+          send({ kind: 'choose', index: 0 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  t.mock.method(workspace, 'configure', async () => {
+    configureVisits++;
+    workspace.sandbox = { kind: 'setup' };
+    return {
+      client: 'existing' as const,
+      mode: 'manual' as const,
+      env,
+      choices: { products: 'charges and payouts' as const, integrationType: 'SaaS' as const, sdk: 'Python' as const, notificationPath: 'FIFO endpoint' as const },
+      notificationSource: 'developer' as const,
+      sdkSource: 'developer' as const,
+      deliveryEdited: false,
+      choicesEdited: false,
+      bundle: undefined,
+    };
+  });
+  const code = await preview({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, workspace);
+  assert.equal(code, 0);
+  assert.equal(reviewVisits, 1, 'retry must not repeat project review');
+  assert.equal(configureVisits, 1, 'retry must not repeat choice interview or agent picker');
+  assert.equal(handoffCount, 2);
+  assert.equal(sawReportDetour, true);
+  assert.equal(firstResultItems[0], 'Sign in to Sandbox and retry Setup');
+  assert.equal(firstResultItems[1], 'Retry Setup');
+  assert.equal(firstResultItems[2], 'Edit saved answers');
+  assert.match(sawResultLead, /Complete:/);
+  assert.match(sawResultLead, /Sign in to: Straddle Sandbox/);
+  assert.match(sawResultLead, /expired/i);
+  assert.match(sawResultLead, /Will re-check:/);
+  assert.match(sawResultLead, /never approves a plan/i);
+  assert.match(secondHandoffPrompt, /Retrying is not permission to write/);
+  assert.match(secondHandoffPrompt, /products charges and payouts/);
+  assert.match(secondHandoffPrompt, /SDK Python/);
+  assert.match(secondHandoffPrompt, /Wizard shows routine step progress in the terminal/);
+
+  // Non-auth blocker with optional/declined API MCP never offers Sandbox sign-in.
+  const nonAuthRepo = nextRepo();
+  const nonAuthReceipt = newReceipt({ repo: nonAuthRepo, program: 'integration', pid: process.pid });
+  nonAuthReceipt.state = 'blocked';
+  nonAuthReceipt.stateReason = 'Setup blocked.';
+  nonAuthReceipt.client = null;
+  nonAuthReceipt.mode = 'manual';
+  nonAuthReceipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  saveReceipt(nonAuthReceipt);
+  writeFileSync(join(nonAuthRepo, 'straddle-setup.md'), [
+    '# Straddle setup report',
+    '',
+    'Status: blocked',
+    '',
+    '## Checks',
+    '| Check | Result | Evidence |',
+    '| --- | --- | --- |',
+    '| Node.js version | Failed: Node 18 found (requires >= 22) | node -v |',
+    '| API MCP (straddle-api) | Declined (optional) | Optional MCP not configured |',
+    '',
+  ].join('\n'));
+  let nonAuthItems: string[] = [];
+  let nonAuthBody = '';
+  const nonAuthWs = new Workspace({
+    show(page, send) {
+      nonAuthItems = page.items.map((i) => i.label);
+      nonAuthBody = page.lines.join('\n');
+      queueMicrotask(() => send({ kind: 'choose', index: page.items.findIndex((i) => i.label === 'Exit to terminal') }));
+    },
+    release() { },
+  });
+  nonAuthWs.project(nonAuthRepo);
+  await nonAuthWs.result(1, env);
+  assert.equal(nonAuthItems[0], 'Retry Setup');
+  assert.ok(!nonAuthItems.some((label) => /Sign in to Sandbox/i.test(label)), nonAuthItems.join(', '));
+  assert.match(nonAuthBody, /Node\.js version/);
+});
+
+test('retryStep after Sandbox reconnect with mismatched Direct vs Marketplace access asks ONLY to resolve Business model and keeps all other saved answers', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: string | URL) => {
+    if (String(url).includes('/v1/accounts')) return Response.json({ error: 'forbidden' }, { status: 403 });
+    return Response.json({ data: [] }, { status: 200 });
+  });
+  const repo = nextRepo();
+  const home = tempDir('ws-retry-mismatch-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  saved.stateReason = 'Setup blocked.';
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.language = { value: 'Python', source: 'developer' };
+  saved.context.framework = { value: 'FastAPI', source: 'developer' };
+  saved.context.choices = {
+    products: 'charges and payouts',
+    integrationType: 'marketplace',
+    sdk: 'Go',
+    notificationPath: 'FIFO endpoint',
+  };
+  saved.context.notificationSource = 'developer';
+  saved.context.sdkSource = 'developer';
+  saveReceipt(saved);
+
+  const seenTitles: string[] = [];
+  let handoffPrompt = '';
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      seenTitles.push(page.title);
+      queueMicrotask(() => {
+        if (page.keyIndex !== undefined) {
+          send({ kind: 'input', value: 'sk_sandbox_direct_key' });
+        } else if (page.title === 'Check Sandbox access?') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Sandbox verified · Direct') {
+          send({ kind: 'choose', index: 0 });
+        } else if (page.title === 'Update Business model to match your Sandbox key?') {
+          assert.equal(page.items[0]?.label, 'Direct: payments for your own business');
+          send({ kind: 'choose', index: 0 });
+        } else if (page.kind === 'handoff') {
+          handoffPrompt = page.lines.join('\n');
+          send({ kind: 'choose', index: 2 });
+        } else {
+          send({ kind: 'choose', index: 0 });
+        }
+      });
+    },
+    release() { },
+  });
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { reconnectSandbox: true });
+  assert.equal(code, 0);
+  assert.ok(seenTitles.includes('Update Business model to match your Sandbox key?'), seenTitles.join(', '));
+  assert.ok(!seenTitles.includes('Review your project'));
+  assert.ok(!seenTitles.includes('Which payments will you support?'));
+  assert.ok(!seenTitles.includes('Which SDK will your app use?'));
+  assert.ok(!seenTitles.includes('Where do you want to work?'));
+  const reloaded = loadReceipt(repo);
+  assert.equal(reloaded.kind, 'found');
+  assert.deepEqual(reloaded.receipt.context.choices, {
+    products: 'charges and payouts',
+    integrationType: 'direct',
+    sdk: 'Go',
+    notificationPath: 'FIFO endpoint',
+  });
+  assert.equal(reloaded.receipt.context.language.value, 'Python');
+  assert.equal(reloaded.receipt.context.framework.value, 'FastAPI');
+  assert.equal(reloaded.receipt.context.sdkSource, 'developer');
+  assert.equal(reloaded.receipt.context.notificationSource, 'developer');
+  assert.match(handoffPrompt, /Retrying is not permission to write/);
 });

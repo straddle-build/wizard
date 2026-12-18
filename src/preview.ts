@@ -14,13 +14,13 @@ import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
-import { privacyLines, savedStatus, start, type JourneyOptions } from './journey.ts';
-import { openFile, redact, writeLog } from './log.ts';
+import { diagnoseSavedStop, privacyLines, resume, retryStep, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { openFile, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
-import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type WizardEnvironment } from './programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
 import { planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type DeliverySource, type Receipt, type SdkSource } from './receipt.ts';
-import { formatRunStatus } from './recovery.ts';
+import { formatProgramRunStatus, formatRunStatus, formatStopRecoveryLines } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
@@ -31,6 +31,9 @@ import { connectSandbox, connectionLabel, type Connection, type PendingSteps } f
 import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
 
 export type LaunchChoice = 'start' | 'stop' | 'edit';
+export type ResultAction =
+  | { readonly kind: 'retry'; readonly repo: string; readonly reconnectSandbox: boolean; readonly step?: SkillName }
+  | { readonly kind: 'edit'; readonly repo: string };
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
@@ -918,65 +921,122 @@ export class Workspace extends Prompter {
     }
   }
 
-  async result(code: number, env: NodeJS.ProcessEnv = process.env) {
+  async result(code: number, env: NodeJS.ProcessEnv = process.env): Promise<ResultAction | undefined> {
     if (this.printOnExit) {
       this.release();
       process.stdout.write(`\n${this.printOnExit}\n`);
-      return;
+      return undefined;
     }
     const loaded = loadReceipt(this.repo);
     const report = this.takeBlocks();
     const lines: string[] = [];
     let title = code ? 'Wizard stopped' : 'Run complete';
-    let retry = false;
+    let statusLines: string[] | undefined;
+    type MenuAction = 'reconnect' | 'retry' | 'edit' | 'report' | 'log' | 'exit';
+    const menuItems: Array<{ label: string; hint?: string; value: MenuAction }> = [];
+    let recoveryStep: SkillName | undefined;
+    let stoppedRecoverable = false;
+
     if (loaded.kind === 'found') {
       const saved = loaded.receipt;
-      title = `${saved.program === 'integration' ? 'Integration' : clean(saved.program)} · ${saved.state}`;
-      const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
-      const blocked = setup && /^Status: blocked/i.test(setup.detail);
-      if (setup && !setup.done) {
-        retry = true;
-        if (blocked) {
-          title = 'Setup blocked';
-          lines.push(clean(redact(setup.detail)), 'Fix the checks in straddle-setup.md, then reopen this draft.');
-        } else lines.push('Setup pending. Connect to Sandbox before implementation.');
-      }
+      const { items: progressItems, recovery } = diagnoseSavedStop(saved, {
+        env,
+        sandbox: this.sandbox,
+        environment: this.environment,
+      });
       const changed = saved.sessions.at(-1)?.changedFiles;
-      if (!blocked) lines.push(clean(saved.stateReason));
-      lines.push(savedStatus(saved, env).progress,
-        ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
-        ...(retry || saved.state === 'completed' ? [] : [`Run ${wizardCommandPrefix({ env })} to continue from the saved files.`]));
+      stoppedRecoverable = (saved.state === 'blocked' || saved.state === 'aborted') && recovery.canRetryStep;
+      if (stoppedRecoverable) {
+        title = recovery.headline;
+        recoveryStep = recovery.step ?? undefined;
+        statusLines = formatProgramRunStatus({
+          items: progressItems,
+          start: recovery.step ?? undefined,
+          currentAction: recovery.headline,
+          waitingForUser: true,
+          waitingDetail: recovery.action,
+        });
+        lines.push(...formatStopRecoveryLines(recovery, 'workspace'));
+        if (changed?.length) lines.push(`Changed files: ${changed.map(clean).join(', ')}`);
+        if (recovery.canReconnectSandbox) {
+          menuItems.push({ label: `Sign in to Sandbox and retry ${recovery.stepTitle}`, value: 'reconnect' });
+        }
+        menuItems.push(
+          { label: `Retry ${recovery.stepTitle}`, value: 'retry' },
+          { label: 'Edit saved answers', value: 'edit' },
+        );
+      } else {
+        title = `${saved.program === 'integration' ? 'Integration' : clean(saved.program)} · ${saved.state}`;
+        statusLines = formatProgramRunStatus({
+          items: progressItems,
+          start: recovery.step ?? undefined,
+          currentAction: saved.state === 'completed' ? 'All steps finished' : clean(saved.stateReason),
+          waitingForUser: saved.state !== 'completed',
+          waitingDetail: saved.state === 'completed' ? 'Review the changed files and checklist before merging.' : recovery.action,
+        });
+        const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
+        const reopenable = Boolean(setup && !setup.done);
+        if (reopenable) {
+          lines.push('Setup pending. Connect to Sandbox before implementation.');
+        }
+        lines.push(clean(saved.stateReason));
+        lines.push(
+          savedStatus(saved, env).progress,
+          ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
+          ...(reopenable || saved.state === 'completed' ? [] : [`Run ${wizardCommandPrefix({ env })} to continue from the saved files.`]),
+        );
+        menuItems.push({ label: 'Exit to terminal', value: 'exit' });
+        if (lines.length > 0 && report.length > 0) menuItems.push({ label: 'View full report', value: 'report' });
+        if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
+        if (reopenable) menuItems.push({ label: 'Reopen saved draft', value: 'edit' });
+      }
+    } else {
+      menuItems.push({ label: 'Exit to terminal', value: 'exit' });
+      if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
     }
-    const items = [{ label: 'Exit to terminal' }];
+
     const hasReport = lines.length > 0 && report.length > 0;
+    if (stoppedRecoverable) {
+      if (hasReport) menuItems.push({ label: 'View full report', value: 'report' });
+      if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
+      menuItems.push({ label: 'Exit to terminal', value: 'exit' });
+    }
     const body: BodyLine[] = lines.length ? lines : [...report];
-    if (hasReport) items.push({ label: 'View full report' });
-    if (this.logAvailable) items.push({ label: 'Open session log' });
-    if (retry) items.push({ label: 'Reopen saved draft' });
+    const items = menuItems.map(({ label, hint }) => ({ label, hint }));
     for (; ;) {
-      const action = await this.show(this.page({ kind: 'result', title, ...this.body(body), items }));
-      if (action.kind !== 'choose' || action.index === 0) break;
-      if (retry && action.index === items.length - 1) return this.repo;
-      if (action.index === 1 && hasReport) {
-        await this.show(this.page({ kind: 'info', title: 'Run report', ...this.body(report) }));
+      const action = await this.show(this.page({ kind: 'result', title, statusLines, ...this.body(body), items }));
+      if (action.kind !== 'choose') break;
+      const picked = menuItems[action.index]?.value;
+      if (!picked || picked === 'exit') break;
+      if (picked === 'reconnect') return { kind: 'retry', repo: this.repo, reconnectSandbox: true, step: recoveryStep };
+      if (picked === 'retry') return { kind: 'retry', repo: this.repo, reconnectSandbox: false, step: recoveryStep };
+      if (picked === 'edit') return { kind: 'edit', repo: this.repo };
+      if (picked === 'report') {
+        await this.show(this.page({ kind: 'info', title: 'Run report', detour: true, ...this.body(report) }));
       } else {
         const path = await writeLog(this.repo);
         if (path) openFile(path);
         body.push(path ? `Session log: ${clean(path)}` : 'No session log was recorded.');
       }
     }
+    return undefined;
   }
 }
 
 export async function preview(opts: JourneyOptions, workspace: Workspace): Promise<number> {
-  let reopen: string | undefined;
+  let next: ResultAction | undefined;
   for (; ;) {
-    const code = await start('integration', reopen ? { ...opts, repo: reopen, explicitDir: true } : opts);
-    if (code === 130 && !workspace.checked) return code;
+    const targetOpts = next ? { ...opts, repo: next.repo, explicitDir: true } : opts;
+    const code = next?.kind === 'retry'
+      ? await retryStep(targetOpts, { reconnectSandbox: next.reconnectSandbox, step: next.step })
+      : next?.kind === 'edit'
+        ? await resume(targetOpts, false)
+        : await start('integration', targetOpts);
+    if (code === 130 && !workspace.checked && !next) return code;
     const interrupt = () => { workspace.release(); process.exit(code); };
     process.prependOnceListener('SIGINT', interrupt);
-    reopen = await workspace.result(code, opts.env);
+    next = await workspace.result(code, opts.env);
     process.off('SIGINT', interrupt);
-    if (!reopen) return code;
+    if (!next) return code;
   }
 }
