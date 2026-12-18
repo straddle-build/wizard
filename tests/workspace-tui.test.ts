@@ -67,6 +67,34 @@ test('typing a hint narrows duplicate labels and arrows keep the original choice
   assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
 });
 
+test('searchable launch menus filter lowercase p and reserve uppercase P for Privacy', rich, async t => {
+  const { app, actions, screen } = await terminal(t, {
+    kind: 'menu', title: 'Continue with Claude Code?', privacy: true,
+    items: [{ label: 'Back to draft' }, { label: 'Configuration details', hint: 'Skill bundle, plugin, MCP' }],
+  });
+  app.type('plugin');
+  assert.deepEqual(actions, []);
+  assert.match(screen(), /> Configuration details/);
+  assert.doesNotMatch(screen(), /Back to draft/);
+  app.press('escape');
+  app.type('P');
+  assert.deepEqual(actions, [{ kind: 'privacy' }]);
+});
+
+test('editor footer keeps 0 Stack, Tab Draft, and Esc visible at 40, 52 and 80 columns', rich, async t => {
+  const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript' });
+  const { resize, screen } = await terminal(t, {
+    kind: 'edit', field: 2, editable: true, correct: true, privacy: true, askable: true,
+    summary: draft.summary(), ...draft.editor('sdk'),
+  });
+  assert.match(screen(), /\/ Filter \? 1–6 0 Stack Tab Draft Esc/);
+  assert.doesNotMatch(screen(), /P Privacy/);
+  resize(52, 16);
+  assert.match(screen(), /0 Stack Tab Draft Esc P Privacy/);
+  resize(80, 24);
+  assert.match(screen(), /0 Stack Tab Draft Esc P Privacy/);
+});
+
 test('an empty search cannot select a hidden option and Backspace removes a whole grapheme', rich, async t => {
   const { input, actions, screen } = await terminal(t, {
     kind: 'menu', title: 'Choose a project', items: [{ label: 'Shop' }, { label: '東京' }],
@@ -97,7 +125,7 @@ test('a draft filter keeps shortcuts as text until Escape, without changing the 
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { app, actions, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   });
   assert.match(screen(), /\/ Filter/);
   app.type('/s1?');
@@ -283,7 +311,7 @@ test('Return on the draft rail jumps to the highlighted field', rich, async t =>
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { input, actions, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   });
   input.write('\t');
   assert.match(screen(), /Enter Edit/);

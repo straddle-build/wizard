@@ -40,9 +40,27 @@ Press Down or Enter with an empty question to browse tasks:
 
 For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
 
-Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
+In the full-screen workspace, use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In the draft, press `/` first to filter. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
 
-Wizard asks two upfront business questions: products and business model. When your repository declares a Straddle SDK or matches a single published SDK language (TypeScript/JavaScript, Python, Ruby, C#, or Go), Wizard selects that SDK automatically and skips the SDK question; otherwise Wizard asks which SDK to use. Press `3` (or `g3` in numbered mode) in the draft to override the detected SDK, or press `C` to correct the detected language. Payment updates default to an HTTP POST webhook endpoint (see the [webhook guide](https://docs.straddle.com/webhooks/overview/101)), unless your code or saved plan already uses another endpoint. To switch to **FIFO endpoint** (ordered delivery) or **Polling endpoint** (outbound-only, no public URL), press `4` (or `g4` in numbered mode) in the draft, or choose **Advanced: payment updates** at project review or resume in plain-text mode. If your saved plan already confirms an endpoint, that choice takes precedence until you revise and re-approve the plan in your agent (changing payment updates on resume sends you back to Plan to revise it).
+At **Review your project**, choose **Change detected context** to correct the language or framework, or **Privacy and data** to see what stays local. In the draft, use these shortcuts:
+
+| Draft action | Full-screen workspace | Numbered workspace |
+| --- | --- | --- |
+| Change an answer | `1` through `6` | `g1` through `g6` |
+| Correct the language or framework | `0` | `g0` |
+| Read **Privacy and data** | `P` | `p` |
+
+In the numbered workspace, `0` goes back. In the full-screen workspace, use uppercase `P` for privacy. Typing lowercase `p` on a searchable menu starts a filter.
+
+Wizard asks which products you need and which business model you use. If your repository declares a Straddle SDK or matches a single supported language (TypeScript/JavaScript, Python, Ruby, C#, or Go), Wizard selects that SDK, marks it **Recommended** in the SDK editor, and skips the SDK question. Otherwise, Wizard asks which SDK to use. To override the selection, press `3` (`g3` in the numbered workspace) in the draft.
+
+Payment updates default to an HTTP POST [webhook endpoint](https://docs.straddle.com/webhooks/overview/101) unless your code or saved plan already uses another endpoint. To switch to **FIFO endpoint** (ordered delivery) or **Polling endpoint** (outbound-only, no public URL), press `4` (`g4` in the numbered workspace) in the draft. In plain-text mode, choose **Advanced: payment updates** at project review or resume.
+
+When you change an answer, Wizard keeps the answers that still apply. **Revised scope** shows what changed, what stayed the same, and which decisions need another look. For example, changing **Products** from **Charges** to **Charges and payouts** adds payout events. Your app needs to handle `charge.created.v1`, `charge.event.v1`, `payout.created.v1`, and `payout.event.v1`. If an edit conflicts with an approved plan, Wizard returns to **Plan** or **Migrate** so you can revise and approve the affected plan.
+
+Before starting, review the steps, agent, environment, and approval rules. Choose **Configuration details** to check the skill bundle, plugin, API MCP, and session settings. To edit your choices, select **Back to draft** on **Continue with** or **Change an answer** on **Start here?** when available.
+
+In interactive `--plain` mode, use the shortcuts shown at each prompt: `c` to correct the detected language or framework, `b` to go back, `e` to change an answer, `d` for **Configuration details**, or `p` for **Privacy and data**. Piped and scripted input still uses numbered answers.
 
 When choosing products, a business model, an SDK, or payment updates under Advanced, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
@@ -242,7 +260,7 @@ The plugin connects your agent to the following services.
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
 
-With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** in the readiness summary. If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
+With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** under **Configuration details** (`d` in interactive `--plain`). If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
 
 Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 

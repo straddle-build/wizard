@@ -48,11 +48,21 @@ npx @straddlecom/wizard@latest
 
 The guided run takes you through the following steps:
 
-1. Confirm the detected language, framework, and existing payment providers.
-2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Review or change those choices in the draft. Leave a choice undecided if you need help during planning.
+1. Confirm the detected language, framework, and existing payment providers, along with what happens next and what requires permission.
+2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Leave a choice undecided if you need help during planning.
 3. Choose your coding agent and Auto or Manual mode.
-4. Review the plugin download and any setup commands Wizard proposes.
+4. Review the launch summary and approve any plugin download or setup commands Wizard proposes. To revise an answer, choose **Back to draft** on **Continue with** or **Change an answer** on the **Start** screen.
 5. Work with your agent to approve the integration plan, implement it, test it in sandbox, and check production readiness.
+
+You can revise the draft without starting over. Wizard keeps valid answers and summarizes what changed.
+
+| Draft action | Full-screen workspace | Numbered workspace |
+| --- | --- | --- |
+| Change an answer | `1` through `6` | `g1` through `g6` |
+| Correct the language or framework | `0` | `g0` |
+| Read **Privacy and data** | `P` | `p` |
+
+In interactive `--plain` mode, use the shortcuts shown at each prompt.
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
 

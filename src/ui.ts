@@ -11,6 +11,11 @@ import { connectSandbox, type ConnectSandboxOptions, type PendingSteps } from '.
 import { Numbered, type Action } from './workspace-screen.ts';
 
 export interface Option<T> { label: string; value: T; hint?: string }
+export interface InteractiveShortcut<R> {
+  readonly key: string;
+  readonly label: string;
+  readonly run: () => Promise<{ readonly kind: 'stay' } | { readonly kind: 'return'; readonly value: R }>;
+}
 
 // CI is set to any value but empty, false or 0. Read when called, since tests change the environment.
 const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
@@ -269,14 +274,26 @@ export class Prompter {
   }
 
   // EOF stops the prompt unless this choice explicitly supports a default for piped input.
-  async choose<T>(question: string, options: readonly Option<T>[], defaultIndex?: number, pipedEofValue?: T, ask?: () => Promise<void>, signal?: AbortSignal): Promise<T | null> {
+  async choose<T>(
+    question: string,
+    options: readonly Option<T>[],
+    defaultIndex?: number,
+    pipedEofValue?: T,
+    ask?: () => Promise<void>,
+    signal?: AbortSignal,
+    shortcuts?: readonly InteractiveShortcut<T>[],
+  ): Promise<T | null> {
     if (signal?.aborted) return null;
     const width = Math.max(...options.map((o) => o.label.length));
     const canAsk = this.isInteractive && ask;
+    const activeShortcuts = this.isInteractive && shortcuts?.length ? shortcuts.filter((s) => s.key.trim().length > 0) : [];
     const show = () => {
       this.say(this.bold(sanitize(question)));
       options.forEach((o, i) => this.say(`  ${i + 1}) ${o.hint ? sanitize(o.label).padEnd(width) + '  ' + this.dim(sanitize(o.hint)) : sanitize(o.label)}`));
       if (canAsk) this.say('  ? Ask about these options');
+      if (activeShortcuts.length) {
+        this.say(`  ${activeShortcuts.map((s) => `${sanitize(s.key)} ${sanitize(s.label)}`).join(' · ')}`);
+      }
     };
     show();
     for (; ;) {
@@ -287,6 +304,17 @@ export class Prompter {
         await canAsk();
         show();
         continue;
+      }
+      if (answer && activeShortcuts.length) {
+        const lowered = answer.toLowerCase();
+        const shortcut = activeShortcuts.find((s) => s.key.trim().toLowerCase() === lowered);
+        if (shortcut) {
+          const outcome = await shortcut.run();
+          if (signal?.aborted) return null;
+          if (outcome.kind === 'return') return outcome.value;
+          show();
+          continue;
+        }
       }
       const index = answer === '' && defaultIndex !== undefined ? defaultIndex : Number(answer) - 1;
       const picked = Number.isInteger(index) ? options[index] : undefined;

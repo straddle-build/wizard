@@ -2,6 +2,7 @@ import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerD
 import { WEBHOOK_GUIDE, type Delivery } from './delivery.ts';
 import type { StraddleSdk } from './discovery.ts';
 import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode, type Receipt, type SdkSource } from './receipt.ts';
+import { eventScopeForProducts, type DraftSnapshot, type SdkRecommendation } from './revision.ts';
 import { modelMatches, workspaceIntegrationType, type Access, type CliWorkspace } from './sandbox.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
@@ -253,11 +254,26 @@ export class IntegrationDraft {
       ? { products, integrationType, sdk, notificationPath, client, mode } : null;
   }
 
-  editor(key: keyof typeof values, language: string, suggested: Choices['sdk'] | undefined, access?: Access) {
+  snapshot(language: string, framework: string): DraftSnapshot {
+    return {
+      language,
+      framework,
+      answers: { ...this.answers },
+      sdkSource: this.sdkSource,
+    };
+  }
+
+  editor(
+    key: keyof typeof values,
+    recommendation: SdkRecommendation | null = null,
+    access?: Access,
+  ) {
     const { products, client, sdk } = this.answers;
-    const subject = products === 'charges' ? 'charge' : products === 'payouts' ? 'payout' : 'payment';
-    const events = subject === 'payment' ? products === 'charges and payouts' ? 'charge.event.v1 and payout.event.v1' : 'Payment events'
-      : `${subject}.created.v1 and ${subject}.event.v1`;
+    const events = eventScopeForProducts(products);
+    const suggestedSdk = recommendation?.sdk;
+    const recommendationHint = recommendation
+      ? (recommendation.reason.endsWith('.') ? recommendation.reason : `${recommendation.reason}.`)
+      : '';
     const agent = client && client !== 'existing' ? names[client] : 'your coding agent';
     const titles: Record<keyof typeof values, string> = {
       products: 'Which payments will you support?', integrationType: 'Whose payments will you handle?',
@@ -271,7 +287,7 @@ export class IntegrationDraft {
           return { label, hint: 'Leave this open for the planning interview.', detail: 'Your agent will ask before implementing it.' };
         case 'charges': return { label, hint: 'Customer  ── payment ──▶  Business', detail: 'Collect Pay by Bank payments from customers. Your app will handle charge events.' };
         case 'payouts': return { label, hint: 'Customer  ◀── payout ───  Business', detail: `Send money${sdk && sdk !== 'not decided' ? ` with the ${sdk} SDK` : ''}. Handle payout events instead of charge events.` };
-        case 'charges and payouts': return { label, hint: 'Customer  ◀────────────▶  Business', detail: 'Collect payments and send money. Plan for both charge and payout events.' };
+        case 'charges and payouts': return { label, hint: 'Customer  ◀────────────▶  Business', detail: `Collect Pay by Bank charges and send payouts (for example, paying suppliers). Plan for ${eventScopeForProducts(value)}.` };
         case 'direct': case 'SaaS': case 'marketplace': {
           const tag = access ? modelMatches(access, value) ? `${access} access` : 'Key mismatch' : undefined;
           if (value === 'direct') return { label, tag, hint: 'You handle payments for your own business.', detail: 'Your app acts on your own Straddle account.' };
@@ -302,14 +318,15 @@ export class IntegrationDraft {
         case 'manual': return { label, hint: `Copy the handoff into your conversation with ${agent}.`, detail: 'Wizard starts no session. Return if you want Wizard to check the saved files.' };
         case 'auto': return { label, hint: client === 'existing' ? 'Choose an agent to launch in this terminal.' : `Start ${agent} in this terminal after review.`, detail: 'You still approve the plan and each Sandbox write in the agent.' };
         default: return {
-          label, tag: value === suggested ? 'Suggested' : undefined,
-          hint: value === suggested ? `Matches the ${language} project you reviewed.` : `Use the ${label} SDK for the service that handles payments.`,
-          detail: 'Your agent will plan for this SDK. Nothing is installed yet.'
+          label,
+          tag: value === suggestedSdk ? recommendation?.shortLabel : undefined,
+          hint: value === suggestedSdk ? recommendationHint : `Use the ${label} SDK for the service that handles payments.`,
+          detail: 'Your agent will plan for this SDK. Nothing is installed yet.',
         };
       }
     });
     const selected = values[key].findIndex((value) => value === this.answers[key]);
-    const preferred = key === 'sdk' ? values.sdk.findIndex((v) => v === suggested)
+    const preferred = key === 'sdk' ? values.sdk.findIndex((v) => v === suggestedSdk)
       : key === 'integrationType' && access === 'Embed' ? values.integrationType.indexOf('SaaS') : -1;
     const index = this.highlights[key] ?? (selected >= 0 ? selected : Math.max(preferred, 0));
     return { title: titles[key], items, index, selected };

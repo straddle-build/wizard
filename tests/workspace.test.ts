@@ -4,13 +4,15 @@ import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
+import { discover } from '../src/discovery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
+import { approvalHash } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
@@ -27,7 +29,7 @@ test('a product detour keeps the SDK and previews FIFO without selecting it', ()
   draft.choose('products', 1);
   assert.equal(draft.active, 'notificationPath');
   assert.equal(draft.answers.sdk, 'TypeScript');
-  const editor = draft.editor('notificationPath', 'TypeScript', 'TypeScript');
+  const editor = draft.editor('notificationPath');
   assert.equal(editor.title, 'Payment updates (Advanced)');
   const item = editor.items[editor.index]!;
   assert.equal(item.label, 'FIFO endpoint');
@@ -58,7 +60,7 @@ test('pre-seeded default webhook skips field 4 while explicit Advanced selection
     notificationPath: 'polling endpoint',
   }, { notificationSource: 'detected', detectedDeliveries: ['polling endpoint'] });
   assert.equal(detected.summary()[3]!.tag, 'Polling endpoint · In your code');
-  const editor = detected.editor('notificationPath', 'TypeScript', 'TypeScript');
+  const editor = detected.editor('notificationPath');
   assert.deepEqual(editor.items.map((item) => item.label), ['Webhook endpoint', 'FIFO endpoint', 'Polling endpoint']);
   assert.equal(editor.items[2]!.tag, 'In your code');
 });
@@ -956,4 +958,428 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
   typeLine('2');
   const connection = await pending;
   assert.deepEqual(connection, { session: { kind: 'setup' } });
+});
+
+function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>) {
+  let cursor = 0;
+  const workspace = new Workspace({
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      const handler = handlers[cursor++];
+      assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
+      send(handler(page));
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+  return workspace;
+}
+
+const skipSandboxConnection = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
+
+function approvedPlanWorkspace() {
+  const repo = nextRepo();
+  const home = tempDir('ws-plan-rev-home');
+  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
+  assert.equal(cliStore(repo, env).save?.('sk_sandbox_test'), true);
+  writeFileSync(join(repo, 'straddle-setup.md'), '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\n');
+  const draftPlan = [
+    '# Straddle integration plan',
+    '',
+    '- Plan state: Draft',
+    '- Approval: none',
+    '',
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | payouts | developer | disbursements |',
+    '| 2 | Integration type | direct | developer | own account |',
+    '| 3 | SDK | Go | developer | backend service |',
+    '| 4 | Notification path | webhook endpoint | developer | public HTTPS |',
+    '',
+  ].join('\n');
+  const approvedPlan = draftPlan
+    .replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-18, "approved", recorded by straddle-plan, sha256 ${approvalHash(draftPlan)}`);
+  writeFileSync(join(repo, INTEGRATION_PLAN), approvedPlan);
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.client = null;
+  saved.mode = 'manual';
+  saved.context.choices = { products: 'payouts', integrationType: 'direct', sdk: 'Go', notificationPath: 'webhook endpoint' };
+  saved.context.notificationSource = 'default';
+  return { repo, env, saved, hash: approvalHash(draftPlan) };
+}
+
+function useSavedLogin(page: Page): Action {
+  const index = page.items.findIndex(item => item.label === 'Use saved Straddle CLI login');
+  assert.ok(index >= 0);
+  return { kind: 'choose', index };
+}
+
+test('Workspace.choose opens Privacy from project review and context correction and returns to the same menu', async t => {
+  const repo = nextRepo();
+  const facts = discover(repo, []);
+  const context = newReceipt({ repo, program: 'integration', pid: process.pid }).context;
+  context.language = { value: 'TypeScript', source: 'detected' };
+  context.framework = { value: 'Next.js', source: 'detected' };
+  const stdin = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const stdout = new PassThrough();
+  const screen = new Numbered({ stdin, stdout });
+  const script = [
+    ['Review your project', 'P'], ['Privacy and data', ''], ['Review your project', '1'],
+    ['What should I change?', 'p'], ['Privacy and data', ''], ['What should I change?', '2'],
+  ];
+  const workspace = new Workspace({
+    show(page, send) {
+      const step = script.shift();
+      assert.ok(step, `Unexpected page: ${page.title}`);
+      const [title, key] = step;
+      assert.equal(page.title, title);
+      if (title === 'Privacy and data') {
+        assert.equal(page.kind, 'info');
+        assert.equal(page.detour, true);
+        assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
+      } else {
+        assert.equal(page.privacy, true);
+        if (title === 'Review your project') {
+          const body = page.lines.join('\n');
+          assert.match(body, /What happens next:/);
+          assert.match(body, /Permissions:/);
+          assert.match(body, /Choose Change detected context.*Privacy and data/);
+          assert.match(body, /In the draft, press 1–6 .*g1–g6 in the numbered workspace/);
+        }
+      }
+      screen.show(page, send);
+      if (key) stdin.write(key);
+      stdin.write('\r');
+    },
+    release() { screen.release(); },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  workspace.review(facts, context, 'none to migrate from', 'integration');
+  const shortcuts = [{ key: 'p', label: 'Privacy', run: async () => ({ kind: 'stay' as const }) }];
+  assert.equal(await workspace.choose('Ready?', [{ label: 'Change detected context', value: 'change' }],
+    0, undefined, undefined, undefined, shortcuts), 'change');
+  assert.equal(await workspace.choose('What should I change?', [
+    { label: 'Language', value: 'language' }, { label: 'Framework', value: 'framework' },
+  ], 0, undefined, undefined, undefined, shortcuts), 'framework');
+});
+
+test('Workspace.configure marks Recommended SDK safely, omits Revised scope when unchanged, and supports supplier-payouts revision plus Privacy/Details detours', async t => {
+  const env: NodeJS.ProcessEnv = { HOME: tempDir('ws-me2268-rev-home'), PATH: '/usr/bin:/bin' };
+
+  const cleanRepo = nextRepo();
+  const cleanContext = newReceipt({ repo: cleanRepo, program: 'integration', pid: process.pid }).context;
+  cleanContext.language = { value: 'TypeScript', source: 'detected' };
+  const cleanRun = scriptedWorkspace(t, [
+    skipSandboxConnection,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      return { kind: 'choose', index: page.items.findIndex((i) => i.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.doesNotMatch(page.lines.join('\n'), /Revised scope:|Changed:/);
+      return { kind: 'jump', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 2);
+      const tsItem = page.items.find((i) => i.label === 'TypeScript');
+      assert.equal(tsItem?.tag, 'Recommended');
+      assert.match(tsItem?.hint ?? '', /Matches your TypeScript project/);
+      return { kind: 'back' };
+    },
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 2 }; },
+  ]);
+  cleanRun.project(cleanRepo);
+  assert.equal(await cleanRun.configure(cleanContext, {
+    repo: cleanRepo, env, io: cleanRun, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {}), null);
+
+  const protoRun = scriptedWorkspace(t, [
+    skipSandboxConnection,
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => {
+      assert.equal(page.field, 2);
+      assert.equal(page.items.some((item) => item.tag === 'Recommended'), false);
+      return { kind: 'back' };
+    },
+    (page) => { assert.equal(page.title, 'Leave this draft?'); return { kind: 'choose', index: 1 }; },
+  ]);
+  protoRun.project(cleanRepo);
+  const protoContext = { ...cleanContext, language: { value: '__proto__', source: 'developer' as const } };
+  assert.equal(await protoRun.configure(protoContext, {
+    repo: cleanRepo, env, io: protoRun, exclude: [], offerLog: false,
+    client: 'claude', mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}), null);
+
+  const rustRepo = nextRepo();
+  const rustContext = newReceipt({ repo: rustRepo, program: 'integration', pid: process.pid }).context;
+  rustContext.language = { value: 'Rust', source: 'detected' };
+  const revRun = scriptedWorkspace(t, [
+    skipSandboxConnection,
+    (page) => {
+      assert.equal(page.field, 0);
+      assert.equal(page.privacy, true);
+      return { kind: 'privacy' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      assert.equal(page.detour, true);
+      return { kind: 'back' };
+    },
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 1); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.field, 2); return { kind: 'choose', index: 4 }; },
+    (page) => { assert.equal(page.field, 4); return { kind: 'jump', index: 0 }; },
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 2 }; },
+    (page) => {
+      assert.equal(page.field, 4);
+      assert.match(page.lines.join('\n'), /Changed: Products: Charges → Charges and payouts/);
+      return { kind: 'choose', index: page.items.findIndex((i) => i.label === 'Use an existing agent') };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      assert.equal(page.privacy, true);
+      const body = page.lines.join('\n');
+      assert.match(body, /Revised scope:/);
+      assert.match(body, /Changed: Products: Charges → Charges and payouts/);
+      assert.match(body, /Kept:.*Business model: Direct.*SDK: Go/);
+      assert.match(body, /charge\.created\.v1, charge\.event\.v1, payout\.created\.v1 and payout\.event\.v1/);
+      assert.match(body, /Direct pays from your own Straddle account/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      const body = page.lines.join('\n');
+      assert.doesNotMatch(body, /Skill bundle:|Straddle plugin:|API MCP:/);
+      assert.equal(page.items[1]?.label, 'Back to draft');
+      assert.equal(page.items[2]?.label, 'Configuration details');
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Configuration details');
+      assert.equal(page.detour, true);
+      assert.match(page.lines.join('\n'), /Skill bundle:/);
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'privacy' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'choose', index: 1 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.match(page.title, /^Continue with/);
+      return { kind: 'choose', index: 0 };
+    },
+  ]);
+  revRun.project(rustRepo);
+  const result = await revRun.configure(rustContext, {
+    repo: rustRepo, env, io: revRun, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, {});
+  assert.ok(result);
+  assert.deepEqual(result.choices, {
+    products: 'charges and payouts',
+    integrationType: 'direct',
+    sdk: 'Go',
+    notificationPath: 'webhook endpoint',
+  });
+  assert.equal(result.choicesEdited, true);
+});
+
+test('Workspace.configure keeps pending choices only when planRevisionFor matches the current approved plan hash', async t => {
+  const { repo, env, saved, hash } = approvedPlanWorkspace();
+  const settled = saved.context.choices;
+  saved.context.choices = { products: 'charges', integrationType: 'SaaS', sdk: 'Ruby', notificationPath: 'webhook endpoint' };
+  saved.context.sdkSource = 'developer';
+  for (const current of [true, false]) {
+    saved.context.planRevisionFor = current ? hash : '0'.repeat(64);
+    let review = '';
+    const workspace = scriptedWorkspace(t, [
+      useSavedLogin,
+      (page) => {
+        assert.equal(page.kind, 'review');
+        review = page.lines.join('\n');
+        return { kind: 'choose', index: 0 };
+      },
+      (page) => { assert.match(page.title, /^Continue with/); return { kind: 'choose', index: 0 }; },
+    ]);
+    workspace.project(repo);
+    const configured = await workspace.configure(saved.context, {
+      repo, env, io: workspace, exclude: [], offerLog: false,
+      client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+    }, {}, saved);
+    assert.deepEqual(configured?.choices, current ? saved.context.choices : settled);
+    if (current) assert.match(review, /Wizard will resume at Plan to revise it/);
+    else assert.doesNotMatch(review, /revise it/);
+  }
+});
+
+test('Workspace.configure reopens an undecided SDK revision at Plan without requiring Sandbox credentials', async t => {
+  const { repo, env, saved, hash } = approvedPlanWorkspace();
+  saved.context.planRevisionFor = hash;
+  saved.context.choices = { ...saved.context.choices!, sdk: 'not decided' };
+  saved.context.sdkSource = 'developer';
+  const workspace = scriptedWorkspace(t, [
+    (page) => {
+      const index = page.items.findIndex(item => item.label === 'Plan without credentials');
+      assert.ok(index >= 0, 'Plan must be available without a key');
+      return { kind: 'choose', index };
+    },
+    (page) => {
+      assert.equal(page.title, 'Review your integration');
+      const body = page.lines.join('\n');
+      assert.match(body, /Wizard will resume at Plan to revise it/);
+      assert.match(body, /Start with straddle-plan\. Plan only/);
+      assert.doesNotMatch(body, /Decisions in a saved plan take precedence/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.match(page.title, /^Continue with/); return { kind: 'choose', index: 0 }; },
+  ]);
+  workspace.project(repo);
+  const configured = await workspace.configure(saved.context, {
+    repo, env, io: workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, saved);
+  assert.equal(configured?.choices.sdk, 'not decided');
+  assert.equal(workspace.sandbox?.kind, 'plan');
+});
+
+test('Workspace.configure routes approved-plan product edits back to Plan', async t => {
+  const { repo, env, saved } = approvedPlanWorkspace();
+  let reviewLines = '';
+  const workspace = scriptedWorkspace(t, [
+    useSavedLogin,
+    (page) => { assert.equal(page.kind, 'review'); return { kind: 'jump', index: 0 }; },
+    (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 2 }; },
+    (page) => {
+      assert.equal(page.kind, 'review');
+      reviewLines = page.lines.join('\n');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'choose', index: 0 }),
+  ]);
+  workspace.project(repo);
+  const configured = await workspace.configure(saved.context, {
+    repo, env, io: workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, saved);
+  assert.ok(configured);
+  assert.equal(configured.choicesEdited, true);
+  assert.match(reviewLines, /Choices now differ from the approved plan\. Wizard will resume at Plan to revise it\./);
+  assert.match(reviewLines, /Start with straddle-plan\./);
+});
+
+test('Manual handoff and upgrade menus return from Configuration details without submitting a choice', async t => {
+  const details = ['Skill bundle: straddle-skills', 'API MCP: configured'];
+  const openDetails = (page: Page): Action => {
+    const index = page.items.findIndex(item => item.label === 'Configuration details');
+    assert.ok(index >= 0, page.title);
+    return { kind: 'choose', index };
+  };
+  const readDetails = (page: Page): Action => {
+    assert.equal(page.kind, 'info');
+    assert.equal(page.title, 'Configuration details');
+    assert.equal(page.detour, true);
+    assert.deepEqual(page.lines, details);
+    return { kind: 'back' };
+  };
+  const workspace = scriptedWorkspace(t, [
+    openDetails, readDetails,
+    (page) => {
+      assert.equal(page.kind, 'handoff');
+      assert.match(page.lines.join('\n'), /Paste this message[\s\S]*Ready with Claude Code/);
+      return { kind: 'choose', index: 1 };
+    },
+    openDetails, readDetails,
+    (page) => { assert.equal(page.title, 'Next'); return { kind: 'choose', index: 1 }; },
+    (page) => {
+      assert.ok(!page.items.some(item => item.label === 'Configuration details'));
+      return { kind: 'back' };
+    },
+  ]);
+  workspace.setReadinessDetails(details);
+  workspace.say('Ready with Claude Code');
+  const handoff = { steps: ['Open the project'], prompt: 'Paste this message' };
+  assert.equal(await workspace.handoff('Claude Code', handoff, ''), true);
+  assert.equal(await workspace.choose('Next', [
+    { label: 'Verify upgrade', value: true }, { label: 'Stop here', value: false },
+  ], 0, undefined, undefined, undefined, [
+    { key: 'd', label: 'Configuration details', run: async () => ({ kind: 'stay' }) },
+  ]), false);
+  workspace.project(nextRepo());
+  assert.equal(await workspace.handoff(null, handoff, ''), false);
+});
+
+test('Workspace.launch supports Configuration details and Privacy detours and returns start, stop, or edit', async t => {
+  const details = ['Skill bundle: straddle-skills v1.0.0', 'Straddle plugin: installed', 'API MCP: configured'];
+  const editRun = scriptedWorkspace(t, [
+    (page) => {
+      assert.equal(page.kind, 'menu');
+      assert.equal(page.title, 'Start Claude Code here?');
+      assert.equal(page.privacy, true);
+      assert.deepEqual(page.items.map((item) => item.label), [
+        'Start', 'Stop and resume later', 'Configuration details', 'Change an answer',
+      ]);
+      return { kind: 'choose', index: 2 };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Configuration details');
+      assert.equal(page.detour, true);
+      assert.match(page.lines.join('\n'), /Skill bundle: straddle-skills v1\.0\.0/);
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.title, 'Start Claude Code here?');
+      return { kind: 'privacy' };
+    },
+    (page) => {
+      assert.equal(page.kind, 'info');
+      assert.equal(page.title, 'Privacy and data');
+      assert.equal(page.detour, true);
+      assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
+      return { kind: 'back' };
+    },
+    (page) => {
+      assert.equal(page.title, 'Start Claude Code here?');
+      return { kind: 'choose', index: 3 };
+    },
+  ]);
+  editRun.setReadinessDetails(details);
+  assert.equal(await editRun.launch('Claude Code', 'Plan', false, { canEdit: true }), 'edit');
+
+  const startStopRun = scriptedWorkspace(t, [
+    () => ({ kind: 'choose', index: 0 }),
+    () => ({ kind: 'choose', index: 1 }),
+    () => ({ kind: 'back' }),
+  ]);
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', false, { details }), 'start');
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', true, { details }), 'stop');
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', false), 'stop');
 });
