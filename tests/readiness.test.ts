@@ -1,0 +1,478 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { loadLocalBundle } from '../src/bundle.ts';
+import { managedMcpServer } from '../src/clients.ts';
+import { loadReceipt, newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
+import {
+  formatReadinessHandoff,
+  reconcileReadiness,
+  resolveAccountScope,
+  runUpfrontSetupChecks,
+  upfrontSetupPlan,
+  validReadinessSnapshot,
+  type ReadinessSnapshot,
+} from '../src/readiness.ts';
+import type { CliStore, CliWorkspace } from '../src/sandbox.ts';
+import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
+
+const DIRECT_WORKSPACE: CliWorkspace = {
+  business_name: 'Direct Co',
+  workspace_type: 'direct',
+  organization_id: 'org_direct_ignored',
+  account_id: 'acct_direct_01',
+  platform_id: 'plat_direct_ignored',
+};
+
+const SAAS_WORKSPACE: CliWorkspace = {
+  business_name: 'SaaS Co',
+  workspace_type: 'saas',
+  organization_id: 'org_saas_01',
+  account_id: null,
+  platform_id: 'plat_saas_01',
+};
+
+const ORG_ONLY_WORKSPACE: CliWorkspace = {
+  business_name: 'Org Co',
+  workspace_type: 'marketplace',
+  organization_id: 'org_market_01',
+  account_id: null,
+  platform_id: null,
+};
+
+function loadedBundle() {
+  const check = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(check.ok);
+  return check.bundle;
+}
+
+function fakeCliStore(overrides: Partial<CliStore> = {}): CliStore {
+  return {
+    present: true,
+    configPath: '/tmp/fake-config.toml',
+    environmentsConfigured: ['sandbox'],
+    workspace: SAAS_WORKSPACE,
+    ...overrides,
+  };
+}
+
+test('resolveAccountScope follows wizard-program offline scope rules and rejects secret-like IDs', () => {
+  assert.equal(resolveAccountScope({ access: 'Direct', workspace: DIRECT_WORKSPACE }), 'acct_direct_01');
+  assert.equal(resolveAccountScope({ access: 'direct', workspace: { ...DIRECT_WORKSPACE, account_id: null } }), 'unknown');
+  assert.equal(resolveAccountScope({ access: 'Embed', workspace: SAAS_WORKSPACE }), 'plat_saas_01');
+  assert.equal(resolveAccountScope({ access: 'embed', workspace: ORG_ONLY_WORKSPACE }), 'org_market_01');
+  assert.equal(resolveAccountScope({ access: 'embed', workspace: SAAS_WORKSPACE, actingAccountId: 'acct_embedded_99' }), 'acct_embedded_99');
+  assert.equal(resolveAccountScope({ access: 'embed', liveAccountId: 'acct_live_01' }), 'acct_live_01');
+  assert.equal(resolveAccountScope({ access: 'unknown', workspace: undefined, liveAccountId: 'acct_live_01' }), 'unknown');
+  assert.equal(resolveAccountScope({ access: 'direct', workspace: { ...DIRECT_WORKSPACE, account_id: 'sk_test_secret_12345' } }), 'unknown');
+  assert.equal(resolveAccountScope({ access: 'embed', workspace: { ...SAAS_WORKSPACE, platform_id: '~/.config/straddle/config.toml' } }), 'org_saas_01');
+  assert.equal(resolveAccountScope({ access: 'embed', actingAccountId: '-bad-flag', liveAccountId: 'sk_live_secret_999' }), 'unknown');
+});
+
+test('formatReadinessHandoff emits exact non-secret line and sanitizes unsafe accountScope', () => {
+  const snapshot: ReadinessSnapshot = {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    destination: 'https://sandbox.straddle.com',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_saas_01',
+    access: 'embed',
+    cliReachability: 'passed',
+    cliAuth: 'passed',
+    apiMcp: 'managed-stdio-verified',
+    appEnv: 'already-set',
+    client: 'claude',
+    configMtime: '1766000000000000000',
+  };
+  const line = formatReadinessHandoff(snapshot);
+  assert.equal(
+    line,
+    'Straddle Wizard readiness: session=wizard-managed; environment=sandbox; destination=https://sandbox.straddle.com; credentials=saved-cli-sandbox; account_scope=plat_saas_01; access=embed; cli_reachability=passed; cli_auth=passed; api_mcp=managed-stdio-verified; app_env=already-set',
+  );
+  assert.doesNotMatch(line, /config\.toml|sk_test_|sk_live_|1766000000000000000/);
+
+  const sanitized = formatReadinessHandoff({
+    ...snapshot,
+    session: 'existing-session',
+    accountScope: 'sk_test_must_never_appear',
+    apiMcp: 'not-run',
+  });
+  assert.match(sanitized, /session=existing-session;.*account_scope=unknown;.*api_mcp=not-run/);
+  assert.doesNotMatch(sanitized, /sk_test_must_never_appear/);
+});
+
+test('receipt validation round-trips readiness snapshots, keeps legacy receipts valid, and rejects tampered snapshots', () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saveReceipt(receipt);
+  const legacy = loadReceipt(repo);
+  assert.equal(legacy.kind, 'found');
+  assert.equal(legacy.receipt.context.readiness, undefined);
+
+  const valid: ReadinessSnapshot = {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    destination: 'https://sandbox.straddle.com',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'acct_direct_01',
+    access: 'direct',
+    cliReachability: 'passed',
+    cliAuth: 'passed',
+    apiMcp: 'managed-stdio-verified',
+    appEnv: 'written',
+    checkedAt: '2026-12-18T10:00:00.000Z',
+    client: 'omp',
+    configMtime: '1766000000000',
+  };
+  receipt.context.readiness = valid;
+  receipt.context.envWriteDecision = 'written';
+  saveReceipt(receipt);
+  const loaded = loadReceipt(repo);
+  assert.equal(loaded.kind, 'found');
+  assert.deepEqual(loaded.receipt.context.readiness, valid);
+  assert.equal(loaded.receipt.context.envWriteDecision, 'written');
+
+  const invalidCases: Record<string, unknown>[] = [
+    { ...valid, extraSecret: 'sk_test_12345' },
+    { ...valid, accountScope: '~/.config/straddle/config.toml' },
+    { ...valid, accountScope: 'sk_live_never_persist' },
+    { ...valid, destination: 'https://production.straddle.com' },
+    { ...valid, session: 'existing-session', apiMcp: 'managed-stdio-verified' },
+    { ...valid, session: 'existing-session', apiMcp: 'managed-stdio-configured' },
+    { ...valid, credentials: 'none', cliAuth: 'passed' },
+    { ...valid, credentials: 'none', apiMcp: 'managed-stdio-verified' },
+    { ...valid, configMtime: '/home/dev/.config/straddle/config.toml' },
+  ];
+  for (const bad of invalidCases) {
+    assert.equal(validReadinessSnapshot(bad), false, JSON.stringify(bad));
+    const disk = JSON.parse(JSON.stringify(loaded.receipt));
+    disk.context.readiness = bad;
+    writeFileSync(receiptPath(repo), JSON.stringify(disk));
+    const rejected = loadReceipt(repo);
+    assert.equal(rejected.kind, 'invalid', JSON.stringify(bad));
+    if (rejected.kind === 'invalid') assert.equal(rejected.reason, 'invalid readiness snapshot');
+  }
+
+  const badDecision = JSON.parse(JSON.stringify(loaded.receipt));
+  badDecision.context.envWriteDecision = 'bogus';
+  writeFileSync(receiptPath(repo), JSON.stringify(badDecision));
+  const rejectedDecision = loadReceipt(repo);
+  assert.equal(rejectedDecision.kind, 'invalid');
+  if (rejectedDecision.kind === 'invalid') assert.equal(rejectedDecision.reason, 'invalid env write decision');
+});
+
+test('reconcileReadiness reuses matching verified checks and invalidates on account, credential, key replacement, config mtime, environment, or session changes', () => {
+  const verified: ReadinessSnapshot = {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    destination: 'https://sandbox.straddle.com',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_saas_01',
+    access: 'embed',
+    cliReachability: 'passed',
+    cliAuth: 'passed',
+    apiMcp: 'managed-stdio-verified',
+    appEnv: 'written',
+    checkedAt: '2026-12-18T10:00:00.000Z',
+    client: 'claude',
+    configMtime: '1000001',
+  };
+
+  const reused = reconcileReadiness(verified, {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_saas_01',
+    access: 'embed',
+    client: 'claude',
+    configMtime: '1000001',
+    envWriteDecision: 'written',
+    managedMcpAvailable: true,
+    managedMcpConfigured: true,
+  });
+  assert.equal(reused.invalidated, false);
+  assert.equal(reused.invalidateEnvWriteDecision, false);
+  assert.equal(reused.needsCliReachability, false);
+  assert.equal(reused.needsCliAuth, false);
+  assert.equal(reused.needsApiMcp, false);
+  assert.equal(reused.snapshot.cliAuth, 'passed');
+  assert.equal(reused.snapshot.apiMcp, 'managed-stdio-verified');
+  assert.equal(reused.snapshot.appEnv, 'written');
+
+  const clientSwitched = reconcileReadiness(verified, {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_saas_01',
+    access: 'embed',
+    client: 'omp',
+    configMtime: '1000001',
+    envWriteDecision: 'written',
+    managedMcpAvailable: true,
+    managedMcpConfigured: true,
+  });
+  assert.equal(clientSwitched.invalidated, false);
+  assert.equal(clientSwitched.needsCliAuth, false);
+  assert.equal(clientSwitched.needsApiMcp, true);
+  assert.equal(clientSwitched.snapshot.apiMcp, 'managed-stdio-configured');
+
+  const invalidationTriggers = [
+    { name: 'account changed', overrides: { accountScope: 'plat_other_99' } },
+    { name: 'unknown scope', overrides: { accountScope: 'unknown' } },
+    { name: 'credential source changed', overrides: { credentials: 'env-var' as const } },
+    { name: 'key replaced in same slot', overrides: { keyReplaced: true } },
+    { name: 'config mtime changed', overrides: { configMtime: '2000002' } },
+    { name: 'environment changed', overrides: { environment: 'production' as const, credentials: 'saved-cli-production' as const } },
+    { name: 'access changed', overrides: { access: 'direct' as const } },
+    { name: 'conflict detected', overrides: { hasConflict: true } },
+  ];
+  for (const { name, overrides } of invalidationTriggers) {
+    const rec = reconcileReadiness(verified, {
+      session: 'wizard-managed',
+      environment: 'sandbox',
+      credentials: 'saved-cli-sandbox',
+      accountScope: 'plat_saas_01',
+      access: 'embed',
+      client: 'claude',
+      configMtime: '1000001',
+      envWriteDecision: 'written',
+      managedMcpAvailable: true,
+      managedMcpConfigured: true,
+      ...overrides,
+    });
+    assert.equal(rec.invalidated, true, name);
+    assert.equal(rec.snapshot.cliReachability, 'not-run', name);
+    assert.equal(rec.snapshot.cliAuth, 'not-run', name);
+    assert.notEqual(rec.snapshot.apiMcp, 'managed-stdio-verified', name);
+    if (name !== 'unknown scope') {
+      assert.equal(rec.invalidateEnvWriteDecision, true, name);
+      assert.equal(rec.snapshot.appEnv, 'not-needed', name);
+    }
+  }
+
+  const existing = reconcileReadiness(verified, {
+    session: 'existing-session',
+    environment: 'sandbox',
+    credentials: 'saved-cli-sandbox',
+    accountScope: 'plat_saas_01',
+    access: 'embed',
+    client: 'claude',
+    configMtime: '1000001',
+    envWriteDecision: 'written',
+    managedMcpAvailable: false,
+  });
+  assert.equal(existing.snapshot.session, 'existing-session');
+  assert.equal(existing.snapshot.cliReachability, 'not-run');
+  assert.equal(existing.snapshot.cliAuth, 'not-run');
+  assert.equal(existing.snapshot.apiMcp, 'not-run');
+  assert.equal(existing.needsApiMcp, false);
+});
+
+test('upfrontSetupPlan reuses cached skills and verified scope offline, stops on conflicts, and combines required network checks into one plan', () => {
+  const repo = nextRepo();
+  const bundle = loadedBundle();
+  const mcp = managedMcpServer('/usr/local/bin/straddle', '/tmp/fake-config.toml', 'sandbox');
+  const cli = { kind: 'bundled' as const, dir: '/usr/local/bin', path: '/usr/local/bin/straddle', version: '1.4.0' };
+
+  const coldCombined = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('cold-plan') },
+    skills: ['straddle-setup', 'straddle-plan', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: false, reason: 'no cached release' },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+  });
+  assert.equal(coldCombined.conflicts.length, 0);
+  assert.equal(coldCombined.needsConsent, true);
+  assert.equal(coldCombined.planOnlyAvailable, true);
+  assert.deepEqual(coldCombined.actions.map((a) => a.id), ['download-skills', 'check-cli-sandbox', 'check-managed-mcp']);
+  assert.match(coldCombined.actionSummary.join('\n'), /https:\/\/sandbox\.straddle\.com/);
+  assert.match(coldCombined.actionSummary.join('\n'), /https:\/\/mcp\.straddle\.com\/mcp/);
+  assert.match(coldCombined.separateApprovalsNote, /saving or replacing a CLI key.*writing a project env file/i);
+
+  const cachedAlreadyVerified = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('cached-plan') },
+    skills: ['straddle-setup', 'straddle-plan', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: true, bundle },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+    previousReadiness: {
+      session: 'wizard-managed',
+      environment: 'sandbox',
+      destination: 'https://sandbox.straddle.com',
+      credentials: 'saved-cli-sandbox',
+      accountScope: 'plat_saas_01',
+      access: 'embed',
+      cliReachability: 'passed',
+      cliAuth: 'passed',
+      apiMcp: 'managed-stdio-verified',
+      appEnv: 'not-needed',
+      client: 'claude',
+      configMtime: null,
+    },
+  });
+  assert.equal(cachedAlreadyVerified.skillsSource, 'cached');
+  assert.equal(cachedAlreadyVerified.needsConsent, false);
+  assert.deepEqual(cachedAlreadyVerified.actions, []);
+
+  const conflictPlan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('conflict-plan'), STRADDLE_API_KEY: 'sk_live_blocked_key_999', STRADDLE_ENVIRONMENT: 'sandbox' },
+    skills: ['straddle-setup', 'straddle-plan'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: true, bundle },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+  });
+  assert.ok(conflictPlan.conflicts.some((c) => c.kind === 'live-key-in-sandbox'));
+  assert.equal(conflictPlan.needsConsent, false);
+  assert.deepEqual(conflictPlan.actions, []);
+
+  const existingSessionPlan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('existing-plan') },
+    skills: ['straddle-setup', 'straddle-plan'],
+    client: 'claude',
+    mode: 'manual',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: true, bundle },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+  });
+  assert.equal(existingSessionPlan.session, 'existing-session');
+  assert.equal(existingSessionPlan.managedMcp, undefined);
+  assert.deepEqual(existingSessionPlan.actions, []);
+  assert.equal(existingSessionPlan.reconciled.snapshot.apiMcp, 'not-run');
+});
+
+test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/conflict, and records managed-stdio-verified only on clean pass', async () => {
+  const repo = nextRepo();
+  const bundle = loadedBundle();
+  const mcp = managedMcpServer('/usr/local/bin/straddle', '/tmp/fake-config.toml', 'sandbox');
+  const cli = { kind: 'bundled' as const, dir: '/usr/local/bin', path: '/usr/local/bin/straddle', version: '1.4.0' };
+
+  const plan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('run-checks') },
+    skills: ['straddle-setup', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: true, bundle },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+    envWriteDecision: 'written',
+  });
+
+  const passed = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async () => ({
+      reachability: 'passed',
+      authenticated: 'passed',
+      access: 'Embed',
+      workspace: SAAS_WORKSPACE,
+      accountId: 'acct_live_embed_1',
+    }),
+    verifyMcp: async () => ({
+      status: 'passed',
+      authenticated: 'passed',
+      initialized: true,
+      cleanExit: true,
+      tool: 'straddle_get_account_context',
+    }),
+  });
+  assert.equal(passed.ok, true);
+  assert.equal(passed.snapshot.cliReachability, 'passed');
+  assert.equal(passed.snapshot.cliAuth, 'passed');
+  assert.equal(passed.snapshot.apiMcp, 'managed-stdio-verified');
+  assert.equal(passed.snapshot.accountScope, 'plat_saas_01');
+  assert.equal(passed.invalidateEnvWriteDecision, false);
+
+  let mcpCalledAfter401 = false;
+  const revoked = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async () => ({
+      reachability: 'passed',
+      authenticated: 'failed',
+      conflict: { kind: 'revoked-key', detail: 'HTTP 401 unauthorized', retryable: true },
+      detail: 'HTTP 401 unauthorized',
+    }),
+    verifyMcp: async () => {
+      mcpCalledAfter401 = true;
+      return { status: 'passed', authenticated: 'passed', initialized: true, cleanExit: true };
+    },
+  });
+  assert.equal(revoked.ok, false);
+  assert.equal(mcpCalledAfter401, false);
+  assert.equal(revoked.conflict?.kind, 'revoked-key');
+  assert.equal(revoked.snapshot.cliReachability, 'passed');
+  assert.equal(revoked.snapshot.cliAuth, 'failed');
+  assert.equal(revoked.snapshot.apiMcp, 'not-run');
+  assert.equal(revoked.snapshot.appEnv, 'not-needed');
+  assert.equal(revoked.invalidateEnvWriteDecision, true);
+
+  const mcpFailed = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async () => ({
+      reachability: 'passed',
+      authenticated: 'passed',
+      access: 'Embed',
+      workspace: SAAS_WORKSPACE,
+    }),
+    verifyMcp: async () => ({
+      status: 'failed',
+      authenticated: 'failed',
+      initialized: true,
+      cleanExit: true,
+      detail: 'MCP read failed',
+    }),
+  });
+  assert.equal(mcpFailed.ok, false);
+  assert.equal(mcpFailed.snapshot.cliReachability, 'passed');
+  assert.equal(mcpFailed.snapshot.cliAuth, 'passed');
+  assert.equal(mcpFailed.snapshot.apiMcp, 'unavailable');
+
+  const conflictPlan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('run-conflict'), STRADDLE_BASE_URL: 'https://production.straddle.com' },
+    skills: ['straddle-setup'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    cachedBundle: { ok: true, bundle },
+    cliStoreResult: fakeCliStore(),
+    managedMcpServer: mcp,
+  });
+  let calledOnConflict = false;
+  const blocked = await runUpfrontSetupChecks(conflictPlan, {
+    repo,
+    env: { STRADDLE_BASE_URL: 'https://production.straddle.com' },
+    verifyCli: async () => {
+      calledOnConflict = true;
+      return { reachability: 'passed', authenticated: 'passed' };
+    },
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(calledOnConflict, false);
+  assert.equal(blocked.conflict?.kind, 'host-conflict');
+  assert.equal(blocked.invalidateEnvWriteDecision, true);
+});
