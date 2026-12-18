@@ -24,7 +24,7 @@ import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacy
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
-import { Prompter, type Option } from './ui.ts';
+import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
 import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
@@ -343,18 +343,40 @@ export class Workspace extends Prompter {
     return action.kind === 'input' ? action.value : null;
   }
 
-  override async choose<T>(question: string, options: readonly Option<T>[], index = 0, _pipedEofValue?: T, ask?: () => Promise<void>): Promise<T | null> {
+  private async showConfigurationDetails(details: readonly string[]) {
+    await this.show(this.page({
+      kind: 'info', title: 'Configuration details', detour: true,
+      notice: this.summary ? 'Your draft hasn’t changed.' : undefined,
+      lines: details.map(clean),
+    }));
+  }
+
+  private async chooseMenu(page: Page, details?: readonly string[], ask?: () => Promise<void>) {
+    const detailsIndex = page.items.length;
+    if (details?.length) page.items.push({ label: 'Configuration details', hint: 'Skill bundle, plugin, MCP, and session settings' });
+    for (; ;) {
+      const action = await this.show(page);
+      if (action.kind === 'privacy') await this.showPrivacy();
+      else if (action.kind === 'help' && ask) await ask();
+      else if (action.kind === 'choose' && action.index === detailsIndex && details?.length) await this.showConfigurationDetails(details);
+      else return action.kind === 'choose' ? action.index : null;
+    }
+  }
+
+  override async choose<T>(
+    question: string, options: readonly Option<T>[], index = 0, _pipedEofValue?: T, ask?: () => Promise<void>,
+    _signal?: AbortSignal, shortcuts?: readonly InteractiveShortcut<T>[],
+  ): Promise<T | null> {
     const body = this.body(this.takeBlocks());
     const items = options.map((option) => ({ label: clean(option.label), hint: option.hint && clean(option.hint) }));
     const review = this.reviewing;
     this.reviewing = false;
-    const page = this.page({ kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index, askable: Boolean(ask) });
-    let action = await this.show(page);
-    while (action.kind === 'help' && ask) {
-      await ask();
-      action = await this.show(page);
-    }
-    return action.kind === 'choose' ? options[action.index]?.value ?? null : null;
+    const privacy = Boolean(shortcuts?.some((s) => s.key === 'p'));
+    const details = shortcuts?.some((s) => s.key === 'd') ? this.readinessDetails : undefined;
+    const picked = await this.chooseMenu(this.page({
+      kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index, askable: Boolean(ask), privacy,
+    }), details, ask);
+    return picked === null ? null : options[picked]?.value ?? null;
   }
 
   async launch(
@@ -389,13 +411,7 @@ export class Workspace extends Prompter {
       if (action.kind !== 'choose') return 'stop';
       const picked = items[action.index]?.value;
       if (picked === 'details') {
-        await this.show(this.page({
-          kind: 'info',
-          title: 'Configuration details',
-          detour: true,
-          notice: this.summary ? 'Your draft hasn’t changed.' : undefined,
-          lines: details.map(clean),
-        }));
+        await this.showConfigurationDetails(details);
         continue;
       }
       if (picked === 'edit') return 'edit';
@@ -405,7 +421,7 @@ export class Workspace extends Prompter {
 
   async handoff(label: string | null, handoff: Handoff, earlier: string) {
     const body = [...(earlier ? [earlier] : []), ...handoff.steps.slice(0, 2), '', handoff.prompt, '', ...handoff.steps.slice(2)].map(sanitize);
-    const action = await this.show(this.page({
+    const picked = await this.chooseMenu(this.page({
       kind: 'handoff', title: label ? `Use an existing ${label} session` : 'Use an existing coding agent',
       ...this.body([`No agent started. Print the message to copy it into ${label ?? 'your agent'}, or scroll to read it here.`, '',
       ...body.flatMap((s) => s.split('\n')), '', ...this.takeBlocks()]), items: [
@@ -413,10 +429,9 @@ export class Workspace extends Prompter {
         { label: "I’m back: read the files" },
         { label: 'Stop and resume later' },
       ],
-    }));
-    if (action.kind !== 'choose') return false;
-    if (action.index === 0) this.printOnExit = body.join('\n');
-    return action.index === 1;
+    }), this.readinessDetails);
+    if (picked === 0) this.printOnExit = body.join('\n');
+    return picked === 1;
   }
 
   async browseSetup(detection: PickerDetection, env: NodeJS.ProcessEnv) {
@@ -505,6 +520,7 @@ export class Workspace extends Prompter {
       : planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted);
     const planDone = integrationPlanApproval?.state === 'approved';
     const pendingChoices = planDone && saved?.context.planRevisionFor === integrationPlanApproval.hash ? context.choices : undefined;
+    const pendingRevision = Boolean(pendingChoices);
     const savedChoice = savedDelivery(context);
     let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
     let deliveryEdited = false;
@@ -593,6 +609,7 @@ export class Workspace extends Prompter {
         delivery: currentDelivery,
         planLog,
         planApproved: planDone,
+        pendingRevision,
       });
     };
     for (; ;) {
@@ -600,7 +617,7 @@ export class Workspace extends Prompter {
       this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
       this.summary = draft.summary();
       if (changeConnection) {
-        const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone });
+        const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone || pendingRevision });
         if (choice) {
           connection = choice;
           draft.setAccess(choice.session.access, choice.session.workspace);
@@ -638,7 +655,7 @@ export class Workspace extends Prompter {
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
         const editor = field === 'client' ? clientPicker! : draft.editor(
-          field, language, sdkRecommendation(context) ?? (Object.hasOwn(sdkForLanguage, language) ? sdkForLanguage[language] : undefined), access,
+          field, field === 'sdk' ? sdkRecommendation(context, sdkForLanguage) : null, access,
         );
         let client = draft.answers.client;
         const deliveryConflictLines = field === 'notificationPath'
@@ -843,46 +860,26 @@ export class Workspace extends Prompter {
           ] : []),
           ...result.lines.map(clean),
         ];
-        let confirmed = false;
-        for (; ;) {
-          const proceed = await this.show(this.page({
-            kind: 'menu',
-            title: `Continue with ${label}?`,
-            privacy: true,
-            lines: [
-              `First: ${first}.`,
-              `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
-              `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(session)})`}`,
-              ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
-              ...(impact.changed.length > 0 ? ['Revised scope:', ...formatRevisionLines(impact)] : []),
-              saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
-              'Approvals stay with you: Wizard asks before installing a plugin or starting an agent, and your agent asks before editing code or making Sandbox writes.',
-            ],
-            items: [
-              { label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' },
-              { label: 'Back to draft' },
-              { label: 'Configuration details', hint: 'Skill bundle, plugin, MCP, and readiness checks' },
-            ],
-            index: connection.save ? 1 : 0,
-          }));
-          if (proceed.kind === 'privacy') {
-            await this.showPrivacy();
-            continue;
-          }
-          if (proceed.kind === 'choose' && proceed.index === 2) {
-            await this.show(this.page({
-              kind: 'info',
-              title: 'Configuration details',
-              detour: true,
-              notice: 'Your draft hasn’t changed.',
-              lines: configDetails,
-            }));
-            continue;
-          }
-          confirmed = proceed.kind === 'choose' && proceed.index === 0;
-          break;
-        }
-        if (!confirmed) break;
+        const proceed = await this.chooseMenu(this.page({
+          kind: 'menu',
+          title: `Continue with ${label}?`,
+          privacy: true,
+          lines: [
+            `First: ${first}.`,
+            `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
+            `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(session)})`}`,
+            ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
+            ...(impact.changed.length > 0 ? ['Revised scope:', ...formatRevisionLines(impact)] : []),
+            saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
+            'Approvals stay with you: Wizard asks before installing a plugin or starting an agent, and your agent asks before editing code or making Sandbox writes.',
+          ],
+          items: [
+            { label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' },
+            { label: 'Back to draft' },
+          ],
+          index: connection.save ? 1 : 0,
+        }), configDetails);
+        if (proceed !== 0) break;
         if (connection.save && !connection.save()) {
           await this.show(this.page({ kind: 'info', title: 'Couldn’t save the CLI key', lines: ['Check permissions on your Straddle CLI config. Retry from the draft or press S to change the connection.'] }));
           break;

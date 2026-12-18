@@ -81,15 +81,17 @@ test('searchable launch menus filter lowercase p and reserve uppercase P for Pri
   assert.deepEqual(actions, [{ kind: 'privacy' }]);
 });
 
-test('narrow 40-column editor footer keeps 0 Stack, Tab Draft, and Esc visible before P Privacy', rich, async t => {
+test('editor footer keeps 0 Stack, Tab Draft, and Esc visible at 40, 52 and 80 columns', rich, async t => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript' });
   const { resize, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, correct: true, privacy: true, askable: true,
-    summary: draft.summary(), ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
-  }, 40, 12);
+    summary: draft.summary(), ...draft.editor('sdk'),
+  });
   assert.match(screen(), /\/ Filter \? 1–6 0 Stack Tab Draft Esc/);
   assert.doesNotMatch(screen(), /P Privacy/);
   resize(52, 16);
+  assert.match(screen(), /0 Stack Tab Draft Esc P Privacy/);
+  resize(80, 24);
   assert.match(screen(), /0 Stack Tab Draft Esc P Privacy/);
 });
 
@@ -123,7 +125,7 @@ test('a draft filter keeps shortcuts as text until Escape, without changing the 
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { app, actions, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   });
   assert.match(screen(), /\/ Filter/);
   app.type('/s1?');
@@ -309,7 +311,7 @@ test('Return on the draft rail jumps to the highlighted field', rich, async t =>
   const draft = new IntegrationDraft({ sdk: 'Python' });
   const { input, actions, screen } = await terminal(t, {
     kind: 'edit', field: 2, editable: true, summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   });
   input.write('\t');
   assert.match(screen(), /Enter Edit/);

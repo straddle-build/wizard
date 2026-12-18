@@ -218,30 +218,33 @@ export class Terminal implements Screen {
         : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
     }
     if (page.kind === 'edit') {
-      if (narrow) {
-        const keys = [
-          '/ Filter',
-          ...(page.askable ? [width < 40 ? '?' : '? Ask'] : []),
-          ...(page.editable ? ['1–6'] : []),
+      if (!narrow) {
+        const wide = [
+          '↑↓ Move',
+          '↵ Choose',
+          ...(page.askable ? ['? Ask'] : []),
+          ...(page.editable ? ['1–6 Edit'] : []),
           ...(page.editable && page.correct ? ['0 Stack'] : []),
+          ...(page.privacy ? ['P Privacy'] : []),
+          '/ Filter',
           'Tab Draft',
-          'Esc',
-        ].join(' ');
-        const privacy = ' P Privacy';
-        return page.privacy && widthOf(keys) + privacy.length <= width ? keys + privacy : keys;
+          `Esc ${page.detour ? 'Cancel' : 'Back'}`,
+        ].join('  ');
+        const room = width - widthOf(wide);
+        const explanation = ' about this choice';
+        if (page.askable && room >= explanation.length) return wide.replace('? Ask', `? Ask${explanation}`);
+        if (room >= 0) return wide;
       }
-      const askLabel = width >= 96 ? '? Ask about this choice' : '? Ask';
-      return [
-        '↑↓ Move',
-        '↵ Choose',
-        ...(page.askable ? [askLabel] : []),
-        ...(page.editable ? ['1–6 Edit'] : []),
-        ...(page.editable && page.correct ? ['0 Stack'] : []),
-        ...(page.privacy ? ['P Privacy'] : []),
+      const keys = [
         '/ Filter',
-        ...(width >= 104 || (!page.editable && !page.privacy) ? ['Tab Draft'] : []),
-        `Esc ${page.detour ? 'Cancel' : 'Back'}`,
-      ].join('  ');
+        ...(page.askable ? [width < 40 ? '?' : '? Ask'] : []),
+        ...(page.editable ? ['1–6'] : []),
+        ...(page.editable && page.correct ? ['0 Stack'] : []),
+        'Tab Draft',
+        'Esc',
+      ].join(' ');
+      const privacy = ' P Privacy';
+      return page.privacy && widthOf(keys) + privacy.length <= width ? keys + privacy : keys;
     }
     if (searchable(page)) {
       if (narrow) {

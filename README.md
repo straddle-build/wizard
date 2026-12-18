@@ -56,7 +56,7 @@ The guided run takes you through the following steps:
 
 You can revise the draft without starting over. Wizard keeps valid answers and summarizes what changed.
 
-| Draft action | Full-screen workspace | Numbered mode |
+| Draft action | Full-screen workspace | Numbered workspace |
 | --- | --- | --- |
 | Change an answer | `1` through `6` | `g1` through `g6` |
 | Correct the language or framework | `0` | `g0` |

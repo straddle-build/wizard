@@ -29,7 +29,7 @@ test('a product detour keeps the SDK and previews FIFO without selecting it', ()
   draft.choose('products', 1);
   assert.equal(draft.active, 'notificationPath');
   assert.equal(draft.answers.sdk, 'TypeScript');
-  const editor = draft.editor('notificationPath', 'TypeScript', 'TypeScript');
+  const editor = draft.editor('notificationPath');
   assert.equal(editor.title, 'Payment updates (Advanced)');
   const item = editor.items[editor.index]!;
   assert.equal(item.label, 'FIFO endpoint');
@@ -60,7 +60,7 @@ test('pre-seeded default webhook skips field 4 while explicit Advanced selection
     notificationPath: 'polling endpoint',
   }, { notificationSource: 'detected', detectedDeliveries: ['polling endpoint'] });
   assert.equal(detected.summary()[3]!.tag, 'Polling endpoint · In your code');
-  const editor = detected.editor('notificationPath', 'TypeScript', 'TypeScript');
+  const editor = detected.editor('notificationPath');
   assert.deepEqual(editor.items.map((item) => item.label), ['Webhook endpoint', 'FIFO endpoint', 'Polling endpoint']);
   assert.equal(editor.items[2]!.tag, 'In your code');
 });
@@ -962,10 +962,8 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
 
 function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>) {
   let cursor = 0;
-  const pages: Page[] = [];
   const workspace = new Workspace({
     show(page, send) {
-      pages.push(structuredClone(page));
       if (page.kind === 'busy') return;
       const handler = handlers[cursor++];
       assert.ok(handler, `unexpected extra page #${cursor}: ${page.kind} "${page.title}"`);
@@ -974,7 +972,7 @@ function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Actio
     release() { },
   });
   t.after(() => workspace.release());
-  return { workspace, pages };
+  return workspace;
 }
 
 const skipSandboxConnection = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
@@ -1018,34 +1016,54 @@ function useSavedLogin(page: Page): Action {
   return { kind: 'choose', index };
 }
 
-test('Workspace.review prints onboarding overview and showPrivacy opens a non-committing detour', async t => {
+test('Workspace.choose opens Privacy from project review and context correction and returns to the same menu', async t => {
   const repo = nextRepo();
   const facts = discover(repo, []);
   const context = newReceipt({ repo, program: 'integration', pid: process.pid }).context;
   context.language = { value: 'TypeScript', source: 'detected' };
   context.framework = { value: 'Next.js', source: 'detected' };
-  const run = scriptedWorkspace(t, [
-    (page) => {
-      assert.equal(page.title, 'Review your project');
-      const body = page.lines.join('\n');
-      assert.match(body, /What happens next:/);
-      assert.match(body, /Permissions:/);
-      assert.match(body, /Choose Change detected context.*Privacy and data/);
-      assert.match(body, /In the draft, press 1–6 .*g1–g6 in numbered mode/);
-      return { kind: 'choose', index: 0 };
+  const stdin = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const stdout = new PassThrough();
+  const screen = new Numbered({ stdin, stdout });
+  const script = [
+    ['Review your project', 'P'], ['Privacy and data', ''], ['Review your project', '1'],
+    ['What should I change?', 'p'], ['Privacy and data', ''], ['What should I change?', '2'],
+  ];
+  const workspace = new Workspace({
+    show(page, send) {
+      const step = script.shift();
+      assert.ok(step, `Unexpected page: ${page.title}`);
+      const [title, key] = step;
+      assert.equal(page.title, title);
+      if (title === 'Privacy and data') {
+        assert.equal(page.kind, 'info');
+        assert.equal(page.detour, true);
+        assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
+      } else {
+        assert.equal(page.privacy, true);
+        if (title === 'Review your project') {
+          const body = page.lines.join('\n');
+          assert.match(body, /What happens next:/);
+          assert.match(body, /Permissions:/);
+          assert.match(body, /Choose Change detected context.*Privacy and data/);
+          assert.match(body, /In the draft, press 1–6 .*g1–g6 in the numbered workspace/);
+        }
+      }
+      screen.show(page, send);
+      if (key) stdin.write(key);
+      stdin.write('\r');
     },
-    (page) => {
-      assert.equal(page.kind, 'info');
-      assert.equal(page.title, 'Privacy and data');
-      assert.equal(page.detour, true);
-      assert.match(page.lines.join('\n'), /Nothing leaves this machine/);
-      return { kind: 'back' };
-    },
-  ]);
-  run.workspace.project(repo);
-  run.workspace.review(facts, context, 'none to migrate from', 'integration');
-  assert.equal(await run.workspace.choose('Ready?', [{ label: 'Continue', value: 'continue' }]), 'continue');
-  await run.workspace.showPrivacy(facts);
+    release() { screen.release(); },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  workspace.review(facts, context, 'none to migrate from', 'integration');
+  const shortcuts = [{ key: 'p', label: 'Privacy', run: async () => ({ kind: 'stay' as const }) }];
+  assert.equal(await workspace.choose('Ready?', [{ label: 'Change detected context', value: 'change' }],
+    0, undefined, undefined, undefined, shortcuts), 'change');
+  assert.equal(await workspace.choose('What should I change?', [
+    { label: 'Language', value: 'language' }, { label: 'Framework', value: 'framework' },
+  ], 0, undefined, undefined, undefined, shortcuts), 'framework');
 });
 
 test('Workspace.configure marks Recommended SDK safely, omits Revised scope when unchanged, and supports supplier-payouts revision plus Privacy/Details detours', async t => {
@@ -1077,9 +1095,9 @@ test('Workspace.configure marks Recommended SDK safely, omits Revised scope when
     },
     (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 2 }; },
   ]);
-  cleanRun.workspace.project(cleanRepo);
-  assert.equal(await cleanRun.workspace.configure(cleanContext, {
-    repo: cleanRepo, env, io: cleanRun.workspace, exclude: [], offerLog: false,
+  cleanRun.project(cleanRepo);
+  assert.equal(await cleanRun.configure(cleanContext, {
+    repo: cleanRepo, env, io: cleanRun, exclude: [], offerLog: false,
     client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
   }, {}), null);
 
@@ -1094,10 +1112,10 @@ test('Workspace.configure marks Recommended SDK safely, omits Revised scope when
     },
     (page) => { assert.equal(page.title, 'Leave this draft?'); return { kind: 'choose', index: 1 }; },
   ]);
-  protoRun.workspace.project(cleanRepo);
+  protoRun.project(cleanRepo);
   const protoContext = { ...cleanContext, language: { value: '__proto__', source: 'developer' as const } };
-  assert.equal(await protoRun.workspace.configure(protoContext, {
-    repo: cleanRepo, env, io: protoRun.workspace, exclude: [], offerLog: false,
+  assert.equal(await protoRun.configure(protoContext, {
+    repo: cleanRepo, env, io: protoRun, exclude: [], offerLog: false,
     client: 'claude', mode: 'manual', bundlePath: SKILLS_SOURCE,
   }, {}), null);
 
@@ -1179,9 +1197,9 @@ test('Workspace.configure marks Recommended SDK safely, omits Revised scope when
       return { kind: 'choose', index: 0 };
     },
   ]);
-  revRun.workspace.project(rustRepo);
-  const result = await revRun.workspace.configure(rustContext, {
-    repo: rustRepo, env, io: revRun.workspace, exclude: [], offerLog: false,
+  revRun.project(rustRepo);
+  const result = await revRun.configure(rustContext, {
+    repo: rustRepo, env, io: revRun, exclude: [], offerLog: false,
     client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
   }, {});
   assert.ok(result);
@@ -1202,7 +1220,7 @@ test('Workspace.configure keeps pending choices only when planRevisionFor matche
   for (const current of [true, false]) {
     saved.context.planRevisionFor = current ? hash : '0'.repeat(64);
     let review = '';
-    const { workspace } = scriptedWorkspace(t, [
+    const workspace = scriptedWorkspace(t, [
       useSavedLogin,
       (page) => {
         assert.equal(page.kind, 'review');
@@ -1222,10 +1240,40 @@ test('Workspace.configure keeps pending choices only when planRevisionFor matche
   }
 });
 
+test('Workspace.configure reopens an undecided SDK revision at Plan without requiring Sandbox credentials', async t => {
+  const { repo, env, saved, hash } = approvedPlanWorkspace();
+  saved.context.planRevisionFor = hash;
+  saved.context.choices = { ...saved.context.choices!, sdk: 'not decided' };
+  saved.context.sdkSource = 'developer';
+  const workspace = scriptedWorkspace(t, [
+    (page) => {
+      const index = page.items.findIndex(item => item.label === 'Plan without credentials');
+      assert.ok(index >= 0, 'Plan must be available without a key');
+      return { kind: 'choose', index };
+    },
+    (page) => {
+      assert.equal(page.title, 'Review your integration');
+      const body = page.lines.join('\n');
+      assert.match(body, /Wizard will resume at Plan to revise it/);
+      assert.match(body, /Start with straddle-plan\. Plan only/);
+      assert.doesNotMatch(body, /Decisions in a saved plan take precedence/);
+      return { kind: 'choose', index: 0 };
+    },
+    (page) => { assert.match(page.title, /^Continue with/); return { kind: 'choose', index: 0 }; },
+  ]);
+  workspace.project(repo);
+  const configured = await workspace.configure(saved.context, {
+    repo, env, io: workspace, exclude: [], offerLog: false,
+    client: undefined, mode: 'manual', bundlePath: SKILLS_SOURCE,
+  }, {}, saved);
+  assert.equal(configured?.choices.sdk, 'not decided');
+  assert.equal(workspace.sandbox?.kind, 'plan');
+});
+
 test('Workspace.configure routes approved-plan product edits back to Plan', async t => {
   const { repo, env, saved } = approvedPlanWorkspace();
   let reviewLines = '';
-  const { workspace } = scriptedWorkspace(t, [
+  const workspace = scriptedWorkspace(t, [
     useSavedLogin,
     (page) => { assert.equal(page.kind, 'review'); return { kind: 'jump', index: 0 }; },
     (page) => { assert.equal(page.field, 0); return { kind: 'choose', index: 2 }; },
@@ -1245,6 +1293,47 @@ test('Workspace.configure routes approved-plan product edits back to Plan', asyn
   assert.equal(configured.choicesEdited, true);
   assert.match(reviewLines, /Choices now differ from the approved plan\. Wizard will resume at Plan to revise it\./);
   assert.match(reviewLines, /Start with straddle-plan\./);
+});
+
+test('Manual handoff and upgrade menus return from Configuration details without submitting a choice', async t => {
+  const details = ['Skill bundle: straddle-skills', 'API MCP: configured'];
+  const openDetails = (page: Page): Action => {
+    const index = page.items.findIndex(item => item.label === 'Configuration details');
+    assert.ok(index >= 0, page.title);
+    return { kind: 'choose', index };
+  };
+  const readDetails = (page: Page): Action => {
+    assert.equal(page.kind, 'info');
+    assert.equal(page.title, 'Configuration details');
+    assert.equal(page.detour, true);
+    assert.deepEqual(page.lines, details);
+    return { kind: 'back' };
+  };
+  const workspace = scriptedWorkspace(t, [
+    openDetails, readDetails,
+    (page) => {
+      assert.equal(page.kind, 'handoff');
+      assert.match(page.lines.join('\n'), /Paste this message[\s\S]*Ready with Claude Code/);
+      return { kind: 'choose', index: 1 };
+    },
+    openDetails, readDetails,
+    (page) => { assert.equal(page.title, 'Next'); return { kind: 'choose', index: 1 }; },
+    (page) => {
+      assert.ok(!page.items.some(item => item.label === 'Configuration details'));
+      return { kind: 'back' };
+    },
+  ]);
+  workspace.setReadinessDetails(details);
+  workspace.say('Ready with Claude Code');
+  const handoff = { steps: ['Open the project'], prompt: 'Paste this message' };
+  assert.equal(await workspace.handoff('Claude Code', handoff, ''), true);
+  assert.equal(await workspace.choose('Next', [
+    { label: 'Verify upgrade', value: true }, { label: 'Stop here', value: false },
+  ], 0, undefined, undefined, undefined, [
+    { key: 'd', label: 'Configuration details', run: async () => ({ kind: 'stay' }) },
+  ]), false);
+  workspace.project(nextRepo());
+  assert.equal(await workspace.handoff(null, handoff, ''), false);
 });
 
 test('Workspace.launch supports Configuration details and Privacy detours and returns start, stop, or edit', async t => {
@@ -1282,15 +1371,15 @@ test('Workspace.launch supports Configuration details and Privacy detours and re
       return { kind: 'choose', index: 3 };
     },
   ]);
-  editRun.workspace.setReadinessDetails(details);
-  assert.equal(await editRun.workspace.launch('Claude Code', 'Plan', false, { canEdit: true }), 'edit');
+  editRun.setReadinessDetails(details);
+  assert.equal(await editRun.launch('Claude Code', 'Plan', false, { canEdit: true }), 'edit');
 
   const startStopRun = scriptedWorkspace(t, [
     () => ({ kind: 'choose', index: 0 }),
     () => ({ kind: 'choose', index: 1 }),
     () => ({ kind: 'back' }),
   ]);
-  assert.equal(await startStopRun.workspace.launch('Claude Code', 'Plan', false, { details }), 'start');
-  assert.equal(await startStopRun.workspace.launch('Claude Code', 'Plan', true, { details }), 'stop');
-  assert.equal(await startStopRun.workspace.launch('Claude Code', 'Plan', false), 'stop');
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', false, { details }), 'start');
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', true, { details }), 'stop');
+  assert.equal(await startStopRun.launch('Claude Code', 'Plan', false), 'stop');
 });

@@ -4,7 +4,6 @@ import type { StraddleSdk } from './discovery.ts';
 import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode, type Receipt, type SdkSource } from './receipt.ts';
 import { eventScopeForProducts, type DraftSnapshot, type SdkRecommendation } from './revision.ts';
 import { modelMatches, workspaceIntegrationType, type Access, type CliWorkspace } from './sandbox.ts';
-import { sanitizeOneLine } from './tui.ts';
 
 export const fields = ['products', 'integrationType', 'sdk', 'notificationPath', 'client', 'mode'] as const;
 export type Field = typeof fields[number];
@@ -266,17 +265,11 @@ export class IntegrationDraft {
 
   editor(
     key: keyof typeof values,
-    language: string,
-    suggested: Choices['sdk'] | SdkRecommendation | null | undefined,
+    recommendation: SdkRecommendation | null = null,
     access?: Access,
   ) {
     const { products, client, sdk } = this.answers;
     const events = eventScopeForProducts(products);
-    const recommendation = typeof suggested === 'object' && suggested !== null
-      ? suggested
-      : suggested && suggested !== 'not decided'
-        ? { sdk: suggested, shortLabel: 'Recommended', reason: `Matches your ${sanitizeOneLine(language).trim()} project` }
-        : null;
     const suggestedSdk = recommendation?.sdk;
     const recommendationHint = recommendation
       ? (recommendation.reason.endsWith('.') ? recommendation.reason : `${recommendation.reason}.`)
@@ -326,7 +319,7 @@ export class IntegrationDraft {
         case 'auto': return { label, hint: client === 'existing' ? 'Choose an agent to launch in this terminal.' : `Start ${agent} in this terminal after review.`, detail: 'You still approve the plan and each Sandbox write in the agent.' };
         default: return {
           label,
-          tag: value === suggestedSdk ? recommendation!.shortLabel : undefined,
+          tag: value === suggestedSdk ? recommendation?.shortLabel : undefined,
           hint: value === suggestedSdk ? recommendationHint : `Use the ${label} SDK for the service that handles payments.`,
           detail: 'Your agent will plan for this SDK. Nothing is installed yet.',
         };

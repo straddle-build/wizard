@@ -107,6 +107,7 @@ export function privacyLines(facts?: RepoFacts): string[] {
 
 export function sdkRecommendation(
   context: Pick<Receipt['context'], 'language' | 'straddleSdk'>,
+  sdkForLanguage?: Readonly<Record<string, Choices['sdk']>>,
 ): SdkRecommendation | null {
   if (context.language.source !== 'developer' && context.straddleSdk) {
     const declared = declaredSdkFor(context.straddleSdk);
@@ -121,9 +122,11 @@ export function sdkRecommendation(
     }
   }
   const language = cleanText(context.language.value);
-  if (!Object.hasOwn(SDK_FOR_LANGUAGE, language)) return null;
+  const sdk = Object.hasOwn(SDK_FOR_LANGUAGE, language) ? SDK_FOR_LANGUAGE[language]
+    : sdkForLanguage && Object.hasOwn(sdkForLanguage, language) ? sdkForLanguage[language] : undefined;
+  if (!sdk || sdk === 'not decided') return null;
   return {
-    sdk: SDK_FOR_LANGUAGE[language]!,
+    sdk,
     source: 'language',
     reason: `Matches your ${language} project`,
     shortLabel: 'Recommended',
@@ -178,11 +181,14 @@ export function onboardingOverview(opts: {
     : steps ? `Next: ${steps}. ${cleanText(programInfo.purpose)}` : cleanText(programInfo.purpose);
 
   const skipped = facts.excluded.length;
-  const skippedSummary = skipped === 0 ? 'no sensitive files found' : `${skipped} sensitive ${skipped === 1 ? 'path' : 'paths'} skipped`;
+  const skippedSummary = skipped === 0 ? 'no sensitive files found' : `${skipped} ${skipped === 1 ? 'path' : 'paths'} skipped without opening`;
   const permissions = `Read manifests and file names locally (${skippedSummary}). No files are edited and no Straddle API calls run without your permission.`;
+  const hasExisting = facts.straddleSdk !== null || facts.straddleUsage !== null;
   const adjustHint = surface === 'workspace'
-    ? 'Choose Change detected context to fix the language or framework, or Privacy and data to see what stays local. In the draft, press 1–6 (g1–g6 in numbered mode) to change an answer.'
-    : 'Enter b to go back and change an answer, c to fix language or framework, or p for privacy details.';
+    ? 'Choose Change detected context to fix the language or framework, or Privacy and data to see what stays local. In the draft, press 1–6 (g1–g6 in the numbered workspace) to change an answer.'
+    : hasExisting
+      ? 'Enter c to fix language or framework, or p for privacy details.'
+      : 'Enter b to go back and change an answer, c to fix language or framework, or p for privacy details.';
 
   return { found, next, permissions, adjustHint };
 }
@@ -199,6 +205,7 @@ export function computeRevisionImpact(opts: {
   delivery?: DeliveryDecision;
   planLog?: PlanDecisionLog;
   planApproved?: boolean;
+  pendingRevision?: boolean;
 }): RevisionImpact {
   const { initial, current, context, access, delivery, planLog, planApproved } = opts;
   const changed: AnswerChange[] = [];
@@ -332,7 +339,7 @@ export function computeRevisionImpact(opts: {
       const settledChoice = planChoice(key, settledRaw);
       const settledDisplay = settledChoice ? names[settledChoice] : cleanText(settledRaw);
       if (currentValue === 'not decided') {
-        if (changedFields.has(key)) {
+        if (opts.pendingRevision || changedFields.has(key)) {
           addDecision('plan', `Approved plan (${label})`, `${label} was reopened (${names[currentValue]}), which differs from the approved plan (${settledDisplay}). Revise and re-approve the plan before Integrate.`);
         }
         continue;

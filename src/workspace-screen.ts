@@ -149,9 +149,10 @@ export class Numbered implements Screen {
     formatBody(page.blocks ?? page.lines, Math.min(columns > 0 ? columns : 80, 100)).forEach(say);
     const filterable = page.kind === 'menu' && searchable(page);
     let matches: number[] | undefined;
+    const showHints = !short || page.kind !== 'edit' || page.field === fields.indexOf('client') || page.field === fields.indexOf('sdk');
     const option = (item: Item, index: number) => {
       say(`  ${index + 1}) ${item.label}${item.tag ? ` (${item.tag})` : ''}${page.selected === index ? ' [in draft]' : ''}`);
-      if (item.hint && (!short || page.kind !== 'edit' || page.field === fields.indexOf('client'))) say(`     ${item.hint}`);
+      if (showHints && item.hint) say(`     ${item.hint}`);
     };
     page.items.forEach(option);
     if (filterable) say('/query Filter · / Clear');

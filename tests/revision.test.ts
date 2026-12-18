@@ -161,10 +161,10 @@ test('onboardingOverview summarizes stack, permissions, next steps, and surface 
   assert.match(foundText, /Plaid Link/);
   assert.doesNotMatch(foundText, /\x1b|\x07|bad|title/);
   assert.match(workspace.next, /Setup → Plan → Migrate → Integrate → Test → Go Live/);
-  assert.match(workspace.permissions, /2 sensitive paths skipped/);
+  assert.match(workspace.permissions, /2 paths skipped without opening/);
   assert.match(workspace.permissions, /No files are edited/);
   assert.match(workspace.adjustHint, /Choose Change detected context.*Privacy and data/);
-  assert.match(workspace.adjustHint, /In the draft, press 1–6 .*g1–g6 in numbered mode/);
+  assert.match(workspace.adjustHint, /In the draft, press 1–6 .*g1–g6 in the numbered workspace/);
 
   const plain = onboardingOverview({
     facts: sampleFacts({ excluded: [], truncated: true }),
@@ -184,6 +184,23 @@ test('onboardingOverview summarizes stack, permissions, next steps, and surface 
   assert.match(plain.next, /Audit/);
   assert.match(plain.permissions, /no sensitive files found/);
   assert.match(plain.adjustHint, /\bp\b/);
+});
+
+test('plain Welcome for existing Straddle code offers correction and privacy without promising Back or calling a symlink sensitive', () => {
+  const overview = onboardingOverview({
+    facts: sampleFacts({
+      straddleUsage: { capabilities: ['charges'], notifications: [], directApi: true, files: ['payment.ts'] },
+      excluded: [{ path: 'linked', reason: 'symlink not followed' }],
+    }),
+    context: { language: { value: 'TypeScript', source: 'detected' }, framework: { value: 'unknown', source: 'detected' } },
+    program: 'integration',
+    skills: ['straddle-plan'],
+    providersText: '',
+    surface: 'plain',
+  });
+  assert.match(overview.adjustHint, /c to fix language or framework, or p for privacy/);
+  assert.doesNotMatch(overview.adjustHint, /b to go back/);
+  assert.match(overview.permissions, /1 path skipped without opening/);
 });
 
 const combinedEvents = 'charge.created.v1, charge.event.v1, payout.created.v1 and payout.event.v1';
@@ -451,13 +468,7 @@ async function tuiRig(t: TestContext, view: View, cols = 100, rows = 28) {
   const actions: Action[] = [];
   const page: Page = { project: 'shop', stack: 'TypeScript · Next.js', items: [], lines: [], index: 0, ...view };
   const app = ui.show(page, (action) => actions.push(action));
-  const resize = (columns: number, nextRows: number) => {
-    Object.assign(output, { columns, rows: nextRows });
-    output.emit('resize');
-    app.settle();
-    assert.equal(app.screen().length, nextRows);
-  };
-  return { input, output, ui, app, actions, resize, screen: () => app.screen().join('\n'), written: () => bytes };
+  return { input, ui, app, actions, screen: () => app.screen().join('\n'), written: () => bytes };
 }
 
 test('IntegrationDraft.editor surfaces SDK recommendation beside the matching option, updates on language change, and details supplier payouts', () => {
@@ -476,7 +487,7 @@ test('IntegrationDraft.editor surfaces SDK recommendation beside the matching op
     language: { value: 'TypeScript', source: 'detected' as const },
     straddleSdk: { package: '@straddlecom/straddle', version: '^1.2.0', manifest: 'package.json' },
   };
-  const declaredEditor = draft.editor('sdk', 'TypeScript', sdkRecommendation(declaredContext));
+  const declaredEditor = draft.editor('sdk', sdkRecommendation(declaredContext));
   const tsItem = declaredEditor.items.find((item) => item.label === 'TypeScript')!;
   const pyItem = declaredEditor.items.find((item) => item.label === 'Python')!;
   assert.equal(tsItem.tag, 'Recommended');
@@ -487,18 +498,18 @@ test('IntegrationDraft.editor surfaces SDK recommendation beside the matching op
     language: { value: 'Python', source: 'developer' as const },
     straddleSdk: declaredContext.straddleSdk,
   };
-  const correctedEditor = draft.editor('sdk', 'Python', sdkRecommendation(correctedContext));
+  const correctedEditor = draft.editor('sdk', sdkRecommendation(correctedContext));
   assert.equal(correctedEditor.items.find((item) => item.label === 'TypeScript')!.tag, undefined);
   assert.equal(correctedEditor.items.find((item) => item.label === 'Python')!.tag, 'Recommended');
   assert.equal(correctedEditor.items.find((item) => item.label === 'Python')!.hint, 'Matches your Python project.');
 
-  const unsupportedEditor = draft.editor('sdk', 'Rust', sdkRecommendation({
+  const unsupportedEditor = draft.editor('sdk', sdkRecommendation({
     language: { value: 'Rust', source: 'developer' },
     straddleSdk: declaredContext.straddleSdk,
   }));
   assert.equal(unsupportedEditor.items.some((item) => item.tag === 'Recommended'), false);
 
-  const productsEditor = draft.editor('products', 'TypeScript', sdkRecommendation(declaredContext));
+  const productsEditor = draft.editor('products');
   const bothItem = productsEditor.items.find((item) => item.label === 'Charges and payouts')!;
   assert.match(bothItem.detail!, /paying suppliers/);
   assert.ok(bothItem.detail!.includes(combinedEvents));
@@ -520,7 +531,7 @@ test('IntegrationDraft.editor surfaces SDK recommendation beside the matching op
   assert.equal(draft.answers.mode, 'auto');
 });
 
-test('Terminal TUI exposes 1–6 edit, 0 stack, and P privacy shortcuts and preserves 40-column editor footer controls', rich, async (t) => {
+test('Terminal TUI exposes 1–6 edit, 0 stack, and P privacy shortcuts in the editor and review', rich, async (t) => {
   const draft = new IntegrationDraft({
     products: 'charges',
     integrationType: 'direct',
@@ -538,41 +549,16 @@ test('Terminal TUI exposes 1–6 edit, 0 stack, and P privacy shortcuts and pres
     privacy: true,
     askable: true,
     summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   }, 110, 30);
   assert.match(editRig.screen(), /1–6 Edit/);
   assert.match(editRig.screen(), /0 (?:Stack|Edit)/);
   assert.match(editRig.screen(), /P Privacy/);
   assert.doesNotMatch(editRig.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
 
-  for (const [cols, rows] of [[52, 16], [40, 12]] as const) {
-    editRig.resize(cols, rows);
-    assert.match(editRig.screen(), /\/ Filter/);
-    assert.match(editRig.screen(), /0 Stack\s+Tab Draft\s+Esc/);
-    if (cols === 52) assert.match(editRig.screen(), /P Privacy/);
-    else assert.doesNotMatch(editRig.screen(), /P Privacy/);
-  }
   editRig.app.type('p');
   assert.deepEqual(editRig.actions, [{ kind: 'privacy' }]);
   editRig.ui.release();
-
-  const menuRig = await tuiRig(t, {
-    kind: 'menu',
-    title: 'Continue with Claude Code?',
-    privacy: true,
-    items: [
-      { label: 'Save and review launch' },
-      { label: 'Back to draft' },
-      { label: 'Configuration details', hint: 'Skill bundle, plugin, MCP' },
-    ],
-  }, 100, 24);
-  menuRig.app.type('plugin');
-  assert.deepEqual(menuRig.actions, []);
-  assert.match(menuRig.screen(), /> Configuration details/);
-  menuRig.app.press('escape');
-  menuRig.app.type('P');
-  assert.deepEqual(menuRig.actions, [{ kind: 'privacy' }]);
-  menuRig.ui.release();
 
   const reviewRig = await tuiRig(t, {
     kind: 'review',
@@ -615,7 +601,7 @@ test('Terminal TUI never intercepts p or 0 while typing in filter, text input, s
     correct: true,
     privacy: true,
     summary: draft.summary(),
-    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+    ...draft.editor('sdk'),
   }, 100, 28);
   filterRig.app.type('/py');
   assert.deepEqual(filterRig.actions, []);
@@ -682,6 +668,22 @@ test('Terminal TUI never intercepts p or 0 while typing in filter, text input, s
   homeRig.app.press('enter');
   assert.deepEqual(homeRig.actions, [{ kind: 'input', value: 'p0 payouts?' }]);
   homeRig.ui.release();
+});
+
+test('Numbered keeps the SDK recommendation reason on an 18-row terminal', t => {
+  const stdin = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 18 });
+  let out = '';
+  stdout.on('data', chunk => { out += chunk; });
+  const screen = new Numbered({ stdin, stdout });
+  t.after(() => screen.release());
+  const draft = new IntegrationDraft({ sdk: 'TypeScript' });
+  const recommendation = sdkRecommendation({ language: { value: 'JavaScript', source: 'detected' }, straddleSdk: null });
+  screen.show({
+    kind: 'edit', field: 2, project: 'shop', stack: 'JavaScript', lines: [],
+    ...draft.editor('sdk', recommendation),
+  }, () => assert.fail('No SDK was selected'));
+  assert.match(out, /TypeScript \(Recommended\) \[in draft\]\s+Matches your JavaScript project\./);
 });
 
 test('Numbered renders edit/privacy hints, emits privacy without committing, and keeps p as text in input/secret/home', (t) => {
