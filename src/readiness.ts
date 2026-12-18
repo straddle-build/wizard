@@ -361,9 +361,14 @@ export function reconcileReadiness(
     if (previous.environment !== current.environment) invalidatedReasons.push('environment-changed');
     if (previous.destination !== destination) invalidatedReasons.push('destination-changed');
     if (previous.credentials !== current.credentials) invalidatedReasons.push('credentials-changed');
-    if (previous.access !== current.access) invalidatedReasons.push('access-changed');
-    if (previous.accountScope !== accountScope) invalidatedReasons.push('account-scope-changed');
-    if (previous.accountScope === 'unknown' || accountScope === 'unknown') invalidatedReasons.push('account-scope-unknown');
+    if (previous.access !== current.access) {
+      invalidatedReasons.push(previous.access !== 'unknown' && current.access !== 'unknown' ? 'access-changed' : 'access-unknown');
+    }
+    if (previous.accountScope !== accountScope) {
+      invalidatedReasons.push(previous.accountScope !== 'unknown' && accountScope !== 'unknown' ? 'account-scope-changed' : 'account-scope-unknown');
+    } else if (accountScope === 'unknown') {
+      invalidatedReasons.push('account-scope-unknown');
+    }
     if (previous.session !== 'wizard-managed') invalidatedReasons.push('previous-session-not-managed');
     if (current.credentials === 'none') invalidatedReasons.push('no-credentials');
     if (isSavedCli && previous.configMtime && current.configMtime && previous.configMtime !== current.configMtime) {

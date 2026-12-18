@@ -252,9 +252,10 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     await server.close();
 
     assert.equal(r.code, 130, r.stdout + r.stderr);
-    assert.match(r.stdout, /The newest 0\.1\.x plugin release is v0\.1\.0/);
-    assert.match(r.stdout, /GET http:\/\/127\.0\.0\.1:\d+\/v0\.1\.0\/straddle-plugin-0\.1\.0\.zip/);
-    assert.deepEqual(server.requests, ['/releases']);
+    assert.match(r.stdout, /Upfront setup/);
+    assert.match(r.stdout, /Download and verify the newest compatible Straddle skills release/);
+    assert.match(r.stdout, /Declining sends zero network requests/);
+    assert.deepEqual(server.requests, []);
     assert.deepEqual(readdirSync(cache), []);
     assert.equal(readReceipt(repo).state, 'aborted');
   });
@@ -454,7 +455,12 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
           assert.notEqual(index, -1);
           return send({ kind: 'choose', index });
         }
-        if (page.title === 'Readiness check failed') assert.fail(page.lines.join('\n'));
+        if (page.title === 'Check Sandbox access before starting?') {
+          const skipIdx = page.items.findIndex(item => item.label === 'Continue without checking');
+          assert.notEqual(skipIdx, -1);
+          return send({ kind: 'choose', index: skipIdx });
+        }
+        if (page.title === 'Readiness check failed' || page.title === 'Sandbox verification stopped') assert.fail(page.lines.join('\n'));
         if (page.title === 'Start Claude Code here?' && page.lines[0]?.includes('Go Live')) {
           assert.match(page.statusLines!.join('\n'), /Now: Ready to start Go Live in Claude Code\nWaiting on you: Yes/);
           assert.doesNotMatch(page.lines.join('\n'), /Running read-only payment review|Waiting on you: No/);
@@ -1913,7 +1919,7 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
       const receipt = readReceipt(repo);
       if (kind === 'connected') {
         assert.equal(prompt, '');
-        assert.match(receipt.stateReason, /business model no longer matches/);
+        assert.match(receipt.stateReason, /business model.*(?:no longer matches|conflicts)/i);
       } else {
         assert.doesNotMatch(prompt, /straddle-integrate/);
         if (kind === 'plan') {
@@ -6604,6 +6610,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
           changed = true;
           return choose('Charges and payouts');
         }
+        if (page.title === 'Check Sandbox access before starting?') return choose('Continue without checking');
         if (page.title === 'Continue with Claude Code?') return choose('Save and review launch');
         assert.fail(page.title);
       },
@@ -7454,4 +7461,25 @@ test('wizard upgrade refuses to overwrite a run saved by another window while th
     );
     assert.equal(readFileSync(join(repo, '.straddle-wizard', 'receipt.json'), 'utf8'), concurrentRaw);
   }
+});
+
+test('Use existing session emits session=existing-session readiness handoff and hardened guidance without assuming managed MCP', async () => {
+  const repo = nextRepo();
+  const env = { ...process.env, HOME: tempDir('existing-session-home'), STRADDLE_API_KEY: 'sk_test_existing_only', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_OFFLINE: '1' };
+  const res = await runWizard(['setup', '--plain', '--client', 'cursor', '--mode', 'manual'], {
+    cwd: repo,
+    env,
+    input: ['1', '1', '1', '2'],
+  });
+  assert.equal(res.code, 0, res.stdout + res.stderr);
+  assert.match(
+    res.stdout,
+    /Straddle Wizard readiness: session=existing-session; environment=sandbox; destination=https:\/\/sandbox\.straddle\.com; credentials=env-var; account_scope=unknown; access=unknown; cli_reachability=not-run; cli_auth=not-run; api_mcp=not-run; app_env=not-needed/,
+  );
+  assert.match(res.stdout, /does not inherit Wizard's environment, PATH, or managed MCP/);
+  assert.match(res.stdout, /Use existing session: never assume inherited Wizard environment variables, PATH, or managed MCP/);
+  assert.doesNotMatch(res.stdout, /managed-stdio-verified|managed-stdio-configured|sk_test_existing_only/);
+  const saved = readReceipt(repo);
+  assert.equal(saved.context.readiness?.session, 'existing-session');
+  assert.equal(saved.context.readiness?.apiMcp, 'not-run');
 });

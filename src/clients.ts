@@ -2069,12 +2069,16 @@ export function oneShotHandoff(req: HandoffSetup & { dir: string; prompt: string
 export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & HandoffSetup & { preview?: boolean }): Handoff {
   const prefix = wizardCommandPrefix({ env: req.env });
   const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
+  const sessionSafety = req.client && supportsClientManagedMcp(req.client)
+    ? `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. If this session cannot safely use hosted API MCP, use a supported Straddle CLI command or start a new Wizard-managed session with \`${prefix} resume --mode auto\`.`
+    : `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. Use standalone OAuth, a supported Straddle CLI command, or start a new Wizard-managed session in Claude Code, Codex, OpenCode, or OMP (\`${prefix} resume --mode auto\`).`;
   return {
     prompt: startPrompt(req.client, req.skill, `Selected project: ${req.repo.replace(/[\r\n]/g, ' ')}\n${redact(req.context, { prose: true })}`),
     steps: [
       `Open ${req.repo} in ${label}. ${agentSetup(req)}`,
       'Wizard starts no process and sends nothing automatically. Paste this message in your existing session:',
       'Review the visual plan in `straddle-plan-visual.html`. Approve or deny the plan, changes and each Sandbox write in your agent. Copying this message never completes a step or counts as approval.',
+      sessionSafety,
       'Companion does not start automatically. Returning to Wizard is optional.',
       req.preview
         ? `To check progress, choose “I’m back: read the files”. If you printed this handoff, run \`${prefix} --preview\` in the same project and resume the saved run.`

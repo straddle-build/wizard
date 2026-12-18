@@ -1748,3 +1748,26 @@ console.log(JSON.stringify(servers));
     assert.match(conflict.config[1]!, /"straddle-api-managed"=\{command=/);
   }
 });
+
+test('manualHandoff hardens Use existing session: never assumes inherited env/PATH/MCP, checks only task-needed access, never asks for keys in chat, and offers CLI or Wizard-managed fallback', () => {
+  const readinessLine = 'Straddle Wizard readiness: session=existing-session; environment=sandbox; destination=https://sandbox.straddle.com; credentials=saved-cli-sandbox; account_scope=plat_01; access=embed; cli_reachability=not-run; cli_auth=not-run; api_mcp=not-run; app_env=not-needed';
+  for (const client of ['claude', 'codex', 'opencode', 'omp'] as const) {
+    const handoff = manualHandoff({
+      client, skill: 'straddle-setup', repo: '/repo', context: `${PROGRAM_LINE}\n${readinessLine}`, cliDir: null, platform: 'linux',
+    });
+    const text = handoff.steps.join('\n');
+    assert.match(text, /does not inherit Wizard's environment, PATH, or managed MCP/);
+    assert.match(text, /Check only the access this task needs/);
+    assert.match(text, /never paste or ask for an API key in chat/);
+    assert.match(text, /supported Straddle CLI command or start a new Wizard-managed session with `straddle-wizard resume --mode auto`/);
+    assert.ok(handoff.prompt.includes(readinessLine));
+  }
+  for (const client of ['cursor', 'antigravity', 'pi', null] as const) {
+    const handoff = manualHandoff({
+      client, skill: 'straddle-setup', repo: '/repo', context: `${PROGRAM_LINE}\n${readinessLine}`, cliDir: null, platform: 'linux',
+    });
+    const text = handoff.steps.join('\n');
+    assert.match(text, /does not inherit Wizard's environment, PATH, or managed MCP/);
+    assert.match(text, /Use standalone OAuth, a supported Straddle CLI command, or start a new Wizard-managed session in Claude Code, Codex, OpenCode, or OMP/);
+  }
+});

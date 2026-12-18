@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { DOCS_MCP_URL, detectPickerAgents, displayCommand, inspectClient, launchCommand, managedMcpServer, reviewCommand } from '../src/clients.ts';
+import { DOCS_MCP_URL, detectPickerAgents, displayCommand, inspectClient, launchCommand, managedMcpServer, manualHandoff, reviewCommand } from '../src/clients.ts';
 import { prepareCommand, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { claudeHook, claudeStatusLine } from '../src/journey.ts';
 import { pidAlive } from '../src/receipt-store.ts';
@@ -309,4 +309,22 @@ test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims
       }
     }
   }
+});
+
+test('Windows manualHandoff preserves PowerShell PATH quoting, readiness handoff line, and existing-session safety copy without leaking secrets', () => {
+  const readiness = 'Straddle Wizard readiness: session=existing-session; environment=sandbox; destination=https://sandbox.straddle.com; credentials=saved-cli-sandbox; account_scope=acct_win_01; access=direct; cli_reachability=not-run; cli_auth=not-run; api_mcp=not-run; app_env=not-needed';
+  const handoff = manualHandoff({
+    client: 'claude',
+    skill: 'straddle-setup',
+    repo: "C:\\Users\\O'Neil\\my app",
+    context: `Straddle Wizard program: straddle-setup. Start at straddle-setup.\n${readiness}\nSTRADDLE_API_KEY=sk_test_win_secret_999`,
+    cliDir: "C:\\Program Files\\O'Neil\\straddle",
+    platform: 'win32',
+    sandbox: true,
+  });
+  assert.ok(handoff.prompt.includes(readiness));
+  assert.doesNotMatch(handoff.prompt, /sk_test_win_secret_999/);
+  assert.match(handoff.steps[0]!, /\$env:Path = 'C:\\Program Files\\O''Neil\\straddle;' \+ \$env:Path/);
+  assert.match(handoff.steps[0]!, /\$env:STRADDLE_ENVIRONMENT = 'sandbox'/);
+  assert.match(handoff.steps.join('\n'), /does not inherit Wizard's environment, PATH, or managed MCP/);
 });
