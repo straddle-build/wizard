@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { Worker } from 'node:worker_threads';
 import { test, type TestContext } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
@@ -12,15 +13,16 @@ import { discover } from '../src/discovery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
-import { approvalHash } from '../src/progress.ts';
+import { approvalHash, formatRunStatus } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { cells } from '../src/tui.ts';
 import { Prompter } from '../src/ui.ts';
+import type { CheckMessage } from '../src/workspace-check.ts';
 import { connectSandbox } from '../src/workspace-sandbox.ts';
 import { Numbered, type Action, type Page, type View } from '../src/workspace-screen.ts';
-import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
+import { SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, nextRepo, releaseServer, tempDir } from './helpers.ts';
 
 test('a product detour keeps the SDK and previews FIFO without selecting it', () => {
   const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript', integrationType: 'direct' });
@@ -1382,4 +1384,206 @@ test('Workspace.launch supports Configuration details and Privacy detours and re
   assert.equal(await startStopRun.launch('Claude Code', 'Plan', false, { details }), 'start');
   assert.equal(await startStopRun.launch('Claude Code', 'Plan', true, { details }), 'stop');
   assert.equal(await startStopRun.launch('Claude Code', 'Plan', false), 'stop');
+});
+
+test('Numbered renders statusLines cleanly at narrow width and NO_COLOR and strips terminal escapes', async t => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 40, rows: 12 });
+  let out = '';
+  output.on('data', chunk => { out += String(chunk); });
+  const screen = new Numbered({ stdin: input, stdout: output });
+  t.after(() => screen.release());
+  const actions: Action[] = [];
+  let onAction: (() => void) | undefined;
+  const nextAction = () => new Promise<void>((resolve) => { onAction = resolve; });
+  screen.show({
+    kind: 'result',
+    title: 'Integration · ready',
+    project: 'shop',
+    stack: 'TypeScript',
+    statusLines: [
+      ...formatRunStatus({
+        completed: ['\x1b[31mSetup\x1b[0m'],
+        current: 'Plan',
+        waitingForUser: true,
+        waitingDetail: 'choose an option below',
+      }),
+      'Steps: Setup ✓ · Plan ▶ 0/5',
+    ],
+    lines: ['Run straddle-wizard resume to continue.'],
+    items: [{ label: 'Exit to terminal' }],
+    index: 0,
+  }, (action) => {
+    actions.push(action);
+    onAction?.();
+  });
+  assert.match(out, /Complete: Setup/);
+  assert.match(out, /Now: Plan/);
+  assert.match(out, /Waiting on you: Yes — choose an option below/);
+  assert.match(out, /Steps: Setup ✓ · Plan ▶ 0\/5/);
+  assert.doesNotMatch(out, /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+  const escaped = nextAction();
+  input.emit('data', '\x1b');
+  await escaped;
+  assert.deepEqual(actions, [{ kind: 'back' }]);
+});
+
+test('workspace-check worker emits completed milestones across confirm, checking, and ready, and Workspace.check renders statusLines', async t => {
+  const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+  t.after(() => server.close());
+  const cache = tempDir('check-cache');
+  const claude = fakeClaude();
+  const env = {
+    ...process.env,
+    PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    HOME: cache,
+    XDG_CACHE_HOME: cache,
+    FAKE_CLAUDE_STATE: claude.state,
+    STRADDLE_WIZARD_BUNDLE: '',
+    STRADDLE_WIZARD_RELEASES: server.url,
+    STRADDLE_WIZARD_OFFLINE: '0',
+  };
+
+  const messages: CheckMessage[] = [];
+  const worker = new Worker(new URL('../src/workspace-check.ts', import.meta.url), {
+    workerData: { client: 'claude', label: 'Claude Code', yes: false },
+    env,
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      worker.on('message', (message: CheckMessage) => {
+        messages.push(message);
+        if (message.kind === 'confirm') worker.postMessage(0);
+        if (message.kind === 'ready' || message.kind === 'failed') resolve();
+      });
+      worker.once('error', reject);
+      worker.once('exit', (code) => reject(new Error(`worker exited (${code}) with messages: ${JSON.stringify(messages)}`)));
+    });
+  } finally {
+    await worker.terminate();
+  }
+  const confirm = messages.find((m): m is Extract<CheckMessage, { kind: 'confirm' }> => m.kind === 'confirm');
+  const checking = messages.find((m): m is Extract<CheckMessage, { kind: 'checking' }> => m.kind === 'checking');
+  const ready = messages.find((m): m is Extract<CheckMessage, { kind: 'ready' }> => m.kind === 'ready');
+  assert.deepEqual(confirm?.completed, ['Plugin release checked']);
+  assert.deepEqual(checking?.completed, ['Bundle verified']);
+  assert.deepEqual(ready?.completed, ['Bundle verified', 'Claude Code checked']);
+
+  // Drive Workspace.configure -> Workspace.check on a fresh cache so both busy and confirm pages carry statusLines.
+  const freshCache = tempDir('check-workspace-cache');
+  const repo = nextRepo();
+  const seenPages: Page[] = [];
+  const workspace = new Workspace({
+    show(page, send) {
+      seenPages.push(page);
+      if (page.kind === 'busy') return;
+      if (page.title === 'Download the Straddle skills?') return send({ kind: 'choose', index: 0 });
+      if (page.keyIndex !== undefined) {
+        const planIdx = page.items.findIndex((item) => item.label === 'Plan without credentials');
+        return send({ kind: 'choose', index: planIdx });
+      }
+      if (page.kind === 'review') return send({ kind: 'choose', index: 0 });
+      if (page.title.startsWith('Continue with ')) return send({ kind: 'choose', index: 0 });
+      assert.fail(`unexpected page: ${page.kind} "${page.title}" (${page.lines.join(' | ')})`);
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  await workspace.configure(receipt.context, {
+    repo,
+    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache },
+    io: workspace,
+    exclude: [],
+    offerLog: false,
+    client: 'claude',
+    mode: 'auto',
+  }, {}, receipt);
+
+  const firstBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Straddle skills…');
+  const confirmPage = seenPages.find((p) => p.kind === 'menu' && p.title === 'Download the Straddle skills?');
+  const agentBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Claude Code…');
+  assert.deepEqual(firstBusy?.statusLines, [
+    'Complete: None yet',
+    'Now: Checking Straddle skills',
+    'Waiting on you: No — readiness check in progress; press Esc to go back without saving.',
+  ]);
+  assert.deepEqual(confirmPage?.statusLines, [
+    'Complete: Plugin release checked',
+    'Now: Download the Straddle skills',
+    'Waiting on you: Yes — choose whether to download and verify the Straddle skills or cancel.',
+  ]);
+  assert.deepEqual(agentBusy?.statusLines, [
+    'Complete: Bundle verified',
+    'Now: Checking Claude Code',
+    'Waiting on you: No — readiness check in progress; press Esc to go back without saving.',
+  ]);
+});
+
+test('connectSandbox renders Complete, Now, and Waiting on you across consent, busy, failure, and verified screens and matches Return without saving when !defer', async t => {
+  let attempt = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    attempt++;
+    if (attempt === 1) return Response.json({ error: 'unauthorized' }, { status: 401 });
+    return Response.json({ data: [] }, { status: 200 });
+  });
+  const seen = new Map<string, View>();
+  const repo = nextRepo();
+  await connectSandbox(async (page) => {
+    seen.set(page.title, page);
+    if (page.keyIndex !== undefined) return seen.has('Sandbox verified · Embed') ? { kind: 'back' } : { kind: 'input', value: 'fixture-key' };
+    if (page.title === 'Check Sandbox access?') return { kind: 'choose', index: 0 };
+    if (page.kind === 'busy') return new Promise<never>(() => { });
+    if (page.title === 'Sandbox · Not verified') return { kind: 'choose', index: 0 };
+    if (page.title === 'Sandbox verified · Embed') return { kind: 'choose', index: 0 };
+    return { kind: 'back' };
+  }, repo, { HOME: tempDir('sandbox-status-no-save'), STRADDLE_CONFIG: 'local.toml' }, { setup: false, plan: false });
+
+  assert.deepEqual(seen.get('Check Sandbox access?')?.statusLines, [
+    'Complete: Sandbox key ready',
+    'Now: Confirming read-only Sandbox check',
+    'Waiting on you: Yes — Choose whether to verify access, go back without checking, or change the key.',
+  ]);
+  assert.deepEqual(seen.get('Checking Sandbox access…')?.statusLines, [
+    'Complete: Sandbox key ready',
+    'Now: Checking Sandbox access at sandbox.straddle.com',
+    'Waiting on you: No — read-only check in progress; Esc cancels and keeps your draft.',
+  ]);
+  assert.deepEqual(seen.get('Sandbox · Not verified')?.statusLines, [
+    'Complete: Sandbox key ready',
+    'Now: Sandbox verification failed',
+    'Waiting on you: Yes — Choose whether to retry, change the key, or open Dashboard API keys.',
+  ]);
+  assert.deepEqual(seen.get('Sandbox verified · Embed')?.statusLines, [
+    'Complete: Sandbox key ready, Sandbox access verified (Embed)',
+    'Now: Confirming whether to save the Sandbox key',
+    'Waiting on you: Yes — Choose whether to return without saving or change the key.',
+  ]);
+  assert.equal(seen.get('Sandbox verified · Embed')?.items?.[0]?.label, 'Return without saving');
+});
+
+test('Workspace.result includes formatProgramRunStatus statusLines for saved runs', async t => {
+  const repo = nextRepo();
+  saveReceipt(newReceipt({ repo, program: 'plan', pid: process.pid }));
+  let resultPage!: Page;
+  const workspace = new Workspace({
+    show(page, send) {
+      resultPage = page;
+      send({ kind: 'choose', index: 0 });
+    },
+    release() { },
+  });
+  t.after(() => workspace.release());
+  workspace.project(repo);
+  await workspace.result(0, { STRADDLE_WIZARD_COMMAND: 'straddle-wizard' });
+  assert.equal(resultPage.kind, 'result');
+  assert.deepEqual(resultPage.statusLines, [
+    'Complete: None yet',
+    'Now: Plan',
+    'Waiting on you: Yes — Choose an option below or run straddle-wizard to continue.',
+    'Steps: Plan ▶ 0',
+  ]);
+  assert.deepEqual(resultPage.items.map((item) => item.label), ['Exit to terminal']);
 });

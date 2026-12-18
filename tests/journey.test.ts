@@ -404,6 +404,8 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const [program, review, goLive, ...more] = launches(claude);
     assert.equal(more.length, 0);
     assert.match(program!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test\. Start at straddle-setup\./);
+    assert.match(program!.at(-1)!, /Straddle Wizard shows routine step progress in the terminal; keep chat focused on decisions, tradeoffs, and results instead of repeating routine status summaries\./);
+    assert.match(r.stdout, /Payment review in Claude Code[\s\S]*Complete: Test[\s\S]*Now: Running read-only payment review in Claude Code[\s\S]*Waiting on you: No — handing control to Claude Code \(read-only\)/);
     assert.match(program!.at(-1)!, /Select Sandbox and the matching account in the Dashboard\./);
     assert.doesNotMatch(program!.at(-1)!, /Sandbox or Production/);
     assert.ok(!review!.includes('--resume'), 'the review reopened a session');
@@ -4608,6 +4610,8 @@ exec sleep 2
     assert.match(r.stdout, /Remaining\s+2\n\s+#2 \[High\] src\/charges\.ts:24/);
     assert.match(r.stdout, /#3 \[Medium\] src\/client\.ts:8/);
     assert.match(r.stdout, /Payment review\s+clean \(saved to straddle-payment-review\.md\)/);
+    assert.match(r.stdout, /Payment review in Claude Code[\s\S]*Complete: Audit remediation[\s\S]*Now: Running read-only payment review in Claude Code[\s\S]*Waiting on you: No — handing control to Claude Code \(read-only\)/);
+    assert.doesNotMatch(r.stdout.slice(r.stdout.indexOf('Payment review in Claude Code')), /Complete: Test/);
     assert.ok(!r.stdout.includes('\x1b['), 'all repo-derived output must be sanitized');
     assert.equal(readReceipt(repo).state, 'completed');
   });
@@ -5761,6 +5765,8 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
       assert.match(r.stdout, /Upgrade report\s+straddle-upgrade-report\.md/);
       assert.match(r.stdout, /Changed files\s+[^\n]*package-lock\.json/);
       assert.match(r.stdout, /Payment review\s+clean \(saved to straddle-payment-review\.md\)/);
+      assert.match(r.stdout, /Payment review in Claude Code[\s\S]*Complete: Guided SDK upgrade[\s\S]*Now: Running read-only payment review in Claude Code[\s\S]*Waiting on you: No — handing control to Claude Code \(read-only\)/);
+      assert.doesNotMatch(r.stdout.slice(r.stdout.indexOf('Payment review in Claude Code')), /Complete: Test/);
 
       // Receipt is valid and readable by `wizard status --json`.
       const saved = readReceipt(repo);
@@ -6783,6 +6789,98 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const sandboxKeyInProd = await runCase({ STRADDLE_API_KEY: 'sk_test_wrong_env' }, ['1', '2']);
     assert.equal(sandboxKeyInProd.code, 0, sandboxKeyInProd.out);
     assert.match(sandboxKeyInProd.out, /Environment\s+Production \(read-only\) · Shell key looks like sk_test_ \(use a Production key\)/);
+  });
+
+  test('runSession prints pre-launch and post-exit terminal run status for completed and failed sessions', async () => {
+    const okRepo = nextRepo();
+    const okClaude = fakeClaude();
+    okClaude.sessions(DEFAULT_SESSIONS);
+    const ok = await runWizard([], { cwd: okRepo, claude: okClaude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /Complete: None yet\n  Now: Starting Setup in Claude Code\n  Waiting on you: No — handing control to Claude Code\n  Steps: Setup ▶ 0\/5 · Plan · Integrate · Test · Go Live/);
+    assert.match(ok.stdout, /Session ended \(Claude Code exited with code 0\)[\s\S]*  Complete: Setup, Plan, Integrate, Test, Go Live\n  Now: All steps complete\n  Waiting on you: No — run complete; review the report below\n  Steps: Setup ✓ · Plan ✓ · Integrate ✓ · Test ✓ · Go Live ✓/);
+
+    const failRepo = nextRepo();
+    const failClaude = fakeClaude();
+    failClaude.sessions({ 'straddle-setup': { exit: 1, text: '' } });
+    const failed = await runWizard([], { cwd: failRepo, claude: failClaude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1', '2'] });
+    assert.equal(failed.code, 1, failed.stdout + failed.stderr);
+    assert.match(failed.stdout, /Session ended \(Claude Code exited with code 1\)\n  Complete: None yet\n  Now: Session ended \(Claude Code exited with code 1\)\n  Waiting on you: Yes — choose whether to switch to an existing session or stop and resume later\n  Steps: Setup ▶ 0\/5 · Plan · Integrate · Test · Go Live/);
+  });
+
+  test('Codex local checklistPage renders formatProgramRunStatus with unknown waiting state and never Waiting on you: No', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-setup.md': SETUP_FILE });
+    const dir = tempDir('fake-codex-checklist');
+    const bin = join(dir, 'bin');
+    const home = join(dir, 'home');
+    const codexHome = join(home, '.codex');
+    const pluginCache = join(codexHome, 'plugins', 'cache', 'straddle', 'straddle', SKILLS_PLUGIN_VERSION);
+    const releaseFile = join(dir, 'release');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(pluginCache, { recursive: true });
+    const bundle = bundleWithoutReview();
+    spawnSync('cp', ['-R', `${bundle}/.`, pluginCache]);
+    const pluginList = JSON.stringify({ installed: [{ pluginId: 'straddle@straddle', version: SKILLS_PLUGIN_VERSION, enabled: true }] });
+    const marketList = JSON.stringify({ marketplaces: [{ name: 'straddle', root: bundle }] });
+    const mcpList = JSON.stringify([{ name: 'straddle-api', enabled: true, transport: { type: 'streamable_http', url: API_MCP_URL } }]);
+    writeFileSync(join(bin, 'codex'), [
+      '#!/bin/sh',
+      'case "$1" in',
+      '  --version) echo "codex-cli 0.130.0"; exit 0;;',
+      '  login) echo "Logged in"; exit 0;;',
+      '  plugin)',
+      `    if [ "$2" = "marketplace" ]; then echo '${marketList}'; else echo '${pluginList}'; fi`,
+      '    exit 0;;',
+      `  mcp) echo '${mcpList}'; exit 0;;`,
+      'esac',
+      'i=0',
+      `while [ ! -f '${releaseFile}' ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done`,
+      'exit 0',
+    ].join('\n'));
+    chmodSync(join(bin, 'codex'), 0o755);
+
+    const child = spawn(process.execPath, [join(ROOT, 'src', 'cli.ts'), '--client', 'codex', '--mode', 'auto'], {
+      cwd: repo,
+      env: {
+        ...CONFIGURED,
+        PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+        HOME: home,
+        CODEX_HOME: codexHome,
+        NO_COLOR: '1',
+        STRADDLE_WIZARD_BUNDLE: bundle,
+        STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases',
+        STRADDLE_WIZARD_OFFLINE: '1',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let fetchedHtml = '';
+    let fetched = false;
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (d) => {
+      stdout += d;
+      if (!fetched) {
+        const match = /Follow the checklist at (http:\/\/127\.0\.0\.1:\d+\/)/.exec(stdout);
+        if (match) {
+          fetched = true;
+          void fetch(match[1]!)
+            .then((res) => res.text())
+            .then((html) => { fetchedHtml = html; })
+            .finally(() => { writeFileSync(releaseFile, 'done'); });
+        }
+      }
+    });
+    child.stdin.end(['1', '1', '1', '1', '1'].join('\n') + '\n');
+    const [code] = await once(child, 'close');
+    assert.equal(code, 0, stdout + stderr);
+    assert.ok(fetched, `checklist URL not found in stdout:\n${stdout}`);
+    assert.match(fetchedHtml, /Complete: Setup/);
+    assert.match(fetchedHtml, /Now: Plan/);
+    assert.match(fetchedHtml, /Waiting on you: Check Codex for prompts or approvals/);
+    assert.doesNotMatch(fetchedHtml, /Waiting on you: (?:No|Yes)/);
+    assert.match(fetchedHtml, /Steps: Setup · Plan ▶ 0\/6 · Integrate · Test · Go Live/);
   });
 
 });
