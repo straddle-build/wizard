@@ -189,7 +189,8 @@ export class Terminal implements Screen {
     } else this.send({ kind: rail ? 'jump' : 'choose', index }, key);
   }
 
-  private shortcuts(narrow: boolean) {
+  private shortcuts(width: number) {
+    const narrow = width < 76;
     const page = this.page;
     if (page.kind === 'busy') return 'Esc Back';
     if (page.keyIndex === page.index || page.kind === 'secret') {
@@ -209,7 +210,7 @@ export class Terminal implements Screen {
     if (page.kind === 'input' && this.overflow) return 'Tab Scroll  Enter Confirm  Esc Back';
     if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
     if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
-    if (this.showNav) return '↑↓ Move    Enter Edit    Esc Back';
+    if (this.showNav) return page.privacy ? '↑↓ Move   Enter Edit   P Privacy   Esc Back' : '↑↓ Move    Enter Edit    Esc Back';
     if (this.filter) {
       if (!this.filter.indices.length) return 'Backspace Edit    Esc Clear filter';
       if (this.overflow && narrow) return '↑↓  Tab Scroll  ↵ Pick  Esc Clear';
@@ -217,15 +218,75 @@ export class Terminal implements Screen {
         : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
     }
     if (page.kind === 'edit') {
-      if (narrow) return `/ Filter  ${page.askable ? '? Ask  ' : ''}Tab Draft  ↵  Esc`;
-      return `↑↓ Move  ↵ Choose  ${page.askable ? '? Ask about this choice  ' : ''}/ Filter  Tab Draft  Esc ${page.detour ? 'Cancel' : 'Back'}`;
+      if (narrow) {
+        return [
+          '/ Filter',
+          ...(page.askable ? ['? Ask'] : []),
+          ...(page.editable ? [width < 48 && page.askable && page.privacy ? '1–6' : '1–6 Edit'] : []),
+          ...(page.editable && page.correct && width >= 54 ? ['0 Stack'] : []),
+          ...(page.privacy ? ['P Privacy'] : []),
+          ...(!page.editable && !page.privacy ? ['Tab Draft'] : []),
+          'Esc',
+        ].join('  ');
+      }
+      const askLabel = width >= 96 ? '? Ask about this choice' : '? Ask';
+      return [
+        '↑↓ Move',
+        '↵ Choose',
+        ...(page.askable ? [askLabel] : []),
+        ...(page.editable ? ['1–6 Edit'] : []),
+        ...(page.editable && page.correct ? ['0 Stack'] : []),
+        ...(page.privacy ? ['P Privacy'] : []),
+        '/ Filter',
+        ...(width >= 104 || (!page.editable && !page.privacy) ? ['Tab Draft'] : []),
+        `Esc ${page.detour ? 'Cancel' : 'Back'}`,
+      ].join('  ');
     }
     if (searchable(page)) {
-      if (narrow) return `${page.askable ? '? Ask' : this.overflow ? '/ Filter' : '↑↓ Move'}  ${this.overflow ? 'Tab Scroll' : '/ Filter'}  ↵ Pick  Esc Back`;
-      return `↑↓ Move    ${page.askable ? '? Ask' : 'Type to filter'}    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Back`;
+      if (narrow) {
+        return [
+          page.askable ? '? Ask' : this.overflow ? '/ Filter' : '↑↓ Move',
+          ...(page.privacy ? ['P Privacy'] : []),
+          this.overflow ? 'Tab Scroll' : '/ Filter',
+          '↵ Pick',
+          'Esc',
+        ].join('  ');
+      }
+      return [
+        '↑↓ Move',
+        page.askable ? '? Ask' : 'Type to filter',
+        ...(page.privacy ? ['P Privacy'] : []),
+        'Enter Select',
+        ...(this.overflow ? ['Tab Scroll'] : []),
+        'Esc Back',
+      ].join('   ');
     }
-    if (this.overflow) return narrow ? 'Enter Select  Tab Scroll  Esc Back' : '↑↓ Move    Enter Select    Tab Scroll details    Esc Back';
-    if (page.editable) return narrow ? 'Tab Draft  ↵ Select  Esc Back' : '↑↓ Move   Enter Select   1–6 Jump   Tab Draft   Esc Back';
+    if (page.editable) {
+      if (narrow) {
+        return [
+          '1–6 Edit',
+          ...(page.correct && width >= 52 ? ['0 Stack'] : []),
+          ...(page.privacy ? ['P Privacy'] : []),
+          this.overflow ? 'Tab Scroll' : 'Tab Draft',
+          '↵',
+          'Esc',
+        ].join('  ');
+      }
+      return [
+        '↑↓ Move',
+        'Enter Select',
+        '1–6 Edit',
+        ...(page.correct ? ['0 Stack'] : []),
+        ...(page.privacy ? ['P Privacy'] : []),
+        this.overflow ? 'Tab Scroll' : 'Tab Draft',
+        'Esc Back',
+      ].join('  ');
+    }
+    if (this.overflow) {
+      const privacy = page.privacy ? '  P Privacy' : '';
+      return narrow ? `Enter Select${privacy}  Tab Scroll  Esc Back` : `↑↓ Move   Enter Select${privacy}   Tab Scroll details   Esc Back`;
+    }
+    if (page.privacy) return narrow ? '↑↓  Enter Select  P Privacy  Esc Back' : '↑↓ Move   Enter Select   P Privacy   Esc Back';
     return '↑↓ Move    Enter Select    Esc Back';
   }
 
@@ -308,6 +369,11 @@ export class Terminal implements Screen {
       this.send({ kind: 'help' });
       return true;
     }
+    if (page.privacy && key.name === 'char' && key.text.toLowerCase() === 'p' && key.event === 'press' && !key.ctrl && !key.alt &&
+      !this.filter && !this.scrolling && page.kind !== 'input' && page.kind !== 'secret' && page.kind !== 'busy' && page.kind !== 'info') {
+      this.send({ kind: 'privacy' });
+      return true;
+    }
     if (!this.showNav && !this.scrolling && !this.filter && searchable(page) &&
       ((key.name === 'char' && !key.ctrl && !key.alt) || (key.name === 'paste' && key.text.trim())) &&
       (key.text === '/' || page.kind === 'menu')) {
@@ -338,7 +404,7 @@ export class Terminal implements Screen {
       else if (page.items.length && (!this.filter || this.filter.indices.length)) this.choose(page.index, false, key);
       return true;
     }
-    if (!page.editable) return false;
+    if (!page.editable || this.filter || this.scrolling || page.kind === 'input' || page.kind === 'secret' || page.kind === 'busy') return false;
     if (key.name === 'left' || key.name === 'right') {
       frame.focus(`${key.name === 'left' ? 'fields' : 'options'}${this.serial}`);
       return true;
@@ -457,7 +523,8 @@ export class Terminal implements Screen {
 
   private connection(frame: Frame, rect: Rect, keyIndex: number) {
     const p = this.page;
-    const intro = linesFor(p.lines, rect.columns);
+    const introSource = p.statusLines?.length ? [...p.statusLines, ...(p.lines.length ? [''] : []), ...p.lines] : p.lines;
+    const intro = linesFor(introSource, rect.columns);
     const keyHint = p.items[keyIndex]?.hint;
     const privacy = keyHint ? linesFor([keyHint], rect.columns) : [];
     const hintWidth = Math.max(1, rect.columns - 3);
@@ -598,8 +665,8 @@ export class Terminal implements Screen {
     if (portrait) landscape(frame, { ...panel, rows: portrait }, raised);
     const rect = inset(panel, [0, panel.columns >= 34 ? 2 : 1]);
     let row = portrait + 1;
-    line(frame, rect, row++, pair(p.project, p.correct ? '0 Edit' : '', rect.columns), { ...side, bold: true });
-    line(frame, rect, row++, p.stack, secondary);
+    line(frame, rect, row++, p.project, { ...side, bold: true });
+    line(frame, rect, row++, pair(p.stack, p.correct ? '0 Edit' : '', rect.columns), secondary);
     if (p.section) return;
     row += panel.rows - row >= 11 ? 2 : 1;
     const summary = p.summary;
@@ -618,6 +685,10 @@ export class Terminal implements Screen {
     if (panel.rows - row > summary.length) row++;
     if (p.editable) {
       this.list(frame, { ...rect, y: rect.y + row, rows: summary.length }, summary, true);
+      const hintRow = row + summary.length + 1;
+      if (hintRow < panel.rows) {
+        line(frame, rect, hintRow, p.privacy ? '1–6 Edit · P Privacy' : '1–6 Change answer', secondary);
+      }
     } else {
       summary.forEach((item, i) => line(frame, rect, row + i, pair(item.label, item.tag ?? '', rect.columns), side));
     }
@@ -625,8 +696,9 @@ export class Terminal implements Screen {
 
   private editor(frame: Frame, rect: Rect, compact: boolean) {
     const p = this.page;
-    if (p.lines.length) {
-      const warnings = linesFor(p.lines, rect.columns).slice(0, Math.max(0, rect.rows - 3));
+    const banners = [...(p.statusLines ?? []), ...p.lines];
+    if (banners.length) {
+      const warnings = linesFor(banners, rect.columns).slice(0, Math.max(0, rect.rows - 3));
       warnings.forEach((text, i) => line(frame, rect, i, text, { bg: night, fg: gold }));
       rect = { ...rect, y: rect.y + warnings.length, rows: rect.rows - warnings.length };
     }
@@ -658,7 +730,10 @@ export class Terminal implements Screen {
 
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
     const p = this.page;
-    const body = p.blocks ?? p.lines;
+    const rawBody = p.blocks ?? p.lines;
+    const body: readonly BodyLine[] = p.statusLines?.length
+      ? [...p.statusLines, ...(rawBody.length ? [''] : []), ...rawBody]
+      : rawBody;
     const title = p.kind === 'busy' && p.spinner ? `${process.env.NO_COLOR ? '…' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[this.tick % 10]} ${p.title}`
       : compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
     const headings = linesFor([title], rect.columns);
@@ -766,7 +841,7 @@ export class Terminal implements Screen {
         main = inset(content!, [rows >= 28 ? 2 : 1, 0]);
       } else if (p.editable && p.summary) {
         if (this.showNav) {
-          line(frame, main, 0, pair('Edit integration', p.correct ? '0 Project' : '', main.columns), accent);
+          line(frame, main, 0, pair('Edit answers (1–6)', p.correct ? '0 Stack' : '', main.columns), accent);
           this.list(frame, { ...main, y: main.y + 1, rows: Math.max(1, main.rows - 1) }, p.summary, true);
           this.list(frame, { ...main, rows: 0 }, p.items);
         } else {
@@ -780,7 +855,7 @@ export class Terminal implements Screen {
         frame.focus(`${p.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
       }
     }
-    const keys = this.shortcuts(columns < 76);
+    const keys = this.shortcuts(area.columns);
     line(frame, area, area.rows - 1, keys, muted);
   }
 }

@@ -32,6 +32,8 @@ export interface Page {
   notice?: string;
   correct?: boolean;
   editable?: boolean;
+  privacy?: boolean;
+  statusLines?: readonly string[];
   detour?: boolean;
   home?: HomePageState;
   keyIndex?: number;
@@ -40,9 +42,9 @@ export interface Page {
   spinner?: boolean;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' | 'privacy' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
-export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
+export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items' | 'statusLines'>>;
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
   update?(patch: PagePatch): void;
@@ -145,6 +147,9 @@ export class Numbered implements Screen {
       page.summary.forEach((item, index) => say(`  ${page.editable ? `g${index + 1} ` : ''}${item.label}: ${item.tag}`));
     }
     const columns = stdout.columns ?? 0;
+    if (page.statusLines?.length) {
+      page.statusLines.forEach(say);
+    }
     formatBody(page.blocks ?? page.lines, Math.min(columns > 0 ? columns : 80, 100)).forEach(say);
     const filterable = page.kind === 'menu' && searchable(page);
     let matches: number[] | undefined;
@@ -156,13 +161,20 @@ export class Numbered implements Screen {
     if (filterable) say('/query Filter · / Clear');
     if (short && page.kind === 'edit') say(`Preview: ${page.items[page.index]!.label}`);
     if (page.notice) say(page.notice);
-    if (page.editable) say(`g Draft${page.correct ? ' · g0 Project' : ''}`);
+    const hidden = page.kind === 'secret';
+    const keyMenu = page.keyIndex !== undefined;
+    const canPrivacy = Boolean(page.privacy && !hidden && !keyMenu && !page.home && page.kind !== 'input' && page.kind !== 'info' && page.kind !== 'busy');
+    const navHints: string[] = [];
+    if (page.editable) {
+      navHints.push('g1–g6 Change answer', 'g Draft');
+      if (page.correct) navHints.push('g0 Language/framework');
+    }
+    if (canPrivacy) navHints.push('p Privacy');
+    if (navHints.length) say(navHints.join(' · '));
     if (page.askable) say(`  ? Ask about these options${page.kind === 'edit' ? ' · ?2 Ask about option 2' : ''}`);
     if (page.kind === 'input' && page.placeholder) say(page.placeholder);
     if (page.kind === 'busy') say('Esc Back');
     const input = new PassThrough();
-    const hidden = page.kind === 'secret';
-    const keyMenu = page.keyIndex !== undefined;
     const rl = createInterface({ input, output: hidden || keyMenu ? undefined : stdout, terminal: true, historySize: 0 });
     stdout.write('\x1b[?2004h');
     let masked = false;
@@ -291,6 +303,7 @@ export class Numbered implements Screen {
         return;
       }
       if (page.home && answer && !/^\d+$/.test(answer)) return send({ kind: 'input', value: clean(answer) });
+      if (canPrivacy && answer.toLowerCase() === 'p') return send({ kind: 'privacy' });
       if (page.editable && answer.toLowerCase() === 's') return send({ kind: 'sandbox' });
       if (page.editable && answer === 'g') {
         page.summary!.forEach((item, index) => say(`  g${index + 1} ${item.label}: ${item.tag}`));

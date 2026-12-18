@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { test, type TestContext } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import type { DeliveryDecision } from '../src/delivery.ts';
 import type { RepoFacts } from '../src/discovery.ts';
+import { IntegrationDraft } from '../src/integration-draft.ts';
 import { planDecisionLog } from '../src/plan-decisions.ts';
 import {
   computeRevisionImpact, eventScopeForProducts, formatRevisionLines, onboardingOverview, sdkRecommendation,
   type DraftSnapshot,
 } from '../src/revision.ts';
+import { Prompter, type InteractiveShortcut } from '../src/ui.ts';
+import { Numbered, type Action, type Page, type View } from '../src/workspace-screen.ts';
 
 function sampleFacts(overrides: Partial<RepoFacts> = {}): RepoFacts {
   return {
@@ -406,4 +412,432 @@ test('computeRevisionImpact sanitizes ANSI escapes and emits no noisy boilerplat
   ]);
   const formatted = formatRevisionLines(frameworkEdited).join('\n');
   assert.doesNotMatch(formatted, /\x1b|\x07|evil/);
+});
+
+const rich = { skip: Number.parseInt(process.versions.node) < 24, timeout: 3000 };
+try {
+  import.meta.resolve('tui');
+} catch (error) {
+  if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') throw error;
+  rich.skip = true;
+}
+
+async function tuiRig(t: TestContext, view: View, cols = 100, rows = 28) {
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: cols, rows });
+  let bytes = '';
+  output.on('data', (chunk) => { bytes += chunk; });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
+  const ui = new Terminal(input, output);
+  t.after(() => { ui.release(); process.env = env; });
+  const actions: Action[] = [];
+  const page: Page = { project: 'shop', stack: 'TypeScript · Next.js', items: [], lines: [], index: 0, ...view };
+  const app = ui.show(page, (action) => actions.push(action));
+  const resize = (columns: number, nextRows: number) => {
+    Object.assign(output, { columns, rows: nextRows });
+    output.emit('resize');
+    app.settle();
+    assert.equal(app.screen().length, nextRows);
+  };
+  return { input, output, ui, app, actions, resize, screen: () => app.screen().join('\n'), written: () => bytes };
+}
+
+test('IntegrationDraft.editor surfaces SDK recommendation beside the matching option, updates on language change, and details supplier payouts', () => {
+  const draft = new IntegrationDraft({
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+    client: 'claude',
+    mode: 'auto',
+  }, { sdkSource: 'developer', notificationSource: 'default' });
+
+  const initial = draft.snapshot('TypeScript', 'Next.js');
+
+  const declaredContext = {
+    language: { value: 'TypeScript', source: 'detected' as const },
+    straddleSdk: { package: '@straddlecom/straddle', version: '^1.2.0', manifest: 'package.json' },
+  };
+  const declaredEditor = draft.editor('sdk', 'TypeScript', sdkRecommendation(declaredContext));
+  const tsItem = declaredEditor.items.find((item) => item.label === 'TypeScript')!;
+  const pyItem = declaredEditor.items.find((item) => item.label === 'Python')!;
+  assert.equal(tsItem.tag, 'Recommended');
+  assert.equal(tsItem.hint, 'Declared in package.json (@straddlecom/straddle).');
+  assert.equal(pyItem.tag, undefined);
+
+  const correctedContext = {
+    language: { value: 'Python', source: 'developer' as const },
+    straddleSdk: declaredContext.straddleSdk,
+  };
+  const correctedEditor = draft.editor('sdk', 'Python', sdkRecommendation(correctedContext));
+  assert.equal(correctedEditor.items.find((item) => item.label === 'TypeScript')!.tag, undefined);
+  assert.equal(correctedEditor.items.find((item) => item.label === 'Python')!.tag, 'Recommended');
+  assert.equal(correctedEditor.items.find((item) => item.label === 'Python')!.hint, 'Matches your Python project.');
+
+  const unsupportedEditor = draft.editor('sdk', 'Rust', sdkRecommendation({
+    language: { value: 'Rust', source: 'developer' },
+    straddleSdk: declaredContext.straddleSdk,
+  }));
+  assert.equal(unsupportedEditor.items.some((item) => item.tag === 'Recommended'), false);
+
+  const productsEditor = draft.editor('products', 'TypeScript', sdkRecommendation(declaredContext));
+  const bothItem = productsEditor.items.find((item) => item.label === 'Charges and payouts')!;
+  assert.match(bothItem.detail!, /paying suppliers/);
+  assert.match(bothItem.detail!, /charge\.event\.v1 and payout\.event\.v1/);
+
+  draft.jump('products');
+  draft.choose('products', 2);
+  assert.equal(initial.answers.products, 'charges', 'snapshot must stay isolated from later draft mutations');
+  const impact = draft.revisionImpact({
+    initial,
+    language: 'TypeScript',
+    framework: 'Next.js',
+    context: declaredContext,
+  });
+  assert.deepEqual(impact.changed, [
+    { field: 'products', label: 'Products', from: 'Charges', to: 'Charges and payouts' },
+  ]);
+  assert.equal(impact.eventsSummary, 'charge.event.v1 and payout.event.v1');
+  assert.equal(draft.answers.sdk, 'TypeScript');
+  assert.equal(draft.answers.client, 'claude');
+  assert.equal(draft.answers.mode, 'auto');
+});
+
+test('Terminal TUI exposes 1–6 edit, 0 stack, and non-committing P privacy shortcuts and renders statusLines cleanly at narrow widths and NO_COLOR', rich, async (t) => {
+  const draft = new IntegrationDraft({
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+    client: 'claude',
+    mode: 'auto',
+  }, { sdkSource: 'developer', notificationSource: 'default' });
+
+  const editRig = await tuiRig(t, {
+    kind: 'edit',
+    field: 2,
+    editable: true,
+    correct: true,
+    privacy: true,
+    askable: true,
+    summary: draft.summary(),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+  }, 110, 30);
+  assert.match(editRig.screen(), /1–6 Edit/);
+  assert.match(editRig.screen(), /0 (?:Stack|Edit)/);
+  assert.match(editRig.screen(), /P Privacy/);
+  assert.doesNotMatch(editRig.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+
+  for (const [cols, rows] of [[52, 16], [40, 12]] as const) {
+    editRig.resize(cols, rows);
+    assert.match(editRig.screen(), /\/ Filter/);
+    assert.match(editRig.screen(), /P Privacy/);
+  }
+  editRig.app.type('p');
+  assert.deepEqual(editRig.actions, [{ kind: 'privacy' }]);
+  editRig.ui.release();
+
+  const reviewRig = await tuiRig(t, {
+    kind: 'review',
+    title: 'Review your integration',
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    statusLines: [
+      'Complete: Setup, Plan',
+      'Now: Checking Straddle skills',
+      'Waiting on you: Yes — review your choices',
+    ],
+    lines: ['Start with straddle-setup.'],
+    items: [{ label: 'Check skills and agent' }, { label: 'Edit decisions' }],
+  }, 56, 18);
+  assert.match(reviewRig.screen(), /Complete: Setup, Plan/);
+  assert.match(reviewRig.screen(), /Now: Checking Straddle skills/);
+  assert.match(reviewRig.screen(), /1–6 Edit/);
+  assert.match(reviewRig.screen(), /P Privacy/);
+  reviewRig.app.type('P');
+  assert.deepEqual(reviewRig.actions, [{ kind: 'privacy' }]);
+  reviewRig.ui.release();
+
+  const correctRig = await tuiRig(t, {
+    kind: 'review',
+    title: 'Review your integration',
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    lines: ['Start with straddle-setup.'],
+    items: [{ label: 'Check skills and agent' }],
+  }, 100, 28);
+  correctRig.app.type('0');
+  assert.deepEqual(correctRig.actions, [{ kind: 'correct' }]);
+  correctRig.ui.release();
+
+  const busyRig = await tuiRig(t, {
+    kind: 'busy',
+    title: 'Checking Straddle skills…',
+    statusLines: ['Complete: None yet', 'Now: Checking skills', 'Waiting on you: No — working'],
+    lines: ['Your draft is kept. Press Esc to return.'],
+  }, 50, 16);
+  assert.match(busyRig.screen(), /Now: Checking skills/);
+  busyRig.ui.update({ statusLines: ['Complete: Skills', 'Now: Checking Claude Code', 'Waiting on you: No — working'] });
+  busyRig.app.settle();
+  assert.match(busyRig.screen(), /Complete: Skills/);
+  assert.match(busyRig.screen(), /Now: Checking Claude Code/);
+});
+
+test('Terminal TUI never intercepts p or 0 while typing in filter, text input, secret key, or Home question fields', rich, async (t) => {
+  const draft = new IntegrationDraft({ sdk: 'TypeScript' });
+
+  const filterRig = await tuiRig(t, {
+    kind: 'edit',
+    field: 2,
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    ...draft.editor('sdk', 'TypeScript', 'TypeScript'),
+  }, 100, 28);
+  filterRig.app.type('/py');
+  assert.deepEqual(filterRig.actions, []);
+  assert.match(filterRig.screen(), /Filter: py/);
+  assert.match(filterRig.screen(), /> Python/);
+  filterRig.app.type('0');
+  assert.deepEqual(filterRig.actions, []);
+  assert.match(filterRig.screen(), /Filter: py0/);
+  filterRig.ui.release();
+
+  const inputRig = await tuiRig(t, {
+    kind: 'input',
+    title: 'Which framework?',
+    editable: true,
+    correct: true,
+    privacy: true,
+  }, 80, 24);
+  inputRig.app.type('phoenix0p');
+  assert.deepEqual(inputRig.actions, []);
+  inputRig.app.press('enter');
+  assert.deepEqual(inputRig.actions, [{ kind: 'input', value: 'phoenix0p' }]);
+  inputRig.ui.release();
+
+  const secretRig = await tuiRig(t, {
+    kind: 'secret',
+    title: 'Sandbox API key',
+    editable: true,
+    correct: true,
+    privacy: true,
+  }, 80, 24);
+  secretRig.input.write('p0secret\r');
+  assert.deepEqual(secretRig.actions, [{ kind: 'input', value: 'p0secret' }]);
+  assert.doesNotMatch(secretRig.written(), /p0secret/);
+  secretRig.ui.release();
+
+  const keyMenuRig = await tuiRig(t, {
+    kind: 'menu',
+    title: 'Set up Sandbox first',
+    keyIndex: 0,
+    editable: true,
+    correct: true,
+    privacy: true,
+    items: [
+      { label: 'Enter a key', hint: 'Check before saving.' },
+      { label: 'Plan without credentials', hint: 'No writes.' },
+    ],
+  }, 80, 24);
+  keyMenuRig.input.write('p0menuKey\r');
+  assert.deepEqual(keyMenuRig.actions, [{ kind: 'input', value: 'p0menuKey' }]);
+  assert.doesNotMatch(keyMenuRig.written(), /p0menuKey/);
+  keyMenuRig.ui.release();
+
+  const homeRig = await tuiRig(t, {
+    kind: 'home',
+    title: 'Straddle Wizard',
+    project: 'shop',
+    privacy: true,
+    correct: true,
+    items: [{ label: 'Ask about public docs' }, { label: 'Build an integration' }],
+    home: { draft: '', placeholder: 'Ask a question', suggest: () => ({}) },
+  }, 80, 24);
+  homeRig.app.type('p0 payouts?');
+  assert.deepEqual(homeRig.actions, []);
+  homeRig.app.press('enter');
+  assert.deepEqual(homeRig.actions, [{ kind: 'input', value: 'p0 payouts?' }]);
+  homeRig.ui.release();
+});
+
+test('Numbered renders edit/privacy hints and statusLines, emits privacy without committing, and keeps p as text in input/secret/home', (t) => {
+  const stdin = Object.assign(new PassThrough(), { isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; } });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  let out = '';
+  stdout.on('data', (chunk) => { out += String(chunk); });
+  const screen = new Numbered({ stdin, stdout });
+  t.after(() => screen.release());
+
+  const line = (value: string) => {
+    stdin.write(value);
+    stdin.write('\r');
+  };
+  const draft = new IntegrationDraft({ products: 'charges', sdk: 'TypeScript' });
+
+  const editActions: Action[] = [];
+  screen.show({
+    kind: 'edit',
+    title: 'Which SDK will your app use?',
+    project: 'shop',
+    stack: 'TypeScript · Next.js',
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    statusLines: ['Complete: Review\x1b]0;unsafe\x07', 'Now: Choose SDK'],
+    lines: [],
+    items: [{ label: 'TypeScript', tag: 'Recommended' }, { label: 'Python' }],
+    index: 0,
+  }, (action) => editActions.push(action));
+
+  assert.match(out, /Complete: Review/);
+  assert.doesNotMatch(out, /unsafe|\x1b\]0;/);
+  assert.match(out, /g1–g6 Change answer · g Draft · g0 Language\/framework · p Privacy/);
+  line('p');
+  assert.deepEqual(editActions, [{ kind: 'privacy' }]);
+
+  const navActions: Action[] = [];
+  screen.show({
+    kind: 'review',
+    title: 'Review your integration',
+    project: 'shop',
+    stack: 'TypeScript · Next.js',
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    lines: [],
+    items: [{ label: 'Continue' }],
+    index: 0,
+  }, (action) => navActions.push(action));
+  line('g0');
+  assert.deepEqual(navActions, [{ kind: 'correct' }]);
+
+  const inputActions: Action[] = [];
+  screen.show({
+    kind: 'input',
+    title: 'Which framework?',
+    project: 'shop',
+    stack: '',
+    privacy: true,
+    lines: [],
+    items: [],
+    index: 0,
+  }, (action) => inputActions.push(action));
+  line('p');
+  assert.deepEqual(inputActions, [{ kind: 'input', value: 'p' }]);
+
+  const secretActions: Action[] = [];
+  screen.show({
+    kind: 'secret',
+    title: 'Sandbox key',
+    project: 'shop',
+    stack: '',
+    privacy: true,
+    lines: [],
+    items: [],
+    index: 0,
+  }, (action) => secretActions.push(action));
+  line('p');
+  assert.deepEqual(secretActions, [{ kind: 'input', value: 'p' }]);
+
+  const homeActions: Action[] = [];
+  screen.show({
+    kind: 'home',
+    title: 'Straddle Wizard',
+    project: 'shop',
+    stack: '',
+    privacy: true,
+    lines: [],
+    items: [{ label: 'Ask' }, { label: 'Build an integration' }],
+    index: 0,
+    home: { draft: '', placeholder: '', suggest: () => ({}) },
+  }, (action) => homeActions.push(action));
+  line('p');
+  assert.deepEqual(homeActions, [{ kind: 'input', value: 'p' }]);
+});
+
+test('Prompter.choose with shortcuts keeps piped input unchanged and executes non-committing stay/return shortcuts on interactive TTY', { timeout: 3000 }, async (t) => {
+  const options = [
+    { label: 'Charges', value: 'charges' as const, hint: 'Collect payments' },
+    { label: 'Payouts', value: 'payouts' as const, hint: 'Send money' },
+  ];
+
+  let pipedShortcutCalls = 0;
+  const pipedShortcuts: InteractiveShortcut<'charges' | 'payouts'>[] = [
+    { key: 'p', label: 'Privacy', run: async () => { pipedShortcutCalls++; return { kind: 'stay' }; } },
+    { key: 'b', label: 'Back', run: async () => { pipedShortcutCalls++; return { kind: 'return', value: 'payouts' }; } },
+  ];
+
+  const runPiped = async (withShortcuts: boolean) => {
+    const input = Object.assign(new PassThrough(), { isTTY: false });
+    const output = Object.assign(new PassThrough(), { isTTY: false });
+    let text = '';
+    output.on('data', (chunk) => { text += String(chunk); });
+    const io = new Prompter(input, output, true);
+    input.end('p\nb\n2\n');
+    const value = await io.choose('Which product?', options, undefined, undefined, undefined, undefined, withShortcuts ? pipedShortcuts : undefined);
+    return { value, text };
+  };
+
+  const withoutShortcuts = await runPiped(false);
+  const withShortcuts = await runPiped(true);
+  assert.equal(withShortcuts.value, 'payouts');
+  assert.equal(withShortcuts.text, withoutShortcuts.text);
+  assert.match(withShortcuts.text, /Enter a number from 1 to 2\./);
+  assert.doesNotMatch(withShortcuts.text, /Privacy|Back/);
+  assert.equal(pipedShortcutCalls, 0);
+
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  t.after(() => { process.env = env; });
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false, setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+  let ttyOut = '';
+  output.on('data', (chunk) => { ttyOut += String(chunk); });
+  const see = async (needle: string) => {
+    while (!stripAnsi(ttyOut).includes(needle)) await once(output, 'data', { signal: t.signal });
+    const snapshot = stripAnsi(ttyOut);
+    ttyOut = '';
+    return snapshot;
+  };
+  const io = new Prompter(input, output, true);
+
+  let privacyVisits = 0;
+  const ttyShortcuts: InteractiveShortcut<'charges' | 'payouts' | 'back'>[] = [
+    { key: 'p', label: 'Privacy', run: async () => { privacyVisits++; io.say('Privacy details shown.'); return { kind: 'stay' }; } },
+    { key: 'b', label: 'Back', run: async () => ({ kind: 'return', value: 'back' }) },
+  ];
+
+  const firstPrompt = io.choose<'charges' | 'payouts' | 'back'>('Which product?', options, 0, undefined, undefined, undefined, ttyShortcuts);
+  const firstScreen = await see('Choose [1]:');
+  assert.match(firstScreen, /p Privacy · b Back/);
+  input.write('P');
+  input.write('\r');
+  const reprompt = await see('Choose [1]:');
+  assert.match(reprompt, /Privacy details shown\./);
+  assert.match(reprompt, /Which product\?/);
+  assert.equal(privacyVisits, 1);
+  input.write('1');
+  input.write('\r');
+  assert.equal(await firstPrompt, 'charges');
+
+  const secondPrompt = io.choose<'charges' | 'payouts' | 'back'>('Which product?', options, 0, undefined, undefined, undefined, ttyShortcuts);
+  await see('Choose [1]:');
+  input.write('b');
+  input.write('\r');
+  assert.equal(await secondPrompt, 'back');
 });
