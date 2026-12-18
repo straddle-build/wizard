@@ -8,17 +8,19 @@ import {
   ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
   type InlineOptions,
 } from './choice-ask.ts';
+import { bundleLabel } from './bundle.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
-import { agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
 import { savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
-import { INTEGRATION_PLAN, MIGRATION_PLAN, type WizardEnvironment } from './programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type WizardEnvironment } from './programs.ts';
 import { planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
+import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
@@ -26,6 +28,8 @@ import { Prompter, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
 import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
+
+export type LaunchChoice = 'start' | 'stop' | 'edit';
 
 export class Workspace extends Prompter {
   private readonly screen: Screen;
@@ -43,6 +47,8 @@ export class Workspace extends Prompter {
   private summary?: Page['summary'];
   private notice?: string;
   private printOnExit?: string;
+  private facts?: RepoFacts;
+  private readinessDetails?: readonly string[];
   checked?: ClientState;
   sandbox?: SandboxSession;
   logAvailable = false;
@@ -287,6 +293,8 @@ export class Workspace extends Prompter {
   project(repo: string) {
     this.repo = repo;
     this.stack = '';
+    this.facts = undefined;
+    this.readinessDetails = undefined;
     this.summary = undefined;
     this.notice = undefined;
     this.checked = undefined;
@@ -295,16 +303,39 @@ export class Workspace extends Prompter {
     this.blocks = [];
   }
 
-  review(facts: RepoFacts, context: Receipt['context'], providers: string) {
+  setReadinessDetails(lines: readonly string[]) {
+    this.readinessDetails = [...lines];
+  }
+
+  async showPrivacy(facts = this.facts): Promise<void> {
+    await this.show(this.page({
+      kind: 'info',
+      title: 'Privacy and data',
+      detour: true,
+      notice: this.summary ? 'Your draft hasn’t changed.' : undefined,
+      lines: privacyLines(facts),
+    }));
+  }
+
+  review(facts: RepoFacts, context: Receipt['context'], providers: string, program: ProgramName = 'integration') {
+    this.facts = facts;
     this.reviewing = true;
     this.stack = `${clean(context.language.value)} · ${clean(context.framework.value)}`;
+    const overview = onboardingOverview({
+      facts,
+      context,
+      program,
+      skills: programSkills(program, facts.providers),
+      providersText: providers,
+      surface: 'workspace',
+    });
     this.say(this.stack);
     this.say(clean(facts.root));
-    this.say(`Straddle SDK: ${facts.straddleSdk?.package ?? 'not detected'}`);
-    if (facts.straddleUsage) this.say(`Existing Straddle calls: ${facts.straddleUsage.files.slice(0, 3).map(clean).join(', ')}`);
-    this.say(`Payment providers: ${clean(providers)}`);
-    if (facts.bankLink) this.say('Plaid Link found. Your agent will ask about keeping it or switching to Bridge.');
-    if (facts.truncated || facts.errors.length) this.say('Some files could not be checked. Review the detected project before continuing.');
+    for (const line of overview.found.slice(1)) this.say(line);
+    this.say('');
+    this.say(`What happens next: ${overview.next}`);
+    this.say(`Permissions: ${overview.permissions}`);
+    this.say(overview.adjustHint);
   }
 
   override async ask(question: string): Promise<string | null> {
@@ -326,13 +357,50 @@ export class Workspace extends Prompter {
     return action.kind === 'choose' ? options[action.index]?.value ?? null : null;
   }
 
-  async launch(label: string, steps: string, previous: boolean) {
-    const action = await this.show(this.page({
-      kind: 'menu', title: `Start ${label} here?`,
-      ...this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]),
-      items: [{ label: 'Start' }, { label: 'Stop and resume later' }],
-    }));
-    return action.kind === 'choose' && action.index === 0;
+  async launch(
+    label: string,
+    steps: string,
+    previous: boolean,
+    options?: {
+      readonly details?: readonly string[];
+      readonly canEdit?: boolean;
+    },
+  ): Promise<LaunchChoice> {
+    const body = this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]);
+    const details = options?.details ?? this.readinessDetails ?? [];
+    const items: Array<{ label: string; hint?: string; value: 'start' | 'stop' | 'details' | 'edit' }> = [
+      { label: 'Start', value: 'start' },
+      { label: 'Stop and resume later', value: 'stop' },
+      ...(details.length > 0 ? [{ label: 'Configuration details', hint: 'Skill bundle, plugin, MCP, and session settings', value: 'details' as const }] : []),
+      ...(options?.canEdit ? [{ label: 'Change an answer', hint: 'Revise your integration choices before starting', value: 'edit' as const }] : []),
+    ];
+    for (; ;) {
+      const action = await this.show(this.page({
+        kind: 'menu',
+        title: `Start ${label} here?`,
+        privacy: true,
+        ...body,
+        items: items.map(({ label: itemLabel, hint }) => ({ label: itemLabel, hint })),
+      }));
+      if (action.kind === 'privacy') {
+        await this.showPrivacy();
+        continue;
+      }
+      if (action.kind !== 'choose') return 'stop';
+      const picked = items[action.index]?.value;
+      if (picked === 'details') {
+        await this.show(this.page({
+          kind: 'info',
+          title: 'Configuration details',
+          detour: true,
+          notice: this.summary ? 'Your draft hasn’t changed.' : undefined,
+          lines: details.map(clean),
+        }));
+        continue;
+      }
+      if (picked === 'edit') return 'edit';
+      return picked === 'start' ? 'start' : 'stop';
+    }
   }
 
   async handoff(label: string | null, handoff: Handoff, earlier: string) {
@@ -417,7 +485,7 @@ export class Workspace extends Prompter {
     return connectSandbox(view => this.show(this.page({ ...view, notice: undefined })), repo, env, pending, { release: () => this.release() });
   }
 
-  async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
+  async configure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Readonly<Record<string, Choices['sdk']>> = SDK_FOR_LANGUAGE,
     saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
     const probeController = new AbortController();
     try {
@@ -427,13 +495,16 @@ export class Workspace extends Prompter {
     }
   }
 
-  private async runConfigure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Record<string, Choices['sdk']>,
+  private async runConfigure(context: Receipt['context'], opts: JourneyOptions, sdkForLanguage: Readonly<Record<string, Choices['sdk']>>,
     probeSignal: AbortSignal, saved?: Receipt, correct?: () => Promise<void>, fresh = false) {
     let detection: PickerDetection | undefined;
     const scope = saved ?? opts;
     const setupDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-setup')?.done;
     const legacyAdopted = isAdoptedReceipt(saved);
-    const planDone = !fresh && !!stepRecord(scope.repo, scope.exclude, 'straddle-plan', saved?.program, saved?.context.addCapability, legacyAdopted)?.done;
+    const integrationPlanApproval = fresh ? null
+      : planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted);
+    const planDone = integrationPlanApproval?.state === 'approved';
+    const pendingChoices = planDone && saved?.context.planRevisionFor === integrationPlanApproval.hash ? context.choices : undefined;
     const savedChoice = savedDelivery(context);
     let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
     let deliveryEdited = false;
@@ -441,12 +512,12 @@ export class Workspace extends Prompter {
       fresh,
       saved: developerDelivery,
     });
-    const savedModel = planChoice('integrationType', planLog.settled.integrationType);
-    const savedProducts = planChoice('products', planLog.settled.products);
-    const savedSdk = planChoice('sdk', planLog.settled.sdk);
-    const detectedSdk = detectSdkForContext(context);
+    const settled = pendingChoices ? undefined : planLog.settled;
+    const savedModel = planChoice('integrationType', settled?.integrationType);
+    const savedProducts = planChoice('products', settled?.products);
+    const savedSdk = planChoice('sdk', settled?.sdk);
     const developerSdk = context.choices?.sdk && context.sdkSource !== 'detected' ? context.choices.sdk : undefined;
-    const initialSdk = savedSdk ?? developerSdk ?? detectedSdk;
+    const initialSdk = pendingChoices?.sdk ?? savedSdk ?? developerSdk ?? detectSdkForContext(context);
     const initialSdkSource: SdkSource = savedSdk || developerSdk ? 'developer' : 'detected';
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
@@ -470,6 +541,24 @@ export class Workspace extends Prompter {
       detectedDeliveries: detectedDeliveries(context.straddleUsage),
       sdkSource: initialSdkSource,
     });
+    const baselineAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = { ...draft.answers };
+    const baseline: {
+      language: string;
+      framework: string;
+      answers: { -readonly [K in keyof Answers]?: Answers[K] };
+      sdkSource: SdkSource;
+    } = {
+      language: context.language.value,
+      framework: context.framework.value,
+      answers: baselineAnswers,
+      sdkSource: draft.sdkSource,
+    };
+    const recordBaseline = <K extends Field>(key: K) => {
+      if (baseline.answers[key] === undefined && draft.answers[key] !== undefined) {
+        baseline.answers[key] = draft.answers[key];
+        if (key === 'sdk') baseline.sdkSource = draft.sdkSource;
+      }
+    };
     const resolveDraftDelivery = () => resolveDelivery({
       planRow: planLog.byKey.notificationPath,
       migrationPath,
@@ -484,6 +573,28 @@ export class Workspace extends Prompter {
     const env = sandboxEnv(opts.env);
     let connection: Connection | undefined;
     let changeConnection = true;
+    let integrationTypeEdited = false;
+    const migrationPlanApproval = !fresh && migrationPath
+      ? planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN)
+      : null;
+    const computeDraftImpact = (currentAccess: SandboxSession['access'], currentDelivery: ReturnType<typeof resolveDraftDelivery>) => {
+      const snapshot = draft.snapshot(context.language.value, context.framework.value);
+      const effectiveSnapshot: DraftSnapshot = developerDelivery && developerDelivery.value !== snapshot.answers.notificationPath
+        ? {
+          ...snapshot,
+          answers: { ...snapshot.answers, notificationPath: developerDelivery.value },
+        }
+        : snapshot;
+      return computeRevisionImpact({
+        initial: baseline,
+        current: effectiveSnapshot,
+        context,
+        access: currentAccess,
+        delivery: currentDelivery,
+        planLog,
+        planApproved: planDone,
+      });
+    };
     for (; ;) {
       const language = context.language.value;
       this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
@@ -493,6 +604,7 @@ export class Workspace extends Prompter {
         if (choice) {
           connection = choice;
           draft.setAccess(choice.session.access, choice.session.workspace);
+          recordBaseline('integrationType');
           this.summary = draft.summary();
         }
         changeConnection = false;
@@ -504,6 +616,7 @@ export class Workspace extends Prompter {
         const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: savedPref, readiness });
         if (resolved.kind === 'active' && !draft.answers.client) {
           draft.answers.client = resolved.name;
+          recordBaseline('client');
           if (draft.active === 'client') draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
           this.summary = draft.summary();
         } else if ((resolved.kind === 'choose' || resolved.kind === 'none') && resolved.blocked) {
@@ -516,20 +629,32 @@ export class Workspace extends Prompter {
       const { session } = connection;
       const { access } = session;
       this.notice = `S Change · ${connectionLabel(session)}${connection.save ? ' · pending' : ''}`;
-      const shared = { editable: true, correct: !!correct, detour: !!draft.origin };
+      const shared = { editable: true, correct: !!correct, privacy: true, detour: !!draft.origin };
       const field = draft.active;
+      const currentDelivery = resolveDraftDelivery();
+      const impact = computeDraftImpact(access, currentDelivery);
       if (field !== 'review') {
         const clientPicker = field === 'client'
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
           : undefined;
-        const editor = field === 'client' ? clientPicker! : draft.editor(field, language, detectSdkForContext(context) ?? sdkForLanguage[language], access);
+        const editor = field === 'client' ? clientPicker! : draft.editor(
+          field, language, sdkRecommendation(context) ?? (Object.hasOwn(sdkForLanguage, language) ? sdkForLanguage[language] : undefined), access,
+        );
         let client = draft.answers.client;
         const deliveryConflictLines = field === 'notificationPath'
-          ? deliveryLines(resolveDraftDelivery(), 'tui').filter((line) => line.startsWith('Conflict:') || line.startsWith('Warning:'))
+          ? deliveryLines(currentDelivery, 'tui').filter((line) => line.startsWith('Conflict:') || line.startsWith('Warning:'))
+          : [];
+        const fieldFollowUps = impact.needsDecision
+          .filter((item) => item.field === field || (field === 'integrationType' && item.field === 'connection'))
+          .map((item) => `Needs decision (${item.label}): ${item.reason}`);
+        const revisionNotice = impact.changed.length > 0
+          ? [`Changed: ${impact.changed.map((c) => `${c.label}: ${c.from} → ${c.to}`).join(' · ')}`]
           : [];
         const pageLines = [
           ...(saveWarning ? [saveWarning] : []),
           ...(field === 'client' && blockedNotice ? [blockedNotice] : []),
+          ...revisionNotice,
+          ...fieldFollowUps,
           ...deliveryConflictLines,
         ];
         saveWarning = undefined;
@@ -545,6 +670,7 @@ export class Workspace extends Prompter {
             item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
           if (picked && !client) {
             draft.answers.client = client = picked;
+            recordBaseline('client');
             page.summary = this.summary = draft.summary();
             blockedNotice = undefined;
           }
@@ -558,11 +684,15 @@ export class Workspace extends Prompter {
             items: [{ label: 'Keep editing' }, { label: 'Discard and go Home' }]
           }));
           if (cancel.kind === 'choose' && cancel.index === 1) return null;
+        } else if (action.kind === 'privacy') {
+          await this.showPrivacy();
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
         else if (action.kind === 'sandbox') changeConnection = true;
         else if (action.kind === 'choose') {
           if (field !== 'client') {
             draft.choose(field, action.index);
+            recordBaseline(field);
+            if (field === 'integrationType') integrationTypeEdited = true;
             if (field === 'notificationPath' && draft.answers.notificationPath && draft.answers.notificationPath !== 'not decided') {
               developerDelivery = { value: draft.answers.notificationPath as Delivery, source: 'developer' };
               deliveryEdited = true;
@@ -570,8 +700,7 @@ export class Workspace extends Prompter {
               if (resolved.value) draft.answers.notificationPath = resolved.value;
               draft.notificationSource = resolved.source;
             }
-          }
-          else {
+          } else {
             const choice = clientPicker!.items[action.index]!.value;
             if (choice === 'catalog') {
               await this.browseSetup(detection!, opts.env);
@@ -579,6 +708,8 @@ export class Workspace extends Prompter {
               detection = undefined;
             } else {
               draft.chooseAgent(choice);
+              recordBaseline('client');
+              recordBaseline('mode');
               blockedNotice = undefined;
               if (choice !== 'existing') {
                 try {
@@ -600,18 +731,18 @@ export class Workspace extends Prompter {
       const answers = draft.complete()!;
       const { client, mode, ...choices } = answers;
       const label = client === 'existing' ? 'your coding agent' : CLIENT_LABEL[client];
-      const model = savedModel ?? choices.integrationType;
+      const model = savedModel && !integrationTypeEdited ? savedModel : choices.integrationType;
       const mismatch = access && !modelMatches(access, model);
-      const currentDelivery = resolveDraftDelivery();
-      const planApproval = !fresh && currentDelivery.conflicts.some((c) => c.kind === 'plan')
-        ? (currentDelivery.planOrigin === 'migration-plan'
-          ? { skill: 'straddle-migrate' as const, approval: planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN) }
-          : planDone
-            ? { skill: 'straddle-plan' as const, approval: planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted) }
-            : null)
+      const choicesEdited = impact.changed.some((c) => c.field === 'products' || c.field === 'integrationType' || c.field === 'sdk');
+      const deliveryPlanConflict = currentDelivery.conflicts.some((c) => c.kind === 'plan');
+      const choicePlanConflict = impact.needsDecision.some((d) => d.field === 'plan');
+      const planApproval = !fresh && (deliveryPlanConflict || choicePlanConflict)
+        ? (deliveryPlanConflict && currentDelivery.planOrigin === 'migration-plan'
+          ? (migrationPlanApproval ? { skill: 'straddle-migrate' as const, approval: migrationPlanApproval } : null)
+          : integrationPlanApproval ? { skill: 'straddle-plan' as const, approval: integrationPlanApproval } : null)
         : null;
       const planRevision = planApproval?.approval.state === 'approved' && planApproval.approval.hash
-        && (deliveryEdited || saved?.context.planRevisionFor === planApproval.approval.hash)
+        && (deliveryEdited || choicesEdited || saved?.context.planRevisionFor === planApproval.approval.hash)
         ? planApproval.skill
         : null;
       const needKey = setupDone && planDone && !planRevision && session.kind !== 'connected' && session.kind !== 'saved';
@@ -624,9 +755,13 @@ export class Workspace extends Prompter {
             : 'Wizard will ask before saving the verified key for the CLI.';
       const conflict = model === 'not decided'
         ? `${access} access. ${access === 'Embed' ? 'Choose SaaS or Marketplace.' : 'Choose Direct or change the key.'}`
-        : `${savedModel ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
+        : `${savedModel && !integrationTypeEdited ? 'Plan' : 'Draft'}: ${model}. Key: ${access}. ${access === 'Direct' ? 'A platform needs Embed access.' : 'Direct needs a key for your own business.'}`;
       const mixedDelivery = currentDelivery.conflicts.some((c) => c.kind === 'mixed');
       const deliveryReviewLines = deliveryLines(currentDelivery, 'tui');
+      const revisionLines = impact.changed.length > 0 || impact.needsDecision.length > 0
+        ? ['Revised scope:', ...formatRevisionLines(impact)]
+        : [];
+      const planRevisionSubject = deliveryPlanConflict ? 'Payment updates' : 'Choices';
       const warningLines = saveWarning ? [saveWarning] : [];
       saveWarning = undefined;
       const review = this.page({
@@ -634,24 +769,29 @@ export class Workspace extends Prompter {
         title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : mixedDelivery ? 'Resolve payment updates' : 'Review your integration',
         lines: [
           ...warningLines,
-          ...(mismatch ? [conflict, ...(savedModel ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
+          ...(mismatch ? [conflict, ...(savedModel && !integrationTypeEdited ? ['The saved plan sets this model. Change the connection or revise the plan in your agent.'] : [])] : []),
+          ...revisionLines,
           ...deliveryReviewLines,
           ...(planRevision ? [first === planRevision
-            ? `Payment updates now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
-            : `Payment updates now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
+            ? `${planRevisionSubject} now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
+            : `${planRevisionSubject} now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
           mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
-          ...(status ? [status.progress, 'Decisions in a saved plan take precedence. To change the plan, review it with your agent.'] : []),
+          ...(status ? [status.progress, ...(planRevision ? [] : ['Decisions in a saved plan take precedence. To change the plan, review it with your agent.'])] : []),
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
           'Returning to Wizard is optional. Companion won’t start automatically.',
         ], items: [
-          { label: mismatch && !savedModel ? 'Edit business model' : mismatch || needKey ? 'Change connection' : mixedDelivery ? 'Edit payment updates' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
-          { label: mismatch && !savedModel ? 'Change connection' : 'Edit decisions' },
+          { label: mismatch && !(savedModel && !integrationTypeEdited) ? 'Edit business model' : mismatch || needKey ? 'Change connection' : mixedDelivery ? 'Edit payment updates' : client === 'existing' ? 'Check skills' : 'Check skills and agent' },
+          { label: mismatch && !(savedModel && !integrationTypeEdited) ? 'Change connection' : 'Edit decisions' },
           { label: 'Discard draft and go Home' },
         ]
       });
       const action = await this.show(review);
+      if (action.kind === 'privacy') {
+        await this.showPrivacy();
+        continue;
+      }
       if (action.kind === 'correct') {
         await correct?.();
         draft.setDetectedSdk(detectSdkForContext(context));
@@ -661,7 +801,7 @@ export class Workspace extends Prompter {
       if (action.kind === 'jump') { draft.jump(fields[action.index]!); continue; }
       if (action.kind === 'sandbox') { changeConnection = true; continue; }
       if (action.kind === 'choose' && action.index === 2) return null;
-      if (action.kind === 'choose' && mismatch && !savedModel) {
+      if (action.kind === 'choose' && mismatch && !(savedModel && !integrationTypeEdited)) {
         if (action.index === 0) draft.jump('integrationType');
         else changeConnection = true;
         continue;
@@ -694,17 +834,55 @@ export class Workspace extends Prompter {
           }
           break;
         }
-        const proceed = await this.show(this.page({
-          kind: 'menu', title: `Continue with ${label}?`, lines: [
-            `First: ${first}.`,
-            ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
-            `Straddle skills v${result.bundle.pluginVersion} · ${mode === 'manual' ? 'Use existing session' : `${label} ${clean(result.state!.version!)}`}`,
-            saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
-            'Wizard asks before installing a plugin or starting an agent.', ...result.lines.map(clean),
-          ], items: [{ label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' }, { label: 'Back to draft' }],
-          index: connection.save ? 1 : 0,
-        }));
-        if (proceed.kind !== 'choose' || proceed.index !== 0) break;
+        const configDetails = [
+          `Skill bundle: ${bundleLabel(result.bundle)}`,
+          `Agent: ${mode === 'manual' ? `${label} (existing session)` : `${label} ${clean(result.state?.version ?? 'installed')}`}`,
+          ...(result.state ? [
+            `Straddle plugin: ${result.state.plugin.state}${result.state.plugin.version ? ` (${clean(result.state.plugin.version)})` : ''}`,
+            `API MCP: ${clean(result.state.apiMcp)}`,
+          ] : []),
+          ...result.lines.map(clean),
+        ];
+        let confirmed = false;
+        for (; ;) {
+          const proceed = await this.show(this.page({
+            kind: 'menu',
+            title: `Continue with ${label}?`,
+            privacy: true,
+            lines: [
+              `First: ${first}.`,
+              `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
+              `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(session)})`}`,
+              ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
+              ...(impact.changed.length > 0 ? ['Revised scope:', ...formatRevisionLines(impact)] : []),
+              saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
+              'Approvals stay with you: Wizard asks before installing a plugin or starting an agent, and your agent asks before editing code or making Sandbox writes.',
+            ],
+            items: [
+              { label: connection.save ? 'Save key and draft' : mode === 'manual' ? 'Save and prepare handoff' : 'Save and review launch' },
+              { label: 'Back to draft' },
+              { label: 'Configuration details', hint: 'Skill bundle, plugin, MCP, and readiness checks' },
+            ],
+            index: connection.save ? 1 : 0,
+          }));
+          if (proceed.kind === 'privacy') {
+            await this.showPrivacy();
+            continue;
+          }
+          if (proceed.kind === 'choose' && proceed.index === 2) {
+            await this.show(this.page({
+              kind: 'info',
+              title: 'Configuration details',
+              detour: true,
+              notice: 'Your draft hasn’t changed.',
+              lines: configDetails,
+            }));
+            continue;
+          }
+          confirmed = proceed.kind === 'choose' && proceed.index === 0;
+          break;
+        }
+        if (!confirmed) break;
         if (connection.save && !connection.save()) {
           await this.show(this.page({ kind: 'info', title: 'Couldn’t save the CLI key', lines: ['Check permissions on your Straddle CLI config. Retry from the draft or press S to change the connection.'] }));
           break;
@@ -714,7 +892,7 @@ export class Workspace extends Prompter {
         this.checked = result.state;
         const persisted = persistDelivery(developerDelivery);
         const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
-        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, deliveryEdited, bundle: result.bundle, env };
+        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, deliveryEdited, choicesEdited, bundle: result.bundle, env };
       }
     }
   }
