@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { planChoice } from '../src/plan-decisions.ts';
 import {
-  cliStore, environmentEnv, modelMatches, parseCliWorkspace, sandboxEnv, verifySandbox,
+  cliStore, environmentEnv, modelMatches, parseCliRuntimeContext, parseCliWorkspace, sandboxEnv, verifySandbox,
   workspaceAccess, workspaceIntegrationType, writeSandboxEnv,
 } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
@@ -217,4 +218,54 @@ test('connectSandbox offers browser login, Dashboard API keys and a route back a
   assert.ok(titles.includes('Dashboard API keys'), titles.join(', '));
   assert.ok(titles.some(title => title === 'Browser sign-in needs a newer Straddle CLI' || title === 'Sign-in did not complete'), titles.join(', '));
   assert.deepEqual(connection, { session: { kind: 'plan' } });
+});
+
+test('parseCliRuntimeContext allowlists fields, rejects secret-like acting accounts, and never leaks raw paths on error', () => {
+  assert.deepEqual(
+    parseCliRuntimeContext({
+      environment: ' https://sandbox.straddle.com/ ',
+      integration_type: 'SAAS',
+      acting_account: 'acct_embed_42',
+      api_key: 'sk_test_must_not_leak',
+    }),
+    {
+      environment: 'https://sandbox.straddle.com',
+      integrationType: 'saas',
+      actingAccount: 'acct_embed_42',
+    },
+  );
+  assert.equal(parseCliRuntimeContext({ acting_account: 'sk_test_secret_123456' }), undefined);
+  assert.equal(parseCliRuntimeContext({ acting_account: 'sk_live_secret_123456' }), undefined);
+  assert.equal(parseCliRuntimeContext({ acting_account: '~/.config/straddle/config.toml' }), undefined);
+  assert.equal(parseCliRuntimeContext({ acting_account: '-bad-flag' }), undefined);
+  assert.equal(parseCliRuntimeContext(null), undefined);
+
+  const errored = parseCliRuntimeContext({
+    error: 'parsing /Users/alice/.config/straddle/platform.toml failed with sk_test_secret_leak',
+  });
+  assert.ok(errored?.error);
+  assert.doesNotMatch(errored.error, /\/Users\/alice|platform\.toml|sk_test_secret_leak/);
+});
+
+test('cliStore rejects STRADDLE_PLATFORM_CONFIG overrides and symlinked platform.toml', () => {
+  const repo = nextRepo();
+  const home = tempDir('platform-boundary');
+  const configDir = join(home, '.config', 'straddle');
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'config.toml'), 'environment = "sandbox"\n');
+
+  const overridden = cliStore(repo, {
+    HOME: home,
+    USERPROFILE: home,
+    STRADDLE_PLATFORM_CONFIG: join(tempDir('other-platform'), 'platform.toml'),
+  });
+  assert.equal(overridden.present, undefined);
+  assert.match(overridden.reason ?? '', /STRADDLE_PLATFORM_CONFIG/);
+
+  const target = join(tempDir('symlink-target'), 'platform.toml');
+  writeFileSync(target, 'integration_type = "saas"\n');
+  symlinkSync(target, join(configDir, 'platform.toml'));
+  const symlinked = cliStore(repo, { HOME: home, USERPROFILE: home });
+  assert.equal(symlinked.present, undefined);
+  assert.match(symlinked.reason ?? '', /symlinks/i);
 });

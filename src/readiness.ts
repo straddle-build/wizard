@@ -512,10 +512,20 @@ export function readinessSource(
     ? environment === 'production' ? 'saved-cli-production' : 'saved-cli-sandbox'
     : shell && !unselected ? 'env-var' : 'none';
   const workspace = saved && sandbox?.kind !== 'connected' ? store?.workspace : undefined;
-  const access = normalizeAccess(sandbox?.kind === 'saved' ? undefined : sandbox?.access, workspace);
-  const accountScope = resolveAccountScope({ access, workspace });
+  const runtimeContext = saved && sandbox?.kind !== 'connected' ? store?.runtimeContext : undefined;
+  const access = sandbox?.kind !== 'saved' && sandbox?.access
+    ? normalizeAccess(sandbox.access, workspace)
+    : workspace
+      ? normalizeAccess(undefined, workspace)
+      : runtimeContext?.integrationType
+        ? runtimeContext.integrationType === 'account' ? 'direct' : 'embed'
+        : 'unknown';
+  const actingAccountId = access === 'embed' && isSafeAccountScope(runtimeContext?.actingAccount)
+    ? runtimeContext.actingAccount
+    : undefined;
+  const accountScope = resolveAccountScope({ access, workspace, actingAccountId });
   const configMtime = saved ? readConfigMtime(store?.configPath) : null;
-  return { store, credentials, workspace, access, accountScope, configMtime };
+  return { store, credentials, workspace, runtimeContext, actingAccountId, access, accountScope, configMtime };
 }
 
 export function skillsDownloadTarget(env: NodeJS.ProcessEnv): string {
@@ -560,7 +570,7 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
 
   const cli = input.cli ?? bundledCli();
   const hasShellKey = Boolean(input.env.STRADDLE_API_KEY?.trim());
-  const { store, credentials, workspace, access, accountScope, configMtime } = readinessSource(
+  const { store, credentials, workspace, runtimeContext, access, accountScope, configMtime } = readinessSource(
     input.repo, input.env, environment, input.sandbox, platform, input.cliStoreResult,
   );
 
@@ -571,13 +581,14 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
       allowLocalBaseUrl: hasShellKey && credentials === 'env-var',
       rejectAmbiguousShellKey: input.sandbox?.kind === 'saved' || input.sandbox?.kind === 'connected',
       expectedModel: input.expectedModel,
-      access: input.sandbox?.access ?? (workspace ? workspaceAccess(workspace) : undefined),
+      access: input.sandbox?.access ?? (workspace ? workspaceAccess(workspace) : access === 'direct' ? 'Direct' : access === 'embed' ? 'Embed' : undefined),
       workspace,
+      runtimeContext,
       expectedAccountId: input.expectedAccountId,
     })
     : [];
   if (taskNeedsSandboxChecks && input.sandbox?.kind === 'saved' && input.sandbox.workspace
-    && resolveAccountScope({ workspace: input.sandbox.workspace }) !== accountScope) {
+    && resolveAccountScope({ workspace: input.sandbox.workspace }) !== resolveAccountScope({ workspace })) {
     conflicts.push({ kind: 'account-conflict', detail: 'The saved Sandbox workspace changed. Choose the connection again.', retryable: true });
   }
 
@@ -650,7 +661,9 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
     offlineSummary.push(
       workspace
         ? `Sandbox login: saved Straddle CLI login (${workspace.business_name} · ${workspaceTypeLabel(workspace.workspace_type)})`
-        : 'Sandbox login: saved Straddle CLI login',
+        : accountScope !== 'unknown'
+          ? `Sandbox login: saved Straddle CLI login (account ${accountScope} · Embed)`
+          : 'Sandbox login: saved Straddle CLI login (account scope not set locally; sign in with `straddle auth login` or run `straddle setup` and `straddle use-account <id>` for upfront checks, or verify in Setup)',
     );
   } else if (credentials === 'env-var') {
     offlineSummary.push('Sandbox login: STRADDLE_API_KEY in shell');
@@ -765,6 +778,7 @@ export async function runUpfrontSetupChecks(
     }
     opts.onProgress?.({ title: 'Checking Straddle CLI Sandbox access…', completed: [...completed] });
     const verifyCli = opts.verifyCli ?? verifyCliSandbox;
+    const expectedScope = opts.expectedAccountId ?? (plan.accountScope !== 'unknown' ? plan.accountScope : undefined);
     cliResult = await verifyCli(opts.repo, opts.env, {
       environment: 'sandbox',
       cliPath: plan.cli.kind === 'bundled' ? plan.cli.path : undefined,
@@ -772,7 +786,7 @@ export async function runUpfrontSetupChecks(
       workspace: plan.workspace,
       savedLogin: plan.credentials === 'saved-cli-sandbox',
       expectedModel: opts.expectedModel,
-      expectedAccountId: opts.expectedAccountId ?? plan.accountScope,
+      expectedAccountId: expectedScope,
       platform: opts.platform,
       signal: opts.signal,
     });
@@ -784,10 +798,10 @@ export async function runUpfrontSetupChecks(
     const nextScope = resolveAccountScope({
       access: nextAccess,
       workspace: resolvedWorkspace,
-      actingAccountId: opts.expectedAccountId && nextAccess === 'embed' && cliResult.accountId === opts.expectedAccountId ? opts.expectedAccountId : undefined,
+      actingAccountId: expectedScope && nextAccess === 'embed' && cliResult.accountId === expectedScope ? expectedScope : undefined,
       liveAccountId: cliResult.accountId,
     });
-    const scopeChanged = cliResult.authenticated === 'passed' && nextScope !== (opts.expectedAccountId ?? plan.accountScope);
+    const scopeChanged = cliResult.authenticated === 'passed' && nextScope !== (expectedScope ?? plan.accountScope);
     const conflict = cliResult.conflict ?? (scopeChanged
       ? { kind: 'account-conflict' as const, detail: 'The verified Sandbox scope differs from the selected workspace.', retryable: true }
       : undefined);

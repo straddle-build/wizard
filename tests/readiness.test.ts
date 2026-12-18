@@ -7,6 +7,7 @@ import { managedMcpServer } from '../src/clients.ts';
 import { loadReceipt, newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import {
   formatReadinessHandoff,
+  readinessSource,
   reconcileReadiness,
   resolveAccountScope,
   runUpfrontSetupChecks,
@@ -387,6 +388,9 @@ test('a pending key, keyless Setup, Plan, and a saved key without workspace scop
   assert.equal(unknown.credentials, 'saved-cli-sandbox');
   assert.equal(unknown.accountScope, 'unknown');
   assert.deepEqual(unknown.actions, []);
+  assert.match(unknown.offlineSummary.join('\n'), /straddle auth login.*straddle setup.*straddle use-account/);
+  const prod = upfrontSetupPlan({ ...base, environment: 'production', cliStoreResult: { ...store, workspace: undefined, environmentsConfigured: ['production'] } });
+  assert.deepEqual(prod.actions, []);
   const goLive = upfrontSetupPlan({ ...base, skills: ['straddle-go-live'] });
   assert.deepEqual(goLive.actions, []);
 });
@@ -547,4 +551,182 @@ test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/co
   assert.equal(calledOnConflict, false);
   assert.equal(blocked.conflict?.kind, 'host-conflict');
   assert.equal(blocked.invalidateEnvWriteDecision, true);
+});
+
+test('runtimeContext establishes offline acting_account scope without [workspace], reuses on match, and invalidates on account or key change', async () => {
+  const repo = nextRepo();
+  const bundle = loadedBundle();
+  const store = fakeCliStore({
+    workspace: undefined,
+    runtimeContext: {
+      environment: 'https://sandbox.straddle.com',
+      integrationType: 'saas',
+      actingAccount: 'acct_embedded_42',
+    },
+  });
+  const mcp = managedMcpServer('/usr/local/bin/straddle', store.configPath!, 'sandbox');
+  const cli = { kind: 'bundled' as const, dir: '/usr/local/bin', path: '/usr/local/bin/straddle', version: '1.4.0' };
+
+  const source = readinessSource(repo, { HOME: tempDir('rc-source') }, 'sandbox', undefined, process.platform, store);
+  assert.equal(source.access, 'embed');
+  assert.equal(source.actingAccountId, 'acct_embedded_42');
+  assert.equal(source.accountScope, 'acct_embedded_42');
+
+  const plan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('rc-plan') },
+    skills: ['straddle-setup', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    cli,
+    resolvedBundle: bundle,
+    cliStoreResult: store,
+    managedMcpServer: mcp,
+    envWriteDecision: 'written',
+  });
+  assert.equal(plan.conflicts.length, 0);
+  assert.equal(plan.access, 'embed');
+  assert.equal(plan.accountScope, 'acct_embedded_42');
+  assert.deepEqual(plan.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+  assert.ok(plan.offlineSummary.includes('Sandbox login: saved Straddle CLI login (account acct_embedded_42 · Embed)'));
+
+  let verifiedAccountId: string | undefined;
+  const checked = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async (_repo, _env, opts) => {
+      verifiedAccountId = opts?.expectedAccountId;
+      return { reachability: 'passed', authenticated: 'passed', access: 'Embed', accountId: 'acct_embedded_42' };
+    },
+    verifyMcp: async () => ({ status: 'passed', authenticated: 'passed', initialized: true, cleanExit: true }),
+  });
+  assert.equal(verifiedAccountId, 'acct_embedded_42');
+  assert.equal(checked.ok, true);
+  assert.equal(checked.snapshot.accountScope, 'acct_embedded_42');
+  assert.equal(checked.snapshot.cliReachability, 'passed');
+  assert.equal(checked.snapshot.cliAuth, 'passed');
+  assert.equal(checked.snapshot.apiMcp, 'managed-stdio-verified');
+
+  const reused = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('rc-reuse') },
+    skills: ['straddle-setup', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    cli,
+    resolvedBundle: bundle,
+    cliStoreResult: store,
+    managedMcpServer: mcp,
+    previousReadiness: checked.snapshot,
+    envWriteDecision: 'written',
+  });
+  assert.deepEqual(reused.actions, []);
+  assert.equal(reused.reconciled.invalidated, false);
+
+  const switchedAccount = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('rc-switch') },
+    skills: ['straddle-setup', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    cli,
+    resolvedBundle: bundle,
+    cliStoreResult: { ...store, runtimeContext: { ...store.runtimeContext, actingAccount: 'acct_embedded_99' } },
+    managedMcpServer: mcp,
+    previousReadiness: checked.snapshot,
+    envWriteDecision: 'written',
+  });
+  assert.equal(switchedAccount.accountScope, 'acct_embedded_99');
+  assert.equal(switchedAccount.reconciled.invalidated, true);
+  assert.ok(switchedAccount.reconciled.invalidatedReasons.includes('account-scope-changed'));
+  assert.equal(switchedAccount.reconciled.invalidateEnvWriteDecision, true);
+  assert.deepEqual(switchedAccount.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+
+  utimesSync(store.configPath!, 2, 2);
+  const rotatedKey = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('rc-rotate') },
+    skills: ['straddle-setup', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    cli,
+    resolvedBundle: bundle,
+    cliStoreResult: store,
+    managedMcpServer: mcp,
+    previousReadiness: checked.snapshot,
+    envWriteDecision: 'written',
+  });
+  assert.equal(rotatedKey.accountScope, 'acct_embedded_42');
+  assert.equal(rotatedKey.reconciled.invalidated, true);
+  assert.ok(rotatedKey.reconciled.invalidatedReasons.includes('config-changed'));
+  assert.equal(rotatedKey.reconciled.invalidateEnvWriteDecision, true);
+  assert.deepEqual(rotatedKey.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+});
+
+test('when both [workspace] platform_id and runtimeContext acting_account are set, acting_account wins without false scopeChanged and missing live account skips MCP', async () => {
+  const repo = nextRepo();
+  const bundle = loadedBundle();
+  const store = fakeCliStore({
+    workspace: SAAS_WORKSPACE,
+    runtimeContext: {
+      environment: 'https://sandbox.straddle.com',
+      integrationType: 'saas',
+      actingAccount: 'acct_embedded_77',
+    },
+  });
+  const mcp = managedMcpServer('/usr/local/bin/straddle', store.configPath!, 'sandbox');
+  const cli = { kind: 'bundled' as const, dir: '/usr/local/bin', path: '/usr/local/bin/straddle', version: '1.4.0' };
+
+  const plan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('both-scope') },
+    skills: ['straddle-setup'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
+    cli,
+    resolvedBundle: bundle,
+    cliStoreResult: store,
+    managedMcpServer: mcp,
+  });
+  assert.equal(plan.conflicts.length, 0);
+  assert.equal(plan.accountScope, 'acct_embedded_77');
+  assert.deepEqual(plan.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+
+  const passed = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async (_repo, _env, opts) => {
+      assert.equal(opts?.expectedAccountId, 'acct_embedded_77');
+      return { reachability: 'passed', authenticated: 'passed', access: 'Embed', workspace: SAAS_WORKSPACE, accountId: 'acct_embedded_77' };
+    },
+    verifyMcp: async () => ({ status: 'passed', authenticated: 'passed', initialized: true, cleanExit: true }),
+  });
+  assert.equal(passed.ok, true);
+  assert.equal(passed.conflict, undefined);
+  assert.equal(passed.snapshot.accountScope, 'acct_embedded_77');
+  assert.equal(passed.snapshot.cliAuth, 'passed');
+  assert.equal(passed.snapshot.apiMcp, 'managed-stdio-verified');
+
+  let mcpCalledOnMissing = false;
+  const missing = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async () => ({
+      reachability: 'passed',
+      authenticated: 'failed',
+      access: 'Embed',
+      workspace: SAAS_WORKSPACE,
+      conflict: { kind: 'account-conflict', detail: 'Could not verify account scope (acct_embedded_77) for the active login.', retryable: true },
+      detail: 'Could not verify account scope (acct_embedded_77) for the active login.',
+    }),
+    verifyMcp: async () => {
+      mcpCalledOnMissing = true;
+      return { status: 'passed', authenticated: 'passed', initialized: true, cleanExit: true };
+    },
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.conflict?.kind, 'account-conflict');
+  assert.equal(missing.snapshot.apiMcp, 'not-run');
+  assert.equal(mcpCalledOnMissing, false);
 });

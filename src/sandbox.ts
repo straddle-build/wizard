@@ -66,6 +66,7 @@ export interface DetectSandboxConflictsOptions {
   readonly access?: Access;
   readonly workspace?: CliWorkspace;
   readonly expectedAccountId?: string;
+  readonly runtimeContext?: CliRuntimeContext;
 }
 
 function cleanRedactedText(raw: string): string {
@@ -157,6 +158,7 @@ export function probeCliCapabilities(
   };
 }
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SECRET_PREFIX = /^(?:sk|pk|rk)_(?:test|live)_/i;
 const ENV_KEY_NAME = /^[A-Z0-9_]{1,64}$/;
 const BROWSER_EXPOSED_ENV_PREFIX = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_)/i;
 const BROWSER_EXPOSED_PATH_SEGMENT = /^(?:public|static|\.git)$/i;
@@ -178,6 +180,13 @@ export interface CliWorkspace {
   organization_id: string | null;
   account_id: string | null;
   platform_id: string | null;
+}
+
+export interface CliRuntimeContext {
+  readonly environment?: string;
+  readonly integrationType?: 'account' | 'saas' | 'marketplace';
+  readonly actingAccount?: string;
+  readonly error?: string;
 }
 
 export type SandboxSession =
@@ -203,6 +212,7 @@ export interface CliStore {
   present?: boolean;
   configPath?: string;
   workspace?: CliWorkspace;
+  readonly runtimeContext?: CliRuntimeContext;
   environmentsConfigured?: Array<'sandbox' | 'production'>;
   save?: (key: string) => boolean;
   login?: (opts?: { release?: () => void }) => CliLoginResult;
@@ -225,7 +235,7 @@ export function workspaceTypeLabel(type: WorkspaceType): 'Direct' | 'SaaS' | 'Ma
 
 function allowlistedId(value: unknown): string | null {
   const raw = text(value)?.trim();
-  return raw && WORKSPACE_ID.test(raw) ? raw : null;
+  return raw && WORKSPACE_ID.test(raw) && !raw.startsWith('-') && !SECRET_PREFIX.test(raw) ? raw : null;
 }
 
 export function parseCliWorkspace(raw: unknown): CliWorkspace | undefined {
@@ -241,6 +251,27 @@ export function parseCliWorkspace(raw: unknown): CliWorkspace | undefined {
     organization_id: allowlistedId(field(raw, 'organization_id')),
     account_id: allowlistedId(field(raw, 'account_id')),
     platform_id: allowlistedId(field(raw, 'platform_id')),
+  };
+}
+
+function runtimeContextAccess(type: NonNullable<CliRuntimeContext['integrationType']>): Access {
+  return type === 'account' ? 'Direct' : 'Embed';
+}
+
+export function parseCliRuntimeContext(raw: unknown): CliRuntimeContext | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const environment = text(field(raw, 'environment'))?.trim().replace(/\/+$/, '') || undefined;
+  const rawType = text(field(raw, 'integration_type'))?.trim().toLowerCase();
+  const integrationType = rawType === 'account' || rawType === 'saas' || rawType === 'marketplace' ? rawType : undefined;
+  const actingAccount = allowlistedId(field(raw, 'acting_account')) ?? undefined;
+  const rawError = text(field(raw, 'error'))?.trim();
+  const error = rawError ? 'Straddle CLI runtime context is invalid.' : undefined;
+  if (!environment && !integrationType && !actingAccount && !error) return undefined;
+  return {
+    ...(environment ? { environment } : {}),
+    ...(integrationType ? { integrationType } : {}),
+    ...(actingAccount ? { actingAccount } : {}),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -418,6 +449,55 @@ export function detectSandboxConflicts(
     });
   }
 
+  if (opts.runtimeContext) {
+    const rc = opts.runtimeContext;
+    if (rc.error) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: 'Straddle CLI runtime context is invalid. Run `straddle setup` and check your CLI configuration.',
+        retryable: true,
+      });
+    }
+    const rcOrigin = rc.environment?.trim().replace(/\/+$/, '');
+    if (rcOrigin && rcOrigin !== expectedOrigin) {
+      conflicts.push({
+        kind: 'env-conflict',
+        detail: `Straddle CLI runtime context targets ${cleanRedactedText(rcOrigin)}, which disagrees with the target ${envLabel} host (${expectedOrigin}).`,
+        retryable: true,
+      });
+    }
+    if (rc.integrationType === 'account' && rc.actingAccount) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: 'Direct integration cannot use an embedded acting account. Clear it or switch integration type with `straddle setup`.',
+        retryable: true,
+      });
+    }
+    if (rc.integrationType) {
+      const runtimeAccess = runtimeContextAccess(rc.integrationType);
+      if (opts.workspace && workspaceAccess(opts.workspace) !== runtimeAccess) {
+        conflicts.push({
+          kind: 'account-conflict',
+          detail: `Straddle CLI runtime context (${runtimeAccess}) conflicts with the saved ${envLabel} workspace (${workspaceTypeLabel(opts.workspace.workspace_type)}). Run \`straddle setup\` or sign in again.`,
+          retryable: true,
+        });
+      }
+      const modelAlreadyFlagged = Boolean(
+        opts.expectedModel
+        && opts.expectedModel !== 'not decided'
+        && actualAccess
+        && !modelMatches(actualAccess, opts.expectedModel),
+      );
+      if (opts.expectedModel && opts.expectedModel !== 'not decided' && !modelMatches(runtimeAccess, opts.expectedModel) && !modelAlreadyFlagged) {
+        conflicts.push({
+          kind: 'account-conflict',
+          detail: `Selected business model (${opts.expectedModel}) conflicts with the Straddle CLI runtime context (${runtimeAccess}). Run \`straddle setup\` or update the business model.`,
+          retryable: true,
+        });
+      }
+    }
+  }
+
   return conflicts;
 }
 
@@ -571,6 +651,7 @@ export async function verifyCliSandbox(
       expectedModel: opts.expectedModel,
       expectedAccountId: opts.expectedAccountId,
       workspace,
+      runtimeContext: store.runtimeContext,
     });
     if (storeConflicts.length > 0) {
       const primary = storeConflicts[0]!;
@@ -1045,14 +1126,15 @@ function openCliStore(
 ): { store: CliStore; writeValidatedEnv?: (absFile: string) => WriteEnvResult } {
   const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const config = join(home, '.config', 'straddle', 'config.toml');
-  const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG override.';
-  if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { store: { reason: unsafe } };
+  const platformConfig = join(home, '.config', 'straddle', 'platform.toml');
+  const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG or STRADDLE_PLATFORM_CONFIG override.';
+  if (env.STRADDLE_CONFIG || env.STRADDLE_PLATFORM_CONFIG || !isAbsolute(home)) return { store: { reason: unsafe } };
   const safe = () => {
     const path = relative(realpathSync(repo), join(realpathSync(home), '.config', 'straddle', 'config.toml'));
     if (!isAbsolute(path) && !path.startsWith(`..${sep}`)) return false;
-    for (const entry of [join(home, '.config'), join(home, '.config', 'straddle'), config]) {
+    for (const entry of [join(home, '.config'), join(home, '.config', 'straddle'), config, platformConfig]) {
       const stat = lstatSync(entry, { throwIfNoEntry: false });
-      if (stat && !(entry === config ? stat.isFile() : stat.isDirectory())) return false;
+      if (stat && !(entry === config || entry === platformConfig ? stat.isFile() : stat.isDirectory())) return false;
     }
     return true;
   };
@@ -1071,9 +1153,16 @@ function openCliStore(
       // An empty CLI store reports authenticated: false with exit code 4.
       if (typeof present !== 'boolean' || (check.status !== 0 && !(check.status === 4 && !present))) return null;
       if (environment === 'production' && field(parsed, 'environment') !== environment) return null;
+      const contextCheck = spawnSync(cli.path, ['agent-context', '--config', config], {
+        ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 512 * 1024,
+      });
+      const runtimeContext = contextCheck.status === 0
+        ? parseCliRuntimeContext(field(parseJson(contextCheck.stdout ?? ''), 'runtime_context'))
+        : undefined;
       return {
         present,
         workspace: parseCliWorkspace(field(parsed, 'workspace')),
+        runtimeContext,
         environmentsConfigured: parseEnvironmentsConfigured(field(parsed, 'environments_configured')),
       };
     };
@@ -1169,6 +1258,7 @@ function openCliStore(
         present: status.present,
         configPath: config,
         workspace: status.workspace,
+        ...(status.runtimeContext ? { runtimeContext: status.runtimeContext } : {}),
         environmentsConfigured: status.environmentsConfigured,
         ...sandboxActions,
       },

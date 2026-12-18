@@ -825,3 +825,61 @@ exit 1
   chmodSync(envFile, 0o600);
   assert.equal(sub.status, 0, sub.stdout + sub.stderr);
 });
+
+test('detectSandboxConflicts catches offline runtimeContext conflicts without leaking raw paths', () => {
+  const errored = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { error: 'Straddle CLI runtime context is invalid.' } },
+  );
+  assert.deepEqual(errored.map((c) => c.kind), ['account-conflict']);
+  assert.equal(errored[0]?.retryable, true);
+  assert.doesNotMatch(errored[0]?.detail ?? '', /\/home\/|\/Users\/|platform\.toml/);
+
+  const envMismatch = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { environment: 'https://production.straddle.com' } },
+  );
+  assert.deepEqual(envMismatch.map((c) => c.kind), ['env-conflict']);
+
+  const directWithActing = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'account', actingAccount: 'acct_emb_1' } },
+  );
+  assert.deepEqual(directWithActing.map((c) => c.kind), ['account-conflict']);
+  assert.match(directWithActing[0]?.detail ?? '', /Direct integration cannot use an embedded acting account/);
+
+  const directVsEmbedWorkspace = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    {
+      workspace: {
+        business_name: 'Embed Co',
+        workspace_type: 'saas',
+        organization_id: null,
+        account_id: null,
+        platform_id: 'plat_123',
+      },
+      runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'account' },
+    },
+  );
+  assert.deepEqual(directVsEmbedWorkspace.map((c) => c.kind), ['account-conflict']);
+
+  const saasVsDirectModel = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    {
+      expectedModel: 'direct',
+      runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'saas', actingAccount: 'acct_emb_1' },
+    },
+  );
+  assert.deepEqual(saasVsDirectModel.map((c) => c.kind), ['account-conflict']);
+
+  assert.deepEqual(
+    detectSandboxConflicts(
+      { STRADDLE_ENVIRONMENT: 'sandbox' },
+      {
+        expectedModel: 'SaaS',
+        runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'saas', actingAccount: 'acct_emb_1' },
+      },
+    ),
+    [],
+  );
+});

@@ -665,3 +665,159 @@ test('upfront Sandbox verification persists readiness, emits exact verbatim hand
   assert.equal(revokedClaude.calls().filter((c) => c.includes('--settings')).length, 0);
   assert.equal(reads().at(-1)?.startsWith('accounts list '), true, 'no MCP read after a revoked key');
 });
+
+test('real merged straddle-cli binary: set-token + setup --type saas + use-account drives agent-context scope, upfront checks, receipt handoff, reuse, and invalidation', {
+  skip: !process.env.STRADDLE_REAL_CLI_BINARY,
+}, async () => {
+  const realBinary = process.env.STRADDLE_REAL_CLI_BINARY!;
+  const root = realpathSync(tempDir('real-cli-agent-ctx'));
+  wizardInstall('no package', root);
+  mkdirSync(join(root, 'node_modules', '@straddlecom', 'cli'), { recursive: true });
+  writeFiles(join(root, 'node_modules', '@straddlecom', 'cli'), {
+    'package.json': JSON.stringify({ name: '@straddlecom/cli', version: '1.4.0', exports: { '.': './resolve.js', './resolve': './resolve.js', './package.json': './package.json' } }),
+    'resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(realBinary)} };\n`,
+  });
+
+  const repo = nextRepo();
+  const home = realpathSync(tempDir('real-cli-ctx-home'));
+  const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? '/usr/bin:/bin' };
+  const secret1 = 'sk_test_real_agent_context_fixture_one_12345';
+  const secret2 = 'sk_test_real_agent_context_fixture_two_67890';
+
+  assert.equal(spawnSync(realBinary, ['auth', 'set-token', '--env', 'sandbox', '--stdin'], { env, input: secret1 }).status, 0);
+  assert.equal(spawnSync(realBinary, ['setup', '--type', 'saas'], { env }).status, 0);
+  assert.equal(spawnSync(realBinary, ['use-account', 'acct_real_ctx_01'], { env }).status, 0);
+
+  const probe = spawnSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `
+    import assert from 'node:assert/strict';
+    import { spawnSync } from 'node:child_process';
+    import { utimesSync } from 'node:fs';
+    import { createServer } from 'node:http';
+    import { loadLocalBundle } from ${JSON.stringify(join(root, 'src', 'bundle.ts'))};
+    import { loadReceipt, newReceipt, saveReceipt } from ${JSON.stringify(join(root, 'src', 'receipt.ts'))};
+    import { formatReadinessHandoff, runUpfrontSetupChecks, upfrontSetupPlan } from ${JSON.stringify(join(root, 'src', 'readiness.ts'))};
+    import { cliStore } from ${JSON.stringify(join(root, 'src', 'sandbox.ts'))};
+
+    const repo = ${JSON.stringify(repo)};
+    const home = ${JSON.stringify(home)};
+    const realBinary = ${JSON.stringify(realBinary)};
+    const skillsSource = ${JSON.stringify(SKILLS_SOURCE)};
+    const secret1 = ${JSON.stringify(secret1)};
+    const secret2 = ${JSON.stringify(secret2)};
+    const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH };
+
+    const store1 = cliStore(repo, env);
+    assert.equal(store1.present, true);
+    assert.equal(store1.workspace, undefined);
+    assert.deepEqual(store1.runtimeContext, {
+      environment: 'https://sandbox.straddle.com',
+      integrationType: 'saas',
+      actingAccount: 'acct_real_ctx_01',
+    });
+
+    const bundleCheck = loadLocalBundle(skillsSource);
+    assert.ok(bundleCheck.ok);
+    const bundle = bundleCheck.bundle;
+
+    let activeAccount = 'acct_real_ctx_01';
+    const server = createServer((req, res) => {
+      if (req.url === '/v1/accounts') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: activeAccount }] }));
+        return;
+      }
+      if (req.url === '/mcp') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ environment: 'sandbox', accountsPageSize: 1, accounts: [{ id: activeAccount }] }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const stubBase = 'http://127.0.0.1:' + port;
+
+    try {
+      const verifyCli = async (_repo, _env, opts) => {
+        const resp = await fetch(stubBase + '/v1/accounts');
+        const body = await resp.json();
+        const matched = body.data.find((a) => a.id === opts?.expectedAccountId);
+        return matched
+          ? { reachability: 'passed', authenticated: 'passed', access: 'Embed', accountId: matched.id }
+          : { reachability: 'passed', authenticated: 'failed', access: 'Embed', conflict: { kind: 'account-conflict', detail: 'Account not found', retryable: true } };
+      };
+      const verifyMcp = async () => {
+        const resp = await fetch(stubBase + '/mcp');
+        const body = await resp.json();
+        return { status: body.environment === 'sandbox' ? 'passed' : 'failed', authenticated: 'passed', initialized: true, cleanExit: true };
+      };
+
+      const plan1 = upfrontSetupPlan({
+        repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle,
+      });
+      assert.equal(plan1.conflicts.length, 0);
+      assert.equal(plan1.access, 'embed');
+      assert.equal(plan1.accountScope, 'acct_real_ctx_01');
+      assert.ok(plan1.managedMcp);
+      assert.deepEqual(plan1.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+
+      const res1 = await runUpfrontSetupChecks(plan1, { repo, env, verifyCli, verifyMcp });
+      assert.equal(res1.ok, true);
+      assert.equal(res1.snapshot.cliReachability, 'passed');
+      assert.equal(res1.snapshot.cliAuth, 'passed');
+      assert.equal(res1.snapshot.apiMcp, 'managed-stdio-verified');
+      assert.equal(res1.snapshot.accountScope, 'acct_real_ctx_01');
+
+      const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+      receipt.context.readiness = res1.snapshot;
+      saveReceipt(receipt);
+      const loaded = loadReceipt(repo);
+      assert.equal(loaded.kind, 'found');
+      assert.equal(
+        formatReadinessHandoff(loaded.receipt.context.readiness),
+        'Straddle Wizard readiness: session=wizard-managed; environment=sandbox; destination=https://sandbox.straddle.com; credentials=saved-cli-sandbox; account_scope=acct_real_ctx_01; access=embed; cli_reachability=passed; cli_auth=passed; api_mcp=managed-stdio-verified; app_env=not-needed',
+      );
+      assert.doesNotMatch(JSON.stringify(loaded.receipt), new RegExp(secret1));
+
+      // Unchanged scope + configMtime reuses with 0 actions.
+      const reused = upfrontSetupPlan({
+        repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle, previousReadiness: res1.snapshot,
+      });
+      assert.deepEqual(reused.actions, []);
+      assert.equal(reused.reconciled.invalidated, false);
+
+      // Switching acting account via real use-account invalidates.
+      assert.equal(spawnSync(realBinary, ['use-account', 'acct_real_ctx_02'], { env }).status, 0);
+      activeAccount = 'acct_real_ctx_02';
+      const switched = upfrontSetupPlan({
+        repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle, previousReadiness: res1.snapshot,
+      });
+      assert.equal(switched.accountScope, 'acct_real_ctx_02');
+      assert.equal(switched.reconciled.invalidated, true);
+      assert.ok(switched.reconciled.invalidatedReasons.includes('account-scope-changed'));
+      assert.deepEqual(switched.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+
+      const res2 = await runUpfrontSetupChecks(switched, { repo, env, verifyCli, verifyMcp });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.snapshot.accountScope, 'acct_real_ctx_02');
+
+      // Rotating key via real set-token invalidates on config-changed.
+      assert.equal(spawnSync(realBinary, ['auth', 'set-token', '--env', 'sandbox', '--stdin'], { env, input: secret2 }).status, 0);
+      utimesSync(store1.configPath, 3, 3);
+      const rotated = upfrontSetupPlan({
+        repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle, previousReadiness: res2.snapshot,
+      });
+      assert.equal(rotated.accountScope, 'acct_real_ctx_02');
+      assert.equal(rotated.reconciled.invalidated, true);
+      assert.ok(rotated.reconciled.invalidatedReasons.includes('config-changed'));
+      assert.deepEqual(rotated.actions.map((a) => a.id), ['check-cli-sandbox', 'check-managed-mcp']);
+    } finally {
+      server.close();
+    }
+    `,
+  ], { encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+});
