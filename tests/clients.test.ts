@@ -1620,37 +1620,40 @@ test('foreign URL credentials stay out of status and plan messages', async () =>
   assert.equal(JSON.parse(add.content).mcp.servers['straddle-api'].url, url);
 });
 
-test('managed Cursor and OMP plugins link bundle content but not kit or scripts', () => {
+test('managed OMP plugin links bundle content but not kit or scripts', () => {
   const bundle = tempDir('managed-mcp-bundle');
   const runDir = tempDir('managed-mcp-run');
   const mcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
   const content = ['skills', 'references', 'third_party', 'assets'];
   for (const entry of [...content, 'kit', 'scripts']) mkdirSync(join(bundle, entry));
 
-  for (const client of ['cursor', 'omp'] as const) {
-    const dir = writeManagedMcpPluginDir(runDir, client, mcp, bundle);
-    for (const entry of content) {
-      assert.equal(realpathSync(join(dir, entry)), realpathSync(join(bundle, entry)));
-    }
-    assert.equal(existsSync(join(dir, 'kit')), false);
-    assert.equal(existsSync(join(dir, 'scripts')), false);
+  const dir = writeManagedMcpPluginDir(runDir, 'omp', mcp, bundle);
+  for (const entry of content) {
+    assert.equal(realpathSync(join(dir, entry)), realpathSync(join(bundle, entry)));
   }
+  assert.equal(existsSync(join(dir, 'kit')), false);
+  assert.equal(existsSync(join(dir, 'scripts')), false);
 });
 
-test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, Cursor, OMP without touching persistent config', () => {
+test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, and OMP while keeping Cursor on normal plugin launch', () => {
   const sandboxMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
   const prodMcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'production');
   assert.deepEqual(sandboxMcp.args, ['mcp', 'stdio', '--config', '/home/dev/.config/straddle/config.toml']);
   assert.deepEqual(prodMcp.args, ['mcp', 'stdio', '--config', '/home/dev/.config/straddle/config.toml', '--env', 'production']);
 
   const claudeCmd = launchCommand({ ...LAUNCH, client: 'claude', resume: null, mcp: prodMcp });
-  assert.equal(claudeCmd.args[0], '--mcp-config');
-  assert.equal(claudeCmd.args[2], '--settings');
-  assert.deepEqual(JSON.parse(claudeCmd.args[1]!), {
+  assert.equal(claudeCmd.args[0], '--strict-mcp-config');
+  assert.equal(claudeCmd.args[1], '--mcp-config');
+  assert.equal(claudeCmd.args[3], '--settings');
+  assert.deepEqual(JSON.parse(claudeCmd.args[2]!), {
     mcpServers: {
       'straddle-api': { type: 'stdio', command: prodMcp.command, args: prodMcp.args },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   });
+  const claudeDefault = launchCommand({ ...LAUNCH, client: 'claude', resume: null });
+  assert.equal(claudeDefault.args.includes('--strict-mcp-config'), false);
+  assert.equal(claudeDefault.args.includes('--mcp-config'), false);
 
   const openCodeCmd = launchCommand({ ...LAUNCH, client: 'opencode', resume: null, mcp: sandboxMcp });
   const openCodeCfg = JSON.parse(openCodeCmd.env!.OPENCODE_CONFIG_CONTENT!);
@@ -1662,24 +1665,20 @@ test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, 
   assert.deepEqual(openCodeCfg.mcp['straddle-docs'], { type: 'remote', url: DOCS_MCP_URL });
 
   const runDir = tempDir('managed-mcp-run');
-  const cursorDir = writeManagedMcpPluginDir(runDir, 'cursor', sandboxMcp, SKILLS_SOURCE);
   const ompDir = writeManagedMcpPluginDir(runDir, 'omp', prodMcp, SKILLS_SOURCE);
-  const docs = { type: 'streamable-http', url: DOCS_MCP_URL };
-  assert.equal(realpathSync(join(cursorDir, 'skills')), realpathSync(join(SKILLS_SOURCE, 'skills')));
-  assert.deepEqual(JSON.parse(readFileSync(join(cursorDir, 'mcp.json'), 'utf8')), {
-    mcpServers: { 'straddle-api': { command: sandboxMcp.command, args: sandboxMcp.args }, 'straddle-docs': docs },
-  });
-  assert.equal(JSON.parse(readFileSync(join(cursorDir, '.cursor-plugin', 'plugin.json'), 'utf8')).mcpServers, './mcp.json');
+  assert.equal(realpathSync(join(ompDir, 'skills')), realpathSync(join(SKILLS_SOURCE, 'skills')));
   assert.deepEqual(JSON.parse(readFileSync(join(ompDir, 'mcp.json'), 'utf8')), {
-    mcpServers: { 'straddle-api': { command: prodMcp.command, args: prodMcp.args }, 'straddle-docs': docs },
+    mcpServers: {
+      'straddle-api-managed': { command: prodMcp.command, args: prodMcp.args },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
+    },
   });
-  assert.equal(statSync(join(cursorDir, 'mcp.json')).mode & 0o777, 0o600);
   assert.equal(statSync(join(ompDir, 'mcp.json')).mode & 0o777, 0o600);
 
-  const cursorCmd = launchCommand({ ...LAUNCH, client: 'cursor', resume: null, mcp: sandboxMcp, mcpPluginDir: cursorDir });
-  assert.deepEqual(cursorCmd.args.slice(0, -1), ['--workspace', '/repo', '--plugin-dir', cursorDir]);
+  const cursorCmd = launchCommand({ ...LAUNCH, client: 'cursor', resume: null, mcp: sandboxMcp, mcpPluginDir: ompDir });
+  assert.deepEqual(cursorCmd.args.slice(0, -1), ['--workspace', '/repo', '--plugin-dir', '/bundle']);
   const ompCmd = launchCommand({ ...LAUNCH, client: 'omp', resume: null, mcp: prodMcp, mcpPluginDir: ompDir });
-  assert.deepEqual(ompCmd.args.slice(0, 4), ['--cwd', '/repo', '--plugin-dir', ompDir]);
+  assert.deepEqual(ompCmd.args.slice(0, 6), ['--cwd', '/repo', '--plugin-dir', ompDir, '--only-mcp', 'straddle-api-managed,straddle-docs']);
   assert.equal(ompCmd.args.lastIndexOf('--plugin-dir'), 2);
 
   const codexCmd = launchCommand({ ...LAUNCH, client: 'codex', resume: null, mcp: sandboxMcp });
@@ -1688,6 +1687,7 @@ test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, 
 
   assert.equal(managedMcpReadiness('claude', sandboxMcp), 'Managed by Wizard (straddle mcp stdio, Sandbox)');
   assert.equal(managedMcpReadiness('codex', prodMcp), 'Managed by Wizard (straddle mcp stdio, Production, read-only)');
+  assert.equal(managedMcpReadiness('cursor', sandboxMcp), 'Hosted OAuth / CLI on PATH (Cursor cannot override stdio MCP per session)');
   assert.equal(managedMcpReadiness('antigravity', sandboxMcp), 'Hosted OAuth (this client has no per-session MCP)');
   assert.equal(managedMcpReadiness('pi', sandboxMcp), 'CLI on PATH (this client has no native MCP)');
 });

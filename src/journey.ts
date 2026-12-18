@@ -23,7 +23,7 @@ import {
 import {
   BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, claudeCommandHook, codexManagedMcp, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
-  agentCommand, listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan, writeManagedMcpPluginDir,
+  agentCommand, listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, supportsClientManagedMcp, updatePlan, writeManagedMcpPluginDir,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type ManagedMcpServer, type McpConfigPlan, type PickerDetection,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
@@ -2181,13 +2181,20 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
 
 interface Ready { bundle: Bundle; readinessDetails?: readonly string[] }
 
-type PreparedClientMcp = { mcp?: ManagedMcpServer; codexMcpConfig?: readonly string[]; mcpPluginDir?: string };
-
-function usesManagedMcp(client: ClientName, mcpConfig: PreparedClientMcp): boolean {
-  return Boolean(mcpConfig.mcp) && client !== 'antigravity' && client !== 'pi';
+export interface PreparedClientMcp {
+  mcp?: ManagedMcpServer;
+  codexMcpConfig?: readonly string[];
+  mcpPluginDir?: string;
 }
 
-function prepareClientMcp(
+export function usesManagedMcp(client: ClientName, mcpConfig: PreparedClientMcp): boolean {
+  if (!mcpConfig.mcp || !supportsClientManagedMcp(client)) return false;
+  if (client === 'omp') return Boolean(mcpConfig.mcpPluginDir);
+  if (client === 'codex') return Boolean(mcpConfig.codexMcpConfig?.length);
+  return true;
+}
+
+export function prepareClientMcp(
   client: ClientName,
   dir: string,
   env: NodeJS.ProcessEnv,
@@ -2196,15 +2203,15 @@ function prepareClientMcp(
   io: Prompter,
   mcpRoot: () => string,
 ): PreparedClientMcp {
-  if (!mcp) return {};
+  if (!mcp || !supportsClientManagedMcp(client)) return {};
   if (client === 'codex') {
     const resolved = codexManagedMcp(dir, env, mcp);
     if (resolved.ok) return { mcp, codexMcpConfig: resolved.config };
     io.say(`${resolved.reason} Continuing with your own Codex MCP configuration.`);
     return {};
   }
-  if (client === 'cursor' || client === 'omp') {
-    return { mcp, mcpPluginDir: writeManagedMcpPluginDir(mcpRoot(), client, mcp, bundlePath) };
+  if (client === 'omp') {
+    return { mcp, mcpPluginDir: writeManagedMcpPluginDir(mcpRoot(), 'omp', mcp, bundlePath) };
   }
   return { mcp };
 }
