@@ -14,7 +14,7 @@ import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
-import { diagnoseSavedStop, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { diagnoseSavedStop, isGuidedUpgrade, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
@@ -950,7 +950,8 @@ export class Workspace extends Prompter {
       const items = savedProgressItems(saved);
       const changed = saved.sessions.at(-1)?.changedFiles;
       const stopped = saved.state === 'blocked' || saved.state === 'aborted';
-      if (stopped) {
+      const guidedUpgrade = isGuidedUpgrade(saved);
+      if (stopped && !guidedUpgrade) {
         const { recovery } = diagnoseSavedStop(saved, {
           items,
           env,
@@ -987,11 +988,11 @@ export class Workspace extends Prompter {
         if (saved.program === 'integration') menuItems.push({ label: 'Edit saved answers', value: 'edit' });
         menuItems.push({ label: 'Exit to terminal', value: 'exit' });
       } else {
-        title = `${saved.program === 'integration' ? 'Integration' : clean(saved.program)} · ${saved.state}`;
+        const program = guidedUpgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
+        title = `${program} · ${saved.state}`;
         const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
         const setupPending = Boolean(setup && !setup.done);
-        if (setupPending) lines.push('Setup pending. Connect to Sandbox before implementation.');
-        const continueHint = setupPending || saved.state === 'completed'
+        const continueHint = setupPending || guidedUpgrade || saved.state === 'completed'
           ? ''
           : `Run ${wizardCommandPrefix({ env })} to continue from the saved files.`;
         lines.push(
@@ -1005,15 +1006,15 @@ export class Workspace extends Prompter {
           ? 'Run complete'
           : setupPending
             ? 'Setup pending'
-            : '';
+            : guidedUpgrade ? 'Guided SDK upgrade' : '';
         const waitingForUser = saved.state !== 'completed';
         const waitingDetail = saved.state === 'completed'
           ? 'run finished; review the report or exit to the terminal.'
           : setupPending
             ? 'Connect to Sandbox before implementation, or reopen this draft.'
-            : saved.state === 'ready'
-              ? continueHint
-              : `Review the status below and run ${wizardCommandPrefix({ env })} when ready.`;
+            : guidedUpgrade
+              ? 'Run the upgrade command below to check your current files.'
+              : saved.state === 'ready' ? continueHint : 'Review the status below and run the Wizard when ready.';
         statusLines = items.length
           ? formatProgramRunStatus({ items, start: lastStart, currentAction, waitingForUser, waitingDetail })
           : formatRunStatus({

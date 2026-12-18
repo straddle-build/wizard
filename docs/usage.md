@@ -601,13 +601,17 @@ The end-of-session report shows step evidence and the verification checklist. Wh
 
 ### Recover from a stopped step
 
-When a run stops blocked or aborted, Wizard leads with the action that unblocks the current step instead of burying it beneath the full report:
+When a step stops, Wizard tells you what to fix and which checks to run again. Choose **View full report** to see the evidence.
 
-- **Primary unblock action first:** For a failed or expired required Sandbox connection, Wizard explains what to sign in to and why (distinguishing an expired token from an account permission error) and puts **Reconnect Sandbox and retry** first. Wizard never prompts you to sign in for an optional or declined connection, such as optional API MCP or Docs MCP.
-- **Step-level retry without repeating the interview:** Choose **Retry** (or **Reconnect Sandbox and retry**) to run the stopped step directly without repeating project review, upfront questions, or agent selection. Wizard keeps all valid saved answers and lists the checks that run again.
-- **Minimal conflict updates:** If a reconnected Sandbox key conflicts with your saved business model (for example, switching from Embed to Direct while Marketplace is saved), Wizard asks only to update Business model and keeps every other saved answer. If that update conflicts with an approved plan, Wizard routes back to revise the plan first.
-- **No implicit write permission:** Retrying is never permission to write. Earlier conversational approvals do not carry over, every Sandbox write requires a fresh preview and explicit yes, and a plan approval counts only when recorded in the plan file with a matching hash.
-- **Detailed report on demand and piped headers:** Choose **View full report** whenever you want the complete step report and evidence without leaving the recovery menu. Non-interactive and piped runs print `Action to unblock` and `Checks to re-run` at the top of the plain-text report, honoring Production and Plan-only modes so they never suggest signing in to Sandbox.
+- **Straddle CLI or managed MCP:** If a required Sandbox login expires, choose **Reconnect Sandbox and retry**. This also applies when Wizard manages `straddle mcp stdio`. For a permissions error, check the account and its permissions first.
+- **Remote MCP:** If `straddle-api` OAuth expires, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional or declined connections.
+- **Shell configuration:** If a shell setting blocks launch, fix it and run `straddle-wizard resume` from that shell. The running Wizard can't read changes to its parent shell.
+
+**Retry** runs the stopped step without repeating project review, earlier questions, or agent selection. If a new Sandbox key conflicts with your business model, Wizard asks you to update only **Business model**. It keeps the other answers. If the change conflicts with an approved plan, Wizard returns to Plan for revision.
+
+Retrying doesn't approve a plan or grant permission to edit files or write to Sandbox. Each Sandbox write needs a fresh preview and an explicit yes. A plan approval counts only when recorded in the plan file with a matching hash.
+
+In piped and non-interactive runs, end-of-session reports for stopped steps start with `Action to unblock` and `Checks to re-run`. If a shell configuration error prevents launch, Wizard prints the error directly instead. Production and Plan without credentials never prompt you to sign in to Sandbox.
 
 ### Finish after testing
 

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { availableParallelism } from 'node:os';
@@ -711,6 +711,31 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
   // The session stops after Test, so Go Live is the only step left.
   const STOP_AFTER_TEST = { ...DEFAULT_SESSIONS, 'straddle-test': { ...DEFAULT_SESSIONS['straddle-test'], stop: true } };
   const statusScript = (repo: string) => spawnSync(process.execPath, [join(ROOT, 'src', 'statusline.ts'), '--repo', repo, '--steps', 'straddle-setup:5,straddle-plan:6,straddle-integrate:7,straddle-test:6,straddle-go-live:6'], { encoding: 'utf8' }).stdout;
+
+  test('Finish here inside the recovery report completes the run without offering Retry Go Live again', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'straddle-setup.md': SETUP_FILE, 'straddle-integration-plan.md': APPROVED_PLAN,
+      'straddle-integration-report.md': report('complete'), 'straddle-test-evidence.md': EVIDENCE,
+    });
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.state = 'blocked';
+    saved.client = 'claude';
+    saved.mode = 'auto';
+    saved.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+    saveReceipt(saved);
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-go-live': { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-go-live","reason":"developer stopped"}' },
+    });
+    const result = await runWizard(['resume', '--plain'], {
+      cwd: repo, claude, env: CONFIGURED, tty: true, input: ['1', '1', '2', '2'],
+    });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /Retry Go Live[\s\S]*View full report[\s\S]*Finished, without Go Live/);
+    assert.doesNotMatch(result.stdout.slice(result.stdout.indexOf('Finished, without Go Live')), /Retry Go Live/);
+    assert.equal(readReceipt(repo).state, 'completed');
+  });
 
   test('Test done, Go Live left: the exit summary offers finishing here, and finishing shows the program finished everywhere and never reopens Go Live', async () => {
     const repo = nextRepo();
@@ -2496,6 +2521,26 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.ok(!screen.includes('Go Live gaps'), screen);
     assert.match(pipe.stdout, /Go Live gaps \(straddle-go-live-report\.md\)\n  \| Gap \| Fix \|\n  \| --- \| --- \|\n  \| No Production webhook secret \| Set STRADDLE_WEBHOOK_SECRET in Production \|\n/);
     assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
+  });
+
+  test('an old Go Live report does not replace the current agent sign-in action', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-go-live-report.md': '# Go Live\n\nStatus: not ready (missing webhook secret)\n' });
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-go-live': { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-go-live","reason":"Claude Code is not logged in"}' },
+    });
+    const env = {
+      ...CONFIGURED, HOME: repo, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state, STRADDLE_WIZARD_OFFLINE: '1',
+    };
+    const screen = await inTerminal(opts => start('go-live', opts), {
+      repo, env, bundlePath: bundleWithoutReview(), client: 'claude', mode: 'auto', exclude: [], offerLog: false,
+    }, ['1', '1']);
+    assert.match(screen, /Go Live report \(straddle-go-live-report\.md\)/);
+    assert.match(screen, /Action to unblock: .*claude auth login/);
+    assert.doesNotMatch(screen, /Action to unblock: Resolve the blocking items/);
+    assert.doesNotMatch(screen, /It never approves a plan or edits project files/);
   });
 
   test('straddleConfiguration trims whitespace keys, detects sk_live_ without storing it, and accepts IPv6 loopback [::1]', () => {
@@ -7044,7 +7089,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     assert.match(naText, /Node\.js version/);
   });
 
-  test('interactive plain pre-launch config error (sends === 0) routes through offerInteractiveStopRecovery while piped stops stay unchanged', async () => {
+  test('a pre-launch shell conflict tells the developer to rerun resume instead of retrying the same shell', async () => {
     const claude = fakeClaude();
     const conflictEnv = (home: string): NodeJS.ProcessEnv => ({
       HOME: home,
@@ -7062,8 +7107,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const outStream = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
     let interactiveOut = '';
     outStream.on('data', (chunk) => { interactiveOut += String(chunk); });
-    // Ready?: 1 -> sends === 0 config error -> recovery menu: 2 (View full report), 3 (Stop here)
-    inStream.end(['1', '2', '3'].join('\n') + '\n');
+    inStream.end('1\n1\n2\n');
     const interactiveCode = await start('integrate', {
       repo: interactiveRepo,
       env: conflictEnv(tempDir('me2268-prelaunch-tty-home')),
@@ -7077,11 +7121,13 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     });
     assert.equal(interactiveCode, 1, interactiveOut);
     assert.equal(launches(claude).length, 0);
-    assert.match(interactiveOut, /Sandbox configuration conflict/);
-    assert.match(interactiveOut, /Action to unblock:/);
-    assert.match(interactiveOut, /1\) Retry Integrate/);
-    assert.match(interactiveOut, /2\) View full report/);
-    assert.match(interactiveOut, /Straddle Wizard report: integrate program, blocked/);
+    assert.match(interactiveOut, /unset STRADDLE_BASE_URL/i);
+    assert.match(interactiveOut, /straddle-wizard resume/);
+    assert.doesNotMatch(interactiveOut, /Retry Integrate/);
+    assert.match(interactiveOut, /Action to unblock: .*STRADDLE_BASE_URL.*straddle-wizard resume/);
+    assert.match(interactiveOut, /View full report[\s\S]*Straddle Wizard report: integrate program, blocked/);
+    const { recovery } = diagnoseSavedStop(readReceipt(interactiveRepo), { env: conflictEnv(interactiveRepo) });
+    assert.equal(recovery.canRetryStep, false);
 
     const pipedRepo = nextRepo();
     writeFiles(pipedRepo, { 'straddle-integration-plan.md': APPROVED_PLAN });
@@ -7103,7 +7149,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     });
     assert.equal(pipedCode, 1, pipedOut);
     assert.match(pipedOut, /Configuration error:/);
-    assert.doesNotMatch(pipedOut, /1\) Retry Integrate/);
+    assert.doesNotMatch(pipedOut, /Retry Integrate|Action to unblock:|Checks to re-run:/);
   });
 
   test('piped stopped reports forward environment and sandbox so Production and Plan-only never suggest Sandbox sign-in, while Sandbox leads with Action to unblock and Checks to re-run', async () => {
@@ -7221,9 +7267,11 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const planReport = planOut.slice(planOut.indexOf('Session ended'));
     assert.match(planReport, /Action to unblock:/);
     assert.doesNotMatch(planReport, /Sign in to: Straddle Sandbox|Reconnect Sandbox|straddle auth login/i);
+    assert.match(planReport, /Next: .*straddle-wizard plan/);
+    assert.doesNotMatch(planReport, /Next: .*straddle-wizard resume/);
   });
 
-  test('retryStep preserves priorSandbox when reconnectSandbox is false, forwards explicit targetStep, and SessionRun.managedMcp is recorded and validated accurately', async () => {
+  test('retryStep preserves priorSandbox and forwards the explicit target step', async () => {
     const repo = nextRepo();
     writeFiles(repo, { 'straddle-integration-plan.md': APPROVED_PLAN });
     const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
@@ -7278,7 +7326,9 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     } finally {
       workspace.release();
     }
+  });
 
+  test('remote OAuth and managed MCP launches persist the connection used for recovery', async () => {
     const mcpRepo = nextRepo();
     const apiMcp401Setup = [
       '# Straddle setup report',
@@ -7307,15 +7357,41 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     assert.equal(loadedRemote.receipt.sessions[0]?.managedMcp, false);
     const remoteDiag = diagnoseSavedStop(loadedRemote.receipt, { env: CONFIGURED });
     assert.equal(remoteDiag.recovery.kind, 'mcp-oauth');
+    assert.match(remoteDiag.recovery.action, /in your coding agent/);
     assert.equal(remoteDiag.recovery.canReconnectSandbox, false);
 
-    loadedRemote.receipt.sessions[0]!.managedMcp = true;
-    saveReceipt(loadedRemote.receipt);
-    const loadedManaged = loadReceipt(mcpRepo);
-    assert.equal(loadedManaged.kind, 'found');
-    if (loadedManaged.kind !== 'found') return;
-    assert.equal(loadedManaged.receipt.sessions[0]?.managedMcp, true);
-    const managedDiag = diagnoseSavedStop(loadedManaged.receipt, { env: CONFIGURED });
+    const root = realpathSync(tempDir('managed-wizard'));
+    const binary = join(root, 'bin', 'straddle');
+    cpSync(join(ROOT, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(join(ROOT, 'package.json'), join(root, 'package.json'));
+    writeFiles(root, {
+      'node_modules/@straddlecom/cli/resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(binary)} };`,
+      'bin/straddle': `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo 'straddle 1.4.0' ;;
+  "auth status") test -s "$5" && echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio") test -s "$4" ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    chmodSync(binary, 0o755);
+    for (const entry of readdirSync(join(ROOT, 'node_modules'))) {
+      if (entry !== '@straddlecom') symlinkSync(join(ROOT, 'node_modules', entry), join(root, 'node_modules', entry));
+    }
+    const managedRepo = nextRepo();
+    const env = savedLogin();
+    const managed = await runWizard(['setup'], {
+      cli: join(root, 'src', 'cli.ts'), cwd: managedRepo, claude: mcpClaude, env, input: [...CHOOSE_CONTEXT, '1'],
+    });
+    assert.equal(managed.code, 1, managed.stdout + managed.stderr);
+    const args = launches(mcpClaude).at(-1)!;
+    assert.ok(args.includes('--mcp-config'), managed.stdout);
+    const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'];
+    assert.deepEqual(server.args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+    const launched = readReceipt(managedRepo);
+    assert.equal(launched.sessions[0]?.managedMcp, true);
+    const managedDiag = diagnoseSavedStop(launched, { env });
     assert.equal(managedDiag.recovery.kind, 'mcp-oauth');
     assert.equal(managedDiag.recovery.canReconnectSandbox, true);
 

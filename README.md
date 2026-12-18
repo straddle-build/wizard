@@ -118,7 +118,9 @@ Follow-up commands match how you launched Wizard. For example, a global install 
 
 In Auto, Wizard reopens the previous session when its session ID is available. In Manual, it prints the next message to paste. The plan and report files determine where work resumes. Editing an approved plan requires approval again and makes reports for the earlier plan out of date.
 
-When a step stops blocked or aborted, Wizard leads with the action that unblocks it (such as reconnecting an expired required Sandbox login, never an optional connection). In interactive mode, Wizard offers **Reconnect Sandbox and retry** (when Sandbox auth blocked the step), **Retry** for the stopped step without repeating earlier questions, and **View full report** on demand. Piped and non-interactive reports print `Action to unblock` and `Checks to re-run` at the top of the report. Valid saved answers stay intact, and retrying never grants permission to edit files or write to Sandbox.
+If a step stops, Wizard explains what to fix. If your Sandbox login expires in the Straddle CLI or in managed `straddle mcp stdio`, choose **Reconnect Sandbox and retry**. For remote `straddle-api` OAuth, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional connections. **View full report** shows the details. Retrying keeps your saved answers and grants no permission to edit files or write to Sandbox.
+
+Piped and non-interactive end-of-session reports start with `Action to unblock` and `Checks to re-run` when a step stops. If a shell configuration error prevents launch, Wizard prints the error directly. Fix the shell settings, then run `straddle-wizard resume`.
 
 To inspect a recorded session, open its local log:
 

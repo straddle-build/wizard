@@ -389,6 +389,26 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   io.say();
 }
 
+async function connectForRun(opts: JourneyOptions, skills: readonly SkillName[]): Promise<JourneyOptions | number | undefined> {
+  const { io, env, repo } = opts;
+  const connection = await (opts.workspace ?? io).connectSandbox(repo, env, {
+    setup: skills.includes('straddle-setup'), plan: skills.includes('straddle-plan'),
+  });
+  if (connection === null) return 130;
+  if (!connection) return undefined;
+  if (connection.save) {
+    const save = await io.choose('Save this Sandbox key for the Straddle CLI? Production credentials stay as they are.', [
+      { label: 'Save for Straddle CLI', value: true }, { label: 'Cancel without saving', value: false },
+    ], 1);
+    if (!save) return 130;
+    if (!connection.save()) {
+      io.say('Couldn’t save the key. Check permissions on the default Straddle CLI config and try again.');
+      return 1;
+    }
+  }
+  return { ...opts, env: sandboxEnv(env), sandbox: connection.session };
+}
+
 export async function prepareSandbox(
   opts: JourneyOptions,
   skills: readonly SkillName[],
@@ -416,23 +436,8 @@ export async function prepareSandbox(
   }
   const nonInteractive = !io.isInteractive || Boolean(opts.yes) || Boolean(opts.noInput) || isCiEnv(env);
   if (requests && config.errors.length && !nonInteractive && !sandboxConflict(env)) {
-    const connection = await io.connectSandbox(opts.repo, env, {
-      setup: skills.includes('straddle-setup'), plan: skills.includes('straddle-plan'),
-    });
-    if (connection === null) return 130;
-    if (connection) {
-      if (connection.save) {
-        const save = await io.choose('Save this Sandbox key for the Straddle CLI? Production credentials stay as they are.', [
-          { label: 'Save for Straddle CLI', value: true }, { label: 'Cancel without saving', value: false },
-        ], 1);
-        if (!save) return 130;
-        if (!connection.save()) {
-          io.say('Couldn’t save the key. Check permissions on the default Straddle CLI config and try again.');
-          return 1;
-        }
-      }
-      return { ...opts, env: sandboxEnv(env), sandbox: connection.session };
-    }
+    const connected = await connectForRun(opts, skills);
+    if (connected !== undefined) return connected;
   }
   const strictNonInteractive = Boolean(opts.yes) || Boolean(opts.noInput) || isCiEnv(env) || io.pipedEof;
   if (receipt && firstRequests && config.errors.length && strictNonInteractive) {
@@ -2409,13 +2414,7 @@ const SETUP_BLOCKED = 'Setup blocked. Fix the checks in straddle-setup.md and re
 // onward when revising an approved plan. When the configuration isn't ready, the session ends before the first step
 // that can send Straddle requests. Only an explicit Plan without credentials choice defers Setup.
 function sessionSteps(receipt: Receipt, items: readonly StepProgress[], start: SkillName, config: StraddleConfiguration, sandbox?: SandboxSession, reviseFrom?: SkillName) {
-  const skills = items.map((p) => p.skill);
-  const startIndex = skills.indexOf(start);
-  const reviseIndex = reviseFrom ? skills.indexOf(reviseFrom) : -1;
-  let run = skills.slice(startIndex).filter((s, offset) => {
-    const idx = startIndex + offset;
-    return s === start || (reviseIndex >= 0 && idx >= reviseIndex) || !items[idx]!.finished;
-  });
+  let run = pendingSkillsFor(items, reviseFrom, start);
   if (sandbox?.kind === 'plan') run = run.filter((s) => s === 'straddle-plan');
   if (sandbox?.kind === 'setup') run = run.filter((s) => s === 'straddle-setup' || s === 'straddle-plan');
   if (!run.length) return null;
@@ -3020,6 +3019,10 @@ async function maybeOfferAuditRemediation(
   printAuditRemediationSummary(io, selectedNumbers, diff, reviewOutcome);
 }
 
+function planIntegrationType(receipt: Receipt) {
+  return planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType);
+}
+
 export function diagnoseSavedStop(
   receipt: Receipt,
   opts: {
@@ -3049,6 +3052,7 @@ export function diagnoseSavedStop(
     events,
     config,
     sandbox: opts.sandbox,
+    planIntegrationType: opts.sandbox ? planIntegrationType(receipt) : undefined,
     environment,
     managedMcp: Boolean(lastSession?.managedMcp),
     env,
@@ -3070,7 +3074,8 @@ async function offerInteractiveStopRecovery(
     readonly step?: SkillName;
   } = {},
 ): Promise<number | null> {
-  if (!io.isInteractive || opts.workspace || opts.yes || opts.noInput || isCiEnv(opts.env)) return null;
+  if (!io.isInteractive || (opts.workspace && !opts.workspace.section) || opts.yes || opts.noInput || isCiEnv(opts.env)) return null;
+  if (isGuidedUpgrade(receipt)) return null;
   if (receipt.state !== 'blocked' && receipt.state !== 'aborted') return null;
   const hydrated = withRunFacts(receipt);
   const progressSnapshot = context.now ?? savedProgress(hydrated, hydrated.context.providers ?? []);
@@ -3081,8 +3086,7 @@ async function offerInteractiveStopRecovery(
     sandbox: opts.sandbox,
     environment,
   });
-  if (!recovery.canRetryStep) return null;
-  const prefix = wizardCommandPrefix(opts);
+  const continueCommand = wizardCmd(opts.sandbox?.kind === 'plan' ? 'plan' : 'resume', opts);
   const targetStep = recovery.step ?? context.step ?? undefined;
   const statusLines = formatProgramRunStatus({
     items,
@@ -3097,10 +3101,10 @@ async function offerInteractiveStopRecovery(
   for (const line of formatStopRecoveryLines(recovery, 'plain').slice(1)) io.say(`  ${line}`);
   io.say();
   const options: Array<Option<'reconnect' | 'retry' | 'report' | 'stop'>> = [
-    ...(recovery.canReconnectSandbox ? [{ label: `Reconnect Sandbox and retry ${recovery.stepTitle}`, value: 'reconnect' as const }] : []),
-    { label: `Retry ${recovery.stepTitle}`, value: 'retry' },
+    ...(recovery.canRetryStep && recovery.canReconnectSandbox ? [{ label: `Reconnect Sandbox and retry ${recovery.stepTitle}`, value: 'reconnect' as const }] : []),
+    ...(recovery.canRetryStep ? [{ label: `Retry ${recovery.stepTitle}`, value: 'retry' as const }] : []),
     { label: 'View full report', value: 'report' },
-    { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' },
+    { label: `Stop here (resume later with \`${continueCommand}\`)`, value: 'stop' },
   ];
   for (; ;) {
     active.settled = EXIT_CODE[receipt.state];
@@ -3112,6 +3116,7 @@ async function offerInteractiveStopRecovery(
         environment,
         sandbox: opts.sandbox,
       });
+      if (receipt.state !== 'blocked' && receipt.state !== 'aborted') return EXIT_CODE[receipt.state];
       io.say();
       continue;
     }
@@ -3181,7 +3186,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const savedModel = receipt.context.choices?.integrationType;
     const model = savedModel && savedModel !== 'not decided' && reviseFrom === 'straddle-plan' && revisingIntegrationPlan(receipt)
       ? savedModel
-      : planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? savedModel;
+      : planIntegrationType(receipt) ?? savedModel;
     if (model && !modelMatches(sandbox.access, model)) {
       const code = finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
       return await offerInteractiveStopRecovery(io, receipt, opts, { now: currentProgress(receipt, steps), bundle: ready.bundle, step: start }) ?? code;
@@ -3873,12 +3878,11 @@ async function printReport(
       sandbox: reportOpts.sandbox,
       environment: reportOpts.environment,
     });
-    const willRenderGoLive = Boolean(
-      reportLook
+    const suppressGoLiveGapText = Boolean(
+      reportLook && recovery.step === 'straddle-go-live' && recovery.kind === 'step-blocked'
       && receipt.sessions.some((s) => s.skills.includes('straddle-go-live'))
       && readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude).kind === 'read',
     );
-    const suppressGoLiveGapText = willRenderGoLive && recovery.step === 'straddle-go-live';
     const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
     const effectiveRecovery: StopRecovery = {
       ...recovery,
@@ -3888,7 +3892,7 @@ async function printReport(
         recheckItems: ['Go Live readiness review (straddle-go-live-report.md)'],
       } : {}),
       ...(!asksWrites && recovery.kind !== 'complete' ? {
-        permissionNote: 'Retrying resumes from this step without repeating the interview. It never approves a plan or edits project files.',
+        permissionNote: 'Retrying resumes from this step without repeating the interview. It does not approve a plan or grant permission to edit files.',
       } : {}),
     };
     for (const line of formatStopRecoveryLines(effectiveRecovery, 'plain')) io.say(line);
@@ -4002,6 +4006,8 @@ async function printReport(
     io.say(`Next: ${retryAudit(env)}`);
   } else if (receipt.program === 'add' && next === null) {
     io.say(`Next: your additive changes stay in place. Commit them and run \`${prefix} review --base <ref>\` to run the payment review.`);
+  } else if (reportOpts.sandbox?.kind === 'plan' && (receipt.state === 'blocked' || receipt.state === 'aborted')) {
+    io.say(`Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} plan\` to retry Plan without credentials.`);
   } else {
     const where = next ? ` at ${skillRoute(next).title}` : '';
     const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
@@ -4068,9 +4074,12 @@ function activePlanRevision(
   return deliveryChanged || choicesChanged || receipt.context.planRevisionFor === target.hash ? target : null;
 }
 
-function pendingSkillsFor(items: readonly StepProgress[], reviseSkill?: SkillName): SkillName[] {
+function pendingSkillsFor(items: readonly StepProgress[], reviseSkill?: SkillName, startOverride?: SkillName): SkillName[] {
+  const startIndex = startOverride ? items.findIndex((item) => item.skill === startOverride) : 0;
   const reviseIndex = reviseSkill ? items.findIndex((item) => item.skill === reviseSkill) : -1;
-  return items.filter((item, index) => !item.finished || (reviseIndex >= 0 && index >= reviseIndex)).map((item) => item.skill);
+  return items.filter((item, index) =>
+    (index >= startIndex && (!item.finished || item.skill === startOverride)) || (reviseIndex >= 0 && index >= reviseIndex)
+  ).map((item) => item.skill);
 }
 
 async function gateRevision(opts: JourneyOptions, receipt: Receipt, items: readonly StepProgress[], skill?: SkillName): Promise<JourneyOptions | number> {
@@ -4369,7 +4378,37 @@ function withRunFacts(receipt: Receipt): Receipt {
 }
 
 
-async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, confirm: boolean): Promise<number> {
+export interface RetryStepOptions {
+  readonly reconnectSandbox?: boolean;
+  readonly step?: SkillName;
+}
+
+type SavedRunAction = { kind: 'resume'; confirm: boolean } | ({ kind: 'retry' } & RetryStepOptions);
+
+async function reconcileSandboxModel(io: Prompter, receipt: Receipt, sandbox: SandboxSession, planLog: PlanDecisionLog): Promise<boolean | null> {
+  const access = sandbox.access ?? (sandbox.workspace ? workspaceAccess(sandbox.workspace) : undefined);
+  const choices = receipt.context.choices;
+  if (!access || !choices) return false;
+  const planned = planChoice('integrationType', planLog.settled.integrationType);
+  const model = planned ?? choices.integrationType;
+  if (modelMatches(access, model)) return false;
+  const source = planned ? 'the business model in your plan' : 'your saved business model';
+  io.say(`Your new Sandbox key has ${access} access, which does not match ${source} (${names[model]}). Update only Business model to continue; all other saved answers stay as they are.`);
+  const allowed: Array<Option<Choices['integrationType'] | null>> = access === 'Direct'
+    ? [{ label: 'Direct: payments for your own business', value: 'direct' }]
+    : [
+      { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' },
+      { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' },
+    ];
+  allowed.push({ label: 'Cancel without retrying', value: null });
+  const updated = await io.choose('Update Business model to match your Sandbox key?', allowed);
+  io.say();
+  if (!updated) return null;
+  receipt.context.choices = { ...choices, integrationType: updated };
+  return true;
+}
+
+async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, action: SavedRunAction): Promise<number> {
   if (isGuidedUpgrade(saved)) {
     io.say(upgradeProgress(saved, opts.env));
     return saved.state === 'completed' ? 0 : 1;
@@ -4390,9 +4429,17 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   }
   const providers = receipt.context.providers!;
   const now = savedProgress(receipt, providers);
-  const start = nextStep(now.items);
-  const usesConfigure = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration');
-  const asksChoices = programFor(receipt.program).asksChoices;
+  const retry = action.kind === 'retry';
+  const next = nextStep(now.items);
+  const startOverride = retry ? action.step ?? next ?? pending?.skills[0] : undefined;
+  if (retry && !startOverride) {
+    return printReport(io, receipt, now, null, opts.env, {
+      leadRecovery: false, environment: journeyEnvironment(opts), sandbox: opts.sandbox,
+    });
+  }
+  const start = startOverride ?? next;
+  const usesConfigure = !retry && Boolean(opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration');
+  const asksChoices = !retry && programFor(receipt.program).asksChoices;
   let selectedDelivery = savedDelivery(receipt.context);
   let deliveryChanged = false;
   const initialDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context, { saved: selectedDelivery });
@@ -4402,10 +4449,10 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     saved: selectedDelivery,
     usage: receipt.context.straddleUsage,
   });
-  const currentRevision = () => activePlanRevision(receipt, currentDelivery(), now.items, deliveryChanged, initialDelivery.planLog);
+  const currentRevision = (choicesChanged = false) => activePlanRevision(receipt, currentDelivery(), now.items, deliveryChanged, initialDelivery.planLog, choicesChanged);
   const initialRevision = currentRevision();
-  const initialPendingSkills = pendingSkillsFor(now.items, initialRevision?.skill);
-  if (missingUnattendedCredentials(opts, initialPendingSkills)) return 1;
+  const initialPendingSkills = pendingSkillsFor(now.items, initialRevision?.skill, startOverride);
+  if (!retry && missingUnattendedCredentials(opts, initialPendingSkills)) return 1;
   const previewReceipt = (): Receipt => (
     deliveryChanged && selectedDelivery?.source === 'developer' && receipt.context.choices
       ? {
@@ -4418,7 +4465,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       }
       : receipt
   );
-  if (confirm) {
+  if (!retry && action.confirm) {
     if (!start && !initialRevision && (receipt.program !== 'add' || receipt.state === 'completed')) {
       printSaved(io, receipt, now);
       if (!now.items.some((p) => p.skipped)) {
@@ -4508,9 +4555,9 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
       opts = revisedGate;
     }
   } else {
-    reviseTarget = currentRevision();
-    const pendingSkills = pendingSkillsFor(now.items, reviseTarget?.skill);
-    const gated = await gateProduction(opts, pendingSkills, `Resume (${stepTitles(pendingSkills)})`);
+    reviseTarget = deliveryChanged ? currentRevision() : initialRevision;
+    const pendingSkills = deliveryChanged ? pendingSkillsFor(now.items, reviseTarget?.skill) : initialPendingSkills;
+    const gated = await gateProduction(opts, pendingSkills, `${retry ? 'Retry' : 'Resume'} (${stepTitles(pendingSkills)})`);
     if (typeof gated === 'number') return gated;
     opts = gated;
     if (reviseTarget) {
@@ -4520,9 +4567,20 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
         ? `${subject} now differ from the approved plan. Resuming at ${skillRoute(effective).title} and revising ${skillRoute(reviseTarget.skill).title} before Integrate.`
         : `${subject} now differ from the approved plan. Resuming at ${skillRoute(reviseTarget.skill).title} to revise it.`);
     }
-    const prepared = await prepareSandbox(opts, pendingSkills, false, receipt, false);
+    let prepared: JourneyOptions | number | undefined;
+    if (retry && journeyEnvironment(opts) === 'sandbox') {
+      if (action.reconnectSandbox) prepared = await connectForRun(opts, pendingSkills);
+      else if (opts.sandbox) prepared = opts;
+    }
+    prepared ??= await prepareSandbox(opts, pendingSkills, false, receipt);
     if (typeof prepared === 'number') return prepared;
     opts = prepared;
+    if (retry && opts.workspace) opts.workspace.sandbox = opts.sandbox;
+    if (retry && action.reconnectSandbox && opts.sandbox && journeyEnvironment(opts) === 'sandbox') {
+      const updated = await reconcileSandboxModel(io, receipt, opts.sandbox, initialDelivery.planLog);
+      if (updated === null) return 130;
+      if (updated) reviseTarget = currentRevision(true);
+    }
   }
   if (reviseTarget) receipt.context.planRevisionFor = reviseTarget.hash;
   else delete receipt.context.planRevisionFor;
@@ -4544,12 +4602,12 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     const target = receipt.program.slice('skill:'.length);
     if (!Object.hasOwn(bundle.skills, target)) {
       const reason = `skill "${target}" is not in the ${bundleLabel(bundle)}`;
-      io.say(sanitize(`I can't resume this run: ${reason}.`));
+      io.say(sanitize(`I can't ${action.kind} this run: ${reason}.`));
       return finish(receipt, 'blocked', reason);
     }
   }
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const stopped = await chooseHandoff(
+  const stopped = retry && receipt.mode ? null : await chooseHandoff(
     receipt,
     opts,
     bundle,
@@ -4569,186 +4627,26 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   }
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
-  return runProgram(io, receipt, opts, providers, inspect, bundle, reviseStep ?? undefined);
-}
-
-export interface RetryStepOptions {
-  readonly reconnectSandbox?: boolean;
-  readonly step?: SkillName;
+  return runProgram(io, receipt, opts, providers, inspect, bundle, reviseStep ?? undefined, startOverride);
 }
 
 export async function retryStep(opts: JourneyOptions, retryOpts: RetryStepOptions = {}): Promise<number> {
   active.settled = null;
-  const { io, repo } = opts;
-  const priorSandbox = opts.sandbox ?? opts.workspace?.sandbox;
-  opts.workspace?.project(repo);
-  const loaded = loadReceipt(repo);
-  if (loaded.kind === 'invalid') {
-    io.say(sanitize(`I can't read the saved Wizard receipt (${loaded.reason}). Back up the project and ${WIZARD_DIR}, then inspect the receipt with the version that saved it.`));
-    return 1;
-  }
-  if (loaded.kind !== 'found') {
-    const prefix = wizardCommandPrefix(opts);
-    io.say(`There's no saved Wizard run in this repo. Start one with \`${prefix}\`.`);
-    return 1;
-  }
-  checkRunOwner(loaded.receipt);
-  loaded.receipt.exclude = receiptExcludes(loaded, opts.exclude);
-  if (isGuidedUpgrade(loaded.receipt)) {
-    io.say(upgradeProgress(loaded.receipt, opts.env));
-    return loaded.receipt.state === 'completed' ? 0 : 1;
-  }
-  const baseReceipt = withRunFacts(loaded.receipt);
-  const liveUsage = discover(baseReceipt.repo, baseReceipt.exclude).straddleUsage;
-  const receipt: Receipt = {
-    ...baseReceipt,
-    context: {
-      ...baseReceipt.context,
-      ...(liveUsage !== null || baseReceipt.context.straddleUsage !== undefined ? { straddleUsage: liveUsage } : {}),
-    },
-  };
-  const pendingSession = receipt.sessions.at(-1);
-  if (pendingSession?.priorContracts) {
-    checkPriorContracts(io, receipt.repo, pendingSession);
-    pendingSession.endedAt ??= new Date().toISOString();
-  }
-  const providers = receipt.context.providers ?? [];
-  const now = savedProgress(receipt, providers);
-  const targetStep = retryOpts.step ?? nextStep(now.items) ?? receipt.sessions.at(-1)?.skills[0] ?? null;
-  if (!targetStep) {
-    return printReport(io, receipt, now, null, opts.env, {
-      leadRecovery: false,
-      environment: journeyEnvironment(opts),
-      sandbox: priorSandbox,
-    });
-  }
-  const targetIndex = now.items.findIndex((item) => item.skill === targetStep);
-  const pendingSkills = (targetIndex >= 0 ? now.items.slice(targetIndex) : now.items)
-    .filter((item) => !item.finished || item.skill === targetStep)
-    .map((item) => item.skill);
-  const skillsToRun = pendingSkills.length ? pendingSkills : [targetStep];
-  const gated = await gateProduction(opts, skillsToRun, `Retry (${stepTitles(skillsToRun)})`);
-  if (typeof gated === 'number') return gated;
-  opts = gated;
-
-  let modelUpdated = false;
-  if (retryOpts.reconnectSandbox && journeyEnvironment(opts) === 'sandbox') {
-    const pendingSteps = {
-      setup: skillsToRun.includes('straddle-setup'),
-      plan: skillsToRun.includes('straddle-plan'),
-    };
-    const connection = opts.workspace
-      ? await opts.workspace.connectSandbox(repo, opts.env, pendingSteps)
-      : await io.connectSandbox(repo, opts.env, pendingSteps);
-    if (connection === null) return 130;
-    if (connection) {
-      if (connection.save) {
-        const save = await io.choose('Save this Sandbox key for the Straddle CLI? Production credentials stay as they are.', [
-          { label: 'Save for Straddle CLI', value: true },
-          { label: 'Cancel without saving', value: false },
-        ], 1);
-        if (!save) return 130;
-        if (!connection.save()) {
-          io.say('Couldn’t save the key. Check permissions on the default Straddle CLI config and try again.');
-          return 1;
-        }
-      }
-      opts = { ...opts, env: sandboxEnv(opts.env), sandbox: connection.session };
-      if (opts.workspace) opts.workspace.sandbox = connection.session;
-    } else {
-      const store = !sandboxConflict(opts.env) && !opts.env.STRADDLE_API_KEY?.trim()
-        ? cliStore(repo, opts.env, process.platform, 'sandbox')
-        : null;
-      if (store?.present) {
-        const workspace = store.workspace;
-        const access = workspace ? workspaceAccess(workspace) : undefined;
-        opts = { ...opts, env: sandboxEnv(opts.env), sandbox: { kind: 'saved', ...(workspace ? { workspace, access } : {}) } };
-        if (opts.workspace) opts.workspace.sandbox = opts.sandbox;
-      }
-    }
-    const newAccess = opts.sandbox?.access ?? (opts.sandbox?.workspace ? workspaceAccess(opts.sandbox.workspace) : undefined);
-    const currentModel = receipt.context.choices?.integrationType;
-    if (newAccess && receipt.context.choices && currentModel && !modelMatches(newAccess, currentModel)) {
-      io.say(
-        newAccess === 'Direct'
-          ? `Your new Sandbox key has Direct access, which does not match your saved business model (${names[currentModel]}). Update only Business model to continue; all other saved answers stay as they are.`
-          : `Your new Sandbox key has Embed access, which does not match your saved business model (${names[currentModel]}). Choose SaaS platform or Marketplace; all other saved answers stay as they are.`,
-      );
-      const allowed: Array<Option<Choices['integrationType'] | null>> = newAccess === 'Direct'
-        ? [
-          { label: 'Direct: payments for your own business', value: 'direct' },
-          { label: 'Cancel without retrying', value: null },
-        ]
-        : [
-          { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' },
-          { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' },
-          { label: 'Cancel without retrying', value: null },
-        ];
-      const updated = await io.choose('Update Business model to match your Sandbox key?', allowed, 0);
-      io.say();
-      if (!updated) return 130;
-      receipt.context.choices = { ...receipt.context.choices, integrationType: updated };
-      modelUpdated = true;
-    }
-  } else if (!opts.sandbox && priorSandbox) {
-    opts = {
-      ...opts,
-      ...(priorSandbox.kind === 'connected' || priorSandbox.kind === 'saved' ? { env: sandboxEnv(opts.env) } : {}),
-      sandbox: priorSandbox,
-    };
-    if (opts.workspace) opts.workspace.sandbox = priorSandbox;
-  } else if (!opts.sandbox && journeyEnvironment(opts) === 'sandbox') {
-    const store = !sandboxConflict(opts.env) && !opts.env.STRADDLE_API_KEY?.trim()
-      ? cliStore(repo, opts.env, process.platform, 'sandbox')
-      : null;
-    if (store?.present) {
-      const workspace = store.workspace;
-      const access = workspace ? workspaceAccess(workspace) : undefined;
-      opts = { ...opts, env: sandboxEnv(opts.env), sandbox: { kind: 'saved', ...(workspace ? { workspace, access } : {}) } };
-      if (opts.workspace) opts.workspace.sandbox = opts.sandbox;
-    }
-  } else if (opts.workspace && opts.sandbox) {
-    opts.workspace.sandbox = opts.sandbox;
-  }
-
-  const afterDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
-  const reviseTarget = activePlanRevision(receipt, afterDelivery.delivery, now.items, false, afterDelivery.planLog, modelUpdated);
-  if (reviseTarget) receipt.context.planRevisionFor = reviseTarget.hash;
-  else delete receipt.context.planRevisionFor;
-  if (reviseTarget && journeyEnvironment(opts) === 'production') {
-    const revisedGate = await gateRevision(opts, receipt, now.items, reviseTarget.skill);
-    if (typeof revisedGate === 'number') return revisedGate;
-    opts = revisedGate;
-    if (opts.workspace && opts.sandbox) opts.workspace.sandbox = opts.sandbox;
-  }
-
-  active.receipt = receipt;
-  receipt.wizardPid = process.pid;
-  const bundle = await journeyBundle(opts, receipt);
-  if (typeof bundle === 'number') return bundle;
-  if (receipt.program.startsWith('skill:')) {
-    const target = receipt.program.slice('skill:'.length);
-    if (!Object.hasOwn(bundle.skills, target)) {
-      const reason = `skill "${target}" is not in the ${bundleLabel(bundle)}`;
-      io.say(sanitize(`I can't retry this run: ${reason}.`));
-      return finish(receipt, 'blocked', reason);
-    }
-  }
-  const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  if (!receipt.mode) {
-    const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
-    if (stopped) return finish(receipt, stopped.kind === 'blocked' ? 'blocked' : 'aborted', stopped.reason);
-  }
-  if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
-  saveReceipt(receipt);
-  return runProgram(io, receipt, { ...opts, retry: true }, providers, inspect, bundle, reviseTarget?.skill ?? undefined, targetStep);
+  const sandbox = opts.sandbox ?? opts.workspace?.sandbox;
+  const useSavedLogin = !retryOpts.reconnectSandbox && (sandbox?.kind === 'connected' || sandbox?.kind === 'saved');
+  return resumeFromProject({
+    ...opts, retry: true, sandbox, env: useSavedLogin ? sandboxEnv(opts.env) : opts.env,
+  }, { ...retryOpts, kind: 'retry' });
 }
 
 export async function resume(opts: JourneyOptions, confirm = true): Promise<number> {
   active.settled = null;
   const target = await resolveWorkspaceTarget(opts, ['resume']);
   if (typeof target === 'number') return target;
-  opts = target;
+  return resumeFromProject(target, { kind: 'resume', confirm });
+}
+
+async function resumeFromProject(opts: JourneyOptions, action: SavedRunAction): Promise<number> {
   const { io, repo } = opts;
   opts.workspace?.project(repo);
   const loaded = loadReceipt(repo);
@@ -4756,19 +4654,19 @@ export async function resume(opts: JourneyOptions, confirm = true): Promise<numb
     checkRunOwner(loaded.receipt);
     // Paths excluded now are added to the saved ones before anything is inspected; saved exclusions stay.
     loaded.receipt.exclude = receiptExcludes(loaded, opts.exclude);
-    return resumeRun(io, loaded.receipt, opts, confirm);
+    return resumeRun(io, loaded.receipt, opts, action);
   }
   if (loaded.kind === 'invalid') {
     io.say(sanitize(`I can't read the saved Wizard receipt (${loaded.reason}). Back up the project and ${WIZARD_DIR}, then inspect the receipt with the version that saved it.`));
     return 1;
   }
   // Without a receipt, the skills' files still say where the integration stands.
-  if (existingAddContractFiles(repo).length) {
+  if (action.kind === 'resume' && existingAddContractFiles(repo).length) {
     io.say("I'll pick up from the additive Straddle files in this repo. First, confirm the details.");
     io.say();
     return newRun('add', opts, loaded, false);
   }
-  if (!existingContractFiles(repo).length) {
+  if (action.kind === 'retry' || !existingContractFiles(repo).length) {
     const prefix = wizardCommandPrefix(opts);
     io.say(`There's no saved Wizard run in this repo. Start one with \`${prefix}\`.`);
     return 1;
@@ -4827,7 +4725,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
     ], 0, opts.fix && program === 'audit' && loaded.kind === 'found' && loaded.receipt.program === 'audit' ? 'fresh' : undefined);
     io.say();
     if (next === 'finish' && loaded.kind === 'found') return finishWithoutGoLive(io, loaded.receipt, skippable!, opts.env);
-    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, false) : newRun(program === 'add' ? 'add' : 'integration', opts, loaded, false);
+    if (next === 'resume') return loaded.kind === 'found' ? resumeRun(io, loaded.receipt, opts, { kind: 'resume', confirm: false }) : newRun(program === 'add' ? 'add' : 'integration', opts, loaded, false);
     if (next !== 'fresh') { io.say('Cancelled. Nothing changed.'); return 130; }
   }
   return newRun(program, opts, loaded, true);
@@ -5459,7 +5357,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
 const UPGRADE_SKILL: SkillName = 'straddle-best-practices';
 const UPGRADE_PROTECTED_FILES = [...CONTRACT_FILES, ...ADD_CONTRACT_FILES] as const;
 
-function isGuidedUpgrade(receipt: Receipt): boolean {
+export function isGuidedUpgrade(receipt: Receipt): boolean {
   return receipt.program === `skill:${UPGRADE_SKILL}` && receipt.context.existingGoal === 'upgrade-sdk';
 }
 

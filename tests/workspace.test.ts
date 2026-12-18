@@ -11,7 +11,7 @@ import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { discover } from '../src/discovery.ts';
 import { IntegrationDraft, detectSdkForContext } from '../src/integration-draft.ts';
-import { retryStep } from '../src/journey.ts';
+import { diagnoseSavedStop, resume, retryStep } from '../src/journey.ts';
 import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { approvalHash, formatRunStatus } from '../src/progress.ts';
@@ -966,7 +966,7 @@ test('Prompter.connectSandbox supports opt-in Open Dashboard API keys in --plain
   assert.deepEqual(connection, { session: { kind: 'setup' } });
 });
 
-function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>) {
+function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Action>, section?: string) {
   let cursor = 0;
   const workspace = new Workspace({
     show(page, send) {
@@ -976,7 +976,7 @@ function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Actio
       send(handler(page));
     },
     release() { },
-  });
+  }, section);
   t.after(() => workspace.release());
   return workspace;
 }
@@ -1648,6 +1648,57 @@ test('a completed guided SDK upgrade shows the upgrade milestone without a progr
   await workspace.result(0);
 });
 
+test('a stopped guided SDK upgrade directs the developer to upgrade instead of offering a dead Retry', async t => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'skill:straddle-best-practices', pid: process.pid });
+  receipt.context.existingGoal = 'upgrade-sdk';
+  receipt.state = 'aborted';
+  receipt.stateReason = 'The agent stopped during the SDK upgrade.';
+  receipt.sessions.push({
+    client: 'claude', sessionId: null, skills: ['straddle-best-practices'], startedAt: receipt.createdAt,
+    endedAt: receipt.updatedAt, exit: { code: 1, signal: null }, changedFiles: [], evidenceLimits: [], checklist: [],
+  });
+  saveReceipt(receipt);
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.doesNotMatch(page.items.map(item => item.label).join('\n'), /retry/i);
+      assert.match(page.lines.join('\n'), /straddle-wizard upgrade/);
+      return { kind: 'back' };
+    },
+  ]);
+  workspace.project(repo);
+  await workspace.result(130, { STRADDLE_WIZARD_COMMAND: 'straddle-wizard' });
+});
+
+test('an interactive Resume section offers recovery when Integrate cannot find its plan', async t => {
+  const repo = nextRepo();
+  const saved = newReceipt({ repo, program: 'integrate', pid: process.pid });
+  saved.mode = 'manual';
+  saveReceipt(saved);
+  let recovered = false;
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.equal(page.items[0]?.label, 'Resume at Integrate');
+      return { kind: 'choose', index: 0 };
+    },
+    page => {
+      assert.equal(page.section, 'Resume');
+      assert.match(page.lines.join('\n'), /Action to unblock:/);
+      assert.equal(page.items[0]?.label, 'Retry Integrate');
+      recovered = true;
+      return { kind: 'choose', index: page.items.length - 1 };
+    },
+  ], 'Resume');
+  t.mock.getter(workspace, 'isInteractive', () => true);
+  const code = await resume({
+    repo, io: workspace, workspace, exclude: [], offerLog: false, explicitDir: true,
+    env: { STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_API_KEY: 'sk_test_resume' },
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  });
+  assert.equal(code, 1);
+  assert.ok(recovered, 'Resume exited without offering recovery');
+});
+
 test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and retry, shows View full report on demand, and saves the replacement Sandbox key cleanly', async (t) => {
   const repo = nextRepo();
   const home = tempDir('ws-recovery-save-home');
@@ -1800,7 +1851,49 @@ test('Workspace.result on a blocked audit run omits Edit saved answers', async (
   assert.equal(labels.at(-1), 'Exit to terminal');
 });
 
-test('retryStep reconnect updates only Business model on Direct mismatch, records planRevisionFor on approved-plan conflict, and preserves all other answers', async (t) => {
+test('stop diagnosis uses the settled plan model even when the saved answer matches the key', () => {
+  const { saved, env } = approvedPlanWorkspace();
+  saved.state = 'blocked';
+  saved.stateReason = 'The business model no longer matches the Sandbox key.';
+  saved.context.choices!.integrationType = 'marketplace';
+  const { recovery } = diagnoseSavedStop(saved, { env, sandbox: { kind: 'connected', access: 'Embed' } });
+  assert.equal(recovery.canReconnectSandbox, true);
+  assert.match(recovery.action, /Direct/);
+});
+
+test('retry explains a pending payment update revision and restarts at Plan instead of Integrate', async t => {
+  const { repo, env, saved, hash } = approvedPlanWorkspace();
+  saved.state = 'blocked';
+  saved.context.choices!.notificationPath = 'FIFO endpoint';
+  saved.context.notificationSource = 'developer';
+  saved.context.planRevisionFor = hash;
+  saveReceipt(saved);
+  let handoff = '';
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.equal(page.kind, 'handoff');
+      handoff = page.lines.join('\n');
+      return { kind: 'choose', index: 2 };
+    },
+  ]);
+  const code = await retryStep({
+    repo, env, io: workspace, workspace, exclude: [], offerLog: false,
+    client: undefined, mode: undefined, bundlePath: SKILLS_SOURCE,
+  }, { step: 'straddle-integrate' });
+  assert.equal(code, 0);
+  assert.match(handoff, /Payment updates now differ from the approved plan/);
+  assert.match(handoff, /Start at straddle-plan\./);
+});
+
+test('reconnecting a Direct key updates only Business model and records the plan revision', async t => {
+  await retryDirectKey(t, 'marketplace');
+});
+
+test('reconnecting a Direct key still revises a Marketplace plan when Direct is already saved', async t => {
+  await retryDirectKey(t, 'direct');
+});
+
+async function retryDirectKey(t: TestContext, savedModel: 'direct' | 'marketplace') {
   const repo = nextRepo();
   const home = tempDir('ws-retry-model-mismatch-home');
   const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin' };
@@ -1835,7 +1928,7 @@ test('retryStep reconnect updates only Business model on Direct mismatch, record
   saved.context.framework = { value: 'FastAPI', source: 'developer' };
   saved.context.choices = {
     products: 'charges and payouts',
-    integrationType: 'marketplace',
+    integrationType: savedModel,
     sdk: 'Go',
     notificationPath: 'FIFO endpoint',
   };
@@ -1901,7 +1994,7 @@ test('retryStep reconnect updates only Business model on Direct mismatch, record
   assert.equal(reloaded.receipt.context.framework.value, 'FastAPI');
   assert.match(handoffPrompt, /Start at straddle-plan\./);
   assert.match(handoffPrompt, /Retrying is not permission to write/);
-});
+}
 
 test('retryStep preserves workspace Plan without credentials without upgrading to a saved CLI login', async (t) => {
   const repo = nextRepo();
