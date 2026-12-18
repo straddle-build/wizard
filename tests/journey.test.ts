@@ -6308,6 +6308,305 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     assert.equal(readReceipt(repo).context.notificationSource, 'default');
   });
 
+  const choicesDraft = `${PLAN}
+## Decisions
+| # | Decision | Answer | Source | Why |
+| --- | --- | --- | --- | --- |
+| 1 | Products | Charges only | developer | checkout |
+| 2 | Integration type | Marketplace | developer | onboard sellers |
+| 3 | SDK | TypeScript | developer | stack |
+| 4 | Notification path | webhook endpoint | developer | public HTTPS |
+`;
+  const choicesHash = approvalHash(choicesDraft);
+  const choicesPlan = choicesDraft.replace('- Plan state: Draft', '- Plan state: Approved')
+    .replace('- Approval: none', `- Approval: 2026-12-17, "approved", recorded by straddle-plan, sha256 ${choicesHash}`);
+
+  function plannedJourney(mode: 'auto' | 'manual' = 'auto') {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-setup.md': SETUP_FILE, 'straddle-integration-plan.md': choicesPlan });
+    const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+    receipt.client = mode === 'auto' ? 'claude' : null;
+    receipt.mode = mode;
+    receipt.context.language = { value: 'TypeScript', source: 'detected' };
+    receipt.context.choices = { products: 'charges', integrationType: 'marketplace', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+    receipt.context.sdkSource = 'detected';
+    saveReceipt(receipt);
+    return repo;
+  }
+
+  function plainTerminal(repo: string, answers: string[], env: NodeJS.ProcessEnv = CONFIGURED) {
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let text = '';
+    output.on('data', chunk => { text += chunk; });
+    input.end(answers.join('\n') + '\n');
+    const opts: JourneyOptions = {
+      repo, env: { HOME: tempDir('plain-home'), ...env }, io: new Prompter(input, output, true), bundlePath: bundleWithoutReview(),
+      client: undefined, mode: undefined, exclude: [], offerLog: false, explicitDir: true,
+    };
+    return { opts, text: () => text };
+  }
+
+  test('editing approved choices at launch sends revisions to Plan, not superseded decisions', async () => {
+    const cwd = plannedJourney();
+    const claude = fakeClaude();
+    const result = await runWizard(['resume', '--plain'], {
+      cwd, claude, tty: true, env: CONFIGURED, input: ['1', 'e', '1', '3', '3', '2', '4', '2', '8', '1'],
+    });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.match(prompt, /Start at straddle-plan\./);
+    assert.match(prompt, /Revised choices \(update straddle-integration-plan\.md to match\): products charges and payouts; SDK Python; notification path FIFO endpoint\./);
+    assert.match(prompt, /which supersedes the Wizard's saved choices: integration type Marketplace\./);
+    assert.doesNotMatch(prompt, /products Charges only|SDK TypeScript|notification path webhook endpoint|confirm whether to keep the saved plan/);
+  });
+
+  test('plain resume preserves a pending Products revision after stopping before launch', async () => {
+    const cwd = plannedJourney();
+    const claude = fakeClaude();
+    const stopped = await runWizard(['resume', '--plain'], {
+      cwd, claude, tty: true, env: CONFIGURED, input: ['1', 'e', '1', '3', '8', '2'],
+    });
+    assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+    assert.equal(readReceipt(cwd).context.planRevisionFor, choicesHash);
+    assert.deepEqual(launches(claude), []);
+    const resumed = await runWizard(['resume', '--plain'], { cwd, claude, env: CONFIGURED, input: ['1', '1'] });
+    assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+    assert.match(resumed.stdout, /Resume at Plan/);
+    assert.match(resumed.stdout, /charges and payouts \(pending revision\)/);
+    assert.doesNotMatch(resumed.stdout, /Payment updates now differ/);
+    assert.match(launches(claude)[0]!.at(-1)!, /Start at straddle-plan\.[\s\S]*products charges and payouts/);
+  });
+
+  test('Production Go Live gates launch and manual handoff edits that would also run Plan', async t => {
+    t.after(await acquireRunner(t.signal));
+    const cwd = plannedJourney();
+    writeFiles(cwd, {
+      'straddle-integration-report.md': report('complete').replace(PLAN_HASH, choicesHash),
+      'straddle-test-evidence.md': EVIDENCE.replace(PLAN_HASH, choicesHash),
+    });
+    const claude = fakeClaude();
+    const env = { STRADDLE_ENVIRONMENT: 'production', STRADDLE_API_KEY: 'sk_live_fixture' };
+    const result = await runWizard(['resume', '--plain', '--env', 'production'], {
+      cwd, claude, tty: true, env, input: ['1', 'e', '1', '3', '8', '2'],
+    });
+    assert.match(result.stdout, /Resume at Go Live/);
+    assert.match(result.stdout, /Plan → Integrate → Test → Go Live\) is blocked in Production/);
+    assert.equal(result.code, 130);
+    assert.deepEqual(launches(claude), []);
+
+    const manualRepo = plannedJourney('manual');
+    writeFiles(manualRepo, {
+      'straddle-integration-report.md': report('complete').replace(PLAN_HASH, choicesHash),
+      'straddle-test-evidence.md': EVIDENCE.replace(PLAN_HASH, choicesHash),
+    });
+    const { opts, text } = plainTerminal(manualRepo, ['1', 'e', '1', '3', '8', '2'], env);
+    const code = await resume({ ...opts, environment: 'production' });
+    assert.match(text(), /Resume at Go Live/);
+    assert.match(text(), /Plan → Integrate → Test → Go Live\) is blocked in Production/);
+    assert.equal(code, 130);
+    assert.deepEqual(readReceipt(manualRepo).sessions, []);
+  });
+
+  test('resume accepts a Direct Sandbox key for a Marketplace plan only while revising its current approval', async t => {
+    t.after(await acquireRunner(t.signal));
+    const repo = plannedJourney('manual');
+    const edit = plainTerminal(repo, ['1', 'e', '2', '1', '8', '2']);
+    assert.equal(await resume(edit.opts), 0, edit.text());
+    assert.equal(readReceipt(repo).context.planRevisionFor, choicesHash);
+    assert.equal(readReceipt(repo).context.choices?.integrationType, 'direct');
+
+    const sandbox = { kind: 'saved', access: 'Direct' } as const;
+    const revising = plainTerminal(repo, ['1', '2']);
+    const code = await resume({ ...revising.opts, sandbox });
+    assert.equal(code, 0, revising.text());
+    assert.match(revising.text(), /Start at straddle-plan\.[\s\S]*Revised choices \(update straddle-integration-plan\.md to match\): integration type direct\./);
+
+    const newer = choicesDraft.replace('checkout', 'online checkout');
+    writeFiles(repo, { 'straddle-integration-plan.md': choicesPlan.replace('checkout', 'online checkout').replace(choicesHash, approvalHash(newer)) });
+    const stale = plainTerminal(repo, ['1']);
+    assert.equal(await resume({ ...stale.opts, sandbox }), 1, stale.text());
+    assert.match(readReceipt(repo).stateReason, /business model no longer matches/);
+    assert.doesNotMatch(stale.text(), /Straddle Wizard program:/);
+  });
+
+  test('interactive plain prompts support onboarding overview, SDK recommendation, b/e revision, non-committing p/d detours, and cancelled SDK fallback', async t => {
+    t.after(await acquireRunner(t.signal));
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({});
+    const home = tempDir('me2268-plain-rev-home');
+    const env: NodeJS.ProcessEnv = {
+      ...CONFIGURED,
+      HOME: home,
+      USERPROFILE: home,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state,
+    };
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    // Ready?: p (Privacy), c (correctContext -> p Privacy, 3 Back), 1 (Continue)
+    // Q1 Products: 1 (charges), Q2 Business model: 1 (direct), Mode: 1 (Launch agent)
+    // Pre-launch Next: d (Configuration details), p (Privacy), e (Change an answer -> 3 SDK -> 2 Python, 1 Products -> 3 Charges and payouts, 8 Done), 2 (Stop here)
+    input.end(['p', 'c', 'p', '3', '1', '1', '1', '1', 'd', 'p', 'e', '3', '2', '1', '3', '8', '2'].join('\n') + '\n');
+    const code = await start('integration', {
+      repo, env, io: new Prompter(input, output, true),
+      bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(code, 0, out);
+    assert.match(out, /What happens next\s+Answer a few setup questions/);
+    assert.match(out, /Correct the detected language or framework/);
+    assert.match(out, /See what stays local and what gets shared/);
+    assert.ok((out.match(/Privacy and data\n\s+I read package\.json/g) ?? []).length >= 3, out);
+    const beforeDetails = out.slice(0, out.indexOf('Configuration details\n'));
+    assert.doesNotMatch(beforeDetails, /Skill bundle:|Straddle plugin:|API MCP:|Session settings:|Skill bundle\s+|Straddle plugin\s+|API MCP\s+|Session settings\s+/);
+    assert.match(out, /Configuration details\n\s+Checking Claude Code/);
+    assert.match(out, /Skill bundle: /);
+    assert.match(out, /Straddle plugin: /);
+    assert.match(out, /API MCP: /);
+    assert.match(out, /Session settings: /);
+    assert.match(out, /1\) TypeScript\s+Recommended \(Matches your TypeScript project\)/);
+    assert.match(out, /Revised scope/);
+    assert.match(out, /Changed: Products: Charges → Charges and payouts · SDK: TypeScript → Python/);
+    assert.match(out, /Kept: Business model: Direct/);
+    assert.match(out, /charge\.created\.v1, charge\.event\.v1, payout\.created\.v1 and payout\.event\.v1/);
+    assert.match(out, /Direct pays from your own Straddle account/);
+    const receipt = readReceipt(repo);
+    assert.deepEqual(receipt.context.choices, {
+      products: 'charges and payouts',
+      integrationType: 'direct',
+      sdk: 'Python',
+      notificationPath: 'webhook endpoint',
+    });
+    assert.equal(receipt.context.sdkSource, 'developer');
+
+    // Cancelling the SDK prompt after language correction clears the stale auto-detected SDK.
+    const cancelSdkRepo = nextRepo();
+    const cancelIn = Object.assign(new PassThrough(), { isTTY: true });
+    const cancelOut = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let cancelText = '';
+    cancelOut.on('data', (chunk) => { cancelText += String(chunk); });
+    // Ready?: 1, Q1: 1, Q2: 1, Mode: 1, Pre-launch Next: e -> 5 (Language or framework) -> 1 (Language) -> 7 (Other) -> 7 (Cancel SDK) -> 8 (Done editing) -> 2 (Stop here)
+    cancelIn.end(['1', '1', '1', '1', 'e', '5', '1', '7', '7', '8', '2'].join('\n') + '\n');
+    const cancelCode = await start('integration', {
+      repo: cancelSdkRepo, env, io: new Prompter(cancelIn, cancelOut, true),
+      bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(cancelCode, 0, cancelText);
+    const cancelReceipt = readReceipt(cancelSdkRepo);
+    assert.deepEqual(cancelReceipt.context.language, { value: 'Other', source: 'developer' });
+    assert.equal(cancelReceipt.context.choices?.sdk, 'not decided');
+    assert.equal(cancelReceipt.context.sdkSource, 'developer');
+
+    // On an unsupported language (Rust), `b` inside askChoices revises Products while keeping valid answers.
+    const rustRepo = tempDir('me2268-rust-rev');
+    writeFiles(rustRepo, { 'Cargo.toml': '[package]\nname = "shop"\nversion = "0.1.0"\n' });
+    const rustIn = Object.assign(new PassThrough(), { isTTY: true });
+    const rustOut = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let rustText = '';
+    rustOut.on('data', (chunk) => { rustText += String(chunk); });
+    // Ready?: 1, Q1: 1 (charges), Q2: 1 (direct), Q3 SDK: b (Back) -> 1 (Products) -> 3 (Charges and payouts) -> 6 (Done editing) -> 5 (Go), Mode: 1, Next: 2 (Stop here)
+    rustIn.end(['1', '1', '1', 'b', '1', '3', '6', '5', '1', '2'].join('\n') + '\n');
+    const rustCode = await start('integration', {
+      repo: rustRepo, env, io: new Prompter(rustIn, rustOut, true),
+      bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(rustCode, 0, rustText);
+    assert.match(rustText, /Revised scope/);
+    assert.match(rustText, /Changed: Products: Charges → Charges and payouts/);
+    assert.deepEqual(readReceipt(rustRepo).context.choices, {
+      products: 'charges and payouts',
+      integrationType: 'direct',
+      sdk: 'Go',
+      notificationPath: 'webhook endpoint',
+    });
+  });
+
+  test('interactive plain --mode manual supports e answer revision updating the handoff and routing approved plans to Plan', async t => {
+    t.after(await acquireRunner(t.signal));
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({});
+    const home = tempDir('me2268-manual-rev-home');
+    const env: NodeJS.ProcessEnv = {
+      ...CONFIGURED,
+      HOME: home,
+      USERPROFILE: home,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      FAKE_CLAUDE_STATE: claude.state,
+    };
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+    let out = '';
+    output.on('data', (chunk) => { out += String(chunk); });
+    // Ready?: 1, Q1: 1 (charges), Q2: 1 (direct), plugin install: 1, manual Next: e -> 1 (Products) -> 3 (Charges and payouts) -> 8 (Done editing) -> revised handoff Next: 2 (Stop here)
+    input.end(['1', '1', '1', '1', 'e', '1', '3', '8', '2'].join('\n') + '\n');
+    const code = await start('integration', {
+      repo, env, io: new Prompter(input, output, true),
+      bundlePath: SKILLS_SOURCE, client: 'claude', mode: 'manual', exclude: [], offerLog: false, explicitDir: true,
+    });
+    assert.equal(code, 0, out);
+    const firstIdx = out.indexOf('products charges;');
+    const revisedIdx = out.indexOf('products charges and payouts;');
+    assert.ok(firstIdx > 0 && revisedIdx > firstIdx, out);
+    assert.equal(readReceipt(repo).context.choices?.products, 'charges and payouts');
+    assert.equal(readReceipt(repo).sessions.length, 1);
+
+    const approvedRepo = plannedJourney('manual');
+    const approved = plainTerminal(approvedRepo, ['1', 'e', '1', '3', '8', '2']);
+    assert.equal(await resume(approved.opts), 0, approved.text());
+    assert.match(approved.text(), /Start at straddle-plan\.[\s\S]*Revised choices \(update straddle-integration-plan\.md to match\): products charges and payouts\./);
+    assert.equal(readReceipt(approvedRepo).context.planRevisionFor, choicesHash);
+    assert.equal(readReceipt(approvedRepo).sessions.length, 1);
+  });
+
+  test('Production printReadinessSummary uses Production-accurate key wording', async t => {
+    t.after(await acquireRunner(t.signal));
+    const claude = fakeClaude();
+    claude.sessions({});
+    const basePath = [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':');
+
+    const runCase = async (extraEnv: NodeJS.ProcessEnv, answers: string[]) => {
+      const repo = nextRepo();
+      const home = tempDir('me2268-prod-readiness-home');
+      const input = Object.assign(new PassThrough(), { isTTY: true });
+      const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100 });
+      let out = '';
+      output.on('data', (chunk) => { out += String(chunk); });
+      input.end(answers.join('\n') + '\n');
+      const code = await start('go-live', {
+        repo,
+        env: { HOME: home, USERPROFILE: home, PATH: basePath, FAKE_CLAUDE_STATE: claude.state, STRADDLE_ENVIRONMENT: 'production', ...extraEnv },
+        environment: 'production',
+        io: new Prompter(input, output, true),
+        bundlePath: SKILLS_SOURCE,
+        client: 'claude',
+        mode: 'auto',
+        exclude: [],
+        offerLog: false,
+        explicitDir: true,
+      });
+      return { code, out };
+    };
+
+    const withLiveKey = await runCase({ STRADDLE_API_KEY: 'sk_live_fixture' }, ['1', 'd', '2']);
+    assert.equal(withLiveKey.code, 0, withLiveKey.out);
+    assert.match(withLiveKey.out, /Environment\s+Production \(read-only\) · Production key set in shell/);
+    assert.doesNotMatch(withLiveKey.out, /use a Sandbox key|Sandbox key set in shell|No Sandbox key|looks like a live key/);
+    assert.match(withLiveKey.out, /Straddle key: STRADDLE_API_KEY is set in your shell\n/);
+
+    const missingKey = await runCase({}, ['1', '2']);
+    assert.equal(missingKey.code, 0, missingKey.out);
+    assert.match(missingKey.out, /Environment\s+Production \(read-only\) · No Production key in shell/);
+    assert.doesNotMatch(missingKey.out, /Sandbox key/);
+
+    const sandboxKeyInProd = await runCase({ STRADDLE_API_KEY: 'sk_test_wrong_env' }, ['1', '2']);
+    assert.equal(sandboxKeyInProd.code, 0, sandboxKeyInProd.out);
+    assert.match(sandboxKeyInProd.out, /Environment\s+Production \(read-only\) · Shell key looks like sk_test_ \(use a Production key\)/);
+  });
+
 });
 
 test('wizard upgrade refuses to overwrite a run saved by another window while the Apply menu was open', async () => {
