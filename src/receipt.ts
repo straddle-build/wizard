@@ -46,6 +46,8 @@ export interface SessionRun {
   skills: SkillName[];
   // `review`: the fresh, read-only payment review session (no program steps). Absent for a program session.
   role?: 'review';
+  // True when Wizard launched this session with managed `straddle mcp stdio` instead of remote agent OAuth.
+  managedMcp?: boolean;
   startedAt: string;
   endedAt: string | null;
   exit: { code: number | null; signal: string | null } | null;
@@ -278,6 +280,8 @@ function receiptProblem(r: unknown): string | null {
     if (!Array.isArray(skills) || !skills.every((s) => typeof s === 'string' && isSkillId(s))) return 'unknown session skill';
     const role = field(session, 'role');
     if (role !== undefined && role !== 'review') return 'unknown session role';
+    const managedMcp = field(session, 'managedMcp');
+    if (managedMcp !== undefined && typeof managedMcp !== 'boolean') return 'invalid session managedMcp';
     const prior = field(session, 'priorContracts');
     if (prior !== undefined && (program !== 'add' || !prior || typeof prior !== 'object' || Array.isArray(prior)
       || !Object.entries(prior).every(([file, stamp]) => (CONTRACT_FILES as readonly string[]).includes(file) && typeof stamp === 'string' && stamp.length <= 160))) return 'invalid prior contract snapshot';
