@@ -48,10 +48,10 @@ npx @straddlecom/wizard@latest
 
 The guided run takes you through the following steps:
 
-1. Confirm the detected language, framework, and existing payment providers.
-2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Review or change those choices in the draft. Leave a choice undecided if you need help during planning.
+1. Confirm the detected language, framework, and existing payment providers, along with what happens next and what requires permission.
+2. Choose charges, payouts, or both and your integration type. Wizard recommends and selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Revise any answer in the draft (`1` through `6`, `0` for stack, `P` for privacy, or `b`/`e`/`p`/`d` in interactive `--plain` mode) without restarting; Wizard keeps valid answers and summarizes the revised scope before proceeding. Leave a choice undecided if you need help during planning.
 3. Choose your coding agent and Auto or Manual mode.
-4. Review the plugin download and any setup commands Wizard proposes.
+4. Review the plain-language launch summary, open **Configuration details** or **Change an answer** on demand, and approve any plugin download or setup commands Wizard proposes.
 5. Work with your agent to approve the integration plan, implement it, test it in sandbox, and check production readiness.
 
 The agent saves `straddle-integration-plan.md` and the step reports in your project. When Wizard detects an existing payment provider, it adds a migration step after planning. Each sandbox write requires a preview and approval in the agent session.
@@ -103,6 +103,8 @@ npx @straddlecom/wizard@latest resume
 Follow-up commands match how you launched Wizard. For example, a global install suggests `straddle-wizard resume`. Wizard also recognizes `npx @straddlecom/wizard@latest`, `pnpm dlx @straddlecom/wizard@latest`, `bunx @straddlecom/wizard@latest`, and [wrappers configured as `straddle wizard`](docs/usage.md#use-the-same-command-to-continue).
 
 In Auto, Wizard reopens the previous session when its session ID is available. In Manual, it prints the next message to paste. The plan and report files determine where work resumes. Editing an approved plan requires approval again and makes reports for the earlier plan out of date.
+
+When a step stops blocked or aborted, Wizard leads with the action that unblocks it (such as reconnecting an expired required Sandbox login, never an optional connection) and lets you retry that step without repeating the interview. Valid answers stay intact, **View full report** stays available on demand, and retrying never grants permission to edit files or write to Sandbox.
 
 To inspect a recorded session, open its local log:
 

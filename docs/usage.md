@@ -40,9 +40,13 @@ Press Down or Enter with an empty question to browse tasks:
 
 For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
 
-Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter or `1` through `6` to jump to a field. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
+Use the Up and Down arrows to preview choices. Type part of a label or description to filter a menu. In a draft, press `/` first to filter, `1` through `6` to jump to a field, `0` to correct the detected language or framework, or `P` to open read-only **Privacy and data** details without leaving your draft. Press Enter separately to select an answer after typing or pasting. Esc clears a filter or goes back.
 
-Wizard asks two upfront business questions: products and business model. When your repository declares a Straddle SDK or matches a single published SDK language (TypeScript/JavaScript, Python, Ruby, C#, or Go), Wizard selects that SDK automatically and skips the SDK question; otherwise Wizard asks which SDK to use. Press `3` (or `g3` in numbered mode) in the draft to override the detected SDK, or press `C` to correct the detected language. Payment updates default to an HTTP POST webhook endpoint (see the [webhook guide](https://docs.straddle.com/webhooks/overview/101)), unless your code or saved plan already uses another endpoint. To switch to **FIFO endpoint** (ordered delivery) or **Polling endpoint** (outbound-only, no public URL), press `4` (or `g4` in numbered mode) in the draft, or choose **Advanced: payment updates** at project review or resume in plain-text mode. If your saved plan already confirms an endpoint, that choice takes precedence until you revise and re-approve the plan in your agent (changing payment updates on resume sends you back to Plan to revise it).
+Wizard opens project review with what it found, what happens next, what requires your permission, and where to adjust context or check privacy. It asks two upfront business questions: products and business model. When your repository declares a Straddle SDK or matches a single published SDK language (TypeScript/JavaScript, Python, Ruby, C#, or Go), Wizard selects that SDK automatically, marks it **Recommended** beside that choice in the SDK editor, and skips the SDK question; otherwise Wizard asks which SDK to use. Press `3` (or `g3` in numbered mode) in the draft to override the detected SDK, or press `0` to correct the detected language. Payment updates default to an HTTP POST webhook endpoint (see the [webhook guide](https://docs.straddle.com/webhooks/overview/101)), unless your code or saved plan already uses another endpoint. To switch to **FIFO endpoint** (ordered delivery) or **Polling endpoint** (outbound-only, no public URL), press `4` (or `g4` in numbered mode) in the draft, or choose **Advanced: payment updates** at project review or resume in plain-text mode.
+
+Revising an earlier answer (for example, changing **Products** from Charges to Charges and payouts after picking an SDK) keeps every still-valid answer intact. Before proceeding, Wizard summarizes the **Revised scope**: what changed, what was kept, the updated event scope (such as `charge.event.v1 and payout.event.v1`), and any decision that needs another look (such as Direct vs. SaaS platform or Marketplace, SDK fit after a language change, or edits that differ from an approved plan and route back to Plan to revise it). Pre-launch screens (**Continue with** and **Start here?**) show plain-language steps, agent, environment, and approval rules upfront, with **Configuration details** (skill bundle, plugin, API MCP, and session settings) and **Change an answer** available on demand without restarting.
+
+In interactive `--plain` mode, enter `c` at **Ready?** to fix language or framework, `b` during choices or agent selection to revise an earlier answer, `e` before **Start** to edit saved choices, `d` for **Configuration details**, or `p` at any prompt for **Privacy and data**. Those single-letter shortcuts apply only in an interactive terminal, so piped and scripted numeric answers remain unchanged.
 
 When choosing products, a business model, an SDK, or payment updates under Advanced, highlight an option such as **FIFO endpoint** and press `?` to [ask a question](#ask-a-question-without-opening-a-project). At an interactive numbered prompt, enter `?` on its own line. Wizard sends your question and the choice labels to your agent, without adding project details or earlier draft answers. A follow-up also includes up to the last two questions and answers from the same detour.
 
@@ -569,6 +573,8 @@ With **Launch agent**, Wizard reopens the saved session at the next step or star
 
 ### Read progress and reports
 
+Whenever Wizard controls the terminal (during readiness checks, before launching an agent, before read-only payment review, on Codex's local checklist page, and after a session ends), it shows a compact status block (`Complete`, `Now`, and `Waiting on you`) derived from saved step files and Wizard phase state. Wizard never draws over an interactive coding agent and never infers step completion by parsing chat prose.
+
 When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows its session log and serves a checklist at a local `127.0.0.1` browser address. For both clients, a completed checkbox requires agreement between the saved skill file and the agent's successful handoff.
 
 For all other agents and existing sessions, Wizard checks the saved files when the session ends or you return. `straddle-wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. For an existing session, `run.paste` contains the next prompt when the next step can start.
@@ -576,6 +582,17 @@ For all other agents and existing sessions, Wizard checks the saved files when t
 The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
 `NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
+
+### Recover from a stopped step
+
+When a run stops blocked or aborted, Wizard leads with the action that unblocks the current step instead of burying it beneath the full report:
+
+- For a failed or expired required Sandbox connection, Wizard explains what to sign in to and why (distinguishing an expired token from an account permission error) and puts **Sign in to Sandbox and retry** (or **Reconnect Sandbox and retry** in interactive `--plain` mode) first.
+- Wizard never prompts you to sign in for an optional or declined connection (such as optional API MCP or Docs MCP).
+- Retrying runs the stopped step directly without repeating project review, upfront questions, or agent selection, keeps all valid saved answers, and names the checks that run again.
+- If a reconnected Sandbox key conflicts with your saved business model (for example, switching from Embed to Direct while Marketplace is saved), Wizard asks only to update Business model and preserves every other saved answer.
+- Retrying is never permission to write. Prior approvals do not carry over, and every plan approval, file edit, and Sandbox write requires fresh explicit approval in your agent.
+- Choose **View full report** whenever you want the complete step report and evidence. Non-interactive and piped runs print `Action to unblock` and `Checks to re-run` at the top of the full plain-text report.
 
 ### Finish after testing
 
