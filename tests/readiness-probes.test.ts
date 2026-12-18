@@ -397,6 +397,17 @@ if [ "$1" = "doctor" ]; then
   echo '{"api":"reachable (HTTP 404 at /)","auth":"configured","base_url":"https://sandbox.straddle.com"}'
   exit 0
 fi
+if [ "$1 $2" = "accounts get" ]; then
+  [ "$4 $5 $6 $7" = "--json --data-source live --no-cache" ] || exit 9
+  case "$3" in
+    acct_emb_2) echo '{"meta":{"source":"live"},"results":{"data":{"id":"acct_emb_2"}}}' ;;
+    acct_local) echo '{"meta":{"source":"local"},"results":{"data":{"id":"acct_local"}}}' ;;
+    acct_wrong) echo '{"meta":{"source":"live"},"results":{"data":{"id":"acct_emb_1"}}}' ;;
+    acct_revoked) echo 'HTTP 401 Unauthorized' >&2; exit 4 ;;
+    *) echo 'HTTP 404' >&2; exit 4 ;;
+  esac
+  exit 0
+fi
 [ "$2 $3 $4 $5 $6 $7 $8" = "list --json --data-source live --no-cache --page-size 1" ] || exit 9
 if [ "$1" = "accounts" ]; then
   case "$FAKE_MODE" in
@@ -437,7 +448,27 @@ esac
   assert.equal(direct.access, 'Direct');
 
   const workspace = { account_id: 'acct_old', organization_id: null, platform_id: null, workspace_type: 'saas' as const, business_name: 'Example' };
+  const single = { ...workspace, workspace_type: 'direct' as const, organization_id: 'org_1' };
+  assert.equal((await probe('direct', { expectedAccountId: 'acct_old', workspace: single })).authenticated, 'passed');
+  for (const expectedAccountId of ['org_1', 'acct_other']) {
+    const mismatch = await probe('direct', { expectedAccountId, workspace: single });
+    assert.equal(mismatch.reachability, 'not-run');
+    assert.equal(mismatch.conflict?.kind, 'account-conflict');
+  }
+  const platform = { ...workspace, platform_id: 'plat_1', organization_id: 'org_1' };
+  for (const expectedAccountId of ['plat_1', 'org_1']) {
+    const scoped = await probe('embed', { expectedAccountId, workspace: platform });
+    assert.equal(scoped.authenticated, 'passed');
+    assert.equal(scoped.accountId, undefined);
+  }
+  const second = await probe('embed', { expectedAccountId: 'acct_emb_2', workspace: platform });
+  assert.equal(second.authenticated, 'passed');
+  assert.equal(second.accountId, 'acct_emb_2');
+  assert.equal((await probe('embed', { expectedAccountId: 'acct_revoked' })).conflict?.kind, 'revoked-key');
   for (const mismatch of [
+    await probe('embed', { expectedAccountId: 'plat_other', workspace: platform }),
+    await probe('embed', { expectedAccountId: 'acct_local', workspace: platform }),
+    await probe('embed', { expectedAccountId: 'acct_wrong', workspace: platform }),
     await probe('embed', { expectedAccountId: 'acct_old', workspace }),
     await probe('empty', { expectedAccountId: 'acct_old', workspace }),
     await probe('direct', { expectedAccountId: 'acct_old', workspace }),
@@ -509,7 +540,8 @@ rl.on('line', (line) => {
     const name = msg.params?.name;
     if (!sawInitialized) process.exit(10);
     if (name === 'straddle_api_read') {
-      if (JSON.stringify(msg.params.arguments) !== '{"operationId":"listAccounts"}') process.exit(11);
+      const operationId = mode === 'fallback' ? 'listAccounts' : 'listCustomers';
+      if (JSON.stringify(msg.params.arguments) !== JSON.stringify({ operationId })) process.exit(11);
     } else if (name !== 'straddle_get_account_context') process.exit(12);
     if (mode === 'revoked-rpc') {
       process.stdout.write(JSON.stringify({
@@ -539,9 +571,17 @@ rl.on('line', (line) => {
       return;
     }
     const body = name === 'straddle_api_read'
-      ? { environment: 'sandbox', operationId: 'listAccounts', status: 200, data: { data: [] } }
-      : mode === 'denied'
-        ? { environment: 'sandbox', accounts: [], note: 'Not permitted (403 on GET /v1/accounts).' }
+      ? {
+          environment: mode === 'customer-wrong-env' ? 'production' : 'sandbox',
+          operationId: mode === 'customer-wrong-op' ? 'listAccounts' : msg.params.arguments.operationId,
+          status: mode === 'denied' ? 403 : 200,
+        }
+      : mode === 'direct' || mode === 'denied' || mode.startsWith('customer-')
+        ? {
+            environment: mode === 'customer-wrong-context' ? 'production' : 'sandbox',
+            accounts: [],
+            note: mode === 'customer-no-denial' ? undefined : 'This API key is not permitted to list accounts (403 on GET /v1/accounts).',
+          }
         : { environment: mode === 'wrong-env' ? 'production' : 'sandbox', accounts: [], accountsPageSize: 20 };
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
@@ -576,6 +616,13 @@ rl.on('close', () => {
   assert.equal(fallback.authenticated, 'passed');
   assert.equal(fallback.tool, 'straddle_api_read');
   assert.equal(fallback.cleanExit, true);
+
+  const direct = await probe('direct');
+  assert.equal(direct.status, 'passed');
+  assert.equal(direct.tool, 'straddle_api_read');
+  for (const mode of ['customer-wrong-env', 'customer-wrong-op', 'customer-wrong-context', 'customer-no-denial']) {
+    assert.equal((await probe(mode)).status, 'failed', mode);
+  }
 
   const revokedRpc = await probe('revoked-rpc');
   assert.equal(revokedRpc.status, 'failed');

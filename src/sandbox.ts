@@ -291,6 +291,19 @@ function validProductionKey(key: string): boolean {
   return key.length <= 4096 && !/^sk_test_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
 }
 
+function accountScope(
+  expectedId: string,
+  access: Access | undefined,
+  workspace: CliWorkspace | undefined,
+): 'workspace' | 'live-account' | 'conflict' {
+  if (!WORKSPACE_ID.test(expectedId) || expectedId.startsWith('-')) return 'conflict';
+  if (workspace && workspaceAccess(workspace) !== access) return 'conflict';
+  if (access === 'Direct') return expectedId === workspace?.account_id ? 'workspace' : 'conflict';
+  if (expectedId === workspace?.platform_id || expectedId === workspace?.organization_id) return 'workspace';
+  // An embedded account can belong to this platform without being named in the saved workspace.
+  return 'live-account';
+}
+
 export function detectSandboxConflicts(
   env: NodeJS.ProcessEnv,
   opts: DetectSandboxConflictsOptions = {},
@@ -397,16 +410,12 @@ export function detectSandboxConflicts(
   }
 
   const expectedAccountId = opts.expectedAccountId?.trim();
-  if (expectedAccountId && opts.workspace) {
-    const resolvedIds = [opts.workspace.account_id, opts.workspace.platform_id, opts.workspace.organization_id]
-      .filter((id): id is string => Boolean(id));
-    if (resolvedIds.length > 0 && !resolvedIds.includes(expectedAccountId)) {
-      conflicts.push({
-        kind: 'account-conflict',
-        detail: `Expected Sandbox account scope (${cleanRedactedText(expectedAccountId)}) does not match the active workspace (${resolvedIds.join(', ')}).`,
-        retryable: true,
-      });
-    }
+  if (expectedAccountId && accountScope(expectedAccountId, actualAccess, opts.workspace) === 'conflict') {
+    conflicts.push({
+      kind: 'account-conflict',
+      detail: `Expected ${envLabel} account scope (${cleanRedactedText(expectedAccountId)}) does not match the active workspace.`,
+      retryable: true,
+    });
   }
 
   return conflicts;
@@ -473,7 +482,8 @@ function classifyAuthFailureText(raw: string): SandboxConflict | undefined {
 
 function checkAccountConflict(
   access: Access,
-  accountId: string | null,
+  workspace: CliWorkspace | undefined,
+  liveAccountId: string | null,
   opts: Pick<VerifyCliSandboxOptions, 'expectedModel' | 'expectedAccountId'>,
 ): SandboxConflict | undefined {
   if (opts.expectedModel && opts.expectedModel !== 'not decided' && !modelMatches(access, opts.expectedModel)) {
@@ -484,21 +494,22 @@ function checkAccountConflict(
     };
   }
   const expectedId = opts.expectedAccountId?.trim();
-  if (expectedId && expectedId !== accountId) {
+  if (!expectedId) return;
+  const scope = accountScope(expectedId, access, workspace);
+  if (scope === 'conflict' || (scope === 'live-account' && expectedId !== liveAccountId)) {
     return {
       kind: 'account-conflict',
-      detail: `Could not verify account scope (${cleanRedactedText(expectedId)}) from the live read.`,
+      detail: `Could not verify account scope (${cleanRedactedText(expectedId)}) for the active login.`,
       retryable: true,
     };
   }
   return undefined;
 }
 
-function liveListData(stdout: string): unknown[] | undefined {
+function liveData(stdout: string): unknown {
   const parsed = parseJson(stdout);
   if (field(field(parsed, 'meta'), 'source') !== 'live') return;
-  const data = field(field(parsed, 'results'), 'data');
-  return Array.isArray(data) ? data : undefined;
+  return field(field(parsed, 'results'), 'data');
 }
 
 export async function verifyCliSandbox(
@@ -623,12 +634,31 @@ export async function verifyCliSandbox(
     result = await list('customers');
   }
   if (result.status === 0) {
-    const data = liveListData(result.stdout);
-    if (!data) {
+    const data = liveData(result.stdout);
+    if (!Array.isArray(data)) {
       return { ...saved, reachability, authenticated: 'failed', detail: 'The Straddle CLI did not return a live list.' };
     }
-    const accountId = access === 'Embed' ? allowlistedId(field(data[0], 'id')) : null;
-    const conflict = checkAccountConflict(access, accountId, opts);
+    const expectedId = opts.expectedAccountId?.trim();
+    let accountId: string | null = null;
+    if (access === 'Embed' && expectedId && accountScope(expectedId, access, workspace) === 'live-account') {
+      if (data.some(account => allowlistedId(field(account, 'id')) === expectedId)) {
+        accountId = expectedId;
+      } else {
+        const lookup = await probe(['accounts', 'get', expectedId, '--json', '--data-source', 'live', '--no-cache']);
+        if (lookup.status === 0) {
+          if (allowlistedId(field(liveData(lookup.stdout), 'id')) === expectedId) accountId = expectedId;
+        } else {
+          const conflict = classifyAuthFailureText(lookup.stderr);
+          if (conflict) return { ...saved, reachability: 'passed', authenticated: 'failed', conflict, detail: conflict.detail };
+          if (lookup.status === null || isNetworkFailureText(lookup.stderr)) {
+            return { ...saved, reachability: 'passed', authenticated: 'not-run', detail: 'Could not complete the live account lookup.' };
+          }
+        }
+      }
+    } else if (access === 'Embed' && !expectedId) {
+      accountId = allowlistedId(field(data[0], 'id'));
+    }
+    const conflict = checkAccountConflict(access, workspace, accountId, opts);
     return {
       ...saved, reachability: 'passed', authenticated: conflict ? 'failed' : 'passed', access,
       ...(accountId ? { accountId } : {}),
@@ -661,16 +691,25 @@ function extractMcpToolErrorText(result: unknown): string {
   return cleanRedactedText(text(field(result, 'message')) ?? 'MCP tool returned an error.');
 }
 
-function verifiedMcpRead(result: unknown, tool: string | undefined, environment: string): boolean {
+function verifiedMcpRead(
+  result: unknown,
+  environment: string,
+  operationId?: 'listAccounts' | 'listCustomers',
+): 'verified' | 'denied' | 'invalid' {
+  if (field(result, 'isError') === true) return 'invalid';
   const content = field(result, 'content');
-  if (!Array.isArray(content) || field(content[0], 'type') !== 'text') return false;
+  if (!Array.isArray(content) || field(content[0], 'type') !== 'text') return 'invalid';
   const body = parseJson(text(field(content[0], 'text')) ?? '');
-  if (field(body, 'environment') !== environment) return false;
-  if (tool === 'straddle_api_read') {
-    return field(body, 'operationId') === 'listAccounts' && field(body, 'status') === 200;
+  if (field(body, 'environment') !== environment) return 'invalid';
+  if (operationId) {
+    return field(body, 'operationId') === operationId && field(body, 'status') === 200 ? 'verified' : 'invalid';
   }
-  // A denied accounts read also returns accounts: [], but without pagination metadata.
-  return Array.isArray(field(body, 'accounts')) && typeof field(body, 'accountsPageSize') === 'number';
+  const accounts = field(body, 'accounts');
+  if (!Array.isArray(accounts)) return 'invalid';
+  const pageSize = field(body, 'accountsPageSize');
+  if (typeof pageSize === 'number') return 'verified';
+  return pageSize === undefined && accounts.length === 0 && /\b403\b/.test(text(field(body, 'note')) ?? '')
+    ? 'denied' : 'invalid';
 }
 
 export async function verifyManagedMcpRead(
@@ -882,8 +921,11 @@ export async function verifyManagedMcpRead(
         return false;
       };
 
-      if (isUnknownTool(callResp)) {
-        callResp = await runTool(3, 'straddle_api_read', { operationId: 'listAccounts' });
+      let read = verifiedMcpRead(field(callResp, 'result'), environment);
+      if (read === 'denied' || isUnknownTool(callResp)) {
+        const operationId = read === 'denied' ? 'listCustomers' : 'listAccounts';
+        callResp = await runTool(3, 'straddle_api_read', { operationId });
+        read = verifiedMcpRead(field(callResp, 'result'), environment, operationId);
       }
 
       const callError = field(callResp, 'error');
@@ -901,9 +943,9 @@ export async function verifyManagedMcpRead(
         readConflict = classifyAuthFailureText(msg);
         authenticated = 'failed';
         detail = readConflict?.detail ?? msg;
-      } else if (!verifiedMcpRead(callResult, toolUsed, environment)) {
+      } else if (read !== 'verified') {
         authenticated = 'failed';
-        detail = 'Managed MCP did not confirm an authenticated accounts read for the selected environment.';
+        detail = 'Managed MCP did not confirm an authenticated read for the selected environment.';
       } else {
         authenticated = 'passed';
       }
