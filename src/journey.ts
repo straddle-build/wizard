@@ -34,21 +34,23 @@ import { deliveryContext, deliveryLines, persistDelivery, repoDelivery, resolveD
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
-import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, names, setupCatalog, type AgentChoice, type DetectedSdk } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, names, setupCatalog, type AgentChoice, type Answers, type DetectedSdk } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
-import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog } from './plan-decisions.ts';
+import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, isProductionAllowedSkill, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
 import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, latestTestRun, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
-import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
+import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type DeliverySource, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
+import { formatProgramRunStatus, formatRunStatus } from './recovery.ts';
+import { computeRevisionImpact, formatRevisionLines, onboardingOverview, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { StateFileError } from './state-files.ts';
 import { cliStore, environmentEnv, modelMatches, sandboxConflict, sandboxEnv, supportsManagedMcp, UPGRADE_CLI_HINT, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
-import type { Option, Prompter } from './ui.ts';
+import type { InteractiveShortcut, Option, Prompter } from './ui.ts';
 import type { Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
 import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
@@ -314,18 +316,28 @@ function formatAddCapabilityRow(capability: AddCapability, usage: StraddleUsage 
 function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName, existingMenu = false): void {
   const skills = programSkills(program, facts.providers);
   const existing = hasExistingStraddle(facts);
+  const providersText = formatProviderEvidence(facts);
+  const overview = onboardingOverview({
+    facts,
+    context,
+    program,
+    skills,
+    providersText,
+    surface: 'plain',
+  });
   const rows: [string, string][] = [
     ['Directory', sanitizeOneLine(facts.root)],
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
     ['Straddle SDK', formatStraddleSdk(facts.straddleSdk)],
     ...existing ? [['Straddle usage', formatStraddleUsage(facts.straddleUsage)] as [string, string]] : [],
-    ['Provider code', formatProviderEvidence(facts)],
+    ['Provider code', providersText],
     ...facts.bankLink ? [['Bank connection', 'Plaid Link found: Plan will ask whether to keep Plaid tokens or move to Straddle Bridge'] as [string, string]] : [],
     ...existingMenu ? [] : [
       ...program === 'add' && context.addCapability ? [['Capability', formatAddCapabilityRow(context.addCapability, facts.straddleUsage)] as [string, string]] : [],
       ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')] as [string, string],
       ['Purpose', programFor(program).purpose] as [string, string],
+      ['What happens next', overview.next] as [string, string],
     ],
   ];
   const errors = facts.errors.map((err) => `Detection error: ${err}`);
@@ -335,6 +347,9 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     'I check Sandbox access only with your permission.',
     ...privacySourceNote(facts),
   ];
+  const adjust = io.isInteractive
+    ? overview.adjustHint
+    : 'Choose Change detected context to fix language or framework, or Privacy and data to see what stays local.';
   const intro = existingMenu
     ? "This repo already has a Straddle integration. Here's what I found; pick what you want to do next or correct anything that's off."
     : program === 'add'
@@ -345,7 +360,14 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     io.say(intro);
     // Values come from the repo (its path, manifests, detection errors), so they're sanitized like a report.
     const values = rows.map(([label, value]) => [label, sanitize(value)] as const);
-    io.say(card(look, `Straddle Wizard ${WIZARD_VERSION}`, [...values, ...errors.length ? ['', ...errors.map(sanitize)] : [], '', privacy.join(' ')]));
+    io.say(card(look, `Straddle Wizard ${WIZARD_VERSION}`, [
+      ...values,
+      ...errors.length ? ['', ...errors.map(sanitize)] : [],
+      '',
+      privacy.join(' '),
+      overview.permissions,
+      adjust,
+    ]));
     io.say();
     return;
   }
@@ -359,6 +381,8 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   }
   io.say();
   for (const line of privacy) io.say(`  ${line}`);
+  io.say(`  ${overview.permissions}`);
+  io.say(`  ${adjust}`);
   io.say();
 }
 
@@ -424,20 +448,57 @@ export async function prepareSandbox(
   return opts;
 }
 
-function printPrivacy(io: Prompter, facts: RepoFacts): void {
+export function privacyLines(facts?: RepoFacts): string[] {
+  const lines = [
+    'I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.',
+    'I scan non-test source files locally for existing Straddle SDK and API usage.',
+    'When a manifest declares a payment provider, I search non-test source files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).',
+    'I hash other non-sensitive files locally so I can tell you which files changed. Nothing leaves this machine.',
+  ];
+  if (facts) {
+    const skipped = facts.excluded.slice(0, 20).map((e) => `${e.path} (${e.reason})`);
+    if (facts.excluded.length > 20) skipped.push(`and ${facts.excluded.length - 20} more`);
+    lines.push(`Skipped without opening: ${skipped.length ? skipped.join(', ') : 'nothing sensitive found'}`);
+    if (facts.truncated) lines.push("Discovery stopped at its file limit, so I didn't inspect the rest of the repo.");
+  } else {
+    lines.push('Skipped without opening: .env files, private keys, and credential files are never opened.');
+  }
+  lines.push(
+    'I check Sandbox access only with your permission. I ask separately before saving a key for the Straddle CLI.',
+    'Your coding agent reads and edits the repo under its own settings and sends content to its model provider.',
+    `I keep run state in ${WIZARD_DIR}/ (git-ignored): receipt.json and events.jsonl. Neither ever holds your API key.`,
+  );
+  return lines;
+}
+
+function printPrivacy(io: Prompter, facts?: RepoFacts): void {
   io.say(io.bold('Privacy and data'));
-  io.say('  I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.');
-  io.say('  I scan non-test source files locally for existing Straddle SDK and API usage.');
-  io.say('  When a manifest declares a payment provider, I search non-test source files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).');
-  io.say('  I hash other non-sensitive files locally so I can tell you which files changed. Nothing leaves this machine.');
-  const skipped = facts.excluded.slice(0, 20).map((e) => `${e.path} (${e.reason})`);
-  if (facts.excluded.length > 20) skipped.push(`and ${facts.excluded.length - 20} more`);
-  io.say(`  Skipped without opening: ${skipped.length ? skipped.join(', ') : 'nothing sensitive found'}`);
-  if (facts.truncated) io.say("  Discovery stopped at its file limit, so I didn't inspect the rest of the repo.");
-  io.say('  I check Sandbox access only with your permission. I ask separately before saving a key for the Straddle CLI.');
-  io.say('  Your coding agent reads and edits the repo under its own settings and sends content to its model provider.');
-  io.say(`  I keep run state in ${WIZARD_DIR}/ (git-ignored): receipt.json and events.jsonl. Neither ever holds your API key.`);
+  for (const line of privacyLines(facts)) io.say(`  ${line}`);
   io.say();
+}
+
+function privacyShortcut<T>(io: Prompter, facts?: RepoFacts): InteractiveShortcut<T> {
+  return {
+    key: 'p',
+    label: 'Privacy and data',
+    run: async () => {
+      printPrivacy(io, facts);
+      return { kind: 'stay' };
+    },
+  };
+}
+
+function detailsShortcut<T>(io: Prompter, details: readonly string[]): InteractiveShortcut<T> {
+  return {
+    key: 'd',
+    label: 'Configuration details',
+    run: async () => {
+      io.say(io.bold('Configuration details'));
+      for (const line of details) io.say(`  ${line}`);
+      io.say();
+      return { kind: 'stay' };
+    },
+  };
 }
 
 async function correctContext(io: Prompter, context: Receipt['context']): Promise<void> {
@@ -543,59 +604,388 @@ async function reviewPlainDelivery(
   }
 }
 
+const BACK_STEP = Symbol('back');
+
+interface PlainDraftState {
+  products?: Choices['products'];
+  integrationType?: Choices['integrationType'];
+  sdk?: Choices['sdk'];
+  sdkSource: SdkSource;
+  selectedDelivery: SavedDelivery | null;
+  deliveryEdited: boolean;
+  choicesEdited: boolean;
+  client?: AgentChoice;
+  mode?: Mode;
+}
+
+function plainDraftSnapshot(
+  state: PlainDraftState,
+  context: Receipt['context'],
+  delivery: DeliveryDecision,
+): DraftSnapshot {
+  const answers: { -readonly [K in keyof Answers]?: Answers[K] } = {};
+  if (state.products) answers.products = state.products;
+  if (state.integrationType) answers.integrationType = state.integrationType;
+  if (state.sdk) answers.sdk = state.sdk;
+  const notificationPath = state.selectedDelivery?.source === 'developer'
+    ? state.selectedDelivery.value
+    : delivery.value ?? undefined;
+  if (notificationPath) answers.notificationPath = notificationPath;
+  if (state.client) answers.client = state.client;
+  if (state.mode) answers.mode = state.mode;
+  return {
+    language: context.language.value,
+    framework: context.framework.value,
+    answers,
+    sdkSource: state.sdkSource,
+    notificationSource: state.selectedDelivery?.source === 'developer' ? 'developer' : delivery.source,
+  };
+}
+
+function askProductsChoice<T extends Choices['products'] | typeof BACK_STEP | null>(
+  io: Prompter,
+  opts: JourneyOptions,
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<T | null> {
+  return io.choose<T>(
+    'What do you want to build?',
+    [
+      { label: 'Pay by Bank charges (collect from customers)', value: 'charges' as T },
+      { label: 'Payouts (send money)', value: 'payouts' as T },
+      { label: 'Charges and payouts', value: 'charges and payouts' as T },
+      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
+      { label: 'Cancel', value: null as T },
+    ],
+    undefined,
+    undefined,
+    () => io.askChoice('products', opts),
+    undefined,
+    shortcuts,
+  );
+}
+
+function askIntegrationTypeChoice<T extends Choices['integrationType'] | typeof BACK_STEP | null>(
+  io: Prompter,
+  opts: JourneyOptions,
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<T | null> {
+  return io.choose<T>(
+    'How does your business use Straddle?',
+    [
+      { label: 'Direct: payments for your own business', value: 'direct' as T },
+      { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' as T },
+      { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' as T },
+      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
+      { label: 'Cancel', value: null as T },
+    ],
+    undefined,
+    undefined,
+    () => io.askChoice('integrationType', opts),
+    undefined,
+    shortcuts,
+  );
+}
+
+function askSdkChoice<T extends Choices['sdk'] | typeof BACK_STEP | null>(
+  io: Prompter,
+  context: Receipt['context'],
+  opts: JourneyOptions,
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<T | null> {
+  const recommended = sdkRecommendation(context);
+  const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({
+    label: s,
+    value: s as T,
+    ...(recommended?.sdk === s ? { hint: `${recommended.shortLabel} (${recommended.reason})` } : {}),
+  }));
+  return io.choose<T>(
+    'Which Straddle SDK?',
+    [
+      ...sdkOptions,
+      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
+      { label: 'Cancel', value: null as T },
+    ],
+    undefined,
+    undefined,
+    () => io.askChoice('sdk', opts),
+    undefined,
+    shortcuts,
+  );
+}
+
+async function revisePlainAnswers(params: {
+  io: Prompter;
+  opts: JourneyOptions;
+  context: Receipt['context'];
+  state: PlainDraftState;
+  baseline: DraftSnapshot;
+  currentDelivery: () => DeliveryDecision;
+  planLog?: PlanDecisionLog;
+  planApproved?: boolean;
+  facts?: RepoFacts;
+  agentControl?: { bundle: Bundle; inspect: ClientInspector };
+}): Promise<{ changed: boolean; agentChanged: boolean; deliveryEdited: boolean; choicesEdited: boolean }> {
+  const { io, opts, context, state, baseline, currentDelivery, planLog, planApproved, facts, agentControl } = params;
+  const initialClient = state.client;
+  const initialMode = state.mode;
+  let shownImpact = false;
+  const computeImpact = () => {
+    const delivery = currentDelivery();
+    return {
+      delivery,
+      impact: computeRevisionImpact({
+        initial: baseline,
+        current: plainDraftSnapshot(state, context, delivery),
+        context,
+        access: opts.sandbox?.access,
+        delivery,
+        planLog,
+        planApproved,
+      }),
+    };
+  };
+  const printScope = () => {
+    const { impact } = computeImpact();
+    if (impact.changed.length > 0 || impact.needsDecision.length > 0) {
+      io.say(io.bold('Revised scope'));
+      for (const line of formatRevisionLines(impact)) io.say(`  ${line}`);
+      io.say();
+      shownImpact = true;
+    }
+    return impact;
+  };
+
+  for (; ;) {
+    const delivery = currentDelivery();
+    const deliveryValue = state.selectedDelivery?.source === 'developer' ? state.selectedDelivery.value : delivery.value;
+    const options: Array<Option<'products' | 'integrationType' | 'sdk' | 'notificationPath' | 'context' | 'client' | 'mode' | 'done'>> = [
+      { label: `Products (${state.products ? names[state.products] : 'Unset'})`, value: 'products' },
+      { label: `Business model (${state.integrationType ? names[state.integrationType] : 'Unset'})`, value: 'integrationType' },
+      { label: `SDK (${state.sdk ? names[state.sdk] : 'Unset'})`, value: 'sdk' },
+      { label: `Payment updates (${deliveryValue ? names[deliveryValue] : 'Unset'})`, value: 'notificationPath' },
+      { label: `Language or framework (${context.language.value} · ${context.framework.value})`, value: 'context' },
+      ...(agentControl ? [
+        { label: `Coding agent (${state.client ? names[state.client] : 'Unset'})`, value: 'client' as const },
+        { label: `Handoff (${state.mode ? names[state.mode] : 'Unset'})`, value: 'mode' as const },
+      ] : []),
+      { label: 'Done editing', value: 'done' },
+    ];
+    const pick = await io.choose('Change an answer', options, options.length - 1, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
+    io.say();
+    if (!pick || pick === 'done') break;
+    if (pick === 'products') {
+      const next = await askProductsChoice<Choices['products'] | null>(io, opts, [privacyShortcut(io, facts)]);
+      if (next) {
+        if (next !== state.products) state.choicesEdited = true;
+        state.products = next;
+      }
+    } else if (pick === 'integrationType') {
+      const next = await askIntegrationTypeChoice<Choices['integrationType'] | null>(io, opts, [privacyShortcut(io, facts)]);
+      if (next) {
+        if (next !== state.integrationType) state.choicesEdited = true;
+        state.integrationType = next;
+      }
+    } else if (pick === 'sdk') {
+      const next = await askSdkChoice<Choices['sdk'] | null>(io, context, opts, [privacyShortcut(io, facts)]);
+      if (next) {
+        if (next !== state.sdk) state.choicesEdited = true;
+        state.sdk = next;
+        state.sdkSource = 'developer';
+      }
+    } else if (pick === 'notificationPath') {
+      const next = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back');
+      if (next) {
+        state.selectedDelivery = { value: next, source: 'developer' };
+        state.deliveryEdited = true;
+      }
+    } else if (pick === 'context') {
+      await correctContext(io, context);
+      if (state.sdkSource === 'detected') {
+        const detected = detectSdkForContext(context);
+        if (detected) {
+          state.sdk = detected;
+        } else {
+          const pickedSdk = await askSdkChoice<Choices['sdk'] | null>(io, context, opts, [privacyShortcut(io, facts)]);
+          if (pickedSdk) {
+            state.sdk = pickedSdk;
+            state.sdkSource = 'developer';
+            state.choicesEdited = true;
+          } else {
+            state.sdk = undefined;
+          }
+        }
+      }
+    } else if (pick === 'client' && agentControl) {
+      const next = await chooseClient(opts, agentControl.bundle, false, [privacyShortcut(io, facts)]);
+      if (next) {
+        if (next === 'existing') {
+          state.client = 'existing';
+          state.mode = 'manual';
+        } else {
+          const wasExisting = state.client === 'existing';
+          state.client = next;
+          if (wasExisting || !state.mode) {
+            const nextMode = await chooseMode(opts, next, agentControl.inspect, false, [privacyShortcut(io, facts)]);
+            if (nextMode) state.mode = nextMode;
+          }
+        }
+      }
+    } else if (pick === 'mode' && agentControl) {
+      if (state.client && state.client !== 'existing') {
+        const nextMode = await chooseMode(opts, state.client, agentControl.inspect, false, [privacyShortcut(io, facts)]);
+        if (nextMode) state.mode = nextMode;
+      } else {
+        const next = await chooseClient(opts, agentControl.bundle, false, [privacyShortcut(io, facts)]);
+        if (next && next !== 'existing') {
+          state.client = next;
+          const nextMode = await chooseMode(opts, next, agentControl.inspect, false, [privacyShortcut(io, facts)]);
+          if (nextMode) state.mode = nextMode;
+        }
+      }
+    }
+    printScope();
+  }
+  const { impact } = computeImpact();
+  if (!shownImpact && (impact.changed.length > 0 || impact.needsDecision.length > 0)) {
+    printScope();
+  }
+  return {
+    changed: impact.changed.length > 0 || state.deliveryEdited || state.choicesEdited,
+    agentChanged: state.client !== initialClient || state.mode !== initialMode,
+    deliveryEdited: state.deliveryEdited,
+    choicesEdited: state.choicesEdited,
+  };
+}
+
 async function askChoices(
   io: Prompter,
   detectedSdk: Choices['sdk'] | undefined,
   opts: JourneyOptions,
   delivery: DeliveryDecision,
   selectedDelivery?: SavedDelivery | null,
+  context?: Receipt['context'],
+  facts?: RepoFacts,
 ): Promise<{ choices: Choices; notificationSource: PersistedDeliverySource; sdkSource: SdkSource } | null> {
-  const ask = (field: keyof Choices) => () => io.askChoice(field, opts);
-  const notDecided = { label: 'Not decided yet (your agent asks later)', value: 'not decided' as const };
-  const cancel = { label: 'Cancel', value: null };
-  const products = await io.choose('What do you want to build?', [
-    { label: 'Pay by Bank charges (collect from customers)', value: 'charges' as const },
-    { label: 'Payouts (send money)', value: 'payouts' as const },
-    { label: 'Charges and payouts', value: 'charges and payouts' as const },
-    notDecided, cancel,
-  ], undefined, undefined, ask('products'));
-  if (!products) return null;
+  const effectiveContext: Receipt['context'] = context ?? {
+    language: { value: 'unknown', source: 'detected' },
+    framework: { value: 'unknown', source: 'detected' },
+    choices: null,
+  };
   const seededIntegrationType = opts.sandbox?.workspace ? workspaceIntegrationType(opts.sandbox.workspace) : undefined;
-  const integrationType = seededIntegrationType ?? await io.choose('How does your business use Straddle?', [
-    { label: 'Direct: payments for your own business', value: 'direct' as const },
-    { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' as const },
-    { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' as const },
-    notDecided, cancel,
-  ], undefined, undefined, ask('integrationType'));
-  if (!integrationType) return null;
-  if (seededIntegrationType) io.say(`Using business model from your Straddle CLI login: ${seededIntegrationType}.`);
-  let sdk: Choices['sdk'] | null;
-  let sdkSource: SdkSource;
-  if (detectedSdk && detectedSdk !== 'not decided') {
-    sdk = detectedSdk;
-    sdkSource = 'detected';
-  } else {
-    const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({ label: s, value: s }));
-    sdk = await io.choose('Which Straddle SDK?', [...sdkOptions, notDecided, cancel], undefined, undefined, ask('sdk'));
-    if (!sdk) return null;
-    sdkSource = 'developer';
-  }
-  let selected: SavedDelivery | null = selectedDelivery?.source === 'developer'
+  const initialSelected: SavedDelivery | null = selectedDelivery?.source === 'developer'
     ? selectedDelivery
     : (delivery.source === 'developer' && delivery.value ? { value: delivery.value, source: 'developer' } : null);
-  if (!delivery.value || delivery.conflicts.some((c) => c.kind === 'mixed')) {
-    printPlainDelivery(io, delivery, true);
-    const picked = await chooseDeliveryOption(io, delivery, opts, 'Cancel');
-    if (!picked) return null;
-    selected = { value: picked, source: 'developer' };
-  }
-  const persisted = persistDelivery(selected);
-  io.say();
-  return {
-    choices: { products, integrationType, sdk, notificationPath: persisted.notificationPath },
-    notificationSource: persisted.notificationSource,
-    sdkSource,
+  const state: PlainDraftState = {
+    integrationType: seededIntegrationType,
+    sdk: detectedSdk && detectedSdk !== 'not decided' ? detectedSdk : undefined,
+    sdkSource: detectedSdk && detectedSdk !== 'not decided' ? 'detected' : 'developer',
+    selectedDelivery: initialSelected,
+    deliveryEdited: false,
+    choicesEdited: false,
   };
+  const baselineAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = {};
+  if (state.integrationType) baselineAnswers.integrationType = state.integrationType;
+  if (state.sdk) baselineAnswers.sdk = state.sdk;
+  if (initialSelected?.value ?? delivery.value) baselineAnswers.notificationPath = initialSelected?.value ?? delivery.value!;
+  const baseline: {
+    language: string;
+    framework: string;
+    answers: { -readonly [K in keyof Answers]?: Answers[K] };
+    sdkSource: SdkSource;
+    notificationSource: DeliverySource;
+  } = {
+    language: effectiveContext.language.value,
+    framework: effectiveContext.framework.value,
+    answers: baselineAnswers,
+    sdkSource: state.sdkSource,
+    notificationSource: initialSelected ? 'developer' : delivery.source,
+  };
+  const recordBaseline = <K extends keyof Choices>(key: K, value: Choices[K] | undefined) => {
+    if (baseline.answers[key] === undefined && value !== undefined) {
+      baseline.answers[key] = value;
+      if (key === 'sdk') baseline.sdkSource = state.sdkSource;
+      if (key === 'notificationPath') baseline.notificationSource = state.selectedDelivery ? 'developer' : delivery.source;
+    }
+  };
+  const currentDelivery = (): DeliveryDecision => {
+    if (state.selectedDelivery?.source === 'developer') {
+      return {
+        ...delivery,
+        value: state.selectedDelivery.value,
+        source: 'developer',
+        conflicts: delivery.conflicts.filter((c) => c.kind !== 'mixed'),
+      };
+    }
+    return delivery;
+  };
+  const backShortcut = <T>(): InteractiveShortcut<T | typeof BACK_STEP> => ({
+    key: 'b',
+    label: 'Back / change an earlier answer',
+    run: async () => ({ kind: 'return', value: BACK_STEP }),
+  });
+  let announcedWorkspaceModel = false;
+
+  for (; ;) {
+    if (!state.products) {
+      const products = await askProductsChoice<Choices['products'] | null>(io, opts, [privacyShortcut(io, facts)]);
+      if (!products) return null;
+      state.products = products;
+      recordBaseline('products', products);
+    }
+    if (!state.integrationType) {
+      const integrationType = await askIntegrationTypeChoice<Choices['integrationType'] | typeof BACK_STEP | null>(
+        io,
+        opts,
+        [backShortcut(), privacyShortcut(io, facts)],
+      );
+      if (integrationType === BACK_STEP) {
+        await revisePlainAnswers({ io, opts, context: effectiveContext, state, baseline, currentDelivery, facts });
+        continue;
+      }
+      if (!integrationType) return null;
+      state.integrationType = integrationType;
+      recordBaseline('integrationType', integrationType);
+    } else if (seededIntegrationType && !announcedWorkspaceModel) {
+      announcedWorkspaceModel = true;
+      io.say(`Using business model from your Straddle CLI login: ${seededIntegrationType}.`);
+    }
+    if (!state.sdk) {
+      const sdk = await askSdkChoice<Choices['sdk'] | typeof BACK_STEP | null>(
+        io,
+        effectiveContext,
+        opts,
+        [backShortcut(), privacyShortcut(io, facts)],
+      );
+      if (sdk === BACK_STEP) {
+        await revisePlainAnswers({ io, opts, context: effectiveContext, state, baseline, currentDelivery, facts });
+        continue;
+      }
+      if (!sdk) return null;
+      state.sdk = sdk;
+      state.sdkSource = 'developer';
+      recordBaseline('sdk', sdk);
+    }
+    const nowDelivery = currentDelivery();
+    if (!nowDelivery.value || nowDelivery.conflicts.some((c) => c.kind === 'mixed')) {
+      printPlainDelivery(io, nowDelivery, true);
+      const picked = await chooseDeliveryOption(io, nowDelivery, opts, 'Cancel');
+      if (!picked) return null;
+      state.selectedDelivery = { value: picked, source: 'developer' };
+      recordBaseline('notificationPath', picked);
+    }
+    const persisted = persistDelivery(state.selectedDelivery);
+    io.say();
+    return {
+      choices: {
+        products: state.products,
+        integrationType: state.integrationType,
+        sdk: state.sdk,
+        notificationPath: persisted.notificationPath,
+      },
+      notificationSource: persisted.notificationSource,
+      sdkSource: state.sdkSource,
+    };
+  }
 }
 
 function addCapabilityOptions(usage: StraddleUsage | null | undefined): Array<{ label: string; value: AddCapability; hint: string }> {
@@ -666,7 +1056,12 @@ async function browseSetup(io: Prompter, detection: PickerDetection, env: NodeJS
   }
 }
 
-async function chooseClient(opts: JourneyOptions, bundle: Bundle, fix: boolean): Promise<AgentChoice | null> {
+async function chooseClient(
+  opts: JourneyOptions,
+  bundle: Bundle,
+  fix: boolean,
+  shortcuts?: readonly InteractiveShortcut<AgentChoice | 'catalog' | null>[],
+): Promise<AgentChoice | null> {
   const { io } = opts;
   // Detect on every pass: the developer may install an agent while browsing the setup catalog.
   for (; ;) {
@@ -674,7 +1069,15 @@ async function chooseClient(opts: JourneyOptions, bundle: Bundle, fix: boolean):
     const { title, items } = agentPicker(detection);
     const options = items.map(({ label, tag, value, hint }) => ({ label: tag ? `${label} (${tag})` : label, value, hint }));
     const first = detection.agents.find(a => a.status === 'ready' && a.loggedIn === true);
-    const choice = await io.choose(title, [...options, { label: 'Cancel', value: null }], 0, fix ? first?.name : undefined);
+    const choice = await io.choose<AgentChoice | 'catalog' | null>(
+      title,
+      [...options, { label: 'Cancel', value: null }],
+      0,
+      fix ? first?.name : undefined,
+      undefined,
+      undefined,
+      shortcuts,
+    );
     if (!choice && fix && io.pipedEof) {
       const reason = detection.agents.find(a => a.status === 'needs-setup')?.setupReason;
       io.say(reason ?? 'No signed-in agent could be verified for automated remediation.');
@@ -706,9 +1109,31 @@ function trySavePreference(env: NodeJS.ProcessEnv, io: Prompter, client: ClientN
   }
 }
 
-async function chooseHandoff(receipt: Pick<Receipt, 'program' | 'client' | 'mode'>, opts: JourneyOptions, bundle: Bundle, inspect: ClientInspector): Promise<HandoffStop | null> {
+async function chooseHandoff(
+  receipt: Pick<Receipt, 'program' | 'client' | 'mode'>,
+  opts: JourneyOptions,
+  bundle: Bundle,
+  inspect: ClientInspector,
+  revise?: () => Promise<void>,
+  facts?: RepoFacts,
+): Promise<HandoffStop | null> {
   const fix = !!opts.fix && receipt.program === 'audit' && opts.mode !== 'manual';
   const interactive = Boolean(opts.workspace || opts.io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
+  const handoffShortcuts = <T>(): readonly InteractiveShortcut<T>[] | undefined => (
+    opts.io.isInteractive && !opts.workspace
+      ? [
+        ...(revise ? [{
+          key: 'b',
+          label: 'Change an earlier answer',
+          run: async () => {
+            await revise();
+            return { kind: 'stay' as const };
+          },
+        }] : []),
+        privacyShortcut<T>(opts.io, facts),
+      ]
+      : undefined
+  );
   let choice: AgentChoice | null = null;
   let pickedInteractively = false;
 
@@ -736,7 +1161,7 @@ async function chooseHandoff(receipt: Pick<Receipt, 'program' | 'client' | 'mode
         const message = formatBlockedReason(resolved.blocked);
         opts.io.say(sanitize(message));
         if (!interactive) return { kind: 'blocked', reason: message };
-        choice = await chooseClient(opts, bundle, fix);
+        choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
         pickedInteractively = choice !== null && choice !== 'existing';
       }
     } else if (receipt.client) {
@@ -747,18 +1172,18 @@ async function chooseHandoff(receipt: Pick<Receipt, 'program' | 'client' | 'mode
       if (resolved.kind === 'active') {
         choice = resolved.name;
       } else {
-        choice = await chooseClient(opts, bundle, fix);
+        choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
         pickedInteractively = choice !== null && choice !== 'existing';
       }
     } else {
-      choice = await chooseClient(opts, bundle, fix);
+      choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
     }
   }
 
   if (!choice) return { kind: 'cancelled', reason: 'you cancelled at agent choice' };
   if (pickedInteractively && choice !== 'existing') trySavePreference(opts.env, opts.io, choice);
   receipt.client = choice === 'existing' ? null : choice;
-  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix);
+  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix, handoffShortcuts());
   if (!receipt.mode) return { kind: 'cancelled', reason: 'you cancelled at the handoff choice' };
   return null;
 }
@@ -789,15 +1214,21 @@ async function auditFixBlocked(io: Prompter, receipt: Receipt, opts: JourneyOpti
 
 // Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
 // can't take Auto's multiline prompt, so Manual comes first for it.
-async function chooseMode({ io, env, repo }: JourneyOptions, client: ClientName, inspect: ClientInspector, fix = false): Promise<Mode | null> {
+async function chooseMode(
+  { io, env, repo }: JourneyOptions,
+  client: ClientName,
+  inspect: ClientInspector,
+  fix = false,
+  shortcuts?: readonly InteractiveShortcut<Mode | null>[],
+): Promise<Mode | null> {
   const state = await inspect(client);
   const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
   const ready = state.version !== null && (client === 'cursor' ? state.loggedIn === true : state.loggedIn !== false) && (!bin || acceptsMultilineArgs(bin));
-  const picked = await io.choose('How do you want to run the setup?', [
+  const picked = await io.choose<Mode | null>('How do you want to run the setup?', [
     { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
     { label: names.manual, value: 'manual' as const, hint: 'Copy the handoff into your own conversation' },
     { label: 'Cancel', value: null },
-  ], ready ? 0 : 1, fix && ready ? 'auto' : undefined);
+  ], ready ? 0 : 1, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
   if (!picked && fix && io.pipedEof && !ready) {
     io.say(auditAgentIssue(state) ?? `Use a ${state.label} executable that accepts multiline prompts.`);
   }
@@ -952,6 +1383,75 @@ export function printPlan(say: (line: string) => void, plan: McpConfigPlan): voi
   say(sanitize(`  ${plan.note}`));
 }
 
+function readinessDetailRows(
+  receipt: Receipt,
+  bundle: Bundle,
+  client: ClientState,
+  env: NodeJS.ProcessEnv,
+  sandbox?: SandboxSession,
+  environment: 'sandbox' | 'production' = 'sandbox',
+  mcp?: ManagedMcpServer,
+): [string, string][] {
+  const config = straddleConfiguration(env, undefined, environment);
+  const resume = wizardCmd('resume', { env });
+  const rows: [string, string][] = [
+    ['Mode', receipt.mode === 'manual'
+      ? `${names.manual}: copy the handoff into your agent (change with \`${resume} --mode auto\`)`
+      : `${names.auto}: start ${client.label} here (change with \`${resume} --mode manual\`)`],
+    ['Skill bundle', bundleLabel(bundle)],
+    ['Agent', client.version ? `${client.label} ${client.version}` : `${client.label}: not found`],
+  ];
+  if (client.loggedIn !== null) rows.push(['Agent login', client.loggedIn ? 'logged in' : 'not logged in']);
+  const cli = bundledCli();
+  rows.push(['Straddle CLI', cliSummary(cli)]);
+  if (receipt.mode !== 'manual' && cli.kind === 'bundled' && !supportsManagedMcp(cli.version)) {
+    rows.push(['Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`]);
+  }
+  const pluginState: string = client.plugin.state;
+  const installed = pluginState === 'installed'
+    ? `installed ${client.plugin.version ?? ''}, ${client.plugin.verified ? "matches the Wizard's bundle" : "differs from the Wizard's bundle"}`
+    : pluginState === 'disabled'
+      ? `installed ${client.plugin.version ? `${client.plugin.version}, ` : ''}disabled`
+      : pluginState === 'missing' ? 'not installed' : "unverified (I can't inspect this client)";
+  const useManagedMcpRow = receipt.mode !== 'manual' && (Boolean(mcp) || client.name === 'antigravity' || client.name === 'pi');
+  if (receipt.pluginLoad === 'session' && client.name === 'cursor') {
+    rows.push(
+      ['Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Cursor install: ${installed})`],
+      ['API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin, which Cursor names plugin-<bundle folder>-straddle-api; ${pluginApiAuth(bundle.path, 'cursor')}`],
+      ['Session settings', "yours: I start cursor-agent with your own approval mode, sandbox and workspace trust, and don't change them."],
+    );
+  } else if (receipt.pluginLoad === 'session' && client.name === 'claude') {
+    rows.push(
+      ['Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Claude Code install: ${installed})`],
+      ['API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin; ${pluginApiAuth(bundle.path, 'claude')}`],
+      ['Session settings', "yours: I start Claude Code with your own settings, including your permission mode and any `env` values, and don't change them. My session settings add the checklist status line, which replaces yours for this session, progress hooks and the pre-plan edit hook."],
+    );
+  } else if (receipt.pluginLoad === 'session') {
+    rows.push(['Straddle skills', client.name === 'opencode' ? 'Loaded with MCP servers through OPENCODE_CONFIG_CONTENT for this session only' : 'Loaded with --skill for this session only']);
+    if (useManagedMcpRow) rows.push(['API MCP', managedMcpReadiness(client.name, mcp)]);
+  } else {
+    rows.push(
+      ['Straddle plugin', installed],
+      ['API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : client.apiMcp],
+    );
+    if (client.name === 'codex' && receipt.mode !== 'manual') {
+      rows.push(['Session settings', "yours: I start Codex with your own sandbox, approval policy and configuration and don't change them."]);
+    }
+  }
+  const override = receipt.pluginLoad === 'session' && client.name === 'claude' ? '; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there' : '';
+  rows.push(
+    ['Straddle key', sandbox?.kind === 'saved'
+      ? sandbox.workspace ? `Saved Straddle CLI login (${sandbox.workspace.business_name} · ${workspaceTypeLabel(sandbox.workspace.workspace_type)})` : 'Saved Straddle CLI login (not verified)'
+      : sandbox ? sandbox.kind === 'connected' ? `Saved for the CLI · ${sandbox.access} access` : 'No key sent to the agent' : config.key === 'present'
+        ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'STRADDLE_API_KEY is set in your shell'
+        : 'STRADDLE_API_KEY is not set in your shell'],
+    ['Environment', environment === 'production'
+      ? 'Production · live account, read-only'
+      : sandbox ? 'Sandbox selected in Wizard. Check your agent’s own environment before making requests.' : `${config.environment} in your shell${override}`],
+  );
+  return rows;
+}
+
 function printReadiness(
   io: Prompter,
   receipt: Receipt,
@@ -962,52 +1462,39 @@ function printReadiness(
   environment: 'sandbox' | 'production' = 'sandbox',
   mcp?: ManagedMcpServer,
 ): void {
-  const config = straddleConfiguration(env, undefined, environment);
-  const resume = wizardCmd('resume', { env });
   io.say(io.bold(`Checking ${client.label}`));
-  row(io, 'Mode', receipt.mode === 'manual'
-    ? `${names.manual}: copy the handoff into your agent (change with \`${resume} --mode auto\`)`
-    : `${names.auto}: start ${client.label} here (change with \`${resume} --mode manual\`)`);
-  row(io, 'Skill bundle', bundleLabel(bundle));
-  row(io, 'Agent', client.version ? `${client.label} ${client.version}` : `${client.label}: not found`);
-  if (client.loggedIn !== null) row(io, 'Agent login', client.loggedIn ? 'logged in' : 'not logged in');
-  const cli = bundledCli();
-  row(io, 'Straddle CLI', cliSummary(cli));
-  if (receipt.mode !== 'manual' && cli.kind === 'bundled' && !supportsManagedMcp(cli.version)) {
-    row(io, 'Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`);
+  for (const [label, value] of readinessDetailRows(receipt, bundle, client, env, sandbox, environment, mcp)) {
+    row(io, label, value);
   }
-  const pluginState: string = client.plugin.state;
-  const installed = pluginState === 'installed'
-    ? `installed ${client.plugin.version ?? ''}, ${client.plugin.verified ? "matches the Wizard's bundle" : "differs from the Wizard's bundle"}`
-    : pluginState === 'disabled'
-      ? `installed ${client.plugin.version ? `${client.plugin.version}, ` : ''}disabled`
-      : pluginState === 'missing' ? 'not installed' : "unverified (I can't inspect this client)";
-  const useManagedMcpRow = receipt.mode !== 'manual' && (Boolean(mcp) || client.name === 'antigravity' || client.name === 'pi');
-  if (receipt.pluginLoad === 'session' && client.name === 'cursor') {
-    row(io, 'Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Cursor install: ${installed})`);
-    row(io, 'API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin, which Cursor names plugin-<bundle folder>-straddle-api; ${pluginApiAuth(bundle.path, 'cursor')}`);
-    row(io, 'Session settings', "yours: I start cursor-agent with your own approval mode, sandbox and workspace trust, and don't change them.");
-  } else if (receipt.pluginLoad === 'session' && client.name === 'claude') {
-    row(io, 'Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Claude Code install: ${installed})`);
-    row(io, 'API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin; ${pluginApiAuth(bundle.path, 'claude')}`);
-    row(io, 'Session settings', "yours: I start Claude Code with your own settings, including your permission mode and any `env` values, and don't change them. My session settings add the checklist status line, which replaces yours for this session, progress hooks and the pre-plan edit hook.");
-  } else if (receipt.pluginLoad === 'session') {
-    row(io, 'Straddle skills', client.name === 'opencode' ? 'Loaded with MCP servers through OPENCODE_CONFIG_CONTENT for this session only' : 'Loaded with --skill for this session only');
-    if (useManagedMcpRow) row(io, 'API MCP', managedMcpReadiness(client.name, mcp));
-  } else {
-    row(io, 'Straddle plugin', installed);
-    row(io, 'API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : client.apiMcp);
-    if (client.name === 'codex' && receipt.mode !== 'manual') row(io, 'Session settings', "yours: I start Codex with your own sandbox, approval policy and configuration and don't change them.");
+  io.say();
+}
+
+function printReadinessSummary(
+  io: Prompter,
+  receipt: Receipt,
+  client: ClientState,
+  env: NodeJS.ProcessEnv,
+  sandbox?: SandboxSession,
+  environment: 'sandbox' | 'production' = 'sandbox',
+  workspace = false,
+): void {
+  const config = straddleConfiguration(env, undefined, environment);
+  const modeText = receipt.mode === 'manual' ? `${names.manual} (${client.label})` : `${names.auto} (${client.label})`;
+  const envText = environment === 'production' ? 'Production (read-only)' : 'Sandbox';
+  const keyText = sandbox?.kind === 'saved'
+    ? sandbox.workspace ? `Saved Straddle CLI login (${sandbox.workspace.business_name})` : 'Saved Straddle CLI login'
+    : sandbox ? sandbox.kind === 'connected' ? `Sandbox key saved for CLI (${sandbox.access} access)` : 'No key sent to agent'
+      : config.key === 'present'
+        ? config.liveKey ? 'Shell key looks like sk_live_ (use a Sandbox key)' : 'Sandbox key set in shell'
+        : 'No Sandbox key in shell';
+  if (workspace) {
+    io.say(`Agent: ${modeText}`);
+    io.say(`Environment: ${envText} · ${keyText}`);
+    return;
   }
-  const override = receipt.pluginLoad === 'session' && client.name === 'claude' ? '; any `env` value in your Claude Code settings overrides it in the session, and the skills check the environment again there' : '';
-  row(io, 'Straddle key', sandbox?.kind === 'saved'
-    ? sandbox.workspace ? `Saved Straddle CLI login (${sandbox.workspace.business_name} · ${workspaceTypeLabel(sandbox.workspace.workspace_type)})` : 'Saved Straddle CLI login (not verified)'
-    : sandbox ? sandbox.kind === 'connected' ? `Saved for the CLI · ${sandbox.access} access` : 'No key sent to the agent' : config.key === 'present'
-      ? config.liveKey ? 'STRADDLE_API_KEY is set in your shell (warning: looks like a live key, sk_live_; use a Sandbox key)' : 'STRADDLE_API_KEY is set in your shell'
-      : 'STRADDLE_API_KEY is not set in your shell');
-  row(io, 'Environment', environment === 'production'
-    ? 'Production · live account, read-only'
-    : sandbox ? 'Sandbox selected in Wizard. Check your agent’s own environment before making requests.' : `${config.environment} in your shell${override}`);
+  io.say(io.bold(`Ready with ${client.label}`));
+  row(io, 'Agent', modeText);
+  row(io, 'Environment', `${envText} · ${keyText}`);
   io.say();
 }
 
@@ -1101,10 +1588,18 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   receipt.bundle = { kind: bundle.kind, pluginVersion: bundle.pluginVersion, contentSha256: bundle.contentSha256, path: bundle.path };
   const name = receipt.client;
   if (!name) {
-    row(io, 'Mode', names.manual);
-    row(io, 'Skill bundle', bundleLabel(bundle));
+    const details = [`Mode: ${names.manual}`, `Skill bundle: ${bundleLabel(bundle)}`];
     receipt.pluginLoad = 'manual';
-    return { bundle };
+    if (opts.workspace) {
+      opts.workspace.setReadinessDetails(details);
+      io.say(`Mode: ${names.manual}`);
+    } else if (io.isInteractive) {
+      row(io, 'Mode', names.manual);
+    } else {
+      row(io, 'Mode', names.manual);
+      row(io, 'Skill bundle', bundleLabel(bundle));
+    }
+    return { bundle, readinessDetails: details };
   }
   const manual = receipt.mode === 'manual';
   receipt.pluginLoad = manual ? 'manual' : PLUGIN_LOAD_MODE[name];
@@ -1113,20 +1608,30 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   const stopOption = { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' as const };
   const fallback = () => {
     useExistingSession(receipt);
-    return { bundle };
+    return { bundle, readinessDetails };
   };
   const environment = journeyEnvironment(opts);
+  let readinessDetails: string[] | undefined;
   const result = await checkClient(opts, inspect, name, bundle, {
     manual, switchOption, stopOption,
     accept: (client) => {
       const mcp = manual ? undefined : resolveManagedMcp(receipt.repo, opts.env, environment, opts.sandbox);
-      printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      const rows = readinessDetailRows(receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      readinessDetails = [`Checking ${client.label}`, ...rows.map(([label, value]) => `${label}: ${value}`)];
+      if (opts.workspace) {
+        opts.workspace.setReadinessDetails(readinessDetails);
+        printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, true);
+      } else if (io.isInteractive) {
+        printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, false);
+      } else {
+        printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      }
       // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
       return manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified');
     },
   });
   switch (result.kind) {
-    case 'ready': return { bundle };
+    case 'ready': return { bundle, readinessDetails };
     case 'switch': return fallback();
     case 'stopped': return finish(receipt, 'blocked', result.reason);
     case 'cancelled': return finish(receipt, 'aborted', 'you cancelled at the readiness check');
@@ -1531,7 +2036,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
   return [
     `Straddle Wizard program: ${run.join(' → ')}. Start at ${run[0]}.`,
     "Run the listed steps in order in this one session: after each step's STRADDLE_HANDOFF, continue with the next listed step without waiting for the Wizard; stop and ask whenever a step needs the developer (plan approval, each Sandbox write).",
-    ...(sandbox?.kind === 'plan' ? ['The developer chose Plan without credentials. Save the plan without making any Straddle API requests. Stop after Plan.'] : []),
+    'Wizard shows routine step progress in the terminal, so keep conversation focused on decisions, tradeoffs, approvals, and results rather than repeating routine status updates; still emit every required STRADDLE_* marker and write the contract files.',
     ...(sandbox && receipt.context.choices ? ['Use the confirmed integration type below without asking again, even if the CLI has no integration type. Direct means account. Ask only if it is undecided or conflicts with current evidence. Embed alone does not distinguish SaaS from Marketplace.'] : []),
     ...(sandbox && sandbox.kind !== 'plan' ? [
       'The developer selected Sandbox. Stop on any Setup blocker. Continue to Plan only if listed and Setup is complete. Never ask for a key in chat.',
@@ -1627,7 +2132,7 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
   return promise;
 }
 
-interface Ready { bundle: Bundle }
+interface Ready { bundle: Bundle; readinessDetails?: readonly string[] }
 
 function prepareClientMcp(
   client: ClientName,
@@ -2037,6 +2542,18 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const writeSettings = () => { if (client === 'claude') writeFileSync(settingsPath, JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2)); };
   const session: SessionRun = { client, sessionId: null, skills: [], role: 'review', startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
   io.say(io.bold(`Payment review in ${label}`));
+  for (const line of formatRunStatus({
+    completed: ['Test'],
+    current: `Read-only payment review in ${label}`,
+    waitingForUser: manual || !reviewOpts.autoStart,
+    waitingDetail: manual
+      ? 'Run the printed command in another terminal, then return here.'
+      : reviewOpts.autoStart
+        ? `Launching read-only payment review in ${label}.`
+        : 'Choose Start the payment review or Stop here.',
+  })) {
+    io.say(`  ${line}`);
+  }
   let exit: ClientExit = { code: 0, signal: null, error: null };
   let rollout: Rollout | undefined;
   let cancelled = false;
@@ -2505,7 +3022,23 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const render = () => {
     const now = currentProgress(receipt, steps);
     const note = eventNote(now);
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', LEGEND].join('\n');
+    const runStatus = formatProgramRunStatus({
+      items: now.items,
+      start: begin,
+      currentAction: 'Running in Codex',
+      waitingForUser: false,
+      waitingDetail: 'Codex owns the terminal. Answer prompts and approvals in Codex.',
+    });
+    return [
+      `Straddle Wizard: ${stepTitles(skills)} in Codex`,
+      '',
+      ...runStatus,
+      '',
+      ...stepRows(now.items, true, receipt.program),
+      ...(note ? [note] : []),
+      '',
+      LEGEND,
+    ].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -2542,11 +3075,91 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say('  Returning to Wizard is optional. Companion won’t start automatically.');
     if (previous && sendsRequests) io.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
     io.say(`  To stop, exit ${label} (${EXIT_HINT[client]}). Run \`${prefix} resume\` later to continue at the next unfinished step.`);
-    const go = opts.workspace
-      ? await opts.workspace.launch(label, stepTitles(leg), !!previous)
-      : await io.choose('Next', [{ label: 'Start', value: true }, { label: `Stop here (resume later with \`${prefix} resume\`)`, value: false }], 0, opts.fix && receipt.program === 'audit' ? true : undefined);
+    const preLaunchStatus = formatProgramRunStatus({
+      items: atStart,
+      start: begin,
+      currentAction: `Ready to start ${label} (${stepTitles(leg)})`,
+      waitingForUser: true,
+      waitingDetail: 'Choose Start to open the agent, or Stop here to resume later.',
+    });
+    const canEditInWorkspace = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && programFor(receipt.program).asksChoices);
+    let launchAction: 'start' | 'stop' | 'edit' | 'revised' = 'stop';
+    if (opts.workspace) {
+      launchAction = await opts.workspace.launch(label, stepTitles(leg), !!previous, {
+        statusLines: preLaunchStatus,
+        details: ready.readinessDetails,
+        canEdit: canEditInWorkspace,
+      });
+    } else {
+      if (io.isInteractive) {
+        for (const line of preLaunchStatus) io.say(`  ${line}`);
+      }
+      let lastEdit = { deliveryEdited: false, choicesEdited: false };
+      const launchShortcuts: InteractiveShortcut<'start' | 'stop' | 'revised'>[] = [
+        ...(programFor(receipt.program).asksChoices && receipt.context.choices ? [{
+          key: 'e',
+          label: 'Change an answer',
+          run: async () => {
+            const edited = await reviseReceiptChoices(io, receipt, opts, ready.bundle, atStart);
+            lastEdit = { deliveryEdited: edited.deliveryEdited, choicesEdited: edited.choicesEdited };
+            return edited.changed || edited.agentChanged
+              ? { kind: 'return' as const, value: 'revised' as const }
+              : { kind: 'stay' as const };
+          },
+        }] : []),
+        ...(ready.readinessDetails?.length ? [detailsShortcut<'start' | 'stop' | 'revised'>(io, ready.readinessDetails)] : []),
+        privacyShortcut(io),
+      ];
+      const picked = await io.choose<'start' | 'stop' | 'revised'>(
+        'Next',
+        [
+          { label: 'Start', value: 'start' },
+          { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' },
+        ],
+        0,
+        opts.fix && receipt.program === 'audit' ? 'start' : undefined,
+        undefined,
+        undefined,
+        launchShortcuts,
+      );
+      launchAction = picked ?? 'stop';
+      if (launchAction === 'revised') {
+        page?.close();
+        const deliveryAfter = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
+        const reviseTarget = activePlanRevision(receipt, deliveryAfter.delivery, atStart, lastEdit.deliveryEdited, deliveryAfter.planLog, lastEdit.choicesEdited);
+        if (reviseTarget) receipt.context.planRevisionFor = reviseTarget.hash;
+        else delete receipt.context.planRevisionFor;
+        saveReceipt(receipt);
+        const updatedOpts: JourneyOptions = { ...opts, client: receipt.client ?? undefined, mode: receipt.mode ?? undefined };
+        return runProgram(io, receipt, updatedOpts, receipt.context.providers ?? [], createClientInspector(updatedOpts.env, ready.bundle), ready.bundle, reviseTarget?.skill ?? undefined);
+      }
+    }
     io.say();
-    if (!go) return finish(receipt, 'ready', `stopped before ${first.title}`);
+    if (launchAction === 'edit' && opts.workspace) {
+      page?.close();
+      const setup = await opts.workspace.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt, () => correctContext(io, receipt.context));
+      if (!setup) return finish(receipt, 'ready', `stopped before ${first.title}`);
+      receipt.context.choices = setup.choices;
+      receipt.context.notificationSource = setup.notificationSource;
+      receipt.context.sdkSource = setup.sdkSource;
+      receipt.client = setup.client === 'existing' ? null : setup.client;
+      receipt.mode = setup.mode;
+      const deliveryAfter = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
+      const reviseTarget = activePlanRevision(receipt, deliveryAfter.delivery, atStart, setup.deliveryEdited, deliveryAfter.planLog, setup.choicesEdited);
+      if (reviseTarget) receipt.context.planRevisionFor = reviseTarget.hash;
+      else delete receipt.context.planRevisionFor;
+      saveReceipt(receipt);
+      const updatedOpts: JourneyOptions = {
+        ...opts,
+        client: receipt.client ?? undefined,
+        mode: setup.mode,
+        resolvedBundle: setup.bundle,
+        env: setup.env,
+        sandbox: opts.workspace.sandbox,
+      };
+      return runProgram(io, receipt, updatedOpts, receipt.context.providers ?? [], createClientInspector(updatedOpts.env, setup.bundle, opts.workspace.checked), setup.bundle, reviseTarget?.skill ?? undefined);
+    }
+    if (launchAction !== 'start') return finish(receipt, 'ready', `stopped before ${first.title}`);
     receipt.state = 'running';
     receipt.stateReason = `${stepTitles(leg)} running in ${label}`;
     saveReceipt(receipt);
@@ -2611,6 +3224,16 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const next = nextStep(atEnd.items);
   const ended = exit.error ? `${label} couldn't start: ${exit.error}` : exit.signal ? `${label} ended by signal ${exit.signal}` : `${label} exited with code ${exit.code}`;
   io.say(io.bold(`Session ended (${ended})`));
+  if (io.isInteractive && !opts.workspace) {
+    const postStatus = formatProgramRunStatus({
+      items: atEnd.items,
+      start: next ?? begin,
+      currentAction: ended,
+      waitingForUser: Boolean(next),
+      waitingDetail: next ? `Review what stopped ${skillRoute(next).title} and choose how to continue.` : 'All steps finished.',
+    });
+    for (const line of postStatus) io.say(`  ${line}`);
+  }
   if (generatedVisual) io.say(`  Generated draft visual fallback: ${PLAN_VISUAL} (Draft / Unapproved; review and approve ${INTEGRATION_PLAN} before running \`${prefix} test\` or \`${prefix} integrate\`).`);
   checkPriorContracts(io, repo, session);
   for (const e of events) if (e.kind === 'edit-denied') {
@@ -2802,7 +3425,11 @@ async function manualSession(
     todo.slice(2).forEach((s, i) => io.say(`    ${i + 3}. ${s}`));
     io.say('  When you return, I read the files the skills wrote.');
     io.say();
-    back = await io.choose('Next', [{ label: "I'm back: read the files", value: true }, { label: `Stop here (resume later with \`${wizardCommandPrefix({ env })} resume\`)`, value: false }], 0);
+    const manualShortcuts: InteractiveShortcut<boolean>[] = [
+      ...(ready.readinessDetails?.length ? [detailsShortcut<boolean>(io, ready.readinessDetails)] : []),
+      privacyShortcut(io),
+    ];
+    back = await io.choose('Next', [{ label: "I'm back: read the files", value: true }, { label: `Stop here (resume later with \`${wizardCommandPrefix({ env })} resume\`)`, value: false }], 0, undefined, undefined, undefined, manualShortcuts);
   }
   io.say();
   checkPriorContracts(io, receipt.repo, session, !back);
@@ -3099,9 +3726,42 @@ async function printReport(io: Prompter, receipt: Receipt, now: Progress, bundle
 
 // ---------- Entry points ----------
 
-function planRevisionTarget(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[]): { skill: SkillName; hash: string } | null {
-  if (!delivery.conflicts.some((c) => c.kind === 'plan')) return null;
-  const planFile = delivery.planOrigin === 'migration-plan' ? MIGRATION_PLAN : INTEGRATION_PLAN;
+const SETTLED_CHOICE_KEYS = ['products', 'integrationType', 'sdk'] as const;
+
+function hasSettledChoiceConflict(
+  choices: Choices | null | undefined,
+  planLog: PlanDecisionLog | undefined,
+  choicesChanged: boolean,
+): boolean {
+  if (!choices || !planLog) return false;
+  for (const key of SETTLED_CHOICE_KEYS) {
+    const settledRaw = planLog.settled[key];
+    const current = choices[key];
+    if (!settledRaw || !current) continue;
+    if (current === 'not decided') {
+      if (choicesChanged) return true;
+      continue;
+    }
+    const settled = planChoice(key, settledRaw);
+    const differs = settled
+      ? settled !== current
+      : sanitizeOneLine(settledRaw).trim().toLowerCase() !== names[current].toLowerCase();
+    if (differs) return true;
+  }
+  return false;
+}
+
+function planRevisionTarget(
+  receipt: Receipt,
+  delivery: DeliveryDecision,
+  items: readonly StepProgress[],
+  planLog?: PlanDecisionLog,
+  choicesChanged = false,
+): { skill: SkillName; hash: string } | null {
+  const deliveryConflict = delivery.conflicts.some((c) => c.kind === 'plan');
+  const choiceConflict = hasSettledChoiceConflict(receipt.context.choices, planLog, choicesChanged);
+  if (!deliveryConflict && !choiceConflict) return null;
+  const planFile = deliveryConflict && delivery.planOrigin === 'migration-plan' ? MIGRATION_PLAN : INTEGRATION_PLAN;
   const legacyAdopted = planFile === INTEGRATION_PLAN && isAdoptedReceipt(receipt);
   const approval = planApprovalStatus(receipt.repo, receipt.exclude, planFile, undefined, legacyAdopted);
   if (approval.state !== 'approved' || !approval.hash) return null;
@@ -3111,12 +3771,86 @@ function planRevisionTarget(receipt: Receipt, delivery: DeliveryDecision, items:
   return { skill: reviseSkill, hash: approval.hash };
 }
 
-function activePlanRevision(receipt: Receipt, delivery: DeliveryDecision, items: readonly StepProgress[], deliveryChanged: boolean): { skill: SkillName; hash: string } | null {
-  const target = planRevisionTarget(receipt, delivery, items);
+function activePlanRevision(
+  receipt: Receipt,
+  delivery: DeliveryDecision,
+  items: readonly StepProgress[],
+  deliveryChanged: boolean,
+  planLog?: PlanDecisionLog,
+  choicesChanged = false,
+): { skill: SkillName; hash: string } | null {
+  const target = planRevisionTarget(receipt, delivery, items, planLog, choicesChanged);
   if (!target) return null;
-  return deliveryChanged || receipt.context.planRevisionFor === target.hash ? target : null;
+  return deliveryChanged || choicesChanged || receipt.context.planRevisionFor === target.hash ? target : null;
 }
 
+async function reviseReceiptChoices(
+  io: Prompter,
+  receipt: Receipt,
+  opts: JourneyOptions,
+  bundle: Bundle,
+  items: readonly StepProgress[],
+  facts?: RepoFacts,
+  saveChanges = true,
+): Promise<{ changed: boolean; agentChanged: boolean; deliveryEdited: boolean; choicesEdited: boolean }> {
+  const savedChoice = savedDelivery(receipt.context);
+  const initialDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context, { saved: savedChoice });
+  const state: PlainDraftState = {
+    products: receipt.context.choices?.products,
+    integrationType: receipt.context.choices?.integrationType,
+    sdk: receipt.context.choices?.sdk,
+    sdkSource: receipt.context.sdkSource ?? (receipt.context.choices?.sdk ? 'developer' : 'detected'),
+    selectedDelivery: savedChoice?.source === 'developer' ? savedChoice : null,
+    deliveryEdited: false,
+    choicesEdited: false,
+    client: receipt.client ?? (receipt.mode === 'manual' ? 'existing' : undefined),
+    mode: receipt.mode ?? undefined,
+  };
+  const currentDelivery = () => resolveDelivery({
+    planRow: initialDelivery.planLog.byKey.notificationPath,
+    migrationPath: initialDelivery.migrationPath,
+    saved: state.selectedDelivery,
+    usage: receipt.context.straddleUsage,
+  });
+  const baseline = plainDraftSnapshot(state, receipt.context, initialDelivery.delivery);
+  const legacyAdopted = isAdoptedReceipt(receipt);
+  const planDone = items.some((p) => p.skill === 'straddle-plan' && p.finished);
+  const approval = planDone
+    ? planApprovalStatus(receipt.repo, receipt.exclude, INTEGRATION_PLAN, receipt.context.addCapability, legacyAdopted)
+    : null;
+  const inspect = createClientInspector(opts.env, bundle);
+  const result = await revisePlainAnswers({
+    io,
+    opts,
+    context: receipt.context,
+    state,
+    baseline,
+    currentDelivery,
+    planLog: initialDelivery.planLog,
+    planApproved: approval?.state === 'approved',
+    facts,
+    agentControl: { bundle, inspect },
+  });
+  if (result.changed && state.products && state.integrationType && state.sdk) {
+    const persisted = persistDelivery(state.selectedDelivery);
+    receipt.context.choices = {
+      products: state.products,
+      integrationType: state.integrationType,
+      sdk: state.sdk,
+      notificationPath: persisted.notificationPath,
+    };
+    receipt.context.notificationSource = persisted.notificationSource;
+    receipt.context.sdkSource = state.sdkSource;
+  }
+  if (result.agentChanged && state.client && state.mode) {
+    receipt.client = state.client === 'existing' ? null : state.client;
+    receipt.mode = state.mode;
+  }
+  if ((result.changed || result.agentChanged) && saveChanges) {
+    saveReceipt(receipt);
+  }
+  return result;
+}
 function resumeStart(items: readonly StepProgress[], computedStart: SkillName | null, reviseFrom: SkillName | null): SkillName | null {
   if (!reviseFrom) return computedStart;
   const reviseIndex = items.findIndex((p) => p.skill === reviseFrom);
@@ -3414,7 +4148,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     const gated = await gateProduction(opts, initialPendingSkills, `Resume (${stepTitles(initialPendingSkills)})`);
     if (typeof gated === 'number') return gated;
     opts = gated;
-    const setup = await opts.workspace!.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt);
+    const setup = await opts.workspace!.configure(receipt.context, opts, SDK_FOR_LANGUAGE, receipt, () => correctContext(io, receipt.context));
     if (!setup) return 130;
     receipt.context.choices = setup.choices;
     receipt.context.notificationSource = setup.notificationSource;
@@ -3422,7 +4156,8 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     receipt.client = setup.client === 'existing' ? null : setup.client;
     receipt.mode = setup.mode;
     if (setup.deliveryEdited) deliveryChanged = true;
-    reviseTarget = activePlanRevision(receipt, repoDelivery(receipt.repo, receipt.exclude, receipt.context).delivery, now.items, deliveryChanged);
+    const afterConfigureDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
+    reviseTarget = activePlanRevision(receipt, afterConfigureDelivery.delivery, now.items, deliveryChanged, afterConfigureDelivery.planLog, Boolean(setup.choicesEdited));
     if (reviseTarget && journeyEnvironment(opts) === 'production') {
       const revisedSkills = pendingSkillsFor(reviseTarget.skill);
       const revisedGate = await gateProduction(opts, revisedSkills, `Resume (${stepTitles(revisedSkills)})`);
@@ -3453,7 +4188,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
   receipt.wizardPid = process.pid;
   // Choices the first run didn't finish are finished now, before any readiness check or agent session.
   if (asksChoices && !receipt.context.choices) {
-    const answered = await askChoices(io, detectSdkForContext(receipt.context), opts, currentDelivery(), selectedDelivery);
+    const answered = await askChoices(io, detectSdkForContext(receipt.context), opts, currentDelivery(), selectedDelivery, receipt.context);
     if (!answered) return finish(receipt, 'aborted', 'you cancelled while choosing');
     receipt.context.choices = answered.choices;
     receipt.context.notificationSource = answered.notificationSource;
@@ -3471,7 +4206,13 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
   }
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
+  const stopped = await chooseHandoff(
+    receipt,
+    opts,
+    bundle,
+    inspect,
+    asksChoices && receipt.context.choices ? async () => { await reviseReceiptChoices(io, receipt, opts, bundle, now.items); } : undefined,
+  );
   if (stopped) return finish(receipt, stopped.kind === 'blocked' ? 'blocked' : 'aborted', stopped.reason);
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
@@ -3851,7 +4592,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     const showDeliveryReview = !hasExistingIntegration && programFor(selectedProgram).asksChoices && !usesConfigure;
     const detectedSdk = showDeliveryReview ? detectSdkForContext(context) : undefined;
     if (opts.workspace) {
-      opts.workspace.review(facts, context, formatProviderEvidence(facts));
+      opts.workspace.review(facts, context, formatProviderEvidence(facts), selectedProgram);
       if (opts.workspace.section) {
         if (context.addCapability) io.say(formatAddCapabilityRow(context.addCapability, facts.straddleUsage));
         io.say(programFor(selectedProgram).purpose);
@@ -3909,7 +4650,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
         { label: 'Cancel', value: 'cancel' as const },
-      ], 0);
+      ], 0, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
       io.say();
       if (pick === 'audit') {
         selectedProgram = 'audit';
@@ -3990,7 +4731,10 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         break;
       }
       if (pick === 'change') await correctContext(io, context);
-      else if (pick === 'privacy') printPrivacy(io, facts);
+      else if (pick === 'privacy') {
+        if (opts.workspace) await opts.workspace.showPrivacy(facts);
+        else printPrivacy(io, facts);
+      }
       else { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
       continue;
     }
@@ -4001,10 +4745,14 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
         { label: 'Cancel', value: 'cancel' as const },
-      ], 0);
+      ], 0, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
       io.say();
       if (pick === 'change') { await correctContext(io, context); continue; }
-      if (pick === 'privacy') { printPrivacy(io, facts); continue; }
+      if (pick === 'privacy') {
+        if (opts.workspace) await opts.workspace.showPrivacy(facts);
+        else printPrivacy(io, facts);
+        continue;
+      }
       if (!pick || pick === 'cancel') { io.say("Cancelled. I haven't saved or changed anything."); return 130; }
       context.addCapability = pick;
       context.existingGoal = 'add-capability';
@@ -4012,30 +4760,44 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       context.providerDetails = [];
       break;
     }
+    type ReadyChoice = 'migrate' | 'greenfield' | 'continue' | 'change' | 'changed' | 'privacy' | 'delivery' | 'cancel';
+    const readyShortcuts: InteractiveShortcut<ReadyChoice>[] = [
+      {
+        key: 'c',
+        label: 'Change language or framework',
+        run: async () => {
+          await correctContext(io, context);
+          return { kind: 'return', value: 'changed' };
+        },
+      },
+      privacyShortcut(io, facts),
+    ];
+    const readyContextOption = { label: 'Change detected context', value: 'change' as const, hint: 'Correct the detected language or framework' };
+    const readyPrivacyOption = { label: 'Privacy and data', value: 'privacy' as const, hint: 'See what stays local and what gets shared' };
     const pick = hasProviderChoice
-      ? await io.choose('Ready?', [
+      ? await io.choose<ReadyChoice>('Ready?', [
         {
           label: `Migrate from ${titleList(facts.providers.map((p) => PROVIDER_LABEL[p]))}`,
-          value: 'migrate' as const,
+          value: 'migrate',
           hint: `Tailored migration plan (${stepTitles(programSkills('integration', facts.providers))})`,
         },
         {
           label: 'Greenfield Straddle integration',
-          value: 'greenfield' as const,
+          value: 'greenfield',
           hint: `Skip migration (${stepTitles(programSkills('integration', []))})`,
         },
-        { label: 'Change detected context', value: 'change' as const },
-        { label: 'Privacy and data', value: 'privacy' as const },
+        readyContextOption,
+        readyPrivacyOption,
         ...(showDeliveryReview ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
-        { label: 'Cancel', value: 'cancel' as const },
-      ], 0)
-      : await io.choose('Ready?', [
-        { label: 'Continue', value: 'continue' as const },
-        { label: 'Change detected context', value: 'change' as const },
-        { label: 'Privacy and data', value: 'privacy' as const },
+        { label: 'Cancel', value: 'cancel' },
+      ], 0, undefined, undefined, undefined, readyShortcuts)
+      : await io.choose<ReadyChoice>('Ready?', [
+        { label: 'Continue', value: 'continue' },
+        readyContextOption,
+        readyPrivacyOption,
         ...(showDeliveryReview ? [{ label: 'Advanced: payment updates', value: 'delivery' as const }] : []),
-        { label: 'Cancel', value: 'cancel' as const },
-      ], 0, opts.fix && selectedProgram === 'audit' ? 'continue' : undefined);
+        { label: 'Cancel', value: 'cancel' },
+      ], 0, opts.fix && selectedProgram === 'audit' ? 'continue' : undefined, undefined, undefined, readyShortcuts);
     io.say();
     if (pick === 'continue') break;
     if (pick === 'migrate') {
@@ -4053,9 +4815,12 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       if (picked) selectedDelivery = { value: picked, source: 'developer' };
       continue;
     }
+    if (pick === 'changed') continue;
     if (pick === 'change') await correctContext(io, context);
-    else if (pick === 'privacy') printPrivacy(io, facts);
-    else {
+    else if (pick === 'privacy') {
+      if (opts.workspace) await opts.workspace.showPrivacy(facts);
+      else printPrivacy(io, facts);
+    } else {
       const selectedSkills = programFor(selectedProgram).skills;
       if (pick === null && io.pipedEof && journeyEnvironment(opts) === 'sandbox' && selectedSkills.length > 0 && skillRoute(selectedSkills[0]!).sendsStraddleRequests) {
         const eofConfig = straddleConfiguration(opts.env, repo);
@@ -4122,7 +4887,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   };
 
   if (programFor(selectedProgram).asksChoices && !context.choices) {
-    const answered = await askChoices(io, detectSdkForContext(context), opts, currentDelivery(), selectedDelivery);
+    const answered = await askChoices(io, detectSdkForContext(context), opts, currentDelivery(), selectedDelivery, context, facts);
     if (!answered) return cancel('you cancelled while choosing');
     receipt.context.choices = answered.choices;
     receipt.context.notificationSource = answered.notificationSource;
@@ -4132,7 +4897,16 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
   const bundle = await journeyBundle(opts, deferReceipt ? null : receipt);
   if (typeof bundle === 'number') return bundle;
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const stopped = await chooseHandoff(receipt, opts, bundle, inspect);
+  const stopped = await chooseHandoff(
+    receipt,
+    opts,
+    bundle,
+    inspect,
+    programFor(selectedProgram).asksChoices && receipt.context.choices
+      ? async () => { await reviseReceiptChoices(io, receipt, opts, bundle, [], facts, !deferReceipt); }
+      : undefined,
+    facts,
+  );
   if (stopped) {
     if (stopped.kind === 'blocked') return deferReceipt ? 1 : finish(receipt, 'blocked', stopped.reason);
     return cancel(stopped.reason);
