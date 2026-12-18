@@ -20,6 +20,7 @@ import { planChoice } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
+import { upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
 import { formatStopRecoveryLines } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -55,6 +56,9 @@ export class Workspace extends Prompter {
   private readinessDetails?: readonly string[];
   checked?: ClientState;
   sandbox?: SandboxSession;
+  readiness?: ReadinessSnapshot;
+  invalidateEnvWriteDecision = false;
+  keyReplaced = false;
   logAvailable = false;
 
   constructor(screen: Screen, section?: string, environment: WizardEnvironment = 'sandbox') {
@@ -303,8 +307,10 @@ export class Workspace extends Prompter {
     this.notice = undefined;
     this.checked = undefined;
     this.sandbox = undefined;
+    this.readiness = undefined;
+    this.invalidateEnvWriteDecision = false;
+    this.keyReplaced = false;
     this.logAvailable = false;
-    this.blocks = [];
   }
 
   setReadinessDetails(lines: readonly string[]) {
@@ -452,11 +458,43 @@ export class Workspace extends Prompter {
     }
   }
 
-  private async check(opts: JourneyOptions, answers: Answers) {
+  private async check(
+    opts: JourneyOptions,
+    answers: Answers,
+    setupOpts?: {
+      readonly skills: readonly SkillName[];
+      readonly sandbox?: SandboxSession;
+      readonly previousReadiness?: ReadinessSnapshot;
+      readonly expectedModel?: Choices['integrationType'];
+      readonly envWriteDecision?: Receipt['context']['envWriteDecision'];
+      readonly keyReplaced?: boolean;
+      readonly approvedActions?: readonly UpfrontSetupAction['id'][];
+      readonly skipSandboxChecks?: boolean;
+    },
+  ) {
     const client = answers.client === 'existing' ? null : answers.client;
     const label = client ? CLIENT_LABEL[client] : 'your agent';
     const worker = new Worker(new URL(`./workspace-check${extname(import.meta.url)}`, import.meta.url), {
-      workerData: { client, label, bundlePath: opts.bundlePath, yes: opts.yes }, env: opts.env,
+      workerData: {
+        client,
+        label,
+        bundlePath: opts.bundlePath,
+        yes: opts.yes,
+        ...(setupOpts ? {
+          repo: opts.repo,
+          environment: this.environment,
+          skills: setupOpts.skills,
+          sandbox: setupOpts.sandbox,
+          previousReadiness: setupOpts.previousReadiness,
+          expectedModel: setupOpts.expectedModel,
+          envWriteDecision: setupOpts.envWriteDecision,
+          keyReplaced: setupOpts.keyReplaced,
+          mode: answers.mode,
+          approvedActions: setupOpts.approvedActions,
+          skipSandboxChecks: setupOpts.skipSandboxChecks,
+        } : {}),
+      },
+      env: opts.env,
     });
     type Outcome = Extract<CheckMessage, { kind: 'ready' | 'failed' }> | null;
     let current = true;
@@ -610,6 +648,7 @@ export class Workspace extends Prompter {
     const env = sandboxEnv(opts.env);
     let connection: Connection | undefined;
     let changeConnection = true;
+    let keyReplaced = false;
     let integrationTypeEdited = false;
     const migrationPlanApproval = !fresh && migrationPath
       ? planApprovalStatus(scope.repo, scope.exclude, MIGRATION_PLAN)
@@ -641,6 +680,7 @@ export class Workspace extends Prompter {
         const choice = await this.connectSandbox(opts.repo, opts.env, { setup: !setupDone, plan: !planDone || pendingRevision });
         if (choice) {
           connection = choice;
+          if (choice.keyReplaced) keyReplaced = true;
           draft.setAccess(choice.session.access, choice.session.workspace);
           recordBaseline('integrationType');
           this.summary = draft.summary();
@@ -847,38 +887,159 @@ export class Workspace extends Prompter {
       if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
       if (mismatch || needKey) { changeConnection = true; continue; }
       if (mixedDelivery) { draft.jump('notificationPath'); continue; }
+      const setupSkills = programSkills('integration', context.providers ?? []);
+      const planSandbox: SandboxSession = connection.save
+        ? { kind: 'setup', ...(session.access ? { access: session.access } : {}) }
+        : session;
+      let skipSandboxChecks = false;
       for (; ;) {
-        const result = await this.check({ ...opts, env }, answers);
+        const setupPlan = upfrontSetupPlan({
+          repo: opts.repo,
+          env,
+          skills: setupSkills,
+          environment: this.environment,
+          bundlePath: opts.bundlePath,
+          resolvedBundle: opts.resolvedBundle,
+          client: client === 'existing' ? null : client,
+          mode,
+          sandbox: skipSandboxChecks ? { ...planSandbox } : planSandbox,
+          previousReadiness: saved?.context.readiness,
+          expectedModel: model,
+          envWriteDecision: saved?.context.envWriteDecision,
+          keyReplaced,
+        });
+        if (setupPlan.conflicts.length > 0) {
+          const conflictItems: Array<{ label: string; value: 'connection' | 'plan' | 'back' }> = [
+            { label: 'Change connection', value: 'connection' },
+            ...(setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+            { label: 'Back to draft', value: 'back' },
+          ];
+          const picked = await this.show(this.page({
+            kind: 'menu',
+            title: 'Sandbox conflict detected',
+            lines: [
+              ...setupPlan.conflicts.map((c) => clean(c.detail)),
+              'Zero network requests were sent and your draft is kept.',
+            ],
+            items: conflictItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
+          }));
+          const choice = picked.kind === 'choose' ? conflictItems[picked.index]?.value : 'back';
+          if (choice === 'connection') changeConnection = true;
+          if (choice === 'plan') {
+            connection = { session: { kind: 'plan' } };
+          }
+          break;
+        }
+        let approvedActions: UpfrontSetupAction['id'][] = [];
+        if (setupPlan.needsConsent && !opts.yes && !skipSandboxChecks) {
+          const hasDownload = setupPlan.actions.some((a) => a.id === 'download-skills');
+          const hasSandbox = setupPlan.actions.some((a) => a.id !== 'download-skills');
+          const promptTitle = hasDownload && hasSandbox
+            ? 'Run setup checks?'
+            : hasDownload
+              ? 'Download the Straddle skills?'
+              : 'Check Sandbox access before starting?';
+          const approveLabel = hasDownload && hasSandbox
+            ? 'Download skills and run Sandbox checks'
+            : hasDownload
+              ? 'Download'
+              : 'Run Sandbox checks';
+          const choiceItems: Array<{ label: string; value: 'approve' | 'plan' | 'skip' | 'back' }> = [
+            { label: approveLabel, value: 'approve' },
+            ...(!hasDownload && hasSandbox && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+            ...(!hasDownload && hasSandbox ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
+            { label: 'Back to draft', value: 'back' },
+          ];
+          const consent = await this.show(this.page({
+            kind: 'menu',
+            title: promptTitle,
+            statusLines: formatRunStatus({
+              completed: ['Local tools and cache checked'],
+              current: promptTitle.replace(/\?$/, ''),
+              waitingForUser: true,
+              waitingDetail: hasDownload
+                ? 'choose whether to download and verify the Straddle skills or cancel.'
+                : 'choose whether to run read-only Sandbox checks or continue without checking.',
+            }),
+            lines: [
+              ...setupPlan.offlineSummary.map(clean),
+              'Will run:',
+              ...setupPlan.actionSummary.map((line) => `  • ${clean(line)}`),
+              'Declining sends zero network requests and keeps your draft.',
+              setupPlan.separateApprovalsNote,
+            ],
+            items: choiceItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
+          }));
+          const picked = consent.kind === 'choose' ? choiceItems[consent.index]?.value : 'back';
+          if (picked === 'back' || !picked) break;
+          if (picked === 'plan') {
+            connection = { session: { kind: 'plan' } };
+            skipSandboxChecks = true;
+            continue;
+          }
+          if (picked === 'skip') {
+            skipSandboxChecks = true;
+          } else {
+            approvedActions = setupPlan.actions.map((a) => a.id);
+          }
+        } else if (setupPlan.needsConsent && opts.yes && !skipSandboxChecks) {
+          approvedActions = setupPlan.actions.map((a) => a.id);
+        }
+        const result = await this.check({ ...opts, env }, answers, {
+          skills: setupSkills,
+          sandbox: skipSandboxChecks && connection.session.kind === 'plan' ? connection.session : planSandbox,
+          previousReadiness: saved?.context.readiness,
+          expectedModel: model,
+          envWriteDecision: saved?.context.envWriteDecision,
+          keyReplaced,
+          approvedActions,
+          skipSandboxChecks,
+        });
         if (!result) break;
-        const completed = result.kind === 'ready' ? result.completed ?? [] : [];
+        const completed = result.completed ?? [];
         const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
         const failure = result.kind === 'failed' ? clean(result.reason) : missing
           ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
           : mode === 'auto' && client !== 'existing' && result.state?.loggedIn === false
             ? `Sign in with ${LOGIN_COMMAND[client]} in another terminal, then retry.` : null;
         if (failure || result.kind === 'failed') {
+          const isSandboxFailure = result.kind === 'failed' && Boolean(result.readiness);
+          const isConflictFailure = result.kind === 'failed' && Boolean(result.conflict);
+          const recoverItems: Array<{ label: string; value: 'retry' | 'back' | 'client' | 'existing' | 'connection' | 'plan' | 'skip' }> = [
+            { label: 'Retry', value: 'retry' },
+            ...(isSandboxFailure ? [{ label: 'Change connection', value: 'connection' as const }] : []),
+            ...(isSandboxFailure && !isConflictFailure && setupPlan.bundle ? [{ label: 'Continue without Sandbox check', value: 'skip' as const }] : []),
+            ...(isSandboxFailure && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+            { label: 'Back to draft', value: 'back' },
+            ...(!isSandboxFailure ? [{ label: 'Change coding agent', value: 'client' as const }] : []),
+            ...(!isSandboxFailure && mode === 'auto' ? [{ label: 'Use existing session', value: 'existing' as const }] : []),
+          ];
           const recover = await this.show(this.page({
-            kind: 'menu', title: 'Readiness check failed', lines: [failure!],
+            kind: 'menu',
+            title: isConflictFailure ? 'Sandbox verification stopped' : 'Readiness check failed',
+            lines: [failure!],
             statusLines: formatRunStatus({
               completed,
-              current: 'Readiness check failed',
+              current: isConflictFailure ? 'Sandbox verification stopped' : 'Readiness check failed',
               waitingForUser: true,
               waitingDetail: 'choose how to retry or go back to the draft.',
             }),
-            items: [
-              { label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' },
-              ...(mode === 'auto' ? [{ label: 'Use existing session' }] : []),
-            ],
+            items: recoverItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
           }));
-          if (recover.kind === 'choose' && recover.index === 0) continue;
-          if (recover.kind === 'choose' && recover.index === 2) draft.jump('client');
+          const choice = recover.kind === 'choose' ? recoverItems[recover.index]?.value : 'back';
+          if (choice === 'retry') continue;
+          if (choice === 'connection') { changeConnection = true; break; }
+          if (choice === 'plan') { connection = { session: { kind: 'plan' } }; skipSandboxChecks = true; continue; }
+          if (choice === 'skip') { skipSandboxChecks = true; continue; }
+          if (choice === 'client') draft.jump('client');
           // A CLI that isn't installed can't hold the existing session, so the handoff names no agent.
-          if (recover.kind === 'choose' && recover.index === 3) {
+          if (choice === 'existing') {
             if (missing) draft.chooseAgent('existing');
             else draft.choose('mode', 0);
           }
           break;
         }
+        const readiness = result.readiness;
         const configDetails = [
           `Skill bundle: ${bundleLabel(result.bundle)}`,
           `Agent: ${mode === 'manual' ? `${label} (existing session)` : `${label} ${clean(result.state?.version ?? 'installed')}`}`,
@@ -886,8 +1047,14 @@ export class Workspace extends Prompter {
             `Straddle plugin: ${result.state.plugin.state}${result.state.plugin.version ? ` (${clean(result.state.plugin.version)})` : ''}`,
             `API MCP: ${clean(result.state.apiMcp)}`,
           ] : []),
+          ...(readiness ? [
+            `CLI reachability: ${readiness.cliReachability}`,
+            `CLI auth: ${readiness.cliAuth}`,
+            `Managed API MCP: ${readiness.apiMcp}`,
+          ] : []),
           ...result.lines.map(clean),
         ];
+        const activeSession = connection.session;
         const proceed = await this.chooseMenu(this.page({
           kind: 'menu',
           title: `Continue with ${label}?`,
@@ -903,7 +1070,7 @@ export class Workspace extends Prompter {
           lines: [
             `First: ${first}.`,
             `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
-            `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(session)})`}`,
+            `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(activeSession)})`}`,
             ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
             ...(impact.changed.length > 0 ? ['Revised scope:', ...formatRevisionLines(impact)] : []),
             saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',
@@ -920,12 +1087,29 @@ export class Workspace extends Prompter {
           await this.show(this.page({ kind: 'info', title: 'Couldn’t save the CLI key', lines: ['Check permissions on your Straddle CLI config. Retry from the draft or press S to change the connection.'] }));
           break;
         }
-        this.sandbox = session;
-        this.notice = connectionLabel(session);
+        const savedNewKey = Boolean(connection.save);
+        this.sandbox = activeSession;
+        this.notice = connectionLabel(activeSession);
         this.checked = result.state;
+        this.keyReplaced = keyReplaced || savedNewKey;
+        this.invalidateEnvWriteDecision = Boolean(result.invalidateEnvWriteDecision || savedNewKey);
+        this.readiness = savedNewKey ? undefined : readiness;
         const persisted = persistDelivery(developerDelivery);
         const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
-        return { client, mode, choices: finalChoices, notificationSource: persisted.notificationSource, sdkSource: draft.sdkSource, deliveryEdited, choicesEdited, bundle: result.bundle, env };
+        return {
+          client,
+          mode,
+          choices: finalChoices,
+          notificationSource: persisted.notificationSource,
+          sdkSource: draft.sdkSource,
+          deliveryEdited,
+          choicesEdited,
+          bundle: result.bundle,
+          env,
+          readiness: this.readiness,
+          invalidateEnvWriteDecision: this.invalidateEnvWriteDecision,
+          keyReplaced: this.keyReplaced,
+        };
       }
     }
   }

@@ -6,14 +6,14 @@ import {
 } from './dashboard.ts';
 import { formatRunStatus } from './progress.ts';
 import {
-  cliStore, sandboxConflict, validSandboxKey, verifySandbox, workspaceAccess, workspaceTypeLabel,
+  cliStore, detectSandboxConflicts, sandboxConflict, validSandboxKey, verifySandbox, workspaceAccess, workspaceTypeLabel,
   type SandboxSession,
 } from './sandbox.ts';
 import type { Action, View } from './workspace-screen.ts';
 
 type Show = (page: View) => Promise<Action>;
 type OpenUrl = (url: string) => boolean | void;
-export type Connection = { session: SandboxSession; save?: () => boolean };
+export type Connection = { session: SandboxSession; save?: () => boolean; keyReplaced?: boolean };
 export type PendingSteps = { setup: boolean; plan: boolean };
 export interface ConnectSandboxOptions {
   release?: () => void;
@@ -165,7 +165,7 @@ async function verify(
     if (use.index === 0) return pending.setup ? { session: { kind: 'setup', access } } : defer;
     if (use.index === 1 && store.save) {
       const save = store.save;
-      return { session: { kind: 'connected', access }, save: () => save(key) };
+      return { session: { kind: 'connected', access }, save: () => save(key), keyReplaced: true };
     }
     return null;
   }
@@ -178,10 +178,19 @@ export async function connectSandbox(
   pending: PendingSteps,
   opts?: ConnectSandboxOptions,
 ): Promise<Connection | null> {
-  const conflict = sandboxConflict(env);
+  const store = cliStore(repo, env);
+  const conflicts = detectSandboxConflicts(env, {
+    environment: 'sandbox',
+    savedLogin: store.present,
+    rejectAmbiguousShellKey: false,
+    workspace: store.workspace,
+  });
+  const hostOrEnvConflict = Boolean(sandboxConflict(env))
+    || conflicts.some((c) => c.kind === 'host-conflict' || c.kind === 'env-conflict');
+  const shellCliConflict = conflicts.find((c) => c.kind === 'shell-cli-conflict');
+  const conflict = hostOrEnvConflict || Boolean(shellCliConflict);
   const shell = env.STRADDLE_API_KEY;
   const useShell = shell && validSandboxKey(shell);
-  const store = cliStore(repo, env);
   const saved = !conflict && !shell?.trim() && store.present;
   const savedHint = store.workspace
     ? `${store.workspace.business_name} · ${workspaceTypeLabel(store.workspace.workspace_type)}`
@@ -226,8 +235,9 @@ export async function connectSandbox(
         kind: 'menu', title: pending.setup ? 'Set up Sandbox first' : 'Connect to Sandbox', items,
         keyIndex: conflict ? undefined : items.findIndex(item => item.value === 'enter'),
         lines: [
-          ...(conflict ? ['Your shell targets another host or environment. Unset STRADDLE_BASE_URL, set STRADDLE_ENVIRONMENT=sandbox and restart Wizard.']
-            : shell && !useShell ? [`Live or malformed key ignored. Use a Sandbox key from ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}`] : []),
+          ...(hostOrEnvConflict ? ['Your shell targets another host or environment. Unset STRADDLE_BASE_URL, set STRADDLE_ENVIRONMENT=sandbox and restart Wizard.']
+            : shellCliConflict ? [shellCliConflict.detail]
+              : shell && !useShell ? [`Live or malformed key ignored. Use a Sandbox key from ${DASHBOARD_API_KEYS_URL}. ${dashboardSelectionNote('sandbox')}`] : []),
           pending.setup ? 'Setup checks your project, CLI and key before Plan.'
             : 'Sign in with Straddle, use a saved CLI login, or enter a Sandbox key before sending requests.',
         ],
@@ -243,7 +253,7 @@ export async function connectSandbox(
         const result = store.login({ release: opts?.release });
         if (result.kind === 'authenticated') {
           const workspace = result.workspace;
-          return { session: { kind: 'saved', ...(workspace ? { workspace, access: workspaceAccess(workspace) } : {}) } };
+          return { session: { kind: 'saved', ...(workspace ? { workspace, access: workspaceAccess(workspace) } : {}) }, keyReplaced: true };
         }
         if (result.kind === 'cancelled') continue;
         if (result.kind === 'unsupported') {
