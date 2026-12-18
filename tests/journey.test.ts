@@ -1261,6 +1261,19 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     assert.equal(request.mock.callCount(), 1);
   });
 
+  test('an offline Sandbox conflict still offers Plan without credentials and hands off no other steps', async () => {
+    const repo = nextRepo();
+    const result = await runWizard(['--plain', '--client', 'claude', '--mode', 'manual'], {
+      cwd: repo, tty: true, input: [...CHOICES, '1', '2'],
+      env: { STRADDLE_BASE_URL: 'https://production.straddle.com', STRADDLE_ENVIRONMENT: 'sandbox' },
+    });
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /Plan without credentials/);
+    assert.match(result.stdout, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+    assert.equal(readReceipt(repo).context.readiness?.credentials, 'none');
+    assert.equal(readReceipt(repo).context.readiness?.cliAuth, 'not-run');
+  });
+
   test('plain integration can defer Setup, and add stops after an approved Plan without credentials', { timeout: 30000 }, async t => {
     t.after(await acquireRunner(t.signal));
     if (t.signal.aborted) return;

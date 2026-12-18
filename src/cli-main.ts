@@ -650,7 +650,7 @@ async function status(environment: WizardEnvironment): Promise<number> {
   ]);
   const config = straddleConfiguration(values.env ? { ...env, STRADDLE_ENVIRONMENT: environment } : env, repo, environment);
   const cli = bundledCli();
-  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env) : null;
+  const handoff = mergedReceipt ? savedHandoff(mergedReceipt, config, env, environment) : null;
   const run = mergedReceipt
     ? { program: mergedReceipt.program, state: mergedReceipt.state, reason: mergedReceipt.stateReason, updatedAt: mergedReceipt.updatedAt, client: mergedReceipt.client, mode: mergedReceipt.mode, ...savedStatus(mergedReceipt, env), paste: handoff?.prompt ?? null }
     : loaded.kind === 'invalid' ? { error: `unreadable receipt: ${loaded.reason}` } : null;

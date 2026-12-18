@@ -1476,6 +1476,7 @@ test('workspace-check worker emits completed milestones across confirm, checking
   const checking = messages.find((m): m is Extract<CheckMessage, { kind: 'checking' }> => m.kind === 'checking');
   const ready = messages.find((m): m is Extract<CheckMessage, { kind: 'ready' }> => m.kind === 'ready');
   assert.deepEqual(confirm?.completed, ['Local cache checked']);
+  assert.ok(confirm?.lines.some(line => line.includes(new URL(server.url).origin)));
   assert.deepEqual(checking?.completed, ['Bundle verified']);
   assert.deepEqual(ready?.completed, ['Bundle verified', 'Claude Code checked']);
 
@@ -2110,7 +2111,7 @@ test('retryStep preserves workspace Plan without credentials without upgrading t
   assert.doesNotMatch(handoffPrompt, /straddle-integrate|straddle-setup/);
 });
 
-test('Workspace.configure presents one upfront Sandbox check choice explaining what will run, sends zero requests when declined, and keeps Plan without credentials available', async (t) => {
+test('Workspace leaves unscoped logins to Setup and preserves verified access when replacing a key', async (t) => {
   const cli = bundledCli();
   assert.equal(cli.kind, 'bundled');
   const home = tempDir('ws-upfront-saved');
@@ -2127,59 +2128,40 @@ test('Workspace.configure presents one upfront Sandbox check choice explaining w
   const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
   receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
 
-  // Branch 1: choosing Continue without checking sends zero Sandbox requests and records cliAuth=not-run (never passed).
-  let upfrontBody = '';
-  const skipRun = scriptedWorkspace(t, [
+  const unscoped = scriptedWorkspace(t, [
     useSavedLogin,
     (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
-    (page) => {
-      assert.equal(page.title, 'Check Sandbox access before starting?');
-      upfrontBody = page.lines.join('\n');
-      assert.match(upfrontBody, /https:\/\/sandbox\.straddle\.com/);
-      assert.match(upfrontBody, /Declining sends zero network requests/);
-      assert.match(upfrontBody, /Separate approvals still apply/);
-      const skipIdx = page.items.findIndex((item) => item.label === 'Continue without checking');
-      assert.ok(skipIdx >= 0);
-      assert.ok(page.items.some((item) => item.label === 'Plan without credentials'));
-      return { kind: 'choose', index: skipIdx };
-    },
     (page) => { assert.equal(page.title, 'Continue with Claude Code?'); return { kind: 'choose', index: 0 }; },
   ]);
-  skipRun.project(repo);
-  const skipped = await skipRun.configure(receipt.context, {
-    repo, env, io: skipRun, exclude: [], offerLog: false,
+  unscoped.project(repo);
+  const current = await unscoped.configure(receipt.context, {
+    repo, env, io: unscoped, exclude: [], offerLog: false,
     client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
   }, {}, receipt);
-  assert.ok(skipped);
-  assert.equal(skipped.readiness?.cliReachability, 'not-run');
-  assert.equal(skipped.readiness?.cliAuth, 'not-run');
-  assert.notEqual(skipped.readiness?.apiMcp, 'managed-stdio-verified');
+  assert.equal(current?.readiness?.accountScope, 'unknown');
+  assert.equal(current?.readiness?.cliAuth, 'not-run');
 
-  // Branch 2: choosing Plan without credentials switches to Plan only with zero network requests.
-  const planRun = scriptedWorkspace(t, [
-    useSavedLogin,
-    (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
-    (page) => {
-      assert.equal(page.title, 'Check Sandbox access before starting?');
-      const planIdx = page.items.findIndex((item) => item.label === 'Plan without credentials');
-      assert.ok(planIdx >= 0);
-      return { kind: 'choose', index: planIdx };
-    },
-    (page) => {
-      assert.equal(page.title, 'Continue with Claude Code?');
-      assert.match(page.lines.join('\n'), /Plan only/);
-      return { kind: 'choose', index: 0 };
-    },
+  const read = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
+  receipt.context.choices.integrationType = 'SaaS';
+  const replacement = scriptedWorkspace(t, [
+    () => ({ kind: 'input', value: 'sk_test_replacement_fixture' }),
+    page => { assert.equal(page.title, 'Check Sandbox access?'); return { kind: 'choose', index: 0 }; },
+    page => { assert.equal(page.title, 'Sandbox verified · Embed'); return { kind: 'choose', index: 1 }; },
+    page => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
+    (page) => { assert.equal(page.title, 'Continue with Claude Code?'); return { kind: 'choose', index: 0 }; },
   ]);
-  planRun.project(repo);
-  const planned = await planRun.configure(receipt.context, {
-    repo, env, io: planRun, exclude: [], offerLog: false,
+  replacement.project(repo);
+  const saved = await replacement.configure(receipt.context, {
+    repo, env, io: replacement, exclude: [], offerLog: false,
     client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
   }, {}, receipt);
-  assert.ok(planned);
-  assert.equal(planRun.sandbox?.kind, 'plan');
-  assert.equal(planned.readiness?.credentials, 'none');
-  assert.equal(planned.readiness?.cliAuth, 'not-run');
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(saved?.readiness?.credentials, 'saved-cli-sandbox');
+  assert.equal(saved?.readiness?.access, 'embed');
+  assert.equal(saved?.readiness?.cliAuth, 'not-run');
+  assert.equal(saved?.keyReplaced, false);
+  assert.equal(saved?.invalidateEnvWriteDecision, true);
+  assert.doesNotMatch(JSON.stringify(saved?.readiness), /sk_test_/);
 });
 
 test('connectSandbox catches shell-cli conflicts offline without sending network requests while keeping Plan available', async (t) => {

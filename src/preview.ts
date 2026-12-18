@@ -14,13 +14,13 @@ import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
-import { diagnoseSavedStop, isGuidedUpgrade, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
-import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, stepRecord } from './progress.ts';
+import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
-import { upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
+import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
 import { formatStopRecoveryLines } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -469,6 +469,7 @@ export class Workspace extends Prompter {
       readonly envWriteDecision?: Receipt['context']['envWriteDecision'];
       readonly keyReplaced?: boolean;
       readonly approvedActions?: readonly UpfrontSetupAction['id'][];
+      readonly approvedConfigMtime?: string | null;
       readonly skipSandboxChecks?: boolean;
     },
   ) {
@@ -479,6 +480,7 @@ export class Workspace extends Prompter {
         client,
         label,
         bundlePath: opts.bundlePath,
+        resolvedBundle: opts.resolvedBundle,
         yes: opts.yes,
         ...(setupOpts ? {
           repo: opts.repo,
@@ -491,6 +493,7 @@ export class Workspace extends Prompter {
           keyReplaced: setupOpts.keyReplaced,
           mode: answers.mode,
           approvedActions: setupOpts.approvedActions,
+          approvedConfigMtime: setupOpts.approvedConfigMtime,
           skipSandboxChecks: setupOpts.skipSandboxChecks,
         } : {}),
       },
@@ -887,25 +890,32 @@ export class Workspace extends Prompter {
       if (action.kind !== 'choose' || action.index === 1) { draft.jump(action.kind === 'back' ? 'mode' : 'products'); continue; }
       if (mismatch || needKey) { changeConnection = true; continue; }
       if (mixedDelivery) { draft.jump('notificationPath'); continue; }
-      const setupSkills = programSkills('integration', context.providers ?? []);
-      const planSandbox: SandboxSession = connection.save
-        ? { kind: 'setup', ...(session.access ? { access: session.access } : {}) }
-        : session;
+      const skills = programSkills('integration', context.providers ?? []);
+      const pending = fresh ? skills : pendingSkillsFor(
+        saved ? savedProgressItems(saved)
+          : progress(scope.repo, scope.exclude, skills.map(skill => ({ skill, total: 0 })), [], false, 'integration'),
+        planRevision ?? undefined,
+      );
+      let previousReadiness = saved?.context.readiness;
+      let invalidateEnvWriteDecision = keyReplaced;
       let skipSandboxChecks = false;
       for (; ;) {
+        const planSandbox: SandboxSession = connection.save
+          ? { kind: 'setup', access: connection.session.access }
+          : connection.session;
         const setupPlan = upfrontSetupPlan({
           repo: opts.repo,
           env,
-          skills: setupSkills,
+          skills: pending,
           environment: this.environment,
           bundlePath: opts.bundlePath,
           resolvedBundle: opts.resolvedBundle,
           client: client === 'existing' ? null : client,
           mode,
-          sandbox: skipSandboxChecks ? { ...planSandbox } : planSandbox,
-          previousReadiness: saved?.context.readiness,
+          sandbox: planSandbox,
+          previousReadiness,
           expectedModel: model,
-          envWriteDecision: saved?.context.envWriteDecision,
+          envWriteDecision: invalidateEnvWriteDecision ? undefined : saved?.context.envWriteDecision,
           keyReplaced,
         });
         if (setupPlan.conflicts.length > 0) {
@@ -927,6 +937,7 @@ export class Workspace extends Prompter {
           if (choice === 'connection') changeConnection = true;
           if (choice === 'plan') {
             connection = { session: { kind: 'plan' } };
+            continue;
           }
           break;
         }
@@ -986,16 +997,22 @@ export class Workspace extends Prompter {
           approvedActions = setupPlan.actions.map((a) => a.id);
         }
         const result = await this.check({ ...opts, env }, answers, {
-          skills: setupSkills,
-          sandbox: skipSandboxChecks && connection.session.kind === 'plan' ? connection.session : planSandbox,
-          previousReadiness: saved?.context.readiness,
+          skills: pending,
+          sandbox: planSandbox,
+          previousReadiness,
           expectedModel: model,
-          envWriteDecision: saved?.context.envWriteDecision,
+          envWriteDecision: invalidateEnvWriteDecision ? undefined : saved?.context.envWriteDecision,
           keyReplaced,
           approvedActions,
+          approvedConfigMtime: setupPlan.configMtime,
           skipSandboxChecks,
         });
         if (!result) break;
+        if (result.readiness) {
+          previousReadiness = result.readiness;
+          invalidateEnvWriteDecision ||= Boolean(result.invalidateEnvWriteDecision);
+          keyReplaced = false;
+        }
         const completed = result.completed ?? [];
         const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
         const failure = result.kind === 'failed' ? clean(result.reason) : missing
@@ -1011,8 +1028,8 @@ export class Workspace extends Prompter {
             ...(isSandboxFailure && !isConflictFailure && setupPlan.bundle ? [{ label: 'Continue without Sandbox check', value: 'skip' as const }] : []),
             ...(isSandboxFailure && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
             { label: 'Back to draft', value: 'back' },
-            ...(!isSandboxFailure ? [{ label: 'Change coding agent', value: 'client' as const }] : []),
-            ...(!isSandboxFailure && mode === 'auto' ? [{ label: 'Use existing session', value: 'existing' as const }] : []),
+            ...(result.kind === 'ready' ? [{ label: 'Change coding agent', value: 'client' as const }] : []),
+            ...(result.kind === 'ready' && mode === 'auto' ? [{ label: 'Use existing session', value: 'existing' as const }] : []),
           ];
           const recover = await this.show(this.page({
             kind: 'menu',
@@ -1068,7 +1085,7 @@ export class Workspace extends Prompter {
           }),
           privacy: true,
           lines: [
-            `First: ${first}.`,
+            `First: ${activeSession.kind === 'plan' ? 'straddle-plan' : first}.`,
             `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
             `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(activeSession)})`}`,
             ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
@@ -1091,9 +1108,18 @@ export class Workspace extends Prompter {
         this.sandbox = activeSession;
         this.notice = connectionLabel(activeSession);
         this.checked = result.state;
-        this.keyReplaced = keyReplaced || savedNewKey;
-        this.invalidateEnvWriteDecision = Boolean(result.invalidateEnvWriteDecision || savedNewKey);
-        this.readiness = savedNewKey ? undefined : readiness;
+        this.keyReplaced = keyReplaced;
+        this.invalidateEnvWriteDecision = invalidateEnvWriteDecision || savedNewKey;
+        if (savedNewKey) {
+          const { credentials, access, accountScope, configMtime } = readinessSource(opts.repo, env, this.environment, activeSession);
+          this.readiness = reconcileReadiness(undefined, {
+            session: mode === 'manual' ? 'existing-session' : 'wizard-managed',
+            client: client === 'existing' ? null : client,
+            environment: this.environment, credentials, access, accountScope, configMtime,
+          }).snapshot;
+        } else {
+          this.readiness = readiness;
+        }
         const persisted = persistDelivery(developerDelivery);
         const finalChoices: Choices = { ...choices, notificationPath: persisted.notificationPath };
         return {
@@ -1109,6 +1135,7 @@ export class Workspace extends Prompter {
           readiness: this.readiness,
           invalidateEnvWriteDecision: this.invalidateEnvWriteDecision,
           keyReplaced: this.keyReplaced,
+          skipSandboxChecks,
         };
       }
     }

@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync } from 'node:fs';
 import { bundleLabel, isOffline, loadCachedRelease, loadLocalBundle, type Bundle, type BundleCheck } from './bundle.ts';
 import { CLIENT_NAMES, managedMcpServer, supportsClientManagedMcp, type ClientName, type ManagedMcpServer } from './clients.ts';
+import type { EnvFile } from './discovery.ts';
+import { safeSubprocessEnv } from './exec-path.ts';
 import { field } from './json.ts';
 import { skillRoute, type SkillName } from './programs.ts';
 import type { Choices, Mode } from './receipt.ts';
@@ -10,7 +12,7 @@ import {
   cliStore,
   detectSandboxConflicts,
   environmentEnv,
-  probeCliCapabilities,
+  sandboxEnv,
   supportsManagedMcp,
   verifyCliSandbox,
   verifyManagedMcpRead,
@@ -94,6 +96,7 @@ const ALLOWED_SNAPSHOT_KEYS = new Set([
   'checkedAt',
   'client',
   'configMtime',
+  'appEnvFile',
 ]);
 
 export interface ReadinessSnapshot {
@@ -110,6 +113,7 @@ export interface ReadinessSnapshot {
   readonly checkedAt?: string;
   readonly client?: ClientName | null;
   readonly configMtime?: string | null;
+  readonly appEnvFile?: EnvFile;
 }
 
 export interface AccountScopeInput {
@@ -294,6 +298,8 @@ export function validReadinessSnapshot(value: unknown): value is ReadinessSnapsh
   if (!(READINESS_API_MCP_STATUSES as readonly unknown[]).includes(apiMcp)) return false;
   const appEnv = field(value, 'appEnv');
   if (!(READINESS_APP_ENV_STATUSES as readonly unknown[]).includes(appEnv)) return false;
+  const appEnvFile = field(value, 'appEnvFile');
+  if (appEnvFile !== undefined && appEnvFile !== '.env' && appEnvFile !== '.env.local') return false;
 
   if (session === 'existing-session' && (apiMcp === 'managed-stdio-verified' || apiMcp === 'managed-stdio-configured')) {
     return false;
@@ -371,7 +377,7 @@ export function reconcileReadiness(
     }
     if (previous.session !== 'wizard-managed') invalidatedReasons.push('previous-session-not-managed');
     if (current.credentials === 'none') invalidatedReasons.push('no-credentials');
-    if (isSavedCli && previous.configMtime && current.configMtime && previous.configMtime !== current.configMtime) {
+    if (isSavedCli && (!previous.configMtime || !current.configMtime || previous.configMtime !== current.configMtime)) {
       invalidatedReasons.push('config-changed');
     }
   }
@@ -386,6 +392,7 @@ export function reconcileReadiness(
       || r === 'credentials-changed'
       || r === 'access-changed'
       || r === 'account-scope-changed'
+      || (r === 'account-scope-unknown' && previous.accountScope !== accountScope)
       || r === 'config-changed'
       || r === 'no-credentials',
     )),
@@ -394,7 +401,7 @@ export function reconcileReadiness(
   let cliReachability: ReadinessCheckStatus = 'not-run';
   let cliAuth: ReadinessCheckStatus = 'not-run';
   let apiMcp: ReadinessApiMcpStatus = defaultApiMcpStatus(current);
-  let appEnv: ReadinessAppEnvStatus = invalidateEnvWriteDecision ? 'not-needed' : appEnvFromDecision(current.envWriteDecision);
+  const appEnv = invalidateEnvWriteDecision ? 'not-needed' : appEnvFromDecision(current.envWriteDecision);
   let checkedAt: string | undefined;
 
   if (previous && !invalidated && current.session === 'wizard-managed') {
@@ -413,9 +420,6 @@ export function reconcileReadiness(
         apiMcp = previous.apiMcp;
       }
     }
-    if (current.envWriteDecision === undefined && previous.appEnv !== 'not-needed') {
-      appEnv = previous.appEnv;
-    }
   }
 
   const snapshot: ReadinessSnapshot = {
@@ -432,9 +436,10 @@ export function reconcileReadiness(
     ...(checkedAt ? { checkedAt } : {}),
     ...(current.client !== undefined ? { client: current.client } : {}),
     ...(current.configMtime !== undefined ? { configMtime: current.configMtime } : {}),
+    ...(appEnv !== 'not-needed' && previous?.appEnvFile ? { appEnvFile: previous.appEnvFile } : {}),
   };
 
-  const canCheckCli = current.session === 'wizard-managed' && current.credentials === 'saved-cli-sandbox' && !current.hasConflict;
+  const canCheckCli = current.session === 'wizard-managed' && current.credentials === 'saved-cli-sandbox' && accountScope !== 'unknown' && !current.hasConflict;
   return {
     snapshot,
     invalidated,
@@ -442,20 +447,43 @@ export function reconcileReadiness(
     invalidateEnvWriteDecision,
     needsCliReachability: canCheckCli && snapshot.cliReachability !== 'passed',
     needsCliAuth: canCheckCli && snapshot.cliAuth !== 'passed',
-    needsApiMcp: current.session === 'wizard-managed' && Boolean(current.managedMcpAvailable) && snapshot.apiMcp !== 'managed-stdio-verified' && !current.hasConflict,
+    needsApiMcp: canCheckCli && Boolean(current.managedMcpAvailable) && snapshot.apiMcp !== 'managed-stdio-verified',
   };
 }
 
-function offlineManagedMcpServer(
-  cli: StraddleCli,
-  store: CliStore | undefined,
+export function cliSupportsManagedMcp(
+  cli: { path: string; version: string },
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (supportsManagedMcp(cli.version)) return true;
+  const help = spawnSync(cli.path, ['mcp', 'stdio', '--help'], {
+    env: safeSubprocessEnv(sandboxEnv(env)),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 4000,
+    maxBuffer: 16_384,
+    windowsHide: true,
+  });
+  if (help.status !== 0) return false;
+  const out = `${help.stdout ?? ''}\n${help.stderr ?? ''}`;
+  return !/unknown (?:command|flag)/i.test(out) && /\bmcp stdio\b/i.test(out);
+}
+
+export function offlineManagedMcpServer(
+  repo: string,
   env: NodeJS.ProcessEnv,
   environment: ReadinessEnvironment,
+  sandbox?: SandboxSession,
+  cli: StraddleCli = bundledCli(),
+  store?: CliStore,
   capabilities?: CliCapabilities,
 ): { server?: ManagedMcpServer; unsupportedReason?: string } {
+  if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return {};
+  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return {};
   if (cli.kind !== 'bundled') return { unsupportedReason: cli.reason };
-  const supported = capabilities ? capabilities.mcpStdio : (supportsManagedMcp(cli.version) || probeCliCapabilities(cli.path, env, cli.version).mcpStdio);
+  const supported = capabilities?.mcpStdio ?? cliSupportsManagedMcp(cli, env);
   if (!supported) return { unsupportedReason: UPGRADE_CLI_HINT };
+  store ??= cliStore(repo, env, process.platform, environment);
   if (!store?.configPath || !store.present || !store.environmentsConfigured?.includes(environment)) return {};
   const server = managedMcpServer(cli.path, store.configPath, environment);
   // EOF validates the target slot offline without sending any network request.
@@ -466,6 +494,34 @@ function offlineManagedMcpServer(
     windowsHide: true,
   });
   return check.status === 0 ? { server } : {};
+}
+
+export function readinessSource(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  environment: ReadinessEnvironment,
+  sandbox?: SandboxSession,
+  platform = process.platform,
+  store?: CliStore,
+) {
+  const unselected = sandbox?.kind === 'plan' || sandbox?.kind === 'setup';
+  if (!unselected) store ??= cliStore(repo, env, platform, environment);
+  const shell = Boolean(env.STRADDLE_API_KEY?.trim());
+  const saved = !unselected && store?.present && (!shell || sandbox?.kind === 'saved' || sandbox?.kind === 'connected');
+  const credentials: ReadinessCredentials = saved
+    ? environment === 'production' ? 'saved-cli-production' : 'saved-cli-sandbox'
+    : shell && !unselected ? 'env-var' : 'none';
+  const workspace = saved && sandbox?.kind !== 'connected' ? store?.workspace : undefined;
+  const access = normalizeAccess(sandbox?.kind === 'saved' ? undefined : sandbox?.access, workspace);
+  const accountScope = resolveAccountScope({ access, workspace });
+  const configMtime = saved ? readConfigMtime(store?.configPath) : null;
+  return { store, credentials, workspace, access, accountScope, configMtime };
+}
+
+export function skillsDownloadTarget(env: NodeJS.ProcessEnv): string {
+  const mirror = env.STRADDLE_WIZARD_RELEASES;
+  if (!mirror) return 'GitHub releases (straddle-build/skills)';
+  return URL.canParse(mirror) ? `release mirror: ${new URL(mirror).origin}` : 'configured release mirror';
 }
 
 export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan {
@@ -504,28 +560,9 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
 
   const cli = input.cli ?? bundledCli();
   const hasShellKey = Boolean(input.env.STRADDLE_API_KEY?.trim());
-  const store = input.cliStoreResult ?? (cli.kind === 'bundled' && input.sandbox?.kind !== 'plan'
-    ? cliStore(input.repo, input.env, platform, environment)
-    : undefined);
-
-  let credentials: ReadinessCredentials = 'none';
-  if (input.sandbox?.kind === 'plan') {
-    credentials = 'none';
-  } else if (input.sandbox?.kind === 'saved' || input.sandbox?.kind === 'connected') {
-    if (store?.present) credentials = environment === 'production' ? 'saved-cli-production' : 'saved-cli-sandbox';
-    else if (hasShellKey) credentials = 'env-var';
-  } else if (hasShellKey) {
-    credentials = 'env-var';
-  } else if (store?.present) {
-    credentials = environment === 'production' ? 'saved-cli-production' : 'saved-cli-sandbox';
-  }
-
-  const workspace = input.sandbox?.workspace ?? (credentials === 'saved-cli-sandbox' || credentials === 'saved-cli-production' ? store?.workspace : undefined);
-  const access = normalizeAccess(input.sandbox?.access, workspace);
-  const accountScope = resolveAccountScope({ access, workspace });
-  const configMtime = credentials === 'saved-cli-sandbox' || credentials === 'saved-cli-production'
-    ? readConfigMtime(store?.configPath)
-    : null;
+  const { store, credentials, workspace, access, accountScope, configMtime } = readinessSource(
+    input.repo, input.env, environment, input.sandbox, platform, input.cliStoreResult,
+  );
 
   const conflicts = taskNeedsSandboxChecks
     ? detectSandboxConflicts(input.env, {
@@ -539,6 +576,10 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
       expectedAccountId: input.expectedAccountId,
     })
     : [];
+  if (taskNeedsSandboxChecks && input.sandbox?.kind === 'saved' && input.sandbox.workspace
+    && resolveAccountScope({ workspace: input.sandbox.workspace }) !== accountScope) {
+    conflicts.push({ kind: 'account-conflict', detail: 'The saved Sandbox workspace changed. Choose the connection again.', retryable: true });
+  }
 
   let managedMcp: ManagedMcpServer | undefined;
   let managedMcpUnsupportedReason: string | undefined;
@@ -548,7 +589,7 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
     if (input.managedMcpServer !== undefined) {
       managedMcp = input.managedMcpServer ?? undefined;
     } else {
-      const resolved = offlineManagedMcpServer(cli, store, input.env, environment, input.cliCapabilities);
+      const resolved = offlineManagedMcpServer(input.repo, input.env, environment, input.sandbox, cli, store, input.cliCapabilities);
       managedMcp = resolved.server;
       managedMcpUnsupportedReason = resolved.unsupportedReason;
     }
@@ -575,10 +616,10 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
       actions.push({
         id: 'download-skills',
         summary: 'Download and verify the newest compatible Straddle skills release (SHA256SUMS)',
-        target: 'GitHub releases (straddle-build/skills)',
+        target: skillsDownloadTarget(input.env),
       });
     }
-    if (!isOffline(input.env) && taskNeedsSandboxChecks && session === 'wizard-managed' && credentials === 'saved-cli-sandbox') {
+    if (!bundleError && !isOffline(input.env) && taskNeedsSandboxChecks && accountScope !== 'unknown' && credentials === 'saved-cli-sandbox') {
       if (reconciled.needsCliReachability || reconciled.needsCliAuth) {
         actions.push({
           id: 'check-cli-sandbox',
@@ -706,8 +747,19 @@ export async function runUpfrontSetupChecks(
     completed.push('Bundle verified');
   }
 
+  const changedLogin = (): UpfrontSetupCheckResult | undefined => {
+    if (plan.configMtime && readConfigMtime(plan.cliConfigPath) === plan.configMtime) return;
+    const detail = 'The saved Sandbox login changed or is unavailable. Confirm the connection again.';
+    return {
+      ok: false, bundle, completed, failureReason: detail, invalidateEnvWriteDecision: true,
+      conflict: { kind: 'account-conflict', detail, retryable: true },
+      snapshot: { ...snapshot, cliReachability: 'not-run', cliAuth: 'not-run', apiMcp: 'not-run', appEnv: 'not-needed' },
+    };
+  };
   let cliResult: CliAuthReadResult | undefined;
   if (actionIds.has('check-cli-sandbox')) {
+    const changed = changedLogin();
+    if (changed) return changed;
     if (opts.signal?.aborted) {
       return { ok: false, cancelled: true, ...(bundle ? { bundle } : {}), snapshot, invalidateEnvWriteDecision, completed };
     }
@@ -720,7 +772,7 @@ export async function runUpfrontSetupChecks(
       workspace: plan.workspace,
       savedLogin: plan.credentials === 'saved-cli-sandbox',
       expectedModel: opts.expectedModel,
-      expectedAccountId: opts.expectedAccountId,
+      expectedAccountId: opts.expectedAccountId ?? plan.accountScope,
       platform: opts.platform,
       signal: opts.signal,
     });
@@ -735,15 +787,19 @@ export async function runUpfrontSetupChecks(
       actingAccountId: opts.expectedAccountId && nextAccess === 'embed' && cliResult.accountId === opts.expectedAccountId ? opts.expectedAccountId : undefined,
       liveAccountId: cliResult.accountId,
     });
+    const scopeChanged = cliResult.authenticated === 'passed' && nextScope !== (opts.expectedAccountId ?? plan.accountScope);
+    const conflict = cliResult.conflict ?? (scopeChanged
+      ? { kind: 'account-conflict' as const, detail: 'The verified Sandbox scope differs from the selected workspace.', retryable: true }
+      : undefined);
     snapshot = {
       ...snapshot,
       access: nextAccess,
-      accountScope: nextScope !== 'unknown' ? nextScope : snapshot.accountScope,
+      accountScope: scopeChanged || nextScope === 'unknown' ? snapshot.accountScope : nextScope,
       cliReachability: cliResult.reachability,
-      cliAuth: cliResult.authenticated,
+      cliAuth: scopeChanged ? 'failed' : cliResult.authenticated,
       checkedAt: new Date().toISOString(),
     };
-    if (cliResult.conflict) {
+    if (conflict) {
       snapshot = {
         ...snapshot,
         apiMcp: 'not-run',
@@ -753,8 +809,8 @@ export async function runUpfrontSetupChecks(
         ok: false,
         ...(bundle ? { bundle } : {}),
         cliResult,
-        conflict: cliResult.conflict,
-        failureReason: cliResult.detail ?? cliResult.conflict.detail,
+        conflict,
+        failureReason: cliResult.detail ?? conflict.detail,
         snapshot,
         invalidateEnvWriteDecision: true,
         completed,
@@ -780,6 +836,8 @@ export async function runUpfrontSetupChecks(
 
   let mcpResult: ManagedMcpVerifyResult | undefined;
   if (actionIds.has('check-managed-mcp') && plan.managedMcp) {
+    const changed = changedLogin();
+    if (changed) return changed;
     if (opts.signal?.aborted) {
       return { ok: false, cancelled: true, ...(bundle ? { bundle } : {}), ...(cliResult ? { cliResult } : {}), snapshot, invalidateEnvWriteDecision, completed };
     }

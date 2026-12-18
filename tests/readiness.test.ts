@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadLocalBundle } from '../src/bundle.ts';
@@ -48,9 +48,11 @@ function loadedBundle() {
 }
 
 function fakeCliStore(overrides: Partial<CliStore> = {}): CliStore {
+  const configPath = join(tempDir('saved-login'), 'config.toml');
+  writeFileSync(configPath, 'environment = "sandbox"\n');
   return {
     present: true,
-    configPath: '/tmp/fake-config.toml',
+    configPath,
     environmentsConfigured: ['sandbox'],
     workspace: SAAS_WORKSPACE,
     ...overrides,
@@ -133,7 +135,10 @@ test('receipt validation round-trips readiness snapshots, keeps legacy receipts 
   assert.deepEqual(loaded.receipt.context.readiness, valid);
   assert.equal(loaded.receipt.context.envWriteDecision, 'written');
 
-  const invalidCases: Record<string, unknown>[] = [
+  const invalidCases: unknown[] = [
+    [],
+    ...['session', 'environment', 'credentials', 'access', 'cliReachability'].map(field => ({ ...valid, [field]: 'bogus' })),
+    { ...valid, appEnvFile: '../.env' },
     { ...valid, extraSecret: 'sk_test_12345' },
     { ...valid, accountScope: '~/.config/straddle/config.toml' },
     { ...valid, accountScope: 'sk_live_never_persist' },
@@ -223,6 +228,7 @@ test('reconcileReadiness reuses matching verified checks and invalidates on acco
     { name: 'credential source changed', overrides: { credentials: 'env-var' as const } },
     { name: 'key replaced in same slot', overrides: { keyReplaced: true } },
     { name: 'config mtime changed', overrides: { configMtime: '2000002' } },
+    { name: 'unknown config mtime', overrides: { configMtime: null } },
     { name: 'environment changed', overrides: { environment: 'production' as const, credentials: 'saved-cli-production' as const } },
     { name: 'access changed', overrides: { access: 'direct' as const } },
     { name: 'conflict detected', overrides: { hasConflict: true } },
@@ -245,11 +251,13 @@ test('reconcileReadiness reuses matching verified checks and invalidates on acco
     assert.equal(rec.snapshot.cliReachability, 'not-run', name);
     assert.equal(rec.snapshot.cliAuth, 'not-run', name);
     assert.notEqual(rec.snapshot.apiMcp, 'managed-stdio-verified', name);
-    if (name !== 'unknown scope') {
-      assert.equal(rec.invalidateEnvWriteDecision, true, name);
-      assert.equal(rec.snapshot.appEnv, 'not-needed', name);
-    }
+    assert.equal(rec.invalidateEnvWriteDecision, true, name);
+    assert.equal(rec.snapshot.appEnv, 'not-needed', name);
   }
+
+  const missingPriorTime = reconcileReadiness({ ...verified, configMtime: null }, { ...verified, managedMcpAvailable: true });
+  assert.equal(missingPriorTime.snapshot.cliAuth, 'not-run');
+  assert.equal(missingPriorTime.needsApiMcp, true);
 
   const existing = reconcileReadiness(verified, {
     session: 'existing-session',
@@ -295,6 +303,7 @@ test('upfrontSetupPlan reuses cached skills and verified scope offline, stops on
   assert.match(coldCombined.actionSummary.join('\n'), /https:\/\/mcp\.straddle\.com\/mcp/);
   assert.match(coldCombined.separateApprovalsNote, /saving or replacing a CLI key.*writing a project env file/i);
 
+  const store = fakeCliStore();
   const cachedAlreadyVerified = upfrontSetupPlan({
     repo,
     env: { HOME: tempDir('cached-plan') },
@@ -304,7 +313,7 @@ test('upfrontSetupPlan reuses cached skills and verified scope offline, stops on
     sandbox: { kind: 'saved', access: 'Embed', workspace: SAAS_WORKSPACE },
     cli,
     cachedBundle: { ok: true, bundle },
-    cliStoreResult: fakeCliStore(),
+    cliStoreResult: store,
     managedMcpServer: mcp,
     previousReadiness: {
       session: 'wizard-managed',
@@ -318,7 +327,7 @@ test('upfrontSetupPlan reuses cached skills and verified scope offline, stops on
       apiMcp: 'managed-stdio-verified',
       appEnv: 'not-needed',
       client: 'claude',
-      configMtime: null,
+      configMtime: String(statSync(store.configPath!, { bigint: true }).mtimeNs),
     },
   });
   assert.equal(cachedAlreadyVerified.skillsSource, 'cached');
@@ -357,6 +366,64 @@ test('upfrontSetupPlan reuses cached skills and verified scope offline, stops on
   assert.equal(existingSessionPlan.managedMcp, undefined);
   assert.deepEqual(existingSessionPlan.actions, []);
   assert.equal(existingSessionPlan.reconciled.snapshot.apiMcp, 'not-run');
+});
+
+test('a pending key, keyless Setup, Plan, and a saved key without workspace scope never probe the old login', () => {
+  const repo = nextRepo();
+  const store = fakeCliStore();
+  const base = {
+    repo, env: { HOME: tempDir('scope') }, skills: ['straddle-setup', 'straddle-plan'] as const,
+    client: 'claude' as const, mode: 'auto' as const, resolvedBundle: loadedBundle(),
+    cliStoreResult: store, managedMcpServer: managedMcpServer('/bin/straddle', store.configPath!, 'sandbox'),
+  };
+  for (const sandbox of [{ kind: 'setup', access: 'Direct' }, { kind: 'setup' }, { kind: 'plan' }] as const) {
+    const plan = upfrontSetupPlan({ ...base, sandbox });
+    assert.equal(plan.credentials, 'none');
+    assert.equal(plan.accountScope, 'unknown');
+    assert.equal(plan.managedMcp, undefined);
+    assert.deepEqual(plan.actions, []);
+  }
+  const unknown = upfrontSetupPlan({ ...base, cliStoreResult: { ...store, workspace: undefined } });
+  assert.equal(unknown.credentials, 'saved-cli-sandbox');
+  assert.equal(unknown.accountScope, 'unknown');
+  assert.deepEqual(unknown.actions, []);
+  const goLive = upfrontSetupPlan({ ...base, skills: ['straddle-go-live'] });
+  assert.deepEqual(goLive.actions, []);
+});
+
+test('rotating the saved key on the same platform invalidates checks and pending consent', async () => {
+  const store = fakeCliStore();
+  const repo = nextRepo();
+  const input = {
+    repo, env: {}, client: 'claude' as const, mode: 'auto' as const, skills: ['straddle-setup'] as const,
+    cliStoreResult: store, resolvedBundle: loadedBundle(),
+    managedMcpServer: managedMcpServer('/bin/straddle', store.configPath!, 'sandbox'),
+  };
+  const before = upfrontSetupPlan(input);
+  const previousReadiness: ReadinessSnapshot = {
+    ...before.reconciled.snapshot, cliReachability: 'passed', cliAuth: 'passed', apiMcp: 'managed-stdio-verified',
+  };
+  assert.deepEqual(upfrontSetupPlan({ ...input, previousReadiness }).actions, []);
+  const mismatch = await runUpfrontSetupChecks(before, {
+    repo, env: {},
+    verifyCli: async () => ({
+      reachability: 'passed', authenticated: 'passed', access: 'Embed', workspace: { ...SAAS_WORKSPACE, platform_id: 'plat_other' },
+    }),
+    verifyMcp: async () => assert.fail('must not verify a different workspace'),
+  });
+  assert.equal(mismatch.conflict?.kind, 'account-conflict');
+  assert.equal(mismatch.snapshot.cliAuth, 'failed');
+  assert.equal(mismatch.snapshot.accountScope, 'plat_saas_01');
+  utimesSync(store.configPath!, 1, 1);
+  const rotated = upfrontSetupPlan({ ...input, previousReadiness, envWriteDecision: 'written' });
+  assert.equal(rotated.accountScope, 'plat_saas_01');
+  assert.deepEqual(rotated.actions.map(action => action.id), ['check-cli-sandbox', 'check-managed-mcp']);
+  assert.equal(rotated.reconciled.invalidateEnvWriteDecision, true);
+  const stale = await runUpfrontSetupChecks(before, {
+    repo, env: {}, verifyCli: async () => assert.fail('must not use a different key'), verifyMcp: async () => assert.fail('must not use a different key'),
+  });
+  assert.equal(stale.conflict?.kind, 'account-conflict');
+  assert.equal(stale.snapshot.cliAuth, 'not-run');
 });
 
 test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/conflict, and records managed-stdio-verified only on clean pass', async () => {
@@ -449,6 +516,11 @@ test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/co
   assert.equal(mcpFailed.snapshot.cliReachability, 'passed');
   assert.equal(mcpFailed.snapshot.cliAuth, 'passed');
   assert.equal(mcpFailed.snapshot.apiMcp, 'unavailable');
+  const retry = upfrontSetupPlan({
+    repo, env: {}, skills: ['straddle-setup'], client: 'claude', mode: 'auto', cli, resolvedBundle: bundle,
+    cliStoreResult: fakeCliStore({ configPath: plan.cliConfigPath }), previousReadiness: mcpFailed.snapshot, managedMcpServer: mcp,
+  });
+  assert.deepEqual(retry.actions.map(action => action.id), ['check-managed-mcp']);
 
   const conflictPlan = upfrontSetupPlan({
     repo,

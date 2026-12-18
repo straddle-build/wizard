@@ -7,6 +7,7 @@ import type { Choices, Mode } from './receipt.ts';
 import {
   SEPARATE_APPROVALS_NOTE,
   runUpfrontSetupChecks,
+  skillsDownloadTarget,
   upfrontSetupPlan,
   type EnvWriteDecision,
   type ReadinessSnapshot,
@@ -55,6 +56,7 @@ class CheckPrompter extends Prompter {
 
 interface WorkerInput {
   bundlePath?: string;
+  resolvedBundle?: Bundle;
   client: ClientName | null;
   label: string;
   yes?: boolean;
@@ -69,6 +71,7 @@ interface WorkerInput {
   keyReplaced?: boolean;
   mode?: Mode | null;
   approvedActions?: readonly UpfrontSetupAction['id'][];
+  approvedConfigMtime?: string | null;
   skipSandboxChecks?: boolean;
 }
 
@@ -113,7 +116,7 @@ async function runSimpleCheck(): Promise<void> {
         'Download the Straddle skills?',
         [
           'Will run:',
-          '  • Download and verify the newest compatible Straddle skills release (SHA256SUMS) (GitHub releases (straddle-build/skills))',
+          `  • Download and verify the newest compatible Straddle skills release (SHA256SUMS) (${skillsDownloadTarget(process.env)})`,
           'Declining sends zero network requests and keeps your draft.',
           SEPARATE_APPROVALS_NOTE,
         ],
@@ -145,6 +148,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
     skills: data.skills ?? ['straddle-setup', 'straddle-plan'],
     environment: data.environment ?? 'sandbox',
     bundlePath,
+    resolvedBundle: data.resolvedBundle,
     client,
     mode: data.mode ?? (client ? 'auto' : 'manual'),
     sandbox: data.sandbox,
@@ -155,6 +159,14 @@ async function runUnifiedSetupCheck(): Promise<void> {
     keyReplaced: data.keyReplaced,
   });
 
+  if (data.approvedActions?.some(id => id !== 'download-skills') && data.approvedConfigMtime !== plan.configMtime) {
+    const detail = 'The saved Sandbox login changed. Confirm the connection again.';
+    parentPort!.postMessage({
+      kind: 'failed', reason: detail, conflict: { kind: 'account-conflict', detail, retryable: true },
+      readiness: plan.reconciled.snapshot, invalidateEnvWriteDecision: true,
+    } satisfies CheckMessage);
+    return;
+  }
   if (plan.conflicts.length > 0) {
     parentPort!.postMessage({
       kind: 'failed',
@@ -170,8 +182,6 @@ async function runUnifiedSetupCheck(): Promise<void> {
     parentPort!.postMessage({
       kind: 'failed',
       reason: plan.bundleError,
-      readiness: plan.reconciled.snapshot,
-      invalidateEnvWriteDecision: plan.reconciled.invalidateEnvWriteDecision,
     } satisfies CheckMessage);
     return;
   }
@@ -228,7 +238,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
       kind: 'failed',
       reason: setupResult.failureReason ?? 'Setup check failed.',
       conflict: setupResult.conflict,
-      readiness: setupResult.snapshot,
+      readiness: setupResult.bundle ? setupResult.snapshot : undefined,
       invalidateEnvWriteDecision: setupResult.invalidateEnvWriteDecision,
       completed: setupResult.completed,
     } satisfies CheckMessage);

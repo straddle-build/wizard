@@ -2,13 +2,14 @@
 // tests/fixtures/fake-claude.mjs) and from the status command.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, utimesSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { saveAgentPreference } from '../src/agent-choice.ts';
 import { sessionEnv } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
-import { ROOT, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles } from './helpers.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 const AUTO_START = ['1', '1', '3', '1', '1'];
@@ -257,6 +258,11 @@ test('a combined Setup through Test journey writes only on consent and retries a
       const content = readFileSync(file, 'utf8');
       assert.match(content, /STRADDLE_ENVIRONMENT=sandbox/);
       assert.ok(content.includes(`STRADDLE_API_KEY=${key}`));
+      if (choice === 'write') {
+        renameSync(file, join(repo, '.env.moved'));
+        await run(true);
+        assert.ok(readFileSync(file, 'utf8').includes(`STRADDLE_API_KEY=${key}`));
+      }
     }
   }
 });
@@ -380,7 +386,7 @@ test('real merged straddle-cli binary: auth status/set-token/login --no-input/wr
   assert.doesNotMatch(mcpProdMissing.stdout + mcpProdMissing.stderr, new RegExp(secret));
 });
 
-test('upfront Sandbox verification persists readiness, emits exact verbatim handoff without contradictory prose, reuses on unchanged resume, invalidates on config change, and stops on 401', async () => {
+function readinessInstall() {
   const root = realpathSync(tempDir('e2e-readiness-cli'));
   const { cli, binary } = wizardInstall('platform package', root);
   const stateDir = tempDir('e2e-readiness-state');
@@ -388,6 +394,10 @@ test('upfront Sandbox verification persists readiness, emits exact verbatim hand
   const stubScript = `#!/bin/sh
 echo "$*" >> "${probeLog}"
 if [ "$1" = "--version" ]; then echo "straddle 1.4.0"; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  echo 'environment = "sandbox"' > "$HOME/.config/straddle/config.toml"
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   SCOPE_ID="\${STUB_PLATFORM_ID:-plat_e2e_01}"
   echo "{\\"authenticated\\":true,\\"verified\\":false,\\"source\\":\\"config\\",\\"environment\\":\\"sandbox\\",\\"environments_configured\\":[\\"sandbox\\"],\\"workspace\\":{\\"business_name\\":\\"E2E Co\\",\\"workspace_type\\":\\"saas\\",\\"organization_id\\":null,\\"account_id\\":null,\\"platform_id\\":\\"\${SCOPE_ID}\\"}}"
@@ -418,6 +428,7 @@ if [ "$1" = "mcp" ] && [ "$2" = "stdio" ]; then
       } else if (req.method === "tools/list") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "straddle_get_account_context" }] } }));
       } else if (req.method === "tools/call") {
+        require("node:fs").appendFileSync("${probeLog}", "MCP read\\n");
         console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: JSON.stringify({ environment: "sandbox", accountsPageSize: 1, accounts: [{ id: "acct_embed_e2e_1" }] }) }] } }));
       }
     });
@@ -439,6 +450,103 @@ exit 1
     USERPROFILE: home,
     STRADDLE_WIZARD_OFFLINE: '0',
   };
+  const reads = () => readFileSync(probeLog, 'utf8').split('\n').filter(line =>
+    line.startsWith('doctor --json') || line.startsWith('accounts list ') || line === 'MCP read');
+  return { root, cli, home, cwd, claude, baseEnv, reads };
+}
+
+test('Workspace asks once through launch, respects declines, and reuses a new browser login', async () => {
+  for (const choice of ['Continue without checking', 'Plan without credentials', 'Run Sandbox checks', 'Rotate during consent', 'Run Setup without a key']) {
+    const { root, cwd, claude, baseEnv, reads } = readinessInstall();
+    const { Workspace } = await import(join(root, 'src', 'preview.ts')) as typeof import('../src/preview.ts');
+    const { start } = await import(join(root, 'src', 'journey.ts')) as typeof import('../src/journey.ts');
+    const env = { ...baseEnv, FAKE_CLAUDE_STATE: claude.state, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':') };
+    let prompts = 0;
+    let confirmed = false;
+    let launch = false;
+    const verify = choice === 'Run Sandbox checks';
+    const rotate = choice === 'Rotate during consent';
+    const keyless = choice === 'Run Setup without a key';
+    const planOnly = rotate || choice === 'Plan without credentials';
+    const workspace = new Workspace({
+      release() { },
+      show(page, send) {
+        if (page.kind === 'busy') return;
+        const choose = (label: string) => {
+          const index = page.items.findIndex(item => item.label === label);
+          assert.ok(index >= 0, `${page.title}: ${label}`);
+          send({ kind: 'choose', index });
+        };
+        if (page.keyIndex !== undefined && keyless) return choose(choice);
+        if (page.keyIndex !== undefined) return choose(verify ? 'Sign in with Straddle (opens browser)' : 'Use saved Straddle CLI login');
+        if (page.title === 'Check Sandbox access before starting?') {
+          assert.equal(++prompts, 1);
+          assert.match(page.lines.join('\n'), /https:\/\/sandbox\.straddle\.com/);
+          assert.match(page.lines.join('\n'), /Declining sends zero network requests/);
+          assert.match(page.lines.join('\n'), /Separate approvals still apply/);
+          assert.deepEqual(reads(), []);
+          if (rotate) {
+            utimesSync(join(baseEnv.HOME, '.config', 'straddle', 'config.toml'), 1, 1);
+            return choose('Run Sandbox checks');
+          }
+          return choose(choice);
+        }
+        if (rotate && page.title === 'Sandbox verification stopped') {
+          assert.match(page.lines.join('\n'), /login changed/);
+          return choose('Plan without credentials');
+        }
+        if (page.title === 'Continue with Claude Code?') {
+          confirmed = true;
+          if (planOnly) {
+            assert.match(page.lines.join('\n'), /First: straddle-plan\./);
+            assert.match(page.lines.join('\n'), /Plan only/);
+          }
+        }
+        if (page.title === 'Start Claude Code here?') {
+          launch = true;
+          return choose('Stop and resume later');
+        }
+        if (page.title === 'Readiness check failed' || page.title === 'Sandbox verification stopped') assert.fail(page.lines.join('\n'));
+        send({ kind: 'choose', index: 0 });
+      },
+    });
+    try {
+      const code = await start('integration', {
+        repo: cwd, env, io: workspace, workspace, bundlePath: SKILLS_SOURCE, offerLog: false, exclude: [], client: 'claude', mode: 'auto',
+      });
+      assert.equal(code, 0);
+      assert.ok(confirmed && launch);
+      assert.equal(prompts, keyless ? 0 : 1);
+      const readiness = readReceipt(cwd).context.readiness!;
+      assert.equal(readiness.cliAuth, verify ? 'passed' : 'not-run');
+      assert.equal(readiness.cliReachability, verify ? 'passed' : 'not-run');
+      assert.equal(readiness.apiMcp === 'managed-stdio-verified', verify);
+      if (planOnly || keyless) assert.equal(readiness.credentials, 'none');
+      assert.equal(reads().length, verify ? 3 : 0);
+    } finally {
+      workspace.release();
+    }
+  }
+});
+
+test('a saved agent gets a single cold-cache download and Sandbox prompt through launch', async t => {
+  const { cli, cwd, claude, baseEnv, reads } = readinessInstall();
+  const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+  t.after(() => server.close());
+  const env = { ...baseEnv, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url, XDG_CACHE_HOME: tempDir('cold-release') };
+  saveAgentPreference(env, 'claude');
+  const result = await runWizard(['setup', '--plain', '--mode', 'auto'], {
+    cli, cwd, claude, env, input: ['1', '1', '1', '1', '1', '1'],
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Download skills and run Sandbox checks/);
+  assert.doesNotMatch(result.stdout, /Check Sandbox access before starting\?/);
+  assert.equal(reads().length, 3);
+  assert.equal(readReceipt(cwd).context.readiness?.apiMcp, 'managed-stdio-verified');
+});
+
+test('upfront Sandbox verification persists readiness, emits exact verbatim handoff without contradictory prose, reuses on unchanged resume, invalidates on config change, and stops on 401', async () => {
+  const { cli, cwd, claude, baseEnv, home, reads } = readinessInstall();
   const first = await runWizard(['setup', '--client', 'claude', '--mode', 'auto', '--yes'], {
     cli, cwd, claude, env: baseEnv, input: ['1', '1', '1'],
   });
@@ -463,8 +571,9 @@ exit 1
   assert.ok(firstPrompt.includes(expectedHandoff), firstPrompt);
   assert.doesNotMatch(firstPrompt, /did not verify it|App and MCP credentials are separate/);
 
-  const probesAfterFirst = readFileSync(probeLog, 'utf8').split('\n').filter((line) => line.startsWith('doctor ') || line.startsWith('accounts list ')).length;
-  assert.equal(probesAfterFirst, 2);
+  const probesAfterFirst = reads();
+  assert.equal(probesAfterFirst.length, 3);
+  assert.equal(probesAfterFirst.at(-1), 'MCP read');
 
   // Resuming with unchanged scope reuses verified checks without re-running doctor or accounts list.
   claude.sessions(SETUP_SESSION);
@@ -472,8 +581,14 @@ exit 1
     cli, cwd, claude, env: baseEnv, input: ['1', '1'],
   });
   assert.equal(second.code, 0, second.stdout + second.stderr);
-  const probesAfterReuse = readFileSync(probeLog, 'utf8').split('\n').filter((line) => line.startsWith('doctor ') || line.startsWith('accounts list ')).length;
-  assert.equal(probesAfterReuse, 2, 'unchanged scope must reuse cached verified CLI checks');
+  assert.deepEqual(reads(), probesAfterFirst, 'unchanged scope must reuse CLI and MCP checks');
+
+  utimesSync(join(home, '.config', 'straddle', 'config.toml'), 1, 1);
+  claude.sessions(SETUP_SESSION);
+  const rotated = await runWizard(['resume', '--yes'], { cli, cwd, claude, env: baseEnv, input: ['1', '1'] });
+  assert.equal(rotated.code, 0, rotated.stdout + rotated.stderr);
+  assert.equal(readReceipt(cwd).context.readiness?.accountScope, 'plat_e2e_01');
+  assert.deepEqual(reads(), [...probesAfterFirst, ...probesAfterFirst], 'rotation must re-verify the same platform');
 
   // Changing account scope invalidates cached readiness and triggers fresh verification + clears envWriteDecision.
   const receiptWithEnv = readReceipt(cwd);
@@ -488,8 +603,7 @@ exit 1
   assert.equal(afterInvalidate.context.readiness?.accountScope, 'plat_e2e_02');
   assert.equal(afterInvalidate.context.readiness?.cliAuth, 'passed');
   assert.equal(afterInvalidate.context.envWriteDecision, undefined, 'account change must invalidate envWriteDecision');
-  const probesAfterChange = readFileSync(probeLog, 'utf8').split('\n').filter((line) => line.startsWith('doctor ') || line.startsWith('accounts list ')).length;
-  assert.equal(probesAfterChange, 4, 'changed account scope must re-verify');
+  assert.deepEqual(reads(), [...probesAfterFirst, ...probesAfterFirst, ...probesAfterFirst], 'changed account scope must re-verify');
 
   // Revoked key (401) stops immediately without running MCP read and invalidates cached checks.
   const revokedRepo = nextRepo();
@@ -505,4 +619,5 @@ exit 1
   assert.equal(revokedReceipt.context.readiness?.cliAuth, 'failed');
   assert.equal(revokedReceipt.context.readiness?.apiMcp, 'not-run');
   assert.equal(revokedClaude.calls().filter((c) => c.includes('--settings')).length, 0);
+  assert.equal(reads().at(-1)?.startsWith('accounts list '), true, 'no MCP read after a revoked key');
 });

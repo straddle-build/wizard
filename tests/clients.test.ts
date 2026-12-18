@@ -1769,5 +1769,6 @@ test('manualHandoff hardens Use existing session: never assumes inherited env/PA
     const text = handoff.steps.join('\n');
     assert.match(text, /does not inherit Wizard's environment, PATH, or managed MCP/);
     assert.match(text, /Use standalone OAuth, a supported Straddle CLI command, or start a new Wizard-managed session in Claude Code, Codex, OpenCode, or OMP/);
+    assert.match(text, /`straddle-wizard resume --client claude --mode auto`/);
   }
 });

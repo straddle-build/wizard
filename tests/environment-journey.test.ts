@@ -153,6 +153,21 @@ test('straddleConfiguration checks Sandbox and Production keys and hosts without
   assert.ok(sandboxWithLiveKey.errors.some(e => e.includes('live key')));
 });
 
+test('status --env production hands off the requested destination for an existing session', async () => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'audit', pid: process.pid });
+  receipt.client = 'claude';
+  receipt.mode = 'manual';
+  saveReceipt(receipt);
+  const status = await runWizard(['status', '--env', 'production', '--json'], {
+    cwd: repo, env: { STRADDLE_API_KEY: 'sk_live_synthetic', STRADDLE_ENVIRONMENT: 'production' },
+  });
+  assert.equal(status.code, 0, status.stderr);
+  const prompt = JSON.parse(status.stdout).run.paste;
+  assert.match(prompt, /session=existing-session; environment=production; destination=https:\/\/production\.straddle\.com; credentials=env-var/);
+  assert.doesNotMatch(prompt, /environment=sandbox|selected Sandbox|sk_live_synthetic/);
+});
+
 test('CLI rejects invalid --env with exit 2 across commands and respects --env sandbox over STRADDLE_ENVIRONMENT=production', async () => {
   const repo = nextRepo();
   const home = tempDir('env-cli-home');
