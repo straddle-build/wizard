@@ -1,13 +1,14 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DASHBOARD_API_KEYS_URL, dashboardSelectionNote } from './dashboard.ts';
-import { prepareCommand, safeSubprocessEnv } from './exec-path.ts';
+import { prepareCommand, resolveExecutable, runProbe, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import type { Choices } from './receipt.ts';
 import { bundledCli } from './straddle-cli.ts';
+import { WIZARD_VERSION } from './version.ts';
 
 const ORIGIN = 'https://sandbox.straddle.com';
 const PRODUCTION_ORIGIN = 'https://production.straddle.com';
@@ -157,6 +158,16 @@ export function probeCliCapabilities(
 }
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_KEY_NAME = /^[A-Z0-9_]{1,64}$/;
+const BROWSER_EXPOSED_ENV_PREFIX = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_)/i;
+const BROWSER_EXPOSED_PATH_SEGMENT = /^(?:public|static|\.git)$/i;
+const BROWSER_EXPOSED_FILENAME_TOKEN = /(?:^|[._-])(?:next_public|vite|public|react_app)(?:$|[._-])/i;
+const DISALLOWED_ENV_FILENAME = /^\.env\.(?:production(?:\..+)?|example|sample|template)$/i;
+const ALLOWED_ENV_FILENAME = /^\.env(?:\.[A-Za-z0-9_-]+)?$/;
+const ALLOWED_SANDBOX_ENV_KEYS = new Set(['STRADDLE_ENVIRONMENT', 'STRADDLE_API_KEY']);
+const GIT_REDIRECT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'] as const;
+const MCP_MAX_STDOUT_BYTES = 512 * 1024;
+const MCP_MAX_STDERR_BYTES = 64 * 1024;
+const MCP_PROTOCOL_VERSION = '2025-03-26';
 
 export type Access = 'Direct' | 'Embed';
 export type WorkspaceType = 'direct' | 'saas' | 'marketplace';
@@ -401,6 +412,787 @@ export function detectSandboxConflicts(
   return conflicts;
 }
 
+export interface CliAuthReadResult {
+  readonly reachability: SandboxCheckStatus;
+  readonly authenticated: SandboxCheckStatus;
+  readonly access?: Access;
+  readonly accountId?: string | null;
+  readonly workspace?: CliWorkspace;
+  readonly conflict?: SandboxConflict;
+  readonly detail?: string;
+}
+
+export interface VerifyCliSandboxOptions {
+  readonly environment?: 'sandbox' | 'production';
+  readonly cliPath?: string;
+  readonly configPath?: string;
+  readonly capabilities?: CliCapabilities;
+  readonly expectedModel?: Choices['integrationType'];
+  readonly expectedAccountId?: string;
+  readonly workspace?: CliWorkspace;
+  readonly savedLogin?: boolean;
+  readonly timeoutMs?: number;
+  readonly platform?: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+}
+
+export interface ManagedMcpVerifyResult {
+  readonly status: SandboxCheckStatus;
+  readonly authenticated: SandboxCheckStatus;
+  readonly initialized: boolean;
+  readonly cleanExit: boolean;
+  readonly tool?: string;
+  readonly conflict?: SandboxConflict;
+  readonly detail?: string;
+}
+
+export interface VerifyManagedMcpReadOptions {
+  readonly environment?: 'sandbox' | 'production';
+  readonly toolName?: string;
+  readonly toolArguments?: Record<string, unknown>;
+  readonly timeoutMs?: number;
+  readonly exitTimeoutMs?: number;
+  readonly cwd?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+}
+
+function isNetworkFailureText(raw: string): boolean {
+  return /\b(?:unreachable|econnrefused|enotfound|etimedout|econnreset|enetunreach|ehostunreach|timed out|timeout|dial tcp|no such host|tls|socket hang up|network|offline|502|503|504)\b/i.test(raw);
+}
+
+function classifyAuthFailureText(raw: string): SandboxConflict | undefined {
+  const detail = cleanRedactedText(raw);
+  if (!detail) return undefined;
+  if (/\b(?:401|unauthorized|revoked|invalid (?:api )?key|invalid token|invalid credentials?|rejected the saved api key|expired)\b/i.test(detail)) {
+    return { kind: 'revoked-key', detail, retryable: true };
+  }
+  if (/\b(?:wrong[_ ]environment|belongs to (?:sandbox|production)|authenticates against)\b/i.test(detail)) {
+    return { kind: 'env-conflict', detail, retryable: true };
+  }
+  return undefined;
+}
+
+function checkAccountConflict(
+  access: Access | undefined,
+  accountId: string | null | undefined,
+  workspace: CliWorkspace | undefined,
+  opts: Pick<VerifyCliSandboxOptions, 'expectedModel' | 'expectedAccountId'>,
+): SandboxConflict | undefined {
+  if (opts.expectedModel && opts.expectedModel !== 'not decided') {
+    const resolvedAccess = access ?? (workspace ? workspaceAccess(workspace) : undefined);
+    if (resolvedAccess && !modelMatches(resolvedAccess, opts.expectedModel)) {
+      return {
+        kind: 'account-conflict',
+        detail: `Selected business model (${opts.expectedModel}) conflicts with verified Sandbox account access (${resolvedAccess}). Switch to a matching Sandbox account or update the business model.`,
+        retryable: true,
+      };
+    }
+    if (workspace) {
+      const resolvedModel = workspaceIntegrationType(workspace);
+      if (resolvedModel !== opts.expectedModel) {
+        return {
+          kind: 'account-conflict',
+          detail: `Selected business model (${opts.expectedModel}) conflicts with the saved Sandbox workspace (${workspaceTypeLabel(workspace.workspace_type)}). Switch to a matching Sandbox account or update the business model.`,
+          retryable: true,
+        };
+      }
+    }
+  }
+  const expectedId = opts.expectedAccountId?.trim();
+  if (expectedId) {
+    const resolvedIds = [accountId, workspace?.account_id, workspace?.platform_id, workspace?.organization_id]
+      .filter((id): id is string => Boolean(id));
+    if (resolvedIds.length > 0 && !resolvedIds.includes(expectedId)) {
+      return {
+        kind: 'account-conflict',
+        detail: `Expected Sandbox account scope (${cleanRedactedText(expectedId)}) does not match the verified account (${resolvedIds.join(', ')}).`,
+        retryable: true,
+      };
+    }
+  }
+  return undefined;
+}
+
+function parseDoctorReport(
+  parsed: unknown,
+  workspace: CliWorkspace | undefined,
+  opts: Pick<VerifyCliSandboxOptions, 'expectedModel' | 'expectedAccountId'>,
+): CliAuthReadResult | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  const envConflictObj = field(parsed, 'environment_conflict');
+  if (envConflictObj && typeof envConflictObj === 'object') {
+    const detail = cleanRedactedText(text(field(envConflictObj, 'detail')) ?? 'STRADDLE_BASE_URL conflicts with the selected environment.');
+    return {
+      reachability: 'not-run',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      conflict: { kind: 'env-conflict', detail, retryable: false },
+      detail,
+    };
+  }
+
+  const apiRaw = text(field(parsed, 'api'))?.trim() ?? '';
+  const apiClean = cleanRedactedText(apiRaw);
+  const apiReachable = /^reachable\b/i.test(apiRaw);
+  const apiUnreachable = /^(?:unreachable|client init error|blocked by|not configured)\b/i.test(apiRaw);
+  const authRaw = text(field(parsed, 'auth'))?.trim() ?? '';
+
+  const authVerification = field(parsed, 'auth_verification');
+  if (authVerification && typeof authVerification === 'object' && !Array.isArray(authVerification)) {
+    const status = text(field(authVerification, 'status'))?.trim();
+    const authDetail = cleanRedactedText(text(field(authVerification, 'detail')) ?? '');
+
+    if (status === 'valid') {
+      const caps = field(parsed, 'capabilities');
+      const embedFlag = caps && typeof caps === 'object' ? field(caps, 'embed') : undefined;
+      const access: Access | undefined = embedFlag === true
+        ? 'Embed'
+        : embedFlag === false
+          ? 'Direct'
+          : (workspace ? workspaceAccess(workspace) : undefined);
+      const accountId = caps && typeof caps === 'object' ? allowlistedId(field(caps, 'account_id')) : null;
+      const accountConflict = checkAccountConflict(access, accountId, workspace, opts);
+      return {
+        reachability: 'passed',
+        authenticated: 'passed',
+        ...(access ? { access } : {}),
+        ...(accountId ? { accountId } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
+      };
+    }
+
+    if (status === 'invalid') {
+      const detail = authDetail || 'Straddle rejected the saved API key (HTTP 401).';
+      return {
+        reachability: 'passed',
+        authenticated: 'failed',
+        ...(workspace ? { workspace } : {}),
+        conflict: { kind: 'revoked-key', detail, retryable: true },
+        detail,
+      };
+    }
+
+    if (status === 'wrong_environment') {
+      const detail = authDetail || 'The saved API key belongs to the other Straddle environment.';
+      return {
+        reachability: apiReachable ? 'passed' : 'not-run',
+        authenticated: 'failed',
+        ...(workspace ? { workspace } : {}),
+        conflict: { kind: 'env-conflict', detail, retryable: true },
+        detail,
+      };
+    }
+
+    if (status === 'skipped') {
+      return {
+        reachability: apiReachable ? 'passed' : 'not-run',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        detail: authDetail || 'Credential verification was skipped.',
+      };
+    }
+
+    const classified = classifyAuthFailureText(authDetail);
+    if (classified) {
+      return {
+        reachability: apiReachable ? 'passed' : 'failed',
+        authenticated: 'failed',
+        ...(workspace ? { workspace } : {}),
+        conflict: classified,
+        detail: classified.detail,
+      };
+    }
+    return {
+      reachability: apiReachable ? 'passed' : 'failed',
+      authenticated: apiReachable ? 'failed' : 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: authDetail || apiClean || 'Straddle CLI authentication check failed.',
+    };
+  }
+
+  if (apiUnreachable) {
+    return {
+      reachability: 'failed',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: apiClean || 'Straddle API is unreachable.',
+    };
+  }
+
+  if (authRaw === 'not configured') {
+    return {
+      reachability: apiReachable ? 'passed' : 'not-run',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: 'No saved Straddle CLI credentials configured.',
+    };
+  }
+
+  return {
+    reachability: apiReachable ? 'passed' : 'failed',
+    authenticated: 'not-run',
+    ...(workspace ? { workspace } : {}),
+    detail: apiClean || 'Straddle CLI doctor did not verify credentials.',
+  };
+}
+
+export async function verifyCliSandbox(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  opts: VerifyCliSandboxOptions = {},
+): Promise<CliAuthReadResult> {
+  const environment = opts.environment ?? 'sandbox';
+  const platform = opts.platform ?? process.platform;
+  const timeoutMs = opts.timeoutMs ?? 8000;
+
+  const preConflicts = detectSandboxConflicts(env, {
+    environment,
+    savedLogin: opts.savedLogin,
+    expectedModel: opts.expectedModel,
+    expectedAccountId: opts.expectedAccountId,
+    workspace: opts.workspace,
+  });
+  if (preConflicts.length > 0) {
+    const primary = preConflicts[0]!;
+    return {
+      reachability: 'not-run',
+      authenticated: 'not-run',
+      ...(opts.workspace ? { workspace: opts.workspace } : {}),
+      conflict: primary,
+      detail: primary.detail,
+    };
+  }
+
+  let cliPath = opts.cliPath;
+  if (!cliPath) {
+    const cli = bundledCli();
+    if (cli.kind !== 'bundled') {
+      return { reachability: 'not-run', authenticated: 'not-run', detail: cli.reason };
+    }
+    cliPath = cli.path;
+  }
+
+  let configPath = opts.configPath;
+  let workspace = opts.workspace;
+  let savedLogin = opts.savedLogin;
+
+  if (!configPath) {
+    const store = cliStore(repo, env, platform, environment);
+    if (!store.configPath) {
+      return {
+        reachability: 'not-run',
+        authenticated: 'not-run',
+        detail: store.reason ?? 'Straddle CLI credentials store is unavailable.',
+      };
+    }
+    configPath = store.configPath;
+    workspace ??= store.workspace;
+    savedLogin ??= Boolean(store.present);
+
+    const storeConflicts = detectSandboxConflicts(env, {
+      environment,
+      savedLogin,
+      rejectAmbiguousShellKey: true,
+      expectedModel: opts.expectedModel,
+      expectedAccountId: opts.expectedAccountId,
+      workspace,
+    });
+    if (storeConflicts.length > 0) {
+      const primary = storeConflicts[0]!;
+      return {
+        reachability: 'not-run',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        conflict: primary,
+        detail: primary.detail,
+      };
+    }
+
+    if (!store.present) {
+      return {
+        reachability: 'not-run',
+        authenticated: 'not-run',
+        detail: 'No saved Straddle CLI credentials configured.',
+      };
+    }
+  }
+
+  const capabilities = opts.capabilities ?? probeCliCapabilities(cliPath, env, undefined, {
+    timeoutMs: Math.min(timeoutMs, PROBE_TIMEOUT_MS),
+    platform,
+    cwd: repo,
+  });
+  const childEnv = safeSubprocessEnv(environmentEnv(env, environment), { cwd: repo, platform });
+
+  if (capabilities.doctorVerifyAuth) {
+    const res = await runProbe(
+      cliPath,
+      ['doctor', '--verify-auth', '--json', '--config', configPath],
+      childEnv,
+      timeoutMs,
+      repo,
+      platform,
+      opts.signal,
+    );
+    if (res.timedOut) {
+      return {
+        reachability: 'failed',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        detail: 'Straddle CLI readiness check timed out.',
+      };
+    }
+    const parsed = parseJson(res.stdout);
+    const report = parseDoctorReport(parsed, workspace, opts);
+    if (report) return report;
+
+    const combined = cleanRedactedText(`${res.stderr}\n${res.stdout}`);
+    const classified = classifyAuthFailureText(combined);
+    if (classified) {
+      return {
+        reachability: 'passed',
+        authenticated: 'failed',
+        ...(workspace ? { workspace } : {}),
+        conflict: classified,
+        detail: classified.detail,
+      };
+    }
+    return {
+      reachability: 'failed',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: combined || 'Straddle CLI doctor returned an unreadable response.',
+    };
+  }
+
+  let reachability: SandboxCheckStatus = 'not-run';
+  if (capabilities.doctor) {
+    const docRes = await runProbe(
+      cliPath,
+      ['doctor', '--json', '--config', configPath],
+      childEnv,
+      timeoutMs,
+      repo,
+      platform,
+      opts.signal,
+    );
+    if (docRes.timedOut) {
+      return {
+        reachability: 'failed',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        detail: 'Straddle CLI doctor timed out.',
+      };
+    }
+    const parsedDoc = parseJson(docRes.stdout);
+    const docReport = parseDoctorReport(parsedDoc, workspace, opts);
+    if (docReport?.conflict) return docReport;
+    if (!docReport || docReport.reachability !== 'passed') {
+      return {
+        reachability: 'failed',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        detail: docReport?.detail ?? (cleanRedactedText(`${docRes.stderr}\n${docRes.stdout}`) || 'Straddle API is unreachable.'),
+      };
+    }
+    reachability = 'passed';
+  }
+
+  const accountsRes = await runProbe(
+    cliPath,
+    ['accounts', 'list', '--json', '--config', configPath],
+    childEnv,
+    timeoutMs,
+    repo,
+    platform,
+    opts.signal,
+  );
+  if (accountsRes.timedOut) {
+    return {
+      reachability: reachability === 'passed' ? 'passed' : 'failed',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: 'Authenticated Straddle CLI read timed out.',
+    };
+  }
+  if (accountsRes.status === 0) {
+    const parsedAccounts = parseJson(accountsRes.stdout);
+    if (parsedAccounts !== undefined) {
+      const data = field(parsedAccounts, 'data');
+      const first = Array.isArray(data) && data.length > 0 ? data[0] : undefined;
+      const accountId = allowlistedId(field(first, 'id'));
+      const accountConflict = checkAccountConflict('Embed', accountId, workspace, opts);
+      return {
+        reachability: 'passed',
+        authenticated: 'passed',
+        access: 'Embed',
+        ...(accountId ? { accountId } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
+      };
+    }
+  }
+
+  const accountsCombined = cleanRedactedText(`${accountsRes.stderr}\n${accountsRes.stdout}`);
+  if (/\b403\b|\bforbidden\b/i.test(accountsCombined)) {
+    const customersRes = await runProbe(
+      cliPath,
+      ['customers', 'list', '--json', '--config', configPath],
+      childEnv,
+      timeoutMs,
+      repo,
+      platform,
+      opts.signal,
+    );
+    if (customersRes.timedOut) {
+      return {
+        reachability: 'passed',
+        authenticated: 'not-run',
+        ...(workspace ? { workspace } : {}),
+        detail: 'Authenticated Straddle CLI read timed out.',
+      };
+    }
+    if (customersRes.status === 0 && parseJson(customersRes.stdout) !== undefined) {
+      const accountConflict = checkAccountConflict('Direct', null, workspace, opts);
+      return {
+        reachability: 'passed',
+        authenticated: 'passed',
+        access: 'Direct',
+        ...(workspace ? { workspace } : {}),
+        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
+      };
+    }
+    const customersCombined = cleanRedactedText(`${customersRes.stderr}\n${customersRes.stdout}`);
+    const customerConflict = classifyAuthFailureText(customersCombined);
+    return {
+      reachability: 'passed',
+      authenticated: 'failed',
+      ...(workspace ? { workspace } : {}),
+      ...(customerConflict ? { conflict: customerConflict } : {}),
+      detail: customerConflict?.detail ?? (customersCombined || 'Authenticated Straddle CLI read failed.'),
+    };
+  }
+
+  const classified = classifyAuthFailureText(accountsCombined);
+  if (classified) {
+    return {
+      reachability: 'passed',
+      authenticated: 'failed',
+      ...(workspace ? { workspace } : {}),
+      conflict: classified,
+      detail: classified.detail,
+    };
+  }
+
+  if (isNetworkFailureText(accountsCombined) && reachability !== 'passed') {
+    return {
+      reachability: 'failed',
+      authenticated: 'not-run',
+      ...(workspace ? { workspace } : {}),
+      detail: accountsCombined || 'Straddle API is unreachable.',
+    };
+  }
+
+  return {
+    reachability: reachability === 'passed' ? 'passed' : 'failed',
+    authenticated: reachability === 'passed' ? 'failed' : 'not-run',
+    ...(workspace ? { workspace } : {}),
+    detail: accountsCombined || 'Authenticated Straddle CLI read failed.',
+  };
+}
+
+function extractMcpToolErrorText(result: unknown): string {
+  const content = field(result, 'content');
+  if (Array.isArray(content)) {
+    const texts = content
+      .map((item) => text(field(item, 'text')))
+      .filter((item): item is string => Boolean(item));
+    if (texts.length > 0) return cleanRedactedText(texts.join(' '));
+  }
+  return cleanRedactedText(text(field(result, 'message')) ?? 'MCP tool returned an error.');
+}
+
+export async function verifyManagedMcpRead(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  opts: VerifyManagedMcpReadOptions = {},
+): Promise<ManagedMcpVerifyResult> {
+  const environment = opts.environment ?? 'sandbox';
+  const platform = opts.platform ?? process.platform;
+  const timeoutMs = opts.timeoutMs ?? 8000;
+  const exitTimeoutMs = opts.exitTimeoutMs ?? Math.min(timeoutMs, 3000);
+  const childEnv = safeSubprocessEnv(environmentEnv(env, environment), { cwd: opts.cwd, platform });
+
+  if (opts.signal?.aborted) {
+    return { status: 'failed', authenticated: 'not-run', initialized: false, cleanExit: false, detail: 'Managed MCP verification was cancelled.' };
+  }
+
+  let prepared;
+  try {
+    prepared = prepareCommand(command, [...args], childEnv, platform);
+  } catch (err) {
+    const detail = cleanRedactedText(err instanceof Error ? err.message : String(err));
+    return { status: 'failed', authenticated: 'not-run', initialized: false, cleanExit: false, detail };
+  }
+
+  const child = spawn(prepared.bin, prepared.args, {
+    ...prepared.options,
+    cwd: opts.cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  child.stdin?.on('error', () => { /* child may close stdin early on auth/config error */ });
+
+  let stderrText = '';
+  let stdoutBytes = 0;
+  let stdoutLineBuf = '';
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  let spawnError: string | null = null;
+  let protocolError: string | null = null;
+  const queuedResponses = new Map<string, Record<string, unknown>>();
+  let pending: {
+    id: string;
+    resolve: (msg: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+  } | null = null;
+
+  const failPending = (reason: string) => {
+    if (!pending) return;
+    const waiter = pending;
+    pending = null;
+    waiter.reject(new Error(reason));
+  };
+
+  const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+    child.once('error', (err) => {
+      spawnError = cleanRedactedText(err.message);
+      exited = true;
+      failPending(spawnError || 'Failed to spawn managed MCP process.');
+      resolveClose({ code: null, signal: null });
+    });
+    child.once('close', (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      failPending(cleanRedactedText(stderrText) || `Managed MCP process exited unexpectedly (code ${code ?? 'null'}).`);
+      resolveClose({ code, signal });
+    });
+  });
+
+  const handleLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const parsed = parseJson(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      protocolError = 'Managed MCP server returned malformed JSON-RPC output.';
+      failPending(protocolError);
+      return;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (record.jsonrpc !== '2.0') {
+      protocolError = 'Managed MCP server returned a non-JSON-RPC 2.0 message.';
+      failPending(protocolError);
+      return;
+    }
+    if (!('id' in record) || record.id === undefined || record.id === null) return;
+    const idKey = String(record.id);
+    if (pending && pending.id === idKey) {
+      const waiter = pending;
+      pending = null;
+      waiter.resolve(record);
+    } else {
+      queuedResponses.set(idKey, record);
+    }
+  };
+
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk: string) => {
+    stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+    if (stdoutBytes > MCP_MAX_STDOUT_BYTES) {
+      protocolError = 'Managed MCP server response exceeded size limit.';
+      failPending(protocolError);
+      return;
+    }
+    stdoutLineBuf += chunk;
+    for (let nl = stdoutLineBuf.indexOf('\n'); nl >= 0; nl = stdoutLineBuf.indexOf('\n')) {
+      const line = stdoutLineBuf.slice(0, nl);
+      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+      handleLine(line);
+    }
+  });
+  child.stdout?.on('end', () => {
+    if (stdoutLineBuf.trim()) {
+      const rest = stdoutLineBuf;
+      stdoutLineBuf = '';
+      handleLine(rest);
+    }
+  });
+
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', (chunk: string) => {
+    if (stderrText.length < MCP_MAX_STDERR_BYTES) {
+      stderrText += chunk.slice(0, MCP_MAX_STDERR_BYTES - stderrText.length);
+    }
+  });
+
+  let timedOut = false;
+  const killChild = () => {
+    if (!exited && child.pid) terminateProcessTree(child.pid, 'SIGKILL', childEnv, platform);
+  };
+  const onAbort = () => {
+    failPending('Managed MCP verification was cancelled.');
+    killChild();
+  };
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    failPending('Managed MCP verification timed out.');
+    killChild();
+  }, timeoutMs);
+
+  const sendMessage = (payload: Record<string, unknown>) => {
+    child.stdin?.write(`${JSON.stringify(payload)}\n`);
+  };
+
+  const request = (id: number, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const idKey = String(id);
+    if (protocolError) return Promise.reject(new Error(protocolError));
+    if (spawnError) return Promise.reject(new Error(spawnError));
+    if (exited) return Promise.reject(new Error(cleanRedactedText(stderrText) || 'Managed MCP process exited before answering.'));
+    sendMessage({ jsonrpc: '2.0', id, method, params });
+    const cached = queuedResponses.get(idKey);
+    if (cached) {
+      queuedResponses.delete(idKey);
+      return Promise.resolve(cached);
+    }
+    return new Promise((resolveReq, rejectReq) => {
+      pending = { id: idKey, resolve: resolveReq, reject: rejectReq };
+    });
+  };
+
+  let initialized = false;
+  let authenticated: SandboxCheckStatus = 'not-run';
+  let conflict: SandboxConflict | undefined;
+  let detail: string | undefined;
+  let toolUsed: string | undefined;
+
+  try {
+    const initResp = await request(1, 'initialize', {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: '@straddlecom/wizard', version: WIZARD_VERSION },
+    });
+    const initError = field(initResp, 'error');
+    if (initError && typeof initError === 'object') {
+      const msg = cleanRedactedText(text(field(initError, 'message')) ?? 'Managed MCP initialize failed.');
+      conflict = classifyAuthFailureText(msg);
+      authenticated = conflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
+      detail = conflict?.detail ?? msg;
+    } else if (!field(initResp, 'result') || typeof field(initResp, 'result') !== 'object') {
+      detail = 'Managed MCP initialize response was missing a valid result object.';
+    } else {
+      initialized = true;
+      sendMessage({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+
+      const runTool = async (id: number, name: string, toolArgs: Record<string, unknown>) => {
+        toolUsed = name;
+        return request(id, 'tools/call', { name, arguments: toolArgs });
+      };
+
+      const primaryTool = opts.toolName ?? 'straddle_get_account_context';
+      const primaryArgs = opts.toolArguments ?? {};
+      let callResp = await runTool(2, primaryTool, primaryArgs);
+
+      const isUnknownTool = (resp: Record<string, unknown>): boolean => {
+        const errObj = field(resp, 'error');
+        if (errObj && typeof errObj === 'object') {
+          const code = field(errObj, 'code');
+          const msg = text(field(errObj, 'message')) ?? '';
+          return code === -32601 || /unknown tool|tool not found|method not found/i.test(msg);
+        }
+        const resObj = field(resp, 'result');
+        if (resObj && typeof resObj === 'object' && field(resObj, 'isError') === true) {
+          return /unknown tool|tool not found/i.test(extractMcpToolErrorText(resObj));
+        }
+        return false;
+      };
+
+      if (!opts.toolName && isUnknownTool(callResp)) {
+        callResp = await runTool(3, 'straddle_api_read', { method: 'GET', path: '/v1/accounts' });
+      }
+
+      const callError = field(callResp, 'error');
+      const callResult = field(callResp, 'result');
+      if (callError && typeof callError === 'object') {
+        const msg = cleanRedactedText(text(field(callError, 'message')) ?? 'Managed MCP read failed.');
+        conflict = classifyAuthFailureText(msg);
+        authenticated = conflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
+        detail = conflict?.detail ?? msg;
+      } else if (!callResult || typeof callResult !== 'object' || Array.isArray(callResult)) {
+        authenticated = 'failed';
+        detail = 'Managed MCP tools/call response was missing a valid result object.';
+      } else if (field(callResult, 'isError') === true) {
+        const msg = extractMcpToolErrorText(callResult);
+        conflict = classifyAuthFailureText(msg);
+        authenticated = 'failed';
+        detail = conflict?.detail ?? msg;
+      } else {
+        authenticated = 'passed';
+      }
+    }
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleaned = cleanRedactedText(rawMsg || stderrText);
+    conflict = classifyAuthFailureText(cleaned) ?? classifyAuthFailureText(stderrText);
+    authenticated = conflict ? 'failed' : 'not-run';
+    detail = conflict?.detail ?? (timedOut ? 'Managed MCP verification timed out.' : cleaned || 'Managed MCP verification failed.');
+  } finally {
+    clearTimeout(deadline);
+    opts.signal?.removeEventListener('abort', onAbort);
+    try {
+      child.stdin?.end();
+    } catch { /* ignore */ }
+  }
+
+  let cleanExit = false;
+  if (!exited) {
+    const exitedInTime = await Promise.race([
+      closePromise.then(() => true),
+      new Promise<boolean>((resolveWait) => {
+        const exitTimer = setTimeout(() => resolveWait(false), exitTimeoutMs);
+        closePromise.then(() => clearTimeout(exitTimer));
+      }),
+    ]);
+    if (!exitedInTime) killChild();
+    await closePromise;
+  }
+  cleanExit = !timedOut && !spawnError && exitCode === 0 && exitSignal === null;
+
+  if (authenticated === 'passed' && !cleanExit) {
+    detail = 'Managed MCP process did not exit cleanly after closing stdin.';
+  }
+
+  const status: SandboxCheckStatus = initialized && authenticated === 'passed' && cleanExit && !conflict
+    ? 'passed'
+    : 'failed';
+
+  return {
+    status,
+    authenticated,
+    initialized,
+    cleanExit,
+    ...(toolUsed ? { tool: toolUsed } : {}),
+    ...(conflict ? { conflict } : {}),
+    ...(detail ? { detail: cleanRedactedText(detail) } : {}),
+  };
+}
+
 // Match the CLI's capability probe, not its cross-environment retry on a 401.
 // A denied accounts read alone says nothing about the validity of the key.
 export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{ access: Access } | { reason: string }> {
@@ -438,16 +1230,16 @@ export async function verifySandbox(key: string, cancel: AbortSignal): Promise<{
 // Use the CLI's normal per-user store, never a project path or a redirected config.
 // Only the bundled CLI sees the file contents. Its output never reaches the terminal.
 // The CLI resolves the store with Go's os.UserHomeDir: USERPROFILE on Windows, HOME elsewhere.
-export function cliStore(
+function openCliStore(
   repo: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
   environment: 'sandbox' | 'production' = 'sandbox',
-): CliStore {
+): { store: CliStore; writeValidatedEnv?: (absFile: string) => WriteEnvResult } {
   const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const config = join(home, '.config', 'straddle', 'config.toml');
   const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG override.';
-  if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { reason: unsafe };
+  if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { store: { reason: unsafe } };
   const safe = () => {
     const path = relative(realpathSync(repo), join(realpathSync(home), '.config', 'straddle', 'config.toml'));
     if (!isAbsolute(path) && !path.startsWith(`..${sep}`)) return false;
@@ -460,9 +1252,9 @@ export function cliStore(
   const childEnv = environmentEnv(env, environment);
   const options = { env: childEnv, timeout: 4000, windowsHide: true };
   try {
-    if (!safe()) return { reason: unsafe };
+    if (!safe()) return { store: { reason: unsafe } };
     const cli = bundledCli();
-    if (cli.kind !== 'bundled') return { reason: 'Install Wizard with optional packages to save a key for the CLI.' };
+    if (cli.kind !== 'bundled') return { store: { reason: 'Install Wizard with optional packages to save a key for the CLI.' } };
     const readStatus = () => {
       const check = spawnSync(cli.path, ['auth', 'status', '--json', '--config', config], {
         ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16_384,
@@ -480,7 +1272,7 @@ export function cliStore(
     };
     const status = readStatus();
     if (!status) {
-      return { reason: 'Check your CLI configuration with straddle auth status and try again.' };
+      return { store: { reason: 'Check your CLI configuration with straddle auth status and try again.' } };
     }
     const isLoginUnsupported = () => {
       const help = spawnSync(cli.path, ['auth', 'login', '--help'], {
@@ -521,48 +1313,217 @@ export function cliStore(
         }
       },
       writeEnv(targetFile: string): WriteEnvResult {
-        try {
-          if (!safe()) return { kind: 'failed', reason: unsafe };
-          const absFile = isAbsolute(targetFile) ? targetFile : resolve(repo, targetFile);
-          const run = spawnSync(cli.path, ['auth', 'write-env', '--file', absFile, '--json', '--config', config], {
-            env: safeSubprocessEnv(sandboxEnv(env), { cwd: repo, platform }),
-            cwd: repo,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeout: 8000,
-            maxBuffer: 16_384,
-            windowsHide: true,
-          });
-          if (run.status === 0) {
-            const parsed = parseJson(run.stdout ?? '');
-            const written = field(parsed, 'written') === true;
-            const reason = text(field(parsed, 'reason'));
-            const path = text(field(parsed, 'path')) ?? absFile;
-            const rawKeys = field(parsed, 'keys');
-            const keys = Array.isArray(rawKeys)
-              ? rawKeys.filter((k): k is string => typeof k === 'string' && ENV_KEY_NAME.test(k))
-              : ['STRADDLE_ENVIRONMENT', 'STRADDLE_API_KEY'];
-            if (!written && reason === 'already_set') return { kind: 'already_set', path, keys };
-            if (written) return { kind: 'written', path, keys };
-            return { kind: 'failed', reason: 'Unexpected response from `straddle auth write-env`.' };
-          }
-          const detail = redact(`${run.stderr ?? ''}\n${run.stdout ?? ''}`).trim();
-          if (/unknown (?:command|flag)/i.test(detail)) return { kind: 'unsupported', reason: UPGRADE_CLI_HINT };
-          const firstLine = detail.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
-          return { kind: 'failed', reason: firstLine || 'Could not write Sandbox credentials to the env file.' };
-        } catch {
-          return { kind: 'failed', reason: 'Could not run `straddle auth write-env`.' };
-        }
+        const validated = validateWriteEnvTarget(repo, targetFile, env, platform);
+        if ('reason' in validated) return { kind: 'failed', reason: validated.reason };
+        return writeValidatedEnv(validated.absFile);
       },
     } : {};
-    return {
-      present: status.present,
-      configPath: config,
-      workspace: status.workspace,
-      environmentsConfigured: status.environmentsConfigured,
-      ...sandboxActions,
+    const writeValidatedEnv = (absFile: string): WriteEnvResult => {
+      try {
+        if (!safe()) return { kind: 'failed', reason: unsafe };
+        const run = spawnSync(cli.path, ['auth', 'write-env', '--file', absFile, '--json', '--config', config], {
+          env: safeSubprocessEnv(sandboxEnv(env), { cwd: repo, platform }),
+          cwd: repo,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 8000,
+          maxBuffer: 16_384,
+          windowsHide: true,
+        });
+        if (run.status === 0) {
+          const parsed = parseJson(run.stdout ?? '');
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const out = `${run.stdout ?? ''}\n${run.stderr ?? ''}`;
+            if (/Usage:\s+straddle auth\b/i.test(out) && !/\bauth write-env\b/i.test(out)) {
+              return { kind: 'unsupported', reason: UPGRADE_CLI_HINT };
+            }
+            return { kind: 'failed', reason: 'Unexpected response from `straddle auth write-env`.' };
+          }
+          const written = field(parsed, 'written') === true;
+          const reason = text(field(parsed, 'reason'));
+          const path = text(field(parsed, 'path')) ?? absFile;
+          const rawKeys = field(parsed, 'keys');
+          const keys = validateSandboxEnvKeys(rawKeys);
+          if ('reason' in keys) return { kind: 'failed', reason: keys.reason };
+          if (!written && reason === 'already_set') return { kind: 'already_set', path, keys: keys.keys };
+          if (written) return { kind: 'written', path, keys: keys.keys };
+          return { kind: 'failed', reason: 'Unexpected response from `straddle auth write-env`.' };
+        }
+        const detail = redact(`${run.stderr ?? ''}\n${run.stdout ?? ''}`).trim();
+        if (/unknown (?:command|flag)/i.test(detail)) return { kind: 'unsupported', reason: UPGRADE_CLI_HINT };
+        const firstLine = detail.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+        return { kind: 'failed', reason: firstLine || 'Could not write Sandbox credentials to the env file.' };
+      } catch {
+        return { kind: 'failed', reason: 'Could not run `straddle auth write-env`.' };
+      }
     };
-  } catch { return { reason: unsafe }; }
+    return {
+      store: {
+        present: status.present,
+        configPath: config,
+        workspace: status.workspace,
+        environmentsConfigured: status.environmentsConfigured,
+        ...sandboxActions,
+      },
+      ...(environment === 'sandbox' ? { writeValidatedEnv } : {}),
+    };
+  } catch { return { store: { reason: unsafe } }; }
+}
+
+export function cliStore(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  environment: 'sandbox' | 'production' = 'sandbox',
+): CliStore {
+  return openCliStore(repo, env, platform, environment).store;
+}
+
+function isWithinDir(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+}
+
+function findEnclosingGitDir(startDir: string): string | null {
+  let current = startDir;
+  for (; ;) {
+    if (lstatSync(join(current, '.git'), { throwIfNoEntry: false })) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function validateSandboxEnvKeys(rawKeys: unknown): { keys: string[] } | { reason: string } {
+  if (rawKeys === undefined) return { keys: ['STRADDLE_ENVIRONMENT', 'STRADDLE_API_KEY'] };
+  if (!Array.isArray(rawKeys) || rawKeys.length === 0) {
+    return { reason: 'Unexpected empty env key list from `straddle auth write-env`.' };
+  }
+  const keys: string[] = [];
+  for (const item of rawKeys) {
+    if (typeof item !== 'string' || !ENV_KEY_NAME.test(item)) {
+      return { reason: 'Refused invalid env key name from `straddle auth write-env`.' };
+    }
+    if (BROWSER_EXPOSED_ENV_PREFIX.test(item)) {
+      return { reason: `Refused browser-exposed env key ${item}. Only server-only STRADDLE_ENVIRONMENT and STRADDLE_API_KEY are allowed.` };
+    }
+    if (!ALLOWED_SANDBOX_ENV_KEYS.has(item)) {
+      return { reason: `Refused unexpected env key ${item}. Only server-only STRADDLE_ENVIRONMENT and STRADDLE_API_KEY are allowed.` };
+    }
+    if (!keys.includes(item)) keys.push(item);
+  }
+  return { keys };
+}
+
+function validateWriteEnvTarget(
+  repo: string,
+  targetFile: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): { absFile: string } | { reason: string } {
+  const rawTarget = targetFile.trim();
+  if (!rawTarget || /[\0\r\n]/.test(targetFile)) {
+    return { reason: 'Env file path must be a non-empty path without line breaks.' };
+  }
+
+  let repoReal: string;
+  try {
+    repoReal = realpathSync(repo);
+  } catch {
+    return { reason: 'Could not resolve the project repository path.' };
+  }
+
+  const candidate = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(repoReal, rawTarget);
+  const relToRepo = relative(repoReal, candidate);
+  if (!relToRepo || relToRepo === '.' || relToRepo === '..' || relToRepo.startsWith(`..${sep}`) || isAbsolute(relToRepo)) {
+    return { reason: 'Refusing to write credentials outside the project repository.' };
+  }
+
+  const segments = relToRepo.split(/[\\/]+/).filter(Boolean);
+  const fileName = basename(candidate);
+  if (BROWSER_EXPOSED_ENV_PREFIX.test(fileName) || BROWSER_EXPOSED_FILENAME_TOKEN.test(fileName)) {
+    return { reason: `Refusing browser-exposed env filename ${fileName}. Use a server-only gitignored .env file such as .env.local.` };
+  }
+  if (segments.slice(0, -1).some((segment) => BROWSER_EXPOSED_PATH_SEGMENT.test(segment))) {
+    return { reason: `Refusing to write credentials inside a browser-exposed or metadata directory (${relToRepo}).` };
+  }
+  if (!ALLOWED_ENV_FILENAME.test(fileName) || DISALLOWED_ENV_FILENAME.test(fileName)) {
+    return { reason: `Refusing env filename ${fileName}. Use a gitignored Sandbox .env file such as .env.local or .env.` };
+  }
+
+  let walked = repoReal;
+  for (const dirSegment of segments.slice(0, -1)) {
+    walked = join(walked, dirSegment);
+    const stat = lstatSync(walked, { throwIfNoEntry: false });
+    if (!stat) return { reason: `Target directory for ${relToRepo} does not exist.` };
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return { reason: `Refusing to write credentials through symlink or non-directory path (${relToRepo}).` };
+    }
+  }
+
+  const parentReal = realpathSync(dirname(candidate));
+  if (!isWithinDir(repoReal, parentReal)) {
+    return { reason: 'Refusing to write credentials outside the project repository.' };
+  }
+
+  const absFile = join(parentReal, fileName);
+  const fileStat = lstatSync(absFile, { throwIfNoEntry: false });
+  if (fileStat) {
+    if (fileStat.isSymbolicLink()) {
+      return { reason: `Refusing to write credentials to symlink ${relToRepo}.` };
+    }
+    if (!fileStat.isFile()) {
+      return { reason: `Target env path ${relToRepo} must be a regular file.` };
+    }
+  }
+
+  if (findEnclosingGitDir(parentReal)) {
+    for (const redirectVar of GIT_REDIRECT_VARS) {
+      if (env[redirectVar]) {
+        return { reason: `Unset ${redirectVar} before writing credentials so Git can verify ${relToRepo}.` };
+      }
+    }
+    const safeGitEnv = safeSubprocessEnv(env, { cwd: parentReal, platform });
+    for (const key of Object.keys(safeGitEnv)) {
+      if (/^(?:GIT|STRADDLE)_/i.test(key)) delete safeGitEnv[key];
+    }
+    const gitBin = resolveExecutable('git', safeGitEnv, { cwd: parentReal, platform });
+    if (!gitBin) {
+      return { reason: 'git is required to verify .gitignore before writing credentials.' };
+    }
+    const tracked = spawnSync(gitBin, ['--no-optional-locks', '-C', parentReal, '--literal-pathspecs', 'ls-files', '--', fileName], {
+      cwd: parentReal,
+      env: safeGitEnv,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 4000,
+      maxBuffer: 16_384,
+      windowsHide: true,
+    });
+    if (tracked.status !== 0) {
+      return { reason: `Could not verify whether Git tracks ${relToRepo}.` };
+    }
+    if ((tracked.stdout ?? '').trim().length > 0) {
+      return { reason: `${relToRepo} is tracked by Git; remove it from the index and add it to .gitignore before writing Sandbox credentials.` };
+    }
+    const ignored = spawnSync(gitBin, ['--no-optional-locks', '-C', parentReal, 'check-ignore', '-q', '--', fileName], {
+      cwd: parentReal,
+      env: safeGitEnv,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 4000,
+      maxBuffer: 16_384,
+      windowsHide: true,
+    });
+    if (ignored.status === 1) {
+      return { reason: `${relToRepo} is not ignored by .gitignore; add ${fileName} to .gitignore before writing Sandbox credentials.` };
+    }
+    if (ignored.status !== 0) {
+      return { reason: `Could not verify .gitignore for ${relToRepo}.` };
+    }
+  }
+
+  return { absFile };
 }
 
 export function writeSandboxEnv(
@@ -575,9 +1536,13 @@ export function writeSandboxEnv(
   if (environment !== 'sandbox') {
     return { kind: 'failed', reason: 'Writing credentials to an env file is only allowed in Sandbox.' };
   }
-  const store = cliStore(repo, env, platform, 'sandbox');
-  if (!store.writeEnv) {
+  const validated = validateWriteEnvTarget(repo, targetFile, env, platform);
+  if ('reason' in validated) {
+    return { kind: 'failed', reason: validated.reason };
+  }
+  const { store, writeValidatedEnv } = openCliStore(repo, env, platform, 'sandbox');
+  if (!writeValidatedEnv) {
     return { kind: 'failed', reason: store.reason ?? 'Straddle CLI credentials store is unavailable.' };
   }
-  return store.writeEnv(targetFile);
+  return writeValidatedEnv(validated.absFile);
 }
