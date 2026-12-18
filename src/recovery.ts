@@ -45,6 +45,7 @@ const OMITTED_SCENARIO = /\b(?:skipped|declined|optional|not required|not applic
 const OMITTED_CHECK = new RegExp(`\\bnot run\\b|${OMITTED_SCENARIO.source}`, 'i');
 const PLACEHOLDER_CELL = /^(?:none|-|n\/a|\.+)$/i;
 const NETWORK_OR_SERVER_FAILURE = /\b(?:429|5\d\d|timeout|timed out|econnrefused|enotfound|econnreset|network|unreachable|dns|offline|rate[ -]?limit(?:ed|ing|s)?|too many requests)\b/i;
+const ACCOUNT_CONFLICT = /\b(?:account conflict|conflicting accounts?|wrong account|could not verify (?:sandbox |production )?account scope)\b|account scope.*(?:mismatch|conflict|disagree|does not match)/i;
 
 interface AuthSignal { readonly code: '401' | '403'; readonly detail: string }
 interface ConfigSignal { readonly kind: 'env-or-host' | 'live-key' | 'model-mismatch' | 'account-conflict'; readonly detail: string }
@@ -200,20 +201,20 @@ function sandboxAuthDraft(
   };
 }
 
-function mcpOauthDraft(auth: AuthSignal, stepTitle: 'Setup' | 'Test', managedMcp: boolean, report: string): StopDraft {
+function mcpOauthDraft(auth: AuthSignal, stepTitle: string, managedMcp: boolean, report: string): StopDraft {
   const check = stepTitle === 'Setup' ? 'API MCP authenticated (straddle-api)' : 'Authenticated read (straddle-api MCP)';
   if (auth.code === '403') {
     return {
       kind: 'mcp-oauth',
       headline: 'straddle-api MCP request rejected (HTTP 403)',
-      summary: `The required straddle-api MCP check was rejected with HTTP 403 (${auth.detail}). The Sandbox account bound to straddle-api MCP may lack permissions or point to the wrong account.`,
+      summary: `The required straddle-api MCP check was rejected with HTTP 403 (${auth.detail}). The connected account may lack permissions or be the wrong account.`,
       action: managedMcp
         ? `Check Sandbox permissions or run \`straddle auth login\` to switch accounts for managed \`straddle mcp stdio\`, then retry ${stepTitle}.`
         : `Check the account and permissions for \`straddle-api\` MCP in your coding agent, then retry ${stepTitle}.`,
-      signInTarget: 'straddle-api MCP (Sandbox account with required permissions)',
-      signInReason: 'The `straddle-api` MCP check returned HTTP 403 (forbidden). Verify your Sandbox account permissions and selection, or reconnect with an account that has access.',
-      canReconnectSandbox: managedMcp === true,
-      recheckItems: ['Sandbox account permissions for straddle-api MCP', check, report],
+      signInTarget: 'straddle-api MCP (account with required permissions)',
+      signInReason: 'The `straddle-api` MCP check returned HTTP 403 (forbidden). Verify the account and permissions, or reconnect with an account that has access.',
+      canReconnectSandbox: managedMcp,
+      recheckItems: ['Account permissions for straddle-api MCP', check, report],
     };
   }
   return {
@@ -287,7 +288,7 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
     if (!check || !result) continue;
     const cli = /^authenticated request\s*\(cli\)$|^cli authenticated/i.test(check);
     const apiMcp = /\bapi mcp authenticated\b/i.test(check);
-    hasCliRow ||= cli;
+    hasCliRow ||= cli && !rowMentions(row, OMITTED_CHECK);
     hasApiMcpRow ||= apiMcp;
     if (isNonBlockingCheck(result, row)) continue;
 
@@ -310,7 +311,7 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
       }
     } else if (/^(?:integration type|business model)$/i.test(check) && /mismatch|disagree|conflict/i.test(result)) {
       recordConfig('model-mismatch', result);
-    } else if (/^account(?: scope)?$/i.test(check) && /mismatch|disagree|conflict|wrong account/i.test(result)) {
+    } else if (/^account(?: scope)?$/i.test(check) && /mismatch|disagree|conflict|wrong account|does not match/i.test(result)) {
       recordConfig('account-conflict', result);
     } else if (isBlockingFailureResult(result)) {
       otherBlockers.push({ check: cleanUntrusted(check), detail: cleanUntrusted(result) });
@@ -327,7 +328,7 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
       recordConfig('live-key', item);
     } else if (/(?:business model|integration type).*(?:mismatch|disagree|conflict)|(?:mismatch|disagree|conflict).*(?:business model|integration type|sandbox key)/i.test(item)) {
       recordConfig('model-mismatch', item);
-    } else if (/\b(?:account conflict|conflicting accounts?|wrong account)\b|account scope.*(?:mismatch|conflict|disagree)/i.test(item)) {
+    } else if (ACCOUNT_CONFLICT.test(item)) {
       recordConfig('account-conflict', item);
     } else if (/environment not explicitly selected|resolved default only|STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL|not the sandbox host|environment other than sandbox|conflicting.*(?:environment|host)|host conflict|disagree/i.test(item)) {
       recordConfig('env-or-host', item);
@@ -405,7 +406,7 @@ function diagnoseSetupReport(
         kind: 'config',
         headline: 'Sandbox account conflict',
         summary: `Setup blocked on a Sandbox account conflict (${setup.configConflict.detail}).`,
-        action: 'Switch to a matching Sandbox account with `straddle auth login` (never paste an API key in chat) or update your business model answer, then retry Setup without starting over.',
+        action: 'Switch to the matching Sandbox account with `straddle auth login`, then retry Setup without starting over.',
         canReconnectSandbox: true,
         recheckItems: ['Sandbox account scope check', 'Authenticated request (CLI)', report],
       };
@@ -447,7 +448,7 @@ function diagnoseSetupReport(
 
 function diagnoseAgentAuth(
   receipt: Receipt,
-  events: readonly ObservedEvent[],
+  text: string,
   stepTitle: string,
   env?: NodeJS.ProcessEnv,
 ): StopDraft | null {
@@ -455,8 +456,6 @@ function diagnoseAgentAuth(
   const client: ClientName = receipt.client;
   const loginCommand = LOGIN_COMMAND[client];
   const label = CLIENT_LABEL[client];
-  const abort = receipt.stateReason ? undefined : events.findLast((e) => e.kind === 'marker' && e.marker.kind === 'abort');
-  const text = sanitize(receipt.stateReason || (abort?.kind === 'marker' && abort.marker.reason) || '');
   const mentionsLogin = text.toLowerCase().includes(loginCommand.toLowerCase());
   if (!mentionsLogin && /straddle auth login|STRADDLE_API_KEY|straddle-api|sandbox/i.test(text)) return null;
   const signedOut = mentionsLogin
@@ -575,14 +574,8 @@ function diagnoseStraddleConfig(
       [`STRADDLE_ENVIRONMENT=${environment} check`, 'STRADDLE_BASE_URL check', ...stepChecks],
     );
   }
-  if (!production && config.conflicts?.some((c) => c.kind === 'shell-cli-conflict')) {
-    return shellConfigDraft(ctx,
-      'Shell API key conflicts with saved Straddle CLI login',
-      `Both STRADDLE_API_KEY in this shell and a saved Straddle CLI login are present (${joined}).`,
-      'Unset STRADDLE_API_KEY (and any conflicting STRADDLE_ENVIRONMENT/STRADDLE_BASE_URL) to use the saved CLI login, or set STRADDLE_ENVIRONMENT=sandbox explicitly',
-      ['Sandbox credential source check', 'STRADDLE_ENVIRONMENT=sandbox check', ...stepChecks],
-    );
-  }
+  const sourceConflict = config.conflicts?.find(c => c.kind === 'shell-cli-conflict');
+  if (!production && sourceConflict) return diagnoseSandboxConflict(sourceConflict, ctx, false);
   if (config.key === 'missing' && !config.savedLogin) {
     if (!production) return sandboxAuthDraft('missing', stepTitle, `${stepTitle} step`);
     return shellConfigDraft(ctx,
@@ -706,9 +699,9 @@ function diagnoseSandboxConflict(
     case 'shell-cli-conflict':
       return shellConfigDraft(ctx,
         'Shell API key conflicts with saved Straddle CLI login',
-        `Both STRADDLE_API_KEY in this shell and a saved Straddle CLI login are present (${detail}).`,
-        'Unset STRADDLE_API_KEY (and any conflicting STRADDLE_ENVIRONMENT/STRADDLE_BASE_URL) to use the saved CLI login, or declare STRADDLE_ENVIRONMENT=sandbox explicitly',
-        ['Sandbox credential source check', 'STRADDLE_ENVIRONMENT=sandbox check', ...stepChecks],
+        'Wizard cannot confirm that the shell key and saved CLI login belong to the same Sandbox account.',
+        'Unset STRADDLE_API_KEY and clear any conflicting STRADDLE_ENVIRONMENT or STRADDLE_BASE_URL to use the saved CLI login',
+        ['Sandbox credential source check', ...stepChecks],
       );
     case 'account-conflict':
       return {
@@ -717,10 +710,10 @@ function diagnoseSandboxConflict(
         summary: `The active ${target} account conflicts with this integration (${detail}).`,
         action: production
           ? `Select the matching Production account, then run \`${ctx.continueCommand}\` again.`
-          : `Switch to a matching Sandbox account with \`straddle auth login\` or update your business model answer, then retry ${stepTitle} without starting over.`,
+          : `Switch to the matching Sandbox account with \`straddle auth login\`, then retry ${stepTitle} without starting over.`,
         canReconnectSandbox: !production,
         canRetryStep: !production,
-        recheckItems: [`${target} account scope and business model check`, ...stepChecks],
+        recheckItems: [`${target} account scope check`, ...stepChecks],
       };
     default: {
       const exhaustive: never = conflict.kind;
@@ -730,23 +723,21 @@ function diagnoseSandboxConflict(
 }
 
 function diagnoseStopReason(
-  receipt: Receipt,
-  events: readonly ObservedEvent[],
+  raw: string,
   ctx: StopContext,
   managedMcp: boolean,
 ): StopDraft | null {
-  const abort = receipt.stateReason
-    ? undefined
-    : events.findLast((e) => e.kind === 'marker' && e.marker.kind === 'abort');
-  const raw = sanitize(receipt.stateReason || (abort?.kind === 'marker' && abort.marker.reason) || '').trim();
-  if (!raw || NETWORK_OR_SERVER_FAILURE.test(raw) || OMITTED_CHECK.test(raw)) return null;
+  if (!raw || NETWORK_OR_SERVER_FAILURE.test(raw) || OMITTED_CHECK.test(raw) || /\b(?:straddle-docs|docs mcp)\b/i.test(raw)) return null;
   const detail = cleanUntrusted(raw);
 
   if (!ctx.production && /\b(?:production key.*sandbox|sandbox.*production key|live (?:api )?key|sk_live_)\b/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'live-key-in-sandbox', detail, retryable: false }, ctx, managedMcp);
   }
-  if (/\b(?:host conflict|conflicting host)\b|STRADDLE_BASE_URL.*(?:conflict|disagree|not the (?:sandbox|production) host)/i.test(raw)) {
+  if (/\b(?:host conflict|conflicting host)\b|STRADDLE_BASE_URL.*(?:conflict|disagree|(?:does not target|not) the (?:sandbox|production) host)/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'host-conflict', detail, retryable: false }, ctx, managedMcp);
+  }
+  if (/rejected the saved api key/i.test(raw)) {
+    return diagnoseSandboxConflict({ kind: 'revoked-key', detail, retryable: true }, ctx, managedMcp);
   }
   if (/\b(?:env(?:ironment)? conflict|conflicting environment|wrong[_ ]environment)\b|STRADDLE_ENVIRONMENT.*(?:conflict|disagree|not (?:sandbox|production))/i.test(raw)) {
     const retryable = /\bwrong[_ ]environment\b/i.test(raw) && !/STRADDLE_ENVIRONMENT/i.test(raw);
@@ -755,8 +746,16 @@ function diagnoseStopReason(
   if (/\bshell[- ]cli[- ]conflict\b|shell.*STRADDLE_API_KEY.*saved.*CLI/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'shell-cli-conflict', detail, retryable: false }, ctx, managedMcp);
   }
-  if (/\b(?:account conflict|conflicting accounts?|account scope (?:mismatch|conflict))\b/i.test(raw)) {
+  if (ACCOUNT_CONFLICT.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'account-conflict', detail, retryable: true }, ctx, managedMcp);
+  }
+  if (/\b(?:straddle-api|api mcp|oauth)\b/i.test(raw)) {
+    const code = classifyHttpAuthCode(raw);
+    if (code === 'other') return null;
+    const managed = managedMcp && !/\b(?:oauth|hosted)\b/i.test(raw);
+    if (!managed || !ctx.production) {
+      return mcpOauthDraft({ code, detail }, ctx.stepTitle, managed, `${ctx.stepTitle} step`);
+    }
   }
   if (/\b(?:revoked (?:api |sandbox |production )?key|key (?:is |was )?revoked|invalid (?:api )?key)\b|(?:sandbox|straddle|api key).*\b401\b|\b401\b.*\b(?:revoked|unauthorized)\b/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'revoked-key', detail, retryable: true }, ctx, managedMcp);
@@ -1060,17 +1059,22 @@ export function diagnoseStop(opts: {
     });
   }
 
+  // A pre-launch blocker belongs to this attempt, but a generic process exit can hide the agent's actual stop.
+  const abort = !receipt.stateReason || /\b(?:exit(?:ed)?|ended by signal|STRADDLE_ABORT)\b/i.test(receipt.stateReason)
+    ? events.findLast(e => e.kind === 'marker' && e.marker.kind === 'abort')
+    : undefined;
+  const reason = sanitize((abort?.kind === 'marker' && abort.marker.reason) || receipt.stateReason || '').trim();
   const draft =
-    diagnoseAgentAuth(receipt, events, stepTitle, env)
+    diagnoseAgentAuth(receipt, reason, stepTitle, env)
     ?? (step === 'straddle-setup' ? null : diagnosePlanApproval(items, step, opts.integrationReportText))
     ?? (planOnly ? null : diagnoseSandboxConflict(opts.conflict, ctx, managedMcp))
+    ?? (planOnly ? null : diagnoseStopReason(reason, ctx, managedMcp))
     ?? (planOnly ? null : diagnoseStraddleConfig(config, receipt, ctx, env))
     ?? (planOnly || production ? null : diagnoseSetupReport(opts.setupReportText, items, ctx, managedMcp))
     ?? (planOnly || production ? null : diagnoseModelMismatch(sandbox, receipt, stepTitle, opts.planIntegrationType))
     ?? (planOnly ? null : diagnoseGoLiveReport(ctx, opts.goLiveReportText))
     ?? (planOnly || production ? null : diagnoseTestEvidence(ctx, opts.testEvidenceText, managedMcp))
     ?? (planOnly || production ? null : diagnoseIntegrationReport(ctx, opts.integrationReportText))
-    ?? (planOnly ? null : diagnoseStopReason(receipt, events, ctx, managedMcp))
     ?? diagnoseBlockedOrAborted(receipt, items, events, ctx);
   return buildStopRecovery(ctx, draft);
 }

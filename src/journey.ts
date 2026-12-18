@@ -104,7 +104,7 @@ export function cliSupportsManagedMcp(
   });
   if (help.status !== 0) return false;
   const out = `${help.stdout ?? ''}\n${help.stderr ?? ''}`;
-  return !/unknown command/i.test(out) && /\bstdio\b/i.test(out);
+  return !/unknown (?:command|flag)/i.test(out) && /\bmcp stdio\b/i.test(out);
 }
 
 export function resolveManagedMcp(
@@ -113,13 +113,21 @@ export function resolveManagedMcp(
   environment: 'sandbox' | 'production',
   sandbox?: SandboxSession,
 ): ManagedMcpServer | undefined {
-  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return;
-  if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return;
+  if (!canUseSavedMcp(env, environment, sandbox)) return;
   const cli = bundledCli();
   if (cli.kind !== 'bundled' || !cliSupportsManagedMcp(cli, env)) return;
+  return verifiedMcpServer(cli.path, repo, env, environment);
+}
+
+function canUseSavedMcp(env: NodeJS.ProcessEnv, environment: 'sandbox' | 'production', sandbox?: SandboxSession): boolean {
+  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return false;
+  return sandbox?.kind !== 'plan' && sandbox?.kind !== 'setup';
+}
+
+function verifiedMcpServer(cliPath: string, repo: string, env: NodeJS.ProcessEnv, environment: 'sandbox' | 'production'): ManagedMcpServer | undefined {
   const store = cliStore(repo, env, process.platform, environment);
   if (!store.configPath || !store.present || !store.environmentsConfigured?.includes(environment)) return;
-  const server = managedMcpServer(cli.path, store.configPath, environment);
+  const server = managedMcpServer(cliPath, store.configPath, environment);
   // Status can also report a legacy single-slot login. EOF validates the actual slot without an API request.
   const check = spawnSync(server.command, server.args, { env: environmentEnv(env, environment), stdio: 'ignore', timeout: 4000, windowsHide: true });
   return check.status === 0 ? server : undefined;
@@ -1409,7 +1417,6 @@ function readinessDetailRows(
   env: NodeJS.ProcessEnv,
   sandbox?: SandboxSession,
   environment: 'sandbox' | 'production' = 'sandbox',
-  mcp?: ManagedMcpServer,
 ): [string, string][] {
   const config = straddleConfiguration(env, environment === 'production' ? receipt.repo : undefined, environment);
   const resume = wizardCmd('resume', { env });
@@ -1423,8 +1430,13 @@ function readinessDetailRows(
   if (client.loggedIn !== null) rows.push(['Agent login', client.loggedIn ? 'logged in' : 'not logged in']);
   const cli = bundledCli();
   rows.push(['Straddle CLI', cliSummary(cli)]);
-  if (receipt.mode !== 'manual' && supportsClientManagedMcp(client.name) && cli.kind === 'bundled' && !cliSupportsManagedMcp(cli, env)) {
-    rows.push(['Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`]);
+  let mcp: ManagedMcpServer | undefined;
+  if (receipt.mode !== 'manual' && supportsClientManagedMcp(client.name) && cli.kind === 'bundled') {
+    if (!cliSupportsManagedMcp(cli, env)) {
+      rows.push(['Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`]);
+    } else if (canUseSavedMcp(env, environment, sandbox)) {
+      mcp = verifiedMcpServer(cli.path, receipt.repo, env, environment);
+    }
   }
   const pluginState: string = client.plugin.state;
   const installed = pluginState === 'installed'
@@ -1480,23 +1492,6 @@ function readinessDetailRows(
       : sandbox ? 'Sandbox selected in Wizard. Check your agent’s own environment before making requests.' : `${config.environment} in your shell${override}`],
   );
   return rows;
-}
-
-function printReadiness(
-  io: Prompter,
-  receipt: Receipt,
-  bundle: Bundle,
-  client: ClientState,
-  env: NodeJS.ProcessEnv,
-  sandbox?: SandboxSession,
-  environment: 'sandbox' | 'production' = 'sandbox',
-  mcp?: ManagedMcpServer,
-): void {
-  io.say(io.bold(`Checking ${client.label}`));
-  for (const [label, value] of readinessDetailRows(receipt, bundle, client, env, sandbox, environment, mcp)) {
-    row(io, label, value);
-  }
-  io.say();
 }
 
 function printReadinessSummary(
@@ -1650,8 +1645,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   const result = await checkClient(opts, inspect, name, bundle, {
     manual, switchOption, stopOption,
     accept: (client) => {
-      const mcp = manual ? undefined : resolveManagedMcp(receipt.repo, opts.env, environment, opts.sandbox);
-      const rows = readinessDetailRows(receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      const rows = readinessDetailRows(receipt, bundle, client, opts.env, opts.sandbox, environment);
       readinessDetails = [`Checking ${client.label}`, ...rows.map(([label, value]) => `${label}: ${value}`)];
       if (opts.workspace) {
         opts.workspace.setReadinessDetails(readinessDetails);
@@ -1659,7 +1653,9 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
       } else if (io.isInteractive) {
         printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, false);
       } else {
-        printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+        io.say(io.bold(`Checking ${client.label}`));
+        for (const [label, value] of rows) row(io, label, value);
+        io.say();
       }
       // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
       return manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified');

@@ -23,6 +23,7 @@ import { Prompter } from '../src/ui.ts';
 import { ROOT, SKILLS_SOURCE, tempDir, writeFiles } from './helpers.ts';
 
 const SECRET = 'sk_test_never_leak_managed_mcp_secret';
+const OMP_SERVERS = 'straddle-managed-mcp:straddle-api-managed,straddle-managed-mcp:straddle-docs';
 const BASE_LAUNCH = {
   skill: 'straddle-setup',
   repo: '/repo',
@@ -40,7 +41,10 @@ function capturePrompter() {
 }
 
 function binaryAvailable(bin: string): boolean {
-  return spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5_000 }).status === 0;
+  const version = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5_000 });
+  if ((version.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return false;
+  assert.equal(version.status, 0, `${bin} --version failed: ${version.error?.message ?? version.stderr}`);
+  return true;
 }
 
 test('Claude Code managed launch enforces --strict-mcp-config with straddle-api stdio and straddle-docs http, while non-managed omits strict flags', () => {
@@ -93,7 +97,7 @@ test('OMP managed launch isolates via omp-mcp plugin dir, straddle-api-managed, 
   assert.equal('straddle-api' in mcpJson.mcpServers, false);
   if (process.platform !== 'win32') {
     assert.equal(statSync(join(ompDir, 'mcp.json')).mode & 0o777, 0o600);
-    assert.equal(statSync(join(ompDir, 'plugin.json')).mode & 0o777, 0o600);
+    assert.equal(statSync(join(ompDir, '.claude-plugin', 'plugin.json')).mode & 0o777, 0o600);
   }
 
   const managed = launchCommand({
@@ -110,7 +114,7 @@ test('OMP managed launch isolates via omp-mcp plugin dir, straddle-api-managed, 
   assert.equal(managed.args[pluginIndex + 1], ompDir);
   const onlyMcpIndex = managed.args.indexOf('--only-mcp');
   assert.ok(onlyMcpIndex >= 0);
-  assert.equal(managed.args[onlyMcpIndex + 1], 'straddle-api-managed,straddle-docs');
+  assert.equal(managed.args[onlyMcpIndex + 1], OMP_SERVERS);
   assert.equal(JSON.stringify(managed).includes(SECRET), false);
 
   const standalone = launchCommand({
@@ -336,25 +340,82 @@ test('live smoke: real codexManagedMcp verifies clean and conflicting-URL config
   assert.equal(readFileSync(configTomlPath, 'utf8'), configToml);
 });
 
-test('live smoke: installed claude and omp expose the exact isolation flags Wizard passes', () => {
-  if (binaryAvailable('claude')) {
-    const help = spawnSync('claude', ['--help'], { encoding: 'utf8', timeout: 10_000 });
-    assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /--strict-mcp-config\b/);
-    assert.match(help.stdout, /--mcp-config\b/);
-    assert.match(help.stdout, /--plugin-dir\b/);
-  }
-  if (binaryAvailable('omp')) {
-    const home = tempDir('live-omp-home');
-    const xdg = join(home, 'xdg');
-    const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: xdg };
-    const help = spawnSync('omp', ['--help'], { encoding: 'utf8', timeout: 10_000, env });
-    assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /--only-mcp\b/);
-    assert.match(help.stdout, /--plugin-dir\b/);
-    const parseCheck = spawnSync('omp', ['--only-mcp', 'straddle-api-managed,straddle-docs', '--version'], { encoding: 'utf8', timeout: 10_000, env });
-    assert.equal(parseCheck.status, 0, parseCheck.stderr + parseCheck.stdout);
-  }
+test('live smoke: Claude lists only the managed API and docs servers despite a conflicting hosted config', t => {
+  if (!binaryAvailable('claude')) return t.skip('claude is not installed');
+  const home = tempDir('live-claude-home');
+  const repo = tempDir('live-claude-repo');
+  const pluginDir = tempDir('live-claude-plugin');
+  const hosted = JSON.stringify({
+    mcpServers: {
+      'straddle-api': { type: 'http', url: 'http://127.0.0.1:1/hosted' },
+      unrelated: { type: 'http', url: 'http://127.0.0.1:1/other' },
+    }
+  });
+  writeFileSync(join(home, '.claude.json'), hosted);
+  writeFileSync(join(repo, '.mcp.json'), hosted);
+  writeFileSync(join(pluginDir, '.mcp.json'), hosted);
+  const mcp = { command: process.execPath, args: ['-e', 'process.exit(0)'], environment: 'sandbox' } as const;
+  const cmd = agentCommand({ client: 'claude', repo, pluginDir, resume: null, mcp }, '');
+  const docs = 'http://127.0.0.1:1/docs';
+  const args = cmd.args.slice(0, -1).map(arg => arg.replace(DOCS_MCP_URL, docs));
+  const input = ['initialize', 'mcp_status'].map(subtype =>
+    JSON.stringify({ type: 'control_request', request_id: subtype, request: { subtype } })).join('\n') + '\n';
+  const run = spawnSync(cmd.bin, [...args, '--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--no-session-persistence'], {
+    cwd: repo, input, encoding: 'utf8', timeout: 15_000,
+    env: { HOME: home, PATH: process.env.PATH, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const status = run.stdout.trim().split('\n').map(line => JSON.parse(line)).find(msg => msg.response?.request_id === 'mcp_status');
+  const servers = status.response.response.mcpServers as { name: string; config: unknown }[];
+  assert.deepEqual(Object.fromEntries(servers.map(server => [server.name, server.config])), {
+    'straddle-api': { type: 'stdio', command: mcp.command, args: mcp.args },
+    'straddle-docs': { type: 'http', url: docs },
+  });
+});
+
+test('live smoke: OMP loads both plugin servers and excludes competing user servers without a model request', t => {
+  if (!binaryAvailable('omp')) return t.skip('omp is not installed');
+  const home = tempDir('live-omp-home');
+  const repo = tempDir('live-omp-repo');
+  const fixture = join(home, 'server.cjs');
+  const server = (name: string) => ({ command: process.execPath, args: [fixture, name] });
+  writeFiles(home, {
+    '.omp/agent/config.yml': 'mcp:\n  shared: false\n',
+    '.omp/agent/mcp.json': JSON.stringify({
+      mcpServers: {
+        'straddle-api': server('hosted'),
+        'straddle-api-managed': server('shadow'),
+      }
+    }),
+    'server.cjs': `
+      const name = process.argv[2];
+      require('node:fs').writeFileSync(require('node:path').join(__dirname, name), 'started');
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const msg = JSON.parse(line);
+        if (!('id' in msg)) return;
+        const result = msg.method === 'initialize'
+          ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name, version: '1' } }
+          : { tools: [{ name: name + '_fixture', description: 'Read fixture', inputSchema: { type: 'object', properties: {} } }] };
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
+      });
+    `,
+  });
+  const mcp = { ...server('managed'), environment: 'sandbox' as const };
+  const mcpPluginDir = writeManagedMcpPluginDir(home, 'omp', mcp, SKILLS_SOURCE);
+  const configPath = join(mcpPluginDir, 'mcp.json');
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  config.mcpServers['straddle-docs'] = server('docs');
+  writeFileSync(configPath, JSON.stringify(config));
+  const cmd = agentCommand({ client: 'omp', repo, pluginDir: SKILLS_SOURCE, mcpPluginDir, mcp, resume: null }, '');
+  const run = spawnSync(cmd.bin, [...cmd.args.slice(0, -2), '--mode', 'rpc', '--no-session', '--offline', '--model', 'openai/gpt-5.2'], {
+    cwd: repo, input: '{"type":"get_state"}\n', encoding: 'utf8', timeout: 20_000,
+    env: { HOME: home, PATH: process.env.PATH, XDG_CONFIG_HOME: join(home, 'xdg'), OMP_MCP_STARTUP_TIMEOUT_MS: '0', OMP_MCP_TIMEOUT_MS: '3000' },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /\b\w+_managed_fixture\b/);
+  assert.match(run.stdout, /\b\w+_docs_fixture\b/);
+  assert.equal(existsSync(join(home, 'hosted')), false);
+  assert.equal(existsSync(join(home, 'shadow')), false);
 });
 
 test('cliSupportsManagedMcp accepts dev CLIs supporting mcp stdio --help and rejects CLIs without it', () => {
@@ -391,6 +452,7 @@ test('cliSupportsManagedMcp accepts dev CLIs supporting mcp stdio --help and rej
 
   const parentHelpOnly = makeCli('straddle-parent-help', `
     echo 'Usage: straddle mcp [command]'
+    echo '  stdio   Forward messages over stdio'
     exit 0
   `);
   assert.equal(cliSupportsManagedMcp({ path: parentHelpOnly, version: '1.3.0' }, {}), false);
@@ -503,7 +565,7 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 const pluginDir = args[args.indexOf('--plugin-dir') + 1];
 const mcpJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp.json'), 'utf8'));
-const pluginJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
+const pluginJson = JSON.parse(fs.readFileSync(path.join(pluginDir, '.claude-plugin', 'plugin.json'), 'utf8'));
 fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
   args,
   pluginDir,
@@ -546,7 +608,8 @@ process.exit(Number(process.env.FAKE_OMP_EXIT || '0'));
   assert.equal(okExit.code, 0);
   assert.equal(okSession.managedMcp, true);
   const captured = JSON.parse(readFileSync(recordPath, 'utf8'));
-  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], 'straddle-api-managed,straddle-docs');
+  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], OMP_SERVERS);
+  assert.equal(captured.pluginJson.mcpServers, './mcp.json');
   assert.deepEqual(captured.mcpJson, {
     mcpServers: {
       'straddle-api-managed': { command: mcp.command, args: mcp.args },
@@ -712,7 +775,7 @@ fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({ args, pluginDir
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), { kind: 'exited', code: 0, signal: null });
   const captured = JSON.parse(readFileSync(recordPath, 'utf8'));
-  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], 'straddle-api-managed,straddle-docs');
+  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], OMP_SERVERS);
   assert.deepEqual(captured.mcpJson, {
     mcpServers: {
       'straddle-api-managed': { command: binary, args: ['mcp', 'stdio', '--config', configPath] },

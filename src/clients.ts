@@ -1412,7 +1412,8 @@ export function mcpRemovePlan(state: McpClientState, env?: NodeJS.ProcessEnv): M
 export const MANAGED_MCP_CLIENTS = ['claude', 'codex', 'opencode', 'omp'] as const;
 export type ManagedMcpClientName = (typeof MANAGED_MCP_CLIENTS)[number];
 export const OMP_MANAGED_API_MCP_NAME = 'straddle-api-managed';
-const OMP_MANAGED_MCP_SERVERS = `${OMP_MANAGED_API_MCP_NAME},straddle-docs`;
+const OMP_PLUGIN_NAME = 'straddle-managed-mcp';
+const OMP_MANAGED_MCP_SERVERS = `${OMP_PLUGIN_NAME}:${OMP_MANAGED_API_MCP_NAME},${OMP_PLUGIN_NAME}:straddle-docs`;
 
 export function supportsClientManagedMcp(client: ClientName): client is ManagedMcpClientName {
   return (MANAGED_MCP_CLIENTS as readonly string[]).includes(client);
@@ -1494,8 +1495,12 @@ export function writeManagedMcpPluginDir(runDir: string, client: 'omp', mcp: Man
     },
   }, null, 2);
   writeFileSync(join(dir, 'mcp.json'), `${mcpConfig}\n`, { mode: 0o600, flag: 'wx' });
-  writeFileSync(join(dir, 'plugin.json'), `${JSON.stringify({
-    name: 'straddle-managed-mcp',
+  // OMP discovers --plugin-dir servers through the manifest and qualifies each name with the plugin name.
+  const manifestDir = join(dir, '.claude-plugin');
+  mkdirSync(manifestDir, { mode: 0o700 });
+  writeFileSync(join(manifestDir, 'plugin.json'), `${JSON.stringify({
+    name: OMP_PLUGIN_NAME,
+    mcpServers: './mcp.json',
     version: '0.1.0',
     description: 'Wizard-managed Straddle API stdio MCP',
   }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });

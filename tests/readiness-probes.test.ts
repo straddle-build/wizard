@@ -73,6 +73,15 @@ exit 1
     doctorVerifyAuth: true,
   });
 
+  const parentHelp = writeExecutableScript(dir, 'straddle-parent', `#!/bin/sh
+echo 'Usage: straddle [command]'
+echo '  doctor  Check health'
+echo '  stdio   Forward messages over stdio'
+`);
+  const parentCaps = probeCliCapabilities(parentHelp, { PATH: process.env.PATH });
+  assert.equal(parentCaps.mcpStdio, false);
+  assert.equal(parentCaps.doctor, false);
+
   // Dev/unversioned binary supporting all commands (version string does not match >= 1.4.0 semver).
   const devCli = writeExecutableScript(dir, 'straddle-dev', `#!/bin/sh
 if [ -n "$STRADDLE_API_KEY" ]; then
@@ -151,15 +160,15 @@ exit 2
   assert.equal(missingCaps.doctor, false);
   assert.ok(missingCaps.error && missingCaps.error.length > 0);
   assert.doesNotMatch(missingCaps.error, /sk_test_secret_binary_1234567890/);
+});
 
-  // Real bundled CLI matches observed Cobra help behavior without throwing.
+test('the bundled CLI exposes doctor', t => {
   const cli = bundledCli();
-  if (cli.kind === 'bundled') {
-    const realCaps = probeCliCapabilities(cli.path, { PATH: process.env.PATH }, cli.version);
-    assert.equal(realCaps.version, cli.version);
-    assert.equal(realCaps.doctor, true);
-    assert.equal(realCaps.error, undefined);
-  }
+  if (cli.kind !== 'bundled') return t.skip(cli.reason);
+  const realCaps = probeCliCapabilities(cli.path, { PATH: process.env.PATH }, cli.version);
+  assert.equal(realCaps.version, cli.version);
+  assert.equal(realCaps.doctor, true);
+  assert.equal(realCaps.error, undefined);
 });
 
 test('detectSandboxConflicts classifies host, env, live-key, malformed-key, shell-cli, and account conflicts without leaking secrets', () => {
@@ -272,6 +281,15 @@ test('straddleConfiguration never hides shell sk_live_ or shell-cli conflict beh
   assert.equal(shellWithoutEnv.savedLogin, false);
   assert.ok(shellWithoutEnv.errors.length > 0);
   assert.ok(shellWithoutEnv.conflicts?.some((c) => c.kind === 'shell-cli-conflict'));
+  assert.match(shellWithoutEnv.errors.join(' '), /Unset STRADDLE_API_KEY/);
+  assert.doesNotMatch(shellWithoutEnv.errors.join(' '), /STRADDLE_ENVIRONMENT=sandbox/);
+
+  const baseOnly = straddleConfiguration({
+    ...baseEnv, STRADDLE_API_KEY: 'sk_test_shell_key', STRADDLE_BASE_URL: 'https://sandbox.straddle.com',
+  }, repo);
+  assert.ok(baseOnly.conflicts?.some(c => c.kind === 'shell-cli-conflict'));
+  assert.match(baseOnly.errors.join(' '), /Unset STRADDLE_API_KEY/);
+  assert.ok(straddleConfiguration({ STRADDLE_BASE_URL: 'http://localhost:8080' }).conflicts?.some(c => c.kind === 'host-conflict'));
 });
 
 const FULL_CAPS: CliCapabilities = {
@@ -325,6 +343,11 @@ exit 99
         opts: { savedLogin: true },
       },
       {
+        name: 'explicit config path with competing shell key, even in declared Sandbox',
+        env: { PATH: process.env.PATH, STRADDLE_API_KEY: 'sk_test_competing_shell', STRADDLE_ENVIRONMENT: 'sandbox' },
+        expectedKind: 'shell-cli-conflict',
+      },
+      {
         name: 'account-conflict',
         env: { PATH: process.env.PATH, STRADDLE_ENVIRONMENT: 'sandbox' },
         expectedKind: 'account-conflict',
@@ -356,152 +379,102 @@ exit 99
   }
 });
 
-test('verifyCliSandbox distinguishes reachable-but-revoked, wrong_environment, skipped, unreachable, valid, and fallback probes', async () => {
+test('verifyCliSandbox uses reachability-only doctor and live lists on the selected origin', async () => {
   const dir = tempDir('verify-cli-modes');
   const repo = nextRepo();
   const configPath = join(dir, 'config.toml');
   const fakeCli = writeExecutableScript(dir, 'straddle-doctor-stub', `#!/bin/sh
-if [ -n "$STRADDLE_API_KEY" ]; then
-  echo "LEAKED_SHELL_KEY" >&2
-  exit 9
-fi
-if [ "$1" = "doctor" ] && [ "$2" = "--verify-auth" ]; then
+if [ -n "$STRADDLE_API_KEY" ] || [ "$STRADDLE_BASE_URL" != "https://sandbox.straddle.com" ]; then exit 9; fi
+if [ "$1" = "doctor" ]; then
+  [ "$2" = "--json" ] && [ "$3" = "--config" ] || exit 9
   case "$FAKE_MODE" in
-    valid-embed)
-      echo '{"api":"reachable (HTTP 404 at /)","auth":"configured","auth_verification":{"status":"valid","origin":"https://sandbox.straddle.com","detail":"authenticated GET /v1/accounts"},"capabilities":{"embed":true,"account_id":"acct_emb_1"}}'
-      exit 0
-      ;;
-    valid-direct)
-      echo '{"api":"reachable","auth":"configured","auth_verification":{"status":"valid","origin":"https://sandbox.straddle.com","detail":"authenticated GET /v1/customers"},"capabilities":{"embed":false,"account_id":null}}'
-      exit 0
-      ;;
-    revoked)
-      echo '{"api":"reachable (HTTP 404 at /)","auth":"configured","auth_verification":{"status":"invalid","origin":"https://sandbox.straddle.com","detail":"GET /v1/accounts returned HTTP 401 (sk_test_secret_leak_999)"}}'
-      exit 0
-      ;;
-    wrong-env)
-      echo '{"api":"reachable","auth":"configured","auth_verification":{"status":"wrong_environment","origin":"https://sandbox.straddle.com","key_origin":"https://production.straddle.com","detail":"key authenticates against https://production.straddle.com"}}'
-      exit 0
-      ;;
-    skipped)
-      echo '{"api":"reachable","auth":"configured","auth_verification":{"status":"skipped","origin":"https://sandbox.straddle.com","detail":"--dry-run sends no requests"}}'
-      exit 0
-      ;;
-    unreachable)
-      echo '{"api":"unreachable: dial tcp: lookup sandbox.straddle.com: no such host","auth":"configured","credentials":"skipped (API unreachable)"}'
-      exit 0
-      ;;
+    unreachable) echo '{"api":"unreachable: connection refused"}'; exit 0 ;;
+    failed-doctor) echo '{"api":"reachable"}'; exit 4 ;;
+    incomplete) echo '{"api":"reachable"}'; exit 0 ;;
+    wrong-env) echo '{"api":"reachable","base_url":"https://production.straddle.com"}'; exit 0 ;;
+    missing) echo '{"api":"reachable","auth":"not configured","base_url":"https://sandbox.straddle.com"}'; exit 0 ;;
   esac
-fi
-if [ "$1" = "doctor" ] && [ "$2" = "--json" ]; then
-  if [ "$FAKE_MODE" = "fb-unreachable" ]; then
-    echo '{"api":"unreachable: connection refused","auth":"configured"}'
-    exit 0
-  fi
-  echo '{"api":"reachable","auth":"configured"}'
+  echo '{"api":"reachable (HTTP 404 at /)","auth":"configured","base_url":"https://sandbox.straddle.com"}'
   exit 0
 fi
-if [ "$1" = "accounts" ] && [ "$2" = "list" ]; then
+[ "$2 $3 $4 $5 $6 $7 $8" = "list --json --data-source live --no-cache --page-size 1" ] || exit 9
+if [ "$1" = "accounts" ]; then
   case "$FAKE_MODE" in
-    fb-embed) echo '{"data":[{"id":"acct_fb_1"}]}'; exit 0 ;;
-    fb-direct) echo 'Error: HTTP 403 Forbidden' >&2; exit 4 ;;
-    fb-revoked) echo 'Error: HTTP 401 Unauthorized sk_test_secret_fb_777' >&2; exit 4 ;;
+    direct|bad-customers|direct-revoked) echo 'Error: HTTP 403 Forbidden' >&2; exit 4 ;;
+    revoked) echo 'Error: HTTP 401 Unauthorized sk_test_secret_fb_777' >&2; exit 4 ;;
+    revoked-with-body) echo 'Error: HTTP 401 Unauthorized: previously forbidden (403)' >&2; exit 4 ;;
+    invalid) echo '{"error":"failed"}'; exit 0 ;;
+    local) echo '{"meta":{"source":"local"},"results":{"data":[]}}'; exit 0 ;;
+    empty) echo '{"meta":{"source":"live"},"results":{"data":[]}}'; exit 0 ;;
   esac
-fi
-if [ "$1" = "customers" ] && [ "$2" = "list" ]; then
-  echo '{"data":[]}'
+  echo '{"meta":{"source":"live"},"results":{"data":[{"id":"acct_emb_1"}]}}'
   exit 0
 fi
-exit 1
+[ "$1" = "customers" ] || exit 9
+case "$FAKE_MODE" in
+  bad-customers) echo 'null' ;;
+  direct-revoked) echo 'HTTP 401' >&2; exit 4 ;;
+  *) echo '{"meta":{"source":"live"},"results":{"data":[]}}' ;;
+esac
 `);
 
-  const baseEnv = { PATH: process.env.PATH, STRADDLE_ENVIRONMENT: 'sandbox' };
-
-  const embed = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'valid-embed', STRADDLE_API_KEY: 'sk_test_shell_isolated' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
+  const probe = (mode: string, opts: Parameters<typeof verifyCliSandbox>[2] = {}) =>
+    verifyCliSandbox(repo, { PATH: process.env.PATH, FAKE_MODE: mode }, { cliPath: fakeCli, configPath, capabilities: FULL_CAPS, ...opts });
+  const embed = await probe('embed', { expectedAccountId: 'acct_emb_1' });
   assert.equal(embed.reachability, 'passed');
   assert.equal(embed.authenticated, 'passed');
   assert.equal(embed.access, 'Embed');
   assert.equal(embed.accountId, 'acct_emb_1');
   assert.equal(embed.conflict, undefined);
 
-  const modelMismatch = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'valid-embed' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS, expectedModel: 'direct',
-  });
+  const modelMismatch = await probe('embed', { expectedModel: 'direct' });
   assert.equal(modelMismatch.conflict?.kind, 'account-conflict');
   assert.equal(modelMismatch.conflict?.retryable, true);
 
-  const direct = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'valid-direct' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
+  const direct = await probe('direct');
   assert.equal(direct.reachability, 'passed');
   assert.equal(direct.authenticated, 'passed');
   assert.equal(direct.access, 'Direct');
 
-  const revoked = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'revoked' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
-  assert.equal(revoked.reachability, 'passed');
-  assert.equal(revoked.authenticated, 'failed');
-  assert.equal(revoked.conflict?.kind, 'revoked-key');
-  assert.equal(revoked.conflict?.retryable, true);
-  assert.doesNotMatch(JSON.stringify(revoked), /sk_test_secret_leak_999/);
-
-  const wrongEnv = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'wrong-env' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
-  assert.equal(wrongEnv.reachability, 'passed');
-  assert.equal(wrongEnv.authenticated, 'failed');
+  const workspace = { account_id: 'acct_old', organization_id: null, platform_id: null, workspace_type: 'saas' as const, business_name: 'Example' };
+  for (const mismatch of [
+    await probe('embed', { expectedAccountId: 'acct_old', workspace }),
+    await probe('empty', { expectedAccountId: 'acct_old', workspace }),
+    await probe('direct', { expectedAccountId: 'acct_old', workspace }),
+    await probe('direct', { expectedAccountId: 'acct_missing' }),
+    await probe('empty', { expectedAccountId: 'acct_missing' }),
+  ]) {
+    assert.equal(mismatch.authenticated, 'failed');
+    assert.equal(mismatch.conflict?.kind, 'account-conflict');
+  }
+  for (const mode of ['revoked', 'direct-revoked', 'revoked-with-body']) {
+    const revoked = await probe(mode);
+    assert.equal(revoked.reachability, 'passed');
+    assert.equal(revoked.authenticated, 'failed');
+    assert.equal(revoked.conflict?.kind, 'revoked-key');
+    assert.equal(revoked.conflict?.retryable, true);
+    assert.doesNotMatch(JSON.stringify(revoked), /sk_test_secret_fb_777/);
+  }
+  for (const mode of ['local', 'invalid', 'bad-customers']) {
+    assert.equal((await probe(mode)).authenticated, 'failed', mode);
+  }
+  for (const mode of ['unreachable', 'failed-doctor', 'incomplete']) {
+    const result = await probe(mode);
+    assert.equal(result.reachability, 'failed');
+    assert.equal(result.authenticated, 'not-run');
+  }
+  const wrongEnv = await probe('wrong-env');
   assert.equal(wrongEnv.conflict?.kind, 'env-conflict');
-
-  const skipped = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'skipped' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
-  assert.equal(skipped.reachability, 'passed');
-  assert.equal(skipped.authenticated, 'not-run');
-
-  const unreachable = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'unreachable' }, {
-    cliPath: fakeCli, configPath, capabilities: FULL_CAPS,
-  });
-  assert.equal(unreachable.reachability, 'failed');
-  assert.equal(unreachable.authenticated, 'not-run');
-  assert.equal(unreachable.conflict, undefined);
-
-  const fbEmbed = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'fb-embed' }, {
-    cliPath: fakeCli, configPath, capabilities: NO_VERIFY_CAPS,
-  });
-  assert.equal(fbEmbed.reachability, 'passed');
-  assert.equal(fbEmbed.authenticated, 'passed');
-  assert.equal(fbEmbed.access, 'Embed');
-  assert.equal(fbEmbed.accountId, 'acct_fb_1');
-
-  const fbDirect = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'fb-direct' }, {
-    cliPath: fakeCli, configPath, capabilities: NO_VERIFY_CAPS,
-  });
-  assert.equal(fbDirect.reachability, 'passed');
-  assert.equal(fbDirect.authenticated, 'passed');
-  assert.equal(fbDirect.access, 'Direct');
-
-  const fbRevoked = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'fb-revoked' }, {
-    cliPath: fakeCli, configPath, capabilities: NO_VERIFY_CAPS,
-  });
-  assert.equal(fbRevoked.reachability, 'passed');
-  assert.equal(fbRevoked.authenticated, 'failed');
-  assert.equal(fbRevoked.conflict?.kind, 'revoked-key');
-  assert.doesNotMatch(JSON.stringify(fbRevoked), /sk_test_secret_fb_777/);
-
-  const fbUnreachable = await verifyCliSandbox(repo, { ...baseEnv, FAKE_MODE: 'fb-unreachable' }, {
-    cliPath: fakeCli, configPath, capabilities: NO_VERIFY_CAPS,
-  });
-  assert.equal(fbUnreachable.reachability, 'failed');
-  assert.equal(fbUnreachable.authenticated, 'not-run');
+  assert.equal(wrongEnv.authenticated, 'not-run');
+  const missing = await probe('missing');
+  assert.equal(missing.reachability, 'passed');
+  assert.equal(missing.authenticated, 'not-run');
+  assert.equal((await probe('direct', { capabilities: NO_VERIFY_CAPS })).access, 'Direct');
 });
 
 test('verifyManagedMcpRead validates JSON-RPC 2.0 handshake, tool fallback, 401 revoked key, malformed/timeout, clean exit, and secret redaction', async () => {
   const dir = tempDir('managed-mcp-stdio');
-  const fakeMcp = join(dir, 'fake-mcp.mjs');
-  writeFileSync(fakeMcp, `
+  const fakeMcp = writeExecutableScript(dir, 'fake-mcp.mjs', `#!${process.execPath}
 import readline from 'node:readline';
 const mode = process.env.FAKE_MCP_MODE || 'pass';
 if (process.env.STRADDLE_API_KEY) {
@@ -523,8 +496,9 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
-      result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'fake-straddle', version: '1.0.0' } },
+      result: { protocolVersion: mode === 'no-version' ? undefined : '2025-03-26', capabilities: {}, serverInfo: { name: 'fake-straddle', version: '1.0.0' } },
     }) + '\\n');
+    if (mode === 'early') console.log(JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} }));
     return;
   }
   if (msg.method === 'notifications/initialized') {
@@ -533,6 +507,10 @@ rl.on('line', (line) => {
   }
   if (msg.method === 'tools/call') {
     const name = msg.params?.name;
+    if (!sawInitialized) process.exit(10);
+    if (name === 'straddle_api_read') {
+      if (JSON.stringify(msg.params.arguments) !== '{"operationId":"listAccounts"}') process.exit(11);
+    } else if (name !== 'straddle_get_account_context') process.exit(12);
     if (mode === 'revoked-rpc') {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
@@ -560,11 +538,17 @@ rl.on('line', (line) => {
       }) + '\\n');
       return;
     }
+    const body = name === 'straddle_api_read'
+      ? { environment: 'sandbox', operationId: 'listAccounts', status: 200, data: { data: [] } }
+      : mode === 'denied'
+        ? { environment: 'sandbox', accounts: [], note: 'Not permitted (403 on GET /v1/accounts).' }
+        : { environment: mode === 'wrong-env' ? 'production' : 'sandbox', accounts: [], accountsPageSize: 20 };
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
-      result: { content: [{ type: 'text', text: JSON.stringify({ ok: sawInitialized, tool: name }) }] },
+      result: { content: [{ type: 'text', text: JSON.stringify(body) }] },
     }) + '\\n');
+    if (mode === 'trailing') process.stdout.write('invalid json\\n');
     if (mode === 'hang-exit') {
       setInterval(() => {}, 1000);
     }
@@ -574,14 +558,12 @@ rl.on('close', () => {
   if (mode !== 'hang-exit' && mode !== 'timeout') process.exit(0);
 });
 }
-`, 'utf8');
+`);
 
-  const baseEnv: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    STRADDLE_API_KEY: 'sk_test_must_be_stripped_by_environmentEnv',
-  };
-
-  const passed = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'pass' });
+  const args = ['mcp', 'stdio', '--config', join(dir, 'fixture.toml')];
+  const probe = (mode: string, opts: Parameters<typeof verifyManagedMcpRead>[3] = {}) =>
+    verifyManagedMcpRead(fakeMcp, args, { PATH: process.env.PATH, FAKE_MCP_MODE: mode }, opts);
+  const passed = await probe('pass');
   assert.equal(passed.status, 'passed');
   assert.equal(passed.authenticated, 'passed');
   assert.equal(passed.initialized, true);
@@ -589,13 +571,13 @@ rl.on('close', () => {
   assert.equal(passed.tool, 'straddle_get_account_context');
   assert.equal(passed.conflict, undefined);
 
-  const fallback = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'fallback' });
+  const fallback = await probe('fallback');
   assert.equal(fallback.status, 'passed');
   assert.equal(fallback.authenticated, 'passed');
   assert.equal(fallback.tool, 'straddle_api_read');
   assert.equal(fallback.cleanExit, true);
 
-  const revokedRpc = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'revoked-rpc' });
+  const revokedRpc = await probe('revoked-rpc');
   assert.equal(revokedRpc.status, 'failed');
   assert.equal(revokedRpc.authenticated, 'failed');
   assert.equal(revokedRpc.initialized, true);
@@ -603,25 +585,38 @@ rl.on('close', () => {
   assert.equal(revokedRpc.conflict?.kind, 'revoked-key');
   assert.doesNotMatch(JSON.stringify(revokedRpc), /sk_test_secret_mcp_111/);
 
-  const revokedTool = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'revoked-tool-error' });
+  const revokedTool = await probe('revoked-tool-error');
   assert.equal(revokedTool.status, 'failed');
   assert.equal(revokedTool.authenticated, 'failed');
   assert.equal(revokedTool.conflict?.kind, 'revoked-key');
   assert.doesNotMatch(JSON.stringify(revokedTool), /sk_test_secret_mcp_222/);
 
-  const malformed = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'malformed' });
+  for (const mode of ['no-version', 'early', 'trailing', 'wrong-env', 'denied']) {
+    assert.equal((await probe(mode)).status, 'failed', mode);
+  }
+  const cancelled = await probe('pass', { signal: AbortSignal.abort() });
+  assert.equal(cancelled.authenticated, 'not-run');
+  assert.equal(cancelled.initialized, false);
+  const wrongEnv = await verifyManagedMcpRead(fakeMcp, [...args, '--env', 'production'], {});
+  assert.equal(wrongEnv.status, 'not-run');
+  const shellConflict = await verifyManagedMcpRead(fakeMcp, args, { STRADDLE_API_KEY: 'sk_test_shell' });
+  assert.equal(shellConflict.conflict?.kind, 'shell-cli-conflict');
+  assert.equal(shellConflict.status, 'not-run');
+
+  const malformed = await probe('malformed');
   assert.equal(malformed.status, 'failed');
   assert.equal(malformed.authenticated, 'not-run');
   assert.match(malformed.detail ?? '', /malformed/i);
 
-  const timedOut = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'timeout' }, { timeoutMs: 150, exitTimeoutMs: 100 });
+  const timedOut = await probe('timeout', { timeoutMs: 150, exitTimeoutMs: 100 });
   assert.equal(timedOut.status, 'failed');
   assert.equal(timedOut.authenticated, 'not-run');
   assert.equal(timedOut.cleanExit, false);
 
-  const hungExit = await verifyManagedMcpRead(process.execPath, [fakeMcp], { ...baseEnv, FAKE_MCP_MODE: 'hang-exit' }, { timeoutMs: 2000, exitTimeoutMs: 120 });
+  const hungExit = await probe('hang-exit', { timeoutMs: 2000, exitTimeoutMs: 120 });
   assert.equal(hungExit.status, 'failed');
   assert.equal(hungExit.cleanExit, false);
+  assert.equal(hungExit.authenticated, 'not-run');
   assert.match(hungExit.detail ?? '', /exit cleanly/i);
 });
 
@@ -659,6 +654,21 @@ test('writeSandboxEnv rejects Production, unignored/tracked git files, symlinks,
   const dangling = writeSandboxEnv(repo, '.env.dangling', env, process.platform, 'sandbox');
   assert.equal(dangling.kind, 'failed');
   assert.match(dangling.reason, /symlink/i);
+  symlinkSync(home, join(repo, 'linked-parent'), 'dir');
+  const linked = writeSandboxEnv(repo, 'linked-parent/.env.local', env);
+  assert.equal(linked.kind, 'failed');
+  assert.match(linked.reason, /symlink/i);
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const locked = join(repo, 'locked');
+    mkdirSync(locked, { mode: 0o000 });
+    try {
+      const denied = writeSandboxEnv(repo, 'locked/.env.local', env);
+      assert.equal(denied.kind, 'failed');
+      assert.match(denied.reason, /permissions/i);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  }
 
   const outsideRel = writeSandboxEnv(repo, '../.env.local', env, process.platform, 'sandbox');
   assert.equal(outsideRel.kind, 'failed');
@@ -730,7 +740,7 @@ exit 1
     'resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(stubBin)} };\n`,
   });
 
-  // Write-only .env.local (mode 0o200) proves Wizard never opens or reads .env* file contents.
+  // Exercise the CLI response handling with a write-only target.
   const envFile = join(repo, '.env.local');
   writeFileSync(envFile, 'STRADDLE_API_KEY=sk_test_never_read_by_wizard\n', 'utf8');
   chmodSync(envFile, 0o200);

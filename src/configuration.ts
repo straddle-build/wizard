@@ -96,13 +96,16 @@ export function straddleConfiguration(
     errors.push(`STRADDLE_ENVIRONMENT is ${declared}, not sandbox`);
   } else {
     environment = 'not declared';
-    errors.push('no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
   }
-  const hasSavedCli = key === 'present' && !!repo && errors.length > 0 && Boolean(cliStore(repo, env).present);
+  const ambiguousSource = !declared && !sandboxConflict(env);
+  const hasSavedCli = key === 'present' && !!repo && (errors.length > 0 || ambiguousSource) && Boolean(cliStore(repo, env).present);
   const conflicts = detectSandboxConflicts(env, {
     environment: 'sandbox',
     savedLogin: hasSavedCli,
     allowLocalBaseUrl: key === 'present',
   });
+  const sourceConflict = conflicts.find(c => c.kind === 'shell-cli-conflict');
+  if (sourceConflict && !errors.length) errors.push(sourceConflict.detail);
+  else if (!baseUrl && !declared) errors.push('no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
   return { key, liveKey, savedLogin: false, environment, errors, ...(conflicts.length ? { conflicts } : {}) };
 }

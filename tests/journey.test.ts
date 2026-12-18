@@ -6364,7 +6364,8 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const args = calls[0]!;
     const cli = bundledCli();
     assert.equal(cli.kind, 'bundled');
-    if (spawnSync(cli.path, ['mcp', '--help'], { env }).status !== 0) {
+    const help = spawnSync(cli.path, ['mcp', 'stdio', '--help'], { env, encoding: 'utf8' });
+    if (help.status !== 0 || !/\bmcp stdio\b/i.test(help.stdout)) {
       assert.match(r.stdout, /Upgrade @straddlecom\/wizard.*1\.4\.0/);
       assert.ok(!args.includes('--strict-mcp-config'));
       assert.ok(!args.includes('--mcp-config'));

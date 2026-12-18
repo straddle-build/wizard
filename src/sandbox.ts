@@ -143,7 +143,7 @@ export function probeCliCapabilities(
   const doc = probeHelpCommand(cliPath, ['doctor'], childEnv, platform, timeoutMs, opts.cwd);
   if (doc.fatal) return none(doc.error);
 
-  const doctor = doc.ok && /\bdoctor\b/i.test(doc.out);
+  const doctor = doc.ok && /\bUsage:\s+straddle doctor\b/i.test(doc.out);
   const error = mcp.error ?? login.error ?? writeEnv.error ?? doc.error;
 
   return {
@@ -370,7 +370,7 @@ export function detectSandboxConflicts(
     if (shellDiffersAmbiguously) {
       conflicts.push({
         kind: 'shell-cli-conflict',
-        detail: 'Both a shell STRADDLE_API_KEY and a saved Straddle CLI Sandbox login are present with conflicting or ambiguous settings. Unset STRADDLE_API_KEY (and any conflicting STRADDLE_ENVIRONMENT/STRADDLE_BASE_URL) to use the saved CLI login, or declare STRADDLE_ENVIRONMENT=sandbox explicitly.',
+        detail: 'Both a shell STRADDLE_API_KEY and a saved Straddle CLI Sandbox login are present. Unset STRADDLE_API_KEY to use the saved login.',
         retryable: false,
       });
     }
@@ -448,8 +448,6 @@ export interface ManagedMcpVerifyResult {
 
 export interface VerifyManagedMcpReadOptions {
   readonly environment?: 'sandbox' | 'production';
-  readonly toolName?: string;
-  readonly toolArguments?: Record<string, unknown>;
   readonly timeoutMs?: number;
   readonly exitTimeoutMs?: number;
   readonly cwd?: string;
@@ -474,169 +472,33 @@ function classifyAuthFailureText(raw: string): SandboxConflict | undefined {
 }
 
 function checkAccountConflict(
-  access: Access | undefined,
-  accountId: string | null | undefined,
-  workspace: CliWorkspace | undefined,
+  access: Access,
+  accountId: string | null,
   opts: Pick<VerifyCliSandboxOptions, 'expectedModel' | 'expectedAccountId'>,
 ): SandboxConflict | undefined {
-  if (opts.expectedModel && opts.expectedModel !== 'not decided') {
-    const resolvedAccess = access ?? (workspace ? workspaceAccess(workspace) : undefined);
-    if (resolvedAccess && !modelMatches(resolvedAccess, opts.expectedModel)) {
-      return {
-        kind: 'account-conflict',
-        detail: `Selected business model (${opts.expectedModel}) conflicts with verified Sandbox account access (${resolvedAccess}). Switch to a matching Sandbox account or update the business model.`,
-        retryable: true,
-      };
-    }
-    if (workspace) {
-      const resolvedModel = workspaceIntegrationType(workspace);
-      if (resolvedModel !== opts.expectedModel) {
-        return {
-          kind: 'account-conflict',
-          detail: `Selected business model (${opts.expectedModel}) conflicts with the saved Sandbox workspace (${workspaceTypeLabel(workspace.workspace_type)}). Switch to a matching Sandbox account or update the business model.`,
-          retryable: true,
-        };
-      }
-    }
+  if (opts.expectedModel && opts.expectedModel !== 'not decided' && !modelMatches(access, opts.expectedModel)) {
+    return {
+      kind: 'account-conflict',
+      detail: `Selected business model (${opts.expectedModel}) conflicts with verified account access (${access}).`,
+      retryable: true,
+    };
   }
   const expectedId = opts.expectedAccountId?.trim();
-  if (expectedId) {
-    const resolvedIds = [accountId, workspace?.account_id, workspace?.platform_id, workspace?.organization_id]
-      .filter((id): id is string => Boolean(id));
-    if (resolvedIds.length > 0 && !resolvedIds.includes(expectedId)) {
-      return {
-        kind: 'account-conflict',
-        detail: `Expected Sandbox account scope (${cleanRedactedText(expectedId)}) does not match the verified account (${resolvedIds.join(', ')}).`,
-        retryable: true,
-      };
-    }
+  if (expectedId && expectedId !== accountId) {
+    return {
+      kind: 'account-conflict',
+      detail: `Could not verify account scope (${cleanRedactedText(expectedId)}) from the live read.`,
+      retryable: true,
+    };
   }
   return undefined;
 }
 
-function parseDoctorReport(
-  parsed: unknown,
-  workspace: CliWorkspace | undefined,
-  opts: Pick<VerifyCliSandboxOptions, 'expectedModel' | 'expectedAccountId'>,
-): CliAuthReadResult | null {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-
-  const envConflictObj = field(parsed, 'environment_conflict');
-  if (envConflictObj && typeof envConflictObj === 'object') {
-    const detail = cleanRedactedText(text(field(envConflictObj, 'detail')) ?? 'STRADDLE_BASE_URL conflicts with the selected environment.');
-    return {
-      reachability: 'not-run',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      conflict: { kind: 'env-conflict', detail, retryable: false },
-      detail,
-    };
-  }
-
-  const apiRaw = text(field(parsed, 'api'))?.trim() ?? '';
-  const apiClean = cleanRedactedText(apiRaw);
-  const apiReachable = /^reachable\b/i.test(apiRaw);
-  const apiUnreachable = /^(?:unreachable|client init error|blocked by|not configured)\b/i.test(apiRaw);
-  const authRaw = text(field(parsed, 'auth'))?.trim() ?? '';
-
-  const authVerification = field(parsed, 'auth_verification');
-  if (authVerification && typeof authVerification === 'object' && !Array.isArray(authVerification)) {
-    const status = text(field(authVerification, 'status'))?.trim();
-    const authDetail = cleanRedactedText(text(field(authVerification, 'detail')) ?? '');
-
-    if (status === 'valid') {
-      const caps = field(parsed, 'capabilities');
-      const embedFlag = caps && typeof caps === 'object' ? field(caps, 'embed') : undefined;
-      const access: Access | undefined = embedFlag === true
-        ? 'Embed'
-        : embedFlag === false
-          ? 'Direct'
-          : (workspace ? workspaceAccess(workspace) : undefined);
-      const accountId = caps && typeof caps === 'object' ? allowlistedId(field(caps, 'account_id')) : null;
-      const accountConflict = checkAccountConflict(access, accountId, workspace, opts);
-      return {
-        reachability: 'passed',
-        authenticated: 'passed',
-        ...(access ? { access } : {}),
-        ...(accountId ? { accountId } : {}),
-        ...(workspace ? { workspace } : {}),
-        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
-      };
-    }
-
-    if (status === 'invalid') {
-      const detail = authDetail || 'Straddle rejected the saved API key (HTTP 401).';
-      return {
-        reachability: 'passed',
-        authenticated: 'failed',
-        ...(workspace ? { workspace } : {}),
-        conflict: { kind: 'revoked-key', detail, retryable: true },
-        detail,
-      };
-    }
-
-    if (status === 'wrong_environment') {
-      const detail = authDetail || 'The saved API key belongs to the other Straddle environment.';
-      return {
-        reachability: apiReachable ? 'passed' : 'not-run',
-        authenticated: 'failed',
-        ...(workspace ? { workspace } : {}),
-        conflict: { kind: 'env-conflict', detail, retryable: true },
-        detail,
-      };
-    }
-
-    if (status === 'skipped') {
-      return {
-        reachability: apiReachable ? 'passed' : 'not-run',
-        authenticated: 'not-run',
-        ...(workspace ? { workspace } : {}),
-        detail: authDetail || 'Credential verification was skipped.',
-      };
-    }
-
-    const classified = classifyAuthFailureText(authDetail);
-    if (classified) {
-      return {
-        reachability: apiReachable ? 'passed' : 'failed',
-        authenticated: 'failed',
-        ...(workspace ? { workspace } : {}),
-        conflict: classified,
-        detail: classified.detail,
-      };
-    }
-    return {
-      reachability: apiReachable ? 'passed' : 'failed',
-      authenticated: apiReachable ? 'failed' : 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: authDetail || apiClean || 'Straddle CLI authentication check failed.',
-    };
-  }
-
-  if (apiUnreachable) {
-    return {
-      reachability: 'failed',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: apiClean || 'Straddle API is unreachable.',
-    };
-  }
-
-  if (authRaw === 'not configured') {
-    return {
-      reachability: apiReachable ? 'passed' : 'not-run',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: 'No saved Straddle CLI credentials configured.',
-    };
-  }
-
-  return {
-    reachability: apiReachable ? 'passed' : 'failed',
-    authenticated: 'not-run',
-    ...(workspace ? { workspace } : {}),
-    detail: apiClean || 'Straddle CLI doctor did not verify credentials.',
-  };
+function liveListData(stdout: string): unknown[] | undefined {
+  const parsed = parseJson(stdout);
+  if (field(field(parsed, 'meta'), 'source') !== 'live') return;
+  const data = field(field(parsed, 'results'), 'data');
+  return Array.isArray(data) ? data : undefined;
 }
 
 export async function verifyCliSandbox(
@@ -650,7 +512,8 @@ export async function verifyCliSandbox(
 
   const preConflicts = detectSandboxConflicts(env, {
     environment,
-    savedLogin: opts.savedLogin,
+    savedLogin: Boolean(opts.configPath || opts.savedLogin),
+    rejectAmbiguousShellKey: true,
     expectedModel: opts.expectedModel,
     expectedAccountId: opts.expectedAccountId,
     workspace: opts.workspace,
@@ -677,7 +540,6 @@ export async function verifyCliSandbox(
 
   let configPath = opts.configPath;
   let workspace = opts.workspace;
-  let savedLogin = opts.savedLogin;
 
   if (!configPath) {
     const store = cliStore(repo, env, platform, environment);
@@ -690,11 +552,10 @@ export async function verifyCliSandbox(
     }
     configPath = store.configPath;
     workspace ??= store.workspace;
-    savedLogin ??= Boolean(store.present);
 
     const storeConflicts = detectSandboxConflicts(env, {
       environment,
-      savedLogin,
+      savedLogin: store.present,
       rejectAmbiguousShellKey: true,
       expectedModel: opts.expectedModel,
       expectedAccountId: opts.expectedAccountId,
@@ -720,187 +581,72 @@ export async function verifyCliSandbox(
     }
   }
 
-  const capabilities = opts.capabilities ?? probeCliCapabilities(cliPath, env, undefined, {
-    timeoutMs: Math.min(timeoutMs, PROBE_TIMEOUT_MS),
-    platform,
-    cwd: repo,
-  });
   const childEnv = safeSubprocessEnv(environmentEnv(env, environment), { cwd: repo, platform });
-
-  if (capabilities.doctorVerifyAuth) {
-    const res = await runProbe(
-      cliPath,
-      ['doctor', '--verify-auth', '--json', '--config', configPath],
-      childEnv,
-      timeoutMs,
-      repo,
-      platform,
-      opts.signal,
-    );
-    if (res.timedOut) {
-      return {
-        reachability: 'failed',
-        authenticated: 'not-run',
-        ...(workspace ? { workspace } : {}),
-        detail: 'Straddle CLI readiness check timed out.',
-      };
-    }
-    const parsed = parseJson(res.stdout);
-    const report = parseDoctorReport(parsed, workspace, opts);
-    if (report) return report;
-
-    const combined = cleanRedactedText(`${res.stderr}\n${res.stdout}`);
-    const classified = classifyAuthFailureText(combined);
-    if (classified) {
-      return {
-        reachability: 'passed',
-        authenticated: 'failed',
-        ...(workspace ? { workspace } : {}),
-        conflict: classified,
-        detail: classified.detail,
-      };
-    }
-    return {
-      reachability: 'failed',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: combined || 'Straddle CLI doctor returned an unreadable response.',
-    };
-  }
-
+  const saved = workspace ? { workspace } : {};
+  const probe = (args: string[]) => runProbe(cliPath, [...args, '--config', configPath], childEnv, timeoutMs, repo, platform, opts.signal);
   let reachability: SandboxCheckStatus = 'not-run';
-  if (capabilities.doctor) {
-    const docRes = await runProbe(
-      cliPath,
-      ['doctor', '--json', '--config', configPath],
-      childEnv,
-      timeoutMs,
-      repo,
-      platform,
-      opts.signal,
-    );
-    if (docRes.timedOut) {
+
+  // doctor --verify-auth retries rejected credentials on the other origin. Only probe reachability here.
+  if (opts.capabilities?.doctor ?? true) {
+    const doc = await probe(['doctor', '--json']);
+    const report = parseJson(doc.stdout);
+    const origin = text(field(report, 'base_url'))?.replace(/\/+$/, '');
+    if (field(report, 'environment_conflict') || (origin && origin !== childEnv.STRADDLE_BASE_URL)) {
+      const detail = 'The Straddle CLI destination conflicts with the selected environment.';
       return {
-        reachability: 'failed',
-        authenticated: 'not-run',
-        ...(workspace ? { workspace } : {}),
-        detail: 'Straddle CLI doctor timed out.',
+        ...saved, reachability, authenticated: 'not-run', detail,
+        conflict: { kind: 'env-conflict', detail, retryable: false },
       };
     }
-    const parsedDoc = parseJson(docRes.stdout);
-    const docReport = parseDoctorReport(parsedDoc, workspace, opts);
-    if (docReport?.conflict) return docReport;
-    if (!docReport || docReport.reachability !== 'passed') {
+    const api = text(field(report, 'api')) ?? '';
+    if (doc.status !== 0 || !origin || !/^reachable\b/i.test(api)) {
       return {
-        reachability: 'failed',
-        authenticated: 'not-run',
-        ...(workspace ? { workspace } : {}),
-        detail: docReport?.detail ?? (cleanRedactedText(`${docRes.stderr}\n${docRes.stdout}`) || 'Straddle API is unreachable.'),
+        ...saved, reachability: 'failed', authenticated: 'not-run',
+        detail: doc.timedOut ? 'Straddle CLI doctor timed out.' : 'Straddle CLI doctor could not confirm API reachability.',
       };
     }
     reachability = 'passed';
-  }
-
-  const accountsRes = await runProbe(
-    cliPath,
-    ['accounts', 'list', '--json', '--config', configPath],
-    childEnv,
-    timeoutMs,
-    repo,
-    platform,
-    opts.signal,
-  );
-  if (accountsRes.timedOut) {
-    return {
-      reachability: reachability === 'passed' ? 'passed' : 'failed',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: 'Authenticated Straddle CLI read timed out.',
-    };
-  }
-  if (accountsRes.status === 0) {
-    const parsedAccounts = parseJson(accountsRes.stdout);
-    if (parsedAccounts !== undefined) {
-      const data = field(parsedAccounts, 'data');
-      const first = Array.isArray(data) && data.length > 0 ? data[0] : undefined;
-      const accountId = allowlistedId(field(first, 'id'));
-      const accountConflict = checkAccountConflict('Embed', accountId, workspace, opts);
-      return {
-        reachability: 'passed',
-        authenticated: 'passed',
-        access: 'Embed',
-        ...(accountId ? { accountId } : {}),
-        ...(workspace ? { workspace } : {}),
-        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
-      };
+    if (field(report, 'auth') !== 'configured') {
+      return { ...saved, reachability, authenticated: 'not-run', detail: 'Straddle CLI doctor could not confirm a configured credential.' };
     }
   }
 
-  const accountsCombined = cleanRedactedText(`${accountsRes.stderr}\n${accountsRes.stdout}`);
-  if (/\b403\b|\bforbidden\b/i.test(accountsCombined)) {
-    const customersRes = await runProbe(
-      cliPath,
-      ['customers', 'list', '--json', '--config', configPath],
-      childEnv,
-      timeoutMs,
-      repo,
-      platform,
-      opts.signal,
-    );
-    if (customersRes.timedOut) {
-      return {
-        reachability: 'passed',
-        authenticated: 'not-run',
-        ...(workspace ? { workspace } : {}),
-        detail: 'Authenticated Straddle CLI read timed out.',
-      };
+  const list = (resource: 'accounts' | 'customers') =>
+    probe([resource, 'list', '--json', '--data-source', 'live', '--no-cache', '--page-size', '1']);
+  let result = await list('accounts');
+  let access: Access = 'Embed';
+  const httpStatus = /\bHTTP\s+(\d{3})\b/i.exec(result.stderr)?.[1];
+  const denied = httpStatus ? httpStatus === '403' : /\b(?:403|forbidden)\b/i.test(result.stderr);
+  if (result.status !== null && result.status !== 0 && denied) {
+    reachability = 'passed';
+    access = 'Direct';
+    result = await list('customers');
+  }
+  if (result.status === 0) {
+    const data = liveListData(result.stdout);
+    if (!data) {
+      return { ...saved, reachability, authenticated: 'failed', detail: 'The Straddle CLI did not return a live list.' };
     }
-    if (customersRes.status === 0 && parseJson(customersRes.stdout) !== undefined) {
-      const accountConflict = checkAccountConflict('Direct', null, workspace, opts);
-      return {
-        reachability: 'passed',
-        authenticated: 'passed',
-        access: 'Direct',
-        ...(workspace ? { workspace } : {}),
-        ...(accountConflict ? { conflict: accountConflict, detail: accountConflict.detail } : {}),
-      };
-    }
-    const customersCombined = cleanRedactedText(`${customersRes.stderr}\n${customersRes.stdout}`);
-    const customerConflict = classifyAuthFailureText(customersCombined);
+    const accountId = access === 'Embed' ? allowlistedId(field(data[0], 'id')) : null;
+    const conflict = checkAccountConflict(access, accountId, opts);
     return {
-      reachability: 'passed',
-      authenticated: 'failed',
-      ...(workspace ? { workspace } : {}),
-      ...(customerConflict ? { conflict: customerConflict } : {}),
-      detail: customerConflict?.detail ?? (customersCombined || 'Authenticated Straddle CLI read failed.'),
+      ...saved, reachability: 'passed', authenticated: conflict ? 'failed' : 'passed', access,
+      ...(accountId ? { accountId } : {}),
+      ...(conflict ? { conflict, detail: conflict.detail } : {}),
     };
   }
-
-  const classified = classifyAuthFailureText(accountsCombined);
-  if (classified) {
+  if (result.status === null || isNetworkFailureText(result.stderr)) {
     return {
-      reachability: 'passed',
-      authenticated: 'failed',
-      ...(workspace ? { workspace } : {}),
-      conflict: classified,
-      detail: classified.detail,
+      ...saved, reachability: reachability === 'passed' ? 'passed' : 'failed', authenticated: 'not-run',
+      detail: result.timedOut ? 'Authenticated Straddle CLI read timed out.' : 'Could not complete the Straddle CLI read.',
     };
   }
-
-  if (isNetworkFailureText(accountsCombined) && reachability !== 'passed') {
-    return {
-      reachability: 'failed',
-      authenticated: 'not-run',
-      ...(workspace ? { workspace } : {}),
-      detail: accountsCombined || 'Straddle API is unreachable.',
-    };
-  }
-
+  const conflict = classifyAuthFailureText(result.stderr);
   return {
-    reachability: reachability === 'passed' ? 'passed' : 'failed',
-    authenticated: reachability === 'passed' ? 'failed' : 'not-run',
-    ...(workspace ? { workspace } : {}),
-    detail: accountsCombined || 'Authenticated Straddle CLI read failed.',
+    ...saved, reachability: conflict || /\b403\b/.test(result.stderr) ? 'passed' : reachability,
+    authenticated: 'failed',
+    ...(conflict ? { conflict } : {}),
+    detail: conflict?.detail ?? 'Authenticated Straddle CLI read failed.',
   };
 }
 
@@ -915,6 +661,18 @@ function extractMcpToolErrorText(result: unknown): string {
   return cleanRedactedText(text(field(result, 'message')) ?? 'MCP tool returned an error.');
 }
 
+function verifiedMcpRead(result: unknown, tool: string | undefined, environment: string): boolean {
+  const content = field(result, 'content');
+  if (!Array.isArray(content) || field(content[0], 'type') !== 'text') return false;
+  const body = parseJson(text(field(content[0], 'text')) ?? '');
+  if (field(body, 'environment') !== environment) return false;
+  if (tool === 'straddle_api_read') {
+    return field(body, 'operationId') === 'listAccounts' && field(body, 'status') === 200;
+  }
+  // A denied accounts read also returns accounts: [], but without pagination metadata.
+  return Array.isArray(field(body, 'accounts')) && typeof field(body, 'accountsPageSize') === 'number';
+}
+
 export async function verifyManagedMcpRead(
   command: string,
   args: readonly string[],
@@ -925,6 +683,14 @@ export async function verifyManagedMcpRead(
   const platform = opts.platform ?? process.platform;
   const timeoutMs = opts.timeoutMs ?? 8000;
   const exitTimeoutMs = opts.exitTimeoutMs ?? Math.min(timeoutMs, 3000);
+  const [conflict] = detectSandboxConflicts(env, { environment, savedLogin: true, rejectAmbiguousShellKey: true });
+  if (conflict) {
+    return { status: 'not-run', authenticated: 'not-run', initialized: false, cleanExit: false, conflict, detail: conflict.detail };
+  }
+  const selected = args.length === 4 ? 'sandbox' : args.length === 6 && args[4] === '--env' ? args[5] : undefined;
+  if (args[0] !== 'mcp' || args[1] !== 'stdio' || args[2] !== '--config' || !isAbsolute(args[3] ?? '') || selected !== environment) {
+    return { status: 'not-run', authenticated: 'not-run', initialized: false, cleanExit: false, detail: 'Expected a managed Straddle MCP command for the selected environment.' };
+  }
   const childEnv = safeSubprocessEnv(environmentEnv(env, environment), { cwd: opts.cwd, platform });
 
   if (opts.signal?.aborted) {
@@ -955,9 +721,8 @@ export async function verifyManagedMcpRead(
   let exitSignal: NodeJS.Signals | null = null;
   let spawnError: string | null = null;
   let protocolError: string | null = null;
-  const queuedResponses = new Map<string, Record<string, unknown>>();
   let pending: {
-    id: string;
+    id: number;
     resolve: (msg: Record<string, unknown>) => void;
     reject: (err: Error) => void;
   } | null = null;
@@ -1000,14 +765,14 @@ export async function verifyManagedMcpRead(
       failPending(protocolError);
       return;
     }
-    if (!('id' in record) || record.id === undefined || record.id === null) return;
-    const idKey = String(record.id);
-    if (pending && pending.id === idKey) {
+    if (!('id' in record) && typeof record.method === 'string') return;
+    if (pending && pending.id === record.id && ('result' in record) !== ('error' in record)) {
       const waiter = pending;
       pending = null;
       waiter.resolve(record);
     } else {
-      queuedResponses.set(idKey, record);
+      protocolError = 'Managed MCP server returned an unexpected JSON-RPC response.';
+      failPending(protocolError);
     }
   };
 
@@ -1043,7 +808,9 @@ export async function verifyManagedMcpRead(
 
   let timedOut = false;
   const killChild = () => {
-    if (!exited && child.pid) terminateProcessTree(child.pid, 'SIGKILL', childEnv, platform);
+    if (child.pid && child.exitCode === null && child.signalCode === null) terminateProcessTree(child.pid, 'SIGKILL', childEnv, platform);
+    child.stdout.destroy();
+    child.stderr.destroy();
   };
   const onAbort = () => {
     failPending('Managed MCP verification was cancelled.');
@@ -1061,24 +828,18 @@ export async function verifyManagedMcpRead(
   };
 
   const request = (id: number, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const idKey = String(id);
     if (protocolError) return Promise.reject(new Error(protocolError));
     if (spawnError) return Promise.reject(new Error(spawnError));
     if (exited) return Promise.reject(new Error(cleanRedactedText(stderrText) || 'Managed MCP process exited before answering.'));
-    sendMessage({ jsonrpc: '2.0', id, method, params });
-    const cached = queuedResponses.get(idKey);
-    if (cached) {
-      queuedResponses.delete(idKey);
-      return Promise.resolve(cached);
-    }
     return new Promise((resolveReq, rejectReq) => {
-      pending = { id: idKey, resolve: resolveReq, reject: rejectReq };
+      pending = { id, resolve: resolveReq, reject: rejectReq };
+      sendMessage({ jsonrpc: '2.0', id, method, params });
     });
   };
 
   let initialized = false;
   let authenticated: SandboxCheckStatus = 'not-run';
-  let conflict: SandboxConflict | undefined;
+  let readConflict: SandboxConflict | undefined;
   let detail: string | undefined;
   let toolUsed: string | undefined;
 
@@ -1091,11 +852,11 @@ export async function verifyManagedMcpRead(
     const initError = field(initResp, 'error');
     if (initError && typeof initError === 'object') {
       const msg = cleanRedactedText(text(field(initError, 'message')) ?? 'Managed MCP initialize failed.');
-      conflict = classifyAuthFailureText(msg);
-      authenticated = conflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
-      detail = conflict?.detail ?? msg;
-    } else if (!field(initResp, 'result') || typeof field(initResp, 'result') !== 'object') {
-      detail = 'Managed MCP initialize response was missing a valid result object.';
+      readConflict = classifyAuthFailureText(msg);
+      authenticated = readConflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
+      detail = readConflict?.detail ?? msg;
+    } else if (field(field(initResp, 'result'), 'protocolVersion') !== MCP_PROTOCOL_VERSION) {
+      detail = 'Managed MCP did not negotiate the requested protocol version.';
     } else {
       initialized = true;
       sendMessage({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
@@ -1105,9 +866,7 @@ export async function verifyManagedMcpRead(
         return request(id, 'tools/call', { name, arguments: toolArgs });
       };
 
-      const primaryTool = opts.toolName ?? 'straddle_get_account_context';
-      const primaryArgs = opts.toolArguments ?? {};
-      let callResp = await runTool(2, primaryTool, primaryArgs);
+      let callResp = await runTool(2, 'straddle_get_account_context', {});
 
       const isUnknownTool = (resp: Record<string, unknown>): boolean => {
         const errObj = field(resp, 'error');
@@ -1123,25 +882,28 @@ export async function verifyManagedMcpRead(
         return false;
       };
 
-      if (!opts.toolName && isUnknownTool(callResp)) {
-        callResp = await runTool(3, 'straddle_api_read', { method: 'GET', path: '/v1/accounts' });
+      if (isUnknownTool(callResp)) {
+        callResp = await runTool(3, 'straddle_api_read', { operationId: 'listAccounts' });
       }
 
       const callError = field(callResp, 'error');
       const callResult = field(callResp, 'result');
       if (callError && typeof callError === 'object') {
         const msg = cleanRedactedText(text(field(callError, 'message')) ?? 'Managed MCP read failed.');
-        conflict = classifyAuthFailureText(msg);
-        authenticated = conflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
-        detail = conflict?.detail ?? msg;
+        readConflict = classifyAuthFailureText(msg);
+        authenticated = readConflict ? 'failed' : isNetworkFailureText(msg) ? 'not-run' : 'failed';
+        detail = readConflict?.detail ?? msg;
       } else if (!callResult || typeof callResult !== 'object' || Array.isArray(callResult)) {
         authenticated = 'failed';
         detail = 'Managed MCP tools/call response was missing a valid result object.';
       } else if (field(callResult, 'isError') === true) {
         const msg = extractMcpToolErrorText(callResult);
-        conflict = classifyAuthFailureText(msg);
+        readConflict = classifyAuthFailureText(msg);
         authenticated = 'failed';
-        detail = conflict?.detail ?? msg;
+        detail = readConflict?.detail ?? msg;
+      } else if (!verifiedMcpRead(callResult, toolUsed, environment)) {
+        authenticated = 'failed';
+        detail = 'Managed MCP did not confirm an authenticated accounts read for the selected environment.';
       } else {
         authenticated = 'passed';
       }
@@ -1149,20 +911,19 @@ export async function verifyManagedMcpRead(
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     const cleaned = cleanRedactedText(rawMsg || stderrText);
-    conflict = classifyAuthFailureText(cleaned) ?? classifyAuthFailureText(stderrText);
-    authenticated = conflict ? 'failed' : 'not-run';
-    detail = conflict?.detail ?? (timedOut ? 'Managed MCP verification timed out.' : cleaned || 'Managed MCP verification failed.');
+    readConflict = classifyAuthFailureText(cleaned) ?? classifyAuthFailureText(stderrText);
+    authenticated = readConflict ? 'failed' : 'not-run';
+    detail = readConflict?.detail ?? (timedOut ? 'Managed MCP verification timed out.' : cleaned || 'Managed MCP verification failed.');
   } finally {
     clearTimeout(deadline);
-    opts.signal?.removeEventListener('abort', onAbort);
     try {
       child.stdin?.end();
     } catch { /* ignore */ }
   }
 
-  let cleanExit = false;
+  let exitedInTime = exited;
   if (!exited) {
-    const exitedInTime = await Promise.race([
+    exitedInTime = await Promise.race([
       closePromise.then(() => true),
       new Promise<boolean>((resolveWait) => {
         const exitTimer = setTimeout(() => resolveWait(false), exitTimeoutMs);
@@ -1170,15 +931,19 @@ export async function verifyManagedMcpRead(
       }),
     ]);
     if (!exitedInTime) killChild();
-    await closePromise;
   }
-  cleanExit = !timedOut && !spawnError && exitCode === 0 && exitSignal === null;
+  opts.signal?.removeEventListener('abort', onAbort);
+  const cleanExit = exitedInTime && !timedOut && !spawnError && exitCode === 0 && exitSignal === null;
 
-  if (authenticated === 'passed' && !cleanExit) {
+  if (opts.signal?.aborted || protocolError) {
+    authenticated = 'not-run';
+    detail = protocolError ?? 'Managed MCP verification was cancelled.';
+  } else if (authenticated === 'passed' && !cleanExit) {
+    authenticated = 'not-run';
     detail = 'Managed MCP process did not exit cleanly after closing stdin.';
   }
 
-  const status: SandboxCheckStatus = initialized && authenticated === 'passed' && cleanExit && !conflict
+  const status: SandboxCheckStatus = initialized && authenticated === 'passed' && cleanExit && !readConflict
     ? 'passed'
     : 'failed';
 
@@ -1188,7 +953,7 @@ export async function verifyManagedMcpRead(
     initialized,
     cleanExit,
     ...(toolUsed ? { tool: toolUsed } : {}),
-    ...(conflict ? { conflict } : {}),
+    ...(readConflict ? { conflict: readConflict } : {}),
     ...(detail ? { detail: cleanRedactedText(detail) } : {}),
   };
 }
@@ -1416,6 +1181,20 @@ function validateSandboxEnvKeys(rawKeys: unknown): { keys: string[] } | { reason
 }
 
 function validateWriteEnvTarget(
+  repo: string,
+  targetFile: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): { absFile: string } | { reason: string } {
+  try {
+    return resolveWriteEnvTarget(repo, targetFile, env, platform);
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error)) throw error;
+    return { reason: 'Could not verify the env file path. Check directory permissions and try again.' };
+  }
+}
+
+function resolveWriteEnvTarget(
   repo: string,
   targetFile: string,
   env: NodeJS.ProcessEnv,

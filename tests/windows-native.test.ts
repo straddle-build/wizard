@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { detectPickerAgents, displayCommand, inspectClient, launchCommand, managedMcpServer, reviewCommand } from '../src/clients.ts';
+import { DOCS_MCP_URL, detectPickerAgents, displayCommand, inspectClient, launchCommand, managedMcpServer, reviewCommand } from '../src/clients.ts';
 import { prepareCommand, shellCommand, terminateProcessTree } from '../src/exec-path.ts';
 import { claudeHook, claudeStatusLine } from '../src/journey.ts';
 import { pidAlive } from '../src/receipt-store.ts';
@@ -224,14 +224,15 @@ test('managed MCP inline --mcp-config JSON and Codex -c TOML preserve Windows pa
     mcp,
   } as const;
   const claude = launchCommand({ ...base, client: 'claude' });
-  assert.equal(claude.args[0], '--mcp-config');
-  assert.deepEqual(JSON.parse(claude.args[1]!), {
+  assert.deepEqual(claude.args.slice(0, 2), ['--strict-mcp-config', '--mcp-config']);
+  assert.deepEqual(JSON.parse(claude.args[2]!), {
     mcpServers: {
       'straddle-api': {
         type: 'stdio',
         command: 'C:\\Program Files\\Straddle CLI\\straddle.exe',
         args: ['mcp', 'stdio', '--config', 'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml', '--env', 'production'],
       },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   });
   const codex = launchCommand({ ...base, client: 'codex' });
@@ -269,6 +270,7 @@ test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims
         command: 'C:\\Program Files\\Straddle CLI\\straddle.exe',
         args: ['mcp', 'stdio', '--config', 'C:\\Users\\Jane Doe\\.config\\straddle\\config.toml', '--env', 'production'],
       },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   };
   const expectedCodexToml =
@@ -299,8 +301,8 @@ test('managed MCP --mcp-config JSON and Codex -c TOML survive Windows .cmd shims
 
     for (const [label, received] of [['plain .cmd', plainReceived], ['npm .cmd shim', shimReceived]] as const) {
       if (client === 'claude') {
-        assert.equal(received[0], '--mcp-config', `${client} ${label}`);
-        assert.deepEqual(JSON.parse(received[1]!), expectedClaudeMcp, `${client} ${label}`);
+        assert.deepEqual(received.slice(0, 2), ['--strict-mcp-config', '--mcp-config'], `${client} ${label}`);
+        assert.deepEqual(JSON.parse(received[2]!), expectedClaudeMcp, `${client} ${label}`);
       } else {
         assert.equal(received[0], '-c', `${client} ${label}`);
         assert.equal(received[1], expectedCodexToml, `${client} ${label}`);

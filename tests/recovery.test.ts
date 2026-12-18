@@ -1090,6 +1090,7 @@ test('diagnoseStop handles structured SandboxConflict for revoked key, host, env
   assert.equal(shellCli.canReconnectSandbox, false);
   assert.equal(shellCli.canRetryStep, false);
   assert.match(shellCli.action, /Unset STRADDLE_API_KEY/);
+  assert.doesNotMatch(shellCli.action, /STRADDLE_ENVIRONMENT=sandbox/);
 
   const revokedInPlanOnly = diagnoseStop({
     receipt,
@@ -1099,6 +1100,52 @@ test('diagnoseStop handles structured SandboxConflict for revoked key, host, env
   });
   assert.equal(revokedInPlanOnly.kind, 'step-blocked');
   assert.equal(revokedInPlanOnly.canReconnectSandbox, false);
+});
+
+test('explicit stops survive partial reports and generic session exits, but not a newer pre-launch blocker', () => {
+  const events: ObservedEvent[] = [{
+    kind: 'marker', at: '2026-12-18T00:00:00Z', key: 'abort',
+    marker: { kind: 'abort', skill: 'straddle-test', reason: 'Sandbox key revoked (HTTP 401)' },
+  }];
+  const testStop = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Claude Code exited with code 1 during Test' }),
+    items: integrationSteps(3), events, testEvidenceText: 'Status: blocked (Test incomplete)',
+  });
+  assert.equal(testStop.kind, 'sandbox-auth');
+  assert.equal(testStop.canReconnectSandbox, true);
+  assert.match(testStop.action, /retry Test/);
+  const preLaunch = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Integrate needs straddle-integration-plan.md' }),
+    items: integrationSteps(2), events,
+  });
+  assert.equal(preLaunch.canReconnectSandbox, false);
+  const setupStop = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Expected Sandbox account scope (acct_1) does not match the active workspace (acct_2).' }),
+    items: integrationSteps(0), setupReportText: 'Status: blocked (Setup incomplete)',
+  });
+  assert.match(setupStop.headline, /account conflict/i);
+  assert.doesNotMatch(setupStop.action, /business model/i);
+});
+
+test('hosted OAuth failures in stop text direct the developer to the agent, not the CLI key', () => {
+  const receipt = makeReceipt({ client: 'cursor', stateReason: 'straddle-api MCP returned HTTP 401 (OAuth unauthorized)' });
+  const recovery = diagnoseStop({ receipt, items: integrationSteps(0), config: straddleConfiguration({}), setupReportText: 'Status: blocked' });
+  assert.equal(recovery.kind, 'mcp-oauth');
+  assert.equal(recovery.canReconnectSandbox, false);
+  assert.match(recovery.action, /straddle-api.*coding agent/);
+  assert.doesNotMatch(formatStopRecoveryLines(recovery, 'plain').join('\n'), /straddle auth|Reconnect Sandbox/);
+  const docs = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'straddle-docs MCP returned HTTP 401 unauthorized' }), items: integrationSteps(0),
+  });
+  assert.equal(docs.canReconnectSandbox, false);
+  assert.equal(docs.signInTarget, undefined);
+});
+
+test('a skipped CLI row does not hide a separate revoked key blocker', () => {
+  const setupReportText = 'Status: blocked\n\n| Check | Result |\n| --- | --- |\n| Authenticated request (CLI) | skipped |\n\n## Blocking\n- Sandbox key revoked';
+  const recovery = diagnoseStop({ receipt: makeReceipt(), items: integrationSteps(0), setupReportText });
+  assert.equal(recovery.kind, 'sandbox-auth');
+  assert.equal(recovery.canReconnectSandbox, true);
 });
 
 test('diagnoseStop classifies revoked key, host, env, account, and Production-key-in-Sandbox stop reasons from receipt and Setup reports', () => {
@@ -1112,6 +1159,12 @@ test('diagnoseStop classifies revoked key, host, env, account, and Production-ke
   assert.equal(reasonRevoked.canReconnectSandbox, true);
   assert.equal(reasonRevoked.canRetryStep, true);
   assert.match(reasonRevoked.action, /straddle auth login/);
+  const cliRejection = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Straddle Sandbox rejected the saved API key (revoked or wrong environment).' }),
+    items, setupReportText: 'Status: blocked (Setup incomplete)',
+  });
+  assert.equal(cliRejection.kind, 'sandbox-auth');
+  assert.equal(cliRejection.canReconnectSandbox, true);
 
   const reasonHost = diagnoseStop({
     receipt: makeReceipt({ state: 'blocked', stateReason: 'Host conflict: STRADDLE_BASE_URL points to production' }),
@@ -1152,7 +1205,7 @@ test('diagnoseStop classifies revoked key, host, env, account, and Production-ke
     setupReportText: [
       '# Straddle Setup report',
       '',
-      'Status: blocked (account conflict)',
+      'Status: blocked',
       'Environment: https://sandbox.straddle.com, explicitly selected (env var)',
       'Setup result: blocked',
       '',
@@ -1165,4 +1218,5 @@ test('diagnoseStop classifies revoked key, host, env, account, and Production-ke
   assert.equal(setupAccountConflict.canReconnectSandbox, true);
   assert.equal(setupAccountConflict.canRetryStep, true);
   assert.match(setupAccountConflict.headline, /account conflict/i);
+  assert.doesNotMatch(setupAccountConflict.action, /business model/i);
 });

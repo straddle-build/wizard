@@ -1678,7 +1678,7 @@ test('managed stdio MCP wires per-session channels for Claude, Codex, OpenCode, 
   const cursorCmd = launchCommand({ ...LAUNCH, client: 'cursor', resume: null, mcp: sandboxMcp, mcpPluginDir: ompDir });
   assert.deepEqual(cursorCmd.args.slice(0, -1), ['--workspace', '/repo', '--plugin-dir', '/bundle']);
   const ompCmd = launchCommand({ ...LAUNCH, client: 'omp', resume: null, mcp: prodMcp, mcpPluginDir: ompDir });
-  assert.deepEqual(ompCmd.args.slice(0, 6), ['--cwd', '/repo', '--plugin-dir', ompDir, '--only-mcp', 'straddle-api-managed,straddle-docs']);
+  assert.deepEqual(ompCmd.args.slice(0, 6), ['--cwd', '/repo', '--plugin-dir', ompDir, '--only-mcp', 'straddle-managed-mcp:straddle-api-managed,straddle-managed-mcp:straddle-docs']);
   assert.equal(ompCmd.args.lastIndexOf('--plugin-dir'), 2);
 
   const codexCmd = launchCommand({ ...LAUNCH, client: 'codex', resume: null, mcp: sandboxMcp });
