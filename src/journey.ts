@@ -84,7 +84,7 @@ export interface JourneyOptions {
   addCapability?: AddCapability;
   retry?: boolean;
   keyReplaced?: boolean;
-  skipSandboxChecks?: boolean;
+  upfrontChoiceMade?: boolean;
   upfrontReadiness?: ReadinessSnapshot;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
   offerLog: boolean;
@@ -1506,6 +1506,19 @@ function printReadinessSummary(
   io.say();
 }
 
+function selectPlanOnly(opts: JourneyOptions, receipt: Receipt | null, session: ReadinessSession): void {
+  opts.sandbox = { kind: 'plan' };
+  opts.env = sandboxEnv(opts.env);
+  opts.upfrontChoiceMade = true;
+  delete opts.upfrontReadiness;
+  if (!receipt) return;
+  delete receipt.context.envWriteDecision;
+  receipt.context.readiness = reconcileReadiness(undefined, {
+    session, environment: journeyEnvironment(opts), credentials: 'none', accountScope: 'unknown', access: 'unknown',
+    client: receipt.client, managedMcpAvailable: false,
+  }).snapshot;
+}
+
 async function planAfterConflict(opts: JourneyOptions, planAvailable: boolean): Promise<boolean> {
   if (!planAvailable || !opts.io.isInteractive || opts.yes || opts.noInput || isCiEnv(opts.env)) return false;
   return Boolean(await opts.io.choose('Continue without Sandbox access?', [
@@ -1561,8 +1574,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     const reason = plan.conflicts.map((c) => c.detail).join('; ');
     opts.io.say(`Configuration error (Sandbox conflict, zero network requests sent): ${reason}`);
     if (await planAfterConflict(opts, plan.planOnlyAvailable)) {
-      opts.sandbox = { kind: 'plan' };
-      opts.env = sandboxEnv(opts.env);
+      selectPlanOnly(opts, receipt, plan.session);
       return journeyBundle(opts, receipt, signal, targetSkills);
     }
     if (receipt) {
@@ -1572,18 +1584,22 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     }
     return 1;
   }
+  type SetupChoice = 'all' | 'download' | 'plan';
+  let choice: SetupChoice = 'all';
+  const hasSandbox = plan.actions.some((action) => action.id !== 'download-skills');
   if (!opts.yes) {
     opts.io.say(opts.io.bold('Upfront setup'));
     for (const line of plan.offlineSummary) opts.io.say(`  ${sanitize(line)}`);
     opts.io.say('  Will run:');
     for (const line of plan.actionSummary) opts.io.say(`    • ${sanitize(line)}`);
-    opts.io.say('  Declining sends zero network requests.');
+    opts.io.say(hasSandbox ? '  Cancel sends zero network requests. Downloading skills only skips Sandbox checks.' : '  Declining sends zero network requests.');
     opts.io.say(`  ${plan.separateApprovalsNote}`);
-    const hasSandbox = plan.actions.some((a) => a.id !== 'download-skills');
-    const go = await opts.io.choose(
+    const go = await opts.io.choose<SetupChoice | false>(
       hasSandbox ? 'Run setup checks?' : 'Download the Straddle skills?',
       [
-        { label: hasSandbox ? 'Download skills and run Sandbox checks' : 'Download', value: true },
+        { label: hasSandbox ? 'Download skills and run Sandbox checks' : 'Download', value: 'all' },
+        ...(hasSandbox ? [{ label: 'Download skills only', value: 'download' as const }] : []),
+        ...(hasSandbox && plan.planOnlyAvailable ? [{ label: 'Download skills and plan without credentials', value: 'plan' as const }] : []),
         { label: 'Cancel', value: false },
       ],
       0,
@@ -1594,8 +1610,10 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     if (signal?.aborted) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
     opts.io.say();
     if (!go) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
+    choice = go;
   }
-  const result = await runUpfrontSetupChecks(plan, {
+  const approved = choice === 'all' ? plan : { ...plan, actions: plan.actions.filter((action) => action.id === 'download-skills') };
+  const result = await runUpfrontSetupChecks(approved, {
     repo: opts.repo,
     env: opts.env,
     expectedModel: receipt?.context.choices?.integrationType,
@@ -1603,10 +1621,13 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     onProgress: ({ title }) => opts.io.say(`  ${title}`),
     downloadSkills: () => prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env, signal }, true),
   });
-  if (receipt) {
+  if (choice === 'download') opts.upfrontChoiceMade = true;
+  if (choice === 'plan') {
+    selectPlanOnly(opts, receipt, plan.session);
+  } else if (receipt) {
     receipt.context.readiness = result.snapshot;
     if (result.invalidateEnvWriteDecision) delete receipt.context.envWriteDecision;
-  } else if (plan.actions.some((action) => action.id !== 'download-skills')) {
+  } else if (hasSandbox) {
     opts.upfrontReadiness = result.snapshot;
   }
   if (result.ok) opts.keyReplaced = false;
@@ -1615,6 +1636,10 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
   if (result.conflict) {
     const reason = result.failureReason ?? result.conflict.detail;
     opts.io.say(`Sandbox verification stopped: ${reason}`);
+    if (result.bundle && await planAfterConflict(opts, plan.planOnlyAvailable)) {
+      selectPlanOnly(opts, receipt, plan.session);
+      return result.bundle;
+    }
     return receipt ? finish(receipt, 'blocked', reason) : 1;
   }
   if (result.bundle) {
@@ -3576,7 +3601,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         env: setup.env,
         sandbox: opts.workspace.sandbox,
         keyReplaced: setup.keyReplaced,
-        skipSandboxChecks: setup.skipSandboxChecks,
+        upfrontChoiceMade: setup.skipSandboxChecks,
       };
       return restartAfterEdit(receipt, updatedOpts, setup.bundle, atStart, setup);
     }
@@ -4458,13 +4483,9 @@ async function ensureUpfrontReadiness(
       : undefined;
     if (plan.reconciled.invalidateEnvWriteDecision) delete receipt.context.envWriteDecision;
     const planOnly = () => {
-      delete receipt.context.envWriteDecision;
-      receipt.context.readiness = reconcileReadiness(undefined, {
-        session: plan.session, environment, credentials: 'none', accountScope: 'unknown', access: 'unknown',
-        client: receipt.client, managedMcpAvailable: false,
-      }).snapshot;
+      selectPlanOnly(opts, receipt, plan.session);
       saveReceipt(receipt);
-      return { opts: { ...opts, env: sandboxEnv(opts.env), sandbox: { kind: 'plan' as const } } };
+      return { opts };
     };
     if (plan.conflicts.length > 0) {
       const config = straddleConfiguration(opts.env, receipt.repo, environment);
@@ -4482,7 +4503,7 @@ async function ensureUpfrontReadiness(
       if (await planAfterConflict(opts, plan.planOnlyAvailable)) return planOnly();
       return finish(receipt, 'blocked', reason);
     }
-    if (plan.actions.length === 0 || opts.skipSandboxChecks || (!opts.yes && (!io.isInteractive || opts.noInput || isCiEnv(opts.env)))) {
+    if (plan.actions.length === 0 || opts.upfrontChoiceMade || (!opts.yes && (!io.isInteractive || opts.noInput || isCiEnv(opts.env)))) {
       receipt.context.readiness = plan.reconciled.snapshot;
       return { opts, resolvedMcp };
     }
@@ -4923,7 +4944,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, act
     reviseTarget = activePlanRevision(receipt, afterConfigureDelivery.delivery, now.items, deliveryChanged, afterConfigureDelivery.planLog, Boolean(setup.choicesEdited));
     opts = {
       ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env,
-      sandbox: opts.workspace!.sandbox, keyReplaced: setup.keyReplaced, skipSandboxChecks: setup.skipSandboxChecks
+      sandbox: opts.workspace!.sandbox, keyReplaced: setup.keyReplaced, upfrontChoiceMade: setup.skipSandboxChecks
     };
     if (reviseTarget && journeyEnvironment(opts) === 'production') {
       const revisedGate = await gateRevision(opts, receipt, now.items, reviseTarget.skill);
@@ -5632,6 +5653,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     }
   }
   const receipt = newReceipt({ repo, program: selectedProgram, pid: process.pid });
+  let pending = programFor(selectedProgram).skills;
   if (opts.workspace && !opts.workspace.section && !opts.yes && selectedProgram === 'integration') {
     const setup = await opts.workspace.configure(context, opts, SDK_FOR_LANGUAGE, undefined, () => correctContext(io, context, facts), fresh);
     if (!setup) return 130;
@@ -5643,12 +5665,12 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     receipt.mode = setup.mode;
     opts = {
       ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env,
-      sandbox: opts.workspace.sandbox, keyReplaced: setup.keyReplaced, skipSandboxChecks: setup.skipSandboxChecks
+      sandbox: opts.workspace.sandbox, keyReplaced: setup.keyReplaced, upfrontChoiceMade: setup.skipSandboxChecks
     };
   } else {
-    const skills = programFor(selectedProgram).skills;
-    const pending = fresh || skills.length === 1 ? skills
-      : savedProgress({ ...receipt, context, exclude }, context.providers ?? []).items.filter(item => !item.finished).map(item => item.skill);
+    if (!fresh && pending.length > 1) {
+      pending = savedProgress({ ...receipt, context, exclude }, context.providers ?? []).items.filter(item => !item.finished).map(item => item.skill);
+    }
     const deferEarly = loaded.kind !== 'none' || (selectedProgram === 'audit' && Boolean(opts.fix));
     receipt.context = context;
     receipt.exclude = exclude;
@@ -5696,7 +5718,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     receipt.context.sdkSource = answered.sdkSource;
     if (!deferReceipt) saveReceipt(receipt);
   }
-  const bundle = await journeyBundle(opts, deferReceipt ? null : receipt, undefined, programFor(selectedProgram).skills);
+  const bundle = await journeyBundle(opts, deferReceipt ? null : receipt, undefined, pending);
   if (typeof bundle === 'number') return bundle;
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
   const stopped = await chooseHandoff(

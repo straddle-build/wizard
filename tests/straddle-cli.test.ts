@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { saveAgentPreference } from '../src/agent-choice.ts';
+import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { sessionEnv } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles } from './helpers.ts';
@@ -529,21 +530,64 @@ test('Workspace asks once through launch, respects declines, and reuses a new br
   }
 });
 
-test('a saved agent gets a single cold-cache download and Sandbox prompt through launch', async t => {
-  const { cli, cwd, claude, baseEnv, reads } = readinessInstall();
-  const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
-  t.after(() => server.close());
-  const env = { ...baseEnv, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url, XDG_CACHE_HOME: tempDir('cold-release') };
-  saveAgentPreference(env, 'claude');
-  const result = await runWizard(['setup', '--plain', '--mode', 'auto'], {
-    cli, cwd, claude, env, input: ['1', '1', '1', '1', '1', '1'],
+for (const { choice, args, input, expectedReads } of [
+  { choice: 'all', args: ['setup'], input: ['1', '1', '1', '1', 'n'], expectedReads: 3 },
+  { choice: 'download', args: ['setup'], input: ['1', '1', '2', '1', 'n'], expectedReads: 0 },
+  { choice: 'plan', args: [], input: ['1', '1', '3', '1', 'n'], expectedReads: 0 },
+  { choice: 'cancel', args: [], input: ['1', '1', '4'], expectedReads: 0 },
+  { choice: 'plan after 401', args: [], input: ['2', '1', '1', '1', '1', '1', 'n'], expectedReads: 2 },
+]) {
+  test(`a saved agent gets a single cold-cache download and Sandbox prompt: ${choice}`, async t => {
+    const { cli, cwd, claude, baseEnv, reads } = readinessInstall();
+    const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+    t.after(() => server.close());
+    const revoked = choice === 'plan after 401';
+    const planOnly = choice === 'plan' || revoked;
+    const env = {
+      ...baseEnv, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url,
+      XDG_CACHE_HOME: tempDir('cold-release'), STUB_REVOKED: revoked ? '1' : '0',
+    };
+    saveAgentPreference(env, 'claude');
+    if (revoked) {
+      const prior = newReceipt({ repo: cwd, program: 'integration', pid: process.pid });
+      prior.state = 'ready';
+      saveReceipt(prior);
+    }
+    if (planOnly) {
+      claude.sessions({ 'straddle-plan': { text: 'STRADDLE_HANDOFF {"skill":"straddle-plan","status":"draft","report":"plan"}' } });
+    }
+    const result = await runWizard([...args, '--plain', '--mode', 'auto'], { cli, cwd, claude, env, tty: true, input });
+    assert.equal(result.code, choice === 'cancel' ? 130 : 0, result.stdout + result.stderr);
+    assert.equal(result.stdout.match(/Run setup checks\?/g)?.length, 1);
+    assert.match(result.stdout, /Download skills and run Sandbox checks/);
+    assert.match(result.stdout, /Download skills only/);
+    assert.equal(result.stdout.includes('Download skills and plan without credentials'), !args.includes('setup'));
+    assert.doesNotMatch(result.stdout, /Check Sandbox access before starting\?/);
+    assert.equal(reads().length, expectedReads);
+    if (choice === 'cancel') {
+      assert.deepEqual(server.requests, []);
+      assert.equal(readReceipt(cwd).state, 'aborted');
+      return;
+    }
+    assert.equal(server.requests.filter(path => path.endsWith('.zip')).length, 1);
+    const saved = readReceipt(cwd);
+    assert.deepEqual(saved.sessions.map(session => session.skills), [[planOnly ? 'straddle-plan' : 'straddle-setup']]);
+    assert.equal(saved.context.readiness?.cliAuth, choice === 'all' ? 'passed' : 'not-run');
+    if (choice === 'all') assert.equal(saved.context.readiness?.apiMcp, 'managed-stdio-verified');
+    if (revoked) {
+      assert.match(result.stdout, /Sandbox verification stopped: .*401/);
+      assert.match(result.stdout, /Continue without Sandbox access\?/);
+      assert.ok(reads().at(-1)?.startsWith('accounts list '));
+    }
+    if (planOnly) {
+      assert.equal(saved.context.readiness?.credentials, 'none');
+      assert.equal(saved.sessions[0]?.managedMcp, false);
+      const launch = claude.calls().find(call => call.includes('--settings'));
+      assert.ok(launch);
+      assert.match(launch, /Straddle Wizard program: straddle-plan\. Start at straddle-plan\./);
+    }
   });
-  assert.equal(result.code, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /Download skills and run Sandbox checks/);
-  assert.doesNotMatch(result.stdout, /Check Sandbox access before starting\?/);
-  assert.equal(reads().length, 3);
-  assert.equal(readReceipt(cwd).context.readiness?.apiMcp, 'managed-stdio-verified');
-});
+}
 
 test('upfront Sandbox verification persists readiness, emits exact verbatim handoff without contradictory prose, reuses on unchanged resume, invalidates on config change, and stops on 401', async () => {
   const { cli, cwd, claude, baseEnv, home, reads } = readinessInstall();
