@@ -455,7 +455,7 @@ function printPrivacy(io: Prompter, facts?: RepoFacts): void {
   io.say();
 }
 
-function privacyShortcut<T>(io: Prompter, facts?: RepoFacts): InteractiveShortcut<T> {
+function privacyShortcut(io: Prompter, facts?: RepoFacts): InteractiveShortcut<never> {
   return {
     key: 'p',
     label: 'Privacy and data',
@@ -1044,12 +1044,12 @@ async function browseSetup(io: Prompter, detection: PickerDetection, env: NodeJS
   }
 }
 
-async function chooseClient(
+async function chooseClient<T = never>(
   opts: JourneyOptions,
   bundle: Bundle,
   fix: boolean,
-  shortcuts?: readonly InteractiveShortcut<AgentChoice | 'catalog' | null>[],
-): Promise<AgentChoice | null> {
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<AgentChoice | T | null> {
   const { io } = opts;
   // Detect on every pass: the developer may install an agent while browsing the setup catalog.
   for (; ;) {
@@ -1057,7 +1057,7 @@ async function chooseClient(
     const { title, items } = agentPicker(detection);
     const options = items.map(({ label, tag, value, hint }) => ({ label: tag ? `${label} (${tag})` : label, value, hint }));
     const first = detection.agents.find(a => a.status === 'ready' && a.loggedIn === true);
-    const choice = await io.choose<AgentChoice | 'catalog' | null>(
+    const choice = await io.choose<AgentChoice | 'catalog' | T | null>(
       title,
       [...options, { label: 'Cancel', value: null }],
       0,
@@ -1107,23 +1107,29 @@ async function chooseHandoff(
 ): Promise<HandoffStop | null> {
   const fix = !!opts.fix && receipt.program === 'audit' && opts.mode !== 'manual';
   const interactive = Boolean(opts.workspace || opts.io.isInteractive) && !isCiEnv(opts.env) && !opts.yes;
-  const handoffShortcuts = <T>(): readonly InteractiveShortcut<T>[] | undefined => (
+  const REVISED = 'revised';
+  let choice: AgentChoice | null = null;
+  let mode = opts.mode ?? receipt.mode;
+  const handoffShortcuts: readonly InteractiveShortcut<typeof REVISED>[] | undefined = (
     opts.io.isInteractive && !opts.workspace
       ? [
         ...(revise ? [{
           key: 'b',
           label: 'Change an earlier answer',
           run: async () => {
+            const { client, mode: priorMode } = receipt;
             await revise();
-            return { kind: 'stay' as const };
+            if (receipt.client !== client || receipt.mode !== priorMode) {
+              choice = receipt.client ?? 'existing';
+              mode = receipt.mode;
+            }
+            return { kind: 'return', value: REVISED } as const;
           },
         }] : []),
-        privacyShortcut<T>(opts.io, facts),
+        privacyShortcut(opts.io, facts),
       ]
       : undefined
   );
-  let choice: AgentChoice | null = null;
-  let pickedInteractively = false;
 
   if (opts.client) {
     choice = opts.client;
@@ -1149,8 +1155,6 @@ async function chooseHandoff(
         const message = formatBlockedReason(resolved.blocked);
         opts.io.say(sanitize(message));
         if (!interactive) return { kind: 'blocked', reason: message };
-        choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
-        pickedInteractively = choice !== null && choice !== 'existing';
       }
     } else if (receipt.client) {
       choice = receipt.client;
@@ -1159,21 +1163,23 @@ async function chooseHandoff(
       const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: null, readiness });
       if (resolved.kind === 'active') {
         choice = resolved.name;
-      } else {
-        choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
-        pickedInteractively = choice !== null && choice !== 'existing';
       }
-    } else {
-      choice = await chooseClient(opts, bundle, fix, handoffShortcuts());
     }
   }
 
-  if (!choice) return { kind: 'cancelled', reason: 'you cancelled at agent choice' };
-  if (pickedInteractively && choice !== 'existing') trySavePreference(opts.env, opts.io, choice);
-  receipt.client = choice === 'existing' ? null : choice;
-  receipt.mode = choice === 'existing' ? 'manual' : opts.mode ?? receipt.mode ?? await chooseMode(opts, choice, inspect, fix, handoffShortcuts());
-  if (!receipt.mode) return { kind: 'cancelled', reason: 'you cancelled at the handoff choice' };
-  return null;
+  for (; ;) {
+    const picked = choice ?? await chooseClient(opts, bundle, fix, handoffShortcuts);
+    if (picked === REVISED) continue;
+    if (!picked) return { kind: 'cancelled', reason: 'you cancelled at agent choice' };
+    if (!choice && interactive && picked !== 'existing') trySavePreference(opts.env, opts.io, picked);
+    choice = picked;
+    receipt.client = picked === 'existing' ? null : picked;
+    const selectedMode = picked === 'existing' ? 'manual' : mode ?? await chooseMode(opts, picked, inspect, fix, handoffShortcuts);
+    if (selectedMode === REVISED) continue;
+    if (!selectedMode) return { kind: 'cancelled', reason: 'you cancelled at the handoff choice' };
+    receipt.mode = selectedMode;
+    return null;
+  }
 }
 
 function auditAgentIssue(agent: ClientState): string | null {
@@ -1202,17 +1208,17 @@ async function auditFixBlocked(io: Prompter, receipt: Receipt, opts: JourneyOpti
 
 // Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
 // can't take Auto's multiline prompt, so Manual comes first for it.
-async function chooseMode(
+async function chooseMode<T = never>(
   { io, env, repo }: JourneyOptions,
   client: ClientName,
   inspect: ClientInspector,
   fix = false,
-  shortcuts?: readonly InteractiveShortcut<Mode | null>[],
-): Promise<Mode | null> {
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<Mode | T | null> {
   const state = await inspect(client);
   const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
   const ready = state.version !== null && (client === 'cursor' ? state.loggedIn === true : state.loggedIn !== false) && (!bin || acceptsMultilineArgs(bin));
-  const picked = await io.choose<Mode | null>('How do you want to run the setup?', [
+  const picked = await io.choose<Mode | T | null>('How do you want to run the setup?', [
     { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
     { label: names.manual, value: 'manual' as const, hint: 'Copy the handoff into your own conversation' },
     { label: 'Cancel', value: null },
@@ -2979,9 +2985,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const sessionPlan = sessionSteps(receipt, atStart, start, config, sandbox, reviseFrom);
   if (!sessionPlan) return finish(receipt, 'blocked', `Run \`${prefix} resume\` and connect to Sandbox before continuing.`);
   if ((sandbox?.kind === 'connected' || sandbox?.kind === 'saved') && sandbox.access) {
-    const model = reviseFrom === 'straddle-plan' && revisingIntegrationPlan(receipt)
-      ? receipt.context.choices?.integrationType
-      : planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? receipt.context.choices?.integrationType;
+    const savedModel = receipt.context.choices?.integrationType;
+    const model = savedModel && savedModel !== 'not decided' && reviseFrom === 'straddle-plan' && revisingIntegrationPlan(receipt)
+      ? savedModel
+      : planChoice('integrationType', readPlanDecisionLog(receipt.repo, receipt.exclude).settled.integrationType) ?? savedModel;
     if (model && !modelMatches(sandbox.access, model)) return finish(receipt, 'blocked', 'The business model no longer matches the Sandbox key. Review the plan or change the connection.');
   }
   const { run: planned, sends, missing, runnable: run, blockedPlan } = sessionPlan;
@@ -3080,12 +3087,11 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say('  Returning to Wizard is optional. Companion won’t start automatically.');
     if (previous && sendsRequests) io.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
     io.say(`  To stop, exit ${label} (${EXIT_HINT[client]}). Run \`${prefix} resume\` later to continue at the next unfinished step.`);
-    const canEditInWorkspace = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && receipt.program === 'integration');
     let launchAction: LaunchChoice | 'revised' = 'stop';
     if (opts.workspace) {
       launchAction = await opts.workspace.launch(label, stepTitles(leg), !!previous, {
         details: ready.readinessDetails,
-        canEdit: canEditInWorkspace,
+        canEdit: (!opts.workspace.section || opts.workspace.section === 'Resume') && !opts.yes && receipt.program === 'integration',
       });
     } else {
       let lastEdit = { deliveryEdited: false, choicesEdited: false };
@@ -3094,7 +3100,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
           key: 'e',
           label: 'Change an answer',
           run: async () => {
-            const edited = await reviseReceiptChoices(io, receipt, opts, ready.bundle, atStart);
+            const edited = await reviseReceiptChoices(io, receipt, opts, ready.bundle, atStart, undefined, false);
             lastEdit = { deliveryEdited: edited.deliveryEdited, choicesEdited: edited.choicesEdited };
             return edited.changed || edited.agentChanged
               ? { kind: 'return' as const, value: 'revised' as const }
@@ -3471,7 +3477,10 @@ async function manualSession(
     for (const item of now.items) if (!item.finished) Object.assign(item, { done: true, finished: true });
     finish(receipt, 'completed', 'every step is done', { env });
   } else {
-    if (receipt.context.planRevisionFor && !revisingIntegrationPlan(receipt)) delete receipt.context.planRevisionFor;
+    const pendingHash = receipt.context.planRevisionFor;
+    if (pendingHash && !revisingIntegrationPlan(receipt) && planApprovalStatus(receipt.repo, receipt.exclude, MIGRATION_PLAN).hash !== pendingHash) {
+      delete receipt.context.planRevisionFor;
+    }
     finish(receipt, next ? 'ready' : 'completed', next ? `next: ${skillRoute(next).title}` : 'every step is done and on file', { env });
   }
   return printSessionReport(io, receipt, steps, now, ready, opts);
@@ -3778,9 +3787,25 @@ function pendingSkillsFor(items: readonly StepProgress[], reviseSkill?: SkillNam
   return items.filter((item, index) => !item.finished || (reviseIndex >= 0 && index >= reviseIndex)).map((item) => item.skill);
 }
 
-async function gateRevision(opts: JourneyOptions, items: readonly StepProgress[], skill: SkillName): Promise<JourneyOptions | number> {
+async function gateRevision(opts: JourneyOptions, receipt: Receipt, items: readonly StepProgress[], skill?: SkillName): Promise<JourneyOptions | number> {
+  if (opts.sandbox && journeyEnvironment(opts) === 'sandbox') return opts;
   const skills = pendingSkillsFor(items, skill);
-  return gateProduction(opts, skills, `Resume (${stepTitles(skills)})`);
+  const gated = skill ? await gateProduction(opts, skills, `Resume (${stepTitles(skills)})`) : opts;
+  if (typeof gated === 'number') return gated;
+  return prepareSandbox(gated, skills, false, receipt);
+}
+
+function saveRevision(
+  receipt: Receipt,
+  items: readonly StepProgress[],
+  edit: { deliveryEdited: boolean; choicesEdited?: boolean },
+): SkillName | undefined {
+  const { delivery, planLog } = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
+  const target = activePlanRevision(receipt, delivery, items, edit.deliveryEdited, planLog, edit.choicesEdited);
+  if (target) receipt.context.planRevisionFor = target.hash;
+  else delete receipt.context.planRevisionFor;
+  saveReceipt(receipt);
+  return target?.skill;
 }
 
 async function restartAfterEdit(
@@ -3790,19 +3815,12 @@ async function restartAfterEdit(
   items: readonly StepProgress[],
   edit: { deliveryEdited: boolean; choicesEdited?: boolean },
 ): Promise<number> {
-  const { delivery, planLog } = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
-  const target = activePlanRevision(receipt, delivery, items, edit.deliveryEdited, planLog, edit.choicesEdited);
-  if (target) receipt.context.planRevisionFor = target.hash;
-  else delete receipt.context.planRevisionFor;
-  saveReceipt(receipt);
-  if (target && journeyEnvironment(opts) === 'production') {
-    const gated = await gateRevision(opts, items, target.skill);
-    if (typeof gated === 'number') return gated;
-    opts = gated;
-  }
-  const updated = { ...opts, client: receipt.client ?? undefined, mode: receipt.mode ?? undefined };
+  const reviseStep = saveRevision(receipt, items, edit);
+  const prepared = await gateRevision(opts, receipt, items, reviseStep);
+  if (typeof prepared === 'number') return prepared;
+  const updated = { ...prepared, client: receipt.client ?? undefined, mode: receipt.mode ?? undefined };
   const inspect = createClientInspector(updated.env, bundle, updated.workspace?.checked);
-  return runProgram(updated.io, receipt, updated, receipt.context.providers ?? [], inspect, bundle, target?.skill);
+  return runProgram(updated.io, receipt, updated, receipt.context.providers ?? [], inspect, bundle, reviseStep);
 }
 
 async function reviseReceiptChoices(
@@ -3813,14 +3831,22 @@ async function reviseReceiptChoices(
   items: readonly StepProgress[],
   facts?: RepoFacts,
   saveChanges = true,
-): Promise<{ changed: boolean; agentChanged: boolean; deliveryEdited: boolean; choicesEdited: boolean }> {
+): Promise<{ changed: boolean; agentChanged: boolean; deliveryEdited: boolean; choicesEdited: boolean; reviseStep?: SkillName }> {
   const savedChoice = savedDelivery(receipt.context);
   const initialDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context, { saved: savedChoice });
+  const legacyAdopted = isAdoptedReceipt(receipt);
+  const planDone = items.some((p) => p.skill === 'straddle-plan' && p.finished);
+  const approval = planDone
+    ? planApprovalStatus(receipt.repo, receipt.exclude, INTEGRATION_PLAN, receipt.context.addCapability, legacyAdopted)
+    : null;
+  const settled = approval?.state === 'approved' && approval.hash !== receipt.context.planRevisionFor
+    ? initialDelivery.planLog.settled : undefined;
+  const savedSdk = planChoice('sdk', settled?.sdk);
   const state: PlainDraftState = {
-    products: receipt.context.choices?.products,
-    integrationType: receipt.context.choices?.integrationType,
-    sdk: receipt.context.choices?.sdk,
-    sdkSource: receipt.context.sdkSource ?? (receipt.context.choices?.sdk ? 'developer' : 'detected'),
+    products: planChoice('products', settled?.products) ?? receipt.context.choices?.products,
+    integrationType: planChoice('integrationType', settled?.integrationType) ?? receipt.context.choices?.integrationType,
+    sdk: savedSdk ?? receipt.context.choices?.sdk,
+    sdkSource: savedSdk ? 'developer' : receipt.context.sdkSource ?? (receipt.context.choices?.sdk ? 'developer' : 'detected'),
     selectedDelivery: savedChoice?.source === 'developer' ? savedChoice : null,
     deliveryEdited: false,
     choicesEdited: false,
@@ -3834,11 +3860,6 @@ async function reviseReceiptChoices(
     usage: receipt.context.straddleUsage,
   });
   const baseline = plainDraftSnapshot(state, receipt.context, initialDelivery.delivery);
-  const legacyAdopted = isAdoptedReceipt(receipt);
-  const planDone = items.some((p) => p.skill === 'straddle-plan' && p.finished);
-  const approval = planDone
-    ? planApprovalStatus(receipt.repo, receipt.exclude, INTEGRATION_PLAN, receipt.context.addCapability, legacyAdopted)
-    : null;
   const inspect = createClientInspector(opts.env, bundle);
   const result = await revisePlainAnswers({
     io,
@@ -3868,6 +3889,7 @@ async function reviseReceiptChoices(
     receipt.mode = state.mode;
   }
   if ((result.changed || result.agentChanged) && saveChanges) {
+    if (items.length) return { ...result, reviseStep: saveRevision(receipt, items, result) };
     saveReceipt(receipt);
   }
   return result;
@@ -4178,7 +4200,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     reviseTarget = activePlanRevision(receipt, afterConfigureDelivery.delivery, now.items, deliveryChanged, afterConfigureDelivery.planLog, Boolean(setup.choicesEdited));
     opts = { ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env, sandbox: opts.workspace!.sandbox };
     if (reviseTarget && journeyEnvironment(opts) === 'production') {
-      const revisedGate = await gateRevision(opts, now.items, reviseTarget.skill);
+      const revisedGate = await gateRevision(opts, receipt, now.items, reviseTarget.skill);
       if (typeof revisedGate === 'number') return revisedGate;
       opts = revisedGate;
     }
@@ -4224,7 +4246,6 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     }
   }
   const inspect = createClientInspector(opts.env, bundle, opts.workspace?.checked);
-  const handoffEdit = { changed: false, deliveryEdited: false, choicesEdited: false };
   const stopped = await chooseHandoff(
     receipt,
     opts,
@@ -4233,33 +4254,15 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, con
     asksChoices && receipt.context.choices
       ? async () => {
         const edited = await reviseReceiptChoices(io, receipt, opts, bundle, now.items);
-        if (edited.changed) {
-          handoffEdit.changed = true;
-          handoffEdit.deliveryEdited ||= edited.deliveryEdited;
-          handoffEdit.choicesEdited ||= edited.choicesEdited;
-        }
+        if (edited.changed || edited.agentChanged) reviseStep = edited.reviseStep ?? null;
       }
       : undefined,
   );
   if (stopped) return finish(receipt, stopped.kind === 'blocked' ? 'blocked' : 'aborted', stopped.reason);
-  if (handoffEdit.changed) {
-    const afterHandoffDelivery = repoDelivery(receipt.repo, receipt.exclude, receipt.context);
-    const handoffTarget = activePlanRevision(
-      receipt,
-      afterHandoffDelivery.delivery,
-      now.items,
-      handoffEdit.deliveryEdited,
-      afterHandoffDelivery.planLog,
-      handoffEdit.choicesEdited,
-    );
-    if (handoffTarget) receipt.context.planRevisionFor = handoffTarget.hash;
-    else delete receipt.context.planRevisionFor;
-    reviseStep = handoffTarget?.skill ?? null;
-    if (handoffTarget && journeyEnvironment(opts) === 'production') {
-      const revisedGate = await gateRevision(opts, now.items, handoffTarget.skill);
-      if (typeof revisedGate === 'number') return revisedGate;
-      opts = revisedGate;
-    }
+  if (reviseStep && journeyEnvironment(opts) === 'production') {
+    const revisedGate = await gateRevision(opts, receipt, now.items, reviseStep);
+    if (typeof revisedGate === 'number') return revisedGate;
+    opts = revisedGate;
   }
   if (await auditFixBlocked(io, receipt, opts, inspect)) return 130;
   saveReceipt(receipt);
@@ -4634,6 +4637,10 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     saved: selectedDelivery,
     usage: facts.straddleUsage,
   });
+  const readyShortcuts: InteractiveShortcut<'change'>[] = [
+    { key: 'c', label: 'Change language or framework', run: async () => ({ kind: 'return', value: 'change' }) },
+    privacyShortcut(io, facts),
+  ];
   for (; ;) {
     const usesConfigure = Boolean(opts.workspace && !opts.workspace.section && !opts.yes && selectedProgram === 'integration');
     const showDeliveryReview = !hasExistingIntegration && programFor(selectedProgram).asksChoices && !usesConfigure;
@@ -4697,7 +4704,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         { label: 'Change detected context', value: 'change' as const },
         { label: 'Privacy and data', value: 'privacy' as const },
         { label: 'Cancel', value: 'cancel' as const },
-      ], 0, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
+      ], 0, undefined, undefined, undefined, readyShortcuts);
       io.say();
       if (pick === 'audit') {
         selectedProgram = 'audit';
@@ -4807,18 +4814,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       context.providerDetails = [];
       break;
     }
-    type ReadyChoice = 'migrate' | 'greenfield' | 'continue' | 'change' | 'changed' | 'privacy' | 'delivery' | 'cancel';
-    const readyShortcuts: InteractiveShortcut<ReadyChoice>[] = [
-      {
-        key: 'c',
-        label: 'Change language or framework',
-        run: async () => {
-          await correctContext(io, context, facts);
-          return { kind: 'return', value: 'changed' };
-        },
-      },
-      privacyShortcut(io, facts),
-    ];
+    type ReadyChoice = 'migrate' | 'greenfield' | 'continue' | 'change' | 'privacy' | 'delivery' | 'cancel';
     const readyContextOption = { label: 'Change detected context', value: 'change' as const, hint: 'Correct the detected language or framework' };
     const readyPrivacyOption = { label: 'Privacy and data', value: 'privacy' as const, hint: 'See what stays local and what gets shared' };
     const pick = hasProviderChoice
@@ -4862,7 +4858,6 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
       if (picked) selectedDelivery = { value: picked, source: 'developer' };
       continue;
     }
-    if (pick === 'changed') continue;
     if (pick === 'change') await correctContext(io, context, facts);
     else if (pick === 'privacy') {
       if (opts.workspace) await opts.workspace.showPrivacy(facts);
@@ -5136,6 +5131,13 @@ async function applyGuidedUpgrade(
   let upgradeOk = false;
   let upgradeOutcome = 'failed';
   let session: SessionRun;
+  const upgradeNext = (label: string) => io.choose('Next', [
+    { label, value: true },
+    { label: 'Stop here', value: false },
+  ], 0, undefined, undefined, undefined, [
+    ...(ready.readinessDetails?.length ? [detailsShortcut<boolean>(io, ready.readinessDetails)] : []),
+    privacyShortcut(io),
+  ]);
 
   if (manual) {
     const cli = bundledCli();
@@ -5157,10 +5159,7 @@ async function applyGuidedUpgrade(
     for (const line of prompt.split('\n')) io.say(`         ${line}`);
     todo.slice(2).forEach((s, i) => io.say(`    ${i + 3}. ${s}`));
     io.say();
-    const back = await io.choose('Next', [
-      { label: "I'm back: verify upgrade and run payment review", value: true },
-      { label: 'Stop here', value: false },
-    ], 0);
+    const back = await upgradeNext("I'm back: verify upgrade and run payment review");
     io.say();
     const after = snapshot(repo, receipt.exclude);
     const afterProtected = priorContractSnapshot(repo, UPGRADE_PROTECTED_FILES);
@@ -5185,6 +5184,15 @@ async function applyGuidedUpgrade(
     upgradeOk = true;
     upgradeOutcome = 'completed';
   } else {
+    io.say(io.bold(`Guided SDK upgrade in ${label}`));
+    io.say(`  ${label} opens here to apply the SDK upgrade from ${UPGRADE_REPORT}, update affected call sites, and run local tests.`);
+    io.say('  Approve or deny each code change and any Sandbox preview in your agent.');
+    io.say();
+
+    if (io.isInteractive && !opts.yes && !opts.noInput && !await upgradeNext(`Start ${label}`)) {
+      io.say(`Stopped before launch. Run \`${prefix} upgrade\` to check the current files again.`);
+      return finish(receipt, 'ready', 'stopped before guided SDK upgrade');
+    }
     const runDir = join(repo, WIZARD_DIR, 'runs', receipt.runId);
     mkdirSync(runDir, { recursive: true });
     const eventsFile = eventsPath(repo);
@@ -5211,11 +5219,6 @@ async function applyGuidedUpgrade(
       hooks,
       statusLine: claudeStatusLine(statusCommand),
     }, null, 2));
-
-    io.say(io.bold(`Guided SDK upgrade in ${label}`));
-    io.say(`  ${label} opens here to apply the SDK upgrade from ${UPGRADE_REPORT}, update affected call sites, and run local tests.`);
-    io.say('  Approve or deny each code change and any Sandbox preview in your agent.');
-    io.say();
 
     session = { client, sessionId: null, skills: [UPGRADE_SKILL], startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
     const before = snapshot(repo, receipt.exclude);
