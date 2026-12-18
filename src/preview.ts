@@ -846,6 +846,7 @@ export class Workspace extends Prompter {
       for (; ;) {
         const result = await this.check({ ...opts, env }, answers);
         if (!result) break;
+        const completed = result.kind === 'ready' ? result.completed ?? [] : [];
         const missing = result.kind === 'ready' && mode === 'auto' && !result.state?.version;
         const failure = result.kind === 'failed' ? clean(result.reason) : missing
           ? `Wizard couldn’t run ${label}. Check your PATH or choose Use existing session.`
@@ -854,6 +855,12 @@ export class Workspace extends Prompter {
         if (failure || result.kind === 'failed') {
           const recover = await this.show(this.page({
             kind: 'menu', title: 'Readiness check failed', lines: [failure!],
+            statusLines: formatRunStatus({
+              completed,
+              current: 'Readiness check failed',
+              waitingForUser: true,
+              waitingDetail: 'choose how to retry or go back to the draft.',
+            }),
             items: [
               { label: 'Retry' }, { label: 'Back to draft' }, { label: 'Change coding agent' },
               ...(mode === 'auto' ? [{ label: 'Use existing session' }] : []),
@@ -880,6 +887,14 @@ export class Workspace extends Prompter {
         const proceed = await this.chooseMenu(this.page({
           kind: 'menu',
           title: `Continue with ${label}?`,
+          statusLines: formatRunStatus({
+            completed,
+            current: 'Readiness checks done',
+            waitingForUser: true,
+            waitingDetail: connection.save
+              ? 'choose whether to save the key and draft or go back.'
+              : 'choose whether to save the draft or go back.',
+          }),
           privacy: true,
           lines: [
             `First: ${first}.`,
@@ -936,10 +951,11 @@ export class Workspace extends Prompter {
         } else lines.push('Setup pending. Connect to Sandbox before implementation.');
       }
       const changed = saved.sessions.at(-1)?.changedFiles;
+      const continueHint = retry || saved.state === 'completed' ? '' : `Run ${wizardCommandPrefix({ env })} to continue from the saved files.`;
       if (!blocked) lines.push(clean(saved.stateReason));
       lines.push(savedStatus(saved, env).progress,
         ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
-        ...(retry || saved.state === 'completed' ? [] : [`Run ${wizardCommandPrefix({ env })} to continue from the saved files.`]));
+        ...(continueHint ? [continueHint] : []));
       const items = savedProgressItems(saved);
       const lastStart = saved.sessions.at(-1)?.skills[0];
       const currentAction = saved.state === 'completed'
@@ -961,15 +977,16 @@ export class Workspace extends Prompter {
           : retry
             ? 'Connect to Sandbox before implementation, or reopen this draft.'
             : saved.state === 'ready'
-              ? `Choose an option below or run ${wizardCommandPrefix({ env })} to continue.`
+              ? continueHint
               : `Review the status below and run ${wizardCommandPrefix({ env })} when ready.`;
-      statusLines = formatProgramRunStatus({
-        items,
-        start: lastStart,
-        currentAction,
-        waitingForUser,
-        waitingDetail,
-      });
+      statusLines = items.length
+        ? formatProgramRunStatus({ items, start: lastStart, currentAction, waitingForUser, waitingDetail })
+        : formatRunStatus({
+          completed: saved.state === 'completed' ? ['Guided SDK upgrade'] : [],
+          current: currentAction,
+          waitingForUser,
+          waitingDetail,
+        });
     } else {
       statusLines = formatRunStatus({
         completed: [],

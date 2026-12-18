@@ -2082,7 +2082,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
-    'Straddle Wizard shows routine step progress in the terminal; keep chat focused on decisions, tradeoffs, and results instead of repeating routine status summaries.',
+    ...(receipt.mode !== 'manual' ? ['Straddle Wizard shows routine step progress in the terminal; keep chat focused on decisions, tradeoffs, and results instead of repeating routine status summaries.'] : []),
     ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
     ...(receipt.program === 'add' && receipt.context.addCapability === 'webhooks' ? [] : [dashboardHandoffGuidance(run.includes('straddle-go-live') ? 'selected' : 'sandbox')]),
     contextForAgent(receipt, env),
@@ -2551,33 +2551,31 @@ function postSessionRunStatus(opts: {
   stateReason: string;
   ended: string;
   willPromptFallback: boolean;
-  nextAutoSkill: SkillName | null;
+  finishOffered: boolean;
   prefix: string;
 }): string[] {
   const currentAction = opts.state === 'completed'
     ? 'All steps complete'
-    : opts.nextAutoSkill
-      ? `Moving to ${skillRoute(opts.nextAutoSkill).title}`
-      : opts.willPromptFallback
-        ? `Session ended (${opts.ended})`
-        : opts.state === 'aborted'
-          ? `Session stopped (${opts.stateReason})`
-          : opts.state === 'blocked'
-            ? `Stopped (${opts.stateReason})`
-            : `Paused (${opts.stateReason})`;
-  const waitingForUser = opts.willPromptFallback || (!opts.nextAutoSkill && opts.state !== 'completed');
+    : opts.willPromptFallback
+      ? `Session ended (${opts.ended})`
+      : opts.state === 'aborted'
+        ? `Session stopped (${opts.stateReason})`
+        : opts.state === 'blocked'
+          ? `Stopped (${opts.stateReason})`
+          : `Paused (${opts.stateReason})`;
+  const waitingForUser = opts.willPromptFallback || opts.state !== 'completed';
   const waitingDetail = opts.willPromptFallback
     ? 'choose whether to switch to an existing session or stop and resume later'
-    : opts.nextAutoSkill
-      ? 'starting the next step automatically'
-      : opts.state === 'completed'
-        ? 'run complete; review the report below'
+    : opts.state === 'completed'
+      ? 'run complete; review the report below'
+      : opts.state === 'ready' && opts.finishOffered
+        ? 'choose below whether to finish now or resume at Go Live later'
         : opts.state === 'ready'
           ? `run \`${opts.prefix} resume\` when ready to continue`
           : `review the details below and run \`${opts.prefix} resume\` when ready`;
   return formatProgramRunStatus({
     items: opts.items,
-    start: opts.nextAutoSkill ?? opts.start,
+    start: opts.start,
     currentAction,
     waitingForUser,
     waitingDetail,
@@ -2670,12 +2668,14 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     receipt.state = 'running';
     receipt.stateReason = `payment review running in ${label}`;
     saveReceipt(receipt);
-    printRunStatus(io, formatRunStatus({
-      completed: [completedLabel],
-      current: `Running read-only payment review in ${label}`,
-      waitingForUser: false,
-      waitingDetail: `handing control to ${label} (read-only)`,
-    }));
+    if (!opts.workspace) {
+      printRunStatus(io, formatRunStatus({
+        completed: [completedLabel],
+        current: `Running read-only payment review in ${label}`,
+        waitingForUser: false,
+        waitingDetail: `handing control to ${label} (read-only)`,
+      }));
+    }
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, null) : null;
     active.reviewing = true;
     active.reviewCancelled = false;
@@ -3161,18 +3161,19 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     io.say('  Returning to Wizard is optional. Companion won’t start automatically.');
     if (previous && sendsRequests) io.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
     io.say(`  To stop, exit ${label} (${EXIT_HINT[client]}). Run \`${prefix} resume\` later to continue at the next unfinished step.`);
+    const statusLines = formatProgramRunStatus({
+      items: atStart,
+      start: begin,
+      currentAction: `Ready to start ${first.title} in ${label}`,
+      waitingForUser: true,
+      waitingDetail: `choose Start to hand control to ${label}`,
+    });
     let launchAction: LaunchChoice | 'revised' = 'stop';
     if (opts.workspace) {
       launchAction = await opts.workspace.launch(label, stepTitles(leg), !!previous, {
         details: ready.readinessDetails,
         canEdit: (!opts.workspace.section || opts.workspace.section === 'Resume') && !opts.yes && receipt.program === 'integration',
-        statusLines: formatProgramRunStatus({
-          items: atStart,
-          start: begin,
-          currentAction: `Ready to start ${first.title} in ${label}`,
-          waitingForUser: true,
-          waitingDetail: `choose Start to hand control to ${label}`,
-        }),
+        statusLines,
       });
     } else {
       let lastEdit = { deliveryEdited: false, choicesEdited: false };
@@ -3191,6 +3192,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         ...(ready.readinessDetails?.length ? [detailsShortcut<LaunchChoice | 'revised'>(io, ready.readinessDetails)] : []),
         privacyShortcut(io),
       ];
+      printRunStatus(io, statusLines);
       const picked = await io.choose<LaunchChoice | 'revised'>(
         'Next',
         [
@@ -3337,8 +3339,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const cleanNoFileFinish = !observedRun(receipt)
     && next !== null
     && atEnd.items.every((p) => p.finished || (!skillRecordFor(p.skill, receipt.program) && !skillReportFor(p.skill, receipt.program) && leg.includes(p.skill)));
-  let advanced = false;
-  let advanceToAddBuild = false;
+  let nextAutoSkill: SkillName | null = null;
   const reviseSaid = reviseFrom ? markers.findLast((m) => m.skill === reviseFrom && m.kind === 'handoff') : undefined;
   const reviseObserved = !observedRun(receipt) || Boolean(reviseSaid && skillRoute(reviseFrom!).advanceOn.includes(reviseSaid.status ?? ''));
   const revisionCompleted = !exit.error && !exit.signal && exit.code === 0 && !sessionAbort
@@ -3362,7 +3363,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
     } else {
       finish(receipt, 'ready', 'next: Integrate');
-      advanceToAddBuild = sandbox?.kind !== 'plan';
+      if (sandbox?.kind !== 'plan') nextAutoSkill = 'straddle-integrate';
     }
   } else if (next === null) {
     if (isAddPhase2) await finalizeAddPhase2(io, receipt, ready, opts, addBaseline.skipReason);
@@ -3377,14 +3378,16 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const recSpec = skillRecordFor(next, receipt.program);
     if (said?.kind === 'abort') interrupted(io, receipt, session, `your agent reported STRADDLE_ABORT for ${skillRoute(next).title}: ${said.reason ?? 'no reason given'}`, opts.env);
     else if (said?.kind === 'handoff' && !skillRoute(next).advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${skillRoute(next).title} stopped at ${said.status ?? 'no status'}${at.record && recSpec ? `; ${recSpec.file}: ${at.record.detail}` : ''}`);
-    else { finish(receipt, 'ready', `next: ${skillRoute(next).title}`); advanced = true; }
+    else {
+      finish(receipt, 'ready', `next: ${skillRoute(next).title}`);
+      if (split && next === 'straddle-go-live') nextAutoSkill = next;
+    }
+  }
+  if (nextAutoSkill) {
+    io.say();
+    return runSession(io, receipt, steps, nextAutoSkill, ready, opts);
   }
   const willPromptFallback = Boolean(next && !exit.signal && (exit.error || exit.code !== 0));
-  const nextAutoSkill: SkillName | null = advanceToAddBuild
-    ? 'straddle-integrate'
-    : split && next === 'straddle-go-live' && advanced
-      ? 'straddle-go-live'
-      : null;
   printRunStatus(io, postSessionRunStatus({
     items: atEnd.items,
     start: begin,
@@ -3392,10 +3395,10 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     stateReason: receipt.stateReason,
     ended,
     willPromptFallback,
-    nextAutoSkill,
+    finishOffered: !split && goLiveSkippable(atEnd.items) !== null,
     prefix,
   }));
-  if (next && !exit.signal && (exit.error || exit.code !== 0)) {
+  if (willPromptFallback) {
     const copy = await io.choose('Continue without launching the agent?', [
       { label: 'Switch to Use existing session (copy handoff)', value: true },
       { label: 'Stop here (resume later)', value: false },
@@ -3408,14 +3411,6 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       finish(receipt, 'completed', 'every step is done and on file', { env: opts.env });
       return printSessionReport(io, receipt, steps, files, ready, opts);
     }
-  }
-  if (advanceToAddBuild) {
-    io.say();
-    return runSession(io, receipt, steps, 'straddle-integrate', ready, opts);
-  }
-  if (split && next === 'straddle-go-live' && advanced) {
-    io.say();
-    return runSession(io, receipt, steps, 'straddle-go-live', ready, opts);
   }
   io.say();
   if (skills.includes('straddle-audit')) showAuditFindings(io, receipt);

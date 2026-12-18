@@ -145,7 +145,7 @@ async function verify(
       title: `Sandbox verified · ${access}`,
       statusLines: formatRunStatus({
         completed: ['Sandbox key ready', `Sandbox access verified (${access})`],
-        current: 'Confirming whether to save the Sandbox key',
+        current: store.save ? 'Confirming whether to save the Sandbox key' : 'Sandbox access verified; choose how to continue',
         waitingForUser: true,
         waitingDetail: store.save
           ? (defer

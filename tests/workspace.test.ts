@@ -457,6 +457,7 @@ test('the workspace result uses the current launch command to continue a saved r
   const workspace = new Workspace({
     show(page, send) {
       assert.match(page.lines.join('\n'), /Run straddle wizard to continue from the saved files/);
+      assert.ok(page.statusLines?.includes('Waiting on you: Yes — Run straddle wizard to continue from the saved files.'));
       send({ kind: 'choose', index: 0 });
     },
     release() { },
@@ -901,6 +902,8 @@ test('verify failure recovery offers opt-in Dashboard API keys and returns direc
     }
     if (page.kind === 'secret') return { kind: 'input', value: 'good-key' };
     assert.equal(page.title, 'Sandbox verified · Embed');
+    assert.equal(page.statusLines?.[1], 'Now: Confirming whether to save the Sandbox key');
+    assert.ok(page.items?.some(item => item.label === 'Save for Straddle CLI…'));
     return { kind: 'choose', index: 0 };
   }, repo, env, { setup: true, plan: true }, { openUrl: url => { opened.push(url); } });
 
@@ -1340,10 +1343,12 @@ test('Manual handoff and upgrade menus return from Configuration details without
 
 test('Workspace.launch supports Configuration details and Privacy detours and returns start, stop, or edit', async t => {
   const details = ['Skill bundle: straddle-skills v1.0.0', 'Straddle plugin: installed', 'API MCP: configured'];
+  const statusLines = ['Complete: Setup', 'Now: Ready to start Plan in Claude Code', 'Waiting on you: Yes — choose Start'];
   const editRun = scriptedWorkspace(t, [
     (page) => {
       assert.equal(page.kind, 'menu');
       assert.equal(page.title, 'Start Claude Code here?');
+      assert.deepEqual(page.statusLines, statusLines);
       assert.equal(page.privacy, true);
       assert.deepEqual(page.items.map((item) => item.label), [
         'Start', 'Stop and resume later', 'Configuration details', 'Change an answer',
@@ -1370,11 +1375,12 @@ test('Workspace.launch supports Configuration details and Privacy detours and re
     },
     (page) => {
       assert.equal(page.title, 'Start Claude Code here?');
+      assert.deepEqual(page.statusLines, statusLines);
       return { kind: 'choose', index: 3 };
     },
   ]);
   editRun.setReadinessDetails(details);
-  assert.equal(await editRun.launch('Claude Code', 'Plan', false, { canEdit: true }), 'edit');
+  assert.equal(await editRun.launch('Claude Code', 'Plan', false, { canEdit: true, statusLines }), 'edit');
 
   const startStopRun = scriptedWorkspace(t, [
     () => ({ kind: 'choose', index: 0 }),
@@ -1520,6 +1526,38 @@ test('workspace-check worker emits completed milestones across confirm, checking
     'Now: Checking Claude Code',
     'Waiting on you: No — readiness check in progress; press Esc to go back without saving.',
   ]);
+  const proceed = seenPages.find(page => page.title === 'Continue with Claude Code?');
+  assert.deepEqual(proceed?.statusLines, [
+    'Complete: Bundle verified, Claude Code checked',
+    'Now: Readiness checks done',
+    'Waiting on you: Yes — choose whether to save the draft or go back.',
+  ]);
+});
+
+test('a failed agent check keeps the completed milestones visible while the developer chooses how to proceed', async t => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+  const workspace = scriptedWorkspace(t, [
+    skipSandboxConnection,
+    () => ({ kind: 'choose', index: 0 }),
+    page => {
+      assert.equal(page.title, 'Readiness check failed');
+      assert.match(page.lines.join('\n'), /couldn’t run Claude Code/);
+      assert.deepEqual(page.statusLines, [
+        'Complete: Bundle verified, Claude Code checked',
+        'Now: Readiness check failed',
+        'Waiting on you: Yes — choose how to retry or go back to the draft.',
+      ]);
+      return { kind: 'choose', index: 1 };
+    },
+    () => ({ kind: 'choose', index: 2 }),
+  ]);
+  workspace.project(repo);
+  assert.equal(await workspace.configure(receipt.context, {
+    repo, env: { HOME: tempDir('no-agent'), PATH: '' }, io: workspace, exclude: [], offerLog: false,
+    client: 'claude', mode: 'auto', bundlePath: SKILLS_SOURCE,
+  }, {}, receipt), null);
 });
 
 test('connectSandbox renders Complete, Now, and Waiting on you across consent, busy, failure, and verified screens and matches Return without saving when !defer', async t => {
@@ -1558,7 +1596,7 @@ test('connectSandbox renders Complete, Now, and Waiting on you across consent, b
   ]);
   assert.deepEqual(seen.get('Sandbox verified · Embed')?.statusLines, [
     'Complete: Sandbox key ready, Sandbox access verified (Embed)',
-    'Now: Confirming whether to save the Sandbox key',
+    'Now: Sandbox access verified; choose how to continue',
     'Waiting on you: Yes — Choose whether to return without saving or change the key.',
   ]);
   assert.equal(seen.get('Sandbox verified · Embed')?.items?.[0]?.label, 'Return without saving');
@@ -1582,8 +1620,29 @@ test('Workspace.result includes formatProgramRunStatus statusLines for saved run
   assert.deepEqual(resultPage.statusLines, [
     'Complete: None yet',
     'Now: Plan',
-    'Waiting on you: Yes — Choose an option below or run straddle-wizard to continue.',
+    'Waiting on you: Yes — Run straddle-wizard to continue from the saved files.',
     'Steps: Plan ▶ 0',
   ]);
   assert.deepEqual(resultPage.items.map((item) => item.label), ['Exit to terminal']);
+});
+
+test('a completed guided SDK upgrade shows the upgrade milestone without a program checklist', async t => {
+  const repo = nextRepo();
+  const receipt = newReceipt({ repo, program: 'skill:straddle-best-practices', pid: process.pid });
+  receipt.context.existingGoal = 'upgrade-sdk';
+  receipt.state = 'completed';
+  saveReceipt(receipt);
+  const workspace = scriptedWorkspace(t, [
+    page => {
+      assert.equal(page.kind, 'result');
+      assert.deepEqual(page.statusLines, [
+        'Complete: Guided SDK upgrade',
+        'Now: Run complete',
+        'Waiting on you: No — run finished; review the report or exit to the terminal.',
+      ]);
+      return { kind: 'choose', index: 0 };
+    },
+  ]);
+  workspace.project(repo);
+  await workspace.result(0);
 });

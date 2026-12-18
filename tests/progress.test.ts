@@ -130,8 +130,16 @@ test('the checklist ticks a step only when its file and the reported handoff agr
   // Setup's file is complete and it reported ready: ticked. Plan is approved on file but its handoff isn't reported yet.
   const events = [entered('straddle-setup', '01-begin'), handoff('straddle-setup', 'ready'), entered('straddle-plan', '01-decisions'), entered('straddle-plan', '02-sources')];
   assert.equal(statusLine(progress(repo, [], steps, events, true)), 'Setup ✓ · Plan ▶ 2/5 · Integrate · Test · Go Live');
-  // A reported handoff alone never ticks: Integrate says complete, but no report is on file.
   writeFiles(repo, { 'straddle-integration-plan.md': approvedPlan });
+  const status = formatProgramRunStatus({
+    items: progress(repo, [], steps, events, true),
+    currentAction: '',
+    waitingForUser: 'unknown',
+    waitingDetail: '',
+  });
+  assert.equal(status[0], 'Complete: Setup');
+  assert.equal(status[3], 'Steps: Setup ✓ · Plan ▶ 2/5 · Integrate ▶ 0/5 · Test · Go Live');
+  // A reported handoff alone never ticks: Integrate says complete, but no report is on file.
   const later = [...events, handoff('straddle-plan', 'draft'), entered('straddle-integrate', '01-begin'), handoff('straddle-integrate', 'complete')];
   assert.equal(statusLine(progress(repo, [], steps, later, true)), 'Setup ✓ · Plan ✓ · Integrate ▶ 1/5 · Test · Go Live');
   // A later abort outranks an earlier handoff.

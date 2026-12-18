@@ -238,7 +238,7 @@ export function formatProgramRunStatus(opts: {
   waitingDetail: string;
 }): string[] {
   const completed = opts.items
-    .filter((p) => p.finished)
+    .filter((p) => p.done || p.skipped)
     .map((p) => `${skillRoute(p.skill).title}${p.skipped ? ' (skipped)' : ''}`);
   const startIndex = opts.start ? Math.max(0, opts.items.findIndex((p) => p.skill === opts.start)) : 0;
   const active = opts.items.find((p, i) => i >= startIndex && !p.finished);

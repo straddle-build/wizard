@@ -587,9 +587,11 @@ With **Launch agent**, Wizard reopens the saved session at the next step or star
 
 ### Read progress and reports
 
-When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows its session log and serves a checklist at a local `127.0.0.1` browser address. For both clients, a completed checkbox requires agreement between the saved skill file and the agent's successful handoff.
+When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows the session log and serves a local checklist at `127.0.0.1`. Wizard uses step files and recorded events to track progress. It reads structured handoff markers in agent replies instead of interpreting the conversation. For both clients, a checkmark requires the saved skill file and the agent's successful handoff to agree.
 
-While Wizard controls the terminal (for Sandbox checks, readiness checks, launch and post-session handoffs, workspace results, and Codex's local checklist page), it displays a run-status block with `Complete`, `Now`, `Waiting on you`, and `Steps`. Wizard derives those fields from its own step files and recorded events rather than parsing agent chat, keeps routine progress out of the agent conversation, and never writes over a running interactive agent. When Wizard can't observe whether an external agent is prompting you (such as on Codex's local checklist page), `Waiting on you` tells you to check the agent for prompts or approvals instead of claiming it isn't waiting.
+While Wizard controls the terminal, it shows `Complete`, `Now`, and `Waiting on you` during Sandbox and readiness checks, at launch, and in the results after the agent exits. `Steps` appears once the run has program steps. Wizard keeps routine progress out of chat and never writes over a running interactive agent.
+
+Codex's local checklist page shows the same block in the browser while Codex runs. Wizard can't tell whether Codex needs your input, so `Waiting on you` tells you to check Codex for prompts or approvals.
 
 For all other agents and existing sessions, Wizard checks the saved files when the session ends or you return. `straddle-wizard status --json` includes the bundle, client checks, bundled CLI, configuration errors, and saved run. For an existing session, `run.paste` contains the next prompt when the next step can start.
 

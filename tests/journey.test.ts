@@ -405,6 +405,8 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     assert.equal(more.length, 0);
     assert.match(program!.at(-1)!, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test\. Start at straddle-setup\./);
     assert.match(program!.at(-1)!, /Straddle Wizard shows routine step progress in the terminal; keep chat focused on decisions, tradeoffs, and results instead of repeating routine status summaries\./);
+    assert.doesNotMatch(r.stdout, /starting the next step automatically/);
+    assert.match(r.stdout, /Now: Ready to start read-only payment review in Claude Code\n  Waiting on you: Yes — choose whether to start the payment review or stop here\nNext\n\s+1\) Start the payment review/);
     assert.match(r.stdout, /Payment review in Claude Code[\s\S]*Complete: Test[\s\S]*Now: Running read-only payment review in Claude Code[\s\S]*Waiting on you: No — handing control to Claude Code \(read-only\)/);
     assert.match(program!.at(-1)!, /Select Sandbox and the matching account in the Dashboard\./);
     assert.doesNotMatch(program!.at(-1)!, /Sandbox or Production/);
@@ -428,6 +430,46 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     assert.equal(spawnSync('git', ['for-each-ref', 'refs/straddle-wizard/'], { cwd: repo, encoding: 'utf8' }).stdout.trim(), '');
     assert.equal(existsSync(join(repo, '.straddle-wizard', 'session-baseline.json')), false);
     assert.equal(existsSync(join(repo, scope)), false);
+  });
+
+  test('the Workspace Go Live launch shows the current choice, not a payment review that already ended', async t => {
+    t.after(await acquireRunner(t.signal));
+    const repo = realpathSync(nextRepo());
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    writeFiles(repo, {
+      'straddle-setup.md': SETUP_FILE,
+      'straddle-integration-plan.md': APPROVED_PLAN,
+      'straddle-integration-report.md': report('complete'),
+    });
+    const claude = fakeClaude();
+    claude.sessions(REVIEWED);
+    const env = { ...savedLogin(), PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), FAKE_CLAUDE_STATE: claude.state };
+    const workspace = new Workspace({
+      release() { },
+      show(page, send) {
+        if (page.kind === 'busy') return;
+        if (page.keyIndex !== undefined) {
+          const index = page.items.findIndex(item => item.label === 'Use saved Straddle CLI login');
+          assert.notEqual(index, -1);
+          return send({ kind: 'choose', index });
+        }
+        if (page.title === 'Readiness check failed') assert.fail(page.lines.join('\n'));
+        if (page.title === 'Start Claude Code here?' && page.lines[0]?.includes('Go Live')) {
+          assert.match(page.statusLines!.join('\n'), /Now: Ready to start Go Live in Claude Code\nWaiting on you: Yes/);
+          assert.doesNotMatch(page.lines.join('\n'), /Running read-only payment review|Waiting on you: No/);
+          return send({ kind: 'choose', index: 1 });
+        }
+        send({ kind: 'choose', index: 0 });
+      },
+    });
+    t.after(() => workspace.release());
+    const code = await start('integration', {
+      repo, env, workspace, io: workspace, bundlePath: SKILLS_SOURCE, exclude: [], offerLog: false, client: 'claude', mode: 'auto',
+    });
+    assert.equal(code, 0);
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.sessions.at(-1)?.role, 'review');
+    assert.equal(receipt.stateReason, 'stopped before Go Live');
   });
 
   test('generating a PR summary does not make Go Live repeat a current payment review', async () => {
@@ -532,6 +574,7 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const first = await runWizard(['--client', 'claude'], { cwd: repo, claude, env, input: [...CHOICES, '2', '1', '2'] });
     assert.match(first.stdout, /Straddle Wizard program: straddle-setup → straddle-plan → straddle-integrate → straddle-test\. Start at straddle-setup\./);
     assert.doesNotMatch(first.stdout, /straddle-go-live/);
+    assert.doesNotMatch(first.stdout, /Wizard shows routine step progress in the terminal/);
     for (const skill of ['straddle-setup', 'straddle-plan', 'straddle-integrate', 'straddle-test'] as const) for (const w of DEFAULT_SESSIONS[skill].writes) writeFiles(repo, { [w.path]: w.content });
 
     // Handoff 2: `wizard resume` prints the reviewer's own command; the developer runs it, then comes back.
@@ -679,6 +722,8 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const line = statusScript(repo);
     const resumed = await runWizard(['resume'], { cwd: repo, claude, env: CONFIGURED, input: ['2', '1', '1', '3', '1', '1', '2'] });
     assert.equal(first.code, 0, first.stdout);
+    assert.match(first.stdout, /Waiting on you: Yes — choose below whether to finish now or resume at Go Live later[\s\S]*2\) Finish here/);
+    assert.doesNotMatch(first.stdout, /Waiting on you: Yes — run `straddle-wizard resume`/);
     // Catches: the summary saying it will reopen Go Live no matter what you want.
     assert.match(first.stdout, /Test is done, and Go Live is the only step left\. If you're not going to Production now, you can finish here\.\nNext\n\s+1\) Resume at Go Live later \(run `straddle-wizard resume`\)\n\s+2\) Finish here \(skip Go Live\)\n/);
     assert.doesNotMatch(first.stdout, /reopen the session at Go Live/);
@@ -1312,6 +1357,8 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const result = await runWizard(['add', 'payouts', '--client', 'claude', '--mode', 'auto'], { cwd, env, claude, input: ['1', '1', '1'] });
     const sessions = launches(claude);
     assert.equal(sessions.length, 2, result.stdout);
+    assert.doesNotMatch(result.stdout, /starting the next step automatically/);
+    assert.match(result.stdout, /Now: Ready to start Integrate in Claude Code\n  Waiting on you: Yes — choose Start to hand control to Claude Code/);
     assert.match(sessions[1]!.at(-1)!, /program: straddle-integrate → straddle-test/);
     assert.match(sessions[1]!.at(-1)!, SAVED_LOGIN_GUARD);
     assert.doesNotMatch(JSON.stringify(sessions) + result.stdout + result.stderr, /sk_test_saved_fixture/);
@@ -6797,6 +6844,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     okClaude.sessions(DEFAULT_SESSIONS);
     const ok = await runWizard([], { cwd: okRepo, claude: okClaude, env: CONFIGURED, input: [...CHOOSE_CONTEXT, '1'] });
     assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /Complete: None yet\n  Now: Ready to start Setup in Claude Code\n  Waiting on you: Yes — choose Start to hand control to Claude Code\n  Steps: Setup ▶ [^\n]+\nNext\n\s+1\) Start\n\s+2\) Stop here/);
     assert.match(ok.stdout, /Complete: None yet\n  Now: Starting Setup in Claude Code\n  Waiting on you: No — handing control to Claude Code\n  Steps: Setup ▶ 0\/5 · Plan · Integrate · Test · Go Live/);
     assert.match(ok.stdout, /Session ended \(Claude Code exited with code 0\)[\s\S]*  Complete: Setup, Plan, Integrate, Test, Go Live\n  Now: All steps complete\n  Waiting on you: No — run complete; review the report below\n  Steps: Setup ✓ · Plan ✓ · Integrate ✓ · Test ✓ · Go Live ✓/);
 
@@ -6876,7 +6924,7 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const [code] = await once(child, 'close');
     assert.equal(code, 0, stdout + stderr);
     assert.ok(fetched, `checklist URL not found in stdout:\n${stdout}`);
-    assert.match(fetchedHtml, /Complete: Setup/);
+    assert.match(fetchedHtml, /Complete: None yet/);
     assert.match(fetchedHtml, /Now: Plan/);
     assert.match(fetchedHtml, /Waiting on you: Check Codex for prompts or approvals/);
     assert.doesNotMatch(fetchedHtml, /Waiting on you: (?:No|Yes)/);

@@ -93,7 +93,9 @@ Auto starts your installed agent in the current terminal. Manual prints the mess
 | Codex | `codex` on `PATH`, signed in | Checklist on a local browser page |
 | Cursor | `cursor-agent` on `PATH`, signed in | Saved reports after the session ends |
 
-While Wizard controls the terminal (during Sandbox checks, readiness checks, before launching an agent, after the agent exits, and on Codex's local checklist page), it prints a short status block showing `Complete`, `Now`, `Waiting on you`, and `Steps`. Routine step progress stays in the terminal instead of agent chat, and Wizard never draws over an interactive agent session.
+During Sandbox and readiness checks, before launch, and after the agent exits, Wizard shows `Complete`, `Now`, and `Waiting on you` in the terminal. `Steps` appears once the run has program steps. Codex's local checklist page shows the same block in the browser while Codex runs.
+
+Wizard uses step files and recorded events, including structured handoff markers in agent replies. It doesn't infer progress from chat or write over an interactive agent session.
 
 Manual also works when the agent is available only in an app. Wizard reuses your saved agent choice for Ask, Plan, Integrate, Test, and Review wherever supported, or uses the recognized agent that started Wizard for that session. If your selected agent signs out or can't run a task, Wizard keeps your work and offers a supported choice before sending anything to another agent. Pass `--client` to override the choice for one run without changing your saved preference:
 
