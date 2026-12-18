@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DASHBOARD_API_KEYS_URL, dashboardSelectionNote } from './dashboard.ts';
-import { safeSubprocessEnv } from './exec-path.ts';
+import { prepareCommand, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import type { Choices } from './receipt.ts';
@@ -16,6 +16,144 @@ export const UPGRADE_CLI_HINT = 'Upgrade @straddlecom/wizard so the bundled @str
 export function supportsManagedMcp(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)\.\d+(?:\+[\w.-]+)?$/.exec(version);
   return !!match && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 4));
+}
+
+const LOCAL_BASE_URL = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/;
+const PROBE_TIMEOUT_MS = 4000;
+const PROBE_MAX_BUFFER = 32_768;
+
+export type SandboxCheckStatus = 'passed' | 'failed' | 'not-run';
+
+export type SandboxConflictKind =
+  | 'host-conflict'
+  | 'env-conflict'
+  | 'live-key-in-sandbox'
+  | 'sandbox-key-in-production'
+  | 'malformed-key'
+  | 'shell-cli-conflict'
+  | 'account-conflict'
+  | 'revoked-key';
+
+export interface SandboxConflict {
+  readonly kind: SandboxConflictKind;
+  readonly detail: string;
+  readonly retryable: boolean;
+}
+
+export interface CliCapabilities {
+  readonly version: string | null;
+  readonly mcpStdio: boolean;
+  readonly authLogin: boolean;
+  readonly authWriteEnv: boolean;
+  readonly doctor: boolean;
+  readonly doctorVerifyAuth: boolean;
+  readonly error?: string;
+}
+
+export interface ProbeCliCapabilitiesOptions {
+  readonly timeoutMs?: number;
+  readonly platform?: NodeJS.Platform;
+  readonly cwd?: string;
+}
+
+export interface DetectSandboxConflictsOptions {
+  readonly environment?: 'sandbox' | 'production';
+  readonly savedLogin?: boolean;
+  readonly allowLocalBaseUrl?: boolean;
+  readonly rejectAmbiguousShellKey?: boolean;
+  readonly expectedModel?: Choices['integrationType'];
+  readonly access?: Access;
+  readonly workspace?: CliWorkspace;
+  readonly expectedAccountId?: string;
+}
+
+function cleanRedactedText(raw: string): string {
+  return redact(raw.replace(/[\x00-\x1f\x7f]+/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function probeHelpCommand(
+  cliPath: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  timeoutMs: number,
+  cwd?: string,
+): { ok: boolean; out: string; error?: string; fatal?: boolean } {
+  try {
+    const cmd = prepareCommand(cliPath, [...args, '--help'], env, platform);
+    const run = spawnSync(cmd.bin, cmd.args, {
+      ...cmd.options,
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+      maxBuffer: PROBE_MAX_BUFFER,
+      windowsHide: true,
+    });
+    if (run.error) {
+      const code = (run.error as NodeJS.ErrnoException).code;
+      const fatal = code === 'ENOENT' || code === 'EACCES' || code === 'ENOTDIR';
+      return { ok: false, out: '', error: cleanRedactedText(run.error.message), fatal };
+    }
+    const out = `${run.stdout ?? ''}\n${run.stderr ?? ''}`;
+    if (run.status !== 0 || /unknown (?:command|flag)/i.test(out)) {
+      return { ok: false, out };
+    }
+    return { ok: true, out };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, out: '', error: cleanRedactedText(msg), fatal: true };
+  }
+}
+
+export function probeCliCapabilities(
+  cliPath: string,
+  env: NodeJS.ProcessEnv,
+  version?: string,
+  opts: ProbeCliCapabilitiesOptions = {},
+): CliCapabilities {
+  const normalizedVersion = version?.trim() || null;
+  const platform = opts.platform ?? process.platform;
+  const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const childEnv = safeSubprocessEnv(sandboxEnv(env), { cwd: opts.cwd, platform });
+
+  const none = (error?: string): CliCapabilities => ({
+    version: normalizedVersion,
+    mcpStdio: false,
+    authLogin: false,
+    authWriteEnv: false,
+    doctor: false,
+    doctorVerifyAuth: false,
+    ...(error ? { error } : {}),
+  });
+
+  if (!cliPath.trim()) return none('Missing Straddle CLI path.');
+
+  // Cobra exits 0 with parent help when a subcommand is unknown, so require the full subcommand phrase in usage output.
+  const mcp = probeHelpCommand(cliPath, ['mcp', 'stdio'], childEnv, platform, timeoutMs, opts.cwd);
+  if (mcp.fatal) return none(mcp.error);
+
+  const login = probeHelpCommand(cliPath, ['auth', 'login'], childEnv, platform, timeoutMs, opts.cwd);
+  if (login.fatal) return none(login.error);
+
+  const writeEnv = probeHelpCommand(cliPath, ['auth', 'write-env'], childEnv, platform, timeoutMs, opts.cwd);
+  if (writeEnv.fatal) return none(writeEnv.error);
+
+  const doc = probeHelpCommand(cliPath, ['doctor'], childEnv, platform, timeoutMs, opts.cwd);
+  if (doc.fatal) return none(doc.error);
+
+  const doctor = doc.ok && /\bdoctor\b/i.test(doc.out);
+  const error = mcp.error ?? login.error ?? writeEnv.error ?? doc.error;
+
+  return {
+    version: normalizedVersion,
+    mcpStdio: mcp.ok && /\bmcp stdio\b/i.test(mcp.out),
+    authLogin: login.ok && /\bauth login\b/i.test(login.out),
+    authWriteEnv: writeEnv.ok && /\bauth write-env\b/i.test(writeEnv.out),
+    doctor,
+    doctorVerifyAuth: doctor && /--verify-auth\b/.test(doc.out),
+    ...(error ? { error } : {}),
+  };
 }
 const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_KEY_NAME = /^[A-Z0-9_]{1,64}$/;
@@ -136,6 +274,131 @@ export function modelMatches(access: Access, model: Choices['integrationType']) 
 
 export function validSandboxKey(key: string) {
   return key.length <= 4096 && !/^sk_live_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
+}
+
+function validProductionKey(key: string): boolean {
+  return key.length <= 4096 && !/^sk_test_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
+}
+
+export function detectSandboxConflicts(
+  env: NodeJS.ProcessEnv,
+  opts: DetectSandboxConflictsOptions = {},
+): SandboxConflict[] {
+  const conflicts: SandboxConflict[] = [];
+  const environment = opts.environment ?? 'sandbox';
+  const expectedOrigin = environment === 'production' ? PRODUCTION_ORIGIN : ORIGIN;
+  const envLabel = environment === 'production' ? 'Production' : 'Sandbox';
+
+  const rawKey = env.STRADDLE_API_KEY;
+  const trimmedKey = rawKey?.trim() ?? '';
+  const hasShellKey = trimmedKey.length > 0;
+
+  if (hasShellKey) {
+    if (environment === 'sandbox') {
+      if (/^sk_live_/i.test(trimmedKey)) {
+        conflicts.push({
+          kind: 'live-key-in-sandbox',
+          detail: 'STRADDLE_API_KEY is a Production (sk_live_) key, which is blocked in a Sandbox run. Unset STRADDLE_API_KEY and use a Sandbox key or saved Straddle CLI Sandbox login.',
+          retryable: false,
+        });
+      } else if (!validSandboxKey(rawKey!)) {
+        conflicts.push({
+          kind: 'malformed-key',
+          detail: 'STRADDLE_API_KEY is malformed (contains spaces, line breaks, or invalid characters). Use one Sandbox key without whitespace.',
+          retryable: false,
+        });
+      }
+    } else if (/^sk_test_/i.test(trimmedKey)) {
+      conflicts.push({
+        kind: 'sandbox-key-in-production',
+        detail: 'STRADDLE_API_KEY is a Sandbox (sk_test_) key, which cannot be used in a Production run. Unset STRADDLE_API_KEY and use a Production key.',
+        retryable: false,
+      });
+    } else if (!validProductionKey(rawKey!)) {
+      conflicts.push({
+        kind: 'malformed-key',
+        detail: 'STRADDLE_API_KEY is malformed (contains spaces, line breaks, or invalid characters). Use one Production key without whitespace.',
+        retryable: false,
+      });
+    }
+  }
+
+  const baseUrl = env.STRADDLE_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
+  const declared = env.STRADDLE_ENVIRONMENT?.trim() || undefined;
+  const isLocal = baseUrl ? LOCAL_BASE_URL.test(baseUrl) : false;
+  const hostMatches = !baseUrl || baseUrl === expectedOrigin || (Boolean(opts.allowLocalBaseUrl) && isLocal);
+
+  if (baseUrl && !hostMatches) {
+    conflicts.push({
+      kind: 'host-conflict',
+      detail: `STRADDLE_BASE_URL (${cleanRedactedText(baseUrl)}) does not target the ${envLabel} host (${expectedOrigin}).`,
+      retryable: false,
+    });
+  }
+
+  if (declared && declared !== environment) {
+    conflicts.push({
+      kind: 'env-conflict',
+      detail: `STRADDLE_ENVIRONMENT (${cleanRedactedText(declared)}) disagrees with the target ${envLabel} environment (${environment}).`,
+      retryable: false,
+    });
+  } else if (declared && baseUrl && !hostMatches) {
+    conflicts.push({
+      kind: 'env-conflict',
+      detail: `STRADDLE_ENVIRONMENT (${cleanRedactedText(declared)}) disagrees with STRADDLE_BASE_URL (${cleanRedactedText(baseUrl)}).`,
+      retryable: false,
+    });
+  }
+
+  if (environment === 'sandbox' && hasShellKey && opts.savedLogin) {
+    const shellDiffersAmbiguously =
+      declared !== 'sandbox'
+      || (baseUrl !== undefined && !hostMatches)
+      || Boolean(opts.rejectAmbiguousShellKey)
+      || Boolean(opts.workspace);
+    if (shellDiffersAmbiguously) {
+      conflicts.push({
+        kind: 'shell-cli-conflict',
+        detail: 'Both a shell STRADDLE_API_KEY and a saved Straddle CLI Sandbox login are present with conflicting or ambiguous settings. Unset STRADDLE_API_KEY (and any conflicting STRADDLE_ENVIRONMENT/STRADDLE_BASE_URL) to use the saved CLI login, or declare STRADDLE_ENVIRONMENT=sandbox explicitly.',
+        retryable: false,
+      });
+    }
+  }
+
+  const actualAccess = opts.access ?? (opts.workspace ? workspaceAccess(opts.workspace) : undefined);
+  if (opts.expectedModel && opts.expectedModel !== 'not decided') {
+    if (actualAccess && !modelMatches(actualAccess, opts.expectedModel)) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: `Selected business model (${opts.expectedModel}) conflicts with the resolved Sandbox account access (${actualAccess}). Switch to a matching Sandbox account or update the business model.`,
+        retryable: true,
+      });
+    } else if (opts.workspace) {
+      const resolvedModel = workspaceIntegrationType(opts.workspace);
+      if (resolvedModel !== opts.expectedModel) {
+        conflicts.push({
+          kind: 'account-conflict',
+          detail: `Selected business model (${opts.expectedModel}) conflicts with the saved Sandbox workspace (${workspaceTypeLabel(opts.workspace.workspace_type)}). Switch to a matching Sandbox account or update the business model.`,
+          retryable: true,
+        });
+      }
+    }
+  }
+
+  const expectedAccountId = opts.expectedAccountId?.trim();
+  if (expectedAccountId && opts.workspace) {
+    const resolvedIds = [opts.workspace.account_id, opts.workspace.platform_id, opts.workspace.organization_id]
+      .filter((id): id is string => Boolean(id));
+    if (resolvedIds.length > 0 && !resolvedIds.includes(expectedAccountId)) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: `Expected Sandbox account scope (${cleanRedactedText(expectedAccountId)}) does not match the active workspace (${resolvedIds.join(', ')}).`,
+        retryable: true,
+      });
+    }
+  }
+
+  return conflicts;
 }
 
 // Match the CLI's capability probe, not its cross-environment retry on a 401.

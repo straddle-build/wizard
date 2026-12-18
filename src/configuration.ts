@@ -1,5 +1,5 @@
 import type { WizardEnvironment } from './programs.ts';
-import { cliStore, sandboxConflict, validSandboxKey } from './sandbox.ts';
+import { cliStore, detectSandboxConflicts, sandboxConflict, validSandboxKey, type SandboxConflict } from './sandbox.ts';
 
 export interface StraddleConfiguration {
   key: 'present' | 'missing';
@@ -8,6 +8,7 @@ export interface StraddleConfiguration {
   environment: string;
   // Each entry blocks every Straddle request by the skills that send them.
   errors: string[];
+  conflicts?: SandboxConflict[];
 }
 
 function validProductionKey(key: string): boolean {
@@ -51,10 +52,24 @@ export function straddleConfiguration(
     } else {
       environment = 'production (session, read-only)';
     }
-    return { key, liveKey, savedLogin, environment, errors };
+    const conflicts = detectSandboxConflicts(env, {
+      environment: 'production',
+      savedLogin,
+      allowLocalBaseUrl: true,
+    });
+    return { key, liveKey, savedLogin, environment, errors, ...(conflicts.length ? { conflicts } : {}) };
   }
-  if (key === 'missing' && repo && !sandboxConflict(env) && cliStore(repo, env).present) {
-    return { key, liveKey, savedLogin: true, environment: 'sandbox (saved Straddle CLI login, not verified)', errors };
+  const savedCliPresent = key === 'missing' && !!repo && !sandboxConflict(env) && Boolean(cliStore(repo, env).present);
+  if (savedCliPresent) {
+    const conflicts = detectSandboxConflicts(env, { environment: 'sandbox', savedLogin: true });
+    return {
+      key,
+      liveKey,
+      savedLogin: true,
+      environment: 'sandbox (saved Straddle CLI login, not verified)',
+      errors,
+      ...(conflicts.length ? { conflicts } : {}),
+    };
   }
   if (key === 'missing') errors.push('STRADDLE_API_KEY is not set');
   else if (liveKey) errors.push('STRADDLE_API_KEY is a live key. Use a Sandbox key');
@@ -83,5 +98,11 @@ export function straddleConfiguration(
     environment = 'not declared';
     errors.push('no environment is declared (STRADDLE_ENVIRONMENT=sandbox)');
   }
-  return { key, liveKey, savedLogin: false, environment, errors };
+  const hasSavedCli = key === 'present' && !!repo && errors.length > 0 && Boolean(cliStore(repo, env).present);
+  const conflicts = detectSandboxConflicts(env, {
+    environment: 'sandbox',
+    savedLogin: hasSavedCli,
+    allowLocalBaseUrl: key === 'present',
+  });
+  return { key, liveKey, savedLogin: false, environment, errors, ...(conflicts.length ? { conflicts } : {}) };
 }
