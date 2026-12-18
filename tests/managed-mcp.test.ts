@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { loadLocalBundle } from '../src/bundle.ts';
 import {
   API_MCP_URL,
   DOCS_MCP_URL,
@@ -16,9 +17,10 @@ import {
   supportsClientManagedMcp,
   writeManagedMcpPluginDir,
 } from '../src/clients.ts';
-import { prepareClientMcp, usesManagedMcp } from '../src/journey.ts';
+import { cliSupportsManagedMcp, launchSession, prepareClientMcp, usesManagedMcp, type JourneyOptions } from '../src/journey.ts';
+import type { SessionRun } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
-import { SKILLS_SOURCE, tempDir } from './helpers.ts';
+import { ROOT, SKILLS_SOURCE, tempDir, writeFiles } from './helpers.ts';
 
 const SECRET = 'sk_test_never_leak_managed_mcp_secret';
 const BASE_LAUNCH = {
@@ -353,4 +355,370 @@ test('live smoke: installed claude and omp expose the exact isolation flags Wiza
     const parseCheck = spawnSync('omp', ['--only-mcp', 'straddle-api-managed,straddle-docs', '--version'], { encoding: 'utf8', timeout: 10_000, env });
     assert.equal(parseCheck.status, 0, parseCheck.stderr + parseCheck.stdout);
   }
+});
+
+test('cliSupportsManagedMcp accepts dev CLIs supporting mcp stdio --help and rejects CLIs without it', () => {
+  const dir = tempDir('cli-cap');
+  const makeCli = (name: string, body: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+
+  const devWithStdio = makeCli('straddle-dev-ok', `
+    if [ "$1" = "mcp" ] && [ "$2" = "stdio" ] && [ "$3" = "--help" ]; then
+      echo "Usage: straddle mcp stdio [flags]"
+      exit 0
+    fi
+    exit 1
+  `);
+  assert.equal(cliSupportsManagedMcp({ path: devWithStdio, version: '0.0.0-dev' }, {}), true);
+  assert.equal(cliSupportsManagedMcp({ path: devWithStdio, version: 'dev' }, {}), true);
+  assert.equal(cliSupportsManagedMcp({ path: devWithStdio, version: '1.2.0-local' }, {}), true);
+
+  const unknownCmdExit2 = makeCli('straddle-old', `
+    echo 'Error: unknown command "mcp" for "straddle"' >&2
+    exit 2
+  `);
+  assert.equal(cliSupportsManagedMcp({ path: unknownCmdExit2, version: '1.2.0' }, {}), false);
+
+  const unknownCmdExit0 = makeCli('straddle-unknown-0', `
+    echo 'Error: unknown command "stdio" for "straddle mcp"'
+    exit 0
+  `);
+  assert.equal(cliSupportsManagedMcp({ path: unknownCmdExit0, version: '1.3.0' }, {}), false);
+
+  const parentHelpOnly = makeCli('straddle-parent-help', `
+    echo 'Usage: straddle mcp [command]'
+    exit 0
+  `);
+  assert.equal(cliSupportsManagedMcp({ path: parentHelpOnly, version: '1.3.0' }, {}), false);
+
+  assert.equal(cliSupportsManagedMcp({ path: unknownCmdExit2, version: '1.4.0' }, {}), true);
+});
+
+test('resolveManagedMcp accepts a dev bundled CLI with mcp stdio --help and fails closed when slot or stdio check fails', () => {
+  const makeWizardCopy = (cliScript: string) => {
+    const root = realpathSync(tempDir('managed-resolve-copy'));
+    const binary = join(root, 'bin', 'straddle');
+    cpSync(join(ROOT, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(join(ROOT, 'package.json'), join(root, 'package.json'));
+    writeFiles(root, {
+      'node_modules/@straddlecom/cli/resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(binary)} };`,
+      'bin/straddle': cliScript,
+    });
+    chmodSync(binary, 0o755);
+    for (const entry of readdirSync(join(ROOT, 'node_modules'))) {
+      if (entry !== '@straddlecom') symlinkSync(join(ROOT, 'node_modules', entry), join(root, 'node_modules', entry));
+    }
+    return { root, binary };
+  };
+
+  const home = realpathSync(tempDir('managed-resolve-home'));
+  const repo = realpathSync(tempDir('managed-resolve-repo'));
+  const configPath = join(home, '.config', 'straddle', 'config.toml');
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, '[sandbox]\napi_key = "sk_test_saved_fixture"\n');
+
+  const devOk = makeWizardCopy(`#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle 0.0.0-dev' ;;
+  "mcp stdio --help") echo 'Usage: straddle mcp stdio [flags]' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio --config") test -s "$4" ;;
+  *) exit 1 ;;
+esac
+`);
+  const probeCode = `
+    import { resolveManagedMcp } from ${JSON.stringify(join(devOk.root, 'src', 'journey.ts'))};
+    const res = resolveManagedMcp(${JSON.stringify(repo)}, { HOME: ${JSON.stringify(home)}, PATH: process.env.PATH }, 'sandbox');
+    console.log(JSON.stringify(res ?? null));
+  `;
+  const okRun = spawnSync(process.execPath, ['--input-type=module', '-e', probeCode], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(okRun.status, 0, okRun.stderr);
+  assert.deepEqual(JSON.parse(okRun.stdout), {
+    command: devOk.binary,
+    args: ['mcp', 'stdio', '--config', configPath],
+    environment: 'sandbox',
+  });
+
+  const stdioFail = makeWizardCopy(`#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle 0.0.0-dev' ;;
+  "mcp stdio --help") echo 'Usage: straddle mcp stdio [flags]' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio --config") exit 1 ;;
+  *) exit 1 ;;
+esac
+`);
+  const failCode = probeCode.replace(JSON.stringify(join(devOk.root, 'src', 'journey.ts')), JSON.stringify(join(stdioFail.root, 'src', 'journey.ts')));
+  const failRun = spawnSync(process.execPath, ['--input-type=module', '-e', failCode], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(failRun.status, 0, failRun.stderr);
+  assert.equal(JSON.parse(failRun.stdout), null);
+
+  const missingSlot = makeWizardCopy(`#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle 0.0.0-dev' ;;
+  "mcp stdio --help") echo 'Usage: straddle mcp stdio [flags]' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":[]}' ;;
+  "mcp stdio --config") exit 0 ;;
+  *) exit 1 ;;
+esac
+`);
+  const missingSlotCode = probeCode.replace(JSON.stringify(join(devOk.root, 'src', 'journey.ts')), JSON.stringify(join(missingSlot.root, 'src', 'journey.ts')));
+  const missingSlotRun = spawnSync(process.execPath, ['--input-type=module', '-e', missingSlotCode], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(missingSlotRun.status, 0, missingSlotRun.stderr);
+  assert.equal(JSON.parse(missingSlotRun.stdout), null);
+
+  const noStdio = makeWizardCopy(`#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle 1.2.0' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  *) echo 'Error: unknown command "mcp" for "straddle"' >&2; exit 2 ;;
+esac
+`);
+  const noStdioCode = probeCode.replace(JSON.stringify(join(devOk.root, 'src', 'journey.ts')), JSON.stringify(join(noStdio.root, 'src', 'journey.ts')));
+  const noStdioRun = spawnSync(process.execPath, ['--input-type=module', '-e', noStdioCode], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(noStdioRun.status, 0, noStdioRun.stderr);
+  assert.equal(JSON.parse(noStdioRun.stdout), null);
+});
+
+test('launchSession isolates OMP with omp-mcp and --only-mcp, and cleans up temp mcp-* dirs on normal exit, non-zero exit, spawn failure, and thrown errors', async () => {
+  const loaded = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(loaded.ok);
+  const bundle = loaded.bundle;
+  const mcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
+  const repo = tempDir('omp-launch-repo');
+  const runDir = join(repo, '.straddle-wizard', 'runs', 'run-omp');
+  mkdirSync(runDir, { recursive: true });
+  const settingsPath = join(runDir, 'session-1.settings.json');
+  const recordPath = join(repo, 'omp-capture.json');
+
+  const binDir = tempDir('fake-omp-bin');
+  const fakeOmp = join(binDir, 'omp');
+  writeFileSync(fakeOmp, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const pluginDir = args[args.indexOf('--plugin-dir') + 1];
+const mcpJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp.json'), 'utf8'));
+const pluginJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
+fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
+  args,
+  pluginDir,
+  mcpJson,
+  pluginJson,
+  hasSkills: fs.existsSync(path.join(pluginDir, 'skills')),
+  hasKit: fs.existsSync(path.join(pluginDir, 'kit')),
+}));
+process.exit(Number(process.env.FAKE_OMP_EXIT || '0'));
+`);
+  chmodSync(fakeOmp, 0o755);
+
+  const makeSession = (): SessionRun => ({
+    client: 'omp',
+    sessionId: null,
+    skills: ['straddle-setup'],
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exit: null,
+    changedFiles: [],
+    evidenceLimits: [],
+    checklist: [],
+  });
+  const makeOpts = (env: NodeJS.ProcessEnv, workspace?: JourneyOptions['workspace']): JourneyOptions => ({
+    repo,
+    env,
+    io: capturePrompter().io,
+    bundlePath: bundle.path,
+    workspace,
+    client: 'omp',
+    mode: 'auto',
+    exclude: [],
+    offerLog: false,
+  });
+
+  const baseEnv = { PATH: [binDir, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), STRADDLE_API_KEY: SECRET };
+
+  const okSession = makeSession();
+  const okExit = await launchSession(okSession, makeOpts(baseEnv), bundle, settingsPath, BASE_LAUNCH.context, null, mcp);
+  assert.equal(okExit.code, 0);
+  assert.equal(okSession.managedMcp, true);
+  const captured = JSON.parse(readFileSync(recordPath, 'utf8'));
+  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], 'straddle-api-managed,straddle-docs');
+  assert.deepEqual(captured.mcpJson, {
+    mcpServers: {
+      'straddle-api-managed': { command: mcp.command, args: mcp.args },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
+    },
+  });
+  assert.equal(captured.hasSkills, true);
+  assert.equal(captured.hasKit, false);
+  assert.equal(existsSync(captured.pluginDir), false);
+  assert.equal(existsSync(dirname(captured.pluginDir)), false);
+  assert.deepEqual(readdirSync(runDir).filter((name) => name.startsWith('mcp-')), []);
+  assert.equal(existsSync(join(bundle.path, 'skills')), true);
+  assert.equal(readFileSync(recordPath, 'utf8').includes(SECRET), false);
+
+  const nonZeroSession = makeSession();
+  const nonZeroExit = await launchSession(nonZeroSession, makeOpts({ ...baseEnv, FAKE_OMP_EXIT: '2' }), bundle, settingsPath, BASE_LAUNCH.context, null, mcp);
+  assert.equal(nonZeroExit.code, 2);
+  assert.deepEqual(readdirSync(runDir).filter((name) => name.startsWith('mcp-')), []);
+
+  const missingBinSession = makeSession();
+  const missingExit = await launchSession(missingBinSession, makeOpts({ PATH: '' }), bundle, settingsPath, BASE_LAUNCH.context, null, mcp);
+  assert.ok(missingExit.error);
+  assert.deepEqual(readdirSync(runDir).filter((name) => name.startsWith('mcp-')), []);
+
+  const throwingSession = makeSession();
+  await assert.rejects(
+    () => launchSession(
+      throwingSession,
+      makeOpts(baseEnv, { release() { throw new Error('workspace release failed'); } } as JourneyOptions['workspace']),
+      bundle,
+      settingsPath,
+      BASE_LAUNCH.context,
+      null,
+      mcp,
+    ),
+    /workspace release failed/,
+  );
+  assert.deepEqual(readdirSync(runDir).filter((name) => name.startsWith('mcp-')), []);
+});
+
+test('launchSession keeps Cursor on normal bundle plugin dir, creates no temp dir, and sets session.managedMcp to false', async () => {
+  const loaded = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(loaded.ok);
+  const bundle = loaded.bundle;
+  const mcp = managedMcpServer('/opt/straddle/bin/straddle', '/home/dev/.config/straddle/config.toml', 'sandbox');
+  const repo = tempDir('cursor-launch-repo');
+  const runDir = join(repo, '.straddle-wizard', 'runs', 'run-cursor');
+  mkdirSync(runDir, { recursive: true });
+  const settingsPath = join(runDir, 'session-1.settings.json');
+  const recordPath = join(repo, 'cursor-capture.json');
+
+  const binDir = tempDir('fake-cursor-bin');
+  const fakeCursor = join(binDir, 'cursor-agent');
+  writeFileSync(fakeCursor, `#!${process.execPath}
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(process.argv.slice(2)));
+`);
+  chmodSync(fakeCursor, 0o755);
+
+  const session: SessionRun = {
+    client: 'cursor',
+    sessionId: null,
+    skills: ['straddle-setup'],
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exit: null,
+    changedFiles: [],
+    evidenceLimits: [],
+    checklist: [],
+  };
+  const exit = await launchSession(
+    session,
+    {
+      repo,
+      env: { PATH: [binDir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') },
+      io: capturePrompter().io,
+      bundlePath: bundle.path,
+      client: 'cursor',
+      mode: 'auto',
+      exclude: [],
+      offerLog: false,
+    },
+    bundle,
+    settingsPath,
+    BASE_LAUNCH.context,
+    null,
+    mcp,
+  );
+  assert.equal(exit.code, 0);
+  assert.equal(session.managedMcp, false);
+  const args = JSON.parse(readFileSync(recordPath, 'utf8')) as string[];
+  assert.equal(args[args.indexOf('--plugin-dir') + 1], bundle.path);
+  assert.deepEqual(readdirSync(runDir), []);
+});
+
+test('runOneShot isolates OMP via temp omp-mcp dir with --only-mcp and removes temp dir after exit', () => {
+  const root = realpathSync(tempDir('oneshot-omp-copy'));
+  const binary = join(root, 'bin', 'straddle');
+  cpSync(join(ROOT, 'src'), join(root, 'src'), { recursive: true });
+  cpSync(join(ROOT, 'package.json'), join(root, 'package.json'));
+  writeFiles(root, {
+    'node_modules/@straddlecom/cli/resolve.js': `module.exports = { binaryPath: () => ${JSON.stringify(binary)} };`,
+    'bin/straddle': `#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle 0.0.0-dev' ;;
+  "mcp stdio --help") echo 'Usage: straddle mcp stdio [flags]' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio --config") test -s "$4" ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  chmodSync(binary, 0o755);
+  for (const entry of readdirSync(join(ROOT, 'node_modules'))) {
+    if (entry !== '@straddlecom') symlinkSync(join(ROOT, 'node_modules', entry), join(root, 'node_modules', entry));
+  }
+
+  const home = realpathSync(tempDir('oneshot-omp-home'));
+  const repo = realpathSync(tempDir('oneshot-omp-repo'));
+  const configPath = join(home, '.config', 'straddle', 'config.toml');
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, '[sandbox]\napi_key = "sk_test_saved_fixture"\n');
+
+  const binDir = tempDir('oneshot-fake-omp');
+  const recordPath = join(repo, 'oneshot-capture.json');
+  const fakeOmp = join(binDir, 'omp');
+  writeFileSync(fakeOmp, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const pluginDir = args[args.indexOf('--plugin-dir') + 1];
+const mcpJson = JSON.parse(fs.readFileSync(path.join(pluginDir, 'mcp.json'), 'utf8'));
+fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({ args, pluginDir, mcpJson }));
+`);
+  chmodSync(fakeOmp, 0o755);
+
+  const script = `
+    import { PassThrough } from 'node:stream';
+    import { loadLocalBundle } from ${JSON.stringify(join(root, 'src', 'bundle.ts'))};
+    import { runOneShot } from ${JSON.stringify(join(root, 'src', 'journey.ts'))};
+    import { Prompter } from ${JSON.stringify(join(root, 'src', 'ui.ts'))};
+    const loaded = loadLocalBundle(${JSON.stringify(SKILLS_SOURCE)});
+    if (!loaded.ok) throw new Error(loaded.reason);
+    const res = await runOneShot(
+      {
+        repo: ${JSON.stringify(repo)},
+        env: { HOME: ${JSON.stringify(home)}, PATH: ${JSON.stringify([binDir, dirname(process.execPath), '/usr/bin', '/bin'].join(':'))} },
+        io: new Prompter(new PassThrough(), new PassThrough(), false),
+        bundlePath: loaded.bundle.path,
+        client: 'omp',
+        mode: 'auto',
+        exclude: [],
+        offerLog: false,
+      },
+      { client: 'omp', mode: 'auto' },
+      loaded.bundle,
+      ${JSON.stringify(repo)},
+      'Run test prompt',
+    );
+    console.log(JSON.stringify(res));
+  `;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { kind: 'exited', code: 0, signal: null });
+  const captured = JSON.parse(readFileSync(recordPath, 'utf8'));
+  assert.equal(captured.args[captured.args.indexOf('--only-mcp') + 1], 'straddle-api-managed,straddle-docs');
+  assert.deepEqual(captured.mcpJson, {
+    mcpServers: {
+      'straddle-api-managed': { command: binary, args: ['mcp', 'stdio', '--config', configPath] },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
+    },
+  });
+  assert.equal(existsSync(captured.pluginDir), false);
+  assert.equal(existsSync(dirname(captured.pluginDir)), false);
 });
