@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { LOGIN_COMMAND } from '../src/clients.ts';
 import { straddleConfiguration } from '../src/configuration.ts';
 import type { ObservedEvent } from '../src/events.ts';
@@ -12,6 +13,10 @@ import {
   formatRunStatus,
   formatStopRecoveryLines,
 } from '../src/recovery.ts';
+import type { CheckMessage } from '../src/workspace-check.ts';
+import { connectSandbox } from '../src/workspace-sandbox.ts';
+import type { View } from '../src/workspace-screen.ts';
+import { SKILLS_SOURCE, nextRepo, tempDir } from './helpers.ts';
 
 function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
   const base = newReceipt({ repo: '/tmp/example-app', program: 'integration', pid: process.pid });
@@ -650,4 +655,80 @@ test('diagnoseStop separates 401 vs 403 on Test evidence authenticated reads and
   const recCombo = diagnoseStop({ receipt, items: integrationSteps(0), setupReportText: comboSetup });
   assert.equal(recCombo.kind, 'sandbox-auth');
   assert.equal(recCombo.canReconnectSandbox, true);
+});
+
+test('workspace-check worker emits completed milestones across checking and ready messages', async () => {
+  const runCheck = (client: 'claude' | null, label: string) => new Promise<CheckMessage[]>((resolve, reject) => {
+    const messages: CheckMessage[] = [];
+    const worker = new Worker(new URL('../src/workspace-check.ts', import.meta.url), {
+      workerData: { client, label, bundlePath: SKILLS_SOURCE, yes: true },
+      env: { ...process.env, PATH: '', HOME: tempDir('recovery-check-home') },
+    });
+    worker.on('message', (msg: CheckMessage) => messages.push(msg));
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      if (code !== 0) reject(new Error(`workspace-check exited with ${code}`));
+      else resolve(messages);
+    });
+  });
+
+  const withoutClient = await runCheck(null, 'your agent');
+  assert.equal(withoutClient.length, 1);
+  assert.equal(withoutClient[0]!.kind, 'ready');
+  assert.deepEqual(withoutClient[0]!.completed, ['Verified Straddle skills']);
+
+  const withClient = await runCheck('claude', 'Claude Code');
+  assert.deepEqual(withClient.map((m) => m.kind), ['checking', 'ready']);
+  assert.equal(withClient[0]!.kind, 'checking');
+  assert.deepEqual(withClient[0]!.completed, ['Verified Straddle skills']);
+  assert.equal(withClient[1]!.kind, 'ready');
+  assert.deepEqual(withClient[1]!.completed, ['Verified Straddle skills', 'Checked Claude Code']);
+});
+
+test('connectSandbox shows structured Complete / Now / Waiting on you status across consent, busy check, failure recovery, and verified screens', async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 1) return Response.json({ error: 'unauthorized' }, { status: 401 });
+    return Response.json({ data: [] }, { status: 200 });
+  });
+
+  const seen: View[] = [];
+  const secretKey = 'fixture-secret-key';
+  const result = await connectSandbox(async (page) => {
+    seen.push(structuredClone(page));
+    if (page.keyIndex !== undefined) return { kind: 'input', value: secretKey };
+    if (page.title === 'Check Sandbox access?') return { kind: 'choose', index: 0 };
+    if (page.kind === 'busy') return new Promise<never>(() => { });
+    if (page.title === 'Sandbox · Not verified') return { kind: 'choose', index: 0 };
+    assert.equal(page.title, 'Sandbox verified · Embed');
+    return { kind: 'choose', index: 0 };
+  }, nextRepo(), { HOME: tempDir('recovery-sandbox-home') }, { setup: true, plan: true });
+
+  assert.equal(result?.session.access, 'Embed');
+  assert.equal(calls, 2);
+
+  for (const page of seen) {
+    assert.doesNotMatch(JSON.stringify(page), new RegExp(secretKey));
+  }
+
+  const consent = seen.find((p) => p.title === 'Check Sandbox access?');
+  assert.ok(consent?.lines?.includes('Complete: Sandbox key entered'));
+  assert.ok(consent?.lines?.some((l) => l.startsWith('Now: Confirm read-only Sandbox access check')));
+  assert.ok(consent?.lines?.some((l) => l.startsWith('Waiting on you: Yes — ')));
+
+  const busy = seen.find((p) => p.title === 'Checking Sandbox access…');
+  assert.equal(busy?.kind, 'busy');
+  assert.ok(busy?.lines?.includes('Complete: Sandbox key entered, Read-only access check approved'));
+  assert.ok(busy?.lines?.some((l) => l.startsWith('Now: Checking Sandbox access (read only · sandbox.straddle.com)')));
+  assert.ok(busy?.lines?.some((l) => l.startsWith('Waiting on you: No — Press Esc to cancel')));
+
+  const failed = seen.find((p) => p.title === 'Sandbox · Not verified');
+  assert.ok(failed?.lines?.includes('Complete: Sandbox key entered'));
+  assert.ok(failed?.lines?.some((l) => l.startsWith('Now: Sandbox access check did not verify')));
+  assert.ok(failed?.lines?.some((l) => l.startsWith('Waiting on you: Yes — ')));
+
+  const verified = seen.find((p) => p.title === 'Sandbox verified · Embed');
+  assert.ok(verified?.lines?.includes('Complete: Sandbox key entered, Sandbox verified (Embed access)'));
+  assert.ok(verified?.lines?.some((l) => l.startsWith('Waiting on you: Yes — ')));
 });

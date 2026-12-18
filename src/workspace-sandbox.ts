@@ -4,6 +4,7 @@ import {
   dashboardSelectionNote,
   openDashboardUrl,
 } from './dashboard.ts';
+import { formatRunStatus } from './recovery.ts';
 import {
   cliStore, sandboxConflict, validSandboxKey, verifySandbox, workspaceAccess, workspaceTypeLabel,
   type SandboxSession,
@@ -75,13 +76,30 @@ async function verify(
     kind: 'menu', title: 'Check Sandbox access?', lines: [
       '••••••••  Sandbox key',
       'Wizard will read up to one account or customer from sandbox.straddle.com. It won’t save the key or any records.',
+      ...formatRunStatus({
+        completed: ['Sandbox key entered'],
+        current: 'Confirm read-only Sandbox access check',
+        waitingForUser: true,
+        waitingDetail: defer
+          ? 'Choose Verify access, Skip verification, or Change key.'
+          : 'Choose Verify access, Back without checking, or Change key.',
+      }),
     ], index: 1, items: [{ label: 'Verify access' }, { label: defer ? 'Skip verification' : 'Back without checking' }, { label: 'Change key' }],
   });
   if (consent.kind !== 'choose' || consent.index === 2) return null;
   if (consent.index === 1) return defer;
   for (; ;) {
     const controller = new AbortController();
-    const waiting = show({ kind: 'busy', title: 'Checking Sandbox access…', lines: ['Read only · sandbox.straddle.com', 'Esc cancels the check and keeps your draft.'] });
+    const waiting = show({
+      kind: 'busy',
+      title: 'Checking Sandbox access…',
+      lines: formatRunStatus({
+        completed: ['Sandbox key entered', 'Read-only access check approved'],
+        current: 'Checking Sandbox access (read only · sandbox.straddle.com)',
+        waitingForUser: false,
+        waitingDetail: 'Press Esc to cancel the check and keep your draft.',
+      }),
+    });
     void waiting.then(() => controller.abort());
     const result = await verifySandbox(key, controller.signal);
     if (controller.signal.aborted) return null;
@@ -94,7 +112,16 @@ async function verify(
         ...(pending.plan ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
       ];
       const retry = await show({
-        kind: 'menu', title: 'Sandbox · Not verified', lines: [result.reason, 'Wizard didn’t save this key.'],
+        kind: 'menu', title: 'Sandbox · Not verified', lines: [
+          result.reason,
+          'Wizard didn’t save this key.',
+          ...formatRunStatus({
+            completed: ['Sandbox key entered'],
+            current: 'Sandbox access check did not verify',
+            waitingForUser: true,
+            waitingDetail: 'Retry, change the key, or open Dashboard API keys without starting over.',
+          }),
+        ],
         items: retryItems,
       });
       if (retry.kind !== 'choose') return null;
@@ -111,6 +138,14 @@ async function verify(
       kind: 'menu', title: `Sandbox verified · ${access}`, lines: [
         ...(access === 'Embed' ? ['Embed supports SaaS and Marketplace.'] : []),
         store.reason ?? 'Save this Sandbox key for the Straddle CLI? Production credentials stay as they are.',
+        ...formatRunStatus({
+          completed: ['Sandbox key entered', `Sandbox verified (${access} access)`],
+          current: store.save ? 'Confirm whether to save this Sandbox key for the Straddle CLI' : 'Choose how to continue',
+          waitingForUser: true,
+          waitingDetail: store.save
+            ? 'Choose whether to save for the Straddle CLI, continue without saving, or change the key.'
+            : 'Choose whether to continue without saving or change the key.',
+        }),
       ], items: [{ label: defer ? 'Continue without saving' : 'Return without saving' }, ...(store.save ? [{ label: 'Save for Straddle CLI…' }] : []), { label: 'Change key' }],
     });
     if (use.kind !== 'choose') return null;
@@ -202,11 +237,32 @@ export async function connectSandbox(
           await show({
             kind: 'info',
             title: 'Browser sign-in needs a newer Straddle CLI',
-            lines: [result.reason, 'You can open Dashboard API keys or enter a Sandbox key instead.'],
+            lines: [
+              result.reason,
+              'You can open Dashboard API keys or enter a Sandbox key instead.',
+              ...formatRunStatus({
+                completed: [],
+                current: 'Browser sign-in unavailable with this Straddle CLI version',
+                waitingForUser: true,
+                waitingDetail: 'Return to the Sandbox menu to open Dashboard API keys or enter a Sandbox key.',
+              }),
+            ],
           });
           continue;
         }
-        await show({ kind: 'info', title: 'Sign-in did not complete', lines: [result.reason] });
+        await show({
+          kind: 'info',
+          title: 'Sign-in did not complete',
+          lines: [
+            result.reason,
+            ...formatRunStatus({
+              completed: [],
+              current: 'Browser sign-in did not complete',
+              waitingForUser: true,
+              waitingDetail: 'Return to the Sandbox menu to try again or enter a Sandbox key without starting over.',
+            }),
+          ],
+        });
         continue;
       }
       if (source === 'plan') return plan;
