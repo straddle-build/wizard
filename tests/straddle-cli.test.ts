@@ -122,6 +122,30 @@ esac
   }
 });
 
+test('one readiness screen never reports managed MCP as both available and unavailable', async () => {
+  const root = realpathSync(tempDir('managed-cli-capability'));
+  const { cli, binary } = wizardInstall('platform package', root);
+  writeFiles(root, {
+    [binary.slice(root.length + 1)]: `#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 'straddle dev' ;;
+  "auth status --json") echo '{"authenticated":true,"environment":"sandbox","environments_configured":["sandbox"]}' ;;
+  "mcp stdio --help") [ ! -f "$HOME/probed" ] || exit 2; touch "$HOME/probed"; echo 'Usage: straddle mcp stdio [flags]' ;;
+  "mcp stdio --config") exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  chmodSync(binary, 0o755);
+  const claude = fakeClaude();
+  claude.sessions(SETUP_SESSION);
+  const result = await runWizard(['setup', '--client', 'claude'], {
+    cli, cwd: nextRepo(), claude, env: { HOME: tempDir('managed-home') }, input: AUTO_START,
+  });
+  assert.match(result.stdout, /API MCP\s+Managed by Wizard/);
+  assert.doesNotMatch(result.stdout, /Managed MCP\s+Unavailable/);
+});
+
 test('cliStore parses workspace metadata, runs interactive auth login, and maps auth write-env with secret redaction via bundled stub CLI', () => {
   const root = realpathSync(tempDir('cli-store-stub'));
   const { binary } = wizardInstall('platform package', root);

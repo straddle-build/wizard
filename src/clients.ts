@@ -1409,6 +1409,16 @@ export function mcpRemovePlan(state: McpClientState, env?: NodeJS.ProcessEnv): M
   };
 }
 
+export const MANAGED_MCP_CLIENTS = ['claude', 'codex', 'opencode', 'omp'] as const;
+export type ManagedMcpClientName = (typeof MANAGED_MCP_CLIENTS)[number];
+export const OMP_MANAGED_API_MCP_NAME = 'straddle-api-managed';
+const OMP_PLUGIN_NAME = 'straddle-managed-mcp';
+const OMP_MANAGED_MCP_SERVERS = `${OMP_PLUGIN_NAME}:${OMP_MANAGED_API_MCP_NAME},${OMP_PLUGIN_NAME}:straddle-docs`;
+
+export function supportsClientManagedMcp(client: ClientName): client is ManagedMcpClientName {
+  return (MANAGED_MCP_CLIENTS as readonly string[]).includes(client);
+}
+
 export interface ManagedMcpServer {
   command: string;
   args: string[];
@@ -1428,6 +1438,7 @@ export function managedMcpServer(
 }
 
 export function managedMcpReadiness(client: ClientName, mcp?: ManagedMcpServer): string {
+  if (client === 'cursor') return 'Hosted OAuth / CLI on PATH (Cursor cannot override stdio MCP per session)';
   if (client === 'antigravity') return 'Hosted OAuth (this client has no per-session MCP)';
   if (client === 'pi') return 'CLI on PATH (this client has no native MCP)';
   if (mcp) {
@@ -1452,7 +1463,7 @@ export interface LaunchRequest {
   mcp?: ManagedMcpServer;
   // Precomputed per-session Codex `-c mcp_servers=...` args from `codexManagedMcp()`.
   codexMcpConfig?: readonly string[];
-  // Per-run private temp plugin dir for Cursor or OMP stdio MCP (`writeManagedMcpPluginDir`).
+  // Per-run private temp plugin dir for OMP stdio MCP (`writeManagedMcpPluginDir`).
   mcpPluginDir?: string;
 }
 
@@ -1460,6 +1471,7 @@ function claudeMcpConfig(mcp: ManagedMcpServer): string {
   return JSON.stringify({
     mcpServers: {
       'straddle-api': { type: 'stdio', command: mcp.command, args: mcp.args },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   });
 }
@@ -1468,7 +1480,7 @@ function codexStdioServer(mcp: ManagedMcpServer): string {
   return `{command=${JSON.stringify(mcp.command)},args=[${mcp.args.map((arg) => JSON.stringify(arg)).join(',')}],enabled=true}`;
 }
 
-export function writeManagedMcpPluginDir(runDir: string, client: 'cursor' | 'omp', mcp: ManagedMcpServer, bundle: string): string {
+export function writeManagedMcpPluginDir(runDir: string, client: 'omp', mcp: ManagedMcpServer, bundle: string): string {
   const dir = join(runDir, `${client}-mcp`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Load one plugin: a second one would leave the bundle's hosted API active alongside stdio.
@@ -1478,27 +1490,20 @@ export function writeManagedMcpPluginDir(runDir: string, client: 'cursor' | 'omp
   }
   const mcpConfig = JSON.stringify({
     mcpServers: {
-      'straddle-api': { command: mcp.command, args: mcp.args },
-      'straddle-docs': { type: 'streamable-http', url: DOCS_MCP_URL },
+      [OMP_MANAGED_API_MCP_NAME]: { command: mcp.command, args: mcp.args },
+      'straddle-docs': { type: 'http', url: DOCS_MCP_URL },
     },
   }, null, 2);
   writeFileSync(join(dir, 'mcp.json'), `${mcpConfig}\n`, { mode: 0o600, flag: 'wx' });
-  if (client === 'cursor') {
-    const manifestDir = join(dir, '.cursor-plugin');
-    mkdirSync(manifestDir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(manifestDir, 'plugin.json'), `${JSON.stringify({
-      name: 'straddle-managed-mcp',
-      version: '0.1.0',
-      description: 'Wizard-managed Straddle API stdio MCP',
-      mcpServers: './mcp.json',
-    }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  } else {
-    writeFileSync(join(dir, 'plugin.json'), `${JSON.stringify({
-      name: 'straddle-managed-mcp',
-      version: '0.1.0',
-      description: 'Wizard-managed Straddle API stdio MCP',
-    }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  }
+  // OMP discovers --plugin-dir servers through the manifest and qualifies each name with the plugin name.
+  const manifestDir = join(dir, '.claude-plugin');
+  mkdirSync(manifestDir, { mode: 0o700 });
+  writeFileSync(join(manifestDir, 'plugin.json'), `${JSON.stringify({
+    name: OMP_PLUGIN_NAME,
+    mcpServers: './mcp.json',
+    version: '0.1.0',
+    description: 'Wizard-managed Straddle API stdio MCP',
+  }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   return dir;
 }
 
@@ -1539,7 +1544,7 @@ export function agentCommand(req: AgentRequest, prompt: string): Command {
     return {
       bin: 'claude',
       args: [
-        ...(req.mcp ? ['--mcp-config', claudeMcpConfig(req.mcp)] : []),
+        ...(req.mcp ? ['--strict-mcp-config', '--mcp-config', claudeMcpConfig(req.mcp)] : []),
         ...(req.settingsPath ? ['--settings', req.settingsPath] : []),
         '--plugin-dir', req.pluginDir,
         ...(req.resume ? ['--resume', req.resume] : []),
@@ -1552,7 +1557,7 @@ export function agentCommand(req: AgentRequest, prompt: string): Command {
       bin: 'cursor-agent',
       args: [
         '--workspace', req.repo,
-        '--plugin-dir', req.mcpPluginDir ?? req.pluginDir,
+        '--plugin-dir', req.pluginDir,
         ...(req.resume ? [`--resume=${req.resume}`] : []),
         prompt,
       ],
@@ -1567,7 +1572,11 @@ export function agentCommand(req: AgentRequest, prompt: string): Command {
   if (req.client === 'pi' || req.client === 'omp') {
     const id = req.resume ?? req.sessionId;
     const plugin = req.client === 'omp'
-      ? ['--cwd', req.repo, '--plugin-dir', req.mcpPluginDir ?? req.pluginDir]
+      ? [
+        '--cwd', req.repo,
+        '--plugin-dir', req.mcpPluginDir ?? req.pluginDir,
+        ...(req.mcpPluginDir ? ['--only-mcp', OMP_MANAGED_MCP_SERVERS] : []),
+      ]
       : [];
     return { bin: req.client, args: [...plugin, '--skill', join(req.pluginDir, 'skills'), ...(id ? ['--session-id', id] : []), '--', prompt] };
   }

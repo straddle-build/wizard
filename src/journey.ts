@@ -23,7 +23,7 @@ import {
 import {
   BINARY, CLIENT_LABEL, EVENT_SURFACE, EXIT_HINT, LOGIN_COMMAND, PLUGIN_LOAD_MODE, claudeCommandHook, codexManagedMcp, codexMcpOff, detectPickerAgents, displayCommand,
   findAntigravityConversation, findOpenCodeSession, inspectClient, installPlan, isReviewClientName, launchCommand,
-  agentCommand, listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, updatePlan, writeManagedMcpPluginDir,
+  agentCommand, listAntigravityConversations, listOpenCodeSessions, managedMcpReadiness, managedMcpServer, manualHandoff, oneShotHandoff, pluginApiAuth, reviewCommand, reviewSettings, runCommands, supportsClientManagedMcp, updatePlan, writeManagedMcpPluginDir,
   type ClientName, type ClientState, type Command, type CommandResult, type Handoff, type ManagedMcpServer, type McpConfigPlan, type PickerDetection,
 } from './clients.ts';
 import { checklistPage, followCodex } from './codex.ts';
@@ -89,19 +89,45 @@ function journeyEnvironment(opts: JourneyOptions): 'sandbox' | 'production' {
   return opts.environment ?? 'sandbox';
 }
 
-function resolveManagedMcp(
+export function cliSupportsManagedMcp(
+  cli: { path: string; version: string },
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (supportsManagedMcp(cli.version)) return true;
+  const help = spawnSync(cli.path, ['mcp', 'stdio', '--help'], {
+    env: safeSubprocessEnv(sandboxEnv(env)),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 4000,
+    maxBuffer: 16_384,
+    windowsHide: true,
+  });
+  if (help.status !== 0) return false;
+  const out = `${help.stdout ?? ''}\n${help.stderr ?? ''}`;
+  return !/unknown (?:command|flag)/i.test(out) && /\bmcp stdio\b/i.test(out);
+}
+
+export function resolveManagedMcp(
   repo: string,
   env: NodeJS.ProcessEnv,
   environment: 'sandbox' | 'production',
   sandbox?: SandboxSession,
 ): ManagedMcpServer | undefined {
-  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return;
-  if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return;
+  if (!canUseSavedMcp(env, environment, sandbox)) return;
   const cli = bundledCli();
-  if (cli.kind !== 'bundled' || !supportsManagedMcp(cli.version)) return;
+  if (cli.kind !== 'bundled' || !cliSupportsManagedMcp(cli, env)) return;
+  return verifiedMcpServer(cli.path, repo, env, environment);
+}
+
+function canUseSavedMcp(env: NodeJS.ProcessEnv, environment: 'sandbox' | 'production', sandbox?: SandboxSession): boolean {
+  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return false;
+  return sandbox?.kind !== 'plan' && sandbox?.kind !== 'setup';
+}
+
+function verifiedMcpServer(cliPath: string, repo: string, env: NodeJS.ProcessEnv, environment: 'sandbox' | 'production'): ManagedMcpServer | undefined {
   const store = cliStore(repo, env, process.platform, environment);
   if (!store.configPath || !store.present || !store.environmentsConfigured?.includes(environment)) return;
-  const server = managedMcpServer(cli.path, store.configPath, environment);
+  const server = managedMcpServer(cliPath, store.configPath, environment);
   // Status can also report a legacy single-slot login. EOF validates the actual slot without an API request.
   const check = spawnSync(server.command, server.args, { env: environmentEnv(env, environment), stdio: 'ignore', timeout: 4000, windowsHide: true });
   return check.status === 0 ? server : undefined;
@@ -1391,7 +1417,6 @@ function readinessDetailRows(
   env: NodeJS.ProcessEnv,
   sandbox?: SandboxSession,
   environment: 'sandbox' | 'production' = 'sandbox',
-  mcp?: ManagedMcpServer,
 ): [string, string][] {
   const config = straddleConfiguration(env, environment === 'production' ? receipt.repo : undefined, environment);
   const resume = wizardCmd('resume', { env });
@@ -1405,8 +1430,13 @@ function readinessDetailRows(
   if (client.loggedIn !== null) rows.push(['Agent login', client.loggedIn ? 'logged in' : 'not logged in']);
   const cli = bundledCli();
   rows.push(['Straddle CLI', cliSummary(cli)]);
-  if (receipt.mode !== 'manual' && cli.kind === 'bundled' && !supportsManagedMcp(cli.version)) {
-    rows.push(['Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`]);
+  let mcp: ManagedMcpServer | undefined;
+  if (receipt.mode !== 'manual' && supportsClientManagedMcp(client.name) && cli.kind === 'bundled') {
+    if (!cliSupportsManagedMcp(cli, env)) {
+      rows.push(['Managed MCP', `Unavailable. ${UPGRADE_CLI_HINT}`]);
+    } else if (canUseSavedMcp(env, environment, sandbox)) {
+      mcp = verifiedMcpServer(cli.path, receipt.repo, env, environment);
+    }
   }
   const pluginState: string = client.plugin.state;
   const installed = pluginState === 'installed'
@@ -1414,7 +1444,7 @@ function readinessDetailRows(
     : pluginState === 'disabled'
       ? `installed ${client.plugin.version ? `${client.plugin.version}, ` : ''}disabled`
       : pluginState === 'missing' ? 'not installed' : "unverified (I can't inspect this client)";
-  const useManagedMcpRow = receipt.mode !== 'manual' && (Boolean(mcp) || client.name === 'antigravity' || client.name === 'pi');
+  const useManagedMcpRow = receipt.mode !== 'manual' && (Boolean(mcp) || !supportsClientManagedMcp(client.name));
   if (receipt.pluginLoad === 'session' && client.name === 'cursor') {
     rows.push(
       ['Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Cursor install: ${installed})`],
@@ -1462,23 +1492,6 @@ function readinessDetailRows(
       : sandbox ? 'Sandbox selected in Wizard. Check your agent’s own environment before making requests.' : `${config.environment} in your shell${override}`],
   );
   return rows;
-}
-
-function printReadiness(
-  io: Prompter,
-  receipt: Receipt,
-  bundle: Bundle,
-  client: ClientState,
-  env: NodeJS.ProcessEnv,
-  sandbox?: SandboxSession,
-  environment: 'sandbox' | 'production' = 'sandbox',
-  mcp?: ManagedMcpServer,
-): void {
-  io.say(io.bold(`Checking ${client.label}`));
-  for (const [label, value] of readinessDetailRows(receipt, bundle, client, env, sandbox, environment, mcp)) {
-    row(io, label, value);
-  }
-  io.say();
 }
 
 function printReadinessSummary(
@@ -1632,8 +1645,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   const result = await checkClient(opts, inspect, name, bundle, {
     manual, switchOption, stopOption,
     accept: (client) => {
-      const mcp = manual ? undefined : resolveManagedMcp(receipt.repo, opts.env, environment, opts.sandbox);
-      const rows = readinessDetailRows(receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+      const rows = readinessDetailRows(receipt, bundle, client, opts.env, opts.sandbox, environment);
       readinessDetails = [`Checking ${client.label}`, ...rows.map(([label, value]) => `${label}: ${value}`)];
       if (opts.workspace) {
         opts.workspace.setReadinessDetails(readinessDetails);
@@ -1641,7 +1653,9 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
       } else if (io.isInteractive) {
         printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, false);
       } else {
-        printReadiness(io, receipt, bundle, client, opts.env, opts.sandbox, environment, mcp);
+        io.say(io.bold(`Checking ${client.label}`));
+        for (const [label, value] of rows) row(io, label, value);
+        io.say();
       }
       // Manual into an agent I can't see or install into: the handoff steps say to install the plugin there.
       return manual && (name !== 'claude' && name !== 'codex' || !client.version || client.plugin.state === 'unverified');
@@ -2181,13 +2195,33 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
 
 interface Ready { bundle: Bundle; readinessDetails?: readonly string[] }
 
-type PreparedClientMcp = { mcp?: ManagedMcpServer; codexMcpConfig?: readonly string[]; mcpPluginDir?: string };
-
-function usesManagedMcp(client: ClientName, mcpConfig: PreparedClientMcp): boolean {
-  return Boolean(mcpConfig.mcp) && client !== 'antigravity' && client !== 'pi';
+export interface PreparedClientMcp {
+  mcp?: ManagedMcpServer;
+  codexMcpConfig?: readonly string[];
+  mcpPluginDir?: string;
+  cleanupDir?: string;
 }
 
-function prepareClientMcp(
+function createManagedMcpRoot(parentDir: string): string {
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  return mkdtempSync(join(parentDir, 'mcp-'));
+}
+
+function cleanupManagedMcpDir(dir: string | undefined): void {
+  if (!dir) return;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch { /* Best-effort temp cleanup. */ }
+}
+
+export function usesManagedMcp(client: ClientName, mcpConfig: PreparedClientMcp): boolean {
+  if (!mcpConfig.mcp || !supportsClientManagedMcp(client)) return false;
+  if (client === 'omp') return Boolean(mcpConfig.mcpPluginDir);
+  if (client === 'codex') return Boolean(mcpConfig.codexMcpConfig?.length);
+  return true;
+}
+
+export function prepareClientMcp(
   client: ClientName,
   dir: string,
   env: NodeJS.ProcessEnv,
@@ -2196,20 +2230,26 @@ function prepareClientMcp(
   io: Prompter,
   mcpRoot: () => string,
 ): PreparedClientMcp {
-  if (!mcp) return {};
+  if (!mcp || !supportsClientManagedMcp(client)) return {};
   if (client === 'codex') {
     const resolved = codexManagedMcp(dir, env, mcp);
     if (resolved.ok) return { mcp, codexMcpConfig: resolved.config };
     io.say(`${resolved.reason} Continuing with your own Codex MCP configuration.`);
     return {};
   }
-  if (client === 'cursor' || client === 'omp') {
-    return { mcp, mcpPluginDir: writeManagedMcpPluginDir(mcpRoot(), client, mcp, bundlePath) };
+  if (client === 'omp') {
+    const root = mcpRoot();
+    try {
+      return { mcp, mcpPluginDir: writeManagedMcpPluginDir(root, 'omp', mcp, bundlePath), cleanupDir: root };
+    } catch (error) {
+      cleanupManagedMcpDir(root);
+      throw error;
+    }
   }
   return { mcp };
 }
 
-async function launchSession(
+export async function launchSession(
   session: SessionRun,
   opts: JourneyOptions,
   bundle: Bundle,
@@ -2232,21 +2272,28 @@ async function launchSession(
     bundle.path,
     mcp,
     opts.io,
-    () => join(dirname(settingsPath), `mcp-${randomUUID()}`),
+    () => createManagedMcpRoot(dirname(settingsPath)),
   );
-  session.managedMcp = usesManagedMcp(client, mcpConfig);
-  const command = launchCommand({
-    client, skill: session.skills[0]!, repo, context, settingsPath, pluginDir: bundle.path,
-    resume, sessionId, env, ...mcpConfig,
-  });
-  opts.workspace?.release();
-  const childEnv = opts.sandbox || environment === 'production' || mcpConfig.mcp ? environmentEnv(env, environment) : env;
-  const exit = await runInteractive(command, repo, sessionEnv(childEnv, bundledCli(), process.platform));
-  if (!exit.error) {
-    session.sessionId = openCode ? findOpenCodeSession(env, repo, resume, openCode)
-      : antigravity ? findAntigravityConversation(env, resume, antigravity) : sessionId;
+  try {
+    session.managedMcp = usesManagedMcp(client, mcpConfig);
+    const command = launchCommand({
+      client, skill: session.skills[0]!, repo, context, settingsPath, pluginDir: bundle.path,
+      resume, sessionId, env,
+      mcp: mcpConfig.mcp,
+      codexMcpConfig: mcpConfig.codexMcpConfig,
+      mcpPluginDir: mcpConfig.mcpPluginDir,
+    });
+    opts.workspace?.release();
+    const childEnv = opts.sandbox || environment === 'production' || mcpConfig.mcp ? environmentEnv(env, environment) : env;
+    const exit = await runInteractive(command, repo, sessionEnv(childEnv, bundledCli(), process.platform));
+    if (!exit.error) {
+      session.sessionId = openCode ? findOpenCodeSession(env, repo, resume, openCode)
+        : antigravity ? findAntigravityConversation(env, resume, antigravity) : sessionId;
+    }
+    return exit;
+  } finally {
+    cleanupManagedMcpDir(mcpConfig.cleanupDir);
   }
-  return exit;
 }
 
 async function maybeWriteSandboxEnv(
@@ -2375,22 +2422,22 @@ export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bund
   io.say();
   const environment = journeyEnvironment(opts);
   const sessionId = agent.client === 'pi' || agent.client === 'omp' ? randomUUID() : null;
-  let tempMcpRoot: string | undefined;
+  let mcpConfig: PreparedClientMcp | undefined;
   try {
-    const mcpConfig = prepareClientMcp(
+    mcpConfig = prepareClientMcp(
       agent.client,
       dir,
       env,
       bundle.path,
       resolveManagedMcp(dir, env, environment, opts.sandbox),
       io,
-      () => {
-        tempMcpRoot = mkdtempSync(join(tmpdir(), 'straddle-wizard-mcp-'));
-        return tempMcpRoot;
-      },
+      () => mkdtempSync(join(tmpdir(), 'straddle-wizard-mcp-')),
     );
     const command = agentCommand({
-      client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env, ...mcpConfig,
+      client: agent.client, repo: dir, pluginDir: bundle.path, resume: null, sessionId, env,
+      mcp: mcpConfig.mcp,
+      codexMcpConfig: mcpConfig.codexMcpConfig,
+      mcpPluginDir: mcpConfig.mcpPluginDir,
     }, prompt);
     opts.workspace?.release();
     const baseEnv = opts.sandbox || environment === 'production' || mcpConfig.mcp ? environmentEnv(env, environment) : env;
@@ -2398,7 +2445,7 @@ export async function runOneShot(opts: JourneyOptions, agent: OneShotAgent, bund
     const exit = await runInteractive(command, dir, sessionEnv(childEnv, cli, process.platform));
     return exit.error ? { kind: 'failed', error: exit.error } : { kind: 'exited', code: exit.code, signal: exit.signal };
   } finally {
-    if (tempMcpRoot) rmSync(tempMcpRoot, { recursive: true, force: true });
+    cleanupManagedMcpDir(mcpConfig?.cleanupDir);
   }
 }
 
@@ -3282,6 +3329,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let exit!: ClientExit;
   let rollout: Rollout | undefined;
   let addBaseline: { ready: boolean; skipReason: string | null } = { ready: false, skipReason: null };
+  let mcpConfig: PreparedClientMcp | undefined;
   try {
     io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
     if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
@@ -3407,14 +3455,14 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       statusLine: claudeStatusLine(statusCommand),
     }, null, 2));
 
-    const mcpConfig = prepareClientMcp(
+    mcpConfig = prepareClientMcp(
       client,
       repo,
       opts.env,
       ready.bundle.path,
       resolveManagedMcp(repo, opts.env, journeyEnvironment(opts), sandbox),
       io,
-      () => join(dirname(settingsPath), `mcp-${randomUUID()}`),
+      () => createManagedMcpRoot(dirname(settingsPath)),
     );
     const useManagedMcp = usesManagedMcp(client, mcpConfig);
     session = { client, sessionId: null, skills: leg, managedMcp: useManagedMcp, startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] };
@@ -3440,6 +3488,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     exit = await launchSession(session, opts, ready.bundle, settingsPath, context, previous?.sessionId ?? null, undefined, mcpConfig);
     rollout = follower?.stop();
   } finally {
+    cleanupManagedMcpDir(mcpConfig?.cleanupDir);
     page?.close();
   }
 

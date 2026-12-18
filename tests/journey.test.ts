@@ -6364,15 +6364,19 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
     const args = calls[0]!;
     const cli = bundledCli();
     assert.equal(cli.kind, 'bundled');
-    if (spawnSync(cli.path, ['mcp', '--help'], { env }).status !== 0) {
+    const help = spawnSync(cli.path, ['mcp', 'stdio', '--help'], { env, encoding: 'utf8' });
+    if (help.status !== 0 || !/\bmcp stdio\b/i.test(help.stdout)) {
       assert.match(r.stdout, /Upgrade @straddlecom\/wizard.*1\.4\.0/);
+      assert.ok(!args.includes('--strict-mcp-config'));
       assert.ok(!args.includes('--mcp-config'));
     } else {
       assert.match(r.stdout, /API MCP\s+Managed by Wizard \(straddle mcp stdio, Sandbox\)/);
+      assert.ok(args.includes('--strict-mcp-config'));
       assert.ok(args.includes('--mcp-config'));
-      const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'];
-      assert.equal(server.type, 'stdio');
-      assert.deepEqual(server.args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+      const mcpServers = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers;
+      assert.equal(mcpServers['straddle-api'].type, 'stdio');
+      assert.deepEqual(mcpServers['straddle-api'].args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+      assert.deepEqual(mcpServers['straddle-docs'], { type: 'http', url: 'https://mcp.straddle.com/docs' });
     }
     assert.deepEqual(JSON.parse(readFileSync(join(claude.state, 'sandbox.json'), 'utf8')), {
       keyPresent: false,
@@ -7386,9 +7390,11 @@ esac
     });
     assert.equal(managed.code, 1, managed.stdout + managed.stderr);
     const args = launches(mcpClaude).at(-1)!;
+    assert.ok(args.includes('--strict-mcp-config'), managed.stdout);
     assert.ok(args.includes('--mcp-config'), managed.stdout);
-    const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers['straddle-api'];
-    assert.deepEqual(server.args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+    const mcpServers = JSON.parse(args[args.indexOf('--mcp-config') + 1]!).mcpServers;
+    assert.deepEqual(mcpServers['straddle-api'].args, ['mcp', 'stdio', '--config', join(env.HOME, '.config', 'straddle', 'config.toml')]);
+    assert.deepEqual(mcpServers['straddle-docs'], { type: 'http', url: 'https://mcp.straddle.com/docs' });
     const launched = readReceipt(managedRepo);
     assert.equal(launched.sessions[0]?.managedMcp, true);
     const managedDiag = diagnoseSavedStop(launched, { env });

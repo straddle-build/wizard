@@ -977,3 +977,246 @@ test('diagnoseStop and formatStopRecoveryLines strip ANSI escapes, redact secret
   assert.ok(plainLines.some((l) => l.startsWith('Continue: ') && l.includes('resume')));
   assert.ok(plainText.indexOf('Checks to re-run:') < plainText.indexOf('Kept answers:'));
 });
+
+test('diagnoseStop handles structured SandboxConflict for revoked key, host, env, account, shell-cli, and Production key in Sandbox without asking for keys in chat', () => {
+  const receipt = makeReceipt({ state: 'blocked', stateReason: 'readiness stopped' });
+  const items = integrationSteps(0);
+
+  const revoked = diagnoseStop({
+    receipt,
+    items,
+    managedMcp: true,
+    conflict: {
+      kind: 'revoked-key',
+      detail: 'GET /v1/accounts returned HTTP 401 (sk_test_never_leak_999)',
+      retryable: true,
+    },
+    env: { STRADDLE_WIZARD_COMMAND: 'straddle wizard' },
+  });
+  assert.equal(revoked.kind, 'sandbox-auth');
+  assert.equal(revoked.canReconnectSandbox, true);
+  assert.equal(revoked.canRetryStep, true);
+  assert.match(revoked.headline, /revoked|unauthorized/i);
+  assert.match(revoked.action, /straddle auth login/);
+  assert.doesNotMatch(revoked.action, /paste.*key in chat/i);
+  assert.ok(revoked.keptAnswers.some((a) => a.includes('Products: charges')));
+  assert.doesNotMatch(JSON.stringify(revoked), /sk_test_never_leak_999/);
+
+  const host = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'host-conflict',
+      detail: 'STRADDLE_BASE_URL (https://production.straddle.com) does not target Sandbox.',
+      retryable: false,
+    },
+    env: { STRADDLE_WIZARD_COMMAND: 'straddle wizard' },
+  });
+  assert.equal(host.kind, 'config');
+  assert.equal(host.canReconnectSandbox, false);
+  assert.equal(host.canRetryStep, false);
+  assert.match(host.headline, /host conflict/i);
+  assert.match(host.action, /STRADDLE_BASE_URL.*resume` again/);
+
+  const envShell = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'env-conflict',
+      detail: 'STRADDLE_ENVIRONMENT (production) disagrees with sandbox.',
+      retryable: false,
+    },
+  });
+  assert.equal(envShell.kind, 'config');
+  assert.equal(envShell.canReconnectSandbox, false);
+  assert.equal(envShell.canRetryStep, false);
+  assert.match(envShell.headline, /environment conflict/i);
+
+  const envSavedWrongKey = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'env-conflict',
+      detail: 'key authenticates against https://production.straddle.com',
+      retryable: true,
+    },
+  });
+  assert.equal(envSavedWrongKey.kind, 'config');
+  assert.equal(envSavedWrongKey.canReconnectSandbox, true);
+  assert.equal(envSavedWrongKey.canRetryStep, true);
+  assert.match(envSavedWrongKey.action, /straddle auth login/);
+
+  const account = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'account-conflict',
+      detail: 'Selected business model (direct) conflicts with verified Sandbox account access (Embed).',
+      retryable: true,
+    },
+  });
+  assert.equal(account.kind, 'config');
+  assert.equal(account.canReconnectSandbox, true);
+  assert.equal(account.canRetryStep, true);
+  assert.match(account.headline, /account conflict/i);
+  assert.match(account.action, /straddle auth login.*retry Setup/i);
+  assert.ok(account.keptAnswers.some((a) => a.includes('SDK: TypeScript')));
+
+  const prodKeyInSandbox = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'live-key-in-sandbox',
+      detail: 'STRADDLE_API_KEY is a Production (sk_live_) key.',
+      retryable: false,
+    },
+  });
+  assert.equal(prodKeyInSandbox.kind, 'config');
+  assert.equal(prodKeyInSandbox.canReconnectSandbox, false);
+  assert.equal(prodKeyInSandbox.canRetryStep, false);
+  assert.match(prodKeyInSandbox.headline, /Live.*Production.*Sandbox/i);
+  assert.match(prodKeyInSandbox.action, /Unset.*STRADDLE_API_KEY/);
+
+  const shellCli = diagnoseStop({
+    receipt,
+    items,
+    conflict: {
+      kind: 'shell-cli-conflict',
+      detail: 'Both shell STRADDLE_API_KEY and saved CLI login exist.',
+      retryable: false,
+    },
+  });
+  assert.equal(shellCli.kind, 'config');
+  assert.equal(shellCli.canReconnectSandbox, false);
+  assert.equal(shellCli.canRetryStep, false);
+  assert.match(shellCli.action, /Unset STRADDLE_API_KEY/);
+  assert.doesNotMatch(shellCli.action, /STRADDLE_ENVIRONMENT=sandbox/);
+
+  const revokedInPlanOnly = diagnoseStop({
+    receipt,
+    items,
+    sandbox: { kind: 'plan' },
+    conflict: { kind: 'revoked-key', detail: '401', retryable: true },
+  });
+  assert.equal(revokedInPlanOnly.kind, 'step-blocked');
+  assert.equal(revokedInPlanOnly.canReconnectSandbox, false);
+});
+
+test('explicit stops survive partial reports and generic session exits, but not a newer pre-launch blocker', () => {
+  const events: ObservedEvent[] = [{
+    kind: 'marker', at: '2026-12-18T00:00:00Z', key: 'abort',
+    marker: { kind: 'abort', skill: 'straddle-test', reason: 'Sandbox key revoked (HTTP 401)' },
+  }];
+  const testStop = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Claude Code exited with code 1 during Test' }),
+    items: integrationSteps(3), events, testEvidenceText: 'Status: blocked (Test incomplete)',
+  });
+  assert.equal(testStop.kind, 'sandbox-auth');
+  assert.equal(testStop.canReconnectSandbox, true);
+  assert.match(testStop.action, /retry Test/);
+  const preLaunch = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Integrate needs straddle-integration-plan.md' }),
+    items: integrationSteps(2), events,
+  });
+  assert.equal(preLaunch.canReconnectSandbox, false);
+  const setupStop = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Expected Sandbox account scope (acct_1) does not match the active workspace (acct_2).' }),
+    items: integrationSteps(0), setupReportText: 'Status: blocked (Setup incomplete)',
+  });
+  assert.match(setupStop.headline, /account conflict/i);
+  assert.doesNotMatch(setupStop.action, /business model/i);
+});
+
+test('hosted OAuth failures in stop text direct the developer to the agent, not the CLI key', () => {
+  const receipt = makeReceipt({ client: 'cursor', stateReason: 'straddle-api MCP returned HTTP 401 (OAuth unauthorized)' });
+  const recovery = diagnoseStop({ receipt, items: integrationSteps(0), config: straddleConfiguration({}), setupReportText: 'Status: blocked' });
+  assert.equal(recovery.kind, 'mcp-oauth');
+  assert.equal(recovery.canReconnectSandbox, false);
+  assert.match(recovery.action, /straddle-api.*coding agent/);
+  assert.doesNotMatch(formatStopRecoveryLines(recovery, 'plain').join('\n'), /straddle auth|Reconnect Sandbox/);
+  const docs = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'straddle-docs MCP returned HTTP 401 unauthorized' }), items: integrationSteps(0),
+  });
+  assert.equal(docs.canReconnectSandbox, false);
+  assert.equal(docs.signInTarget, undefined);
+});
+
+test('a skipped CLI row does not hide a separate revoked key blocker', () => {
+  const setupReportText = 'Status: blocked\n\n| Check | Result |\n| --- | --- |\n| Authenticated request (CLI) | skipped |\n\n## Blocking\n- Sandbox key revoked';
+  const recovery = diagnoseStop({ receipt: makeReceipt(), items: integrationSteps(0), setupReportText });
+  assert.equal(recovery.kind, 'sandbox-auth');
+  assert.equal(recovery.canReconnectSandbox, true);
+});
+
+test('diagnoseStop classifies revoked key, host, env, account, and Production-key-in-Sandbox stop reasons from receipt and Setup reports', () => {
+  const items = integrationSteps(0);
+
+  const reasonRevoked = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'Sandbox key revoked (HTTP 401)' }),
+    items,
+  });
+  assert.equal(reasonRevoked.kind, 'sandbox-auth');
+  assert.equal(reasonRevoked.canReconnectSandbox, true);
+  assert.equal(reasonRevoked.canRetryStep, true);
+  assert.match(reasonRevoked.action, /straddle auth login/);
+  const cliRejection = diagnoseStop({
+    receipt: makeReceipt({ stateReason: 'Straddle Sandbox rejected the saved API key (revoked or wrong environment).' }),
+    items, setupReportText: 'Status: blocked (Setup incomplete)',
+  });
+  assert.equal(cliRejection.kind, 'sandbox-auth');
+  assert.equal(cliRejection.canReconnectSandbox, true);
+
+  const reasonHost = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'Host conflict: STRADDLE_BASE_URL points to production' }),
+    items,
+  });
+  assert.equal(reasonHost.kind, 'config');
+  assert.equal(reasonHost.canRetryStep, false);
+  assert.match(reasonHost.headline, /host conflict/i);
+
+  const reasonEnv = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'Environment conflict: STRADDLE_ENVIRONMENT=production' }),
+    items,
+  });
+  assert.equal(reasonEnv.kind, 'config');
+  assert.equal(reasonEnv.canRetryStep, false);
+  assert.match(reasonEnv.headline, /environment conflict/i);
+
+  const reasonAccount = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'Account conflict: expected acct_1 but active workspace is plat_2' }),
+    items,
+  });
+  assert.equal(reasonAccount.kind, 'config');
+  assert.equal(reasonAccount.canReconnectSandbox, true);
+  assert.equal(reasonAccount.canRetryStep, true);
+  assert.match(reasonAccount.headline, /account conflict/i);
+
+  const reasonProdKey = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'Production key used in Sandbox run' }),
+    items,
+  });
+  assert.equal(reasonProdKey.kind, 'config');
+  assert.equal(reasonProdKey.canRetryStep, false);
+  assert.match(reasonProdKey.headline, /Production.*Sandbox/i);
+
+  const setupAccountConflict = diagnoseStop({
+    receipt: makeReceipt({ state: 'blocked', stateReason: 'setup blocked' }),
+    items,
+    setupReportText: [
+      '# Straddle Setup report',
+      '',
+      'Status: blocked',
+      'Environment: https://sandbox.straddle.com, explicitly selected (env var)',
+      'Setup result: blocked',
+      '',
+      '| Check | Result | Evidence |',
+      '| --- | --- | --- |',
+      '| Account scope | conflict (expected Direct account, found Embed platform) | straddle agent-context |',
+    ].join('\n'),
+  });
+  assert.equal(setupAccountConflict.kind, 'config');
+  assert.equal(setupAccountConflict.canReconnectSandbox, true);
+  assert.equal(setupAccountConflict.canRetryStep, true);
+  assert.match(setupAccountConflict.headline, /account conflict/i);
+  assert.doesNotMatch(setupAccountConflict.action, /business model/i);
+});
