@@ -14,11 +14,11 @@ import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
-import { savedStatus, start, type JourneyOptions } from './journey.ts';
+import { savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type WizardEnvironment } from './programs.ts';
-import { planApprovalStatus, stepRecord } from './progress.ts';
+import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
@@ -386,6 +386,7 @@ export class Workspace extends Prompter {
     options?: {
       readonly details?: readonly string[];
       readonly canEdit?: boolean;
+      readonly statusLines?: readonly string[];
     },
   ): Promise<LaunchChoice> {
     const body = this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]);
@@ -400,6 +401,7 @@ export class Workspace extends Prompter {
       const action = await this.show(this.page({
         kind: 'menu',
         title: `Start ${label} here?`,
+        statusLines: options?.statusLines,
         privacy: true,
         ...body,
         items: items.map(({ label: itemLabel, hint }) => ({ label: itemLabel, hint })),
@@ -460,25 +462,40 @@ export class Workspace extends Prompter {
     };
     try {
       return await new Promise<Outcome>((resolve) => {
-        const waiting = (title: string) => this.screen.show(this.page({
-          kind: 'busy', title,
-          lines: ['Your draft is still here. Press Esc to go back without saving.']
+        const waiting = (title: string, completed: readonly string[] = []) => this.screen.show(this.page({
+          kind: 'busy',
+          title,
+          statusLines: formatRunStatus({
+            completed,
+            current: title.replace(/…$/, ''),
+            waitingForUser: false,
+            waitingDetail: 'readiness check in progress; press Esc to go back without saving.',
+          }),
+          lines: ['Your draft is still here. Press Esc to go back without saving.'],
         }), (action) => {
           if (action.kind === 'back') cancel();
         });
         waiting('Checking Straddle skills…');
         worker.on('message', (message: CheckMessage) => {
           if (!current) return;
-          if (message.kind === 'checking') { waiting(message.title); return; }
+          if (message.kind === 'checking') { waiting(message.title, message.completed); return; }
           if (message.kind === 'confirm') {
             void Promise.resolve(this.screen.discardInput?.()).then(() => {
               if (!current) return;
               this.screen.show(this.page({
-                kind: 'menu', title: message.title, lines: message.lines.map(clean),
-                items: message.options.map((label) => ({ label }))
+                kind: 'menu',
+                title: message.title,
+                statusLines: formatRunStatus({
+                  completed: message.completed ?? [],
+                  current: message.title.replace(/\?$/, ''),
+                  waitingForUser: true,
+                  waitingDetail: 'choose whether to download and verify the Straddle skills or cancel.',
+                }),
+                lines: message.lines.map(clean),
+                items: message.options.map((label) => ({ label })),
               }), (action) => {
                 if (action.kind !== 'choose' || action.index !== 0) { cancel(); return; }
-                waiting('Downloading and verifying skills…');
+                waiting('Downloading and verifying skills…', message.completed);
                 worker.postMessage(action.index);
               });
             });
@@ -905,6 +922,7 @@ export class Workspace extends Prompter {
     const lines: string[] = [];
     let title = code ? 'Wizard stopped' : 'Run complete';
     let retry = false;
+    let statusLines: string[];
     if (loaded.kind === 'found') {
       const saved = loaded.receipt;
       title = `${saved.program === 'integration' ? 'Integration' : clean(saved.program)} · ${saved.state}`;
@@ -922,6 +940,43 @@ export class Workspace extends Prompter {
       lines.push(savedStatus(saved, env).progress,
         ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
         ...(retry || saved.state === 'completed' ? [] : [`Run ${wizardCommandPrefix({ env })} to continue from the saved files.`]));
+      const items = savedProgressItems(saved);
+      const lastStart = saved.sessions.at(-1)?.skills[0];
+      const currentAction = saved.state === 'completed'
+        ? 'Run complete'
+        : blocked
+          ? 'Setup blocked'
+          : retry
+            ? 'Setup pending'
+            : saved.state === 'aborted'
+              ? 'Run interrupted'
+              : saved.state === 'blocked'
+                ? 'Run blocked'
+                : '';
+      const waitingForUser = saved.state !== 'completed';
+      const waitingDetail = saved.state === 'completed'
+        ? 'run finished; review the report or exit to the terminal.'
+        : blocked
+          ? 'Fix the checks in straddle-setup.md, then reopen this draft.'
+          : retry
+            ? 'Connect to Sandbox before implementation, or reopen this draft.'
+            : saved.state === 'ready'
+              ? `Choose an option below or run ${wizardCommandPrefix({ env })} to continue.`
+              : `Review the status below and run ${wizardCommandPrefix({ env })} when ready.`;
+      statusLines = formatProgramRunStatus({
+        items,
+        start: lastStart,
+        currentAction,
+        waitingForUser,
+        waitingDetail,
+      });
+    } else {
+      statusLines = formatRunStatus({
+        completed: [],
+        current: code ? 'Wizard stopped' : 'Run complete',
+        waitingForUser: false,
+        waitingDetail: code ? 'review the output below or exit to the terminal.' : 'run finished; exit to the terminal when ready.',
+      });
     }
     const items = [{ label: 'Exit to terminal' }];
     const hasReport = lines.length > 0 && report.length > 0;
@@ -930,7 +985,7 @@ export class Workspace extends Prompter {
     if (this.logAvailable) items.push({ label: 'Open session log' });
     if (retry) items.push({ label: 'Reopen saved draft' });
     for (; ;) {
-      const action = await this.show(this.page({ kind: 'result', title, ...this.body(body), items }));
+      const action = await this.show(this.page({ kind: 'result', title, statusLines, ...this.body(body), items }));
       if (action.kind !== 'choose' || action.index === 0) break;
       if (retry && action.index === items.length - 1) return this.repo;
       if (action.index === 1 && hasReport) {

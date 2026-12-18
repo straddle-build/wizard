@@ -40,7 +40,7 @@ import { header, section, tableRows } from './markdown.ts';
 import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
 import { ADD_CONTRACT_FILES, ADD_INTEGRATION_REPORT, ADD_PLAN, ADD_TEST_EVIDENCE, AUDIT_REPORT, CONTRACT_FILES, INTEGRATION_PLAN, MIGRATION_PLAN, PLAN_VISUAL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, SKILL_ARTIFACTS, UPGRADE_REPORT, isProductionAllowedSkill, programFor, programSkills, skillEditGateFor, skillRecordFor, skillReportFor, skillRequiresFor, skillRoute, stepTitles, type ProgramName, type SkillName } from './programs.ts';
-import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, goLiveSkippable, latestTestRun, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
+import { ADD_RECORDED_IDS, RECORDED_IDS, approvalHash, extractRecordedSandboxIds, formatProgramRunStatus, formatRunStatus, goLiveSkippable, latestTestRun, nextStep, planApprovalFromText, planApprovalStatus, progress, runningAppRows, statusLine, type PlanApprovalStatus, type StepProgress } from './progress.ts';
 import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, newReceipt, receiptExcludes, receiptPath, saveReceipt, type Answer, type Choices, type ExistingIntegrationGoal, type LoadedReceipt, type Mode, type Receipt, type RunState, type SdkSource, type SessionRun } from './receipt.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
@@ -2082,6 +2082,7 @@ function programPrompt(run: readonly SkillName[], receipt: Receipt, env: NodeJS.
     ...(run.includes('straddle-audit') ? [READ_ONLY_AUDIT_GUIDANCE] : []),
     ...addGuidance,
     ...(reopened ? [REOPENED] : []),
+    'Straddle Wizard shows routine step progress in the terminal; keep chat focused on decisions, tradeoffs, and results instead of repeating routine status summaries.',
     ...(run.includes('straddle-test') ? [REQUIRED_RUNNING_APP_GUIDANCE, ...(testPlan ? [`The developer chose ${testPlan} as the approved plan for Test. Verify its required checks.`] : [])] : []),
     ...(receipt.program === 'add' && receipt.context.addCapability === 'webhooks' ? [] : [dashboardHandoffGuidance(run.includes('straddle-go-live') ? 'selected' : 'sandbox')]),
     contextForAgent(receipt, env),
@@ -2501,6 +2502,7 @@ async function finalizeAddPhase2(
   }
   const review = await runReview(io, receipt, ready, opts, {
     planFile: ADD_PLAN,
+    completedLabel: 'Test',
     intro: `${spec.label} implementation and Sandbox testing are done.`,
     stopLabel: 'Skip payment review',
     autoStart: true,
@@ -2532,9 +2534,54 @@ function finishUnapprovedAddPlan(io: Prompter, receipt: Receipt, status: PlanApp
 interface RunReviewOptions {
   allowNoPlan?: boolean;
   planFile?: string;
+  completedLabel?: string;
   intro?: string;
   stopLabel?: string;
   autoStart?: boolean;
+}
+
+function printRunStatus(io: Prompter, lines: readonly string[]): void {
+  for (const line of lines) io.say(`  ${line}`);
+}
+
+function postSessionRunStatus(opts: {
+  items: readonly StepProgress[];
+  start: SkillName;
+  state: RunState;
+  stateReason: string;
+  ended: string;
+  willPromptFallback: boolean;
+  nextAutoSkill: SkillName | null;
+  prefix: string;
+}): string[] {
+  const currentAction = opts.state === 'completed'
+    ? 'All steps complete'
+    : opts.nextAutoSkill
+      ? `Moving to ${skillRoute(opts.nextAutoSkill).title}`
+      : opts.willPromptFallback
+        ? `Session ended (${opts.ended})`
+        : opts.state === 'aborted'
+          ? `Session stopped (${opts.stateReason})`
+          : opts.state === 'blocked'
+            ? `Stopped (${opts.stateReason})`
+            : `Paused (${opts.stateReason})`;
+  const waitingForUser = opts.willPromptFallback || (!opts.nextAutoSkill && opts.state !== 'completed');
+  const waitingDetail = opts.willPromptFallback
+    ? 'choose whether to switch to an existing session or stop and resume later'
+    : opts.nextAutoSkill
+      ? 'starting the next step automatically'
+      : opts.state === 'completed'
+        ? 'run complete; review the report below'
+        : opts.state === 'ready'
+          ? `run \`${opts.prefix} resume\` when ready to continue`
+          : `review the details below and run \`${opts.prefix} resume\` when ready`;
+  return formatProgramRunStatus({
+    items: opts.items,
+    start: opts.nextAutoSkill ?? opts.start,
+    currentAction,
+    waitingForUser,
+    waitingDetail,
+  });
 }
 
 type RunReviewResult =
@@ -2574,6 +2621,7 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
   const command = reviewCommand({ client, repo, settingsPath, pluginDir: ready.bundle.path, line: `${REVIEW_LINE}\n${REVIEW_SCOPE_LINE}${scope}`, codexConfig: mcp.config });
   if (!command) return { ok: false, reason: `the payment review runs in Claude Code or Codex, not ${label}` };
   const intro = reviewOpts.intro ?? 'Test is done.';
+  const completedLabel = reviewOpts.completedLabel ?? 'Test';
   const stopLabel = reviewOpts.stopLabel ?? `Stop here (resume later with \`${wizardCommandPrefix(opts)} resume\`)`;
   const hook = claudeHook(eventsFile, repo, '');
   const writeSettings = () => { if (client === 'claude') writeFileSync(settingsPath, JSON.stringify(reviewSettings({ SessionStart: [{ hooks: hook }], SessionEnd: [{ hooks: hook }], Stop: [{ hooks: hook }], PostToolUse: [{ hooks: hook }] }), null, 2)); };
@@ -2592,6 +2640,12 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     io.say('  Come back here when it ends.');
     receipt.sessions.push(session);
     saveReceipt(receipt);
+    printRunStatus(io, formatRunStatus({
+      completed: [completedLabel],
+      current: `Waiting for read-only payment review in ${label}`,
+      waitingForUser: true,
+      waitingDetail: `run the command above in ${label}, then choose when you return`,
+    }));
     const back = await io.choose('Next', [{ label: "I'm back: read the review", value: true }, { label: stopLabel, value: false }], 0);
     io.say();
     if (back === false) return { ok: false, reason: 'you skipped the payment review', stopped: 'skipped' };
@@ -2600,6 +2654,12 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     io.say(`  ${intro} ${label} opens once more, in a fresh read-only session, to review the code this run changed. It can't edit files, reach the network or change your settings; I save the report it prints to ${REVIEW_REPORT}.`);
     io.say("  Press Ctrl-C once to cancel it. Your original session and the run's starting state stay as they are.");
     if (!reviewOpts.autoStart) {
+      printRunStatus(io, formatRunStatus({
+        completed: [completedLabel],
+        current: `Ready to start read-only payment review in ${label}`,
+        waitingForUser: true,
+        waitingDetail: 'choose whether to start the payment review or stop here',
+      }));
       const go = await io.choose('Next', [{ label: 'Start the payment review', value: true }, { label: stopLabel, value: false }], 0);
       io.say();
       if (!go) return { ok: false, reason: 'you stopped before the payment review', stopped: 'stopped' };
@@ -2610,6 +2670,12 @@ async function runReview(io: Prompter, receipt: Receipt, ready: Ready, opts: Jou
     receipt.state = 'running';
     receipt.stateReason = `payment review running in ${label}`;
     saveReceipt(receipt);
+    printRunStatus(io, formatRunStatus({
+      completed: [completedLabel],
+      current: `Running read-only payment review in ${label}`,
+      waitingForUser: false,
+      waitingDetail: `handing control to ${label} (read-only)`,
+    }));
     const follower = client === 'codex' ? followCodex(opts.env, repo, eventsFile, Date.now() - 1000, null) : null;
     active.reviewing = true;
     active.reviewCancelled = false;
@@ -2915,6 +2981,7 @@ async function maybeOfferAuditRemediation(
   } else if (baselineReady) {
     const review = await runReview(io, receipt, ready, opts, {
       allowNoPlan: true,
+      completedLabel: 'Audit remediation',
       intro: 'Audit remediation is done.',
       stopLabel: 'Skip payment review',
       autoStart: true,
@@ -3026,7 +3093,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   // advisory, so a failed or incomplete one only warns; only the developer stopping or cancelling it waits for resume.
   const reviewed = reviewApplies(receipt, skills, ready.bundle);
   if (reviewed && begin === 'straddle-go-live' && !reviewCurrent(receipt, ready.bundle, opts.env)) {
-    const review = await runReview(io, receipt, ready, opts);
+    const review = await runReview(io, receipt, ready, opts, { completedLabel: 'Test' });
     if (!review.ok && review.stopped) {
       io.say(`  ${review.reason[0]!.toUpperCase()}${review.reason.slice(1)}. I didn't start Go Live. Run \`${prefix} resume\` to review again.`);
       finish(receipt, 'blocked', `payment review not run: ${review.reason}`);
@@ -3050,7 +3117,14 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   const render = () => {
     const now = currentProgress(receipt, steps);
     const note = eventNote(now);
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', statusLine(now.items, begin), '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', LEGEND].join('\n');
+    const summary = formatProgramRunStatus({
+      items: now.items,
+      start: begin,
+      currentAction: '',
+      waitingForUser: 'unknown',
+      waitingDetail: 'Check Codex for prompts or approvals',
+    });
+    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', ...summary, '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', LEGEND].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -3092,6 +3166,13 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       launchAction = await opts.workspace.launch(label, stepTitles(leg), !!previous, {
         details: ready.readinessDetails,
         canEdit: (!opts.workspace.section || opts.workspace.section === 'Resume') && !opts.yes && receipt.program === 'integration',
+        statusLines: formatProgramRunStatus({
+          items: atStart,
+          start: begin,
+          currentAction: `Ready to start ${first.title} in ${label}`,
+          waitingForUser: true,
+          waitingDetail: `choose Start to hand control to ${label}`,
+        }),
       });
     } else {
       let lastEdit = { deliveryEdited: false, choicesEdited: false };
@@ -3189,6 +3270,15 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const priorChat = previous?.sessionId && chatsBefore?.get(previous.sessionId);
     if (priorChat) priorCursorBytes = lstatSync(priorChat, { throwIfNoEntry: false })?.size ?? 0;
     const context = programPrompt(leg, receipt, opts.env, previous !== undefined, addBaseline.ready, sandbox, opts.testPlan);
+    if (!opts.workspace) {
+      printRunStatus(io, formatProgramRunStatus({
+        items: atStart,
+        start: begin,
+        currentAction: `Starting ${first.title} in ${label}`,
+        waitingForUser: false,
+        waitingDetail: `handing control to ${label}`,
+      }));
+    }
     exit = await launchSession(session, opts, ready.bundle, settingsPath, context, previous?.sessionId ?? null, resolveManagedMcp(repo, opts.env, journeyEnvironment(opts), sandbox));
     rollout = follower?.stop();
   } finally {
@@ -3289,6 +3379,22 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     else if (said?.kind === 'handoff' && !skillRoute(next).advanceOn.includes(said.status ?? '')) finish(receipt, 'blocked', `${skillRoute(next).title} stopped at ${said.status ?? 'no status'}${at.record && recSpec ? `; ${recSpec.file}: ${at.record.detail}` : ''}`);
     else { finish(receipt, 'ready', `next: ${skillRoute(next).title}`); advanced = true; }
   }
+  const willPromptFallback = Boolean(next && !exit.signal && (exit.error || exit.code !== 0));
+  const nextAutoSkill: SkillName | null = advanceToAddBuild
+    ? 'straddle-integrate'
+    : split && next === 'straddle-go-live' && advanced
+      ? 'straddle-go-live'
+      : null;
+  printRunStatus(io, postSessionRunStatus({
+    items: atEnd.items,
+    start: begin,
+    state: receipt.state,
+    stateReason: receipt.stateReason,
+    ended,
+    willPromptFallback,
+    nextAutoSkill,
+    prefix,
+  }));
   if (next && !exit.signal && (exit.error || exit.code !== 0)) {
     const copy = await io.choose('Continue without launching the agent?', [
       { label: 'Switch to Use existing session (copy handoff)', value: true },
@@ -5291,6 +5397,7 @@ async function applyGuidedUpgrade(
   } else if (baselineReady) {
     const review = await runReview(io, receipt, ready, opts, {
       allowNoPlan: true,
+      completedLabel: 'Guided SDK upgrade',
       intro: 'Guided SDK upgrade is done.',
       stopLabel: 'Skip payment review',
       autoStart: true,
@@ -5459,6 +5566,11 @@ export function savedStatus(receipt: Receipt, env: NodeJS.ProcessEnv = process.e
   const now = savedProgress(receipt, withRunFacts(receipt).context.providers!);
   const note = eventNote(now);
   return { progress: `${statusLine(now.items)}${note ? ` (${note})` : ''}`, skippedSteps: now.items.filter((p) => p.skipped).map((p) => p.skill) };
+}
+
+export function savedProgressItems(receipt: Receipt): StepProgress[] {
+  if (isGuidedUpgrade(receipt)) return [];
+  return savedProgress(receipt, withRunFacts(receipt).context.providers!).items;
 }
 
 // Manual runs have no status handoff when the next session can't start.

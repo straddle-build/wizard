@@ -731,7 +731,14 @@ export class Terminal implements Screen {
 
   private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
     const p = this.page;
-    const body = p.blocks ?? p.lines;
+    const rawBody = p.blocks ?? p.lines;
+    const showStatus = p.keyIndex === undefined && (
+      p.kind === 'busy' || p.kind === 'menu' || p.kind === 'review'
+      || p.kind === 'info' || p.kind === 'handoff' || p.kind === 'result'
+    );
+    const body: readonly BodyLine[] = showStatus && p.statusLines?.length
+      ? [...p.statusLines, ...(rawBody.length ? [''] : []), ...rawBody]
+      : rawBody;
     const title = p.kind === 'busy' && p.spinner ? `${process.env.NO_COLOR ? '…' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[this.tick % 10]} ${p.title}`
       : compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
     const headings = linesFor([title], rect.columns);
