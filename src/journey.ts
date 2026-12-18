@@ -3879,13 +3879,18 @@ async function printReport(
       && readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude).kind === 'read',
     );
     const suppressGoLiveGapText = willRenderGoLive && recovery.step === 'straddle-go-live';
-    const effectiveRecovery: StopRecovery = suppressGoLiveGapText
-      ? {
-        ...recovery,
+    const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
+    const effectiveRecovery: StopRecovery = {
+      ...recovery,
+      ...(suppressGoLiveGapText ? {
+        summary: 'Go Live reported blocking gaps in straddle-go-live-report.md.',
         action: 'Resolve the blocking items in straddle-go-live-report.md below, then re-run Go Live.',
         recheckItems: ['Go Live readiness review (straddle-go-live-report.md)'],
-      }
-      : recovery;
+      } : {}),
+      ...(!asksWrites && recovery.kind !== 'complete' ? {
+        permissionNote: 'Retrying resumes from this step without repeating the interview. It never approves a plan or edits project files.',
+      } : {}),
+    };
     for (const line of formatStopRecoveryLines(effectiveRecovery, 'plain')) io.say(line);
     io.say();
   }
