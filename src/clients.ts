@@ -1061,19 +1061,6 @@ function expectedMcpEntry(client: FileMcpClientName, name: StraddleMcpName): Rec
   return structuredClone(MCP_SERVER_TEMPLATES[client][name]);
 }
 
-function jsonEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
-  }
-  if (isPlainObject(a) && isPlainObject(b)) {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    return aKeys.length === bKeys.length && aKeys.every((key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
-  }
-  return false;
-}
-
 function buildMcpContainerDoc(
   layout: McpConfigLayout,
   root: Record<string, unknown>,
@@ -1132,6 +1119,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
   const previewEntries: Record<string, unknown> = {};
   const actions: string[] = [];
   const foreign: Array<{ name: StraddleMcpName; url: string | null }> = [];
+  const preserved: string[] = [];
 
   for (const name of STRADDLE_MCP_NAMES) {
     const ownership = read.servers[name];
@@ -1139,23 +1127,24 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
       foreign.push({ name, url: ownership.url });
       continue;
     }
-    const expected = expectedMcpEntry(state.name, name);
-    if (ownership.state === 'missing') {
-      nextServers[name] = expected;
-      previewEntries[name] = expected;
-      actions.push(`Add ${name}`);
+    if (ownership.state === 'owned') {
+      preserved.push(name === 'straddle-api' && apiAuthDescription(read.serversMap[name]) !== 'uses OAuth'
+        ? 'Wizard honored the existing Bearer configuration for straddle-api and left it untouched.'
+        : `Left existing ${name} untouched.`);
       continue;
     }
-    if (!jsonEqual(read.serversMap[name], expected)) {
-      nextServers[name] = expected;
-      previewEntries[name] = expected;
-      actions.push(`Update ${name}`);
-    }
+    const expected = expectedMcpEntry(state.name, name);
+    nextServers[name] = expected;
+    previewEntries[name] = expected;
+    actions.push(`Add ${name}`);
   }
 
   if (!actions.length) {
     if (!foreign.length) {
-      return { kind: 'nothing', note: `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. Nothing to change.` };
+      return {
+        kind: 'nothing',
+        note: `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. ${preserved.join(' ')} Nothing to change.`,
+      };
     }
     const manualEntries: Record<string, unknown> = {};
     for (const { name } of foreign) manualEntries[name] = expectedMcpEntry(state.name, name);
@@ -1163,6 +1152,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
       kind: 'manual',
       steps: [
         ...foreign.map(({ name, url }) => foreignFileMcpLine(state.configPath, name, url, 'overwrite')),
+        ...preserved,
         JSON.stringify(buildMcpContainerDoc(read.layout, {}, manualEntries), null, 2),
         `Guide: ${CONNECT_MCP_GUIDE}`,
       ],
@@ -1174,6 +1164,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
   if (Object.hasOwn(previewEntries, 'straddle-api')) {
     notes.push(`straddle-api uses OAuth; ${state.label} prompts you to sign in when it connects.`);
   }
+  notes.push(...preserved);
   notes.push('Other MCP servers and config keys stay as they are.');
   for (const { name, url } of foreign) notes.push(foreignFileMcpLine(state.configPath, name, url, 'overwrite'));
 
@@ -1334,23 +1325,45 @@ export function mcpAddPlan(state: McpClientState, env?: NodeJS.ProcessEnv): McpC
       ],
     };
   }
-  if (state.name === 'claude') {
-    if (state.plugin.state === 'installed') return { kind: 'nothing', note: 'The Straddle plugin already declares straddle-api and straddle-docs in Claude Code. Nothing to add.' };
+  if (state.plugin.state === 'installed') {
+    return { kind: 'nothing', note: `The Straddle plugin already declares straddle-api and straddle-docs in ${state.label}. Nothing to add.` };
+  }
+  if (state.mcpServers.state !== 'known') {
+    const source = state.name === 'claude' ? '~/.claude.json' : '`codex mcp list`';
     return {
-      kind: 'commands',
-      commands: [
-        { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-api', API_MCP_URL], already: /already exists/ },
-        { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-docs', DOCS_MCP_URL], already: /already exists/ },
-      ],
-      note: 'User scope. straddle-api uses OAuth; Claude Code prompts you to sign in when it connects. Other MCP servers stay as they are.',
+      kind: 'manual',
+      steps: [`I could not verify the current entries (${state.mcpServers.reason}). Check ${source} before retrying \`${wizardCmd(`mcp add --client ${state.name}`, { env })}\`.`],
     };
   }
-  if (state.plugin.state === 'installed') return { kind: 'nothing', note: 'The Straddle plugin already declares straddle-api and straddle-docs in Codex. Nothing to add.' };
-  const commands: Command[] = [
-    { bin: 'codex', args: ['mcp', 'add', 'straddle-api', '--url', API_MCP_URL], showSignIn: true },
-    { bin: 'codex', args: ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL], showSignIn: true },
-  ];
-  return { kind: 'commands', commands, note: 'straddle-api uses OAuth; Codex prompts you to sign in when it connects. Other MCP servers stay as they are.' };
+  const client = state.name;
+  const { servers } = state.mcpServers;
+  const missing = STRADDLE_MCP_NAMES.filter((name) => servers[name].state === 'missing');
+  const owned = STRADDLE_MCP_NAMES.filter((name) => servers[name].state === 'owned');
+  const foreign = STRADDLE_MCP_NAMES.filter((name) => servers[name].state === 'foreign');
+  if (!missing.length) {
+    if (foreign.length) {
+      return {
+        kind: 'manual',
+        steps: [
+          ...foreign.map((name) => foreignMcpLine(client, name, servers[name].state === 'foreign' ? servers[name].url : null)),
+          ...(owned.length ? [`Left existing ${owned.join(' and ')} untouched.`] : []),
+        ],
+      };
+    }
+    return { kind: 'nothing', note: `${state.label} already has straddle-api and straddle-docs configured. Left existing entries untouched.` };
+  }
+  const commands: Command[] = missing.map((name) => client === 'claude'
+    ? { bin: 'claude', args: ['mcp', 'add', '--transport', 'http', '-s', 'user', name, STRADDLE_MCP_URLS[name]], already: /already exists/ }
+    : { bin: 'codex', args: ['mcp', 'add', name, '--url', STRADDLE_MCP_URLS[name]], showSignIn: true });
+  const notes: string[] = [];
+  if (client === 'claude') notes.push('User scope.');
+  if (missing.includes('straddle-api')) notes.push(`straddle-api uses OAuth; ${state.label} prompts you to sign in when it connects.`);
+  if (owned.length) notes.push(`Left existing ${owned.join(' and ')} untouched.`);
+  notes.push('Other MCP servers stay as they are.');
+  for (const name of foreign) {
+    notes.push(foreignMcpLine(client, name, servers[name].state === 'foreign' ? servers[name].url : null));
+  }
+  return { kind: 'commands', commands, note: notes.join(' ') };
 }
 
 function mcpRemoveCommand(client: 'claude' | 'codex' | 'antigravity', name: StraddleMcpName): Command {
@@ -1522,11 +1535,13 @@ function openCodeConfig(req: Pick<LaunchRequest, 'pluginDir' | 'env' | 'mcp'>): 
   const mcp = isPlainObject(config.mcp) ? config.mcp : {};
   const apiServer = req.mcp
     ? { type: 'local', command: [req.mcp.command, ...req.mcp.args], enabled: true }
-    : MCP_SERVER_TEMPLATES.opencode['straddle-api'];
+    : Object.hasOwn(mcp, 'straddle-api')
+      ? mcp['straddle-api']
+      : MCP_SERVER_TEMPLATES.opencode['straddle-api'];
   return JSON.stringify({
     ...config,
     skills: { ...skills, paths: [...new Set([...paths, join(req.pluginDir, 'skills')])] },
-    mcp: { ...mcp, 'straddle-api': apiServer, 'straddle-docs': MCP_SERVER_TEMPLATES.opencode['straddle-docs'] },
+    mcp: { 'straddle-docs': MCP_SERVER_TEMPLATES.opencode['straddle-docs'], ...mcp, 'straddle-api': apiServer },
   });
 }
 
@@ -2069,9 +2084,10 @@ export function oneShotHandoff(req: HandoffSetup & { dir: string; prompt: string
 export function manualHandoff(req: Pick<LaunchRequest, 'skill' | 'repo' | 'context'> & HandoffSetup & { preview?: boolean }): Handoff {
   const prefix = wizardCommandPrefix({ env: req.env });
   const label = req.client ? CLIENT_LABEL[req.client] : 'your coding agent';
+  const oauthNote = 'An OAuth-connected agent can complete supported account reads without a local key (never report OAuth as SDK access or re-ask MCP auth when already connected). Offer gitignored Sandbox env file setup only when the next step runs the app.';
   const sessionSafety = req.client && supportsClientManagedMcp(req.client)
-    ? `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. If this session cannot safely use hosted API MCP, use a supported Straddle CLI command or start a new Wizard-managed session with \`${prefix} resume --mode auto\`.`
-    : `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. Use standalone OAuth, a supported Straddle CLI command, or start a new Wizard-managed session in Claude Code, Codex, OpenCode, or OMP (for example, \`${prefix} resume --client claude --mode auto\`).`;
+    ? `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. ${oauthNote} If this session cannot safely use hosted API MCP, use a supported Straddle CLI command or start a new Wizard-managed session with \`${prefix} resume --mode auto\`.`
+    : `Your existing session does not inherit Wizard's environment, PATH, or managed MCP. Check only the access this task needs (don't require CLI, local app env file, and hosted API MCP together for unrelated tasks), and never paste or ask for an API key in chat. ${oauthNote} Use standalone OAuth, a supported Straddle CLI command, or start a new Wizard-managed session in Claude Code, Codex, OpenCode, or OMP (for example, \`${prefix} resume --client claude --mode auto\`).`;
   return {
     prompt: startPrompt(req.client, req.skill, `Selected project: ${req.repo.replace(/[\r\n]/g, ' ')}\n${redact(req.context, { prose: true })}`),
     steps: [

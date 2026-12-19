@@ -1740,7 +1740,7 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-api https:\/\/mcp\.straddle\.com\/mcp\b/);
     assert.doesNotMatch(add.stdout, /Authorization: Bearer/);
     assert.match(add.stdout, /ok\s+claude mcp add --transport http -s user straddle-docs https:\/\/mcp\.straddle\.com\/docs/);
-    assert.match(again.stdout, /already\s+claude mcp add .* straddle-api/);
+    assert.match(again.stdout, /already has straddle-api and straddle-docs configured\. Left existing entries untouched\./);
     assert.match(remove.stdout, /ok\s+claude mcp remove -s user straddle-api/);
     assert.match(withPlugin.stdout, /The Straddle plugin already declares straddle-api and straddle-docs in Claude Code/);
     const state = JSON.parse(readFileSync(join(claude.state, 'state.json'), 'utf8'));

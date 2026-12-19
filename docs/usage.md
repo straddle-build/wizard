@@ -260,7 +260,11 @@ The plugin connects your agent to the following services.
 
 The API MCP endpoint is `https://mcp.straddle.com/mcp`. The Docs MCP endpoint is `https://mcp.straddle.com/docs`.
 
-With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. The CLI reads the key from its own config. Check **API MCP** under **Configuration details** (`d` in interactive `--plain`). If you set a Sandbox key or custom host in your shell, Wizard keeps that choice instead of switching to a saved account.
+An agent connected to `straddle-api` through OAuth can read supported account data without a local key. Wizard offers to set up your project's gitignored Sandbox env file only when the next step runs your app.
+
+`straddle-wizard mcp add` adds only missing servers. It keeps existing `straddle-api` and `straddle-docs` connections, including Bearer headers and custom tool settings.
+
+With a saved CLI login for the selected environment and bundled Straddle CLI 1.4.0 or later, Wizard can start `straddle mcp stdio` for the current agent session. Check **API MCP** under **Configuration details** (`d` in interactive `--plain`). In Sandbox, a shell key or custom host takes precedence over a saved login. In Production, Wizard launches the agent with the Production host and the CLI reads only its saved `production` login, not a shell key. If the CLI check passes but managed MCP is unavailable, Wizard continues with the CLI unless it detects a conflict or denied access (`403`).
 
 Claude Code and Codex receive both servers through the Straddle plugin. Sign in when your client prompts for OAuth. Older plugin bundles, including `0.1.5`, read `STRADDLE_API_KEY` from the client's environment instead. `straddle-wizard status` shows which mode your installed plugin uses when the client exposes it.
 
@@ -603,9 +607,12 @@ The end-of-session report shows step evidence and the verification checklist. Wh
 
 When a step stops, Wizard tells you what to fix and which checks to run again. Choose **View full report** to see the evidence.
 
-- **Straddle CLI or managed MCP:** If a required Sandbox login expires, choose **Reconnect Sandbox and retry**. This also applies when Wizard manages `straddle mcp stdio`. For a permissions error, check the account and its permissions first.
+- **Missing capability (no permitted route):** If a step blocks because neither CLI nor MCP can perform a required action, Wizard names the missing capability, explains how to restore it, and offers retrying that step without prompting you to sign in to an unused service.
+- **Denied access (`403` or declined approval):** Wizard stops without routing around a denial or relaxing an approval. Check account permissions and selection, or approve the required step when ready, then retry.
+- **Mismatched account:** Switch to the matching account (or update your business model), then retry.
+- **Unsafe environment or shell configuration:** If a shell setting, wrong environment, conflicting host, or Production key in Sandbox blocks launch, fix it and run `straddle-wizard resume` from that shell. The running Wizard can't read changes to its parent shell.
+- **Straddle CLI or managed MCP:** If a required Sandbox login expires, choose **Reconnect Sandbox and retry**. This also applies when Wizard manages `straddle mcp stdio`.
 - **Remote MCP:** If `straddle-api` OAuth expires, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional or declined connections.
-- **Shell configuration:** If a shell setting blocks launch, fix it and run `straddle-wizard resume` from that shell. The running Wizard can't read changes to its parent shell.
 
 **Retry** runs the stopped step without repeating project review, earlier questions, or agent selection. If a new Sandbox key conflicts with your business model, Wizard asks you to update only **Business model**. It keeps the other answers. If the change conflicts with an approved plan, Wizard returns to Plan for revision.
 
@@ -770,7 +777,7 @@ Use `straddle-wizard log` to open `.straddle-wizard/session-log.html`. The heade
 
 ### Connect to hosted MCP with OAuth
 
-`straddle-wizard mcp add` configures `straddle-api` for OAuth sign-in without `STRADDLE_API_KEY` headers or bearer-token flags in Claude Code, Codex, VS Code, GitHub Copilot CLI, and OpenCode, and prints OAuth-only JSON instructions for Cursor. Your client prompts you to sign in when `straddle-api` connects.
+`straddle-wizard mcp add` configures `straddle-api` for OAuth sign-in without `STRADDLE_API_KEY` headers or bearer-token flags in Claude Code, Codex, VS Code, GitHub Copilot CLI, and OpenCode, and prints OAuth-only JSON instructions for Cursor. When Wizard adds a new OAuth `straddle-api` entry, your client prompts you to sign in when it connects.
 
 `straddle-wizard install --client codex` relies on the Straddle plugin to declare both MCP servers instead of adding a separate client-level `straddle-api` entry. When the plugin is already installed in Codex, `straddle-wizard mcp add --client codex` makes no changes; standalone Codex registration displays the client's sign-in output.
 

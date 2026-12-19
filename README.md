@@ -68,6 +68,8 @@ The agent saves `straddle-integration-plan.md` and the step reports in your proj
 
 You can plan without a key. Before implementation or testing, run `straddle auth login`, use a saved Straddle CLI login, or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
 
+An agent connected to `straddle-api` through OAuth can read supported account data without a local key. Wizard offers to set up your project's gitignored Sandbox env file only when the next step runs your app.
+
 In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
 ```sh
@@ -118,7 +120,7 @@ Follow-up commands match how you launched Wizard. For example, a global install 
 
 In Auto, Wizard reopens the previous session when its session ID is available. In Manual, it prints the next message to paste. The plan and report files determine where work resumes. Editing an approved plan requires approval again and makes reports for the earlier plan out of date.
 
-If a step stops, Wizard explains what to fix. If your Sandbox login expires in the Straddle CLI or in managed `straddle mcp stdio`, choose **Reconnect Sandbox and retry**. For remote `straddle-api` OAuth, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional connections. **View full report** shows the details. Retrying keeps your saved answers and grants no permission to edit files or write to Sandbox.
+If a step stops, Wizard explains what to fix. If your Sandbox login expires in the Straddle CLI or in managed `straddle mcp stdio`, choose **Reconnect Sandbox and retry**. For remote `straddle-api` OAuth, sign back in to `straddle-api` in your coding agent, then choose **Retry**. Wizard doesn't ask you to sign in for optional connections, continues with a verified CLI when optional managed MCP is unavailable, and preserves explicit Bearer auth in standalone MCP configs. **View full report** shows the details. Retrying keeps your saved answers and grants no permission to edit files or write to Sandbox.
 
 Piped and non-interactive end-of-session reports start with `Action to unblock` and `Checks to re-run` when a step stops. If a shell configuration error prevents launch, Wizard prints the error directly. Fix the shell settings, then run `straddle-wizard resume`.
 

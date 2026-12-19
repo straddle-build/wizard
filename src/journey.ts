@@ -85,6 +85,7 @@ export interface JourneyOptions {
   retry?: boolean;
   keyReplaced?: boolean;
   upfrontChoiceMade?: boolean;
+  upfrontMcpDetail?: string;
   upfrontReadiness?: ReadinessSnapshot;
   // Ask to open the session log when a session ends: a terminal on both ends, and not --json.
   offerLog: boolean;
@@ -1383,6 +1384,7 @@ interface ResolvedManagedMcp {
   readonly checked: true;
   readonly server?: ManagedMcpServer;
   readonly unsupportedReason?: string;
+  readonly detail?: string;
 }
 
 function readinessDetailRows(
@@ -1407,10 +1409,14 @@ function readinessDetailRows(
   const cli = bundledCli();
   rows.push(['Straddle CLI', cliSummary(cli)]);
   let mcp: ManagedMcpServer | undefined;
+  let mcpDetail: string | undefined;
   if (receipt.mode !== 'manual' && supportsClientManagedMcp(client.name) && cli.kind === 'bundled') {
     const resolved = resolvedMcp?.checked ? resolvedMcp : offlineManagedMcpServer(receipt.repo, env, environment, sandbox, cli);
     if (resolved.unsupportedReason) rows.push(['Managed MCP', `Unavailable. ${resolved.unsupportedReason}`]);
-    else mcp = resolved.server;
+    else if ('detail' in resolved && resolved.detail) {
+      mcpDetail = resolved.detail;
+      rows.push(['Managed MCP', `Unavailable (${sanitize(resolved.detail)}). Continuing with verified CLI.`]);
+    } else mcp = resolved.server;
   }
   const pluginState: string = client.plugin.state;
   const installed = pluginState === 'installed'
@@ -1428,16 +1434,16 @@ function readinessDetailRows(
   } else if (receipt.pluginLoad === 'session' && client.name === 'claude') {
     rows.push(
       ['Straddle plugin', `loaded into the Wizard's session from that bundle with --plugin-dir (your Claude Code install: ${installed})`],
-      ['API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin; ${pluginApiAuth(bundle.path, 'claude')}`],
+      ['API MCP', mcpDetail ? 'Unavailable (optional; continuing with verified CLI)' : useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : `declared by that plugin; ${pluginApiAuth(bundle.path, 'claude')}`],
       ['Session settings', "yours: I start Claude Code with your own settings, including your permission mode and any `env` values, and don't change them. My session settings add the checklist status line, which replaces yours for this session, progress hooks and the pre-plan edit hook."],
     );
   } else if (receipt.pluginLoad === 'session') {
     rows.push(['Straddle skills', client.name === 'opencode' ? 'Loaded with MCP servers through OPENCODE_CONFIG_CONTENT for this session only' : 'Loaded with --skill for this session only']);
-    if (useManagedMcpRow) rows.push(['API MCP', managedMcpReadiness(client.name, mcp)]);
+    if (useManagedMcpRow || mcpDetail) rows.push(['API MCP', mcpDetail ? 'Unavailable (optional; continuing with verified CLI)' : managedMcpReadiness(client.name, mcp)]);
   } else {
     rows.push(
       ['Straddle plugin', installed],
-      ['API MCP', useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : client.apiMcp],
+      ['API MCP', mcpDetail ? 'Unavailable (optional; continuing with verified CLI)' : useManagedMcpRow ? managedMcpReadiness(client.name, mcp) : client.apiMcp],
     );
     if (client.name === 'codex' && receipt.mode !== 'manual') {
       rows.push(['Session settings', "yours: I start Codex with your own sandbox, approval policy and configuration and don't change them."]);
@@ -1495,6 +1501,9 @@ function printReadinessSummary(
         : config.key === 'present'
           ? config.liveKey ? 'Shell key looks like sk_live_ (use a Sandbox key)' : 'Sandbox key set in shell'
           : 'No Sandbox key in shell';
+  if (environment === 'production' && receipt.mode !== 'manual' && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) {
+    io.say('Production sessions use the saved Production CLI login, not the shell key or base URL.');
+  }
   if (workspace) {
     io.say(`Agent: ${modeText}`);
     io.say(`Environment: ${envText} · ${keyText}`);
@@ -1511,6 +1520,7 @@ function selectPlanOnly(opts: JourneyOptions, receipt: Receipt | null, session: 
   opts.env = sandboxEnv(opts.env);
   opts.upfrontChoiceMade = true;
   delete opts.upfrontReadiness;
+  delete opts.upfrontMcpDetail;
   if (!receipt) return;
   delete receipt.context.envWriteDecision;
   receipt.context.readiness = reconcileReadiness(undefined, {
@@ -1632,7 +1642,13 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
   }
   if (result.ok) opts.keyReplaced = false;
   if (result.cancelled) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
-  if (result.ok && result.bundle) return result.bundle;
+  if (result.ok && result.bundle) {
+    if (result.mcpDetail) {
+      opts.upfrontMcpDetail = result.mcpDetail;
+      opts.io.say(`  Managed API MCP unavailable (${sanitize(result.mcpDetail)}). Continuing with verified CLI.`);
+    }
+    return result.bundle;
+  }
   if (result.conflict) {
     const reason = result.failureReason ?? result.conflict.detail;
     opts.io.say(`Sandbox verification stopped: ${reason}`);
@@ -2195,7 +2211,7 @@ const RETRIED = 'This step is being retried after an earlier stop. Retrying is n
 
 const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
 
-const EXISTING_SESSION_GUIDANCE = 'Use existing session: never assume inherited Wizard environment variables, PATH, or managed MCP. Check only the access this task needs; do not require CLI, local app env file, and hosted API MCP together for unrelated tasks. Never ask for an API key in chat. Stop on conflicting hosts, environments, accounts, a Production key in Sandbox, or a revoked key (401), keep the draft or plan, and retry only the affected step after correction.';
+const EXISTING_SESSION_GUIDANCE = 'Use existing session: never assume inherited Wizard environment variables, PATH, or managed MCP. Check only the access this task needs; do not require CLI, local app env file, and hosted API MCP together for unrelated tasks. An OAuth-connected agent can complete supported account reads without a local key; never report OAuth as SDK access or re-ask MCP auth when already connected. Offer gitignored Sandbox env file setup only when the next step runs the app. Never ask for an API key in chat. Stop on conflicting hosts, environments, accounts, a Production key in Sandbox, denied access (403 or declined approval), or a revoked key (401), keep the draft or plan, and retry only the affected step after correction.';
 
 function sessionReadiness(
   receipt: Receipt,
@@ -2208,7 +2224,8 @@ function sessionReadiness(
 ): ReadinessSnapshot {
   const environment = opts.environment ?? 'sandbox';
   const session: ReadinessSession = receipt.mode === 'manual' || !receipt.client ? 'existing-session' : 'wizard-managed';
-  const { credentials, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(receipt.repo, env, environment, opts.sandbox);
+  const sourceEnv = session === 'wizard-managed' && environment === 'production' ? environmentEnv(env, environment) : env;
+  const { credentials, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(receipt.repo, sourceEnv, environment, opts.sandbox);
   const previous = receipt.context.readiness;
   return reconcileReadiness(previous, {
     session,
@@ -3603,6 +3620,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         sandbox: opts.workspace.sandbox,
         keyReplaced: setup.keyReplaced,
         upfrontChoiceMade: setup.skipSandboxChecks,
+        upfrontMcpDetail: setup.mcpDetail,
       };
       return restartAfterEdit(receipt, updatedOpts, setup.bundle, atStart, setup);
     }
@@ -4479,9 +4497,14 @@ async function ensureUpfrontReadiness(
       envWriteDecision: receipt.context.envWriteDecision,
       keyReplaced: opts.keyReplaced,
     });
-    const resolvedMcp: ResolvedManagedMcp | undefined = (plan.managedMcp !== undefined || plan.managedMcpUnsupportedReason !== undefined)
-      ? { checked: true, server: plan.managedMcp, unsupportedReason: plan.managedMcpUnsupportedReason }
-      : undefined;
+    const mcpDetail = !plan.reconciled.invalidated && plan.reconciled.snapshot.apiMcp === 'unavailable'
+      ? opts.upfrontMcpDetail : undefined;
+    const resolvedMcp: ResolvedManagedMcp | undefined =
+      mcpDetail
+        ? { checked: true, detail: mcpDetail }
+        : (plan.managedMcp !== undefined || plan.managedMcpUnsupportedReason !== undefined)
+          ? { checked: true, server: plan.managedMcp, unsupportedReason: plan.managedMcpUnsupportedReason }
+          : undefined;
     if (plan.reconciled.invalidateEnvWriteDecision) delete receipt.context.envWriteDecision;
     const planOnly = () => {
       selectPlanOnly(opts, receipt, plan.session);
@@ -4504,7 +4527,7 @@ async function ensureUpfrontReadiness(
       if (await planAfterConflict(opts, plan.planOnlyAvailable)) return planOnly();
       return finish(receipt, 'blocked', reason);
     }
-    if (plan.actions.length === 0 || opts.upfrontChoiceMade || (!opts.yes && (!io.isInteractive || opts.noInput || isCiEnv(opts.env)))) {
+    if (plan.actions.length === 0 || opts.upfrontChoiceMade || mcpDetail || (!opts.yes && (!io.isInteractive || opts.noInput || isCiEnv(opts.env)))) {
       receipt.context.readiness = plan.reconciled.snapshot;
       return { opts, resolvedMcp };
     }
@@ -4543,7 +4566,14 @@ async function ensureUpfrontReadiness(
     receipt.context.readiness = result.snapshot;
     if (result.invalidateEnvWriteDecision) delete receipt.context.envWriteDecision;
     saveReceipt(receipt);
-    if (result.ok) return { opts, resolvedMcp };
+    if (result.ok) {
+      if (result.mcpDetail) {
+        io.say(`  Managed API MCP unavailable (${sanitize(result.mcpDetail)}). Continuing with verified CLI.`);
+        io.say();
+        return { opts, resolvedMcp: { checked: true, detail: result.mcpDetail } };
+      }
+      return { opts, resolvedMcp };
+    }
     if (result.conflict) {
       const reason = result.failureReason ?? result.conflict.detail;
       io.say(`Sandbox verification stopped: ${reason}`);
@@ -4945,7 +4975,8 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, act
     reviseTarget = activePlanRevision(receipt, afterConfigureDelivery.delivery, now.items, deliveryChanged, afterConfigureDelivery.planLog, Boolean(setup.choicesEdited));
     opts = {
       ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env,
-      sandbox: opts.workspace!.sandbox, keyReplaced: setup.keyReplaced, upfrontChoiceMade: setup.skipSandboxChecks
+      sandbox: opts.workspace!.sandbox, keyReplaced: setup.keyReplaced,
+      upfrontChoiceMade: setup.skipSandboxChecks, upfrontMcpDetail: setup.mcpDetail,
     };
     if (reviseTarget && journeyEnvironment(opts) === 'production') {
       const revisedGate = await gateRevision(opts, receipt, now.items, reviseTarget.skill);
@@ -5666,7 +5697,8 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     receipt.mode = setup.mode;
     opts = {
       ...opts, client: receipt.client ?? undefined, mode: setup.mode, resolvedBundle: setup.bundle, env: setup.env,
-      sandbox: opts.workspace.sandbox, keyReplaced: setup.keyReplaced, upfrontChoiceMade: setup.skipSandboxChecks
+      sandbox: opts.workspace.sandbox, keyReplaced: setup.keyReplaced,
+      upfrontChoiceMade: setup.skipSandboxChecks, upfrontMcpDetail: setup.mcpDetail,
     };
   } else {
     if (!fresh && pending.length > 1) {

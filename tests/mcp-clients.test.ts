@@ -531,3 +531,68 @@ test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only
     assert.equal(r.stdout.includes('`straddle wizard remove --client antigravity`'), !removes, r.stdout);
   }
 });
+
+test('wizard mcp add keeps custom Copilot tool restrictions on existing OAuth and public Docs connections', async () => {
+  const home = tempDir('mcp-custom-copilot');
+  const path = join(home, 'copilot-home', 'mcp-config.json');
+  const api = { type: 'http', url: API_MCP_URL, tools: ['search'] };
+  const docs = { type: 'http', url: DOCS_MCP_URL, tools: ['get_page'] };
+  const options = { cwd: nextRepo(), env: isolatedEnv(home) };
+  const add = () => runWizard(['mcp', 'add', '--client', 'copilot', '--yes'], options);
+  writeJson(path, { mcpServers: { 'straddle-api': api } });
+  const first = await add();
+  assert.equal(first.code, 0, first.stderr);
+  const servers = asRecord(parseJsonObject(readFileSync(path, 'utf8')).mcpServers);
+  assert.deepEqual(servers['straddle-api'], api);
+  assert.equal(asRecord(servers['straddle-docs']).url, DOCS_MCP_URL);
+  assert.match(first.stdout, /Left existing straddle-api untouched/);
+  assert.doesNotMatch(first.stdout, /sign in|Bearer/);
+  writeJson(path, { mcpServers: { 'straddle-api': api, 'straddle-docs': docs } });
+  const before = readFileSync(path, 'utf8');
+  const again = await add();
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, /Nothing to change/);
+  assert.equal(readFileSync(path, 'utf8'), before);
+});
+
+test('wizard mcp add preserves explicit Bearer/header auth on straddle-api across vscode, copilot, and opencode while adding public straddle-docs', async () => {
+  const repo = nextRepo();
+  const authVariants = [
+    { name: 'headers.Authorization', patch: { headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' } } },
+    { name: 'http_headers.Authorization', patch: { http_headers: { Authorization: 'Bearer ${STRADDLE_API_KEY}' } } },
+    { name: 'env_http_headers.Authorization', patch: { env_http_headers: { Authorization: 'STRADDLE_API_KEY' } } },
+    { name: 'bearer_token_env_var', patch: { bearer_token_env_var: 'STRADDLE_API_KEY' } },
+    { name: 'http_headers_helper', patch: { http_headers_helper: '/usr/local/bin/straddle-headers' } },
+  ];
+
+  for (const spec of CLIENTS) {
+    for (const variant of authVariants) {
+      const home = tempDir(`mcp-bearer-${spec.name}-${variant.name}`);
+      const configPath = spec.configPath(home);
+      const env = isolatedEnv(home);
+      const existingApi = {
+        type: spec.name === 'opencode' ? 'remote' : 'http',
+        url: API_MCP_URL,
+        ...variant.patch,
+        ...(spec.name === 'copilot' ? { tools: ['*'] } : {}),
+      };
+      writeJson(configPath, spec.makeDoc({ 'straddle-api': existingApi }));
+
+      const add = await runWizard(['mcp', 'add', '--client', spec.name, '--yes'], { cwd: repo, env });
+      assert.equal(add.code, 0, `${spec.name} ${variant.name}: ${add.stdout}${add.stderr}`);
+      assert.match(add.stdout, /Add straddle-docs/);
+      assert.doesNotMatch(add.stdout, /Update straddle-api|straddle-api uses OAuth/);
+      assert.match(add.stdout, /honored the existing Bearer configuration/i);
+
+      const updated = spec.readServers(parseJsonObject(readFileSync(configPath, 'utf8')));
+      assert.deepEqual(updated['straddle-api'], existingApi, `${spec.name} ${variant.name}`);
+      assert.equal(asRecord(updated['straddle-docs']).url, DOCS_MCP_URL);
+
+      const rerun = await runWizard(['mcp', 'add', '--client', spec.name, '--yes'], { cwd: repo, env });
+      assert.equal(rerun.code, 0, rerun.stdout + rerun.stderr);
+      assert.match(rerun.stdout, /Nothing to change\./);
+      assert.match(rerun.stdout, /honored the existing Bearer configuration/i);
+      assert.deepEqual(spec.readServers(parseJsonObject(readFileSync(configPath, 'utf8')))['straddle-api'], existingApi);
+    }
+  }
+});
