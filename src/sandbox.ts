@@ -33,6 +33,7 @@ export type SandboxConflictKind =
   | 'malformed-key'
   | 'shell-cli-conflict'
   | 'account-conflict'
+  | 'access-denied'
   | 'revoked-key';
 
 export interface SandboxConflict {
@@ -540,14 +541,20 @@ function isNetworkFailureText(raw: string): boolean {
   return /\b(?:unreachable|econnrefused|enotfound|etimedout|econnreset|enetunreach|ehostunreach|timed out|timeout|dial tcp|no such host|tls|socket hang up|network|offline|502|503|504)\b/i.test(raw);
 }
 
-function classifyAuthFailureText(raw: string): SandboxConflict | undefined {
+export function classifyAuthFailureText(raw: string): SandboxConflict | undefined {
   const detail = cleanRedactedText(raw);
   if (!detail) return undefined;
-  if (/\b(?:401|unauthorized|revoked|invalid (?:api )?key|invalid token|invalid credentials?|rejected the saved api key|expired)\b/i.test(detail)) {
+  const httpStatus = /\bHTTP\s+(\d{3})\b/i.exec(detail)?.[1];
+  if (httpStatus === '401') return { kind: 'revoked-key', detail, retryable: true };
+  if (httpStatus === '403') return { kind: 'access-denied', detail, retryable: false };
+  if (!httpStatus && /\b(?:401|unauthorized|revoked|invalid (?:api )?key|invalid token|invalid credentials?|rejected the saved api key|expired)\b/i.test(detail)) {
     return { kind: 'revoked-key', detail, retryable: true };
   }
   if (/\b(?:wrong[_ ]environment|belongs to (?:sandbox|production)|authenticates against)\b/i.test(detail)) {
     return { kind: 'env-conflict', detail, retryable: true };
+  }
+  if (!httpStatus && !isNetworkFailureText(detail) && /\b(?:403|forbidden|insufficient permissions?|permission denied|access denied)\b/i.test(detail)) {
+    return { kind: 'access-denied', detail, retryable: false };
   }
   return undefined;
 }
@@ -776,7 +783,10 @@ function verifiedMcpRead(
   const body = parseJson(text(field(content[0], 'text')) ?? '');
   if (field(body, 'environment') !== environment) return 'invalid';
   if (operationId) {
-    if (field(body, 'operationId') !== operationId || field(body, 'status') !== 200) return 'invalid';
+    if (field(body, 'operationId') !== operationId) return 'invalid';
+    const status = field(body, 'status');
+    if (status === 403) return 'denied';
+    if (status !== 200) return 'invalid';
     if (operationId === 'getAccount' && field(field(field(body, 'data'), 'data'), 'id') !== expectedAccountId) return 'mismatch';
     return 'verified';
   }
@@ -1002,7 +1012,8 @@ export async function verifyManagedMcpRead(
 
       const { expectedAccountId } = opts;
       let read = verifiedMcpRead(field(callResp, 'result'), environment, expectedAccountId);
-      if (read === 'lookup' || (read === 'denied' && !expectedAccountId) || isUnknownTool(callResp)) {
+      const ranApiRead = read === 'lookup' || (read === 'denied' && !expectedAccountId) || isUnknownTool(callResp);
+      if (ranApiRead) {
         const operationId = expectedAccountId ? 'getAccount' : read === 'denied' ? 'listCustomers' : 'listAccounts';
         callResp = await runTool(3, 'straddle_api_read', {
           operationId,
@@ -1026,10 +1037,20 @@ export async function verifyManagedMcpRead(
         readConflict = classifyAuthFailureText(msg);
         authenticated = 'failed';
         detail = readConflict?.detail ?? msg;
-      } else if (read === 'mismatch' || read === 'denied') {
+      } else if (read === 'mismatch') {
         authenticated = 'failed';
         detail = 'Managed MCP could not verify the selected acting account. Check `straddle use-account` and your saved login.';
         readConflict = { kind: 'account-conflict', detail, retryable: true };
+      } else if (read === 'denied') {
+        authenticated = 'failed';
+        detail = ranApiRead
+          ? 'Managed MCP request was denied (HTTP 403). Check account permissions and selection; Wizard will not route around denied access.'
+          : 'Managed MCP could not verify the selected acting account (HTTP 403). Check `straddle use-account` and your saved login.';
+        readConflict = {
+          kind: ranApiRead ? 'access-denied' : 'account-conflict',
+          detail,
+          retryable: !ranApiRead,
+        };
       } else if (read !== 'verified') {
         authenticated = 'failed';
         detail = 'Managed MCP did not confirm an authenticated read for the selected environment.';

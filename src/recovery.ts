@@ -715,6 +715,20 @@ function diagnoseSandboxConflict(
         canRetryStep: !production,
         recheckItems: [`${target} account scope check`, ...stepChecks],
       };
+    case 'access-denied':
+      return {
+        kind: production ? 'config' : 'sandbox-auth',
+        headline: `${target} access denied (HTTP 403)`,
+        summary: `The ${target} request was denied (${detail}).`,
+        action: `Check ${target} account permissions and account selection in Straddle Dashboard, then retry ${stepTitle} without starting over.`,
+        ...(!production ? {
+          signInTarget: `Straddle ${target} (account with required permissions)`,
+          signInReason: `The ${target} request was denied (HTTP 403). Confirm permissions and account selection without routing around the denial.`,
+        } : {}),
+        canReconnectSandbox: !production,
+        canRetryStep: true,
+        recheckItems: [`${target} account permissions and selection`, ...stepChecks],
+      };
     default: {
       const exhaustive: never = conflict.kind;
       return exhaustive;

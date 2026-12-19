@@ -559,15 +559,39 @@ test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/co
       detail: 'MCP read failed',
     }),
   });
-  assert.equal(mcpFailed.ok, false);
+  assert.equal(mcpFailed.ok, true);
+  assert.equal(mcpFailed.mcpDetail, 'MCP read failed');
   assert.equal(mcpFailed.snapshot.cliReachability, 'passed');
   assert.equal(mcpFailed.snapshot.cliAuth, 'passed');
   assert.equal(mcpFailed.snapshot.apiMcp, 'unavailable');
+  assert.ok(mcpFailed.completed.some((line) => /unavailable.*continuing with verified CLI/i.test(line)));
   const retry = upfrontSetupPlan({
     repo, env: {}, skills: ['straddle-setup'], client: 'claude', mode: 'auto', cli, resolvedBundle: bundle,
     cliStoreResult: fakeCliStore({ configPath: plan.cliConfigPath }), previousReadiness: mcpFailed.snapshot, managedMcpServer: mcp,
   });
   assert.deepEqual(retry.actions.map(action => action.id), ['check-managed-mcp']);
+
+  for (const deniedCase of [
+    { name: 'explicit access-denied conflict', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, conflict: { kind: 'access-denied' as const, detail: 'HTTP 403 Forbidden', retryable: false }, detail: 'HTTP 403 Forbidden' }, kind: 'access-denied' },
+    { name: '403 detail without conflict field', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, detail: 'permission denied for account read' }, kind: 'access-denied' },
+    { name: '401 revoked key from MCP', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, conflict: { kind: 'revoked-key' as const, detail: 'HTTP 401 unauthorized', retryable: true }, detail: 'HTTP 401 unauthorized' }, kind: 'revoked-key' },
+    { name: 'wrong environment from MCP', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, conflict: { kind: 'env-conflict' as const, detail: 'wrong_environment', retryable: true }, detail: 'wrong_environment' }, kind: 'env-conflict' },
+    { name: 'account mismatch from MCP', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, conflict: { kind: 'account-conflict' as const, detail: 'account mismatch', retryable: true }, detail: 'account mismatch' }, kind: 'account-conflict' },
+  ]) {
+    const blockedMcp = await runUpfrontSetupChecks(plan, {
+      repo,
+      env: {},
+      verifyCli: async () => ({ reachability: 'passed', authenticated: 'passed', access: 'Embed', workspace: SAAS_WORKSPACE }),
+      verifyMcp: async () => deniedCase.res,
+    });
+    assert.equal(blockedMcp.ok, false, deniedCase.name);
+    assert.equal(blockedMcp.conflict?.kind, deniedCase.kind, deniedCase.name);
+    assert.equal(blockedMcp.snapshot.cliReachability, 'not-run', deniedCase.name);
+    assert.equal(blockedMcp.snapshot.cliAuth, 'not-run', deniedCase.name);
+    assert.equal(blockedMcp.snapshot.apiMcp, 'unavailable', deniedCase.name);
+    assert.equal(blockedMcp.snapshot.appEnv, 'not-needed', deniedCase.name);
+    assert.equal(blockedMcp.invalidateEnvWriteDecision, true, deniedCase.name);
+  }
 
   const conflictPlan = upfrontSetupPlan({
     repo,

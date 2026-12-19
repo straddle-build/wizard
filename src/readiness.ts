@@ -10,6 +10,7 @@ import type { Choices, Mode } from './receipt.ts';
 import {
   UPGRADE_CLI_HINT,
   accountScope,
+  classifyAuthFailureText,
   cliStore,
   detectSandboxConflicts,
   environmentEnv,
@@ -225,6 +226,7 @@ export interface UpfrontSetupCheckResult {
   readonly bundle?: Bundle;
   readonly cliResult?: CliAuthReadResult;
   readonly mcpResult?: ManagedMcpVerifyResult;
+  readonly mcpDetail?: string;
   readonly conflict?: SandboxConflict;
   readonly failureReason?: string;
   readonly snapshot: ReadinessSnapshot;
@@ -483,7 +485,7 @@ export function offlineManagedMcpServer(
   capabilities?: CliCapabilities,
 ): { server?: ManagedMcpServer; unsupportedReason?: string } {
   if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return {};
-  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return {};
+  if (!sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return {};
   if (cli.kind !== 'bundled') return { unsupportedReason: cli.reason };
   const supported = capabilities?.mcpStdio ?? cliSupportsManagedMcp(cli, env);
   if (!supported) return { unsupportedReason: UPGRADE_CLI_HINT };
@@ -877,7 +879,8 @@ export async function runUpfrontSetupChecks(
     if (opts.signal?.aborted) {
       return { ok: false, cancelled: true, ...(bundle ? { bundle } : {}), ...(cliResult ? { cliResult } : {}), mcpResult, snapshot, invalidateEnvWriteDecision, completed };
     }
-    if (mcpResult.conflict) {
+    const mcpConflict = mcpResult.conflict ?? (mcpResult.detail ? classifyAuthFailureText(mcpResult.detail) : undefined);
+    if (mcpConflict) {
       snapshot = {
         ...snapshot,
         cliReachability: 'not-run',
@@ -891,8 +894,8 @@ export async function runUpfrontSetupChecks(
         ...(bundle ? { bundle } : {}),
         ...(cliResult ? { cliResult } : {}),
         mcpResult,
-        conflict: mcpResult.conflict,
-        failureReason: mcpResult.detail ?? mcpResult.conflict.detail,
+        conflict: mcpConflict,
+        failureReason: mcpResult.detail ?? mcpConflict.detail,
         snapshot,
         invalidateEnvWriteDecision: true,
         completed,
@@ -906,17 +909,31 @@ export async function runUpfrontSetupChecks(
       };
       completed.push('Managed API MCP verified');
     } else {
+      const mcpDetail = mcpResult.detail ?? 'Managed API MCP verification failed.';
       snapshot = {
         ...snapshot,
         apiMcp: 'unavailable',
         checkedAt: new Date().toISOString(),
       };
+      if (snapshot.cliAuth === 'passed') {
+        completed.push('Managed API MCP unavailable (continuing with verified CLI)');
+        return {
+          ok: true,
+          ...(bundle ? { bundle } : {}),
+          ...(cliResult ? { cliResult } : {}),
+          mcpResult,
+          mcpDetail,
+          snapshot,
+          invalidateEnvWriteDecision,
+          completed,
+        };
+      }
       return {
         ok: false,
         ...(bundle ? { bundle } : {}),
         ...(cliResult ? { cliResult } : {}),
         mcpResult,
-        failureReason: mcpResult.detail ?? 'Managed API MCP verification failed.',
+        failureReason: mcpDetail,
         snapshot,
         invalidateEnvWriteDecision,
         completed,

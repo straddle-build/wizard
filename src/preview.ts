@@ -1070,7 +1070,7 @@ export class Workspace extends Prompter {
           ...(readiness ? [
             `CLI reachability: ${readiness.cliReachability}`,
             `CLI auth: ${readiness.cliAuth}`,
-            `Managed API MCP: ${readiness.apiMcp}`,
+            `Managed API MCP: ${readiness.apiMcp}${result.mcpDetail ? ` (${clean(result.mcpDetail)}; continuing with verified CLI)` : ''}`,
           ] : []),
           ...result.lines.map(clean),
         ];
@@ -1091,6 +1091,7 @@ export class Workspace extends Prompter {
             `First: ${activeSession.kind === 'plan' ? 'straddle-plan' : first}.`,
             `Agent: ${mode === 'manual' ? `${label} (use existing session)` : `${label} (launch in this terminal)`}`,
             `Environment: ${this.environment === 'production' ? 'Production (read-only)' : `Sandbox (${connectionLabel(activeSession)})`}`,
+            ...(result.mcpDetail ? [`Managed API MCP unavailable (${clean(result.mcpDetail)}). Continuing with verified CLI.`] : []),
             ...(connection.save ? ['Replace CLI credentials for all projects? This saves the key in ~/.config/straddle/config.toml. Configure your app separately.'] : []),
             ...(impact.changed.length > 0 ? ['Revised scope:', ...formatRevisionLines(impact)] : []),
             saved ? 'Update this run and continue from its saved files.' : 'Save the draft in .straddle-wizard. Earlier run files will be kept alongside the new run.',

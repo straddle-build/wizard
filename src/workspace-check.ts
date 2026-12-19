@@ -35,6 +35,7 @@ export type CheckMessage =
     readonly completed?: readonly string[];
     readonly readiness?: ReadinessSnapshot;
     readonly invalidateEnvWriteDecision?: boolean;
+    readonly mcpDetail?: string;
   };
 
 class CheckPrompter extends Prompter {
@@ -260,6 +261,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
     completed,
     readiness: setupResult.snapshot,
     invalidateEnvWriteDecision: setupResult.invalidateEnvWriteDecision,
+    ...(setupResult.mcpDetail ? { mcpDetail: setupResult.mcpDetail } : {}),
   } satisfies CheckMessage);
 }
 

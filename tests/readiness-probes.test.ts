@@ -4,8 +4,10 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, realpathSync, sy
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { straddleConfiguration } from '../src/configuration.ts';
+import { offlineManagedMcpServer } from '../src/readiness.ts';
 import {
   cliStore,
+  classifyAuthFailureText,
   detectSandboxConflicts,
   probeCliCapabilities,
   verifyCliSandbox,
@@ -691,6 +693,133 @@ rl.on('close', () => {
   assert.equal(hungExit.cleanExit, false);
   assert.equal(hungExit.authenticated, 'not-run');
   assert.match(hungExit.detail ?? '', /exit cleanly/i);
+});
+
+test('verifyManagedMcpRead fails closed on 403 denials, supports Production --env production, rejects tools/list alone, and offlineManagedMcpServer respects Production shell overrides', async () => {
+  const dir = tempDir('mcp-prod-denied');
+  const configPath = join(dir, 'config.toml');
+  writeFileSync(configPath, 'environment = "production"\n');
+
+  assert.equal(classifyAuthFailureText('Error: HTTP 401 Unauthorized: previously forbidden (403)')?.kind, 'revoked-key');
+  assert.equal(classifyAuthFailureText('Error: HTTP 403 Forbidden')?.kind, 'access-denied');
+  assert.equal(classifyAuthFailureText('insufficient permissions for this account')?.kind, 'access-denied');
+  assert.equal(classifyAuthFailureText('access denied')?.kind, 'access-denied');
+  assert.equal(classifyAuthFailureText('wrong_environment: expected sandbox')?.kind, 'env-conflict');
+  assert.equal(classifyAuthFailureText('HTTP 429 rate limit exceeded (forbidden temporarily)'), undefined);
+  assert.equal(classifyAuthFailureText('HTTP 503 service unavailable'), undefined);
+  assert.equal(classifyAuthFailureText('timed out waiting for response'), undefined);
+
+  const fakeMcp = writeExecutableScript(dir, 'fake-prod-mcp.mjs', `#!${process.execPath}
+import readline from 'node:readline';
+const mode = process.env.FAKE_MODE || 'prod-pass';
+if (process.argv.slice(2).join(' ') !== ${JSON.stringify(`mcp stdio --config ${configPath} --env production`)}) {
+  process.stderr.write('unexpected args: ' + process.argv.slice(2).join(' ') + '\\n');
+  process.exit(8);
+}
+if (process.env.STRADDLE_API_KEY || process.env.STRADDLE_ENVIRONMENT !== 'production' || process.env.STRADDLE_BASE_URL !== 'https://production.straddle.com') {
+  process.stderr.write('unexpected env\\n');
+  process.exit(9);
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'fake-prod', version: '1.0.0' } },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'notifications/initialized') return;
+  if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { tools: [{ name: 'straddle_get_account_context' }] },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    if (mode === 'rpc-403') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        error: { code: -32003, message: 'HTTP 403 Forbidden: insufficient permissions' },
+      }) + '\\n');
+      return;
+    }
+    if (mode === 'tool-403') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { isError: true, content: [{ type: 'text', text: 'permission denied' }] },
+      }) + '\\n');
+      return;
+    }
+    if (mode === 'body-403') {
+      if (msg.params.name === 'straddle_get_account_context') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0', id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ environment: 'production', accounts: [], note: '403 on GET /v1/accounts' }) }] },
+        }) + '\\n');
+        return;
+      }
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ environment: 'production', operationId: 'listCustomers', status: 403 }) }] },
+      }) + '\\n');
+      return;
+    }
+    if (mode === 'tools-list-only') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { tools: [{ name: 'straddle_get_account_context' }] },
+      }) + '\\n');
+      return;
+    }
+    const body = {
+      environment: mode === 'wrong-env' ? 'sandbox' : 'production',
+      accounts: [{ id: 'acct_prod_1' }],
+      accountsPageSize: 20,
+    };
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content: [{ type: 'text', text: JSON.stringify(body) }] },
+    }) + '\\n');
+  }
+});
+rl.on('close', () => process.exit(0));
+`);
+
+  const prodArgs = ['mcp', 'stdio', '--config', configPath, '--env', 'production'];
+  const probe = (mode: string) => verifyManagedMcpRead(fakeMcp, prodArgs, { PATH: process.env.PATH, FAKE_MODE: mode }, { environment: 'production' });
+
+  const prodPass = await probe('prod-pass');
+  assert.equal(prodPass.status, 'passed');
+  assert.equal(prodPass.authenticated, 'passed');
+  assert.equal(prodPass.cleanExit, true);
+
+  assert.equal((await probe('wrong-env')).status, 'failed');
+  assert.equal((await probe('tools-list-only')).status, 'failed');
+
+  for (const deniedMode of ['rpc-403', 'tool-403', 'body-403']) {
+    const res = await probe(deniedMode);
+    assert.equal(res.status, 'failed', deniedMode);
+    assert.equal(res.authenticated, 'failed', deniedMode);
+    assert.equal(res.conflict?.kind, 'access-denied', deniedMode);
+    assert.equal(res.conflict?.retryable, false, deniedMode);
+  }
+
+  const repo = nextRepo();
+  const cli = { kind: 'bundled' as const, dir, path: fakeMcp, version: '1.4.0' };
+  const store = { present: true, configPath, environmentsConfigured: ['production' as const] };
+  assert.deepEqual(
+    offlineManagedMcpServer(repo, { STRADDLE_API_KEY: 'sk_live_shell_override' }, 'production', undefined, cli, store, FULL_CAPS),
+    {},
+  );
+  assert.deepEqual(
+    offlineManagedMcpServer(repo, { STRADDLE_BASE_URL: 'https://custom.straddle.example' }, 'production', undefined, cli, store, FULL_CAPS),
+    {},
+  );
+  const prodServer = offlineManagedMcpServer(repo, { PATH: process.env.PATH }, 'production', undefined, cli, store, FULL_CAPS);
+  assert.deepEqual(prodServer.server, { command: fakeMcp, args: prodArgs, environment: 'production' });
 });
 
 test('writeSandboxEnv rejects Production, unignored/tracked git files, symlinks, outside-repo paths, browser-exposed hazards, and preserves already_set without reading .env contents', () => {
