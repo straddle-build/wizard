@@ -115,15 +115,16 @@ test('OpenCode merges per-session settings, respects other MCP servers and never
   assert.equal(env.OPENCODE_CONFIG_CONTENT, raw);
   assert.equal(readFileSync(config, 'utf8'), raw);
   const bearerApi = { type: 'remote', url: API_MCP_URL, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } };
+  const disabledDocs = { type: 'remote', url: DOCS_MCP_URL, enabled: false };
   const preserved = launchCommand({
     ...LAUNCH,
     client: 'opencode',
-    env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { 'straddle-api': bearerApi } }) },
+    env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { 'straddle-api': bearerApi, 'straddle-docs': disabledDocs } }) },
     resume: null,
   });
   assert.deepEqual(JSON.parse(preserved.env!.OPENCODE_CONFIG_CONTENT!).mcp, {
     'straddle-api': bearerApi,
-    'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
+    'straddle-docs': disabledDocs,
   });
 });
 

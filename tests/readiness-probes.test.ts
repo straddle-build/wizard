@@ -4,7 +4,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, realpathSync, sy
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { straddleConfiguration } from '../src/configuration.ts';
-import { offlineManagedMcpServer } from '../src/readiness.ts';
+import { offlineManagedMcpServer, upfrontSetupPlan } from '../src/readiness.ts';
 import {
   cliStore,
   classifyAuthFailureText,
@@ -581,10 +581,10 @@ rl.on('line', (line) => {
       ? {
           environment: mode.endsWith('-wrong-env') ? 'production' : 'sandbox',
           operationId: mode.endsWith('-wrong-op') ? 'listAccounts' : msg.params.arguments.operationId,
-          status: mode === 'denied' || mode === 'account-denied' ? 403 : 200,
-          data: { data: { id: mode === 'account-mismatch' ? 'acct_other' : 'acct_target' } },
+          status: mode.endsWith('denied') ? 403 : mode.endsWith('revoked') ? 401 : 200,
+          data: { data: { id: mode.endsWith('mismatch') ? 'acct_other' : 'acct_target' } },
         }
-      : mode === 'direct' || mode === 'denied' || mode.startsWith('customer-')
+      : mode === 'direct' || mode === 'denied' || mode.startsWith('customer-') || mode.startsWith('account-restricted-')
         ? {
             environment: mode === 'customer-wrong-context' ? 'production' : 'sandbox',
             accounts: [],
@@ -632,7 +632,16 @@ rl.on('close', () => {
     assert.equal(lookup.status, 'passed', mode);
     assert.equal(lookup.tool, 'straddle_api_read', mode);
   }
-  for (const mode of ['account-mismatch', 'account-wrong-env', 'account-wrong-op', 'account-denied', 'direct']) {
+  for (const [mode, conflict] of [
+    ['pass', undefined], ['denied', 'access-denied'], ['mismatch', 'account-conflict'],
+    ['wrong-env', 'env-conflict'], ['revoked', 'revoked-key'],
+  ] as const) {
+    const read = await probe(`account-restricted-${mode}`, scoped);
+    assert.equal(read.tool, 'straddle_api_read', mode);
+    assert.equal(read.status, conflict ? 'failed' : 'passed', mode);
+    assert.equal(read.conflict?.kind, conflict, mode);
+  }
+  for (const mode of ['account-mismatch', 'account-wrong-env', 'account-wrong-op', 'account-denied']) {
     const mismatch = await probe(mode, scoped);
     assert.equal(mismatch.status, 'failed', mode);
     assert.equal(mismatch.authenticated, 'failed', mode);
@@ -695,13 +704,14 @@ rl.on('close', () => {
   assert.match(hungExit.detail ?? '', /exit cleanly/i);
 });
 
-test('verifyManagedMcpRead fails closed on 403 denials, supports Production --env production, rejects tools/list alone, and offlineManagedMcpServer respects Production shell overrides', async () => {
+test('managed Production reads use only the production slot, reject discovery alone and fail closed on conflicts', async () => {
   const dir = tempDir('mcp-prod-denied');
   const configPath = join(dir, 'config.toml');
   writeFileSync(configPath, 'environment = "production"\n');
 
   assert.equal(classifyAuthFailureText('Error: HTTP 401 Unauthorized: previously forbidden (403)')?.kind, 'revoked-key');
   assert.equal(classifyAuthFailureText('Error: HTTP 403 Forbidden')?.kind, 'access-denied');
+  assert.equal(classifyAuthFailureText('403 Forbidden; network operation failed')?.kind, 'access-denied');
   assert.equal(classifyAuthFailureText('insufficient permissions for this account')?.kind, 'access-denied');
   assert.equal(classifyAuthFailureText('access denied')?.kind, 'access-denied');
   assert.equal(classifyAuthFailureText('wrong_environment: expected sandbox')?.kind, 'env-conflict');
@@ -796,7 +806,7 @@ rl.on('close', () => process.exit(0));
   assert.equal(prodPass.authenticated, 'passed');
   assert.equal(prodPass.cleanExit, true);
 
-  assert.equal((await probe('wrong-env')).status, 'failed');
+  assert.equal((await probe('wrong-env')).conflict?.kind, 'env-conflict');
   assert.equal((await probe('tools-list-only')).status, 'failed');
 
   for (const deniedMode of ['rpc-403', 'tool-403', 'body-403']) {
@@ -810,16 +820,15 @@ rl.on('close', () => process.exit(0));
   const repo = nextRepo();
   const cli = { kind: 'bundled' as const, dir, path: fakeMcp, version: '1.4.0' };
   const store = { present: true, configPath, environmentsConfigured: ['production' as const] };
-  assert.deepEqual(
-    offlineManagedMcpServer(repo, { STRADDLE_API_KEY: 'sk_live_shell_override' }, 'production', undefined, cli, store, FULL_CAPS),
-    {},
-  );
-  assert.deepEqual(
-    offlineManagedMcpServer(repo, { STRADDLE_BASE_URL: 'https://custom.straddle.example' }, 'production', undefined, cli, store, FULL_CAPS),
-    {},
-  );
-  const prodServer = offlineManagedMcpServer(repo, { PATH: process.env.PATH }, 'production', undefined, cli, store, FULL_CAPS);
-  assert.deepEqual(prodServer.server, { command: fakeMcp, args: prodArgs, environment: 'production' });
+  const env = { STRADDLE_API_KEY: 'sk_live_shell_override', STRADDLE_BASE_URL: 'https://custom.straddle.example' };
+  const expected = { command: fakeMcp, args: prodArgs, environment: 'production' };
+  assert.deepEqual(offlineManagedMcpServer(repo, env, 'production', undefined, cli, store, FULL_CAPS).server, expected);
+  const plan = upfrontSetupPlan({
+    repo, env, environment: 'production', client: 'claude', mode: 'auto', skills: ['straddle-audit'],
+    cli, cliStoreResult: store, cliCapabilities: FULL_CAPS,
+  });
+  assert.deepEqual(plan.managedMcp, expected);
+  assert.equal(plan.reconciled.snapshot.credentials, 'saved-cli-production');
 });
 
 test('writeSandboxEnv rejects Production, unignored/tracked git files, symlinks, outside-repo paths, browser-exposed hazards, and preserves already_set without reading .env contents', () => {

@@ -546,14 +546,14 @@ export function classifyAuthFailureText(raw: string): SandboxConflict | undefine
   if (!detail) return undefined;
   const httpStatus = /\bHTTP\s+(\d{3})\b/i.exec(detail)?.[1];
   if (httpStatus === '401') return { kind: 'revoked-key', detail, retryable: true };
-  if (httpStatus === '403') return { kind: 'access-denied', detail, retryable: false };
+  if (httpStatus === '403' || (!httpStatus && /\b403\b/.test(detail))) return { kind: 'access-denied', detail, retryable: false };
   if (!httpStatus && /\b(?:401|unauthorized|revoked|invalid (?:api )?key|invalid token|invalid credentials?|rejected the saved api key|expired)\b/i.test(detail)) {
     return { kind: 'revoked-key', detail, retryable: true };
   }
   if (/\b(?:wrong[_ ]environment|belongs to (?:sandbox|production)|authenticates against)\b/i.test(detail)) {
     return { kind: 'env-conflict', detail, retryable: true };
   }
-  if (!httpStatus && !isNetworkFailureText(detail) && /\b(?:403|forbidden|insufficient permissions?|permission denied|access denied)\b/i.test(detail)) {
+  if (!httpStatus && !isNetworkFailureText(detail) && /\b(?:forbidden|insufficient permissions?|permission denied|access denied)\b/i.test(detail)) {
     return { kind: 'access-denied', detail, retryable: false };
   }
   return undefined;
@@ -776,15 +776,17 @@ function verifiedMcpRead(
   environment: string,
   expectedAccountId?: string,
   operationId?: 'listAccounts' | 'listCustomers' | 'getAccount',
-): 'verified' | 'lookup' | 'denied' | 'mismatch' | 'invalid' {
+): 'verified' | 'lookup' | 'denied' | 'revoked' | 'wrong-environment' | 'mismatch' | 'invalid' {
   if (field(result, 'isError') === true) return 'invalid';
   const content = field(result, 'content');
   if (!Array.isArray(content) || field(content[0], 'type') !== 'text') return 'invalid';
   const body = parseJson(text(field(content[0], 'text')) ?? '');
-  if (field(body, 'environment') !== environment) return 'invalid';
+  const actualEnvironment = field(body, 'environment');
+  if (actualEnvironment !== environment) return actualEnvironment ? 'wrong-environment' : 'invalid';
   if (operationId) {
     if (field(body, 'operationId') !== operationId) return 'invalid';
     const status = field(body, 'status');
+    if (status === 401) return 'revoked';
     if (status === 403) return 'denied';
     if (status !== 200) return 'invalid';
     if (operationId === 'getAccount' && field(field(field(body, 'data'), 'data'), 'id') !== expectedAccountId) return 'mismatch';
@@ -1012,8 +1014,7 @@ export async function verifyManagedMcpRead(
 
       const { expectedAccountId } = opts;
       let read = verifiedMcpRead(field(callResp, 'result'), environment, expectedAccountId);
-      const ranApiRead = read === 'lookup' || (read === 'denied' && !expectedAccountId) || isUnknownTool(callResp);
-      if (ranApiRead) {
+      if (read === 'lookup' || read === 'denied' || isUnknownTool(callResp)) {
         const operationId = expectedAccountId ? 'getAccount' : read === 'denied' ? 'listCustomers' : 'listAccounts';
         callResp = await runTool(3, 'straddle_api_read', {
           operationId,
@@ -1037,20 +1038,22 @@ export async function verifyManagedMcpRead(
         readConflict = classifyAuthFailureText(msg);
         authenticated = 'failed';
         detail = readConflict?.detail ?? msg;
+      } else if (read === 'wrong-environment') {
+        authenticated = 'failed';
+        detail = `Managed MCP returned a response for the wrong environment. Check the saved ${environment} login.`;
+        readConflict = { kind: 'env-conflict', detail, retryable: true };
+      } else if (read === 'revoked') {
+        authenticated = 'failed';
+        detail = 'Managed MCP rejected the saved API key (HTTP 401).';
+        readConflict = { kind: 'revoked-key', detail, retryable: true };
       } else if (read === 'mismatch') {
         authenticated = 'failed';
         detail = 'Managed MCP could not verify the selected acting account. Check `straddle use-account` and your saved login.';
         readConflict = { kind: 'account-conflict', detail, retryable: true };
       } else if (read === 'denied') {
         authenticated = 'failed';
-        detail = ranApiRead
-          ? 'Managed MCP request was denied (HTTP 403). Check account permissions and selection; Wizard will not route around denied access.'
-          : 'Managed MCP could not verify the selected acting account (HTTP 403). Check `straddle use-account` and your saved login.';
-        readConflict = {
-          kind: ranApiRead ? 'access-denied' : 'account-conflict',
-          detail,
-          retryable: !ranApiRead,
-        };
+        detail = 'Managed MCP request was denied (HTTP 403). Check account permissions and selection; Wizard will not route around denied access.';
+        readConflict = { kind: 'access-denied', detail, retryable: false };
       } else if (read !== 'verified') {
         authenticated = 'failed';
         detail = 'Managed MCP did not confirm an authenticated read for the selected environment.';

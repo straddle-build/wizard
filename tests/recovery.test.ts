@@ -706,6 +706,12 @@ test('diagnoseStop distinguishes Test evidence MCP vs Sandbox CLI auth and treat
     `| Authenticated read (${operation}) | ${authResult} |`,
   ].join('\n');
 
+  const noRoute = diagnoseStop({ receipt, items, testEvidenceText: makeEvidence('not run: no permitted route (Straddle SDK)') });
+  assert.match(noRoute.headline, /No permitted route for Test/);
+  assert.match(noRoute.action, /install.*Straddle SDK.*retry Test/i);
+  assert.ok(noRoute.recheckItems.some(item => item.includes('straddle-test-evidence.md')));
+  assert.equal(noRoute.signInTarget, undefined);
+
   const cli401 = diagnoseStop({ receipt, items, testEvidenceText: makeEvidence('failed (401 unauthorized)', 'Sandbox CLI') });
   assert.equal(cli401.kind, 'sandbox-auth');
   assert.equal(cli401.canReconnectSandbox, true);
@@ -1221,6 +1227,45 @@ test('diagnoseStop classifies revoked key, host, env, account, and Production-ke
   assert.doesNotMatch(setupAccountConflict.action, /business model/i);
 });
 
+test('explicit denials take precedence over missing routes, optional checks and sign-in prompts', () => {
+  const items = integrationSteps(0);
+  const receipt = makeReceipt();
+  for (const check of ['straddle-api', 'API MCP authenticated', 'Docs MCP']) {
+    const reason = `${check}: denied access (declined approval)`;
+    for (const recovery of [
+      diagnoseStop({ receipt: makeReceipt({ stateReason: reason }), items }),
+      diagnoseStop({ receipt, items, setupReportText: `Status: blocked (${reason}, no permitted route (API MCP))` }),
+      diagnoseStop({ receipt, items, setupReportText: `Status: blocked\n| Check | Result | Evidence |\n| --- | --- | --- |\n| Authenticated request (CLI) | failed (401) | |\n| ${check} | denied access (declined approval) | not run |` }),
+    ]) {
+      assert.match(recovery.headline, /approval declined/i, reason);
+      assert.equal(recovery.signInTarget, undefined);
+      assert.equal(recovery.canRetryStep, true);
+    }
+  }
+});
+
+test('403 and forbidden are not omitted when subsequent checks are optional or not run', () => {
+  const items = integrationSteps(0);
+  for (const stateReason of ['HTTP 403 Forbidden; remaining checks not run', 'Forbidden; optional', 'Docs MCP: HTTP 403']) {
+    const denied = diagnoseStop({ receipt: makeReceipt({ stateReason }), items });
+    assert.match(denied.action, /permissions/i);
+    assert.equal(denied.signInTarget, undefined);
+  }
+  assert.equal(diagnoseStop({ receipt: makeReceipt({ stateReason: 'straddle-api: HTTP 403; optional' }), items }).kind, 'mcp-oauth');
+  for (const [check, kind] of [['Authenticated request (CLI)', 'sandbox-auth'], ['API MCP authenticated', 'mcp-oauth']]) {
+    for (const row of [
+      'failed (HTTP 403 Forbidden) | remaining checks not run',
+      'failed (403, denied access) | optional',
+      'failed | 403; remaining checks not run',
+    ]) {
+      const setupReportText = `Status: blocked (denied access (403))\n| Check | Result | Evidence |\n| --- | --- | --- |\n| ${check} | ${row} |`;
+      const denied = diagnoseStop({ receipt: makeReceipt(), items, setupReportText });
+      assert.equal(denied.kind, kind, row);
+      assert.match(denied.headline, /403/);
+    }
+  }
+});
+
 test('diagnoseStop handles optional missing MCP rows non-blockingly and distinguishes the four-way failure taxonomy', () => {
   const receipt = makeReceipt({ state: 'blocked', stateReason: 'straddle-setup blocked' });
   const items = integrationSteps(0);
@@ -1254,13 +1299,12 @@ test('diagnoseStop handles optional missing MCP rows non-blockingly and distingu
     '| API MCP discovery | failed (optional) | CLI |',
     '| API MCP authenticated | not run (optional, not needed for this step) | |',
   ]) {
-    const aborted = diagnoseStop({
-      receipt: makeReceipt({ state: 'aborted', stateReason: 'stopped' }),
-      items: integrationSteps(1),
-      setupReportText: optionalSetup.replace('| Docs MCP | not registered (optional) | published docs available |', optionalRow),
+    const blocked = diagnoseStop({
+      receipt, items,
+      setupReportText: `Status: blocked (SDK missing)\n| Check | Result | Evidence |\n| --- | --- | --- |\n${optionalRow}\n| SDK | missing | |`,
     });
-    assert.equal(aborted.kind, 'aborted', optionalRow);
-    assert.equal(aborted.signInTarget, undefined, optionalRow);
+    assert.equal(blocked.summary, 'SDK: missing', optionalRow);
+    assert.equal(blocked.signInTarget, undefined, optionalRow);
   }
 
   const noRouteReport = [
@@ -1280,7 +1324,17 @@ test('diagnoseStop handles optional missing MCP rows non-blockingly and distingu
   assert.equal(noRoute.canRetryStep, true);
   assert.equal(noRoute.signInTarget, undefined);
   assert.match(noRoute.headline, /No permitted route/i);
-  assert.match(noRoute.action, /Restore Straddle CLI and API MCP unavailable.*retry Setup/i);
+  assert.match(noRoute.action, /install.*Straddle CLI.*or reconnect.*straddle-api.*retry Setup/i);
+  const docs = diagnoseStop({ receipt: makeReceipt({ stateReason: 'no permitted route (docs)' }), items });
+  assert.match(docs.action, /network.*apidocumentation\.com\/llms\.txt.*retry Setup/i);
+  const rowOnly = diagnoseStop({
+    receipt, items,
+    setupReportText: 'Status: blocked\n| Check | Result | Evidence |\n| --- | --- | --- |\n| API MCP authenticated | not run | no permitted route (Straddle CLI) |',
+  });
+  assert.match(rowOnly.action, /install.*Straddle CLI.*retry Setup/i);
+  const managed = diagnoseStop({ receipt: makeReceipt({ stateReason: 'no permitted route (API MCP)' }), items, managedMcp: true });
+  assert.match(managed.action, /restart.*Wizard.*straddle mcp stdio.*retry Setup/i);
+  assert.doesNotMatch(managed.action, /sign in|reconnect/i);
 
   const noRouteReason = diagnoseStop({
     receipt: makeReceipt({ state: 'blocked', stateReason: 'no permitted route (Straddle CLI unreachable)' }),

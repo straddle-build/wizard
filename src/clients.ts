@@ -1061,19 +1061,6 @@ function expectedMcpEntry(client: FileMcpClientName, name: StraddleMcpName): Rec
   return structuredClone(MCP_SERVER_TEMPLATES[client][name]);
 }
 
-function jsonEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
-  }
-  if (isPlainObject(a) && isPlainObject(b)) {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    return aKeys.length === bKeys.length && aKeys.every((key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
-  }
-  return false;
-}
-
 function buildMcpContainerDoc(
   layout: McpConfigLayout,
   root: Record<string, unknown>,
@@ -1132,7 +1119,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
   const previewEntries: Record<string, unknown> = {};
   const actions: string[] = [];
   const foreign: Array<{ name: StraddleMcpName; url: string | null }> = [];
-  const preservedBearer: StraddleMcpName[] = [];
+  const preserved: string[] = [];
 
   for (const name of STRADDLE_MCP_NAMES) {
     const ownership = read.servers[name];
@@ -1140,35 +1127,23 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
       foreign.push({ name, url: ownership.url });
       continue;
     }
-    if (ownership.state === 'owned' && name === 'straddle-api' && apiAuthDescription(read.serversMap[name]) !== 'uses OAuth') {
-      preservedBearer.push(name);
+    if (ownership.state === 'owned') {
+      preserved.push(name === 'straddle-api' && apiAuthDescription(read.serversMap[name]) !== 'uses OAuth'
+        ? 'Wizard honored the existing Bearer configuration for straddle-api and left it untouched.'
+        : `Left existing ${name} untouched.`);
       continue;
     }
     const expected = expectedMcpEntry(state.name, name);
-    if (ownership.state === 'missing') {
-      nextServers[name] = expected;
-      previewEntries[name] = expected;
-      actions.push(`Add ${name}`);
-      continue;
-    }
-    if (!jsonEqual(read.serversMap[name], expected)) {
-      nextServers[name] = expected;
-      previewEntries[name] = expected;
-      actions.push(`Update ${name}`);
-    }
+    nextServers[name] = expected;
+    previewEntries[name] = expected;
+    actions.push(`Add ${name}`);
   }
-
-  const bearerNote = preservedBearer.length
-    ? `Wizard honored the existing Bearer configuration for ${preservedBearer.join(' and ')} and left it untouched.`
-    : '';
 
   if (!actions.length) {
     if (!foreign.length) {
       return {
         kind: 'nothing',
-        note: bearerNote
-          ? `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. ${bearerNote} Nothing to change.`
-          : `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. Nothing to change.`,
+        note: `${state.label} already has straddle-api and straddle-docs configured in ${state.configPath}. ${preserved.join(' ')} Nothing to change.`,
       };
     }
     const manualEntries: Record<string, unknown> = {};
@@ -1177,7 +1152,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
       kind: 'manual',
       steps: [
         ...foreign.map(({ name, url }) => foreignFileMcpLine(state.configPath, name, url, 'overwrite')),
-        ...(bearerNote ? [bearerNote] : []),
+        ...preserved,
         JSON.stringify(buildMcpContainerDoc(read.layout, {}, manualEntries), null, 2),
         `Guide: ${CONNECT_MCP_GUIDE}`,
       ],
@@ -1189,7 +1164,7 @@ function fileMcpAddPlan(state: ExtraMcpClientState<FileMcpClientName>): McpConfi
   if (Object.hasOwn(previewEntries, 'straddle-api')) {
     notes.push(`straddle-api uses OAuth; ${state.label} prompts you to sign in when it connects.`);
   }
-  if (bearerNote) notes.push(bearerNote);
+  notes.push(...preserved);
   notes.push('Other MCP servers and config keys stay as they are.');
   for (const { name, url } of foreign) notes.push(foreignFileMcpLine(state.configPath, name, url, 'overwrite'));
 
@@ -1566,7 +1541,7 @@ function openCodeConfig(req: Pick<LaunchRequest, 'pluginDir' | 'env' | 'mcp'>): 
   return JSON.stringify({
     ...config,
     skills: { ...skills, paths: [...new Set([...paths, join(req.pluginDir, 'skills')])] },
-    mcp: { ...mcp, 'straddle-api': apiServer, 'straddle-docs': MCP_SERVER_TEMPLATES.opencode['straddle-docs'] },
+    mcp: { 'straddle-docs': MCP_SERVER_TEMPLATES.opencode['straddle-docs'], ...mcp, 'straddle-api': apiServer },
   });
 }
 

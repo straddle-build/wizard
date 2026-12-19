@@ -1140,6 +1140,7 @@ export class Workspace extends Prompter {
           invalidateEnvWriteDecision: this.invalidateEnvWriteDecision,
           keyReplaced: this.keyReplaced,
           skipSandboxChecks,
+          mcpDetail: result.mcpDetail,
         };
       }
     }

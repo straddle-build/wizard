@@ -68,6 +68,8 @@ The agent saves `straddle-integration-plan.md` and the step reports in your proj
 
 You can plan without a key. Before implementation or testing, run `straddle auth login`, use a saved Straddle CLI login, or export a Sandbox key. If you need a key, select Sandbox and your account in [Straddle Dashboard API keys](https://dashboard.straddle.com/api-keys).
 
+An agent connected to `straddle-api` through OAuth can read supported account data without a local key. Wizard offers to set up your project's gitignored Sandbox env file only when the next step runs your app.
+
 In Bash or Zsh, run these commands, paste your key, and press Enter. The terminal hides the key.
 
 ```sh

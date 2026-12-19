@@ -447,6 +447,10 @@ if [ "$1" = "agent-context" ] && [ -s "$HOME/.config/straddle/platform.toml" ]; 
   echo '{"runtime_context":{"integration_type":"saas","acting_account":"acct_embed_e2e_1"}}'
   exit 0
 fi
+if [ "$1" = "agent-context" ] && [ -n "$STUB_MCP_FAILURE" ]; then
+  echo '{"runtime_context":{"integration_type":"saas"}}'
+  exit 0
+fi
 if [ "$1" = "doctor" ]; then
   if [ "$2" = "--help" ]; then echo "Usage: straddle doctor [flags]"; exit 0; fi
   echo '{"base_url":"https://sandbox.straddle.com","api":"reachable (12ms)","auth":"configured","environment_conflict":false}'
@@ -473,6 +477,13 @@ if [ "$1" = "mcp" ] && [ "$2" = "stdio" ]; then
         console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "straddle_get_account_context" }] } }));
       } else if (req.method === "tools/call") {
         require("node:fs").appendFileSync("${probeLog}", "MCP read\\n");
+        if (process.env.STUB_MCP_FAILURE) {
+          if (process.env.STUB_MCP_FAILURE === "rotate") {
+            require("node:fs").utimesSync(process.env.HOME + "/.config/straddle/config.toml", 1, 1);
+          }
+          console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "HTTP 503 service unavailable" } }));
+          return;
+        }
         console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: JSON.stringify({ environment: "sandbox", accountsPageSize: 1, accounts: [{ id: "acct_embed_e2e_1" }] }) }] } }));
       }
     });
@@ -498,6 +509,63 @@ exit 1
     line.startsWith('doctor --json') || line.startsWith('accounts list ') || line === 'MCP read');
   return { root, cli, home, cwd, claude, baseEnv, reads };
 }
+
+test('zero-MCP Setup completes with verified CLI and no managed servers or sign-in prompt', async () => {
+  const { cli, cwd, claude, baseEnv, reads } = readinessInstall();
+  claude.sessions({
+    'straddle-setup': {
+      writes: [{ path: 'straddle-setup.md', content: '# Straddle setup\n\nStatus: complete\nEnvironment: sandbox\nSetup result: ready_with_warnings\n' }],
+      text: 'STRADDLE_HANDOFF {"skill":"straddle-setup","status":"ready_with_warnings","report":"straddle-setup.md"}',
+    },
+  });
+  const result = await runWizard(['setup', '--client', 'claude', '--mode', 'auto', '--yes'], {
+    cli, cwd, claude, env: { ...baseEnv, STUB_MCP_FAILURE: 'unavailable' }, input: ['1', '1', '1'],
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Managed API MCP unavailable \(HTTP 503 service unavailable\)\. Continuing with verified CLI/);
+  assert.match(result.stdout, /Managed MCP\s+Unavailable \(HTTP 503/);
+  assert.match(result.stdout, /API MCP\s+Unavailable \(optional; continuing with verified CLI\)/);
+  assert.doesNotMatch(result.stdout, /sign in|auth login|reconnect Sandbox/i);
+  assert.equal(reads().filter(line => line === 'MCP read').length, 1);
+  const launch = claude.calls().find(call => call.includes('--settings'));
+  assert.ok(launch);
+  assert.doesNotMatch(launch, /--(?:strict-)?mcp-config|mcpServers|"stdio"/);
+  assert.match(launch, /Straddle Wizard readiness: .*cli_auth=passed; api_mcp=unavailable/);
+  const saved = readReceipt(cwd);
+  assert.equal(saved.sessions[0]?.managedMcp, false);
+  assert.equal(saved.state, 'completed');
+});
+
+test('Workspace carries an optional MCP failure through launch without repeating consent', async () => {
+  const { root, cwd, claude, baseEnv, reads } = readinessInstall();
+  const { Workspace } = await import(join(root, 'src', 'preview.ts')) as typeof import('../src/preview.ts');
+  const { start } = await import(join(root, 'src', 'journey.ts')) as typeof import('../src/journey.ts');
+  const env = { ...baseEnv, STUB_MCP_FAILURE: 'unavailable', FAKE_CLAUDE_STATE: claude.state, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':') };
+  let prompts = 0;
+  const workspace = new Workspace({
+    release() { },
+    show(page, send) {
+      if (page.kind === 'busy') return;
+      if (page.title === 'Check Sandbox access before starting?') assert.equal(++prompts, 1);
+      if (page.title === 'Continue with Claude Code?') assert.match(page.lines.join('\n'), /HTTP 503.*Continuing with verified CLI/);
+      const index = page.keyIndex !== undefined ? page.items.findIndex(item => item.label === 'Use saved Straddle CLI login') : 0;
+      send({ kind: 'choose', index });
+    },
+  });
+  try {
+    await start('integration', {
+      repo: cwd, env, io: workspace, workspace, bundlePath: SKILLS_SOURCE, offerLog: false, exclude: [], client: 'claude', mode: 'auto',
+    });
+    assert.equal(prompts, 1);
+    assert.equal(reads().filter(line => line === 'MCP read').length, 1);
+    const launch = claude.calls().find(call => call.includes('--settings'));
+    assert.ok(launch);
+    assert.doesNotMatch(launch, /--mcp-config/);
+    assert.match(launch, /cli_auth=passed; api_mcp=unavailable/);
+  } finally {
+    workspace.release();
+  }
+});
 
 test('Workspace asks once through launch, respects declines, and reuses a new browser login', async () => {
   for (const choice of ['Continue without checking', 'Plan without credentials', 'Run Sandbox checks', 'Rotate during consent', 'Switch account during consent', 'Run Setup without a key']) {
@@ -577,6 +645,7 @@ test('Workspace asks once through launch, respects declines, and reuses a new br
 
 for (const { choice, args, input, expectedReads } of [
   { choice: 'all', args: ['setup'], input: ['1', '1', '1', '1', 'n'], expectedReads: 3 },
+  { choice: 'rotate after MCP failure', args: ['setup'], input: ['1', '1', '1', '1', '1', 'n'], expectedReads: 6 },
   { choice: 'download', args: ['setup'], input: ['1', '1', '2', '1', 'n'], expectedReads: 0 },
   { choice: 'plan', args: [], input: ['1', '1', '3', '1', 'n'], expectedReads: 0 },
   { choice: 'cancel', args: [], input: ['1', '1', '4'], expectedReads: 0 },
@@ -587,10 +656,12 @@ for (const { choice, args, input, expectedReads } of [
     const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
     t.after(() => server.close());
     const revoked = choice === 'plan after 401';
+    const rotating = choice === 'rotate after MCP failure';
     const planOnly = choice === 'plan' || revoked;
     const env = {
       ...baseEnv, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url,
       XDG_CACHE_HOME: tempDir('cold-release'), STUB_REVOKED: revoked ? '1' : '0',
+      ...(rotating ? { STUB_MCP_FAILURE: 'rotate' } : {}),
     };
     saveAgentPreference(env, 'claude');
     if (revoked) {
@@ -607,7 +678,7 @@ for (const { choice, args, input, expectedReads } of [
     assert.match(result.stdout, /Download skills and run Sandbox checks/);
     assert.match(result.stdout, /Download skills only/);
     assert.equal(result.stdout.includes('Download skills and plan without credentials'), !args.includes('setup'));
-    assert.doesNotMatch(result.stdout, /Check Sandbox access before starting\?/);
+    assert.equal(result.stdout.includes('Check Sandbox access before starting?'), rotating);
     assert.equal(reads().length, expectedReads);
     if (choice === 'cancel') {
       assert.deepEqual(server.requests, []);
@@ -617,7 +688,8 @@ for (const { choice, args, input, expectedReads } of [
     assert.equal(server.requests.filter(path => path.endsWith('.zip')).length, 1);
     const saved = readReceipt(cwd);
     assert.deepEqual(saved.sessions.map(session => session.skills), [[planOnly ? 'straddle-plan' : 'straddle-setup']]);
-    assert.equal(saved.context.readiness?.cliAuth, choice === 'all' ? 'passed' : 'not-run');
+    assert.equal(saved.context.readiness?.cliAuth, choice === 'all' || rotating ? 'passed' : 'not-run');
+    if (rotating) assert.equal(saved.sessions[0]?.managedMcp, false);
     if (choice === 'all') assert.equal(saved.context.readiness?.apiMcp, 'managed-stdio-verified');
     if (revoked) {
       assert.match(result.stdout, /Sandbox verification stopped: .*401/);

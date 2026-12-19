@@ -530,8 +530,31 @@ test('wizard mcp remove leaves Google Antigravity CLI servers to its plugin only
     assert.equal(r.stdout.includes('The Straddle plugin manages these servers'), !removes, r.stdout);
     assert.equal(r.stdout.includes('`straddle wizard remove --client antigravity`'), !removes, r.stdout);
   }
-
 });
+
+test('wizard mcp add keeps custom Copilot tool restrictions on existing OAuth and public Docs connections', async () => {
+  const home = tempDir('mcp-custom-copilot');
+  const path = join(home, 'copilot-home', 'mcp-config.json');
+  const api = { type: 'http', url: API_MCP_URL, tools: ['search'] };
+  const docs = { type: 'http', url: DOCS_MCP_URL, tools: ['get_page'] };
+  const options = { cwd: nextRepo(), env: isolatedEnv(home) };
+  const add = () => runWizard(['mcp', 'add', '--client', 'copilot', '--yes'], options);
+  writeJson(path, { mcpServers: { 'straddle-api': api } });
+  const first = await add();
+  assert.equal(first.code, 0, first.stderr);
+  const servers = asRecord(parseJsonObject(readFileSync(path, 'utf8')).mcpServers);
+  assert.deepEqual(servers['straddle-api'], api);
+  assert.equal(asRecord(servers['straddle-docs']).url, DOCS_MCP_URL);
+  assert.match(first.stdout, /Left existing straddle-api untouched/);
+  assert.doesNotMatch(first.stdout, /sign in|Bearer/);
+  writeJson(path, { mcpServers: { 'straddle-api': api, 'straddle-docs': docs } });
+  const before = readFileSync(path, 'utf8');
+  const again = await add();
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, /Nothing to change/);
+  assert.equal(readFileSync(path, 'utf8'), before);
+});
+
 test('wizard mcp add preserves explicit Bearer/header auth on straddle-api across vscode, copilot, and opencode while adding public straddle-docs', async () => {
   const repo = nextRepo();
   const authVariants = [

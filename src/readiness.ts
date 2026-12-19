@@ -487,7 +487,7 @@ export function offlineManagedMcpServer(
   capabilities?: CliCapabilities,
 ): { server?: ManagedMcpServer; unsupportedReason?: string } {
   if (sandbox?.kind === 'plan' || sandbox?.kind === 'setup') return {};
-  if (!sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return {};
+  if (environment === 'sandbox' && !sandbox && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) return {};
   if (cli.kind !== 'bundled') return { unsupportedReason: cli.reason };
   const supported = capabilities?.mcpStdio ?? cliSupportsManagedMcp(cli, env);
   if (!supported) return { unsupportedReason: UPGRADE_CLI_HINT };
@@ -579,8 +579,9 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
 
   const cli = input.cli ?? bundledCli();
   const hasShellKey = Boolean(input.env.STRADDLE_API_KEY?.trim());
+  const sourceEnv = session === 'wizard-managed' && environment === 'production' ? environmentEnv(input.env, environment) : input.env;
   const { store, credentials, workspace, runtimeContext, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(
-    input.repo, input.env, environment, input.sandbox, platform, input.cliStoreResult,
+    input.repo, sourceEnv, environment, input.sandbox, platform, input.cliStoreResult,
   );
 
   const conflicts = taskNeedsSandboxChecks
