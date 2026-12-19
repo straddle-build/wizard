@@ -2208,7 +2208,7 @@ function sessionReadiness(
 ): ReadinessSnapshot {
   const environment = opts.environment ?? 'sandbox';
   const session: ReadinessSession = receipt.mode === 'manual' || !receipt.client ? 'existing-session' : 'wizard-managed';
-  const { credentials, access, accountScope, configMtime } = readinessSource(receipt.repo, env, environment, opts.sandbox);
+  const { credentials, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(receipt.repo, env, environment, opts.sandbox);
   const previous = receipt.context.readiness;
   return reconcileReadiness(previous, {
     session,
@@ -2218,6 +2218,7 @@ function sessionReadiness(
     access,
     client: receipt.client,
     configMtime,
+    unconfirmedLogin,
     envWriteDecision: currentEnvWriteDecision(receipt),
     managedMcpAvailable: session === 'wizard-managed' ? Boolean(opts.managedMcp) : false,
     managedMcpConfigured: session === 'wizard-managed' ? Boolean(opts.managedMcp) : false,

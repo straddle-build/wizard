@@ -66,6 +66,7 @@ export interface DetectSandboxConflictsOptions {
   readonly access?: Access;
   readonly workspace?: CliWorkspace;
   readonly expectedAccountId?: string;
+  readonly runtimeContext?: CliRuntimeContext;
 }
 
 function cleanRedactedText(raw: string): string {
@@ -156,7 +157,8 @@ export function probeCliCapabilities(
     ...(error ? { error } : {}),
   };
 }
-const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SECRET_PREFIX = /^(?:sk|pk|rk)_(?:test|live)_/i;
 const ENV_KEY_NAME = /^[A-Z0-9_]{1,64}$/;
 const BROWSER_EXPOSED_ENV_PREFIX = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_)/i;
 const BROWSER_EXPOSED_PATH_SEGMENT = /^(?:public|static|\.git)$/i;
@@ -178,6 +180,13 @@ export interface CliWorkspace {
   organization_id: string | null;
   account_id: string | null;
   platform_id: string | null;
+}
+
+export interface CliRuntimeContext {
+  readonly environment?: string;
+  readonly integrationType?: 'account' | 'saas' | 'marketplace';
+  readonly actingAccount?: string;
+  readonly error?: string;
 }
 
 export type SandboxSession =
@@ -203,6 +212,7 @@ export interface CliStore {
   present?: boolean;
   configPath?: string;
   workspace?: CliWorkspace;
+  readonly runtimeContext?: CliRuntimeContext;
   environmentsConfigured?: Array<'sandbox' | 'production'>;
   save?: (key: string) => boolean;
   login?: (opts?: { release?: () => void }) => CliLoginResult;
@@ -225,7 +235,7 @@ export function workspaceTypeLabel(type: WorkspaceType): 'Direct' | 'SaaS' | 'Ma
 
 function allowlistedId(value: unknown): string | null {
   const raw = text(value)?.trim();
-  return raw && WORKSPACE_ID.test(raw) ? raw : null;
+  return raw && WORKSPACE_ID.test(raw) && !SECRET_PREFIX.test(raw) ? raw : null;
 }
 
 export function parseCliWorkspace(raw: unknown): CliWorkspace | undefined {
@@ -241,6 +251,24 @@ export function parseCliWorkspace(raw: unknown): CliWorkspace | undefined {
     organization_id: allowlistedId(field(raw, 'organization_id')),
     account_id: allowlistedId(field(raw, 'account_id')),
     platform_id: allowlistedId(field(raw, 'platform_id')),
+  };
+}
+
+export function parseCliRuntimeContext(raw: unknown): CliRuntimeContext | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const environment = text(field(raw, 'environment'))?.trim().replace(/\/+$/, '') || undefined;
+  const rawType = text(field(raw, 'integration_type'))?.trim().toLowerCase();
+  const integrationType = rawType === 'account' || rawType === 'saas' || rawType === 'marketplace' ? rawType : undefined;
+  const rawAccount = field(raw, 'acting_account');
+  const actingAccount = allowlistedId(rawAccount) ?? undefined;
+  const rawError = text(field(raw, 'error'))?.trim();
+  const error = rawError || (rawAccount != null && !actingAccount) ? 'Straddle CLI runtime context is invalid.' : undefined;
+  if (!environment && !integrationType && !actingAccount && !error) return undefined;
+  return {
+    ...(environment ? { environment } : {}),
+    ...(integrationType ? { integrationType } : {}),
+    ...(actingAccount ? { actingAccount } : {}),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -291,12 +319,12 @@ function validProductionKey(key: string): boolean {
   return key.length <= 4096 && !/^sk_test_/i.test(key) && /^[\x21-\x7e]+$/.test(key);
 }
 
-function accountScope(
+export function accountScope(
   expectedId: string,
   access: Access | undefined,
   workspace: CliWorkspace | undefined,
 ): 'workspace' | 'live-account' | 'conflict' {
-  if (!WORKSPACE_ID.test(expectedId) || expectedId.startsWith('-')) return 'conflict';
+  if (!WORKSPACE_ID.test(expectedId) || SECRET_PREFIX.test(expectedId)) return 'conflict';
   if (workspace && workspaceAccess(workspace) !== access) return 'conflict';
   if (access === 'Direct') return expectedId === workspace?.account_id ? 'workspace' : 'conflict';
   if (expectedId === workspace?.platform_id || expectedId === workspace?.organization_id) return 'workspace';
@@ -418,6 +446,49 @@ export function detectSandboxConflicts(
     });
   }
 
+  if (opts.runtimeContext) {
+    const rc = opts.runtimeContext;
+    if (rc.error) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: 'Wizard could not verify the Straddle CLI runtime context. Check `straddle agent-context` and your CLI configuration.',
+        retryable: true,
+      });
+    }
+    const rcOrigin = rc.environment?.trim().replace(/\/+$/, '');
+    if (rcOrigin && rcOrigin !== expectedOrigin) {
+      conflicts.push({
+        kind: 'env-conflict',
+        detail: `The saved Straddle CLI host does not match the ${envLabel} host (${expectedOrigin}). Check the base URL in your CLI configuration.`,
+        retryable: true,
+      });
+    }
+    if (rc.integrationType === 'account' && rc.actingAccount) {
+      conflicts.push({
+        kind: 'account-conflict',
+        detail: 'Direct integration cannot use an embedded acting account. Run `straddle use-account --clear` or select a platform integration with `straddle setup --type`.',
+        retryable: true,
+      });
+    }
+    if (rc.integrationType) {
+      const runtimeModel = rc.integrationType === 'account' ? 'direct' : rc.integrationType === 'saas' ? 'SaaS' : 'marketplace';
+      if (opts.workspace && workspaceIntegrationType(opts.workspace) !== runtimeModel) {
+        conflicts.push({
+          kind: 'account-conflict',
+          detail: `Straddle CLI runtime context (${runtimeModel}) conflicts with the saved ${envLabel} workspace (${workspaceTypeLabel(opts.workspace.workspace_type)}). Check \`straddle setup\` or sign in again.`,
+          retryable: true,
+        });
+      } else if (!opts.workspace && opts.expectedModel && opts.expectedModel !== 'not decided'
+        && opts.expectedModel !== runtimeModel && (!actualAccess || modelMatches(actualAccess, opts.expectedModel))) {
+        conflicts.push({
+          kind: 'account-conflict',
+          detail: `Selected business model (${opts.expectedModel}) conflicts with the Straddle CLI runtime context (${runtimeModel}). Check \`straddle setup\` or update the business model.`,
+          retryable: true,
+        });
+      }
+    }
+  }
+
   return conflicts;
 }
 
@@ -457,6 +528,7 @@ export interface ManagedMcpVerifyResult {
 
 export interface VerifyManagedMcpReadOptions {
   readonly environment?: 'sandbox' | 'production';
+  readonly expectedAccountId?: string;
   readonly timeoutMs?: number;
   readonly exitTimeoutMs?: number;
   readonly cwd?: string;
@@ -571,6 +643,7 @@ export async function verifyCliSandbox(
       expectedModel: opts.expectedModel,
       expectedAccountId: opts.expectedAccountId,
       workspace,
+      runtimeContext: store.runtimeContext,
     });
     if (storeConflicts.length > 0) {
       const primary = storeConflicts[0]!;
@@ -694,20 +767,26 @@ function extractMcpToolErrorText(result: unknown): string {
 function verifiedMcpRead(
   result: unknown,
   environment: string,
-  operationId?: 'listAccounts' | 'listCustomers',
-): 'verified' | 'denied' | 'invalid' {
+  expectedAccountId?: string,
+  operationId?: 'listAccounts' | 'listCustomers' | 'getAccount',
+): 'verified' | 'lookup' | 'denied' | 'mismatch' | 'invalid' {
   if (field(result, 'isError') === true) return 'invalid';
   const content = field(result, 'content');
   if (!Array.isArray(content) || field(content[0], 'type') !== 'text') return 'invalid';
   const body = parseJson(text(field(content[0], 'text')) ?? '');
   if (field(body, 'environment') !== environment) return 'invalid';
   if (operationId) {
-    return field(body, 'operationId') === operationId && field(body, 'status') === 200 ? 'verified' : 'invalid';
+    if (field(body, 'operationId') !== operationId || field(body, 'status') !== 200) return 'invalid';
+    if (operationId === 'getAccount' && field(field(field(body, 'data'), 'data'), 'id') !== expectedAccountId) return 'mismatch';
+    return 'verified';
   }
   const accounts = field(body, 'accounts');
   if (!Array.isArray(accounts)) return 'invalid';
   const pageSize = field(body, 'accountsPageSize');
-  if (typeof pageSize === 'number') return 'verified';
+  if (typeof pageSize === 'number') {
+    if (expectedAccountId && !accounts.some(account => field(account, 'id') === expectedAccountId)) return 'lookup';
+    return 'verified';
+  }
   return pageSize === undefined && accounts.length === 0 && /\b403\b/.test(text(field(body, 'note')) ?? '')
     ? 'denied' : 'invalid';
 }
@@ -921,11 +1000,15 @@ export async function verifyManagedMcpRead(
         return false;
       };
 
-      let read = verifiedMcpRead(field(callResp, 'result'), environment);
-      if (read === 'denied' || isUnknownTool(callResp)) {
-        const operationId = read === 'denied' ? 'listCustomers' : 'listAccounts';
-        callResp = await runTool(3, 'straddle_api_read', { operationId });
-        read = verifiedMcpRead(field(callResp, 'result'), environment, operationId);
+      const { expectedAccountId } = opts;
+      let read = verifiedMcpRead(field(callResp, 'result'), environment, expectedAccountId);
+      if (read === 'lookup' || (read === 'denied' && !expectedAccountId) || isUnknownTool(callResp)) {
+        const operationId = expectedAccountId ? 'getAccount' : read === 'denied' ? 'listCustomers' : 'listAccounts';
+        callResp = await runTool(3, 'straddle_api_read', {
+          operationId,
+          ...(expectedAccountId ? { pathParams: { account_id: expectedAccountId } } : {}),
+        });
+        read = verifiedMcpRead(field(callResp, 'result'), environment, expectedAccountId, operationId);
       }
 
       const callError = field(callResp, 'error');
@@ -943,6 +1026,10 @@ export async function verifyManagedMcpRead(
         readConflict = classifyAuthFailureText(msg);
         authenticated = 'failed';
         detail = readConflict?.detail ?? msg;
+      } else if (read === 'mismatch' || read === 'denied') {
+        authenticated = 'failed';
+        detail = 'Managed MCP could not verify the selected acting account. Check `straddle use-account` and your saved login.';
+        readConflict = { kind: 'account-conflict', detail, retryable: true };
       } else if (read !== 'verified') {
         authenticated = 'failed';
         detail = 'Managed MCP did not confirm an authenticated read for the selected environment.';
@@ -1045,14 +1132,15 @@ function openCliStore(
 ): { store: CliStore; writeValidatedEnv?: (absFile: string) => WriteEnvResult } {
   const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const config = join(home, '.config', 'straddle', 'config.toml');
-  const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG override.';
-  if (env.STRADDLE_CONFIG || !isAbsolute(home)) return { store: { reason: unsafe } };
+  const platformConfig = join(home, '.config', 'straddle', 'platform.toml');
+  const unsafe = 'Use the default CLI config outside your project, without symlinks or a STRADDLE_CONFIG or STRADDLE_PLATFORM_CONFIG override.';
+  if (env.STRADDLE_CONFIG || env.STRADDLE_PLATFORM_CONFIG || !isAbsolute(home)) return { store: { reason: unsafe } };
   const safe = () => {
     const path = relative(realpathSync(repo), join(realpathSync(home), '.config', 'straddle', 'config.toml'));
     if (!isAbsolute(path) && !path.startsWith(`..${sep}`)) return false;
-    for (const entry of [join(home, '.config'), join(home, '.config', 'straddle'), config]) {
+    for (const entry of [join(home, '.config'), join(home, '.config', 'straddle'), config, platformConfig]) {
       const stat = lstatSync(entry, { throwIfNoEntry: false });
-      if (stat && !(entry === config ? stat.isFile() : stat.isDirectory())) return false;
+      if (stat && !(entry === config || entry === platformConfig ? stat.isFile() : stat.isDirectory())) return false;
     }
     return true;
   };
@@ -1071,9 +1159,19 @@ function openCliStore(
       // An empty CLI store reports authenticated: false with exit code 4.
       if (typeof present !== 'boolean' || (check.status !== 0 && !(check.status === 4 && !present))) return null;
       if (environment === 'production' && field(parsed, 'environment') !== environment) return null;
+      const contextCheck = spawnSync(cli.path, ['agent-context', '--config', config], {
+        ...options, env: { ...childEnv, STRADDLE_BASE_URL: undefined },
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 512 * 1024,
+      });
+      const runtimeContext = contextCheck.error || contextCheck.signal
+        ? { error: 'Straddle CLI runtime context could not be read.' }
+        : contextCheck.status === 0
+          ? parseCliRuntimeContext(field(parseJson(contextCheck.stdout ?? ''), 'runtime_context'))
+          : undefined;
       return {
         present,
         workspace: parseCliWorkspace(field(parsed, 'workspace')),
+        runtimeContext,
         environmentsConfigured: parseEnvironmentsConfigured(field(parsed, 'environments_configured')),
       };
     };
@@ -1169,6 +1267,7 @@ function openCliStore(
         present: status.present,
         configPath: config,
         workspace: status.workspace,
+        ...(status.runtimeContext ? { runtimeContext: status.runtimeContext } : {}),
         environmentsConfigured: status.environmentsConfigured,
         ...sandboxActions,
       },

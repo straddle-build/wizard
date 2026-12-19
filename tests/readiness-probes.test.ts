@@ -540,8 +540,13 @@ rl.on('line', (line) => {
     const name = msg.params?.name;
     if (!sawInitialized) process.exit(10);
     if (name === 'straddle_api_read') {
-      const operationId = mode === 'fallback' ? 'listAccounts' : 'listCustomers';
-      if (JSON.stringify(msg.params.arguments) !== JSON.stringify({ operationId })) process.exit(11);
+      if (mode.startsWith('account-')) {
+        const args = msg.params.arguments;
+        if (args.operationId !== 'getAccount' || args.pathParams?.account_id !== 'acct_target') process.exit(11);
+      } else {
+        const operationId = mode === 'fallback' ? 'listAccounts' : 'listCustomers';
+        if (JSON.stringify(msg.params.arguments) !== JSON.stringify({ operationId })) process.exit(11);
+      }
     } else if (name !== 'straddle_get_account_context') process.exit(12);
     if (mode === 'revoked-rpc') {
       process.stdout.write(JSON.stringify({
@@ -562,7 +567,7 @@ rl.on('line', (line) => {
       }) + '\\n');
       return;
     }
-    if (mode === 'fallback' && name === 'straddle_get_account_context') {
+    if ((mode === 'fallback' || mode === 'account-fallback') && name === 'straddle_get_account_context') {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
         id: msg.id,
@@ -572,9 +577,10 @@ rl.on('line', (line) => {
     }
     const body = name === 'straddle_api_read'
       ? {
-          environment: mode === 'customer-wrong-env' ? 'production' : 'sandbox',
-          operationId: mode === 'customer-wrong-op' ? 'listAccounts' : msg.params.arguments.operationId,
-          status: mode === 'denied' ? 403 : 200,
+          environment: mode.endsWith('-wrong-env') ? 'production' : 'sandbox',
+          operationId: mode.endsWith('-wrong-op') ? 'listAccounts' : msg.params.arguments.operationId,
+          status: mode === 'denied' || mode === 'account-denied' ? 403 : 200,
+          data: { data: { id: mode === 'account-mismatch' ? 'acct_other' : 'acct_target' } },
         }
       : mode === 'direct' || mode === 'denied' || mode.startsWith('customer-')
         ? {
@@ -582,7 +588,11 @@ rl.on('line', (line) => {
             accounts: [],
             note: mode === 'customer-no-denial' ? undefined : 'This API key is not permitted to list accounts (403 on GET /v1/accounts).',
           }
-        : { environment: mode === 'wrong-env' ? 'production' : 'sandbox', accounts: [], accountsPageSize: 20 };
+        : {
+            environment: mode === 'wrong-env' ? 'production' : 'sandbox',
+            accounts: [{ id: 'acct_other' }, { id: mode === 'account-first-page' ? 'acct_target' : 'acct_second' }],
+            accountsPageSize: 20,
+          };
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
@@ -610,6 +620,22 @@ rl.on('close', () => {
   assert.equal(passed.cleanExit, true);
   assert.equal(passed.tool, 'straddle_get_account_context');
   assert.equal(passed.conflict, undefined);
+
+  const scoped = { expectedAccountId: 'acct_target' };
+  const onPage = await probe('account-first-page', scoped);
+  assert.equal(onPage.status, 'passed');
+  assert.equal(onPage.tool, 'straddle_get_account_context');
+  for (const mode of ['account-later-page', 'account-fallback']) {
+    const lookup = await probe(mode, scoped);
+    assert.equal(lookup.status, 'passed', mode);
+    assert.equal(lookup.tool, 'straddle_api_read', mode);
+  }
+  for (const mode of ['account-mismatch', 'account-wrong-env', 'account-wrong-op', 'account-denied', 'direct']) {
+    const mismatch = await probe(mode, scoped);
+    assert.equal(mismatch.status, 'failed', mode);
+    assert.equal(mismatch.authenticated, 'failed', mode);
+    assert.equal(mismatch.cleanExit, true, mode);
+  }
 
   const fallback = await probe('fallback');
   assert.equal(fallback.status, 'passed');
@@ -824,4 +850,72 @@ exit 1
   ], { encoding: 'utf8' });
   chmodSync(envFile, 0o600);
   assert.equal(sub.status, 0, sub.stdout + sub.stderr);
+});
+
+test('detectSandboxConflicts catches offline runtimeContext conflicts without leaking raw paths', () => {
+  const errored = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { error: 'Straddle CLI runtime context is invalid.' } },
+  );
+  assert.deepEqual(errored.map((c) => c.kind), ['account-conflict']);
+  assert.equal(errored[0]?.retryable, true);
+  assert.doesNotMatch(errored[0]?.detail ?? '', /\/home\/|\/Users\/|platform\.toml/);
+
+  const envMismatch = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { environment: 'https://production.straddle.com' } },
+  );
+  assert.deepEqual(envMismatch.map((c) => c.kind), ['env-conflict']);
+
+  const directWithActing = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    { runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'account', actingAccount: 'acct_emb_1' } },
+  );
+  assert.deepEqual(directWithActing.map((c) => c.kind), ['account-conflict']);
+  assert.match(directWithActing[0]?.detail ?? '', /Direct integration cannot use an embedded acting account/);
+
+  const directVsEmbedWorkspace = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    {
+      workspace: {
+        business_name: 'Embed Co',
+        workspace_type: 'saas',
+        organization_id: null,
+        account_id: null,
+        platform_id: 'plat_123',
+      },
+      runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'account' },
+    },
+  );
+  assert.deepEqual(directVsEmbedWorkspace.map((c) => c.kind), ['account-conflict']);
+
+  const marketplace = { integrationType: 'marketplace' } as const;
+  const workspace = { business_name: 'SaaS Co', workspace_type: 'saas' as const, organization_id: null, account_id: null, platform_id: 'plat_1' };
+  const workspaceMismatch = detectSandboxConflicts({}, { workspace, runtimeContext: marketplace });
+  assert.deepEqual(workspaceMismatch.map(c => c.kind), ['account-conflict']);
+  const modelMismatch = detectSandboxConflicts({}, { expectedModel: 'marketplace', access: 'Embed', runtimeContext: { integrationType: 'saas' } });
+  assert.deepEqual(modelMismatch.map(c => c.kind), ['account-conflict']);
+  const sharedMismatch = detectSandboxConflicts({}, { expectedModel: 'SaaS', workspace, runtimeContext: marketplace });
+  assert.deepEqual(sharedMismatch.map(c => c.kind), ['account-conflict']);
+  assert.deepEqual(detectSandboxConflicts({}, { expectedModel: 'marketplace', runtimeContext: marketplace }), []);
+
+  const saasVsDirectModel = detectSandboxConflicts(
+    { STRADDLE_ENVIRONMENT: 'sandbox' },
+    {
+      expectedModel: 'direct',
+      runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'saas', actingAccount: 'acct_emb_1' },
+    },
+  );
+  assert.deepEqual(saasVsDirectModel.map((c) => c.kind), ['account-conflict']);
+
+  assert.deepEqual(
+    detectSandboxConflicts(
+      { STRADDLE_ENVIRONMENT: 'sandbox' },
+      {
+        expectedModel: 'SaaS',
+        runtimeContext: { environment: 'https://sandbox.straddle.com', integrationType: 'saas', actingAccount: 'acct_emb_1' },
+      },
+    ),
+    [],
+  );
 });

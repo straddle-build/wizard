@@ -9,6 +9,7 @@ import { skillRoute, type SkillName } from './programs.ts';
 import type { Choices, Mode } from './receipt.ts';
 import {
   UPGRADE_CLI_HINT,
+  accountScope,
   cliStore,
   detectSandboxConflicts,
   environmentEnv,
@@ -133,6 +134,7 @@ export interface ReadinessReconcileInput {
   readonly configMtime?: string | null;
   readonly envWriteDecision?: EnvWriteDecision;
   readonly keyReplaced?: boolean;
+  readonly unconfirmedLogin?: boolean;
   readonly hasConflict?: boolean;
   readonly managedMcpAvailable?: boolean;
   readonly managedMcpConfigured?: boolean;
@@ -364,6 +366,7 @@ export function reconcileReadiness(
 
   const isSavedCli = current.credentials === 'saved-cli-sandbox' || current.credentials === 'saved-cli-production';
   if (previous) {
+    if (current.unconfirmedLogin) invalidatedReasons.push('unconfirmed-login');
     if (previous.environment !== current.environment) invalidatedReasons.push('environment-changed');
     if (previous.destination !== destination) invalidatedReasons.push('destination-changed');
     if (previous.credentials !== current.credentials) invalidatedReasons.push('credentials-changed');
@@ -439,7 +442,8 @@ export function reconcileReadiness(
     ...(appEnv !== 'not-needed' && previous?.appEnvFile ? { appEnvFile: previous.appEnvFile } : {}),
   };
 
-  const canCheckCli = current.session === 'wizard-managed' && current.credentials === 'saved-cli-sandbox' && accountScope !== 'unknown' && !current.hasConflict;
+  const canCheckCli = current.session === 'wizard-managed' && current.credentials === 'saved-cli-sandbox'
+    && !current.unconfirmedLogin && accountScope !== 'unknown' && !current.hasConflict;
   return {
     snapshot,
     invalidated,
@@ -512,10 +516,21 @@ export function readinessSource(
     ? environment === 'production' ? 'saved-cli-production' : 'saved-cli-sandbox'
     : shell && !unselected ? 'env-var' : 'none';
   const workspace = saved && sandbox?.kind !== 'connected' ? store?.workspace : undefined;
-  const access = normalizeAccess(sandbox?.kind === 'saved' ? undefined : sandbox?.access, workspace);
-  const accountScope = resolveAccountScope({ access, workspace });
+  const runtimeContext = saved && sandbox?.kind !== 'connected' ? store?.runtimeContext : undefined;
+  const access = sandbox?.kind !== 'saved' && sandbox?.access
+    ? normalizeAccess(sandbox.access, workspace)
+    : workspace
+      ? normalizeAccess(undefined, workspace)
+      : runtimeContext?.integrationType
+        ? runtimeContext.integrationType === 'account' ? 'direct' : 'embed'
+        : 'unknown';
+  const actingAccountId = access === 'embed' && isSafeAccountScope(runtimeContext?.actingAccount)
+    ? runtimeContext.actingAccount
+    : undefined;
+  const accountScope = resolveAccountScope({ access, workspace, actingAccountId });
   const configMtime = saved ? readConfigMtime(store?.configPath) : null;
-  return { store, credentials, workspace, access, accountScope, configMtime };
+  const unconfirmedLogin = Boolean(saved && !store?.environmentsConfigured?.includes(environment));
+  return { store, credentials, workspace, runtimeContext, actingAccountId, access, accountScope, configMtime, unconfirmedLogin };
 }
 
 export function skillsDownloadTarget(env: NodeJS.ProcessEnv): string {
@@ -560,7 +575,7 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
 
   const cli = input.cli ?? bundledCli();
   const hasShellKey = Boolean(input.env.STRADDLE_API_KEY?.trim());
-  const { store, credentials, workspace, access, accountScope, configMtime } = readinessSource(
+  const { store, credentials, workspace, runtimeContext, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(
     input.repo, input.env, environment, input.sandbox, platform, input.cliStoreResult,
   );
 
@@ -571,13 +586,14 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
       allowLocalBaseUrl: hasShellKey && credentials === 'env-var',
       rejectAmbiguousShellKey: input.sandbox?.kind === 'saved' || input.sandbox?.kind === 'connected',
       expectedModel: input.expectedModel,
-      access: input.sandbox?.access ?? (workspace ? workspaceAccess(workspace) : undefined),
+      access: input.sandbox?.access ?? (workspace ? workspaceAccess(workspace) : access === 'direct' ? 'Direct' : access === 'embed' ? 'Embed' : undefined),
       workspace,
+      runtimeContext,
       expectedAccountId: input.expectedAccountId,
     })
     : [];
   if (taskNeedsSandboxChecks && input.sandbox?.kind === 'saved' && input.sandbox.workspace
-    && resolveAccountScope({ workspace: input.sandbox.workspace }) !== accountScope) {
+    && resolveAccountScope({ workspace: input.sandbox.workspace }) !== resolveAccountScope({ workspace })) {
     conflicts.push({ kind: 'account-conflict', detail: 'The saved Sandbox workspace changed. Choose the connection again.', retryable: true });
   }
 
@@ -585,7 +601,7 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
   let managedMcpUnsupportedReason: string | undefined;
   const clientSupportsManaged = input.client !== null && supportsClientManagedMcp(input.client);
   const savedSlotSelected = credentials === 'saved-cli-sandbox' || credentials === 'saved-cli-production';
-  if (session === 'wizard-managed' && clientSupportsManaged && savedSlotSelected && conflicts.length === 0) {
+  if (session === 'wizard-managed' && clientSupportsManaged && savedSlotSelected && !unconfirmedLogin && conflicts.length === 0) {
     if (input.managedMcpServer !== undefined) {
       managedMcp = input.managedMcpServer ?? undefined;
     } else {
@@ -605,6 +621,7 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
     configMtime,
     envWriteDecision: input.envWriteDecision,
     keyReplaced: input.keyReplaced,
+    unconfirmedLogin,
     hasConflict: conflicts.length > 0,
     managedMcpAvailable: Boolean(managedMcp),
     managedMcpConfigured: Boolean(managedMcp),
@@ -623,14 +640,14 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
       if (reconciled.needsCliReachability || reconciled.needsCliAuth) {
         actions.push({
           id: 'check-cli-sandbox',
-          summary: 'Run read-only Straddle CLI Sandbox checks (reachability and live account/customer list)',
+          summary: 'Run read-only Straddle CLI Sandbox checks (reachability, live account or customer list, and account lookup if needed)',
           target: SANDBOX_ORIGIN,
         });
       }
       if (managedMcp && reconciled.needsApiMcp) {
         actions.push({
           id: 'check-managed-mcp',
-          summary: 'Run one read-only managed API MCP check via straddle mcp stdio',
+          summary: 'Check managed API MCP with straddle mcp stdio (read account context and look up the account if needed)',
           target: API_MCP_ENDPOINT,
         });
       }
@@ -647,11 +664,15 @@ export function upfrontSetupPlan(input: UpfrontSetupPlanInput): UpfrontSetupPlan
   }
   offlineSummary.push(cli.kind === 'bundled' ? `Straddle CLI: straddle ${cli.version} (bundled)` : 'Straddle CLI: not bundled');
   if (credentials === 'saved-cli-sandbox') {
+    const account = workspace && accountScope !== resolveAccountScope({ workspace }) ? ` · account ${accountScope}` : '';
     offlineSummary.push(
       workspace
-        ? `Sandbox login: saved Straddle CLI login (${workspace.business_name} · ${workspaceTypeLabel(workspace.workspace_type)})`
-        : 'Sandbox login: saved Straddle CLI login',
+        ? `Sandbox login: saved Straddle CLI login (${workspace.business_name} · ${workspaceTypeLabel(workspace.workspace_type)}${account})`
+        : accountScope !== 'unknown'
+          ? `Sandbox login: saved Straddle CLI login (account ${accountScope} · Embed)`
+          : 'Sandbox login: saved Straddle CLI login (account scope not set locally; sign in with `straddle auth login` or run `straddle setup --type saas` or `straddle setup --type marketplace`, then `straddle use-account <id>` for upfront checks, or verify in Setup)',
     );
+    if (unconfirmedLogin) offlineSummary.push('The CLI cannot confirm a saved Sandbox key. Verify the connection in Setup.');
   } else if (credentials === 'env-var') {
     offlineSummary.push('Sandbox login: STRADDLE_API_KEY in shell');
   } else if (input.sandbox?.kind === 'plan') {
@@ -757,6 +778,7 @@ export async function runUpfrontSetupChecks(
     };
   };
   let cliResult: CliAuthReadResult | undefined;
+  const expectedScope = opts.expectedAccountId ?? (plan.accountScope !== 'unknown' ? plan.accountScope : undefined);
   if (actionIds.has('check-cli-sandbox')) {
     const changed = changedLogin();
     if (changed) return changed;
@@ -772,7 +794,7 @@ export async function runUpfrontSetupChecks(
       workspace: plan.workspace,
       savedLogin: plan.credentials === 'saved-cli-sandbox',
       expectedModel: opts.expectedModel,
-      expectedAccountId: opts.expectedAccountId ?? plan.accountScope,
+      expectedAccountId: expectedScope,
       platform: opts.platform,
       signal: opts.signal,
     });
@@ -784,10 +806,10 @@ export async function runUpfrontSetupChecks(
     const nextScope = resolveAccountScope({
       access: nextAccess,
       workspace: resolvedWorkspace,
-      actingAccountId: opts.expectedAccountId && nextAccess === 'embed' && cliResult.accountId === opts.expectedAccountId ? opts.expectedAccountId : undefined,
+      actingAccountId: expectedScope && nextAccess === 'embed' && cliResult.accountId === expectedScope ? expectedScope : undefined,
       liveAccountId: cliResult.accountId,
     });
-    const scopeChanged = cliResult.authenticated === 'passed' && nextScope !== (opts.expectedAccountId ?? plan.accountScope);
+    const scopeChanged = cliResult.authenticated === 'passed' && nextScope !== (expectedScope ?? plan.accountScope);
     const conflict = cliResult.conflict ?? (scopeChanged
       ? { kind: 'account-conflict' as const, detail: 'The verified Sandbox scope differs from the selected workspace.', retryable: true }
       : undefined);
@@ -843,8 +865,11 @@ export async function runUpfrontSetupChecks(
     }
     opts.onProgress?.({ title: 'Checking managed API MCP…', completed: [...completed] });
     const verifyMcp = opts.verifyMcp ?? verifyManagedMcpRead;
+    const expectedAccountId = snapshot.access === 'embed' && expectedScope && expectedScope !== plan.workspace?.account_id
+      && accountScope(expectedScope, 'Embed', plan.workspace) === 'live-account' ? expectedScope : undefined;
     mcpResult = await verifyMcp(plan.managedMcp.command, plan.managedMcp.args, opts.env, {
       environment: plan.environment,
+      ...(expectedAccountId ? { expectedAccountId } : {}),
       cwd: opts.repo,
       platform: opts.platform,
       signal: opts.signal,

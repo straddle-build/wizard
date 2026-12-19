@@ -72,6 +72,7 @@ interface WorkerInput {
   mode?: Mode | null;
   approvedActions?: readonly UpfrontSetupAction['id'][];
   approvedConfigMtime?: string | null;
+  approvedAccountScope?: string;
   skipSandboxChecks?: boolean;
 }
 
@@ -159,7 +160,8 @@ async function runUnifiedSetupCheck(): Promise<void> {
     keyReplaced: data.keyReplaced,
   });
 
-  if (data.approvedActions?.some(id => id !== 'download-skills') && data.approvedConfigMtime !== plan.configMtime) {
+  if (data.approvedActions?.some(id => id !== 'download-skills')
+    && (data.approvedConfigMtime !== plan.configMtime || data.approvedAccountScope !== plan.accountScope)) {
     const detail = 'The saved Sandbox login changed. Confirm the connection again.';
     parentPort!.postMessage({
       kind: 'failed', reason: detail, conflict: { kind: 'account-conflict', detail, retryable: true },
