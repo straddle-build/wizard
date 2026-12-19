@@ -470,6 +470,7 @@ export class Workspace extends Prompter {
       readonly keyReplaced?: boolean;
       readonly approvedActions?: readonly UpfrontSetupAction['id'][];
       readonly approvedConfigMtime?: string | null;
+      readonly approvedAccountScope?: string;
       readonly skipSandboxChecks?: boolean;
     },
   ) {
@@ -494,6 +495,7 @@ export class Workspace extends Prompter {
           mode: answers.mode,
           approvedActions: setupOpts.approvedActions,
           approvedConfigMtime: setupOpts.approvedConfigMtime,
+          approvedAccountScope: setupOpts.approvedAccountScope,
           skipSandboxChecks: setupOpts.skipSandboxChecks,
         } : {}),
       },
@@ -1005,6 +1007,7 @@ export class Workspace extends Prompter {
           keyReplaced,
           approvedActions,
           approvedConfigMtime: setupPlan.configMtime,
+          approvedAccountScope: setupPlan.accountScope,
           skipSandboxChecks,
         });
         if (!result) break;
@@ -1111,11 +1114,11 @@ export class Workspace extends Prompter {
         this.keyReplaced = keyReplaced;
         this.invalidateEnvWriteDecision = invalidateEnvWriteDecision || savedNewKey;
         if (savedNewKey) {
-          const { credentials, access, accountScope, configMtime } = readinessSource(opts.repo, env, this.environment, activeSession);
+          const { credentials, access, accountScope, configMtime, unconfirmedLogin } = readinessSource(opts.repo, env, this.environment, activeSession);
           this.readiness = reconcileReadiness(undefined, {
             session: mode === 'manual' ? 'existing-session' : 'wizard-managed',
             client: client === 'existing' ? null : client,
-            environment: this.environment, credentials, access, accountScope, configMtime,
+            environment: this.environment, credentials, access, accountScope, configMtime, unconfirmedLogin,
           }).snapshot;
         } else {
           this.readiness = readiness;

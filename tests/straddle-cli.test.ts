@@ -218,6 +218,45 @@ test('cliStore parses workspace metadata, runs interactive auth login, and maps 
   assert.equal(probe.status, 0, probe.stdout + probe.stderr);
 });
 
+test('cliStore reads agent-context from the saved config and falls back only for older CLI commands', async () => {
+  const root = realpathSync(tempDir('cli-context'));
+  const { binary } = wizardInstall('platform package', root);
+  writeFiles(root, {
+    [binary.slice(root.length + 1)]: `#!${process.execPath}
+import { readFileSync } from 'node:fs';
+const [cmd, flag, config] = process.argv.slice(2);
+if (cmd === '--version') console.log('straddle 1.4.0');
+else if (cmd === 'auth' && flag === 'status') {
+  console.log(JSON.stringify({ authenticated: true, environment: 'sandbox', environments_configured: ['sandbox'],
+    workspace: { business_name: 'Example', workspace_type: 'saas', platform_id: 'plat_saved' } }));
+} else if (cmd === 'agent-context' && flag === '--config') {
+  if (process.env.STRADDLE_API_KEY || process.env.STRADDLE_ENVIRONMENT !== 'sandbox') process.exit(2);
+  const saved = /base_url = "([^"]+)"/.exec(readFileSync(config, 'utf8'))[1];
+  const runtime_context = { environment: process.env.STRADDLE_BASE_URL || saved, integration_type: 'saas', acting_account: 'acct_saved' };
+  console.log(JSON.stringify({ catalog: 'x'.repeat(process.env.OVERSIZED ? 600000 : 120000), runtime_context }));
+  if (process.env.OLDER_CLI) process.exitCode = 1;
+} else process.exit(1);
+` });
+  const { cliStore } = await import(join(root, 'src', 'sandbox.ts')) as typeof import('../src/sandbox.ts');
+  const repo = nextRepo();
+  const home = realpathSync(tempDir('cli-context-home'));
+  writeFiles(home, { '.config/straddle/config.toml': 'base_url = "https://production.straddle.com"\n' });
+  const env = {
+    HOME: home, USERPROFILE: home, STRADDLE_ENVIRONMENT: 'production',
+    STRADDLE_API_KEY: 'sk_test_shell', STRADDLE_BASE_URL: 'https://sandbox.straddle.com',
+  };
+  const saved = cliStore(repo, env);
+  assert.deepEqual(saved.runtimeContext, {
+    environment: 'https://production.straddle.com', integrationType: 'saas', actingAccount: 'acct_saved',
+  });
+  const older = cliStore(repo, { ...env, OLDER_CLI: '1' });
+  assert.equal(older.present, true);
+  assert.equal(older.workspace?.platform_id, 'plat_saved');
+  assert.equal(older.runtimeContext, undefined);
+  const oversized = cliStore(repo, { ...env, OVERSIZED: '1' });
+  assert.ok(oversized.runtimeContext?.error);
+});
+
 test('a combined Setup through Test journey writes only on consent and retries a failed write on resume', {
   skip: !process.env.STRADDLE_REAL_CLI_BINARY,
 }, async () => {
@@ -404,6 +443,10 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   echo "{\\"authenticated\\":true,\\"verified\\":false,\\"source\\":\\"config\\",\\"environment\\":\\"sandbox\\",\\"environments_configured\\":[\\"sandbox\\"],\\"workspace\\":{\\"business_name\\":\\"E2E Co\\",\\"workspace_type\\":\\"saas\\",\\"organization_id\\":null,\\"account_id\\":null,\\"platform_id\\":\\"\${SCOPE_ID}\\"}}"
   exit 0
 fi
+if [ "$1" = "agent-context" ] && [ -s "$HOME/.config/straddle/platform.toml" ]; then
+  echo '{"runtime_context":{"integration_type":"saas","acting_account":"acct_embed_e2e_1"}}'
+  exit 0
+fi
 if [ "$1" = "doctor" ]; then
   if [ "$2" = "--help" ]; then echo "Usage: straddle doctor [flags]"; exit 0; fi
   echo '{"base_url":"https://sandbox.straddle.com","api":"reachable (12ms)","auth":"configured","environment_conflict":false}'
@@ -457,7 +500,7 @@ exit 1
 }
 
 test('Workspace asks once through launch, respects declines, and reuses a new browser login', async () => {
-  for (const choice of ['Continue without checking', 'Plan without credentials', 'Run Sandbox checks', 'Rotate during consent', 'Run Setup without a key']) {
+  for (const choice of ['Continue without checking', 'Plan without credentials', 'Run Sandbox checks', 'Rotate during consent', 'Switch account during consent', 'Run Setup without a key']) {
     const { root, cwd, claude, baseEnv, reads } = readinessInstall();
     const { Workspace } = await import(join(root, 'src', 'preview.ts')) as typeof import('../src/preview.ts');
     const { start } = await import(join(root, 'src', 'journey.ts')) as typeof import('../src/journey.ts');
@@ -466,7 +509,8 @@ test('Workspace asks once through launch, respects declines, and reuses a new br
     let confirmed = false;
     let launch = false;
     const verify = choice === 'Run Sandbox checks';
-    const rotate = choice === 'Rotate during consent';
+    const switchAccount = choice === 'Switch account during consent';
+    const rotate = choice === 'Rotate during consent' || switchAccount;
     const keyless = choice === 'Run Setup without a key';
     const planOnly = rotate || choice === 'Plan without credentials';
     const workspace = new Workspace({
@@ -487,7 +531,8 @@ test('Workspace asks once through launch, respects declines, and reuses a new br
           assert.match(page.lines.join('\n'), /Separate approvals still apply/);
           assert.deepEqual(reads(), []);
           if (rotate) {
-            utimesSync(join(baseEnv.HOME, '.config', 'straddle', 'config.toml'), 1, 1);
+            if (switchAccount) writeFiles(baseEnv.HOME, { '.config/straddle/platform.toml': 'current_account = "acct_embed_e2e_1"\n' });
+            else utimesSync(join(baseEnv.HOME, '.config', 'straddle', 'config.toml'), 1, 1);
             return choose('Run Sandbox checks');
           }
           return choose(choice);
@@ -666,7 +711,7 @@ test('upfront Sandbox verification persists readiness, emits exact verbatim hand
   assert.equal(reads().at(-1)?.startsWith('accounts list '), true, 'no MCP read after a revoked key');
 });
 
-test('real merged straddle-cli binary: set-token + setup --type saas + use-account drives agent-context scope, upfront checks, receipt handoff, reuse, and invalidation', {
+test('real CLI setup --type saas and use-account drive receipt handoff, reuse, and invalidation with stubbed CLI and MCP reads', {
   skip: !process.env.STRADDLE_REAL_CLI_BINARY,
 }, async () => {
   const realBinary = process.env.STRADDLE_REAL_CLI_BINARY!;
@@ -710,6 +755,7 @@ test('real merged straddle-cli binary: set-token + setup --type saas + use-accou
     const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH };
 
     const store1 = cliStore(repo, env);
+    utimesSync(store1.configPath, 3, 3);
     assert.equal(store1.present, true);
     assert.equal(store1.workspace, undefined);
     assert.deepEqual(store1.runtimeContext, {
@@ -749,9 +795,10 @@ test('real merged straddle-cli binary: set-token + setup --type saas + use-accou
           ? { reachability: 'passed', authenticated: 'passed', access: 'Embed', accountId: matched.id }
           : { reachability: 'passed', authenticated: 'failed', access: 'Embed', conflict: { kind: 'account-conflict', detail: 'Account not found', retryable: true } };
       };
-      const verifyMcp = async () => {
+      const verifyMcp = async (_command, _args, _env, opts) => {
         const resp = await fetch(stubBase + '/mcp');
         const body = await resp.json();
+        assert.ok(body.accounts.some(a => a.id === opts.expectedAccountId));
         return { status: body.environment === 'sandbox' ? 'passed' : 'failed', authenticated: 'passed', initialized: true, cleanExit: true };
       };
 
@@ -782,14 +829,12 @@ test('real merged straddle-cli binary: set-token + setup --type saas + use-accou
       );
       assert.doesNotMatch(JSON.stringify(loaded.receipt), new RegExp(secret1));
 
-      // Unchanged scope + configMtime reuses with 0 actions.
       const reused = upfrontSetupPlan({
         repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle, previousReadiness: res1.snapshot,
       });
       assert.deepEqual(reused.actions, []);
       assert.equal(reused.reconciled.invalidated, false);
 
-      // Switching acting account via real use-account invalidates.
       assert.equal(spawnSync(realBinary, ['use-account', 'acct_real_ctx_02'], { env }).status, 0);
       activeAccount = 'acct_real_ctx_02';
       const switched = upfrontSetupPlan({
@@ -804,9 +849,7 @@ test('real merged straddle-cli binary: set-token + setup --type saas + use-accou
       assert.equal(res2.ok, true);
       assert.equal(res2.snapshot.accountScope, 'acct_real_ctx_02');
 
-      // Rotating key via real set-token invalidates on config-changed.
       assert.equal(spawnSync(realBinary, ['auth', 'set-token', '--env', 'sandbox', '--stdin'], { env, input: secret2 }).status, 0);
-      utimesSync(store1.configPath, 3, 3);
       const rotated = upfrontSetupPlan({
         repo, env, skills: ['straddle-setup', 'straddle-integrate'], client: 'claude', mode: 'auto', resolvedBundle: bundle, previousReadiness: res2.snapshot,
       });

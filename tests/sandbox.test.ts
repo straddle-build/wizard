@@ -234,10 +234,12 @@ test('parseCliRuntimeContext allowlists fields, rejects secret-like acting accou
       actingAccount: 'acct_embed_42',
     },
   );
-  assert.equal(parseCliRuntimeContext({ acting_account: 'sk_test_secret_123456' }), undefined);
-  assert.equal(parseCliRuntimeContext({ acting_account: 'sk_live_secret_123456' }), undefined);
-  assert.equal(parseCliRuntimeContext({ acting_account: '~/.config/straddle/config.toml' }), undefined);
-  assert.equal(parseCliRuntimeContext({ acting_account: '-bad-flag' }), undefined);
+  for (const acting_account of ['sk_test_secret_123456', 'sk_live_secret_123456', '~/.config/straddle/config.toml', '-bad-flag', 'bad/id']) {
+    const invalid = parseCliRuntimeContext({ integration_type: 'saas', acting_account });
+    assert.ok(invalid?.error);
+    assert.ok(!JSON.stringify(invalid).includes(acting_account));
+  }
+  assert.deepEqual(parseCliRuntimeContext({ integration_type: 'saas', acting_account: null }), { integrationType: 'saas' });
   assert.equal(parseCliRuntimeContext(null), undefined);
 
   const errored = parseCliRuntimeContext({
