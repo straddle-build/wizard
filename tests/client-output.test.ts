@@ -79,6 +79,7 @@ test('Codex does not report OAuth for a foreign target, disabled server, or Auth
 test('standalone Codex registration shows the native OAuth sign-in prompt', async () => {
   const env = fakeClient('codex', {
     '--version': '0.156.1',
+    'mcp list --json': '[]',
     'mcp add straddle-api --url https://mcp.straddle.com/mcp': 'Open the authorization URL printed by Codex',
     'mcp add straddle-docs --url https://mcp.straddle.com/docs': 'Registered docs',
   });
