@@ -569,7 +569,35 @@ test('runUpfrontSetupChecks enforces reachable vs authenticated, stops on 401/co
     repo, env: {}, skills: ['straddle-setup'], client: 'claude', mode: 'auto', cli, resolvedBundle: bundle,
     cliStoreResult: fakeCliStore({ configPath: plan.cliConfigPath }), previousReadiness: mcpFailed.snapshot, managedMcpServer: mcp,
   });
+  assert.equal(retry.reconciled.snapshot.apiMcp, 'unavailable');
   assert.deepEqual(retry.actions.map(action => action.id), ['check-managed-mcp']);
+  const configChanged = reconcileReadiness(mcpFailed.snapshot, {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    credentials: 'saved-cli-sandbox',
+    accountScope: mcpFailed.snapshot.accountScope,
+    access: mcpFailed.snapshot.access,
+    client: 'claude',
+    configMtime: '9999999',
+    managedMcpAvailable: true,
+    managedMcpConfigured: true,
+  });
+  assert.equal(configChanged.invalidated, true);
+  assert.equal(configChanged.snapshot.apiMcp, 'managed-stdio-configured');
+  const keyReplaced = reconcileReadiness(mcpFailed.snapshot, {
+    session: 'wizard-managed',
+    environment: 'sandbox',
+    credentials: 'saved-cli-sandbox',
+    accountScope: mcpFailed.snapshot.accountScope,
+    access: mcpFailed.snapshot.access,
+    client: 'claude',
+    configMtime: mcpFailed.snapshot.configMtime,
+    keyReplaced: true,
+    managedMcpAvailable: true,
+    managedMcpConfigured: true,
+  });
+  assert.equal(keyReplaced.invalidated, true);
+  assert.equal(keyReplaced.snapshot.apiMcp, 'managed-stdio-configured');
 
   for (const deniedCase of [
     { name: 'explicit access-denied conflict', res: { status: 'failed' as const, authenticated: 'failed' as const, initialized: true, cleanExit: true, conflict: { kind: 'access-denied' as const, detail: 'HTTP 403 Forbidden', retryable: false }, detail: 'HTTP 403 Forbidden' }, kind: 'access-denied' },

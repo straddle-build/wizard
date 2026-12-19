@@ -419,6 +419,8 @@ export function reconcileReadiness(
         apiMcp = current.managedMcpAvailable === false ? defaultApiMcpStatus(current) : 'managed-stdio-verified';
       } else if (previous.apiMcp === 'managed-stdio-configured') {
         apiMcp = current.managedMcpAvailable === false ? defaultApiMcpStatus(current) : 'managed-stdio-configured';
+      } else if (previous.apiMcp === 'unavailable') {
+        apiMcp = 'unavailable';
       } else if (current.managedMcpConfigured) {
         apiMcp = 'managed-stdio-configured';
       } else {
