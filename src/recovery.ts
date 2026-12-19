@@ -45,7 +45,8 @@ const OMITTED_SCENARIO = /\b(?:skipped|declined|optional|not required|not applic
 const OMITTED_CHECK = new RegExp(`\\bnot run\\b|${OMITTED_SCENARIO.source}`, 'i');
 const PLACEHOLDER_CELL = /^(?:none|-|n\/a|\.+)$/i;
 const NETWORK_OR_SERVER_FAILURE = /\b(?:429|5\d\d|timeout|timed out|econnrefused|enotfound|econnreset|network|unreachable|dns|offline|rate[ -]?limit(?:ed|ing|s)?|too many requests)\b/i;
-const ACCOUNT_CONFLICT = /\b(?:account conflict|conflicting accounts?|wrong account|could not verify (?:sandbox |production )?account scope)\b|account scope.*(?:mismatch|conflict|disagree|does not match)/i;
+const ACCOUNT_CONFLICT = /\b(?:account conflict|account mismatch|conflicting accounts?|wrong account|could not verify (?:sandbox |production )?account scope)\b|account scope.*(?:mismatch|conflict|disagree|does not match)/i;
+const DENIED_ACCESS = /\bdenied access\b|\bdeclined approval\b/i;
 
 interface AuthSignal { readonly code: '401' | '403'; readonly detail: string }
 interface ConfigSignal { readonly kind: 'env-or-host' | 'live-key' | 'model-mismatch' | 'account-conflict'; readonly detail: string }
@@ -134,7 +135,54 @@ function rowMentions(row: Record<string, string>, pattern: RegExp): boolean {
 }
 
 function isNonBlockingCheck(result: string, row?: Record<string, string>): boolean {
+  if (DENIED_ACCESS.test(result) || (row && rowMentions(row, DENIED_ACCESS))) return false;
   return NON_BLOCKING_RESULT.test(result) || (row ? rowMentions(row, OMITTED_CHECK) : OMITTED_CHECK.test(result));
+}
+
+function extractNoPermittedRoute(text: string): string | null {
+  const match = /\bno permitted route\s*\(([^)]+)\)/i.exec(text);
+  if (match?.[1]) return cleanUntrusted(match[1]);
+  return /\bno permitted route\b/i.test(text) ? cleanUntrusted(text) : null;
+}
+
+function missingCapabilityDraft(
+  capability: string,
+  stepTitle: string,
+  extraRecheck: readonly string[] = [],
+): StopDraft {
+  const cleaned = cleanUntrusted(capability);
+  const label = cleaned || 'required capability';
+  return {
+    kind: 'step-blocked',
+    headline: `No permitted route for ${stepTitle}`,
+    summary: `${stepTitle} cannot continue because there is no permitted route (${label}).`,
+    action: `Restore ${label}, then retry ${stepTitle} without starting over.`,
+    canReconnectSandbox: false,
+    canRetryStep: true,
+    recheckItems: [label, ...extraRecheck],
+  };
+}
+
+function deniedAccessDraft(
+  detail: string,
+  stepTitle: string,
+  extraRecheck: readonly string[] = [],
+): StopDraft {
+  const cleaned = cleanUntrusted(detail);
+  const declined = /\bdeclined approval\b/i.test(cleaned);
+  return {
+    kind: 'step-blocked',
+    headline: declined ? `${stepTitle} stopped (approval declined)` : `${stepTitle} denied access`,
+    summary: declined
+      ? `${stepTitle} stopped because a required approval was declined (${cleaned}). Wizard will not bypass or relax the approval.`
+      : `${stepTitle} was denied access (${cleaned}). Wizard will not route around a denial or relax an approval.`,
+    action: declined
+      ? `Approve the required step when ready, then retry ${stepTitle} without starting over.`
+      : `Check account permissions and selection in Straddle Dashboard, then retry ${stepTitle} without starting over.`,
+    canReconnectSandbox: false,
+    canRetryStep: true,
+    recheckItems: [declined ? 'Required approval' : 'Account permissions and selection', ...extraRecheck],
+  };
 }
 
 // Commas inside a check's details belong to that check, e.g. "failed (OAuth, HTTP 503)".
@@ -237,6 +285,8 @@ interface ParsedSetupReport {
   readonly cliAuthFailure: AuthSignal | null;
   readonly apiMcpAuthFailure: AuthSignal | null;
   readonly missingApiKey: boolean;
+  readonly missingCapability: string | null;
+  readonly deniedAccess: string | null;
   readonly configConflict: ConfigSignal | null;
   readonly otherBlockers: readonly { readonly check: string; readonly detail: string }[];
 }
@@ -255,6 +305,8 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
   let cliAuthFailure: AuthSignal | null = null;
   let apiMcpAuthFailure: AuthSignal | null = null;
   let missingApiKey = false;
+  let missingCapability: string | null = null;
+  let deniedAccess: string | null = null;
   let configConflict: ConfigSignal | null = null;
   const otherBlockers: Array<{ check: string; detail: string }> = [];
 
@@ -320,7 +372,10 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
 
   for (const item of [...setupStatusItems(status.detail), ...blockingBullets]) {
     if (isNonBlockingCheck(item)) continue;
-    if (/docs mcp/i.test(item)) {
+    const noRoute = extractNoPermittedRoute(item);
+    if (noRoute) {
+      missingCapability ??= noRoute;
+    } else if (/docs mcp/i.test(item)) {
       if (!otherBlockers.some((b) => b.check === 'Docs MCP')) {
         otherBlockers.push({ check: 'Docs MCP', detail: cleanUntrusted(item) });
       }
@@ -330,12 +385,14 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
       recordConfig('model-mismatch', item);
     } else if (ACCOUNT_CONFLICT.test(item)) {
       recordConfig('account-conflict', item);
-    } else if (/environment not explicitly selected|resolved default only|STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL|not the sandbox host|environment other than sandbox|conflicting.*(?:environment|host)|host conflict|disagree/i.test(item)) {
+    } else if (/\bunsafe environment\b|environment not explicitly selected|resolved default only|STRADDLE_ENVIRONMENT|STRADDLE_BASE_URL|not the sandbox host|environment other than sandbox|conflicting.*(?:environments?|hosts?)|host conflict|disagree/i.test(item)) {
       recordConfig('env-or-host', item);
     } else if (/api mcp authenticated|straddle-api.*(?:oauth|401|403|unauthorized|expired|forbidden|revoked)|oauth.*straddle-api/i.test(item)) {
       if (!hasApiMcpRow) apiMcpAuthFailure ??= recordAuthFailure('API MCP authenticated', item);
     } else if (/(?:authenticated request\s*\(cli\)|sandbox (?:cli|key|token|session|credentials?)|(?:api |sandbox )?key).*(?:401|403|unauthorized|expired|forbidden|rejected|invalid|revoked)|\brevoked (?:api |sandbox )?key\b/i.test(item)) {
       if (!hasCliRow) cliAuthFailure ??= recordAuthFailure('Authenticated request (CLI)', item);
+    } else if (DENIED_ACCESS.test(item)) {
+      deniedAccess ??= cleanUntrusted(item);
     } else if (/\b(?:no api key|no sandbox key|missing (?:local )?(?:sandbox )?api key|STRADDLE_API_KEY is not set)\b/i.test(item)) {
       missingApiKey = true;
     }
@@ -347,6 +404,8 @@ function parseSetupReport(rawText: string): ParsedSetupReport | null {
     cliAuthFailure,
     apiMcpAuthFailure,
     missingApiKey,
+    missingCapability,
+    deniedAccess,
     configConflict,
     otherBlockers,
   };
@@ -424,6 +483,12 @@ function diagnoseSetupReport(
       ...(setup.apiMcpAuthFailure ? ['API MCP authenticated (straddle-api)'] : []),
       report,
     ]);
+  }
+  if (setup.deniedAccess) {
+    return deniedAccessDraft(setup.deniedAccess, 'Setup', [report]);
+  }
+  if (setup.missingCapability) {
+    return missingCapabilityDraft(setup.missingCapability, 'Setup', [report]);
   }
   if (setup.missingApiKey) {
     return sandboxAuthDraft('missing', 'Setup', 'Authenticated request (CLI)', [
@@ -741,20 +806,24 @@ function diagnoseStopReason(
   ctx: StopContext,
   managedMcp: boolean,
 ): StopDraft | null {
-  if (!raw || NETWORK_OR_SERVER_FAILURE.test(raw) || OMITTED_CHECK.test(raw) || /\b(?:straddle-docs|docs mcp)\b/i.test(raw)) return null;
+  if (!raw) return null;
+  const noRoute = extractNoPermittedRoute(raw);
+  if (noRoute) return missingCapabilityDraft(noRoute, ctx.stepTitle, [`${ctx.stepTitle} step`]);
+  if (NETWORK_OR_SERVER_FAILURE.test(raw) || /\b(?:straddle-docs|docs mcp)\b/i.test(raw)) return null;
+  if (OMITTED_CHECK.test(raw) && !DENIED_ACCESS.test(raw)) return null;
   const detail = cleanUntrusted(raw);
 
   if (!ctx.production && /\b(?:production key.*sandbox|sandbox.*production key|live (?:api )?key|sk_live_)\b/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'live-key-in-sandbox', detail, retryable: false }, ctx, managedMcp);
   }
-  if (/\b(?:host conflict|conflicting host)\b|STRADDLE_BASE_URL.*(?:conflict|disagree|(?:does not target|not) the (?:sandbox|production) host)/i.test(raw)) {
+  if (/\b(?:host conflict|conflicting hosts?)\b|STRADDLE_BASE_URL.*(?:conflict|disagree|(?:does not target|not) the (?:sandbox|production) host)/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'host-conflict', detail, retryable: false }, ctx, managedMcp);
   }
   if (/rejected the saved api key/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'revoked-key', detail, retryable: true }, ctx, managedMcp);
   }
-  if (/\b(?:env(?:ironment)? conflict|conflicting environment|wrong[_ ]environment)\b|STRADDLE_ENVIRONMENT.*(?:conflict|disagree|not (?:sandbox|production))/i.test(raw)) {
-    const retryable = /\bwrong[_ ]environment\b/i.test(raw) && !/STRADDLE_ENVIRONMENT/i.test(raw);
+  if (/\b(?:env(?:ironment)? conflict|conflicting environments?|wrong[_ ]environment|unsafe environment)\b|STRADDLE_ENVIRONMENT.*(?:conflict|disagree|not (?:sandbox|production))/i.test(raw)) {
+    const retryable = /\bwrong[_ ]environment\b/i.test(raw) && !/STRADDLE_ENVIRONMENT|\bunsafe environment\b/i.test(raw);
     return diagnoseSandboxConflict({ kind: 'env-conflict', detail, retryable }, ctx, managedMcp);
   }
   if (/\bshell[- ]cli[- ]conflict\b|shell.*STRADDLE_API_KEY.*saved.*CLI/i.test(raw)) {
@@ -770,6 +839,9 @@ function diagnoseStopReason(
     if (!managed || !ctx.production) {
       return mcpOauthDraft({ code, detail }, ctx.stepTitle, managed, `${ctx.stepTitle} step`);
     }
+  }
+  if (DENIED_ACCESS.test(raw)) {
+    return deniedAccessDraft(detail, ctx.stepTitle, [`${ctx.stepTitle} step`]);
   }
   if (/\b(?:revoked (?:api |sandbox |production )?key|key (?:is |was )?revoked|invalid (?:api )?key)\b|(?:sandbox|straddle|api key).*\b401\b|\b401\b.*\b(?:revoked|unauthorized)\b/i.test(raw)) {
     return diagnoseSandboxConflict({ kind: 'revoked-key', detail, retryable: true }, ctx, managedMcp);

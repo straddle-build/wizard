@@ -2206,7 +2206,7 @@ const RETRIED = 'This step is being retried after an earlier stop. Retrying is n
 
 const READ_ONLY_AUDIT_GUIDANCE = `Read-only audit phase: run straddle-audit steps 1 to 5 only, write only \`${AUDIT_REPORT}\`, and do not edit application source files or open \`06-recover.md\`.`;
 
-const EXISTING_SESSION_GUIDANCE = 'Use existing session: never assume inherited Wizard environment variables, PATH, or managed MCP. Check only the access this task needs; do not require CLI, local app env file, and hosted API MCP together for unrelated tasks. Never ask for an API key in chat. Stop on conflicting hosts, environments, accounts, a Production key in Sandbox, or a revoked key (401), keep the draft or plan, and retry only the affected step after correction.';
+const EXISTING_SESSION_GUIDANCE = 'Use existing session: never assume inherited Wizard environment variables, PATH, or managed MCP. Check only the access this task needs; do not require CLI, local app env file, and hosted API MCP together for unrelated tasks. An OAuth-connected agent can complete supported account reads without a local key; never report OAuth as SDK access or re-ask MCP auth when already connected. Offer gitignored Sandbox env file setup only when the next step runs the app. Never ask for an API key in chat. Stop on conflicting hosts, environments, accounts, a Production key in Sandbox, denied access (403 or declined approval), or a revoked key (401), keep the draft or plan, and retry only the affected step after correction.';
 
 function sessionReadiness(
   receipt: Receipt,

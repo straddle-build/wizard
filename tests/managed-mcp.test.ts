@@ -786,3 +786,100 @@ fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({ args, pluginDir
   assert.equal(existsSync(captured.pluginDir), false);
   assert.equal(existsSync(dirname(captured.pluginDir)), false);
 });
+
+test('zero-MCP task continues with verified CLI when neither straddle-api nor straddle-docs is available', async () => {
+  const { runUpfrontSetupChecks, upfrontSetupPlan } = await import('../src/readiness.ts');
+  const { diagnoseStop } = await import('../src/recovery.ts');
+  const { newReceipt } = await import('../src/receipt.ts');
+  const repo = tempDir('zero-mcp-repo');
+  const configPath = join(tempDir('zero-mcp-cfg'), 'config.toml');
+  writeFileSync(configPath, 'environment = "sandbox"\n');
+  const loaded = loadLocalBundle(SKILLS_SOURCE);
+  assert.ok(loaded.ok);
+  const mcp = managedMcpServer('/usr/local/bin/straddle', configPath, 'sandbox');
+  const plan = upfrontSetupPlan({
+    repo,
+    env: { HOME: tempDir('zero-mcp-home') },
+    skills: ['straddle-setup', 'straddle-plan', 'straddle-integrate'],
+    client: 'claude',
+    mode: 'auto',
+    sandbox: { kind: 'saved', access: 'Embed', workspace: { business_name: 'Zero MCP Co', workspace_type: 'saas', organization_id: 'org_1', account_id: null, platform_id: 'plat_1' } },
+    cli: { kind: 'bundled', dir: '/usr/local/bin', path: '/usr/local/bin/straddle', version: '1.4.0' },
+    cachedBundle: { ok: true, bundle: loaded.bundle },
+    cliStoreResult: { present: true, configPath, environmentsConfigured: ['sandbox'], workspace: { business_name: 'Zero MCP Co', workspace_type: 'saas', organization_id: 'org_1', account_id: null, platform_id: 'plat_1' } },
+    managedMcpServer: mcp,
+  });
+
+  const checked = await runUpfrontSetupChecks(plan, {
+    repo,
+    env: {},
+    verifyCli: async () => ({
+      reachability: 'passed',
+      authenticated: 'passed',
+      access: 'Embed',
+      workspace: { business_name: 'Zero MCP Co', workspace_type: 'saas', organization_id: 'org_1', account_id: null, platform_id: 'plat_1' },
+    }),
+    verifyMcp: async () => ({
+      status: 'failed',
+      authenticated: 'not-run',
+      initialized: false,
+      cleanExit: false,
+      detail: 'HTTP 503 service unavailable (straddle-api unreachable)',
+    }),
+  });
+  assert.equal(checked.ok, true);
+  assert.equal(checked.snapshot.cliAuth, 'passed');
+  assert.equal(checked.snapshot.apiMcp, 'unavailable');
+  assert.match(checked.mcpDetail ?? '', /503/);
+
+  const binDir = tempDir('zero-mcp-claude');
+  const capture = join(repo, 'claude-args.json');
+  writeFileSync(join(binDir, 'claude'), `#!${process.execPath}
+require('node:fs').writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
+process.exit(0);
+`);
+  chmodSync(join(binDir, 'claude'), 0o755);
+  const runDir = join(repo, '.straddle-wizard', 'runs', 'zero');
+  mkdirSync(runDir, { recursive: true });
+  const launched = await launchSession(
+    { client: 'claude', sessionId: null, skills: ['straddle-setup'], startedAt: new Date().toISOString(), endedAt: null, exit: null, changedFiles: [], evidenceLimits: [], checklist: [] },
+    { repo, env: { HOME: tempDir('zero-mcp-launch-home'), PATH: [binDir, dirname(process.execPath), '/usr/bin', '/bin'].join(':') }, io: capturePrompter().io, bundlePath: loaded.bundle.path, client: 'claude', mode: 'auto', exclude: [], offerLog: false },
+    loaded.bundle,
+    join(runDir, 'session.settings.json'),
+    'Straddle Wizard program: straddle-setup. Start at straddle-setup.',
+    null,
+    undefined,
+    {},
+  );
+  assert.equal(launched.code, 0);
+  assert.equal(launched.error, null);
+  const claudeArgs = JSON.parse(readFileSync(capture, 'utf8')) as string[];
+  assert.equal(claudeArgs.includes('--mcp-config'), false);
+  assert.equal(claudeArgs.includes('--strict-mcp-config'), false);
+
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.state = 'completed';
+  receipt.context.readiness = checked.snapshot;
+  const recovery = diagnoseStop({
+    receipt,
+    items: [],
+    setupReportText: [
+      '# Straddle Setup report',
+      '',
+      'Status: complete',
+      'Environment: https://sandbox.straddle.com, explicitly selected (Wizard-confirmed)',
+      'API key present: yes (saved CLI credentials), verified',
+      'Setup result: ready_with_warnings',
+      '',
+      '| Check | Result | Evidence |',
+      '| --- | --- | --- |',
+      '| Authenticated request (CLI) | passed (Wizard) | straddle accounts list |',
+      '| Docs MCP | unavailable (optional) | published docs / llms.txt |',
+      '| API MCP discovery | unavailable (optional) | CLI covers step |',
+      '| API MCP authenticated | not run (optional, API MCP unavailable) | |',
+    ].join('\n'),
+  });
+  assert.equal(recovery.kind, 'complete');
+  assert.equal(recovery.signInTarget, undefined);
+  assert.equal(recovery.canReconnectSandbox, false);
+});
