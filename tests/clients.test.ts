@@ -114,6 +114,17 @@ test('OpenCode merges per-session settings, respects other MCP servers and never
   assert.deepEqual(JSON.parse(fresh.env!.OPENCODE_CONFIG_CONTENT!).skills.paths, ['/bundle/skills']);
   assert.equal(env.OPENCODE_CONFIG_CONTENT, raw);
   assert.equal(readFileSync(config, 'utf8'), raw);
+  const bearerApi = { type: 'remote', url: API_MCP_URL, headers: { Authorization: 'Bearer {env:STRADDLE_API_KEY}' } };
+  const preserved = launchCommand({
+    ...LAUNCH,
+    client: 'opencode',
+    env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { 'straddle-api': bearerApi } }) },
+    resume: null,
+  });
+  assert.deepEqual(JSON.parse(preserved.env!.OPENCODE_CONFIG_CONTENT!).mcp, {
+    'straddle-api': bearerApi,
+    'straddle-docs': { type: 'remote', url: DOCS_MCP_URL },
+  });
 });
 
 test('Pi, OMP, and agy use interactive prompts and reopen only the requested session', () => {
@@ -628,6 +639,71 @@ test('agy adds only missing MCP servers and removes only exact owned HTTP endpoi
   const unreadable = await inspect({ status: 1 });
   assert.equal(mcpAddPlan(unreadable).kind, 'manual');
   assert.equal(mcpRemovePlan(unreadable).kind, 'manual');
+
+});
+test('mcpAddPlan preserves existing owned, Bearer, and foreign entries in Claude Code and Codex and fails closed when unverified', () => {
+  const baseClaude = {
+    name: 'claude' as const,
+    label: 'Claude Code',
+    version: '2.1.0',
+    loggedIn: true,
+    plugin: { state: 'missing' as const, version: null, verified: false },
+    marketplacePath: null,
+    marketplace: { state: 'missing' as const },
+    apiMcp: 'not declared',
+  };
+  const baseCodex = {
+    name: 'codex' as const,
+    label: 'Codex',
+    version: '0.40.0',
+    loggedIn: true,
+    plugin: { state: 'missing' as const, version: null, verified: false },
+    marketplacePath: null,
+    marketplace: { state: 'missing' as const },
+    apiMcp: 'not declared',
+  };
+
+  for (const state of [baseClaude, baseCodex]) {
+    const ownedApi = mcpAddPlan({
+      ...state,
+      mcpServers: { state: 'known', servers: { 'straddle-api': { state: 'owned', url: API_MCP_URL }, 'straddle-docs': { state: 'missing' } } },
+    });
+    assert.equal(ownedApi.kind, 'commands');
+    assert.deepEqual(ownedApi.commands.map((c) => c.args), [
+      state.name === 'claude'
+        ? ['mcp', 'add', '--transport', 'http', '-s', 'user', 'straddle-docs', DOCS_MCP_URL]
+        : ['mcp', 'add', 'straddle-docs', '--url', DOCS_MCP_URL],
+    ]);
+    assert.match(ownedApi.note, /Left existing straddle-api untouched/);
+    assert.doesNotMatch(ownedApi.note, /OAuth/);
+
+    const bothOwned = mcpAddPlan({
+      ...state,
+      mcpServers: { state: 'known', servers: { 'straddle-api': { state: 'owned', url: API_MCP_URL }, 'straddle-docs': { state: 'owned', url: DOCS_MCP_URL } } },
+    });
+    assert.equal(bothOwned.kind, 'nothing');
+
+    const foreignApi = mcpAddPlan({
+      ...state,
+      mcpServers: { state: 'known', servers: { 'straddle-api': { state: 'foreign', url: 'https://proxy.example/mcp' }, 'straddle-docs': { state: 'missing' } } },
+    });
+    assert.equal(foreignApi.kind, 'commands');
+    assert.equal(foreignApi.commands.length, 1);
+    assert.ok(foreignApi.commands[0]!.args.includes('straddle-docs'));
+    assert.match(foreignApi.note, /https:\/\/proxy\.example\/mcp/);
+
+    const bothForeign = mcpAddPlan({
+      ...state,
+      mcpServers: { state: 'known', servers: { 'straddle-api': { state: 'foreign', url: 'https://proxy.example/mcp' }, 'straddle-docs': { state: 'foreign', url: 'https://proxy.example/docs' } } },
+    });
+    assert.equal(bothForeign.kind, 'manual');
+
+    const unverified = mcpAddPlan({
+      ...state,
+      mcpServers: { state: 'unverified', reason: 'could not parse config' },
+    });
+    assert.equal(unverified.kind, 'manual');
+  }
 });
 
 test('OpenCode captures one new session from empty or preamble output, ignores unrelated projects and unsafe IDs, and never guesses on ambiguity', () => {
@@ -1415,18 +1491,17 @@ test('mcpAddPlan and applyFilePlan create, merge, stay idempotent, protect forei
       assert.equal(foreignOnlyPlan.steps.join('\n').includes(secret), false);
     }
 
-    // Owned entry with legacy header-auth config is migrated cleanly to keyless OAuth.
-    writeFileSync(configPath, JSON.stringify(tc.buildDoc({
+    // Owned entry with explicit Bearer/header auth is preserved instead of overwritten with OAuth.
+    const legacyRaw = JSON.stringify(tc.buildDoc({
       'straddle-api': tc.legacyApi,
       'straddle-docs': tc.expectedDocs,
-    })));
-    const updatePlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
-    assert.equal(updatePlan.kind, 'file', tc.client);
-    if (updatePlan.kind !== 'file') continue;
-    assert.deepEqual(updatePlan.actions, ['Update straddle-api']);
-    assert.deepEqual(applyFilePlan(updatePlan), { ok: true });
-    const updatedDoc = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-    assert.deepEqual(tc.readServers(updatedDoc)['straddle-api'], tc.expectedApi);
+    }));
+    writeFileSync(configPath, legacyRaw);
+    const preservePlan = mcpAddPlan(await inspectExtraMcpClient(tc.client, env, 'linux'));
+    assert.equal(preservePlan.kind, 'nothing', tc.client);
+    assert.match(preservePlan.note, /honored the existing Bearer configuration/i);
+    assert.equal(readFileSync(configPath, 'utf8'), legacyRaw);
+    assert.deepEqual(tc.readServers(JSON.parse(readFileSync(configPath, 'utf8')))['straddle-api'], tc.legacyApi);
   }
 
   // OpenCode V1 existing layout stays V1 on add so V1 and V2 keys are never mixed.
