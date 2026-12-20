@@ -539,9 +539,16 @@ test('F7 Inspector toggles both ways, yields to open app Dialog on resize, keeps
   appDialogOpen = false;
   harness.redraw();
 
-  // Now with no app dialog open at 80x24: Inspector modal shows and keeps Production strip visible above it
+  // Now with no app dialog open at 80x24: Inspector modal clears underlying body cleanly and keeps Production strip visible
   harness.assertContains('Inspector Details');
   harness.assertContains('PROD');
+  harness.assertAbsent('First', 'Narrow Inspector modal must occlude underlying body text');
+
+  // At 40x12 minimum viewport: Inspector modal fills width edge-to-edge with zero peeking body characters
+  harness.resize(VIEWPORTS.tiny.columns, VIEWPORTS.tiny.rows);
+  harness.assertContains('Inspector Details');
+  harness.assertAbsent('First', '40x12 Inspector modal must not leave peeking body fragments');
+  harness.resize(VIEWPORTS.standard.columns, VIEWPORTS.standard.rows);
 
   // F7 toggles narrow Inspector modal CLOSED as well as open
   harness.press('f7');

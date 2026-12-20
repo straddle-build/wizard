@@ -440,11 +440,12 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
   if (narrowInspectorModal && options.renderInspector) {
     // Keep the top bar and Sandbox/Production context strip visible above the narrow Inspector modal.
     const modalBounds = mainRect!.rows >= 6 ? mainRect! : frame.rect;
+    paint(frame, modalBounds, styles.base);
     StraddleDialog(frame, modalBounds, {
       id: 'shell-inspector-dialog',
       title: options.inspectorTitle ?? 'Inspector',
       open: true,
-      width: Math.min(72, modalBounds.columns - 2),
+      width: modalBounds.columns <= 48 ? modalBounds.columns : Math.min(72, modalBounds.columns - 2),
       height: Math.min(18, modalBounds.rows),
       mono,
       keys: key => {
@@ -609,7 +610,7 @@ export function StraddleDialog(frame: Frame, bounds: Rect, options: StraddleDial
   const mono = options.mono ?? isMonoFrame(frame);
   const styles = createStraddleStyles(mono);
   const rt = shellRuntimes.get(frame);
-  const maxWidth = Math.max(16, bounds.columns - 2);
+  const maxWidth = bounds.columns <= 48 ? Math.max(16, bounds.columns) : Math.max(16, bounds.columns - 2);
   const maxHeight = Math.max(5, bounds.rows);
   const width = Math.max(16, Math.min(options.width ?? 60, maxWidth));
   const height = Math.max(5, Math.min(options.height ?? 14, maxHeight));
