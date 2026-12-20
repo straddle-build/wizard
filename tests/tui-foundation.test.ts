@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import type { Key } from 'tui';
+import { getStreamLineReader } from '../src/terminal.ts';
 import { heldReturnBase, isEnter, resolveDisplayMode, TUI_MIN_COLUMNS, TUI_MIN_NODE_MAJOR, TUI_MIN_ROWS } from '../src/tui-app.ts';
 import {
   buildChain, canSplitDiff, INSPECTOR_INLINE_MIN_COLUMNS, parseUnifiedDiff, prepareDiffLayout,
@@ -199,6 +200,7 @@ test('buildChain accepts Choices integration types including SaaS and avoids ove
   const undecided = buildChain('not decided', 'not decided', null);
   assert.equal(undecided.find(n => n.id === 'account'), undefined);
   assert.equal(undecided.find(n => n.id === 'charge')?.sub, 'ACH (TBD)');
+  assert.match(saasNodes.find(n => n.id === 'paykey')?.keyRule ?? '', /R29 blocks the paykey/);
 });
 
 test('tokenizeCode handles all 7 syntaxes with language-scoped rules and strips terminal escapes', () => {
@@ -251,6 +253,13 @@ test('parseUnifiedDiff preserves in-hunk --- / +++ content lines, multi-file hea
     ' SELECT 2;',
     'diff --git a/logo.png b/logo.png',
     'Binary files a/logo.png and b/logo.png differ',
+    'diff --git a/old.ts b/new.ts',
+    'rename from old.ts',
+    'rename to new.ts',
+    'diff --git a/empty.ts b/empty.ts',
+    'new file mode 100644',
+    'diff --git a/gone.ts b/gone.ts',
+    'deleted file mode 100644',
   ].join('\n');
 
   const parsed = parseUnifiedDiff(sqlAndBinaryDiff);
@@ -260,7 +269,11 @@ test('parseUnifiedDiff preserves in-hunk --- / +++ content lines, multi-file hea
   const addRow = parsed.rows.find(r => r.kind === 'add');
   assert.equal(delRow?.text, '-- old SQL comment deleted');
   assert.equal(addRow?.text, '++ new plus-plus marker');
+  assert.ok(parsed.rows.some(r => r.kind === 'file' && r.text === 'a/schema.sql b/schema.sql'), 'First file header must be emitted');
   assert.ok(parsed.rows.some(r => r.kind === 'file' && r.text.includes('Binary files')));
+  assert.ok(parsed.rows.some(r => r.kind === 'file' && r.text === 'rename from old.ts'));
+  assert.ok(parsed.rows.some(r => r.kind === 'file' && r.text === 'new file mode 100644'));
+  assert.ok(parsed.rows.some(r => r.kind === 'file' && r.text === 'deleted file mode 100644'));
 
   const layoutSplit = prepareDiffLayout(parsed.rows, 100, true, 140);
   assert.equal(layoutSplit.mode, 'split');
@@ -273,6 +286,89 @@ test('parseUnifiedDiff preserves in-hunk --- / +++ content lines, multi-file hea
 });
 
 // ---------- 4. Shared Chrome, All Focus Rules, Dialog Ctrl+C, Resize, Ghostty ----------
+
+test('shell gives first focus to body over top Tabs naturally by draw order without a focus controller', rich, async () => {
+  const { createShellOptions, renderShellLayout, StraddleListbox } = await import('../src/tui-shell.ts');
+  const harness = await createFrameHarness({
+    ...createShellOptions({
+      mono: false,
+      view(frame) {
+        renderShellLayout(frame, {
+          activeTab: 'Home',
+          renderBody(bodyRect) {
+            StraddleListbox(frame, bodyRect, {
+              id: 'natural-body',
+              items: [{ value: 'a', label: 'Alpha' }],
+              defaultHighlighted: 'a',
+            });
+          },
+        });
+      },
+    }),
+    columns: 120,
+    rows: 34,
+  });
+  assert.equal(harness.focused(), 'natural-body/content');
+});
+
+test('createShellFocus prioritizes explicit request() over restore() on dialog close and clears stale beforeDialog', rich, async () => {
+  const { createShellFocus, createShellOptions, renderShellLayout, StraddleButton, StraddleDialog } = await import('../src/tui-shell.ts');
+  let dialogOpen = false;
+  const focus = createShellFocus('btn-a');
+  const harness = await createFrameHarness({
+    ...createShellOptions({
+      mono: false,
+      view(frame) {
+        renderShellLayout(frame, {
+          activeTab: 'Home',
+          dialogOpen,
+          focus,
+          renderBody(rect) {
+            StraddleButton(frame, { x: rect.x, y: rect.y, columns: 12, rows: 1 }, { id: 'btn-a', label: 'A', onPress: () => { } });
+            StraddleButton(frame, { x: rect.x, y: rect.y + 2, columns: 12, rows: 1 }, { id: 'btn-b', label: 'B', onPress: () => { } });
+            StraddleButton(frame, { x: rect.x, y: rect.y + 4, columns: 12, rows: 1 }, { id: 'btn-c', label: 'C', onPress: () => { } });
+          },
+          renderDialog(rect) {
+            StraddleDialog(frame, rect, {
+              id: 'focus-dlg',
+              title: 'Step',
+              open: dialogOpen,
+              width: 30,
+              height: 6,
+              onOpenChange: open => { dialogOpen = open; },
+              renderContent(inner) {
+                StraddleButton(frame, { x: inner.x, y: inner.y + 1, columns: 10, rows: 1 }, {
+                  id: 'dlg-ok', label: 'OK', primary: true, onPress: () => { },
+                });
+              },
+            });
+          },
+        });
+      },
+    }),
+    columns: 80,
+    rows: 24,
+  });
+  assert.equal(harness.focused(), 'btn-a/content');
+  dialogOpen = true;
+  harness.redraw();
+  assert.equal(harness.focused(), 'dlg-ok/content');
+  // Both restore() and an explicit request('btn-b') run during close -> explicit request must win
+  focus.restore();
+  focus.request('btn-b');
+  dialogOpen = false;
+  harness.redraw();
+  assert.equal(harness.focused(), 'btn-b/content');
+
+  // Reopen and close with normal restore -> must restore btn-b (NOT stale btn-a from previous dialog)
+  dialogOpen = true;
+  harness.redraw();
+  assert.equal(harness.focused(), 'dlg-ok/content');
+  dialogOpen = false;
+  focus.restore();
+  harness.redraw();
+  assert.equal(harness.focused(), 'btn-b/content');
+});
 
 test('shell chrome renders body before Tabs, disables typeahead collisions, restores focus, and handles Ctrl+C / Ghostty inside Dialogs', rich, async () => {
   const { createKeymap, text } = await import('tui');
@@ -465,9 +561,14 @@ test('F7 Inspector toggles both ways, yields to open app Dialog on resize, keeps
           contextLeft: 'F2 ./club-dues',
           contextRight: 'F5 Codex',
           environment: 'production',
-          inspectorOpen,
-          inspectorTitle: 'Revision Impact',
-          onInspectorClose: () => { inspectorOpen = false; },
+          inspector: {
+            open: inspectorOpen,
+            title: 'Revision Impact',
+            onClose: () => { inspectorOpen = false; },
+            render(rect) {
+              text(frame, rect.x, rect.y, 'Inspector Details', undefined, rect);
+            },
+          },
           dialogOpen: appDialogOpen,
           focus: focusCtrl,
           renderBody(bodyRect) {
@@ -482,9 +583,6 @@ test('F7 Inspector toggles both ways, yields to open app Dialog on resize, keeps
               primary: true,
               onPress: () => { },
             });
-          },
-          renderInspector(rect) {
-            text(frame, rect.x, rect.y, 'Inspector Details', undefined, rect);
           },
           renderDialog(rect) {
             StraddleDialog(frame, rect, {
@@ -577,7 +675,7 @@ test('F7 Inspector toggles both ways, yields to open app Dialog on resize, keeps
 test('reusable Straddle wrappers render controls and secret inputs block leaks, agent metadata, caret corruption, and pasted newlines', rich, async () => {
   const { treeFromPaths } = await import('tui');
   const {
-    createStraddleFilter, createStraddleMarkdown, drawStraddleMarkdown, drawStraddleMatches,
+    createFilter, createStraddleMarkdown, drawStraddleMarkdown, drawStraddleMatches,
     drawStraddleMeter, StraddleCheckboxGroup, StraddleForm, StraddleInput, StraddleRadioGroup,
     StraddleScrollArea, StraddleSelect, StraddleSwitch, StraddleTable, StraddleTabs, StraddleTree,
   } = await import('../src/tui-shell.ts');
@@ -588,7 +686,7 @@ test('reusable Straddle wrappers render controls and secret inputs block leaks, 
   let radioVal = 'direct';
   let checkedVals: readonly string[] = ['charges'];
   let selectVal = 'webhook';
-  const filter = createStraddleFilter();
+  const filter = createFilter();
   const treeItems = treeFromPaths(['src/webhooks.ts', 'src/charges.ts', 'package.json']);
   let mdCache: ReturnType<typeof createStraddleMarkdown> | undefined;
 
@@ -597,7 +695,7 @@ test('reusable Straddle wrappers render controls and secret inputs block leaks, 
     rows: 36,
     view(frame) {
       mdCache ??= createStraddleMarkdown(frame.styles, frame.theme);
-      const mdLines = mdCache.lines('## Plan\n\n- Use **idempotency** keys', 40);
+      const mdLines = mdCache.lines('## Plan\n\nUse **idempotency** keys on every charge request today', 20);
 
       StraddleTabs(frame, { x: 0, y: 0, columns: 60, rows: 1 }, {
         id: 'demo-tabs',
@@ -649,7 +747,7 @@ test('reusable Straddle wrappers render controls and secret inputs block leaks, 
         id: 'demo-form',
         fields: [{ name: 'idea', label: 'Idea', defaultValue: 'Tutoring app', maxLength: 280 }],
       });
-      StraddleScrollArea(frame, { x: 60, y: 12, columns: 50, rows: 6 }, {
+      StraddleScrollArea(frame, { x: 60, y: 12, columns: 22, rows: 6 }, {
         id: 'demo-scroll',
         total: mdLines.length,
         renderViewport(rect, offset) {
@@ -669,10 +767,20 @@ test('reusable Straddle wrappers render controls and secret inputs block leaks, 
   harness.press('enter');
   assert.equal(tablePick, 'sdk');
 
+  // Verify EVERY wrapper rendered its visible labels (not silently blank)
+  for (const label of ['Alpha', 'Beta', 'TypeScript', 'webhooks.ts', 'Auto-verify', 'Platform', 'Payouts', 'Webhook', 'Idea']) {
+    harness.assertContains(label);
+  }
+
   // Verify meter actually drew filled block characters on row 20
   assert.ok(harness.line(20).includes('█'), 'drawStraddleMeter must render filled meter cells');
   harness.assertContains('Quickstart');
-  harness.assertContains('idempotency');
+
+  // Narrow-width (20-col) Markdown wrapping puts tail word on a later line than heading/start
+  const idempPos = harness.find('idempotency');
+  const todayPos = harness.find('today');
+  assert.ok(idempPos && todayPos, 'Wrapped Markdown lines must include both early and trailing words');
+  assert.ok(todayPos.y > idempPos.y, `Expected narrow-width Markdown wrapping across lines, got y=${idempPos.y} and y=${todayPos.y}`);
 
   // Secret input: hidden from frame.agents, caret stays pinned to end across Home/Left/paste, newlines stripped
   const exposedSecretAgent = harness.frame.agents.find(a => a.ref === 'demo-secret');
@@ -699,7 +807,7 @@ test('drawObjectChain illuminates selected wires dynamically and fits 96x30 and 
     notifications: ['webhook'],
   });
 
-  let selected: 'account' | 'webhook' = 'account';
+  let selected: 'account' | 'funding' | 'webhook' = 'account';
   const harness = await createFrameHarness({
     columns: 110,
     rows: 16,
@@ -733,11 +841,24 @@ test('drawObjectChain illuminates selected wires dynamically and fits 96x30 and 
     harness.assertContains(label);
   }
 
-  // Tiny 44x8 pane still renders all key entities including Webhooks
-  harness.resize(44, 8);
-  for (const label of ['Customer', 'Paykey', 'Funding', 'Webhooks']) {
-    harness.assertContains(label);
-  }
+  // Tiny 40x7 pane with Funding selected scrolls compact rows so Funding stays visible and highlighted
+  selected = 'funding';
+  harness.resize(40, 7);
+  harness.assertContains('Funding');
+  harness.assertContains('Webhooks');
+
+  // Monochrome NO_COLOR parity on drawObjectChain
+  const monoChain = await createFrameHarness({
+    columns: 110,
+    rows: 16,
+    mono: true,
+    view(frame) {
+      drawObjectChain(frame, frame.rect, nodes, 'paykey', true);
+    },
+  });
+  monoChain.assertContains('Paykey');
+  monoChain.assertContains('Webhooks');
+  monoChain.assertMonoClean();
 });
 
 test('drawCodeLines and drawDiffView render Straddle colors, split/unified modes, dynamic gutters, negative offsets, and NO_COLOR parity', rich, async () => {
@@ -777,6 +898,17 @@ test('drawCodeLines and drawDiffView render Straddle colors, split/unified modes
     ' return keep;',
   ].join('\n'));
 
+  const monoCode = await createFrameHarness({
+    columns: 80,
+    rows: 4,
+    mono: true,
+    view(frame) {
+      drawCodeLines(frame, frame.rect, ['export const amount = 1000; // ok'], '.ts', true, 0);
+    },
+  });
+  monoCode.assertContains('amount');
+  monoCode.assertMonoClean();
+
   const splitLayout = prepareDiffLayout(parsed.rows, VIEWPORTS.splitDiff.columns, true, VIEWPORTS.splitDiff.columns);
   const splitHarness = await createFrameHarness({
     columns: VIEWPORTS.splitDiff.columns,
@@ -786,14 +918,20 @@ test('drawCodeLines and drawDiffView render Straddle colors, split/unified modes
     },
   });
   splitHarness.assertContains('1000');
-  splitHarness.assertContains('oldName');
-  splitHarness.assertContains('nextName');
+  // Split mode pairs oldName and nextName on the SAME row separated by '│'
+  const pairRow = splitHarness.screen().find(line => line.includes('oldName'));
+  assert.ok(pairRow && pairRow.includes('│') && pairRow.includes('nextName'), `Expected side-by-side split row, got: ${pairRow}`);
   const addPos = splitHarness.find('+ ');
   assert.ok(addPos);
   splitHarness.assertCell(addPos.x, addPos.y, { fg: PALETTE.string, bg: PALETTE.diffAddBg });
   const delPos = splitHarness.find('- ');
   assert.ok(delPos);
   splitHarness.assertCell(delPos.x, delPos.y, { fg: PALETTE.diffDelFg, bg: PALETTE.diffDelBg });
+
+  // Narrowing below 140 terminal cols (even with a precomputed split DiffLayout) falls back to unified mode
+  splitHarness.resize(100, 10);
+  const narrowOldRow = splitHarness.screen().find(line => line.includes('oldName'));
+  assert.ok(narrowOldRow && !narrowOldRow.includes('nextName'), 'Below 140 terminal cols must render unified, not clipped split');
 
   const monoUnified = await createFrameHarness({
     columns: 60,
@@ -811,7 +949,7 @@ test('drawCodeLines and drawDiffView render Straddle colors, split/unified modes
 // ---------- 7. Inline tui/prompt Adapter (Plain TTY Zero-ANSI, Shared Stream, EOF, Empty Items) ----------
 
 test('inline prompt adapter stays zero-ANSI on plain TTY and piped streams, shares stdin with Prompter, and handles EOF & empty lists safely', async () => {
-  // Plain mode on a TTY must NOT emit bracketed-paste ANSI escapes from numberedLine
+  // Plain, CI, and TERM=dumb modes on a TTY must NOT emit bracketed-paste ANSI escapes from numberedLine
   const ttyInput = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => { } });
   const ttyOutput = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
   let ttyWritten = '';
@@ -821,6 +959,44 @@ test('inline prompt adapter stays zero-ANSI on plain TTY and piped streams, shar
   const ttyAns = await plainTtyPrompts.text({ message: 'Prompt on plain TTY' });
   assert.equal(ttyAns, 'plain answer');
   assert.doesNotMatch(ttyWritten, /\x1b\[/, `Expected zero ANSI sequences on plain TTY, got: ${JSON.stringify(ttyWritten)}`);
+
+  // After a plain inline TTY read completes, the shared reader must stop listening and ignore bytes consumed by another TTY reader
+  const ttyReader = getStreamLineReader(ttyInput);
+  assert.equal(ttyReader.isListening(), false, 'TTY shared reader must not stay listening after nextLine() settles');
+  let otherReaderSaw = '';
+  const otherReader = (chunk: string | Buffer) => { otherReaderSaw += String(chunk); };
+  ttyInput.on('data', otherReader);
+  ttyInput.resume();
+  ttyInput.write('owned-by-another-reader\n');
+  await new Promise(resolve => setImmediate(resolve));
+  ttyInput.off('data', otherReader);
+  ttyInput.pause();
+  assert.equal(otherReaderSaw, 'owned-by-another-reader\n');
+  const secondRead = plainTtyPrompts.text({ message: 'Second TTY prompt' });
+  ttyInput.write('fresh-answer\n');
+  assert.equal(await secondRead, 'fresh-answer', 'Bytes consumed by another TTY reader while idle must not replay into later prompts');
+
+  // CI=1 and TERM=dumb on a TTY also avoid numberedLine bracketed-paste escapes
+  for (const envCase of [{ CI: '1' }, { TERM: 'dumb' }]) {
+    const inCase = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => { } });
+    const outCase = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+    let captured = '';
+    outCase.on('data', chunk => { captured += String(chunk); });
+    const pCase = createInlinePrompter({ input: inCase, output: outCase, plain: false, env: envCase });
+    const pending = pCase.text({ message: 'Env check' });
+    inCase.write('ok\n');
+    assert.equal(await pending, 'ok');
+    assert.doesNotMatch(captured, /\x1b\[/, `Expected zero ANSI escapes for ${JSON.stringify(envCase)}`);
+  }
+
+  // Stream error rejects pending & later nextLine() instead of impersonating EOF
+  const errIn = new PassThrough();
+  const errReader = getStreamLineReader(errIn);
+  const failingRead = errReader.nextLine();
+  errIn.destroy(new Error('EIO stdin'));
+  await assert.rejects(failingRead, /EIO stdin/);
+  await assert.rejects(errReader.nextLine(), /EIO stdin/);
+  assert.equal(errReader.isEof(), false);
 
   // Piped stream shared between Prompter and createInlinePrompter never loses buffered lines
   const sharedIn = new PassThrough();
@@ -848,11 +1024,15 @@ test('inline prompt adapter stays zero-ANSI on plain TTY and piped streams, shar
   assert.equal(await inline.multiselect({ message: 'Empty req', items: [], required: true }), null);
   assert.deepEqual(await inline.multiselect({ message: 'Empty opt', items: [], required: false }), []);
 
-  // Spinner & progress in plain mode write clean zero-ANSI lines
+  // Spinner & progress in plain mode print start lines immediately and stop lines cleanly without ANSI
+  const beforeLiveLen = written.length;
   const spin = inline.spinner({ message: 'Checking Sandbox' });
+  assert.match(written.slice(beforeLiveLen), /Checking Sandbox/, 'Fallback spinner must print start message immediately');
   spin.update('Verifying token');
   spin.stop('Sandbox ready');
+  const beforeProgLen = written.length;
   const prog = inline.progress({ message: 'Steps', max: 2 });
+  assert.match(written.slice(beforeProgLen), /Steps/, 'Fallback progress must print start message immediately');
   prog.update(1, 'Halfway');
   prog.stop('All steps verified');
 
@@ -867,6 +1047,7 @@ test('inline prompt adapter stays zero-ANSI on plain TTY and piped streams, shar
   assert.doesNotMatch(written, /\x1b\[/);
   assert.match(written, /Sandbox ready/);
   assert.match(written, /All steps verified/);
+  assert.equal(shouldUseInlineTuiPrompt({ input: ttyInput, output: ttyOutput, plain: false, env: {}, nodeMajor: 24, hasTui: true }), true);
   assert.equal(shouldUseInlineTuiPrompt({ input: sharedIn, output: sharedOut, plain: false, env: {}, nodeMajor: 24, hasTui: true }), false);
   assert.equal(shouldUseInlineTuiPrompt({ input: ttyInput, output: ttyOutput, plain: true, env: {}, nodeMajor: 24, hasTui: true }), false);
   assert.equal(shouldUseInlineTuiPrompt({ input: ttyInput, output: ttyOutput, plain: false, env: {}, nodeMajor: 22, hasTui: true }), false);
@@ -948,6 +1129,7 @@ test('Node-22-safe foundation modules load and degrade cleanly when optional tui
     cwd: ROOT,
     env: { ...process.env, CI: '', TERM: 'xterm-256color' },
     encoding: 'utf8',
+    timeout: 5000,
   });
   assert.equal(out.trim(), 'BLOCKED_OK');
 });

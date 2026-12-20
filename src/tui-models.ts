@@ -95,7 +95,7 @@ export function buildChain(
       api: 'createBridgeToken / createPlaidPaykey',
       states: 'pending · active · review · blocked',
       events: 'paykey.created.v1 · paykey.event.v1',
-      keyRule: 'Full paykey token (≠ id); encrypt; R29 blocks account',
+      keyRule: 'Full paykey token (≠ id); encrypt; R29 blocks the paykey',
       linksBy: 'customer_id → paykey',
     },
   );
@@ -375,7 +375,6 @@ export function parseUnifiedDiff(raw: string): { rows: DiffRow[]; added: number;
   let newRemaining = 0;
   let added = 0;
   let removed = 0;
-  let fileCount = 0;
 
   for (const rawLine of raw.replace(/\r\n?/g, '\n').split('\n')) {
     const line = sanitizeOneLine(rawLine);
@@ -383,11 +382,10 @@ export function parseUnifiedDiff(raw: string): { rows: DiffRow[]; added: number;
 
     if (!inHunk) {
       if (line.startsWith('diff --git ')) {
-        fileCount += 1;
-        if (fileCount > 1) rows.push({ kind: 'file', text: line.slice('diff --git '.length) });
+        rows.push({ kind: 'file', text: line.slice('diff --git '.length) });
         continue;
       }
-      if (line.startsWith('Binary files ') || line.startsWith('rename from ') || line.startsWith('rename to ') || line.startsWith('old mode ') || line.startsWith('new mode ')) {
+      if (/^(?:Binary files |rename (?:from|to) |(?:old|new|new file|deleted file) mode )/.test(line)) {
         rows.push({ kind: 'file', text: line });
         continue;
       }
@@ -433,8 +431,7 @@ export function parseUnifiedDiff(raw: string): { rows: DiffRow[]; added: number;
       } else if (line.startsWith('diff --git ')) {
         oldRemaining = 0;
         newRemaining = 0;
-        fileCount += 1;
-        if (fileCount > 1) rows.push({ kind: 'file', text: line.slice('diff --git '.length) });
+        rows.push({ kind: 'file', text: line.slice('diff --git '.length) });
       }
     }
   }

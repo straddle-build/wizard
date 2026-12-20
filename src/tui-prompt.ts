@@ -115,9 +115,10 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
     hasTui: options.hasTui,
   });
 
-  // Plain mode must emit zero ANSI control sequences (including bracketed-paste escapes from numberedLine) even on a TTY.
+  // Plain, CI, and TERM=dumb modes must emit zero ANSI control sequences (including numberedLine's bracketed-paste escapes).
   const readFallbackLine = async (promptText: string): Promise<string | null> => {
-    if (!plain && input.isTTY && input.setRawMode) {
+    const fallbackMode = resolveDisplayMode({ input, output, plain, env, hasTui: false, ignoreViewport: true });
+    if (fallbackMode !== 'lines' && input.isTTY && input.setRawMode) {
       return numberedLine(input, output, promptText, true);
     }
     if (promptText) output.write(promptText);
@@ -132,6 +133,7 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
   });
 
   const createLiveHandle = <T extends { stop: (ending?: string) => void; fail: (ending: string) => void }>(
+    startMessage: string,
     boot: (mod: Awaited<ReturnType<typeof loadTuiPrompt>>) => T,
     applyLatest: (handle: T) => void,
   ) => {
@@ -160,11 +162,14 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
         applyLatest(handle);
       }).catch(() => {
         rich = false;
+        writePlainLine(output, startMessage);
         if (pendingEnd) {
           flushPlain(pendingEnd.kind, pendingEnd.text);
           pendingEnd = undefined;
         }
       });
+    } else {
+      writePlainLine(output, startMessage);
     }
 
     return {
@@ -260,6 +265,7 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
     },
 
     async multiselect(opts) {
+      // Optional multiselect with zero choices validly selects []; required multiselect cannot be satisfied and returns null.
       if (opts.items.length === 0) return opts.required ? null : [];
       const msg = sanitizeOneLine(opts.message);
       const items = sanitizePromptItems(opts.items);
@@ -339,6 +345,7 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
     spinner(opts) {
       let latest = sanitizeOneLine(opts.message);
       const live = createLiveHandle(
+        latest,
         mod => mod.spinner({ message: latest, ...promptStreamOpts() }),
         handle => handle.update(latest),
       );
@@ -356,6 +363,7 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
       let latestMsg = sanitizeOneLine(opts.message);
       let latestVal = 0;
       const live = createLiveHandle(
+        latestMsg,
         mod => mod.progress({ message: latestMsg, max: opts.max, ...promptStreamOpts() }),
         handle => { if (latestVal > 0) handle.update(latestVal, latestMsg); },
       );

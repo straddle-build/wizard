@@ -32,15 +32,18 @@ export function getStreamLineReader(input: Input): StreamLineReader {
   const queue: string[] = [];
   let buffer = '';
   let ended = Boolean(input.readableEnded || input.destroyed || input.readable === false);
+  let failure: Error | undefined;
   let listening = false;
-  let waiting: ((line: string | null) => void) | null = null;
+  let reading = false;
+  let waiting: { resolve: (line: string | null) => void; reject: (error: Error) => void } | null = null;
 
   const push = (line: string) => {
     if (waiting) {
-      const resolve = waiting;
+      const waiter = waiting;
       waiting = null;
+      reading = false;
       input.pause();
-      resolve(line);
+      waiter.resolve(line);
     } else {
       queue.push(line);
     }
@@ -49,15 +52,25 @@ export function getStreamLineReader(input: Input): StreamLineReader {
   const finish = () => {
     if (ended) return;
     ended = true;
+    reading = false;
+    if (failure) {
+      buffer = '';
+      if (waiting) {
+        const waiter = waiting;
+        waiting = null;
+        waiter.reject(failure);
+      }
+      return;
+    }
     if (buffer.length > 0) {
       const trailing = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
       buffer = '';
       push(trailing);
     }
     if (waiting) {
-      const resolve = waiting;
+      const waiter = waiting;
       waiting = null;
-      resolve(null);
+      waiter.resolve(null);
     }
   };
 
@@ -66,6 +79,8 @@ export function getStreamLineReader(input: Input): StreamLineReader {
     listening = true;
     input.setEncoding('utf8');
     input.on('data', (rawChunk: string | Buffer) => {
+      // On a TTY, bytes read while no nextLine() waits belong to another reader such as numberedLine().
+      if (input.isTTY && !reading) return;
       const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
       let start = 0;
       let nl = chunk.indexOf('\n');
@@ -85,7 +100,10 @@ export function getStreamLineReader(input: Input): StreamLineReader {
     });
     input.once('end', finish);
     input.once('close', finish);
-    input.once('error', finish);
+    input.once('error', (err: unknown) => {
+      failure = err instanceof Error ? err : new Error(String(err));
+      finish();
+    });
     input.pause();
   };
 
@@ -96,23 +114,28 @@ export function getStreamLineReader(input: Input): StreamLineReader {
       if (!listening && !ended) listen();
       const queued = queue.shift();
       if (queued !== undefined) return Promise.resolve(queued);
-      if (ended) return Promise.resolve(null);
-      const { promise, resolve } = Promise.withResolvers<string | null>();
+      if (ended) return failure ? Promise.reject(failure) : Promise.resolve(null);
+      const { promise, resolve, reject } = Promise.withResolvers<string | null>();
+      const waiter = { resolve, reject };
       const onAbort = () => {
-        if (waiting === resolve) waiting = null;
+        if (waiting === waiter) waiting = null;
+        reading = false;
         input.pause();
         resolve(null);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      waiting = resolve;
+      waiting = waiter;
+      reading = true;
       input.resume();
       return promise.finally(() => {
+        if (waiting === waiter) waiting = null;
+        reading = false;
         signal?.removeEventListener('abort', onAbort);
         input.pause();
       });
     },
-    isEof: () => ended && queue.length === 0,
-    isListening: () => listening,
+    isEof: () => ended && !failure && queue.length === 0,
+    isListening: () => (input.isTTY ? reading : listening),
   };
 
   streamReaders.set(input, reader);

@@ -128,8 +128,10 @@ function drawCompactObjectChain(
     });
   }
 
+  const activeRow = rowsToDraw.findIndex(item => item.active);
+  const firstRow = activeRow >= 0 && mainBudget > 0 ? Math.max(0, activeRow - mainBudget + 1) : 0;
   let row = 0;
-  for (let i = 0; i < rowsToDraw.length && row < mainBudget; i++) {
+  for (let i = firstRow; i < rowsToDraw.length && row < mainBudget; i++) {
     const item = rowsToDraw[i]!;
     const style: StyleInput = mono
       ? (item.active ? { inverse: true, bold: true } : {})
@@ -373,9 +375,16 @@ export function drawDiffView(
   const start = clampOffset(offset);
   if (!mono) paint(frame, rect, { bg: PALETTE.canvas, fg: PALETTE.body });
 
-  const layout = Array.isArray(source)
-    ? prepareDiffLayout(source, rect.columns, splitMode, terminalColumns)
-    : source as DiffLayout;
+  const columnsForSplit = terminalColumns ?? frame.rect.columns;
+  const prepared = Array.isArray(source) ? undefined : (source as DiffLayout);
+  const layout = prepared && (prepared.mode === 'unified' || canSplitDiff(rect.columns, columnsForSplit))
+    ? prepared
+    : prepareDiffLayout(
+      prepared ? prepared.unifiedRows : (source as readonly DiffRow[]),
+      rect.columns,
+      prepared ? prepared.mode === 'split' : splitMode,
+      columnsForSplit,
+    );
   const numWidth = layout.numberWidth;
 
   if (layout.mode === 'unified') {

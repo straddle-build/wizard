@@ -68,16 +68,30 @@ jobs:
         env:
           STRADDLE_SKILLS_SOURCE: ${{ github.workspace }}/.straddle-skills
 
+  # Verifies Node 22.18 fallback safety (optional tui unresolvable / Node < 24 gate + compiled dist imports).
+  node-22-fallback:
+    name: node-22-fallback
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22.18"
+          cache: npm
+      - run: npm ci
+      - run: node --experimental-strip-types --test tests/tui-foundation.test.ts
+
   check:
     name: check
-    needs: [check-unit, journey]
+    needs: [check-unit, journey, node-22-fallback]
     if: always()
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
-      - name: Require both Linux jobs to pass
+      - name: Require all Linux jobs to pass
         run: |
           test "${{ needs.check-unit.result }}" = success
           test "${{ needs.journey.result }}" = success
+          test "${{ needs.node-22-fallback.result }}" = success
 
   # Real cmd.exe, PowerShell and taskkill behavior for Windows client launch, Claude settings and cancellation, plus
   # the payment review snapshot and the session-state contract on Windows paths.

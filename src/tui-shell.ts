@@ -2,7 +2,7 @@ import {
   Button, CheckboxGroup, Dialog, Form, Input, Listbox, RadioGroup, ScrollArea, Select, Switch, Table, Tabs, Tree,
   align, center, createFilter, createMarkdown, drawHelp, drawLines, drawMatches, drawMeter, findMatch,
   flattenTree, inset, paint, runApp, split, text, treeFromPaths, truncate, widthOf,
-  type AppOptions, type ButtonProps, type CheckboxGroupProps, type DialogProps, type Filter, type FormField,
+  type AppOptions, type ButtonProps, type CheckboxGroupProps, type DialogProps, type FormField,
   type FormProps, type Frame, type InputProps, type Key, type KeyHelpEntry, type Keymap, type Line,
   type ListboxItem, type ListboxProps, type MarkdownOptions, type MeterOptions, type RadioGroupProps, type Rect,
   type ScrollAreaProps, type SelectProps, type StyleInput, type Styles, type SwitchProps, type TableProps,
@@ -93,6 +93,7 @@ export function createShellFocus(initialTarget?: string): ShellFocusController {
         if (pending) {
           deferredAfterClose = pending;
           pending = undefined;
+          beforeDialog = undefined;
           frame.redraw();
           return;
         }
@@ -109,7 +110,7 @@ export function createShellFocus(initialTarget?: string): ShellFocusController {
         return;
       }
       if (deferredAfterClose) {
-        const candidates = fallbackCandidates.length ? fallbackCandidates : [deferredAfterClose, initialTarget];
+        const candidates = [deferredAfterClose, ...fallbackCandidates, initialTarget];
         deferredAfterClose = undefined;
         fallbackCandidates = [];
         tryFocus(frame, candidates);
@@ -131,6 +132,13 @@ export interface ShellToast {
   readonly tone?: BadgeTone;
 }
 
+export interface ShellInspectorOptions {
+  readonly open: boolean;
+  readonly title?: string;
+  readonly onClose: () => void;
+  readonly render: (rect: Rect) => void;
+}
+
 export interface ShellLayoutOptions {
   readonly activeTab: ShellTab;
   readonly tabs?: readonly ShellTab[];
@@ -147,10 +155,7 @@ export interface ShellLayoutOptions {
   readonly rightHint?: string;
   readonly rightHintTone?: BadgeTone;
   readonly toast?: ShellToast;
-  readonly inspectorOpen?: boolean;
-  readonly inspectorTitle?: string;
-  readonly onInspectorClose?: () => void;
-  readonly renderInspector?: (rect: Rect) => void;
+  readonly inspector?: ShellInspectorOptions;
   readonly dialogOpen?: boolean;
   readonly focus?: ShellFocusController;
   readonly renderBody: (bodyRect: Rect) => void;
@@ -369,19 +374,19 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     { cells: 1 },
   ]);
 
-  const inlineInspector = Boolean(options.inspectorOpen && mainRect!.columns >= INSPECTOR_INLINE_MIN_COLUMNS);
+  const inspector = options.inspector;
+  const inlineInspector = Boolean(inspector?.open && mainRect!.columns >= INSPECTOR_INLINE_MIN_COLUMNS);
   // Never mount narrow Inspector modal underneath an active app Dialog (prevents focus theft on resize).
   const narrowInspectorModal = Boolean(
-    options.inspectorOpen &&
+    inspector?.open &&
     !options.dialogOpen &&
-    mainRect!.columns < INSPECTOR_INLINE_MIN_COLUMNS &&
-    options.renderInspector,
+    mainRect!.columns < INSPECTOR_INLINE_MIN_COLUMNS,
   );
 
   let bodyRect = mainRect!;
   let inspectorInner: Rect | undefined;
 
-  if (inlineInspector) {
+  if (inlineInspector && inspector) {
     const inspectorWidth = Math.max(30, Math.min(48, Math.floor(mainRect!.columns * 0.34)));
     const [left, divider, right] = split(mainRect!, 'columns', [
       { grow: 1 },
@@ -393,7 +398,7 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     for (let y = divider!.y; y < divider!.y + divider!.rows; y++) {
       text(frame, divider!.x, y, '│', mono ? {} : { fg: PALETTE.hairline, bg: PALETTE.canvas }, divider!);
     }
-    const headerTitle = sanitizeOneLine(options.inspectorTitle ?? 'Inspector');
+    const headerTitle = sanitizeOneLine(inspector.title ?? 'Inspector');
     if (right!.rows >= 2) {
       text(frame, right!.x + 1, right!.y, truncate(headerTitle, Math.max(0, right!.columns - 2)), mono ? { bold: true } : { fg: PALETTE.paper, bg: PALETTE.card, bold: true }, right!);
       inspectorInner = { x: right!.x + 1, y: right!.y + 1, columns: Math.max(0, right!.columns - 2), rows: Math.max(0, right!.rows - 1) };
@@ -404,8 +409,8 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
 
   // Rule 1: Render screen body BEFORE top Tabs so primary body controls own initial focus.
   options.renderBody(bodyRect);
-  if (inlineInspector && inspectorInner && options.renderInspector) {
-    options.renderInspector(inspectorInner);
+  if (inlineInspector && inspectorInner && inspector) {
+    inspector.render(inspectorInner);
   }
 
   drawShellTopBar(frame, topRect!, {
@@ -437,28 +442,28 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
   const anyDialogOpen = Boolean(options.dialogOpen || narrowInspectorModal);
   options.focus?.syncDialog(frame, anyDialogOpen);
 
-  if (narrowInspectorModal && options.renderInspector) {
+  if (narrowInspectorModal && inspector) {
     // Keep the top bar and Sandbox/Production context strip visible above the narrow Inspector modal.
     const modalBounds = mainRect!.rows >= 6 ? mainRect! : frame.rect;
     paint(frame, modalBounds, styles.base);
     StraddleDialog(frame, modalBounds, {
       id: 'shell-inspector-dialog',
-      title: options.inspectorTitle ?? 'Inspector',
+      title: inspector.title ?? 'Inspector',
       open: true,
       width: modalBounds.columns <= 48 ? modalBounds.columns : Math.min(72, modalBounds.columns - 2),
       height: Math.min(18, modalBounds.rows),
       mono,
       keys: key => {
         if (key.event === 'press' && key.name === 'f7') {
-          options.onInspectorClose?.();
+          inspector.onClose();
           return true;
         }
         return false;
       },
       onOpenChange: open => {
-        if (!open) options.onInspectorClose?.();
+        if (!open) inspector.onClose();
       },
-      renderContent: inner => options.renderInspector?.(inner),
+      renderContent: inner => inspector.render(inner),
     });
   }
 
@@ -955,10 +960,6 @@ export function drawStraddleMeter(frame: Frame, rect: Rect, value: number, optio
     style: options?.style ?? (mono ? { bold: true } : { fg: PALETTE.wizard, bg: PALETTE.canvas }),
     track: options?.track ?? (mono ? { dim: true } : { fg: PALETTE.hairline, bg: PALETTE.canvas }),
   });
-}
-
-export function createStraddleFilter(): Filter {
-  return createFilter();
 }
 
 // Parameter order matches tui's drawMatches(frame, x, y, value, query, style?, clip?, match?) while sanitizing value.
