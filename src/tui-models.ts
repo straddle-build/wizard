@@ -340,9 +340,8 @@ export function tokenizeCode(rawLine: string, ext: string): CodeToken[] {
 export const SPLIT_DIFF_MIN_TERMINAL_COLUMNS = 140;
 export const SPLIT_DIFF_MIN_PANE_COLUMNS = 82;
 
-export function canSplitDiff(paneColumns: number, terminalColumns?: number): boolean {
-  if (terminalColumns !== undefined && terminalColumns < SPLIT_DIFF_MIN_TERMINAL_COLUMNS) return false;
-  return paneColumns >= SPLIT_DIFF_MIN_PANE_COLUMNS;
+export function canSplitDiff(paneColumns: number, terminalColumns: number): boolean {
+  return terminalColumns >= SPLIT_DIFF_MIN_TERMINAL_COLUMNS && paneColumns >= SPLIT_DIFF_MIN_PANE_COLUMNS;
 }
 
 export type DiffRow =
@@ -495,7 +494,7 @@ export function prepareDiffLayout(
   rows: readonly DiffRow[],
   paneColumns: number,
   splitMode: boolean,
-  terminalColumns?: number,
+  terminalColumns: number,
 ): DiffLayout {
   const numberWidth = Math.max(3, String(maxDiffLineNumber(rows)).length);
   if (splitMode && canSplitDiff(paneColumns, terminalColumns)) {

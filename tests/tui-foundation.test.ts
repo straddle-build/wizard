@@ -280,7 +280,7 @@ test('parseUnifiedDiff preserves in-hunk --- / +++ content lines, multi-file hea
   assert.equal(layoutSplit.totalRows, toSplitRows(parsed.rows).length);
   const layoutTooNarrowTerm = prepareDiffLayout(parsed.rows, 100, true, 120);
   assert.equal(layoutTooNarrowTerm.mode, 'unified');
-  assert.equal(canSplitDiff(81), false);
+  assert.equal(canSplitDiff(81, 140), false);
   assert.equal(canSplitDiff(82, 140), true);
   assert.equal(canSplitDiff(82, 139), false);
 });
