@@ -5,7 +5,8 @@ import { askHandoffLines, askPermissionNotice } from './ask.ts';
 import { ASK_NOTICE, askAboutChoice, inlineAnswer, inlineNoAgentMessage, resolveInlineAsk, type InlineOptions } from './choice-ask.ts';
 import { CLIENT_LABEL, type AskClientName } from './clients.ts';
 import type { Choices } from './receipt.ts';
-import { numberedLine, type Input, type Output } from './terminal.ts';
+import { getStreamLineReader, numberedLine, type Input, type Output, type StreamLineReader } from './terminal.ts';
+import { isCIEnv, resolveDisplayMode } from './tui-app.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
 import { connectSandbox, type ConnectSandboxOptions, type PendingSteps } from './workspace-sandbox.ts';
 import { Numbered, type Action } from './workspace-screen.ts';
@@ -17,78 +18,24 @@ export interface InteractiveShortcut<R> {
   readonly run: () => Promise<{ readonly kind: 'stay' } | { readonly kind: 'return'; readonly value: R }>;
 }
 
-// CI is set to any value but empty, false or 0. Read when called, since tests change the environment.
-const inCI = (): boolean => !['', 'false', '0'].includes(process.env.CI ?? '');
-
 export class Prompter {
   #input: Input;
   #output: Output;
   #plain: boolean;
   #color: boolean;
-  #lines: string[] = [];
-  #waiting: ((line: string | null) => void) | null = null;
-  #buffer = '';
-  #ended = false;
-  #listening = false;
+  #reader: StreamLineReader;
 
   constructor(input: Input, output: Output, plain = false) {
     this.#input = input;
     this.#output = output;
     this.#plain = plain;
+    this.#reader = getStreamLineReader(input);
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
-    this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !inCI();
-  }
-
-  // A full-screen view or a native agent may own the terminal before the first line prompt.
-  #listen(): void {
-    this.#listening = true;
-    const input = this.#input;
-    input.setEncoding('utf8');
-    input.on('data', (chunk: string) => {
-      this.#buffer += chunk;
-      const parts = this.#buffer.split(/\r?\n/);
-      this.#buffer = parts.pop() ?? '';
-      for (const line of parts) this.#push(line);
-    });
-    input.on('end', () => {
-      if (this.#buffer) this.#push(this.#buffer);
-      this.#buffer = '';
-      this.#ended = true;
-      this.#waiting?.(null);
-      this.#waiting = null;
-    });
-    input.pause();
-  }
-
-  #push(line: string): void {
-    if (this.#waiting) {
-      const resolve = this.#waiting;
-      this.#waiting = null;
-      resolve(line);
-    } else {
-      this.#lines.push(line);
-    }
+    this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !isCIEnv();
   }
 
   #nextLine(signal?: AbortSignal): Promise<string | null> {
-    if (signal?.aborted) return Promise.resolve(null);
-    if (!this.#listening) this.#listen();
-    const queued = this.#lines.shift();
-    if (queued !== undefined) return Promise.resolve(queued);
-    if (this.#ended) return Promise.resolve(null);
-    const { promise, resolve } = Promise.withResolvers<string | null>();
-    const onAbort = () => {
-      if (this.#waiting === resolve) this.#waiting = null;
-      this.#input.pause();
-      resolve(null);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    this.#waiting = resolve;
-    this.#input.resume();
-    return promise.finally(() => {
-      signal?.removeEventListener('abort', onAbort);
-      this.#input.pause();
-    });
+    return this.#reader.nextLine(signal);
   }
 
   bold(value: string): string {
@@ -111,7 +58,7 @@ export class Prompter {
   }
 
   get pipedEof(): boolean {
-    return !this.#input.isTTY && this.#ended && !this.#lines.length;
+    return !this.#input.isTTY && this.#reader.isEof();
   }
 
   get isInteractive(): boolean {
@@ -121,7 +68,7 @@ export class Prompter {
   // The start splash, drawn a line at a time over ~300 ms in a color terminal. A pipe, CI and a dumb terminal get none.
   async splash(): Promise<void> {
     const look = this.look;
-    if (!look || this.#plain || inCI() || process.env.TERM === 'dumb') return;
+    if (!look || this.#plain || isCIEnv() || process.env.TERM === 'dumb') return;
     for (const line of splash(look)) {
       this.say(line);
       if (look.color) await sleep(25);
@@ -141,15 +88,7 @@ export class Prompter {
   }
 
   get display() {
-    if (this.#plain || !this.isInteractive || !this.#input.setRawMode || inCI() || process.env.TERM === 'dumb') return 'lines';
-    if ((this.#output.columns ?? 0) < 40 || (this.#output.rows ?? 0) < 12 || Number.parseInt(process.versions.node) < 24) return 'numbered';
-    try {
-      import.meta.resolve('tui');
-      return 'tui';
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') return 'numbered';
-      throw error;
-    }
+    return resolveDisplayMode({ input: this.#input, output: this.#output, plain: this.#plain });
   }
 
   async ask(question: string): Promise<string | null> {
@@ -167,7 +106,7 @@ export class Prompter {
   }
 
   async connectSandbox(repo: string, env: NodeJS.ProcessEnv, pending: PendingSteps, opts?: Pick<ConnectSandboxOptions, 'openUrl'>) {
-    if (!this.#input.setRawMode || this.#listening) return undefined;
+    if (!this.#input.setRawMode || this.#reader.isListening()) return undefined;
     const screen = new Numbered({ stdin: this.#input, stdout: this.#output });
     try {
       await screen.discardInput();

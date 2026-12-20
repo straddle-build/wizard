@@ -6,8 +6,118 @@ import { setImmediate } from 'node:timers/promises';
 import { prepareCommand, resolveExecutable } from './exec-path.ts';
 import { sanitize } from './tui.ts';
 
-export type Input = NodeJS.ReadableStream & { isTTY?: boolean; isRaw?: boolean; setRawMode?(raw: boolean): unknown };
+export type Input = NodeJS.ReadableStream & {
+  isTTY?: boolean;
+  isRaw?: boolean;
+  readableEnded?: boolean;
+  destroyed?: boolean;
+  setRawMode?(raw: boolean): unknown;
+};
 export type Output = NodeJS.WritableStream & { isTTY?: boolean; columns?: number; rows?: number };
+
+export interface StreamLineReader {
+  readonly nextLine: (signal?: AbortSignal) => Promise<string | null>;
+  readonly isEof: () => boolean;
+  readonly isListening: () => boolean;
+}
+
+const MAX_LINE_BUFFER_CHARS = 1_048_576;
+const streamReaders = new WeakMap<Input, StreamLineReader>();
+
+// Shared lazy buffered line reader per Input stream so Prompter and inline prompts never attach duplicate stdin listeners.
+export function getStreamLineReader(input: Input): StreamLineReader {
+  const existing = streamReaders.get(input);
+  if (existing) return existing;
+
+  const queue: string[] = [];
+  let buffer = '';
+  let ended = Boolean(input.readableEnded || input.destroyed || input.readable === false);
+  let listening = false;
+  let waiting: ((line: string | null) => void) | null = null;
+
+  const push = (line: string) => {
+    if (waiting) {
+      const resolve = waiting;
+      waiting = null;
+      input.pause();
+      resolve(line);
+    } else {
+      queue.push(line);
+    }
+  };
+
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    if (buffer.length > 0) {
+      const trailing = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+      buffer = '';
+      push(trailing);
+    }
+    if (waiting) {
+      const resolve = waiting;
+      waiting = null;
+      resolve(null);
+    }
+  };
+
+  const listen = () => {
+    if (listening || ended) return;
+    listening = true;
+    input.setEncoding('utf8');
+    input.on('data', (rawChunk: string | Buffer) => {
+      const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
+      let start = 0;
+      let nl = chunk.indexOf('\n');
+      while (nl >= 0) {
+        const piece = chunk.slice(start, nl);
+        const combined = buffer ? buffer + piece : piece;
+        buffer = '';
+        push(combined.endsWith('\r') ? combined.slice(0, -1) : combined);
+        start = nl + 1;
+        nl = chunk.indexOf('\n', start);
+      }
+      if (start < chunk.length) {
+        const tail = chunk.slice(start);
+        const remaining = MAX_LINE_BUFFER_CHARS - buffer.length;
+        if (remaining > 0) buffer += tail.length > remaining ? tail.slice(0, remaining) : tail;
+      }
+    });
+    input.once('end', finish);
+    input.once('close', finish);
+    input.once('error', finish);
+    input.pause();
+  };
+
+  const reader: StreamLineReader = {
+    nextLine(signal?: AbortSignal): Promise<string | null> {
+      if (signal?.aborted) return Promise.resolve(null);
+      if (input.readableEnded || input.destroyed || input.readable === false) finish();
+      if (!listening && !ended) listen();
+      const queued = queue.shift();
+      if (queued !== undefined) return Promise.resolve(queued);
+      if (ended) return Promise.resolve(null);
+      const { promise, resolve } = Promise.withResolvers<string | null>();
+      const onAbort = () => {
+        if (waiting === resolve) waiting = null;
+        input.pause();
+        resolve(null);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      waiting = resolve;
+      input.resume();
+      return promise.finally(() => {
+        signal?.removeEventListener('abort', onAbort);
+        input.pause();
+      });
+    },
+    isEof: () => ended && queue.length === 0,
+    isListening: () => listening,
+  };
+
+  streamReaders.set(input, reader);
+  return reader;
+}
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
