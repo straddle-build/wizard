@@ -770,6 +770,7 @@ export function createWorkbenchController(
       targetModal.history = `${targetModal.history}\nQuestion: ${question}\nAnswer: ${stripAskPreamble(result.text)}`.slice(-8192);
       targetModal.phase = 'answered';
       askDraft = '';
+      pendingModalFocus = 'ask-followup';
       notifyRedraw();
     }).catch(error => {
       if (controller.signal.aborted || modal !== targetModal) return;
@@ -924,8 +925,6 @@ export function createWorkbenchController(
     if (caps.length) return { text: caps.join('  ·  '), tone: 'success' };
     return { text: '○ Setup  →  ○ Plan  →  ○ Build  →  ○ Test', tone: 'muted' };
   };
-
-  // ---------- TAB RENDERERS ----------
 
   const renderHomeBody = (frame: Frame, rect: Rect, mono: boolean) => {
     if (frame.focused.startsWith('home-hero-build')) {
@@ -1364,8 +1363,6 @@ export function createWorkbenchController(
     }
   };
 
-  // ---------- INSPECTOR RENDERER ----------
-
   const inspectorTitle = (host: WorkspaceTabHost): string => {
     if (activeTab === 'Workspace') return opts.workspaceTab.getInspectorTitle(host);
     if (activeTab === 'Investigate') {
@@ -1461,8 +1458,6 @@ export function createWorkbenchController(
     }
     renderBootstrapInspector(frame, rect, mono);
   };
-
-  // ---------- MODAL RENDERER ----------
 
   const handleModalKey = (key: Key): boolean => {
     if (!isFreshKey(key) || !modal) return false;
@@ -1732,7 +1727,6 @@ export function createWorkbenchController(
             }
             return;
           }
-          // phase === 'input'
           const active = resolveActiveClient();
           const headerText = active && supportsTask(active, 'ask')
             ? `${CLIENT_LABEL[active]} · Public Straddle Docs`
@@ -2185,7 +2179,6 @@ export function createWorkbenchController(
             });
             return;
           }
-          // confirm-save (Cancel-default: Return without saving is index 0)
           put(frame, inner, 0, `Sandbox verified · ${ov.access ?? 'Connected'}`, styles.badge('success', bg));
           put(frame, inner, 1, ov.saveReason ?? 'Save this Sandbox key for the Straddle CLI? Production stays untouched.', styles.panelMuted);
           const saveItems = [
@@ -2349,7 +2342,6 @@ export function createWorkbenchController(
           return;
         }
 
-        // dashboard-webhooks
         const guidance = wrap(dashboardWebhooksGuidance('selected', 'configure'), Math.max(10, inner.columns)).slice(0, 3);
         guidance.forEach((ln, i) => put(frame, inner, i, ln, styles.panel));
         if (ov.notice) put(frame, inner, 4, ov.notice, styles.badge('paper', bg));
@@ -2382,8 +2374,6 @@ export function createWorkbenchController(
       frame.focus(target);
     }
   };
-
-  // ---------- MAIN VIEW & KEYS ----------
 
   const currentScope = (): string => {
     if (activeTab === 'Investigate') return `inv-${invSub}`;
@@ -2490,7 +2480,6 @@ export function createWorkbenchController(
     const mono = monoEnv || isMonoFrame(frame);
     const inTextField = frame.focused.endsWith('/field');
 
-    // Global function/control chords work everywhere when no modal is open.
     if (key.ctrl && (key.base === 'p' || key.base === 'k')) {
       openModal({ kind: 'commands', query: '', idx: 0 });
       return true;
