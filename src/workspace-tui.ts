@@ -14,7 +14,7 @@ import { StraddleDialog, StraddleInput } from './tui-shell.ts';
 import {
   createStraddleStyles, createStraddleTheme, isMonoColor, PALETTE, type StraddleStyles,
 } from './tui-theme.ts';
-import type { DraftViewState } from './workbench-contract.ts';
+import type { DraftViewState, WorkbenchHostOptions } from './workbench-contract.ts';
 import { landscape } from './workspace-art.ts';
 import {
   clean, formatBody, matchingItems, searchable,
@@ -86,6 +86,19 @@ export class Terminal implements Screen {
   constructor(input: InputStream = process.stdin, output: Output = process.stdout) {
     this.stdin = input;
     this.stdout = output;
+  }
+
+  async runWorkbench(opts: WorkbenchHostOptions): Promise<number> {
+    this.release();
+    const { runWorkbenchTui } = await import('./workbench-tui.ts');
+    const { createWorkspaceTabController, inspectWorkbenchRepo } = await import('./workbench-workspace.ts');
+    return runWorkbenchTui({
+      ...opts,
+      input: this.stdin,
+      output: this.stdout,
+      workspaceTab: createWorkspaceTabController(),
+      inspectRepo: opts.inspectRepo ?? inspectWorkbenchRepo,
+    });
   }
 
   release() {

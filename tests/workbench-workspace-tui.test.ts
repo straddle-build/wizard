@@ -605,3 +605,45 @@ test('Workspace.configure attaches draftView and handles revert action by restor
   assert.equal(result, null);
   assert.deepEqual(seenDirty, [false, false, true, false]);
 });
+
+test('Workspace.home delegates to Terminal.runWorkbench, switches Home -> Workspace -> Quickstart, and exits cleanly on Esc', rich, async t => {
+  const dir = makeTempRepo(t, 'ws-workbench-e2e-');
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 34 });
+  let written = '';
+  output.on('data', chunk => { written += String(chunk); });
+
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  const screen = new Terminal(input, output);
+  const workspace = new Workspace(screen, 'Home', 'sandbox');
+  t.after(() => { workspace.release(); process.env = env; });
+
+  const runCalls: string[][] = [];
+  const homeDone = workspace.home(
+    { repo: dir, env: { HOME: dir, PATH: '/usr/bin:/bin', NO_COLOR: '1' }, environment: 'sandbox' },
+    async args => { runCalls.push(args); },
+  );
+
+  await new Promise(resolve => setTimeout(resolve, 60));
+  input.write(']');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  input.write('s');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  input.write('s');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  input.write('\x1b');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  input.write('\x1b');
+
+  const code = await homeDone;
+  assert.equal(code, 0);
+  assert.deepEqual(runCalls, []);
+  assert.match(written, /BUILD INTEGRATION/);
+  assert.match(written, /Quickstart · Isolated Sandbox app/);
+  assert.doesNotMatch(written, /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
+});
