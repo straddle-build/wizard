@@ -3,15 +3,22 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import type { ClientName } from '../src/clients.ts';
+import { IntegrationDraft } from '../src/integration-draft.ts';
+import { planDecisionLog } from '../src/plan-decisions.ts';
+import { Workspace } from '../src/preview.ts';
 import { INTEGRATION_PLAN, type WizardEnvironment } from '../src/programs.ts';
+import { newReceipt } from '../src/receipt.ts';
+import { computeRevisionImpact } from '../src/revision.ts';
 import { createShellFocus, createShellOptions, renderShellLayout } from '../src/tui-shell.ts';
 import type { BadgeTone } from '../src/tui-theme.ts';
 import type {
-  WorkbenchLaunchRequest, WorkbenchRepoSnapshot, WorkspaceSubTab, WorkspaceTabHost,
+  DraftViewState, WorkbenchLaunchRequest, WorkbenchRepoSnapshot, WorkspaceSubTab, WorkspaceTabHost,
 } from '../src/workbench-contract.ts';
 import { createWorkspaceTabController, inspectWorkbenchRepo } from '../src/workbench-workspace.ts';
+import type { Action, Page } from '../src/workspace-screen.ts';
 import { createFrameHarness, tuiTestOptions, VIEWPORTS } from './tui-frame.ts';
 
 const rich = tuiTestOptions(5000);
@@ -441,4 +448,160 @@ test('Workspace renders NO_COLOR=1 monochrome frames cleanly across Draft, Files
   rig.harness.assertMonoClean();
   rig.harness.type('s');
   rig.harness.assertMonoClean();
+});
+
+test('Terminal renders 2D topology, F7 Inspector (inline and narrow modal), and emits Esc Revert only when draftView is dirty', rich, async t => {
+  const { Terminal } = await import('../src/workspace-tui.ts');
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 140, rows: 38 });
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', CI: '', NO_COLOR: '1' };
+  const ui = new Terminal(input, output);
+  t.after(() => { ui.release(); process.env = env; });
+
+  const draft = new IntegrationDraft({
+    products: 'charges and payouts',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+    client: 'claude',
+    mode: 'auto',
+  });
+  const impact = computeRevisionImpact({
+    initial: {
+      language: 'TypeScript',
+      framework: 'Express',
+      answers: { ...draft.answers, products: 'charges' },
+      sdkSource: 'detected',
+    },
+    current: draft.snapshot('TypeScript', 'Express'),
+    context: { language: { value: 'TypeScript', source: 'detected' }, straddleSdk: null },
+  });
+  const dirtyView: DraftViewState = {
+    model: 'direct',
+    products: 'charges and payouts',
+    usage: { capabilities: ['charges'], notifications: ['webhook'], directApi: false, files: ['src/charges.ts'] },
+    impact,
+    dirty: true,
+  };
+
+  const actions: Action[] = [];
+  const app = ui.show({
+    kind: 'edit',
+    field: 0,
+    project: 'shop',
+    stack: 'TypeScript · Express',
+    editable: true,
+    correct: true,
+    privacy: true,
+    summary: draft.summary(),
+    lines: [],
+    draftView: dirtyView,
+    ...draft.editor('products'),
+  }, action => actions.push(action));
+
+  const screen = () => app.screen().join('\n');
+  assert.match(screen(), /✓ Charge/);
+  assert.match(screen(), /\+ Payout/);
+  assert.match(screen(), /REVISION IMPACT/);
+  assert.match(screen(), /Products: Charges → Charges and[\s\S]*payouts/);
+  assert.match(screen(), /Esc Revert/);
+
+  app.press('f7');
+  assert.doesNotMatch(screen(), /REVISION IMPACT/);
+  app.press('f7');
+  assert.match(screen(), /REVISION IMPACT/);
+
+  Object.assign(output, { columns: 80, rows: 24 });
+  output.emit('resize');
+  app.settle();
+  assert.doesNotMatch(screen(), /REVISION IMPACT/);
+  app.press('f7');
+  assert.match(screen(), /REVISION IMPACT/);
+  app.press('escape');
+  assert.deepEqual(actions, []);
+  assert.doesNotMatch(screen(), /REVISION IMPACT/);
+
+  app.press('escape');
+  assert.deepEqual(actions, [{ kind: 'revert' }]);
+
+  const planLog = planDecisionLog([
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | Charges | developer | Initial scope |',
+  ].join('\n'));
+  const cleanActions: Action[] = [];
+  ui.release();
+  const cleanUi = new Terminal(input, output);
+  t.after(() => cleanUi.release());
+  Object.assign(output, { columns: 140, rows: 38 });
+  const cleanApp = cleanUi.show({
+    kind: 'review',
+    title: 'Review your integration',
+    project: 'shop',
+    stack: 'TypeScript · Express',
+    editable: true,
+    summary: draft.summary(),
+    lines: ['Start with straddle-plan.'],
+    items: [{ label: 'Check skills' }, { label: 'Edit decisions' }],
+    index: 0,
+    draftView: { model: 'direct', products: 'charges', usage: null, planLog, planState: 'draft', dirty: false },
+  }, action => cleanActions.push(action));
+
+  assert.match(cleanApp.screen().join('\n'), /PLAN DECISIONS/);
+  assert.match(cleanApp.screen().join('\n'), /1 Products: Charges/);
+  assert.doesNotMatch(cleanApp.screen().join('\n'), /Esc Revert/);
+  cleanApp.press('escape');
+  assert.deepEqual(cleanActions, [{ kind: 'back' }]);
+});
+
+test('Workspace.configure attaches draftView and handles revert action by restoring baseline answers', async t => {
+  const repo = makeTempRepo(t, 'ws-revert-');
+  const receipt = newReceipt({ repo, program: 'integration', pid: process.pid });
+  receipt.client = null;
+  receipt.mode = 'manual';
+  receipt.context.choices = {
+    products: 'charges',
+    integrationType: 'direct',
+    sdk: 'TypeScript',
+    notificationPath: 'webhook endpoint',
+  };
+
+  let step = 0;
+  const seenDirty: boolean[] = [];
+  const workspace = new Workspace({
+    show(page: Page, send: (action: Action) => void) {
+      if (page.kind === 'busy') return;
+      if (page.draftView) seenDirty.push(page.draftView.dirty);
+      const actions: Action[] = [
+        { kind: 'choose', index: page.items.length - 1 },
+        { kind: 'jump', index: 0 },
+        { kind: 'choose', index: 2 },
+        { kind: 'revert' },
+        { kind: 'choose', index: 2 },
+      ];
+      const next = actions[step++];
+      assert.ok(next, `unexpected page #${step}: ${page.kind} "${page.title}"`);
+      queueMicrotask(() => send(next));
+    },
+    release() { },
+  });
+
+  workspace.project(repo);
+  const result = await workspace.configure(receipt.context, {
+    repo,
+    env: { HOME: repo, PATH: '/usr/bin:/bin' },
+    io: workspace,
+    exclude: [],
+    offerLog: false,
+    client: undefined,
+    mode: 'manual',
+  }, {}, receipt);
+
+  assert.equal(result, null);
+  assert.deepEqual(seenDirty, [false, false, true, false]);
 });

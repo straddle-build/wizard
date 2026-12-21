@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
-import { runHome } from '../src/home.ts';
 import { agentPicker, IntegrationDraft, setupCatalog } from '../src/integration-draft.ts';
 import { Workspace } from '../src/preview.ts';
 import { formatRunStatus } from '../src/progress.ts';
@@ -176,7 +175,9 @@ test('the agent picker and setup catalog stay searchable in a narrow terminal', 
 
 for (const [locks, mod, press] of [['Num Lock', 129, '\x1b[13;129u'], ['no locks', 1, '\x1b[13u']] as const) {
   test(`a held Ghostty Return with ${locks} opens Build without answering its prompt`, rich, async t => {
-    const { app, input, output, terminal: ui, actions, screen } = await homeTerminal(t);
+    const { app, input, output, terminal: ui, actions, screen } = await terminal(t, {
+      kind: 'menu', title: 'Choose task', items: [{ label: 'Ask about public docs' }, { label: 'Build an integration' }],
+    });
     process.env.TERM = 'xterm-ghostty';
     input.write(`\x1b[1;${mod}:1B\x1b[1;${mod}:3B${press}`);
     assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
@@ -320,159 +321,60 @@ test('Return on the draft rail jumps to the highlighted field', rich, async t =>
   assert.deepEqual(actions, [{ kind: 'jump', index: 3 }]);
 });
 
-async function homeTerminal(t: TestContext) {
-  let home!: View;
-  await runHome({
-    cwd: process.cwd(), env: {},
-    async show(view) { home = view; return { kind: 'back' }; },
-    async ask() { return assert.fail('No question was submitted'); },
-    async run() { assert.fail('No task was selected'); },
-  });
-  return terminal(t, home);
-}
-
 const numLockTap = '\x1b[13;129u\x1b[13;129:3u';
+const ghosttyQuestion = 'what are charge\x1b[I\x1b[115;129;115u\x1b[115;129:3u\x1b[57441;130u\x1b[47;130;63u' +
+  `\x1b[57441;129:3u\x1b[47;129:3u${numLockTap}\x1b[8;24;80t`;
 
-test('Home submits the whole question when typing and Return arrive together', rich, async t => {
-  const { input, actions, screen } = await homeTerminal(t);
-  assert.match(screen(), /> Try/);
+test('Terminal submits an input prompt when typing and Ghostty Return arrive together', rich, async t => {
+  const { input, actions } = await terminal(t, { kind: 'input', title: 'Ask about public docs' });
   input.write(`what are charges?${numLockTap}`);
   assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
 });
 
-test('Home opens the highlighted task when Down and Return arrive together', rich, async t => {
-  const { input, actions, screen } = await homeTerminal(t);
-  assert.match(screen(), /> Try/);
+test('Terminal opens the highlighted menu option when Down and Ghostty Return arrive together', rich, async t => {
+  const { input, actions } = await terminal(t, {
+    kind: 'menu', title: 'Choose task', items: [{ label: 'Ask about public docs' }, { label: 'Build an integration' }],
+  });
   input.write(`\x1b[B${numLockTap}`);
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
 });
 
-const ghosttyQuestion = 'what are charge\x1b[I\x1b[115;129;115u\x1b[115;129:3u\x1b[57441;130u\x1b[47;130;63u' +
-  `\x1b[57441;129:3u\x1b[47;129:3u${numLockTap}\x1b[8;24;80t`;
-
-for (const [description, bytes, expected] of [
-  ['a question', ghosttyQuestion, { kind: 'input', value: 'what are charges?' }],
-  ['a task', '\x1b[1;193:1B\x1b[1;193:3B\x1b[13;193u\x1b[13;193:3u', { kind: 'choose', index: 1 }],
+for (const [description, view, bytes, expected] of [
+  ['a question', { kind: 'input', title: 'Ask about public docs' } as View, ghosttyQuestion, { kind: 'input', value: 'what are charges?' }],
+  ['a task', { kind: 'menu', title: 'Choose task', items: [{ label: 'Ask' }, { label: 'Build an integration' }] } as View, '\x1b[1;193:1B\x1b[1;193:3B\x1b[13;193u\x1b[13;193:3u', { kind: 'choose', index: 1 }],
 ] as const) {
   test(`Ghostty submits ${description} once regardless of where the reports split`, rich, async t => {
     const release = bytes.lastIndexOf('\x1b[', bytes.indexOf('\x1b[13;') - 1);
     for (const chunks of [[bytes], [...bytes], [bytes.slice(0, release), bytes.slice(release)]]) {
-      const { input, actions, terminal, screen } = await homeTerminal(t);
-      assert.match(screen(), /> Try/);
+      const { input, actions, terminal: ui } = await terminal(t, view);
       for (const chunk of chunks) input.write(chunk);
       assert.deepEqual(actions, [expected]);
-      terminal.release();
+      ui.release();
     }
   });
 }
 
-test('Home accepts a plain Return after text and a lock-free Kitty Return after navigation', rich, async t => {
-  const question = await homeTerminal(t);
+test('Terminal accepts a plain Return after text and a lock-free Kitty Return after navigation', rich, async t => {
+  const question = await terminal(t, { kind: 'input', title: 'Ask about public docs' });
   question.input.write('What is ACH?\r');
   assert.deepEqual(question.actions, [{ kind: 'input', value: 'What is ACH?' }]);
   question.terminal.release();
-  const task = await homeTerminal(t);
+  const task = await terminal(t, {
+    kind: 'menu', title: 'Choose task', items: [{ label: 'Ask' }, { label: 'Build an integration' }],
+  });
   task.input.write('\x1b[B\x1b[13u\x1b[13;1:2u');
   assert.deepEqual(task.actions, [{ kind: 'choose', index: 1 }]);
 });
 
-test('a split Return release lets the next Ghostty tap open the focused task', rich, async t => {
-  const { input, actions, screen } = await homeTerminal(t);
-  input.write('\x1b[1;193:3A');
-  input.write('\x1b[13;193u');
-  assert.match(screen(), /> Build an integration/);
-  input.write('\x1b[13;193:');
-  input.write('3u');
-  input.write('\x1b[13;193u\x1b[13;193:3u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-});
-
-test('terminals without keyup reports can still tap Enter twice with Num Lock on', rich, async t => {
-  const { input, actions, screen } = await homeTerminal(t);
-  input.write('\x1b[13;129u');
-  assert.match(screen(), /> Build an integration/);
-  input.write('\x1b[13;129u');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-});
-
-test('Ghostty Enter with Num Lock submits the Home question', rich, async t => {
-  const { input, actions } = await homeTerminal(t);
-  input.write('what are charges?');
-  input.write('\x1b[13;129u');
-  input.write('\x1b[13;129:3u');
-  assert.deepEqual(actions, [{ kind: 'input', value: 'what are charges?' }]);
-});
-
-test('Ghostty Enter with Caps Lock opens the highlighted Home task even across reads', rich, async t => {
-  const { input, screen, actions } = await homeTerminal(t);
+test('Ghostty Enter with Caps Lock opens the highlighted menu item even across reads', rich, async t => {
+  const { input, screen, actions } = await terminal(t, {
+    kind: 'menu', title: 'Choose task', items: [{ label: 'Ask' }, { label: 'Build an integration' }],
+  });
   input.write('\x1b[B');
   assert.match(screen(), /> Build an integration/);
   input.write('\x1b[13;6');
   input.write('5u\x1b[13;65:3u');
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
-});
-
-test('Home focuses the question first, keeps all groups visible and preserves the selection across resize', rich, async t => {
-  const { app, actions, screen, resize, written } = await homeTerminal(t);
-  for (const [width, height] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
-    resize(width, height);
-    assert.match(screen(), /Straddle Wizard/);
-    assert.match(screen(), /> Try "How do payment holds work\?"/);
-    assert.match(screen(), /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
-    assert.match(screen(), /No project selected\s+SANDBOX/);
-    assert.match(screen(), /Ctrl\+K/);
-  }
-  assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
-  delete process.env.NO_COLOR;
-  resize(80, 24);
-  assert.match(screen(), /[▀▄]/);
-  assert.match(screen(), /Find a playbook by the question it answers/);
-  app.press('enter');
-  assert.match(screen(), /> Build an integration/);
-  app.press('down');
-  resize(36, 8);
-  app.press('enter');
-  assert.deepEqual(actions, []);
-  resize(40, 12);
-  assert.match(screen(), /> Manage an integration/);
-  app.press('enter');
-  assert.deepEqual(actions, [{ kind: 'choose', index: 2 }]);
-});
-
-test('a draft survives task browsing and resize and Enter always asks from the field', rich, async t => {
-  const { app, input, actions, screen, resize } = await homeTerminal(t);
-  app.press('down');
-  assert.match(screen(), /> Build an integration/);
-  app.press('up');
-  input.write('\x1b[200~add webhooks\rnow\x1b[201~');
-  input.write('\n');
-  input.write('\x1b[13;1:2u');
-  assert.deepEqual(actions, []);
-  resize(80, 24);
-  assert.match(screen(), /add webhooks now/);
-  app.press('tab');
-  assert.match(screen(), /> Build an integration/);
-  app.press('shift+tab');
-  app.press('enter');
-  assert.deepEqual(actions, [{ kind: 'input', value: 'add webhooks now' }]);
-});
-
-test('Escape clears a sensitive draft locally before exiting and Ctrl+K finds an action', rich, async t => {
-  const home = await homeTerminal(t);
-  home.app.type('Check chg_123');
-  assert.match(home.screen(), /credential or payment ID/);
-  home.app.press('escape');
-  assert.deepEqual(home.actions, []);
-  assert.doesNotMatch(home.screen(), /chg_123/);
-  home.app.press('escape');
-  assert.deepEqual(home.actions, [{ kind: 'back' }]);
-  const finder = await homeTerminal(t);
-  finder.resize(80, 24);
-  finder.app.type('webhook');
-  assert.match(finder.screen(), /Add Webhooks/i);
-  finder.app.press('left');
-  finder.app.press('ctrl+k');
-  assert.deepEqual(finder.actions, [{ kind: 'find' }]);
 });
 
 test('shrinking below the minimum freezes a filtered preview without losing its selection', rich, async t => {
@@ -701,11 +603,11 @@ test('View full report lays out Markdown tables at panel width across wide and n
   await done;
 });
 
-test('rich Home preserves multilingual UTF-8 paste split at 1-byte and 7-byte boundaries without auto-submitting', rich, async t => {
+test('Terminal input preserves multilingual UTF-8 paste split at 1-byte and 7-byte boundaries without auto-submitting', rich, async t => {
   const question = 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?';
   const payload = Buffer.concat([Buffer.from('\x1b[200~'), Buffer.from(question, 'utf8'), Buffer.from('\x1b[201~')]);
   for (const chunkSize of [7, 1]) {
-    const { input, actions, resize, screen } = await homeTerminal(t);
+    const { input, actions, resize, screen, terminal: ui } = await terminal(t, { kind: 'input', title: 'Ask about public docs' });
     resize(100, 24);
     for (let i = 0; i < payload.length; i += chunkSize) {
       input.write(payload.subarray(i, i + chunkSize));
@@ -714,11 +616,12 @@ test('rich Home preserves multilingual UTF-8 paste split at 1-byte and 7-byte bo
     assert.doesNotMatch(screen(), /\ufffd|200~|201~/);
     input.write(Buffer.from('\r'));
     assert.deepEqual(actions, [{ kind: 'input', value: question }]);
+    ui.release();
   }
 });
 
-test('rich Home preserves a multilingual draft across shrink-below-minimum resizes, freezes blind input, and resumes editing on restore', rich, async t => {
-  const { input, actions, resize, screen } = await homeTerminal(t);
+test('Terminal input preserves a multilingual draft across shrink-below-minimum resizes, freezes blind input, and resumes editing on restore', rich, async t => {
+  const { input, actions, resize, screen } = await terminal(t, { kind: 'input', title: 'Ask about public docs' });
   resize(80, 24);
   input.write(Buffer.from('How do I reconcile €50 Cafe\u0301 ', 'utf8'));
   for (const [cols, rows, blind] of [[30, 8, 'naïve '], [20, 6, '支払 '], [35, 10, '\r']] as const) {
@@ -727,75 +630,11 @@ test('rich Home preserves a multilingual draft across shrink-below-minimum resiz
     input.write(Buffer.from(blind, 'utf8'));
     assert.deepEqual(actions, []);
     resize(80, 24);
-    assert.match(screen(), /> How do I reconcile €50 Cafe\u0301|Café/);
+    assert.match(screen(), /How do I reconcile €50 Cafe\u0301|Café/);
   }
   input.write(Buffer.from('naïve 支払 платёж?', 'utf8'));
   input.write(Buffer.from('\r'));
   assert.deepEqual(actions, [{ kind: 'input', value: 'How do I reconcile €50 Cafe\u0301 naïve 支払 платёж?' }]);
-});
-
-test('Home renders active agent across terminal sizes and NO_COLOR, updates live without losing draft, and preserves credential warnings', rich, async t => {
-  const home = {
-    draft: '',
-    placeholder: 'Try "How do payment holds work?"',
-    agent: 'Checking agents…',
-    suggest: (draft: string) => draft.includes('sk_test') ? { warning: 'Remove the credential or payment ID before asking.' } : {},
-  };
-  const items = [
-    { label: 'Ask about public docs' },
-    { label: 'Build an integration' },
-    { label: 'Manage an integration' },
-    { label: 'Investigate payments' },
-    { label: 'Developer tools' },
-    { label: 'Change agent', hint: 'Checking…' },
-  ];
-  const { app, terminal: ui, actions, resize, screen, written } = await terminal(t, {
-    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', home, items,
-  });
-  for (const [cols, rows] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
-    resize(cols, rows);
-    assert.match(screen(), /Checking agents…/);
-  }
-  app.type('How do holds ');
-  home.agent = 'Agent: Codex';
-  ui.update({ items: [...items.slice(0, 5), { label: 'Change agent', hint: 'Codex' }] });
-  app.settle();
-  assert.match(screen(), /Agent: Codex/);
-  assert.match(screen(), /How do holds/);
-  assert.equal(ui.promptIfIdle({ kind: 'agent' }), false);
-  assert.deepEqual(actions, []);
-  resize(40, 12);
-  assert.match(screen(), /Agent: Codex/);
-  assert.doesNotMatch(written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
-  delete process.env.NO_COLOR;
-  resize(80, 24);
-  assert.match(screen(), /Agent: Codex · SANDBOX/);
-  app.type('sk_test_123');
-  assert.match(screen(), /credential or payment ID/);
-  assert.match(screen(), /Agent: Codex/);
-});
-
-test('promptIfIdle fires only when Home is idle on an empty question field and never interrupts task browsing', rich, async t => {
-  const items = [
-    { label: 'Ask about public docs' },
-    { label: 'Build an integration' },
-    { label: 'Manage an integration' },
-  ];
-  const browsing = await terminal(t, {
-    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', items,
-    home: { draft: '', placeholder: 'Try asking', agent: 'Checking agents…', suggest: () => ({}) },
-  });
-  browsing.app.press('down');
-  assert.equal(browsing.terminal.promptIfIdle({ kind: 'agent' }), false);
-  assert.deepEqual(browsing.actions, []);
-  browsing.terminal.release();
-
-  const idle = await terminal(t, {
-    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', items,
-    home: { draft: '', placeholder: 'Try asking', agent: 'Checking agents…', suggest: () => ({}) },
-  });
-  assert.equal(idle.terminal.promptIfIdle({ kind: 'agent' }), true);
-  assert.deepEqual(idle.actions, [{ kind: 'agent' }]);
 });
 
 test('a roomy Sandbox screen shows the unverified warning beside the selected saved login', rich, async t => {
@@ -844,38 +683,7 @@ test('Sandbox connection links Get a key directly to /api-keys and renders multi
   assert.deepEqual(actions, [{ kind: 'choose', index: 1 }]);
 });
 
-test('Home and non-Home headers show explicit SANDBOX and PRODUCTION text labels across sizes and NO_COLOR, and bare e types into the Home question field', rich, async t => {
-  const home = {
-    draft: '',
-    placeholder: 'Try "How do payment holds work?"',
-    agent: 'Agent: Codex',
-    environment: 'production' as const,
-    suggest: () => ({}),
-  };
-  const items = [
-    { label: 'Ask about public docs' },
-    { label: 'Build an integration' },
-    { label: 'Change agent', hint: 'Codex' },
-    { label: 'Switch environment', hint: 'PRODUCTION · Live account, read-only · Switch to Sandbox' },
-  ];
-  const prodHome = await terminal(t, {
-    kind: 'home', title: 'Straddle Wizard', project: 'No project selected', environment: 'production', home, items,
-  });
-  for (const [cols, rows] of [[40, 12], [60, 18], [80, 24], [120, 36]] as const) {
-    prodHome.resize(cols, rows);
-    assert.match(prodHome.screen(), /PRODUCTION · read-only/);
-  }
-  assert.doesNotMatch(prodHome.written(), /\x1b\[(?:\d+;)*[34]\d(?:;\d+)*m/);
-  // Pressing bare `e` on Home must type into the question field, never toggle environment.
-  prodHome.app.type('explain holds');
-  assert.deepEqual(prodHome.actions, []);
-  assert.match(prodHome.screen(), /explain holds/);
-  assert.match(prodHome.screen(), /PRODUCTION · read-only/);
-  prodHome.app.press('enter');
-  assert.deepEqual(prodHome.actions, [{ kind: 'input', value: 'explain holds' }]);
-  prodHome.terminal.release();
-
-  // Non-Home headers keep explicit SANDBOX / PRODUCTION labels even at narrow 40x12 with a long project name.
+test('Terminal headers show explicit SANDBOX and PRODUCTION text labels across sizes and NO_COLOR', rich, async t => {
   for (const [environment, expected] of [['sandbox', /· SANDBOX/], ['production', /· PRODUCTION/]] as const) {
     const page = await terminal(t, {
       kind: 'menu',

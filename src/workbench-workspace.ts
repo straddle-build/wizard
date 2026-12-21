@@ -1226,8 +1226,10 @@ export function createWorkspaceTabController(): WorkspaceTabController {
 
       if (impact.changed.length > 0) {
         for (const ch of impact.changed.slice(0, 6)) {
-          if (row >= rect.rows) break;
-          putLine(frame, rect, row++, `${ch.label}: ${ch.from} → ${ch.to}`, styles.badge('warning', bg));
+          for (const line of wrap(`${ch.label}: ${ch.from} → ${ch.to}`, Math.max(1, rect.columns))) {
+            if (row >= rect.rows) break;
+            putLine(frame, rect, row++, line, styles.badge('warning', bg));
+          }
         }
         if (row + 1 < rect.rows) {
           row += 1;
