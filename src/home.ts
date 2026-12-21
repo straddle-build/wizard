@@ -9,7 +9,7 @@ import { askDocLinks, askHandoffLines, askPermissionNotice } from './ask.ts';
 import { buildAgentContext, inspectAgentBundle } from './agent-context.ts';
 import { ASK_NOTICE, stripAskPreamble, type inlineAnswer } from './choice-ask.ts';
 import {
-  CLIENT_LABEL, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
+  CLIENT_LABEL, MANAGED_MCP_CLIENTS, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS,
   clientSetupCatalog, type AskClientName, type ClientName, type McpClientName,
 } from './clients.ts';
 import { wizardCmd, wizardCommandTokens } from './command.ts';
@@ -24,7 +24,7 @@ import { looksPrivate } from './log.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
 import {
   ASK_SKILL, PRODUCTION_WARNING_COPY, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId, programSkills,
-  type WizardEnvironment,
+  type SkillName, type WizardEnvironment,
 } from './programs.ts';
 import { nextStep, progress } from './progress.ts';
 import { WIZARD_DIR, loadReceipt } from './receipt.ts';
@@ -91,6 +91,107 @@ const ENV_EXCLUDED_HOME_IDS: ReadonlySet<string> = new Set([
   'companion',
 ]);
 
+export function supportsHomeEnvironmentFlag(id: string): boolean {
+  return !ENV_EXCLUDED_HOME_IDS.has(id) && !id.startsWith('playbook.');
+}
+
+export type ClientMcpMethod = 'stdio' | 'CLI' | 'JSON' | 'manual' | 'session';
+
+export function mcpMethodForClient(id: McpClientName): ClientMcpMethod {
+  if ((MANAGED_MCP_CLIENTS as readonly string[]).includes(id)) return 'stdio';
+  if (id === 'antigravity') return 'CLI';
+  if (id === 'vscode' || id === 'copilot') return 'JSON';
+  if (id === 'cursor') return 'manual';
+  return 'session';
+}
+
+export interface HomeActionSpec {
+  readonly id: string;
+  readonly homeId: string;
+  readonly label: string;
+  readonly skill: SkillName;
+  readonly args: readonly string[];
+  readonly gate: string;
+  readonly projectScoped: boolean;
+}
+
+export const MIGRATE_PICKER_OPTIONS: readonly HomeActionSpec[] = [
+  {
+    id: 'migrate',
+    homeId: 'migrate',
+    label: 'Migrate from another provider',
+    skill: 'straddle-migrate',
+    args: ['migrate'],
+    gate: 'Writes straddle-migration-plan.md · no code edits until approved',
+    projectScoped: true,
+  },
+  {
+    id: 'adopt',
+    homeId: 'adopt',
+    label: 'Adopt existing Straddle app',
+    skill: 'straddle-plan',
+    args: ['adopt'],
+    gate: 'Inspects existing Straddle code · writes baseline plan with no code edits',
+    projectScoped: true,
+  },
+] as const;
+
+export const AUDIT_REVIEW_PICKER_OPTIONS: readonly HomeActionSpec[] = [
+  {
+    id: 'audit',
+    homeId: 'audit',
+    label: 'Audit integration (read-only)',
+    skill: 'straddle-audit',
+    args: ['audit'],
+    gate: 'Read-only code audit · writes straddle-audit-report.md',
+    projectScoped: true,
+  },
+  {
+    id: 'review',
+    homeId: 'review',
+    label: 'Review payment PR diff (git)',
+    skill: 'straddle-review',
+    args: ['review', '--base', 'HEAD^'],
+    gate: 'Read-only git diff review · no edits or API calls',
+    projectScoped: true,
+  },
+  {
+    id: 'upgrade',
+    homeId: 'upgrade',
+    label: 'Check SDK upgrade',
+    skill: 'straddle-upgrade',
+    args: ['upgrade'],
+    gate: 'Checks latest SDK release · edits only after approval in Sandbox',
+    projectScoped: true,
+  },
+  {
+    id: 'go-live',
+    homeId: 'go-live',
+    label: 'Check production readiness (Go live)',
+    skill: 'straddle-go-live',
+    args: ['go-live'],
+    gate: 'Read-only production readiness check · writes straddle-go-live-report.md',
+    projectScoped: true,
+  },
+] as const;
+
+export function resolveDirectoryPath(
+  cwd: string,
+  target: string,
+): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: string } {
+  const trimmed = clean(target).trim();
+  if (!trimmed) return { ok: false, error: 'Enter a directory path.' };
+  const candidate = resolve(cwd, trimmed);
+  try {
+    if (statSync(candidate, { throwIfNoEntry: false })?.isDirectory()) {
+      return { ok: true, path: candidate };
+    }
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error)) throw error;
+  }
+  return { ok: false, error: `${clean(candidate)} is not an accessible directory.` };
+}
+
 function environmentItem(environment: WizardEnvironment) {
   return {
     label: 'Switch environment',
@@ -101,7 +202,7 @@ function environmentItem(environment: WizardEnvironment) {
   };
 }
 
-function resumeAllowedInProduction(project: string): boolean {
+export function resumeAllowedInProduction(project: string): boolean {
   const loaded = loadReceipt(project);
   if (loaded.kind !== 'found') return false;
   const { receipt } = loaded;
@@ -171,7 +272,8 @@ const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
   'mcp.remove': MCP_CLIENT_NAMES,
 };
 type Catalog = ReturnType<typeof buildAgentContext>;
-const warning = 'Remove the credential or payment ID before asking.';
+export const HOME_PRIVATE_WARNING = 'Remove the credential or payment ID before asking.';
+const warning = HOME_PRIVATE_WARNING;
 const matches = (catalog: Catalog, query: string) => isWhichQuery(query) ? findActions(query, catalog).matches : [];
 
 function suggest(catalog: Catalog, draft: string) {
@@ -205,12 +307,9 @@ async function selectProject(show: Show, cwd: string, selected?: string) {
       if (next) path = resolve(cwd, next);
       continue;
     }
-    try {
-      if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) return path;
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error)) throw error;
-    }
-    await show({ kind: 'info', title: 'Choose a directory', lines: [`${clean(path)} is not an accessible directory.`] });
+    const checked = resolveDirectoryPath(cwd, path);
+    if (checked.ok) return checked.path;
+    await show({ kind: 'info', title: 'Choose a directory', lines: [checked.error] });
   }
 }
 
@@ -223,7 +322,7 @@ function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
   return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: `Check current files with ${prefix} resume` }];
 }
 
-function agentCapabilitiesHint(name: ClientName): string {
+export function agentCapabilitiesHint(name: ClientName): string {
   const tasks: string[] = [];
   if (supportsTask(name, 'ask')) tasks.push('Ask');
   tasks.push('Plan', 'Integrate', 'Test');
@@ -841,7 +940,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
         args.push('--client', saved);
       }
     }
-    const supportsEnvFlag = !ENV_EXCLUDED_HOME_IDS.has(id) && !id.startsWith('playbook.');
+    const supportsEnvFlag = supportsHomeEnvironmentFlag(id);
     if (supportsEnvFlag) {
       if (environment === 'production') {
         args.push('--env', 'production');
