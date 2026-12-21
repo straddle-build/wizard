@@ -4,6 +4,7 @@ import { fields, type Item } from './integration-draft.ts';
 import type { WizardEnvironment } from './programs.ts';
 import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
 import { markdown, sanitize } from './tui.ts';
+import type { DraftViewState, WorkbenchHostOptions } from './workbench-contract.ts';
 
 export type BodyLine = string | { readonly markdown: string };
 
@@ -40,9 +41,10 @@ export interface Page {
   askable?: boolean;
   placeholder?: string;
   spinner?: boolean;
+  draftView?: DraftViewState;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' | 'privacy' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' | 'privacy' | 'revert' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
 export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
 export interface Screen {
@@ -51,6 +53,7 @@ export interface Screen {
   promptIfIdle?(action: Action): boolean;
   // Drops keys typed before the next page, for a screen whose show reads at once.
   discardInput?(): Promise<void>;
+  runWorkbench?(opts: WorkbenchHostOptions): Promise<number>;
   release(): void;
 }
 

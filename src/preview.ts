@@ -30,6 +30,7 @@ import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
 import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
+import type { DraftViewState } from './workbench-contract.ts';
 
 export type LaunchChoice = 'start' | 'stop' | 'edit';
 export type ResultAction =
@@ -284,6 +285,23 @@ export class Workspace extends Prompter {
     opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
     run: (args: string[], project?: string) => Promise<void>,
   ) {
+    if (this.screen.runWorkbench) {
+      return this.screen.runWorkbench({
+        cwd: opts.repo,
+        env: opts.env,
+        environment: opts.environment ?? this.environment,
+        bundlePath: opts.bundlePath,
+        run,
+        ask: (question, client, signal, onChunk) =>
+          inlineAnswer(
+            question,
+            { env: opts.env, bundlePath: opts.bundlePath, client },
+            signal ?? new AbortController().signal,
+            async () => true,
+            onChunk,
+          ),
+      });
+    }
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
@@ -586,7 +604,8 @@ export class Workspace extends Prompter {
     const pendingChoices = planDone && saved?.context.planRevisionFor === integrationPlanApproval.hash ? context.choices : undefined;
     const pendingRevision = Boolean(pendingChoices);
     const savedChoice = savedDelivery(context);
-    let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
+    const initialDeveloperDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
+    let developerDelivery: SavedDelivery | null = initialDeveloperDelivery;
     let deliveryEdited = false;
     const { planLog, migrationPath, delivery: initialDelivery } = repoDelivery(scope.repo, scope.exclude, context, {
       fresh,
@@ -677,6 +696,39 @@ export class Workspace extends Prompter {
         pendingRevision,
       });
     };
+    const isDraftDirty = () =>
+      fields.some((key) => baseline.answers[key] !== undefined && draft.answers[key] !== baseline.answers[key]);
+    const revertDraft = () => {
+      for (const key of fields) {
+        const initialValue = baseline.answers[key];
+        if (initialValue === undefined) delete draft.answers[key];
+        else (draft.answers as Record<Field, Answers[Field]>)[key] = initialValue;
+        delete draft.highlights[key];
+      }
+      draft.sdkSource = baseline.sdkSource;
+      developerDelivery = initialDeveloperDelivery;
+      deliveryEdited = false;
+      integrationTypeEdited = false;
+      const restoredDelivery = resolveDraftDelivery();
+      draft.notificationSource = restoredDelivery.source;
+      if (baseline.answers.notificationPath === undefined && restoredDelivery.value) {
+        draft.answers.notificationPath = restoredDelivery.value;
+      }
+      if (draft.active === 'review' && !draft.complete()) {
+        draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
+      }
+      this.summary = draft.summary();
+    };
+    const buildDraftView = (currentImpact: ReturnType<typeof computeDraftImpact>): DraftViewState => ({
+      model: draft.answers.integrationType ?? 'direct',
+      products: draft.answers.products ?? 'not decided',
+      usage: context.straddleUsage ?? this.facts?.straddleUsage ?? null,
+      impact: currentImpact,
+      planLog: planLog.rows.length > 0 ? planLog : undefined,
+      planState: integrationPlanApproval?.state ?? (planLog.rows.length > 0 ? 'draft' : undefined),
+      dirty: isDraftDirty(),
+      facts: this.facts,
+    });
     for (; ;) {
       const language = context.language.value;
       this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
@@ -716,6 +768,7 @@ export class Workspace extends Prompter {
       const field = draft.active;
       const currentDelivery = resolveDraftDelivery();
       const impact = computeDraftImpact(access, currentDelivery);
+      const draftView = buildDraftView(impact);
       if (field !== 'review') {
         const clientPicker = field === 'client'
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
@@ -744,6 +797,7 @@ export class Workspace extends Prompter {
         const page = this.page({
           ...shared, ...editor, kind: 'edit', field: fields.indexOf(field), lines: pageLines,
           index: draft.highlights[field] ?? editor.index, askable: client !== 'existing' && askableChoice(field),
+          draftView,
         });
         let action = await this.show(page);
         while (action.kind === 'help' && client !== 'existing' && askableChoice(field)) {
@@ -767,6 +821,8 @@ export class Workspace extends Prompter {
             items: [{ label: 'Keep editing' }, { label: 'Discard and go Home' }]
           }));
           if (cancel.kind === 'choose' && cancel.index === 1) return null;
+        } else if (action.kind === 'revert') {
+          revertDraft();
         } else if (action.kind === 'privacy') {
           await this.showPrivacy();
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
@@ -848,7 +904,7 @@ export class Workspace extends Prompter {
       const warningLines = saveWarning ? [saveWarning] : [];
       saveWarning = undefined;
       const review = this.page({
-        ...shared, kind: 'review',
+        ...shared, kind: 'review', draftView,
         title: mismatch ? 'Business model mismatch' : needKey ? 'Connect before implementation' : mixedDelivery ? 'Resolve payment updates' : 'Review your integration',
         lines: [
           ...warningLines,
@@ -871,6 +927,10 @@ export class Workspace extends Prompter {
         ]
       });
       const action = await this.show(review);
+      if (action.kind === 'revert') {
+        revertDraft();
+        continue;
+      }
       if (action.kind === 'privacy') {
         await this.showPrivacy();
         continue;
