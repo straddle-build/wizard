@@ -123,11 +123,16 @@ function drawMonoHero(frame: Frame, rect: Rect) {
   text(frame, tx, ty, title, { bold: true }, rect);
 }
 
-export function drawNoirWizardHero(frame: Frame, rect: Rect, bg: `#${string}` = PALETTE.canvas): void {
+export function drawNoirWizardHero(
+  frame: Frame,
+  rect: Rect,
+  bg: `#${string}` = PALETTE.canvas,
+  mono: boolean = isMonoFrame(frame) || isMonoColor(),
+): void {
   const { x, y, columns, rows } = rect;
   if (columns < 18 || rows < 6) return;
 
-  if (isMonoFrame(frame) || isMonoColor()) {
+  if (mono) {
     drawMonoHero(frame, rect);
     return;
   }
@@ -225,6 +230,11 @@ export function drawNoirWizardHero(frame: Frame, rect: Rect, bg: `#${string}` = 
   }
 }
 
-export function landscape(frame: Frame, rect: Rect, bg: `#${string}` = PALETTE.canvas): void {
-  drawNoirWizardHero(frame, rect, bg);
+export function landscape(
+  frame: Frame,
+  rect: Rect,
+  bg: `#${string}` = PALETTE.canvas,
+  mono: boolean = isMonoFrame(frame) || isMonoColor(),
+): void {
+  drawNoirWizardHero(frame, rect, bg, mono);
 }

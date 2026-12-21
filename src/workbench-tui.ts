@@ -275,7 +275,9 @@ export function createWorkbenchController(
   let homeMenuIdx = 0;
   let environment: WizardEnvironment = opts.environment ?? 'sandbox';
   let inspectedRepo: WorkbenchRepoSnapshot | null = null;
-  let inspectorMode: 'auto' | 'open' | 'closed' = 'auto';
+  let wideInspectorOpen = true;
+  let homeWideInspectorOpen = false;
+  let narrowInspectorOpen = false;
 
   const inheritedLauncher = launchingAgent(opts.env);
   let launcher: ClientName | null = inheritedLauncher;
@@ -945,7 +947,7 @@ export function createWorkbenchController(
     let y = rect.y + (rect.rows >= 14 ? 1 : 0);
     if (showArt) {
       const aw = Math.min(104, rect.columns - 4);
-      drawNoirWizardHero(frame, { x: rect.x + Math.floor((rect.columns - aw) / 2), y, columns: aw, rows: 10 }, PALETTE.canvas);
+      drawNoirWizardHero(frame, { x: rect.x + Math.floor((rect.columns - aw) / 2), y, columns: aw, rows: 10 }, PALETTE.canvas, mono);
       y += 11;
     }
 
@@ -1131,7 +1133,7 @@ export function createWorkbenchController(
         id: 'inv-playbooks-table',
         typeahead: false,
         columns: [
-          { label: 'Playbook', width: Math.min(36, Math.floor(body.columns * 0.42)) },
+          { label: 'Playbook', width: Math.min(42, Math.floor(body.columns * 0.42)) },
           { label: 'Answers' },
         ],
         rows: PLAYBOOKS.map((pb, i) => ({ value: String(i), cells: [pb.title, pb.answers] })),
@@ -1140,7 +1142,8 @@ export function createWorkbenchController(
         onHighlight: v => { selectedPlaybookIdx = Number(v); },
         onValueChange: v => {
           selectedPlaybookIdx = Number(v);
-          inspectorMode = 'open';
+          if ((lastFrame?.rect.columns ?? 80) < INSPECTOR_INLINE_MIN_COLUMNS) narrowInspectorOpen = true;
+          else wideInspectorOpen = true;
           notifyRedraw();
         },
       });
@@ -1383,16 +1386,15 @@ export function createWorkbenchController(
     const activeReady = Boolean(active && readiness?.some(r => r.name === active && r.ready));
     const readyCount = (cliOk ? 1 : 0) + (activeReady ? 1 : 0) + (keyConnected ? 1 : 0);
 
-    put(frame, rect, 0, 'BOOTSTRAP', styles.badge('paper', bg));
-    kv(frame, rect, 2, 'CLI', cliOk ? 'bundled · ^1.4.0' : 'missing', bg, mono, styles.badge(cliOk ? 'success' : 'warning', bg));
-    kv(frame, rect, 3, 'Agent', active ? `${CLIENT_LABEL[active]}${activeReady ? ' · ready' : ''}` : activeClientLabel(), bg, mono, styles.badge(activeReady ? 'success' : 'muted', bg));
-    kv(frame, rect, 4, 'Runtime', `${process.version} · tui@0.5.2`, bg, mono);
-    kv(frame, rect, 5, 'Sandbox key', keyConnected ? `${SECRET_MASK}${keyAccess ? ` · ${keyAccess}` : ''}` : 'Not set', bg, mono, styles.badge(keyConnected ? 'success' : 'danger', bg));
-    kv(frame, rect, 6, 'Env', environment === 'production' ? 'PRODUCTION' : 'SANDBOX', bg, mono, styles.badge(environment === 'production' ? 'warning' : 'paper', bg));
-    if (rect.rows >= 10) {
-      put(frame, rect, 8, 'READINESS', mono ? { bold: true } : { fg: PALETTE.label, bg, bold: true });
-      putRight(frame, rect, 8, `${readyCount}/3`, styles.badge(readyCount === 3 ? 'success' : 'warning', bg));
-      drawStraddleMeter(frame, { x: rect.x, y: rect.y + 9, columns: rect.columns, rows: 1 }, readyCount / 3, {
+    kv(frame, rect, 1, 'CLI', cliOk ? 'bundled · ^1.4.0' : 'missing', bg, mono, styles.badge(cliOk ? 'success' : 'warning', bg));
+    kv(frame, rect, 2, 'Agent', active ? `${CLIENT_LABEL[active]}${activeReady ? ' · ready' : ''}` : activeClientLabel(), bg, mono, styles.badge(activeReady ? 'success' : 'muted', bg));
+    kv(frame, rect, 3, 'Runtime', `${process.version} · tui@0.5.2`, bg, mono);
+    kv(frame, rect, 4, 'Sandbox key', keyConnected ? `${SECRET_MASK}${keyAccess ? ` · ${keyAccess}` : ''}` : 'Not set', bg, mono, styles.badge(keyConnected ? 'success' : 'danger', bg));
+    kv(frame, rect, 5, 'Env', environment === 'production' ? 'PRODUCTION' : 'SANDBOX', bg, mono, styles.badge(environment === 'production' ? 'warning' : 'paper', bg));
+    if (rect.rows >= 9) {
+      put(frame, rect, 7, 'READINESS', mono ? { bold: true } : { fg: PALETTE.label, bg, bold: true });
+      putRight(frame, rect, 7, `${readyCount}/3`, styles.badge(readyCount === 3 ? 'success' : 'warning', bg));
+      drawStraddleMeter(frame, { x: rect.x, y: rect.y + 8, columns: rect.columns, rows: 1 }, readyCount / 3, {
         mono,
         style: mono ? { bold: true } : { fg: readyCount === 3 ? PALETTE.success : PALETTE.wizard, bg },
         track: mono ? { dim: true } : { fg: PALETTE.hairline, bg },
@@ -1410,8 +1412,7 @@ export function createWorkbenchController(
     if (activeTab === 'Investigate') {
       if (invSub === 'playbooks') {
         const pb = PLAYBOOKS[selectedPlaybookIdx]!;
-        put(frame, rect, 0, pb.slug.toUpperCase(), styles.badge('paper', bg));
-        putRight(frame, rect, 0, 'Guide only', styles.badge('violet', bg));
+        put(frame, rect, 0, 'Guide only', styles.badge('violet', bg));
         let row = 2;
         for (const [k, v] of [
           ['TIME BASIS', pb.timeBasis],
@@ -1429,12 +1430,11 @@ export function createWorkbenchController(
         return;
       }
       if (invSub === 'live') {
-        put(frame, rect, 0, 'READ BOUNDARY', styles.badge(environment === 'production' ? 'warning' : 'paper', bg));
-        kv(frame, rect, 2, 'Host', environment === 'production' ? 'production.straddle.com' : 'sandbox.straddle.com', bg, mono);
-        kv(frame, rect, 3, 'Scope', 'Direct / --account', bg, mono);
-        kv(frame, rect, 4, 'Paykey', '****4821 (masked)', bg, mono);
-        kv(frame, rect, 5, 'Sync', 'None (--no-cache)', bg, mono);
-        kv(frame, rect, 6, 'LLM', 'Terminal only', bg, mono);
+        kv(frame, rect, 1, 'Host', environment === 'production' ? 'production.straddle.com' : 'sandbox.straddle.com', bg, mono);
+        kv(frame, rect, 2, 'Scope', 'Direct / --account', bg, mono);
+        kv(frame, rect, 3, 'Paykey', '****4821 (masked)', bg, mono);
+        kv(frame, rect, 4, 'Sync', 'None (--no-cache)', bg, mono);
+        kv(frame, rect, 5, 'LLM', 'Terminal only', bg, mono);
         return;
       }
       const cat = loadOutcomesLazy();
@@ -1816,7 +1816,11 @@ export function createWorkbenchController(
                 showToast(`Inspected ./${snap.name}`, 'success');
               },
             });
-            if (ov.error) put(frame, inner, 4, ov.error, styles.badge('danger', bg));
+            if (ov.error) {
+              wrap(ov.error, Math.max(10, inner.columns)).slice(0, Math.max(1, inner.rows - 5)).forEach((ln, i) => {
+                put(frame, inner, 4 + i, ln, styles.badge('danger', bg));
+              });
+            }
             put(frame, inner, inner.rows - 1, 'Enter Inspect   Esc Back', styles.panelMuted);
             return;
           }
@@ -2388,10 +2392,9 @@ export function createWorkbenchController(
 
   const isInspectorOpenFor = (columns: number): boolean => {
     const diffActive = activeTab === 'Workspace' && opts.workspaceTab.isDiffMode();
-    return !diffActive && (
-      inspectorMode === 'open'
-      || (inspectorMode === 'auto' && activeTab !== 'Home' && columns >= INSPECTOR_INLINE_MIN_COLUMNS)
-    );
+    if (diffActive) return false;
+    if (columns < INSPECTOR_INLINE_MIN_COLUMNS) return narrowInspectorOpen;
+    return activeTab === 'Home' ? homeWideInspectorOpen : wideInspectorOpen;
   };
 
   const view = (frame: Frame) => {
@@ -2442,7 +2445,13 @@ export function createWorkbenchController(
         open: effectiveInspectorOpen,
         title: inspectorTitle(host),
         onClose: () => {
-          inspectorMode = 'closed';
+          if (frame.rect.columns < INSPECTOR_INLINE_MIN_COLUMNS) {
+            narrowInspectorOpen = false;
+          } else if (activeTab === 'Home') {
+            homeWideInspectorOpen = false;
+          } else {
+            wideInspectorOpen = false;
+          }
           focus.restore(defaultFocusForTab(activeTab, homeFocus, heroCard, invSub, opts.workspaceTab, Boolean(inspectedRepo)));
           notifyRedraw();
         },
@@ -2469,7 +2478,7 @@ export function createWorkbenchController(
     if (modal) return true;
     if (isInspectorOpenFor(frame.rect.columns) && frame.rect.columns < INSPECTOR_INLINE_MIN_COLUMNS) {
       if (key.name === 'escape' || key.name === 'f7') {
-        inspectorMode = 'closed';
+        narrowInspectorOpen = false;
         focus.restore(defaultFocusForTab(activeTab, homeFocus, heroCard, invSub, opts.workspaceTab, Boolean(inspectedRepo)));
         notifyRedraw();
       }
@@ -2625,9 +2634,13 @@ export function createWorkbenchController(
       showToast('Exit Diff mode (D) to open Inspector', 'warning');
       return;
     }
-    const currentlyOpen = inspectorMode === 'open'
-      || (inspectorMode === 'auto' && activeTab !== 'Home' && frame.rect.columns >= INSPECTOR_INLINE_MIN_COLUMNS);
-    inspectorMode = currentlyOpen ? 'closed' : 'open';
+    if (frame.rect.columns < INSPECTOR_INLINE_MIN_COLUMNS) {
+      narrowInspectorOpen = !narrowInspectorOpen;
+    } else if (activeTab === 'Home') {
+      homeWideInspectorOpen = !homeWideInspectorOpen;
+    } else {
+      wideInspectorOpen = !wideInspectorOpen;
+    }
     notifyRedraw();
   };
 
