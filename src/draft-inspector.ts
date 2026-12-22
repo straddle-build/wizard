@@ -108,7 +108,9 @@ export function renderDraftInspector(
     const overflow = impact.needsDecision.length > maxFollowUps;
     const visible = overflow ? Math.max(1, maxFollowUps - 1) : impact.needsDecision.length;
     for (const item of impact.needsDecision.slice(0, visible)) {
-      const lineText = `${sanitizeOneLine(item.label)}: ${sanitizeOneLine(item.reason)}`;
+      const lineText = item.field === 'plan'
+        ? `Revise and re-approve: ${sanitizeOneLine(item.label)}`
+        : `${sanitizeOneLine(item.label)}: ${sanitizeOneLine(item.reason)}`;
       if (canWrap) {
         for (const wrapped of wrap(lineText, rect.columns).slice(0, 2)) {
           if (remaining() <= eventsReserve) break;

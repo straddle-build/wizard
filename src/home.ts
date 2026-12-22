@@ -206,7 +206,7 @@ export function buildHomeCommandArgs(params: BuildHomeCommandArgsParams): BuildH
     if (clientOverride && !args.includes('--client')) args.push('--client', clientOverride);
   } else if (clientOverride && hasClientFlag && !args.includes('--client')) {
     args.push('--client', clientOverride);
-  } else if ((sessionOnly || launcherChanged) && saved && (scoped || id === 'quickstart') && hasClientFlag && !args.includes('--client')) {
+  } else if (clientOverride === undefined && (sessionOnly || launcherChanged) && saved && (scoped || id === 'quickstart') && hasClientFlag && !args.includes('--client')) {
     if (id === 'review' && !supportsTask(saved, 'review')) return { ok: false, reason: 'needs-review-client', scoped };
     args.push('--client', saved);
   }
@@ -280,8 +280,9 @@ export function savedWorkSummary(project: string, env: NodeJS.ProcessEnv, planLo
 }
 
 function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
-  const summary = savedWorkSummary(project, env, { rows: [], settled: {}, byKey: {}, adoptionPending: [] });
-  if (summary.kind === 'none' || summary.kind === 'open-plan') return [];
+  const summary = savedWorkSummary(project, env);
+  if (summary.kind === 'none') return [];
+  if (summary.kind === 'open-plan') return [{ value: 'open-plan', label: summary.label, hint: 'Review unresolved questions without changing the plan' }];
   if (summary.kind === 'invalid') return [{ value: 'invalid', label: summary.label, hint: summary.detail }];
   return [{ value: 'resume', label: summary.label, hint: `Check current files with ${prefix} resume` }];
 }
@@ -449,7 +450,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
   return '';
 }
 
-function launchDashboardUrl(opts: Pick<HomeOptions, 'env' | 'openUrl'>, url: string): boolean {
+export function launchDashboardUrl(opts: Pick<HomeOptions, 'env' | 'openUrl'>, url: string): boolean {
   if (!isAllowedDashboardUrl(url)) return false;
   const launched = opts.openUrl ? opts.openUrl(url) : openDashboardUrl(url, opts.env);
   return launched !== false;
@@ -792,6 +793,14 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     }
     if (id === 'project') {
       project = await selectProject(show, cwd, project);
+      continue;
+    }
+    if (id === 'open-plan' && project) {
+      const open = readPlanDecisionLog(project, []).rows.filter(row => row.kind === 'open');
+      await show({
+        kind: 'info', title: 'Open plan decisions',
+        lines: open.length ? open.map(row => clean(row.topic)) : ['No open decisions remain.'],
+      });
       continue;
     }
     if (id === 'invalid') {

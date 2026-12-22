@@ -24,7 +24,7 @@ import { buildPaletteEntries } from './modal-palette.ts';
 import { renderWorkbenchModal, type ModalState } from './modals.ts';
 import { createSetupViewController, type SandboxKeyStatus, type SetupClientAction } from './setup-view.ts';
 import type {
-  AddCapabilitySlug, FilesViewController, WorkbenchHostOptions, WorkbenchLaunchRequest,
+  FilesViewController, WorkbenchHostOptions, WorkbenchLaunchRequest,
   WorkbenchRepoSnapshot, WorkspaceSubTab,
 } from './types.ts';
 import { createWorkspaceViewController, type DraftLaunchPayload } from './workspace-view.ts';
@@ -111,11 +111,10 @@ export function createWorkbenchController(
   const ensureSandboxKeyStatus = () => {
     if (sandboxKeyStatus !== 'not-checked' || !opts.checkSandboxKeyStatus) return;
     sandboxKeyStatus = 'checking';
-    void opts.checkSandboxKeyStatus().then(status => {
-      if (sandboxKeyStatus === 'checking') sandboxKeyStatus = status;
-      redraw?.();
-    }, () => {
-      if (sandboxKeyStatus === 'checking') sandboxKeyStatus = 'unknown';
+    const { signal } = detectAbort;
+    void opts.checkSandboxKeyStatus().catch(() => 'unknown' as const).then(status => {
+      if (signal.aborted || sandboxKeyStatus !== 'checking') return;
+      sandboxKeyStatus = status;
       redraw?.();
     });
   };
@@ -173,30 +172,32 @@ export function createWorkbenchController(
     redraw?.();
   };
 
-  const openSandboxKeyModal = () => {
+  const requireSandbox = (taskLabel: string, proceed: () => void) => {
+    if (environment !== 'production') { proceed(); return; }
+    openModal({
+      kind: 'sandbox-switch', taskLabel, selectedIndex: 0,
+      onConfirm: () => { environment = 'sandbox'; modal = { kind: 'none' }; proceed(); },
+    });
+  };
+
+  const openSandboxKeyModal = () => requireSandbox('Sandbox key entry', () => {
     ensureSandboxKeyStatus();
     openModal({ kind: 'sandbox-key', phase: 'input', keyValue: '', selectedIndex: 0 });
-  };
+  });
 
   const openAskModal = () => {
     openModal({ kind: 'ask', phase: 'input', draft: askDraft, statusText: '', answerText: '', selectedChoice: 0, lines: [] });
   };
 
   const { requestAction, handleHomeAction } = createActionRouter({
-    catalog, tokens, env: opts.env,
+    catalog, tokens, env: opts.env, openUrl: opts.openUrl,
     getEnvironment: () => environment,
     getSnapshot: () => snapshot,
     getSavedWork: () => savedWork,
     getSelectedSetupClient: () => setupView.selectedClient(),
     getAgentState: () => ({ saved: savedAgent, sessionOnly, launcherChanged: launcher !== inheritedLauncher }),
     openModal, closeModal, showToast, openSandboxKeyModal, openAskModal,
-    requireSandbox(taskLabel, proceed) {
-      if (environment !== 'production') { proceed(); return; }
-      openModal({
-        kind: 'sandbox-switch', taskLabel, selectedIndex: 0,
-        onConfirm: () => { environment = 'sandbox'; modal = { kind: 'none' }; proceed(); },
-      });
-    },
+    requireSandbox,
     openInspectOrLaunch(req) {
       if (req.projectScoped && !snapshot) {
         openModal({ kind: 'inspect', path: opts.cwd, editingPath: false, pathInput: opts.cwd, selectedIndex: 0, pendingLaunch: req });
@@ -243,13 +244,13 @@ export function createWorkbenchController(
         }),
         onLaunchQuickstart: () => requestAction('quickstart'),
         onOpenPrivacy: () => openModal({ kind: 'privacy' }),
-        onRequestAddCapability: (slug: AddCapabilitySlug) => requestAction(`add.${slug}`),
+        onRequestAddCapability: () => handleHomeAction('add'),
         onDiffModeChange: (active: boolean) => { if (active) inspectorOpen = false; frame.redraw(); },
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       invCtx: {
         environment, mono,
-        onLaunchLiveLookup: () => requestAction('investigate.live', { direct: true }),
+        onLaunchLiveLookup: () => requestAction('investigate.live'),
         onLaunchOutcomes: () => requestAction('test'),
       },
       setupCtx: {
@@ -278,11 +279,13 @@ export function createWorkbenchController(
     },
 
     refreshAfterRun() {
+      if (!sessionOnly) savedAgent = loadAgentPreference(opts.env);
+      startDetection();
+      sandboxKeyStatus = 'not-checked';
+      if (activeTab === 'Setup') ensureSandboxKeyStatus();
       if (snapshot) {
         try { applySnapshot(inspectRepo(snapshot.root)); } catch { /* Keep previous snapshot if dir disappeared. */ }
       }
-      if (!sessionOnly) savedAgent = loadAgentPreference(opts.env);
-      startDetection();
     },
 
     dispose() {

@@ -16,6 +16,7 @@ export type AskModalState = {
   warning?: string;
   statusText: string;
   answerText: string;
+  confirmDownload?: (approved: boolean) => void;
   agentName?: AskClientName;
   choices?: readonly AskClientName[];
   blockedReason?: string;
@@ -47,11 +48,25 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
   state.answerText = `${askPermissionNotice(client)}\nChecking sources ...`;
   frame.redraw();
   const question = state.draft.trim();
-  void Promise.resolve(rt.opts.ask(question, client, controller.signal, partial => {
+  const confirmDownload = () => new Promise<boolean>(resolve => {
+    const { signal } = controller;
+    if (signal.aborted) { resolve(false); return; }
+    const cancel = () => resolve(false);
+    signal.addEventListener('abort', cancel, { once: true });
+    state.selectedChoice = 0;
+    state.confirmDownload = approved => {
+      signal.removeEventListener('abort', cancel);
+      state.confirmDownload = undefined;
+      resolve(approved);
+      frame.redraw();
+    };
+    frame.redraw();
+  });
+  void rt.opts.ask(question, client, controller.signal, partial => {
     if (controller.signal.aborted) return;
     state.answerText = partial;
     frame.redraw();
-  })).then(result => {
+  }, confirmDownload).then(result => {
     if (rt.getAskAbort() === controller) rt.setAskAbort(null);
     if (controller.signal.aborted) return;
     if (!result) {
@@ -61,6 +76,7 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
       return;
     }
     state.phase = 'answer';
+    if (result.answered) state.draft = '';
     state.answerText = result.answered ? result.text : `${askPermissionNotice(client)}\n\n${result.text}`;
     state.statusText = result.answered
       ? `Answered by ${CLIENT_LABEL[result.switchedTo ?? client]} · Esc to close`
@@ -139,8 +155,7 @@ export function closeAskModal(state: AskModalState, rt: AskModalRuntime): void {
     abort.abort();
     rt.setAskAbort(null);
   }
-  // Clear rejected private input (and finished answers) on close; keep safe interrupted or unanswered drafts.
-  rt.onSaveAskDraft(looksPrivate(state.draft) || state.phase === 'answer' ? '' : state.draft);
+  rt.onSaveAskDraft(looksPrivate(state.draft) ? '' : state.draft);
   rt.onClose();
 }
 
@@ -176,6 +191,18 @@ export function renderAskModal(frame: Frame, bounds: Rect, state: AskModalState,
         } else if (warnRow < inner.y + inner.rows) {
           text(frame, inner.x, warnRow, truncate(state.statusText || 'Public docs only · Enter to ask · Esc to close', inner.columns), styles.panelMuted, inner);
         }
+        return;
+      }
+
+      if (state.confirmDownload) {
+        text(frame, inner.x, inner.y, truncate('Download the Straddle skills?', inner.columns), styles.heading, inner);
+        StraddleListbox(frame, { ...inner, y: inner.y + 1, rows: inner.rows - 1 }, {
+          id: 'modal-ask-download', label: 'Download skills', value: '', autoFocus: true,
+          items: [{ value: 'cancel', label: 'Cancel' }, { value: 'download', label: 'Download' }],
+          highlighted: state.selectedChoice ? 'download' : 'cancel',
+          onHighlight: value => { state.selectedChoice = value === 'download' ? 1 : 0; },
+          onValueChange: value => state.confirmDownload?.(value === 'download'),
+        });
         return;
       }
 

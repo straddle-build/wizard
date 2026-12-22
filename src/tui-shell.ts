@@ -57,7 +57,6 @@ function dispatchFallbackEnter(frame: Frame, key: Key): boolean {
   const baseId = focused.includes('/') ? focused.slice(0, focused.indexOf('/')) : focused;
   const handler = rt?.enterActions.get(focused) ?? rt?.enterActions.get(baseId);
   if (!handler) return false;
-  if (consumeHeldEnter(frame, key)) return true;
   handler(key);
   return true;
 }

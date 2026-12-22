@@ -9,7 +9,7 @@ import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import {
   inspectWorkbenchRepo, isSafeRepoPath, readSafeFilePreview, readSafeGitDiff,
 } from '../src/workbench/repo-files.ts';
-import type { AddCapabilitySlug, FilesViewContext, WorkbenchRepoSnapshot } from '../src/workbench/types.ts';
+import type { FilesViewContext, WorkbenchRepoSnapshot } from '../src/workbench/types.ts';
 import { createFrameHarness, tuiTestOptions, VIEWPORTS } from './tui-frame.ts';
 
 const rich = tuiTestOptions(10_000);
@@ -67,19 +67,19 @@ function createMonorepoFixture(t: { after: (fn: () => void) => void }) {
   );
   writeFileSync(join(web, 'src', 'café.ts'), 'export const menu = "espresso";\n');
   writeFileSync(join(web, '.env'), 'STRADDLE_API_KEY=initial_env_val\n');
-  writeFileSync(join(web, 'private', 'nested', 'secret.ts'), 'export const hidden = "before";\n');
+  writeFileSync(join(web, 'private', 'nested', 'feature.ts'), 'export const hidden = "before";\n');
   symlinkSync('src/a-clean.ts', join(web, 'link.ts'));
 
   git(root, 'add', '-A');
   git(root, 'commit', '-m', 'initial monorepo commit');
 
-  const receipt = newReceipt({ repo: web, program: 'build', pid: process.pid });
+  const receipt = newReceipt({ repo: web, program: 'integration', pid: process.pid });
   receipt.exclude = ['private'];
   saveReceipt(receipt);
 
   writeFileSync(join(other, 'sibling.ts'), 'export const sibling = "SIBLING_OUTSIDE_APP_MARKER";\n');
   writeFileSync(join(web, '.env'), 'STRADDLE_API_KEY=TOP_SECRET_ENV_VALUE\n');
-  writeFileSync(join(web, 'private', 'nested', 'secret.ts'), 'export const hidden = "PRIVATE_NESTED_SECRET_VALUE";\n');
+  writeFileSync(join(web, 'private', 'nested', 'feature.ts'), 'export const hidden = "PRIVATE_NESTED_SECRET_VALUE";\n');
   rmSync(join(web, 'link.ts'));
   symlinkSync('src/charges.ts', join(web, 'link.ts'));
   writeFileSync(
@@ -146,12 +146,13 @@ test('monorepo inspection and git diff enforce relative scoping, ancestor exclus
   assert.ok(snap.files.includes('src/charges.ts'));
   assert.ok(snap.files.includes('src/café.ts'), 'Non-ASCII src/café.ts must appear in inspected files');
   assert.ok(!snap.files.includes('.env'), '.env must be excluded from snapshot files');
-  assert.ok(!snap.files.includes('private/nested/secret.ts'), 'Ancestor-excluded private/nested/secret.ts must be excluded');
+  assert.equal(snap.receiptKind, 'found');
+  assert.ok(!snap.files.includes('private/nested/feature.ts'), 'Receipt exclusions apply to descendants');
   assert.ok(!snap.files.includes('link.ts'), 'Symlink link.ts must be excluded from snapshot files');
   assert.ok(snap.capabilities.has('charges'));
   assert.ok(snap.capabilities.has('webhooks'));
 
-  assert.equal(isSafeRepoPath('private/nested/secret.ts', snap.excludePatterns, snap.excludedPaths), false);
+  assert.equal(isSafeRepoPath('private/nested/feature.ts', snap.excludePatterns, snap.excludedPaths), false);
   assert.equal(isSafeRepoPath('src/.env.local', snap.excludePatterns, snap.excludedPaths), false);
   assert.equal(isSafeRepoPath('../other/sibling.ts', snap.excludePatterns, snap.excludedPaths), false);
   assert.equal(isSafeRepoPath('/etc/passwd', snap.excludePatterns, snap.excludedPaths), false);
@@ -176,8 +177,38 @@ test('monorepo inspection and git diff enforce relative scoping, ancestor exclus
   assert.ok(stagedDiff.rows.some(row => row.text.includes('STAGED_ONLY_CHARGE_EDIT')));
 
   assert.equal(readSafeFilePreview(snap, '.env').kind, 'message');
-  assert.equal(readSafeFilePreview(snap, 'private/nested/secret.ts').kind, 'message');
+  assert.equal(readSafeFilePreview(snap, 'private/nested/feature.ts').kind, 'message');
   assert.equal(readSafeFilePreview(snap, 'link.ts').kind, 'message');
+});
+
+test('Git prefix preferences cannot hide changes or bypass path exclusions', t => {
+  const { root, web } = createMonorepoFixture(t);
+  const snapshot = inspectWorkbenchRepo(web);
+  for (const key of ['diff.noprefix', 'diff.mnemonicPrefix']) {
+    git(root, 'config', key, 'true');
+    const diff = readSafeGitDiff(snapshot, undefined);
+    assert.equal(diff.kind, 'ready', key);
+    const text = diff.rows.map(row => row.text).join('\n');
+    assert.match(text, /STAGED_ONLY_CHARGE_EDIT/);
+    assert.doesNotMatch(text, /PRIVATE_NESTED_SECRET_VALUE|TOP_SECRET_ENV_VALUE/);
+    git(root, 'config', '--unset', key);
+  }
+});
+
+test('deleted Straddle calls no longer count as detected even if the receipt recorded them', t => {
+  const repo = mkdtempSync(join(tmpdir(), 'wizard-files-usage-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const file = join(repo, 'app.ts');
+  writeFileSync(file, "import Straddle from '@straddlecom/straddle';\nconst straddle = new Straddle();\nstraddle.charges.create({ amount: 1000 });\n");
+  const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+  saved.context.straddleUsage = inspectWorkbenchRepo(repo).usage;
+  assert.ok(saved.context.straddleUsage?.capabilities.includes('charges'));
+  saveReceipt(saved);
+  writeFileSync(file, 'export const amount = 1000;\n');
+  const snapshot = inspectWorkbenchRepo(repo);
+  assert.equal(snapshot.receiptKind, 'found');
+  assert.equal(snapshot.usage, null);
+  assert.equal(snapshot.capabilities.has('charges'), false);
 });
 
 test('redactDiffOutput redacts secrets in @@ function-context hunk headers and +--- content lines', (t) => {
@@ -209,6 +240,11 @@ test('readSafeGitDiff handles unborn HEAD staged changes, non-git directories, a
   const unbornDiff = readSafeGitDiff(inspectWorkbenchRepo(unborn), 'src/init.ts');
   assert.equal(unbornDiff.kind, 'ready');
   assert.ok(unbornDiff.rows.some(row => row.text.includes('UNBORN_STAGED_MARKER')));
+  writeFileSync(join(unborn, 'src', 'init.ts'), 'export const first = "LATER_EDIT";\n');
+  const edited = readSafeGitDiff(inspectWorkbenchRepo(unborn), 'src/init.ts');
+  assert.equal(edited.kind, 'ready');
+  assert.ok(edited.rows.some(row => row.text.includes('LATER_EDIT')));
+  assert.ok(!edited.rows.some(row => row.text.includes('UNBORN_STAGED_MARKER')));
 
   writeFileSync(join(nonGit, 'plain.ts'), 'export const ok = true;\n');
   const nonGitDiff = readSafeGitDiff(inspectWorkbenchRepo(nonGit), 'plain.ts');
@@ -235,7 +271,7 @@ test('FilesViewController renders non-ASCII tree, monorepo-scoped redacted diff,
   const snapshot = inspectWorkbenchRepo(web);
   const controller = createFilesViewController();
   const focus = createShellFocus();
-  const addedCaps: AddCapabilitySlug[] = [];
+  let pickerRequests = 0;
   const diffChanges: boolean[] = [];
 
   const ctx = (mono = false): FilesViewContext => ({
@@ -243,7 +279,7 @@ test('FilesViewController renders non-ASCII tree, monorepo-scoped redacted diff,
     mono,
     focus,
     onRequestInspect: () => { },
-    onRequestAddCapability: slug => { addedCaps.push(slug); },
+    onRequestAddCapability: () => { pickerRequests++; },
     onDiffModeChange: active => { diffChanges.push(active); },
     onToast: () => { },
   });
@@ -261,13 +297,13 @@ test('FilesViewController renders non-ASCII tree, monorepo-scoped redacted diff,
   harness.assertContains('café.ts');
   harness.assertContains('CLEAN_FILE_PREVIEW_TOKEN');
   harness.assertAbsent('.env');
-  harness.assertAbsent('secret.ts');
+  harness.assertAbsent('feature.ts');
   harness.assertAbsent('link.ts');
   harness.assertContains('✓ Charges');
   harness.assertContains('+ Payouts');
 
   harness.press('a');
-  assert.deepEqual(addedCaps, ['payouts']);
+  assert.equal(pickerRequests, 1);
 
   harness.press('d');
   assert.equal(controller.isDiffMode(), true);
@@ -497,4 +533,12 @@ test('resetForSnapshot invalidates file and diff caches for the same root and NO
   harness.press('d');
   harness.assertContains('AFTER_REFRESH_MARKER');
   harness.assertMonoClean();
+
+  writeFileSync(file, 'const v = "EDIT_WHILE_VIEWING_DIFF";\n');
+  harness.press('escape');
+  harness.assertContains('EDIT_WHILE_VIEWING_DIFF');
+  harness.assertAbsent('AFTER_REFRESH_MARKER');
+  harness.press('d');
+  harness.assertContains('EDIT_WHILE_VIEWING_DIFF');
+  harness.assertAbsent('AFTER_REFRESH_MARKER');
 });

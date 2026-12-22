@@ -11,7 +11,7 @@ import {
   inspectWorkbenchRepo, readSafeFilePreview, readSafeGitDiff,
   type FilePreviewResult, type GitDiffResult,
 } from './repo-files.ts';
-import type { AddCapabilitySlug, FilesViewContext, FilesViewController, WorkbenchRepoSnapshot } from './types.ts';
+import type { FilesViewContext, FilesViewController, WorkbenchRepoSnapshot } from './types.ts';
 
 export { inspectWorkbenchRepo };
 
@@ -45,19 +45,6 @@ function computeDiffLayout(
   return initial.totalRows > pane.rows && pane.columns >= 2
     ? prepareDiffLayout(rows, pane.columns - 1, splitMode, terminalColumns)
     : initial;
-}
-
-function cachedGet<V>(cache: Map<string, V>, key: string, compute: () => V): V {
-  let value = cache.get(key);
-  if (value === undefined) {
-    value = compute();
-    cache.set(key, value);
-  }
-  return value;
-}
-
-function nextAddCapability(capabilities: ReadonlySet<AddCapabilitySlug>): AddCapabilitySlug {
-  return ADD_CAPABILITIES.find(slug => !capabilities.has(slug)) ?? ADD_CAPABILITIES[0];
 }
 
 function drawHeaderBar(frame: Frame, rect: Rect, left: string, right: string, mono: boolean): void {
@@ -98,8 +85,8 @@ export function createFilesViewController(): FilesViewController {
   let lastBodyColumns = 80;
   let pendingFocus: string | undefined;
 
-  const fileCache = new Map<string, FilePreviewResult>();
-  const diffCache = new Map<string, GitDiffResult>();
+  let preview: FilePreviewResult | undefined;
+  let activeDiff: GitDiffResult | undefined;
 
   const requestFocus = (ctx: FilesViewContext, id: string) => {
     pendingFocus = id;
@@ -115,8 +102,8 @@ export function createFilesViewController(): FilesViewController {
   const resetForSnapshot = (snapshot: WorkbenchRepoSnapshot | null) => {
     const sameRoot = snapshot !== null && currentSnapshot !== null && snapshot.root === currentSnapshot.root;
     currentSnapshot = snapshot;
-    fileCache.clear();
-    diffCache.clear();
+    preview = undefined;
+    activeDiff = undefined;
 
     if (!snapshot) {
       treeItems = [];
@@ -153,16 +140,31 @@ export function createFilesViewController(): FilesViewController {
     }
   };
 
+  const selectFile = (value: string) => {
+    if (selectedFile === value) return;
+    selectedFile = value;
+    preview = undefined;
+    codeOffset = 0;
+    diffOffset = 0;
+  };
+
+  const setDiffMode = (active: boolean, frame: Frame, ctx: FilesViewContext) => {
+    diffMode = active;
+    activeDiff = undefined;
+    preview = undefined;
+    diffOffset = 0;
+    ctx.onDiffModeChange(active);
+    requestFocus(ctx, active || narrowCodeOpen ? FILES_VIEWER_ID : FILES_TREE_ID);
+    frame.redraw();
+  };
+
   const activateNode = (value: string, frame: Frame, ctx: FilesViewContext) => {
     if (!value) return;
     if (fileSet.has(value)) {
-      if (selectedFile !== value) {
-        selectedFile = value;
-        codeOffset = 0;
-        diffOffset = 0;
-      }
+      selectFile(value);
       highlighted = value;
       if (lastBodyColumns < NARROW_SPLIT_MIN_COLUMNS) {
+        preview = undefined;
         narrowCodeOpen = true;
         requestFocus(ctx, FILES_VIEWER_ID);
       }
@@ -189,7 +191,7 @@ export function createFilesViewController(): FilesViewController {
       drawMessagePane(frame, bodyRect!, 'Select a file in the tree.', styles.muted, mono);
       return;
     }
-    const cached = cachedGet(fileCache, selectedFile, () => readSafeFilePreview(snapshot, selectedFile!));
+    const cached = preview ??= readSafeFilePreview(snapshot, selectedFile);
     const title = cached.kind === 'ok' ? `${selectedFile} · ${cached.lines.length}L` : selectedFile;
     drawHeaderBar(frame, headRect!, title, narrow ? 'D diff · Esc files' : 'D diff · A add', mono);
     if (cached.kind === 'message') {
@@ -231,11 +233,7 @@ export function createFilesViewController(): FilesViewController {
         onExpandedChange: next => { expanded = [...next]; },
         onHighlight: val => {
           highlighted = val;
-          if (fileSet.has(val) && selectedFile !== val) {
-            selectedFile = val;
-            codeOffset = 0;
-            diffOffset = 0;
-          }
+          if (fileSet.has(val)) selectFile(val);
         },
         onValueChange: val => activateNode(val, frame, ctx),
       });
@@ -249,7 +247,7 @@ export function createFilesViewController(): FilesViewController {
         .join('  ');
       text(frame, capRect.x, capRect.y, truncate(summary, capRect.columns), styles.panelMuted, capRect);
       if (capRows >= 2) {
-        const prompt = `A Add ${ADD_CAPABILITY_SPECS[nextAddCapability(snapshot.capabilities)].label}`;
+        const prompt = 'A Add a capability';
         const promptStyle: StyleInput = ctx.mono ? { bold: true } : { fg: PALETTE.wizard, bg: PALETTE.card, bold: true };
         text(frame, capRect.x, capRect.y + 1, truncate(prompt, capRect.columns), promptStyle, capRect);
       }
@@ -288,7 +286,7 @@ export function createFilesViewController(): FilesViewController {
 
       if (diffMode) {
         const [headRect, paneRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }]);
-        const diff = cachedGet(diffCache, selectedFile ?? '.', () => readSafeGitDiff(currentSnapshot!, selectedFile));
+        const diff = activeDiff ??= readSafeGitDiff(currentSnapshot, selectedFile);
         if (diff.kind !== 'ready') {
           drawHeaderBar(frame, headRect!, 'Diff', 'Esc code', ctx.mono);
           const tone = diff.kind === 'too-large' || diff.kind === 'error' ? styles.badge('warning') : styles.muted;
@@ -366,10 +364,7 @@ export function createFilesViewController(): FilesViewController {
       if (key.event !== 'press' || key.ctrl || key.alt) return false;
       if (key.name === 'escape') {
         if (diffMode) {
-          diffMode = false;
-          ctx.onDiffModeChange(false);
-          requestFocus(ctx, FILES_TREE_ID);
-          frame.redraw();
+          setDiffMode(false, frame, ctx);
           return true;
         }
         if (narrowCodeOpen) {
@@ -387,11 +382,7 @@ export function createFilesViewController(): FilesViewController {
       if (key.name !== 'char') return false;
       const ch = key.text.toLowerCase();
       if (ch === 'd' && ctx.snapshot) {
-        diffMode = !diffMode;
-        diffOffset = 0;
-        ctx.onDiffModeChange(diffMode);
-        requestFocus(ctx, diffMode ? FILES_VIEWER_ID : FILES_TREE_ID);
-        frame.redraw();
+        setDiffMode(!diffMode, frame, ctx);
         return true;
       }
       if (ch === 'x' && diffMode) {
@@ -404,7 +395,7 @@ export function createFilesViewController(): FilesViewController {
         return true;
       }
       if (ch === 'a' && ctx.snapshot) {
-        ctx.onRequestAddCapability(nextAddCapability(ctx.snapshot.capabilities));
+        ctx.onRequestAddCapability();
         return true;
       }
       if (ch === 'r') {

@@ -2,11 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { detectedAddCapabilities } from '../add.ts';
+import { repoDelivery } from '../delivery.ts';
 import { discover, globPattern, isPythonVenvDir, readRepoFile, sensitiveReason, SKIPPED_DIRS } from '../discovery.ts';
 import { resolveExecutable, safeSubprocessEnv } from '../exec-path.ts';
 import { redact } from '../log.ts';
-import { readPlanDecisionLog } from '../plan-decisions.ts';
-import { loadReceipt } from '../receipt.ts';
+import { planDecisionLog } from '../plan-decisions.ts';
+import { INTEGRATION_PLAN } from '../programs.ts';
+import { planApprovalFromText } from '../progress.ts';
+import { isAdoptedReceipt, loadReceipt } from '../receipt.ts';
 import { parseUnifiedDiff, type DiffRow } from '../tui-models.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import type { AddCapabilitySlug, WorkbenchRepoSnapshot } from './types.ts';
@@ -28,10 +31,12 @@ const GIT_SAFE_ARGS = [
   '-c', 'core.untrackedCache=false',
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'core.quotePath=false',
-  'diff',
 ] as const;
 const DIFF_FLAGS = [
+  'diff',
   '--relative',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
   '--no-renames',
   '--no-textconv',
   '--no-ext-diff',
@@ -149,11 +154,15 @@ export function inspectWorkbenchRepo(repo: string, _env: NodeJS.ProcessEnv = pro
       .map(entry => entry.path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, ''))
       .filter(path => path.length > 0 && path !== '.'),
   );
-  const usage = facts.straddleUsage ?? receipt?.context.straddleUsage ?? null;
-  const planLog = readPlanDecisionLog(root, rawExcludes);
+  const usage = facts.straddleUsage;
+  const plan = readRepoFile(root, INTEGRATION_PLAN, rawExcludes);
+  const planLog = planDecisionLog(plan.kind === 'read' ? plan.text : '');
+  const approvedPlanHash = plan.kind === 'read'
+    ? planApprovalFromText(INTEGRATION_PLAN, plan.text, undefined, isAdoptedReceipt(receipt)).hash : null;
+  const { delivery } = repoDelivery(root, rawExcludes, receipt?.context, { planLog, usage });
   const files = collectSafeRepoFiles(root, excludePatterns, excludedPaths);
   const capabilities = new Set<AddCapabilitySlug>(detectedAddCapabilities(usage));
-  return { root, facts, usage, receipt, receiptKind: loaded.kind, planLog, excludePatterns, excludedPaths, files, capabilities };
+  return { root, facts, usage, receipt, receiptKind: loaded.kind, planLog, approvedPlanHash, delivery, excludePatterns, excludedPaths, files, capabilities };
 }
 
 export function readSafeFilePreview(snapshot: WorkbenchRepoSnapshot, relPath: string): FilePreviewResult {
@@ -272,13 +281,14 @@ export function redactDiffOutput(raw: string, snapshot: WorkbenchRepoSnapshot): 
   return { text: out.join('\n'), droppedSections };
 }
 
-export function runGitDiff(repo: string, gitPath: string, safeEnv: NodeJS.ProcessEnv, args: readonly string[]): GitRunResult {
+function runGitDiff(repo: string, gitPath: string, safeEnv: NodeJS.ProcessEnv, args: readonly string[]): GitRunResult {
   try {
     const stdout = execFileSync(gitPath, [...GIT_SAFE_ARGS, ...args], {
       cwd: repo,
       env: safeEnv,
       encoding: 'utf8',
       stdio: 'pipe',
+      input: '',
       maxBuffer: DIFF_MAX_BUFFER,
       timeout: DIFF_TIMEOUT_MS,
     });
@@ -311,15 +321,9 @@ function diffForPathspec(
 ): { ok: true; text: string; droppedSections: number } | { ok: false; kind: 'too-large' | 'not-git' | 'error'; message: string } {
   let run = runGitDiff(snapshot.root, gitPath, safeEnv, [...DIFF_FLAGS, 'HEAD', '--', pathspec]);
   if (!run.ok && run.kind === 'unborn') {
-    run = runGitDiff(snapshot.root, gitPath, safeEnv, ['--cached', ...DIFF_FLAGS, '--', pathspec]);
-    if (run.ok) {
-      const staged = redactDiffOutput(run.stdout, snapshot);
-      if (staged.text.trim()) return { ok: true, ...staged };
-      const wt = runGitDiff(snapshot.root, gitPath, safeEnv, [...DIFF_FLAGS, '--', pathspec]);
-      if (!wt.ok) return { ok: false, kind: wt.kind === 'unborn' ? 'error' : wt.kind, message: wt.message };
-      const unstaged = redactDiffOutput(wt.stdout, snapshot);
-      return { ok: true, text: unstaged.text, droppedSections: staged.droppedSections + unstaged.droppedSections };
-    }
+    // Git computes the empty tree in this repo's object format without writing it.
+    const empty = runGitDiff(snapshot.root, gitPath, safeEnv, ['hash-object', '-t', 'tree', '--stdin']);
+    run = empty.ok ? runGitDiff(snapshot.root, gitPath, safeEnv, [...DIFF_FLAGS, empty.stdout.trim(), '--', pathspec]) : empty;
   }
   if (!run.ok) return { ok: false, kind: run.kind === 'unborn' ? 'error' : run.kind, message: run.message };
   return { ok: true, ...redactDiffOutput(run.stdout, snapshot) };

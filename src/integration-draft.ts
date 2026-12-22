@@ -1,6 +1,7 @@
 import { BINARY, CLIENT_LABEL, clientSetupCatalog, type ClientName, type PickerDetection } from './clients.ts';
-import { WEBHOOK_GUIDE, type Delivery } from './delivery.ts';
+import { WEBHOOK_GUIDE, detectedDeliveries, type Delivery, type DeliveryDecision } from './delivery.ts';
 import type { StraddleSdk } from './discovery.ts';
+import { planChoice, type PlanDecisionLog } from './plan-decisions.ts';
 import { CHOICE_VALUES, type Choices, type DeliverySource, type Mode, type Receipt, type SdkSource } from './receipt.ts';
 import { eventScopeForProducts, type DraftSnapshot, type SdkRecommendation } from './revision.ts';
 import { modelMatches, workspaceIntegrationType, type Access, type CliWorkspace } from './sandbox.ts';
@@ -75,7 +76,36 @@ export function detectSdkForContext(
     : undefined;
 }
 
+export function initialDraftAnswers(
+  context: Receipt['context'],
+  planLog: PlanDecisionLog,
+  delivery: DeliveryDecision,
+  approvedHash: string | null | undefined,
+  revisionFor: string | undefined,
+) {
+  const pending = approvedHash && revisionFor === approvedHash ? context.choices : null;
+  const settled = pending ? undefined : planLog.settled;
+  const savedModel = planChoice('integrationType', settled?.integrationType);
+  const savedSdk = planChoice('sdk', settled?.sdk);
+  const developerSdk = context.sdkSource !== 'detected' ? context.choices?.sdk : undefined;
+  const options: DraftOptions = {
+    notificationSource: delivery.source,
+    detectedDeliveries: detectedDeliveries(context.straddleUsage),
+    sdkSource: savedSdk || developerSdk ? 'developer' : 'detected',
+  };
+  return {
+    savedModel, pendingRevision: Boolean(pending), options,
+    answers: {
+      products: planChoice('products', settled?.products) ?? context.choices?.products,
+      integrationType: savedModel ?? context.choices?.integrationType,
+      sdk: pending?.sdk ?? savedSdk ?? developerSdk ?? detectSdkForContext(context),
+      notificationPath: delivery.value ?? undefined,
+    },
+  };
+}
+
 export interface DraftOptions {
+  fixedBaseline?: boolean;
   notificationSource?: DeliverySource;
   detectedDeliveries?: readonly Delivery[];
   sdkSource?: SdkSource;
@@ -143,6 +173,7 @@ export class IntegrationDraft {
     this.sdkSource = options?.sdkSource ?? (answers.sdk ? 'developer' : 'detected');
     this.detectedDeliveries = new Set(options?.detectedDeliveries ?? []);
     this.baseline = {
+      fixed: options?.fixedBaseline,
       answers: { ...answers }, sdkSource: this.sdkSource, notificationSource: this.notificationSource, detectedModel: false,
     };
     this.active = this.next();
@@ -152,7 +183,7 @@ export class IntegrationDraft {
   }
 
   recordBaseline<K extends Field>(key: K) {
-    if (this.baseline.answers[key] !== undefined || this.answers[key] === undefined) return;
+    if (this.baseline.fixed || this.baseline.answers[key] !== undefined || this.answers[key] === undefined) return;
     this.baseline.answers[key] = this.answers[key];
     if (key === 'sdk') this.baseline.sdkSource = this.sdkSource;
     if (key === 'integrationType') this.baseline.detectedModel = this.detectedModel;
@@ -179,7 +210,7 @@ export class IntegrationDraft {
     this.sdkSource = this.baseline.sdkSource;
     this.notificationSource = this.baseline.notificationSource;
     this.detectedModel = this.baseline.detectedModel;
-    if (this.sdkSource === 'detected') this.setDetectedSdk(detectSdkForContext(context));
+    if (!this.baseline.fixed && this.sdkSource === 'detected') this.setDetectedSdk(detectSdkForContext(context));
     if (this.detectedModel) this.setAccess(access, workspace);
     if (this.active === 'review') this.active = this.next();
   }

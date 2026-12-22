@@ -186,7 +186,7 @@ function renderInspectModal(frame: Frame, bounds: Rect, state: Extract<ModalStat
 function renderAgentModal(frame: Frame, bounds: Rect, state: Extract<ModalState, { kind: 'agent' }>, rt: ModalRenderRuntime) {
   const styles = createStraddleStyles(rt.mono);
   const byName = new Map<ClientName, AgentReadiness>((rt.readiness ?? []).map(r => [r.name, r]));
-  const ordered = [...CLIENT_NAMES].sort((a, b) => Number(Boolean(byName.get(b)?.ready)) - Number(Boolean(byName.get(a)?.ready)));
+  const ordered = state.autoPrompt ? CLIENT_NAMES.filter(name => byName.get(name)?.ready) : CLIENT_NAMES;
   const items = ordered.map(name => {
     const entry = byName.get(name);
     const ready = Boolean(entry?.ready);
@@ -244,19 +244,14 @@ function renderLaunchModal(frame: Frame, bounds: Rect, state: Extract<ModalState
     mono: rt.mono,
     onOpenChange: open => { if (!open) rt.onClose(); },
     renderContent: inner => {
-      let y = inner.y;
-      const maxInfoY = inner.y + Math.max(1, inner.rows - 3);
-      const put = (line: string, style = styles.panelMuted) => {
-        for (const w of wrap(sanitizeOneLine(line), inner.columns)) {
-          if (y >= maxInfoY) return;
-          text(frame, inner.x, y++, w, style, inner);
-        }
-      };
-      put(`Command: ${cmdLine}`, styles.heading);
-      if (req.dir) put(`Project: ${req.dir}`, styles.panel);
-      if (req.skillName) put(`Skill: ${req.skillName}`, styles.badge('wizard', PALETTE.card));
-      for (const line of req.gateLines) put(line, styles.panelMuted);
-      const listY = Math.min(y + (inner.rows >= 8 ? 1 : 0), inner.y + inner.rows - 2);
+      const lines = [
+        `Command: ${cmdLine}`,
+        ...(req.dir ? [`Project: ${req.dir}`] : []),
+        ...(req.skillName ? [`Skill: ${req.skillName}`] : []),
+        ...req.gateLines,
+      ].flatMap(line => wrap(sanitizeOneLine(line), inner.columns - 1));
+      const infoRows = inner.rows - 3;
+      const listY = inner.y + Math.min(lines.length, infoRows) + 1;
       StraddleListbox(frame, { x: inner.x, y: listY, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - listY) }, {
         id: 'modal-launch-choice',
         label: 'Confirm launch',
@@ -270,6 +265,13 @@ function renderLaunchModal(frame: Frame, bounds: Rect, state: Extract<ModalState
           else rt.onClose();
         },
       });
+      if (lines.length > infoRows) {
+        StraddleScrollArea(frame, { ...inner, rows: infoRows }, {
+          id: 'modal-launch-details', label: 'Launch details', lines,
+        });
+      } else {
+        lines.forEach((line, i) => text(frame, inner.x, inner.y + i, line, i === 0 ? styles.heading : styles.panelMuted, inner));
+      }
     },
   });
 }
@@ -370,7 +372,9 @@ export function renderWorkbenchModal(frame: Frame, bounds: Rect, state: ModalSta
         renderContent: inner => {
           let y = inner.y;
           if (state.subtitle && inner.rows >= 5) {
-            text(frame, inner.x, y++, truncate(state.subtitle, inner.columns), styles.panelMuted, inner);
+            for (const line of wrap(state.subtitle, inner.columns).slice(0, inner.rows - 2)) {
+              text(frame, inner.x, y++, line, styles.panelMuted, inner);
+            }
           }
           StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
             id: 'modal-picker-list', label: state.title, items, value: '',

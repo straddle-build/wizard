@@ -3,6 +3,7 @@ import type { AddCapability } from '../add.ts';
 import type { AgentReadiness } from '../agent-choice.ts';
 import type { AskClientName } from '../clients.ts';
 import type { inlineAnswer } from '../choice-ask.ts';
+import type { DeliveryDecision } from '../delivery.ts';
 import type { RepoFacts, StraddleUsage } from '../discovery.ts';
 import type { PlanDecisionLog } from '../plan-decisions.ts';
 import type { WizardEnvironment } from '../programs.ts';
@@ -22,7 +23,6 @@ export interface WorkbenchLaunchRequest {
   readonly dir?: string;
   readonly skillName?: string;
   readonly gateLines: readonly string[];
-  readonly productionAllowed: boolean;
   readonly approveLabel?: string;
 }
 
@@ -33,6 +33,8 @@ export interface WorkbenchRepoSnapshot {
   readonly receipt: Receipt | null;
   readonly receiptKind: 'none' | 'found' | 'invalid';
   readonly planLog: PlanDecisionLog;
+  readonly approvedPlanHash: string | null;
+  readonly delivery: DeliveryDecision;
   readonly excludePatterns: readonly RegExp[];
   readonly excludedPaths: ReadonlySet<string>;
   readonly files: readonly string[];
@@ -46,8 +48,9 @@ export interface WorkbenchHostOptions {
   readonly ask: (
     question: string,
     client: AskClientName,
-    signal?: AbortSignal,
-    onUpdate?: (text: string) => void,
+    signal: AbortSignal,
+    onUpdate: (text: string) => void,
+    confirmDownload: () => Promise<boolean>,
   ) => ReturnType<typeof inlineAnswer>;
   readonly run: (args: string[], project?: string) => Promise<void>;
   readonly openUrl?: (url: string) => boolean | void;
@@ -63,7 +66,7 @@ export interface FilesViewContext {
   readonly mono: boolean;
   readonly focus: ShellFocusController;
   readonly onRequestInspect: () => void;
-  readonly onRequestAddCapability: (slug: AddCapabilitySlug) => void;
+  readonly onRequestAddCapability: () => void;
   readonly onDiffModeChange: (active: boolean) => void;
   readonly onToast: (toast: ShellToast) => void;
 }

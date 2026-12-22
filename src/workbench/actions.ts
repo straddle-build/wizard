@@ -3,8 +3,9 @@ import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from '../add.ts';
 import { resolveAgent, type AgentReadiness } from '../agent-choice.ts';
 import type { buildAgentContext } from '../agent-context.ts';
 import { CLIENT_LABEL, REVIEW_CLIENTS, type ClientName, type McpClientName } from '../clients.ts';
+import { DASHBOARD_WEBHOOKS_URL, dashboardWebhooksGuidance } from '../dashboard.ts';
 import {
-  AUDIT_FLOWS, buildHomeCommandArgs, clientsByAction, isProductionAllowedHomeId, MIGRATE_FLOWS,
+  AUDIT_FLOWS, buildHomeCommandArgs, clientsByAction, isProductionAllowedHomeId, launchDashboardUrl, MIGRATE_FLOWS,
   type SavedWorkSummary,
 } from '../home.ts';
 import { REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
@@ -19,6 +20,7 @@ export interface ActionRouterDeps {
   readonly catalog: ReturnType<typeof buildAgentContext>;
   readonly tokens: readonly string[];
   readonly env: NodeJS.ProcessEnv;
+  readonly openUrl?: (url: string) => boolean | void;
   readonly getEnvironment: () => WizardEnvironment;
   readonly getSnapshot: () => WorkbenchRepoSnapshot | null;
   readonly getSavedWork: () => SavedWorkSummary;
@@ -43,10 +45,9 @@ export interface ActionRouterDeps {
 }
 
 export interface RequestActionOptions {
-  readonly clientOverride?: McpClientName;
+  readonly clientOverride?: McpClientName | null;
   readonly modeOverride?: 'auto' | 'manual';
   readonly baseRef?: string;
-  readonly direct?: boolean;
   readonly draftPreview?: boolean;
 }
 
@@ -112,6 +113,20 @@ export function createActionRouter(deps: ActionRouterDeps) {
       return;
     }
     if (id === 'workbench.sandbox-key') { deps.openSandboxKeyModal(); return; }
+    if (id === 'dashboard.webhooks') {
+      deps.openModal({
+        kind: 'picker', title: 'Dashboard webhooks', subtitle: dashboardWebhooksGuidance(environment),
+        items: [{ id: 'back', label: 'Back' }, { id: 'open', label: 'Open in Dashboard' }],
+        selectedIndex: 0,
+        onPick: choice => {
+          deps.closeModal();
+          if (choice !== 'open') return;
+          const opened = launchDashboardUrl(deps, DASHBOARD_WEBHOOKS_URL);
+          deps.showToast(opened ? 'Opened Dashboard webhooks.' : `Open ${DASHBOARD_WEBHOOKS_URL} manually.`, opened ? 'success' : 'warning');
+        },
+      });
+      return;
+    }
     if (id === 'workbench.privacy') { deps.openModal({ kind: 'privacy' }); return; }
     if (id === 'workbench.keys') { deps.openModal({ kind: 'keys' }); return; }
 
@@ -124,7 +139,11 @@ export function createActionRouter(deps: ActionRouterDeps) {
       return;
     }
     if (id === 'resume') {
-      if (!snapshot || savedWork.kind === 'none') { deps.showToast('No saved work in the inspected project.', 'paper'); return; }
+      if (!snapshot || savedWork.kind === 'none') {
+        deps.closeModal();
+        deps.showToast(snapshot ? 'No saved work in the inspected project.' : 'Inspect a project first (F2).');
+        return;
+      }
       if (savedWork.kind === 'open-plan') { deps.closeModal(); deps.openDraft(); return; }
       if (savedWork.kind === 'invalid') {
         deps.openModal({
@@ -144,7 +163,7 @@ export function createActionRouter(deps: ActionRouterDeps) {
         deps.openInspectOrLaunch({
           id: 'resume', title: 'Resume saved work', args: built.args, projectScoped: true, dir: snapshot.root,
           gateLines: ['Checks current contract files and continues from the first unfinished step.'],
-          productionAllowed: savedWork.productionAllowed, approveLabel: 'Resume',
+          approveLabel: 'Resume',
         });
       };
       if (environment === 'production' && !savedWork.productionAllowed) deps.requireSandbox('Resume saved work', runResume);
@@ -190,23 +209,18 @@ export function createActionRouter(deps: ActionRouterDeps) {
         }
         return;
       }
-      if (opts?.direct) {
-        deps.dispatchCommand(built.args, built.scoped ? deps.getSnapshot()?.root : undefined);
-        return;
-      }
       const gateLines: string[] = [command.summary];
       if (id === 'review') {
         gateLines.push(`Runs read-only ${REVIEW_SKILL} against ${opts?.baseRef || 'HEAD^'} and writes ${REVIEW_REPORT}.`);
       } else if (opts?.draftPreview) {
         gateLines.push('Draft table choices are a what-if preview. Wizard forwards supported --client and --mode flags.');
-      } else if (command.approval && command.approval !== 'none') {
-        gateLines.push(command.approval);
       }
+      if (command.approval && command.approval !== 'none') gateLines.push(command.approval);
       deps.openInspectOrLaunch({
         id, title: command.title, args: built.args, projectScoped: built.scoped,
         dir: built.scoped ? deps.getSnapshot()?.root : undefined,
         skillName: id === 'review' ? REVIEW_SKILL : undefined,
-        gateLines, productionAllowed: isProductionAllowedHomeId(id),
+        gateLines,
       });
     };
 

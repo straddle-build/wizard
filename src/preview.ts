@@ -11,15 +11,14 @@ import {
 import { bundleLabel } from './bundle.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
-import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
+import { deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
-import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, initialDraftAnswers, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, writeLog } from './log.ts';
-import { planChoice } from './plan-decisions.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
-import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSource } from './receipt.ts';
+import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt } from './receipt.ts';
 import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
 import { formatStopRecoveryLines } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
@@ -290,12 +289,8 @@ export class Workspace extends Prompter {
         env: opts.env,
         environment: opts.environment ?? this.environment,
         run,
-        ask: (question, client, signal, onUpdate) => inlineAnswer(
-          question,
-          { env: opts.env, bundlePath: opts.bundlePath, client },
-          signal ?? new AbortController().signal,
-          async () => false,
-          onUpdate,
+        ask: (question, client, signal, onUpdate, confirmDownload) => inlineAnswer(
+          question, { env: opts.env, bundlePath: opts.bundlePath, client }, signal, confirmDownload, onUpdate,
         ),
         // Lazy CLI credential check runs only when the user opens Setup or K, never on Day-0 Home startup.
         checkSandboxKeyStatus: async () => {
@@ -613,8 +608,6 @@ export class Workspace extends Prompter {
     const integrationPlanApproval = fresh ? null
       : planApprovalStatus(scope.repo, scope.exclude, INTEGRATION_PLAN, saved?.context.addCapability, legacyAdopted);
     const planDone = integrationPlanApproval?.state === 'approved';
-    const pendingChoices = planDone && saved?.context.planRevisionFor === integrationPlanApproval.hash ? context.choices : undefined;
-    const pendingRevision = Boolean(pendingChoices);
     const savedChoice = savedDelivery(context);
     let developerDelivery: SavedDelivery | null = savedChoice?.source === 'developer' ? savedChoice : null;
     let deliveryEdited = false;
@@ -622,13 +615,9 @@ export class Workspace extends Prompter {
       fresh,
       saved: developerDelivery,
     });
-    const settled = pendingChoices ? undefined : planLog.settled;
-    const savedModel = planChoice('integrationType', settled?.integrationType);
-    const savedProducts = planChoice('products', settled?.products);
-    const savedSdk = planChoice('sdk', settled?.sdk);
-    const developerSdk = context.choices?.sdk && context.sdkSource !== 'detected' ? context.choices.sdk : undefined;
-    const initialSdk = pendingChoices?.sdk ?? savedSdk ?? developerSdk ?? detectSdkForContext(context);
-    const initialSdkSource: SdkSource = savedSdk || developerSdk ? 'developer' : 'detected';
+    const { answers, options, savedModel, pendingRevision } = initialDraftAnswers(
+      context, planLog, initialDelivery, integrationPlanApproval?.hash, saved?.context.planRevisionFor,
+    );
     const launcher = launchingAgent(opts.env);
     const savedPref = loadAgentPreference(opts.env);
     const portableManual = Boolean(saved && saved.client === null && saved.mode === 'manual' && opts.mode !== 'auto');
@@ -636,21 +625,9 @@ export class Workspace extends Prompter {
       ?? (portableManual ? 'existing' as const : undefined)
       ?? launcher
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
-    const initialAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = {
-      ...context.choices,
-      ...(savedProducts ? { products: savedProducts } : {}),
-      ...(savedModel ? { integrationType: savedModel } : {}),
-      notificationPath: initialDelivery.value ?? undefined,
-      client: fixedClient,
-      mode: opts.mode ?? saved?.mode ?? undefined,
-    };
-    if (initialSdk) initialAnswers.sdk = initialSdk;
-    else delete initialAnswers.sdk;
-    const draft = new IntegrationDraft(initialAnswers, {
-      notificationSource: initialDelivery.source,
-      detectedDeliveries: detectedDeliveries(context.straddleUsage),
-      sdkSource: initialSdkSource,
-    });
+    const draft = new IntegrationDraft({
+      ...answers, client: fixedClient, mode: opts.mode ?? saved?.mode ?? undefined,
+    }, options);
     const initialLanguage = context.language.value;
     const initialFramework = context.framework.value;
     const resolveDraftDelivery = () => resolveDelivery({

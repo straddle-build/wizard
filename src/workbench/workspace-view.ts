@@ -2,10 +2,9 @@ import { inset, text, truncate, wrap, type Frame, type Key, type Rect, type Tabl
 import { CLIENT_LABEL, CLIENT_NAMES, type ClientName } from '../clients.ts';
 import { draftInspectorTitle, renderDraftInspector } from '../draft-inspector.ts';
 import {
-  detectSdkForContext, fields, IntegrationDraft, labels, names,
+  fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
-import { planChoice } from '../plan-decisions.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
 import { computeRevisionImpact } from '../revision.ts';
@@ -14,12 +13,11 @@ import { StraddleButton, StraddleTable, StraddleTabs, type ShellFocusController,
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import type { DraftViewState } from '../workspace-screen.ts';
-import type { AddCapabilitySlug, FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
+import type { FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
 
 export interface DraftLaunchPayload {
-  readonly clientOverride?: ClientName;
+  readonly clientOverride?: ClientName | null;
   readonly modeOverride?: Mode;
-  readonly draftDirty: boolean;
 }
 
 export interface WorkspaceViewContext {
@@ -32,7 +30,7 @@ export interface WorkspaceViewContext {
   readonly onLaunchIntegration: (payload: DraftLaunchPayload) => void;
   readonly onLaunchQuickstart: () => void;
   readonly onOpenPrivacy: () => void;
-  readonly onRequestAddCapability: (slug: AddCapabilitySlug) => void;
+  readonly onRequestAddCapability: () => void;
   readonly onDiffModeChange: (active: boolean) => void;
   readonly onToast: (toast: ShellToast) => void;
 }
@@ -59,28 +57,15 @@ const AGENT_OPTIONS: readonly AgentChoice[] = [...CLIENT_NAMES, 'existing'];
 const DELIVERY_OPTIONS = CHOICE_VALUES.notificationPath.filter(v => v !== 'not decided');
 const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
 
-function receiptContextFor(snapshot: WorkbenchRepoSnapshot): Pick<Receipt['context'], 'language' | 'framework' | 'straddleSdk' | 'straddleUsage'> {
+function receiptContextFor(snapshot: WorkbenchRepoSnapshot): Receipt['context'] {
+  const saved = snapshot.receipt?.context;
   return {
-    language: snapshot.receipt?.context.language ?? { value: snapshot.facts.language.value, source: 'detected' },
-    framework: snapshot.receipt?.context.framework ?? { value: snapshot.facts.framework.value, source: 'detected' },
+    language: saved?.language.source === 'developer' ? saved.language : { value: snapshot.facts.language.value, source: 'detected' },
+    framework: saved?.framework.source === 'developer' ? saved.framework : { value: snapshot.facts.framework.value, source: 'detected' },
+    choices: saved?.choices ?? null,
+    sdkSource: saved?.sdkSource,
     straddleSdk: snapshot.facts.straddleSdk,
     straddleUsage: snapshot.usage,
-  };
-}
-
-function initialAnswersFor(snapshot: WorkbenchRepoSnapshot, activeAgent: ClientName | null): Answers {
-  const saved = snapshot.receipt?.context.choices;
-  const settled = snapshot.planLog.settled;
-  const ctx = receiptContextFor(snapshot);
-  const detectedSdk = detectSdkForContext({ language: ctx.language, straddleSdk: ctx.straddleSdk });
-  const portable = Boolean(snapshot.receipt && snapshot.receipt.client === null && snapshot.receipt.mode === 'manual');
-  const client: AgentChoice = portable ? 'existing' : (snapshot.receipt?.client ?? activeAgent ?? 'claude');
-  return {
-    products: saved?.products ?? planChoice('products', settled.products) ?? 'charges',
-    integrationType: saved?.integrationType ?? planChoice('integrationType', settled.integrationType) ?? 'direct',
-    sdk: saved?.sdk ?? planChoice('sdk', settled.sdk) ?? detectedSdk ?? 'TypeScript',
-    notificationPath: saved?.notificationPath ?? planChoice('notificationPath', settled.notificationPath) ?? 'webhook endpoint',
-    client, mode: snapshot.receipt?.mode ?? (portable ? 'manual' : 'auto'),
   };
 }
 
@@ -99,6 +84,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
   let sub: WorkspaceSubTab = 'draft';
   let snapshotRoot: string | null = null;
   let draft: IntegrationDraft | null = null;
+  let pendingRevision = false;
   let highlightedField: Field = 'products';
   let selectedNodeIndex = 0;
 
@@ -109,7 +95,10 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       initial: draft.initialSnapshot(context.language.value, context.framework.value),
       current: draft.snapshot(context.language.value, context.framework.value),
       context,
+      delivery: snapshot.delivery,
       planLog: snapshot.planLog,
+      planApproved: snapshot.approvedPlanHash !== null,
+      pendingRevision,
     });
     const model = draft.answers.integrationType ?? 'direct';
     const products = draft.answers.products ?? 'charges';
@@ -133,7 +122,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
     const idx = fieldOptions(field).indexOf(value);
     if (idx < 0) return;
     draft.choose(field as Exclude<Field, 'client'>, idx);
-    if (field === 'mode' && value === 'auto' && !draft.answers.client) draft.answers.client = activeAgent ?? 'claude';
+    if (field === 'mode' && value === 'auto' && activeAgent && !draft.answers.client) draft.answers.client = activeAgent;
   };
 
   const cycleField = (field: Field, activeAgent: ClientName | null) => {
@@ -158,10 +147,11 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
     }
     let preservedEdits: { -readonly [K in keyof Answers]?: Answers[K] } | null = null;
     if (snapshotRoot === snapshot.root && draft && draft.dirty) {
-      const oldInitial = draft.initialSnapshot(snapshot.facts.language.value, snapshot.facts.framework.value).answers;
+      const oldInitial = draft.initialSnapshot(snapshot.facts.language.value, snapshot.facts.framework.value);
       preservedEdits = {};
       for (const key of fields) {
-        if (draft.answers[key] !== oldInitial[key] && draft.answers[key] !== undefined) {
+        const sourceChanged = key === 'sdk' && draft.sdkSource !== oldInitial.sdkSource;
+        if ((sourceChanged || draft.answers[key] !== oldInitial.answers[key]) && draft.answers[key] !== undefined) {
           (preservedEdits as Record<Field, Answers[Field]>)[key] = draft.answers[key]!;
         }
       }
@@ -169,9 +159,19 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       selectedNodeIndex = 0;
     }
     snapshotRoot = snapshot.root;
-    const base = initialAnswersFor(snapshot, activeAgent);
-    const hasDeclaredSdk = Boolean(snapshot.receipt?.context.choices?.sdk || snapshot.planLog.settled.sdk);
-    draft = new IntegrationDraft({ ...base }, { sdkSource: hasDeclaredSdk ? 'developer' : 'detected' });
+    const saved = snapshot.receipt;
+    const initial = initialDraftAnswers(
+      receiptContextFor(snapshot), snapshot.planLog, snapshot.delivery, snapshot.approvedPlanHash, saved?.context.planRevisionFor,
+    );
+    pendingRevision = initial.pendingRevision;
+    const portable = saved?.client === null && saved.mode === 'manual';
+    draft = new IntegrationDraft({
+      ...initial.answers,
+      products: initial.answers.products ?? 'charges',
+      integrationType: initial.answers.integrationType ?? 'direct',
+      client: portable ? 'existing' : saved?.client ?? activeAgent ?? undefined,
+      mode: saved?.mode ?? undefined,
+    }, { ...initial.options, fixedBaseline: true });
     if (preservedEdits) {
       for (const key of fields) {
         const value = preservedEdits[key];
@@ -182,14 +182,8 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
 
   const launchIntegration = (ctx: WorkspaceViewContext) => {
     if (!ctx.snapshot || !draft) { ctx.onRequestInspect('draft'); return; }
-    const base = draft.initialSnapshot(ctx.snapshot.facts.language.value, ctx.snapshot.facts.framework.value).answers;
-    const curClient = draft.answers.client;
-    const curMode = draft.answers.mode;
-    ctx.onLaunchIntegration({
-      clientOverride: curClient !== base.client && curClient && curClient !== 'existing' ? curClient : undefined,
-      modeOverride: curMode !== base.mode || curClient === 'existing' ? curMode : undefined,
-      draftDirty: draft.dirty,
-    });
+    const { client, mode } = draft.answers;
+    ctx.onLaunchIntegration({ clientOverride: client === 'existing' ? null : client, modeOverride: mode });
   };
 
   return {
@@ -235,13 +229,14 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       if (sub === 'quickstart') {
         const prodNote = ctx.environment === 'production'
           ? 'Production is active. Launching asks to switch this session to Sandbox first.'
-          : 'Runs in Sandbox without inspecting or modifying the current directory.';
-        const copy = ['Try an isolated Quickstart example', 'Builds a small runnable Sandbox app from your idea in an empty folder, new folder, or new Git branch.', 'Your current project, plans, and Wizard files stay untouched. No repository scan is required.', prodNote];
+          : 'Runs in Sandbox. Your existing project and plans stay untouched.';
+        const copy = ['Try an isolated Quickstart example', 'Builds a small runnable Sandbox app from your idea in an empty folder, new folder, or new Git branch.', 'Quickstart checks the current folder and Git status, then asks where to write the example.', prodNote];
         let row = bodyRect.y;
         for (const p of copy) {
           for (const line of wrap(p, bodyRect.columns)) {
             if (row >= bodyRect.y + bodyRect.rows - 2) break;
-            text(frame, bodyRect.x, row++, line, row === bodyRect.y ? styles.heading : p === prodNote && ctx.environment === 'production' ? styles.badge('warning', PALETTE.canvas) : styles.muted, bodyRect);
+            text(frame, bodyRect.x, row, line, row === bodyRect.y ? styles.heading : p === prodNote && ctx.environment === 'production' ? styles.badge('warning', PALETTE.canvas) : styles.muted, bodyRect);
+            row += 1;
           }
         }
         StraddleButton(frame, { x: bodyRect.x, y: Math.min(bodyRect.y + bodyRect.rows - 1, row + 1), columns: Math.min(30, bodyRect.columns), rows: 1 }, {
@@ -323,7 +318,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       if (sub === 'files') { filesView.renderInspector(frame, rect, ctx.snapshot, ctx.mono); return; }
       const styles = createStraddleStyles(ctx.mono);
       if (sub === 'quickstart') {
-        const lines = ['QUICKSTART', 'Creates a small Sandbox example app in a separate folder or branch.', 'Never inspects or alters your current project.', 'Sandbox-only (asks before switching from Production).'].flatMap(line => wrap(line, rect.columns));
+        const lines = ['QUICKSTART', 'Checks the current folder and Git status.', 'Confirms the destination before writing the example.', 'Sandbox-only (asks before switching from Production).'].flatMap(line => wrap(line, rect.columns));
         for (let i = 0; i < Math.min(rect.rows, lines.length); i++) text(frame, rect.x, rect.y + i, truncate(sanitizeOneLine(lines[i]!), rect.columns), i === 0 ? styles.heading : styles.panelMuted, rect);
         return;
       }
@@ -358,7 +353,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
           }
         }
         if (key.name === 'escape' && draft.dirty) {
-          draft.revert(receiptContextFor(ctx.snapshot) as Receipt['context'], undefined);
+          draft.revert(receiptContextFor(ctx.snapshot), undefined);
           ctx.onToast({ text: 'Reverted draft edits to baseline', tone: 'warning' });
           return true;
         }

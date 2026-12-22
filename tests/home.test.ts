@@ -588,6 +588,24 @@ test('Find keeps Home and search local and dispatches the selected discovery com
   assert.deepEqual(commands, [['agent-context'], ['--help'], ['--version']]);
 });
 
+test('Numbered Home reviews open plan topics only after inspection, without launching or writing', async t => {
+  const cwd = directory(t);
+  const file = join(cwd, 'straddle-integration-plan.md');
+  const plan = '# Plan\n\n## Decisions\n| # | Decision | Answer | Source | Why |\n| --- | --- | --- | --- | --- |\n| 1 | Products | open | open | TBD |\n| 2 | SDK | Ruby | developer | Rails |\n';
+  writeFileSync(file, plan);
+  const { screens, commands } = await visit(cwd, [
+    'Select project', 'Inspect', 'Open plan decisions (1)',
+    view => {
+      assert.equal(view.kind, 'info');
+      assert.deepEqual(view.lines, ['Products']);
+      return 'Back';
+    }, 'Exit',
+  ]);
+  assert.doesNotMatch(screens[0]!, /Open plan decisions/);
+  assert.deepEqual(commands, []);
+  assert.equal(readFileSync(file, 'utf8'), plan);
+});
+
 test('only a selected project shows progress, including finished and unreadable receipts, without repair', async t => {
   const cwd = directory(t);
   const project = directory(t);

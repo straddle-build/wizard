@@ -34,6 +34,7 @@ export function buildPaletteEntries(
     { id: 'workbench.agent', title: 'Change coding agent', hint: 'Select Claude Code, Codex, or another agent', category: 'Session' },
     { id: 'workbench.project', title: 'Select or inspect project directory', hint: 'Choose folder and confirm inspection', category: 'Session' },
     { id: 'workbench.sandbox-key', title: 'Sandbox API key', hint: 'Enter, verify, or save a Sandbox key', category: 'Setup' },
+    { id: 'dashboard.webhooks', title: 'Open Dashboard webhooks', hint: 'Webhook setup, signing secrets, polling and replay', category: 'Setup' },
     { id: 'workbench.privacy', title: 'Privacy and data', hint: 'See what Wizard reads and keeps local', category: 'Info' },
     { id: 'workbench.keys', title: 'Keyboard shortcuts', hint: 'Show all Workbench keys', category: 'Info' },
   ];
