@@ -84,26 +84,119 @@ function drawChainNodeBox(
   }
 }
 
+function drawCompactInlineChain(
+  frame: Frame,
+  rect: Rect,
+  mainNodes: readonly ChainNode[],
+  webhook: ChainNode | undefined,
+  selectedId: ChainNode['id'] | undefined,
+  mono: boolean,
+) {
+  const segments: { text: string; active: boolean; proposed: boolean }[] = [];
+  for (let i = 0; i < mainNodes.length; i++) {
+    const node = mainNodes[i]!;
+    const next = mainNodes[i + 1];
+    if (node.id === 'charge' && next?.id === 'payout') {
+      const chActive = node.id === selectedId;
+      const poActive = next.id === selectedId;
+      segments.push({
+        text: `${chainStateGlyph(node.state, chActive)} ${sanitizeOneLine(node.title)} │ ${chainStateGlyph(next.state, poActive)} ${sanitizeOneLine(next.title)}`,
+        active: chActive || poActive,
+        proposed: node.state === 'proposed' || next.state === 'proposed',
+      });
+      i += 1;
+      continue;
+    }
+    const active = node.id === selectedId;
+    segments.push({
+      text: `${chainStateGlyph(node.state, active)} ${sanitizeOneLine(node.title)}`,
+      active,
+      proposed: node.state === 'proposed',
+    });
+  }
+
+  const webhookText = webhook
+    ? `async ${chainStateGlyph(webhook.state, webhook.id === selectedId)} ${sanitizeOneLine(webhook.title)}`
+    : '';
+
+  if (rect.rows === 1) {
+    const lineText = [segments.map(s => s.text).join(' → '), webhookText ? `· ${webhookText}` : ''].filter(Boolean).join(' ');
+    const style: StyleInput = mono ? {} : { fg: PALETTE.body, bg: PALETTE.well };
+    text(frame, rect.x, rect.y, truncate(lineText, rect.columns), style, rect);
+    return;
+  }
+
+  const mainBudget = webhook ? rect.rows - 1 : rect.rows;
+  const wrappedLines: { text: string; active: boolean; proposed: boolean }[] = [];
+  for (const seg of segments) {
+    const current = wrappedLines.at(-1);
+    if (!current) {
+      wrappedLines.push({ ...seg });
+      continue;
+    }
+    const candidate = `${current.text} → ${seg.text}`;
+    if (widthOf(candidate) <= rect.columns || wrappedLines.length >= mainBudget) {
+      current.text = candidate;
+      current.active ||= seg.active;
+      current.proposed ||= seg.proposed;
+    } else {
+      wrappedLines.push({ text: `→ ${seg.text}`, active: seg.active, proposed: seg.proposed });
+    }
+  }
+
+  let row = 0;
+  for (const item of wrappedLines.slice(0, mainBudget)) {
+    const style: StyleInput = mono
+      ? (item.active ? { inverse: true, bold: true } : {})
+      : item.active
+        ? { fg: PALETTE.paper, bg: PALETTE.chosen, bold: true }
+        : { fg: item.proposed ? PALETTE.warning : PALETTE.body, bg: PALETTE.well };
+    text(frame, rect.x, rect.y + row, truncate(item.text, rect.columns), style, rect);
+    row += 1;
+  }
+
+  if (webhook && row < rect.rows) {
+    const active = webhook.id === selectedId;
+    const style: StyleInput = mono
+      ? (active ? { inverse: true, bold: true } : { dim: true })
+      : active
+        ? { fg: PALETTE.paper, bg: PALETTE.chosen, bold: true }
+        : { fg: PALETTE.label, bg: PALETTE.well };
+    text(frame, rect.x, rect.y + row, truncate(webhookText, rect.columns), style, rect);
+  }
+}
+
 function drawCompactObjectChain(
   frame: Frame,
   rect: Rect,
   nodes: readonly ChainNode[],
-  selectedId: ChainNode['id'],
+  selectedId: ChainNode['id'] | undefined,
   mono: boolean,
 ) {
   if (rect.rows < 1 || rect.columns < 12) return;
   if (!mono) paint(frame, rect, { bg: PALETTE.well, fg: PALETTE.body });
-  const inner = rect.rows >= 3 && rect.columns >= 20
+
+  const mainNodes = nodes.filter(n => n.id !== 'webhook');
+  const webhook = nodes.find(n => n.id === 'webhook');
+  const hasBranch = mainNodes.some((n, i) => n.id === 'charge' && mainNodes[i + 1]?.id === 'payout');
+  const collapsedMainRows = hasBranch ? mainNodes.length - 1 : mainNodes.length;
+  const minVerticalRows = collapsedMainRows + (webhook ? 1 : 0);
+
+  if (rect.rows < minVerticalRows) {
+    drawCompactInlineChain(frame, rect, mainNodes, webhook, selectedId, mono);
+    return;
+  }
+
+  // Omit the outer border when it would push any node off screen; reclaim 2 rows before falling back to inline.
+  const bordered = rect.columns >= 20 && rect.rows - 2 >= minVerticalRows;
+  const inner = bordered
     ? drawBox(frame.cells, rect, {
       border: 'rounded',
       style: frame.styles.style(mono ? {} : { fg: PALETTE.hairline, bg: PALETTE.well }),
     })
     : rect;
 
-  const mainNodes = nodes.filter(n => n.id !== 'webhook');
-  const webhook = nodes.find(n => n.id === 'webhook');
   const mainBudget = webhook && inner.rows >= 2 ? inner.rows - 1 : inner.rows;
-
   const rowsToDraw: { label: string; active: boolean; proposed: boolean }[] = [];
   for (let i = 0; i < mainNodes.length; i++) {
     const node = mainNodes[i]!;
@@ -128,10 +221,8 @@ function drawCompactObjectChain(
     });
   }
 
-  const activeRow = rowsToDraw.findIndex(item => item.active);
-  const firstRow = activeRow >= 0 && mainBudget > 0 ? Math.max(0, activeRow - mainBudget + 1) : 0;
   let row = 0;
-  for (let i = firstRow; i < rowsToDraw.length && row < mainBudget; i++) {
+  for (let i = 0; i < rowsToDraw.length && row < mainBudget; i++) {
     const item = rowsToDraw[i]!;
     const style: StyleInput = mono
       ? (item.active ? { inverse: true, bold: true } : {})
@@ -158,7 +249,7 @@ export function drawObjectChain(
   frame: Frame,
   rect: Rect,
   nodes: readonly ChainNode[],
-  selectedId: ChainNode['id'],
+  selectedId: ChainNode['id'] | undefined,
   mono: boolean = isMonoFrame(frame),
 ): void {
   const byId = new Map(nodes.map(n => [n.id, n]));

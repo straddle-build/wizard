@@ -1,9 +1,21 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fields, type Item } from './integration-draft.ts';
+import type { PlanDecisionLog } from './plan-decisions.ts';
 import type { WizardEnvironment } from './programs.ts';
+import type { RevisionImpact } from './revision.ts';
 import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
+import type { IntegrationModel, ProductSelection, TopologyUsage } from './tui-models.ts';
 import { markdown, sanitize } from './tui.ts';
+
+export interface DraftViewState {
+  readonly model: IntegrationModel;
+  readonly products: ProductSelection;
+  readonly usage: TopologyUsage | null;
+  readonly impact: RevisionImpact;
+  readonly planLog: PlanDecisionLog;
+  readonly dirty: boolean;
+}
 
 export type BodyLine = string | { readonly markdown: string };
 
@@ -40,9 +52,10 @@ export interface Page {
   askable?: boolean;
   placeholder?: string;
   spinner?: boolean;
+  draftView?: DraftViewState;
 }
 export type View = Pick<Page, 'title' | 'kind'> & Partial<Page>;
-export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' | 'privacy' }
+export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back' | 'correct' | 'sandbox' | 'find' | 'agent' | 'privacy' | 'revert' }
   | { kind: 'help'; option?: number | 'all' } | { kind: 'input'; value: string };
 export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
 export interface Screen {

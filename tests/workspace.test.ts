@@ -983,6 +983,63 @@ function scriptedWorkspace(t: TestContext, handlers: Array<(page: Page) => Actio
 
 const skipSandboxConnection = (page: Page): Action => ({ kind: 'choose', index: page.items.length - 1 });
 
+test('reverting an edited Direct model lets a new Embed connection ask for the platform model', async t => {
+  const repo = nextRepo();
+  const home = tempDir('ws-model-revert');
+  const env = { HOME: home, USERPROFILE: home, PATH: '' };
+  const context = newReceipt({ repo, program: 'integration', pid: process.pid }).context;
+  context.language = { value: 'TypeScript', source: 'detected' };
+  const statuses = [403, 200, 200];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }, { status: statuses.shift() }));
+  const verify = [
+    (): Action => ({ kind: 'input', value: 'test-only' }),
+    (): Action => ({ kind: 'choose', index: 0 }),
+    (): Action => ({ kind: 'choose', index: 0 }),
+  ];
+  const workspace = scriptedWorkspace(t, [
+    ...verify,
+    page => {
+      assert.equal(page.draftView?.model, 'direct');
+      return { kind: 'choose', index: 0 };
+    },
+    () => ({ kind: 'jump', index: 1 }),
+    () => ({ kind: 'choose', index: 1 }),
+    page => {
+      assert.equal(page.draftView?.model, 'SaaS');
+      assert.equal(page.draftView?.dirty, true);
+      return { kind: 'revert' };
+    },
+    page => {
+      assert.equal(page.draftView?.model, 'direct');
+      assert.equal(page.draftView?.dirty, false);
+      return { kind: 'sandbox' };
+    },
+    ...verify,
+    page => {
+      assert.equal(page.kind, 'edit');
+      assert.equal(page.field, 1);
+      assert.equal(page.summary?.[1]?.tag, 'Choose');
+      assert.equal(page.draftView?.dirty, false);
+      return { kind: 'choose', index: 1 };
+    },
+    page => {
+      assert.equal(page.draftView?.model, 'SaaS');
+      assert.equal(page.draftView?.dirty, true);
+      return { kind: 'revert' };
+    },
+    page => {
+      assert.equal(page.field, 1);
+      assert.equal(page.draftView?.dirty, false);
+      return { kind: 'back' };
+    },
+    () => ({ kind: 'choose', index: 1 }),
+  ]);
+  workspace.project(repo);
+  assert.equal(await workspace.configure(context, {
+    repo, env, io: workspace, exclude: [], offerLog: false, client: 'existing', mode: 'manual', bundlePath: undefined,
+  }), null);
+});
+
 function approvedPlanWorkspace() {
   const repo = nextRepo();
   const home = tempDir('ws-plan-rev-home');

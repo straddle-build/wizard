@@ -135,16 +135,53 @@ export class IntegrationDraft {
   active: Field | 'review';
   origin?: Field | 'review';
   private detectedModel = false;
+  private readonly baseline;
 
   constructor(answers: Partial<Answers>, options?: DraftOptions) {
     this.answers = answers;
     this.notificationSource = options?.notificationSource ?? (answers.notificationPath ? 'developer' : 'default');
     this.sdkSource = options?.sdkSource ?? (answers.sdk ? 'developer' : 'detected');
     this.detectedDeliveries = new Set(options?.detectedDeliveries ?? []);
+    this.baseline = {
+      answers: { ...answers }, sdkSource: this.sdkSource, notificationSource: this.notificationSource, detectedModel: false,
+    };
     this.active = this.next();
   }
   private next(): Field | 'review' {
     return fields.find((key) => !this.answers[key]) ?? 'review';
+  }
+
+  recordBaseline<K extends Field>(key: K) {
+    if (this.baseline.answers[key] !== undefined || this.answers[key] === undefined) return;
+    this.baseline.answers[key] = this.answers[key];
+    if (key === 'sdk') this.baseline.sdkSource = this.sdkSource;
+    if (key === 'integrationType') this.baseline.detectedModel = this.detectedModel;
+  }
+
+  initialSnapshot(language: string, framework: string): DraftSnapshot {
+    return { language, framework, answers: this.baseline.answers, sdkSource: this.baseline.sdkSource };
+  }
+
+  get dirty() {
+    return this.sdkSource !== this.baseline.sdkSource || fields.some(key => {
+      if (key === 'sdk' && this.sdkSource === 'detected') return false;
+      if (key === 'integrationType' && this.baseline.detectedModel) return !this.detectedModel && !!this.answers.integrationType;
+      return this.answers[key] !== this.baseline.answers[key];
+    });
+  }
+
+  revert(context: Receipt['context'], access: Access | undefined, workspace?: CliWorkspace) {
+    for (const key of fields) {
+      if (this.baseline.answers[key] === undefined) delete this.answers[key];
+      delete this.highlights[key];
+    }
+    Object.assign(this.answers, this.baseline.answers);
+    this.sdkSource = this.baseline.sdkSource;
+    this.notificationSource = this.baseline.notificationSource;
+    this.detectedModel = this.baseline.detectedModel;
+    if (this.sdkSource === 'detected') this.setDetectedSdk(detectSdkForContext(context));
+    if (this.detectedModel) this.setAccess(access, workspace);
+    if (this.active === 'review') this.active = this.next();
   }
 
   setAccess(access: Access | undefined, workspace?: CliWorkspace) {
@@ -157,6 +194,7 @@ export class IntegrationDraft {
     if (detected && (!model || model === 'not decided')) {
       this.answers.integrationType = detected;
       this.detectedModel = true;
+      this.recordBaseline('integrationType');
       delete this.highlights.integrationType;
       if (this.origin === 'integrationType') this.origin = undefined;
       if (this.active === 'integrationType' && !this.back()) this.active = this.next();
@@ -170,6 +208,7 @@ export class IntegrationDraft {
     if (sdk) {
       this.answers.sdk = sdk;
       this.sdkSource = 'detected';
+      this.recordBaseline('sdk');
       delete this.highlights.sdk;
       if (this.origin === 'sdk') this.origin = undefined;
       if (this.active === 'sdk' && !this.back()) this.active = this.next();
@@ -204,6 +243,8 @@ export class IntegrationDraft {
       delete this.answers.mode;
     }
     this.answers.client = client;
+    this.recordBaseline('client');
+    this.recordBaseline('mode');
     if (!this.back()) this.active = this.next();
   }
 
@@ -218,6 +259,7 @@ export class IntegrationDraft {
       delete this.highlights.client;
     }
     this.answers[key] = answer;
+    this.recordBaseline(key);
     this.highlights[key] = index;
     if (!this.back()) this.active = this.next();
   }
