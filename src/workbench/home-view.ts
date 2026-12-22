@@ -7,7 +7,7 @@ import { sanitizeOneLine } from '../tui.ts';
 import { drawNoirHero } from '../workspace-art.ts';
 import type { WorkbenchRepoSnapshot } from './types.ts';
 
-export type HomeActionId = 'build' | 'quickstart' | 'resume' | 'migrate' | 'add' | 'audit' | 'investigate' | 'outcomes' | 'setup';
+export type HomeActionId = 'build' | 'quickstart' | 'resume' | 'migrate' | 'add' | 'audit' | 'investigate' | 'outcomes' | 'setup' | 'draft' | 'sandbox-key';
 
 export interface HomeViewContext {
   readonly snapshot: WorkbenchRepoSnapshot | null;
@@ -241,6 +241,8 @@ export function createHomeViewController(): HomeViewController {
       if (ch === 'i') { ctx.onAction('investigate'); return true; }
       if (ch === 'o') { ctx.onAction('outcomes'); return true; }
       if (ch === 'u') { ctx.onAction('setup'); return true; }
+      if (ch === 'd') { ctx.onAction('draft'); return true; }
+      if (ch === 'k') { ctx.onAction('sandbox-key'); return true; }
       return false;
     },
   };

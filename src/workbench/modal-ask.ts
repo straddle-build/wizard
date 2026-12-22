@@ -80,7 +80,6 @@ function submitAsk(frame: Frame, state: AskModalState, rt: AskModalRuntime) {
   if (!question) return;
   if (looksPrivate(question)) {
     state.warning = PRIVATE_WARNING;
-    rt.onSaveAskDraft(question);
     return;
   }
   state.warning = undefined;

@@ -2,6 +2,7 @@ import { statSync } from 'node:fs';
 import { text, truncate, wrap, type Frame, type Rect } from 'tui';
 import type { AgentReadiness } from '../agent-choice.ts';
 import { CLIENT_LABEL, CLIENT_NAMES, MCP_CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
+import { wizardCommandPrefix } from '../command.ts';
 import { agentCapabilitiesHint, resolveDirectoryPath } from '../home.ts';
 import { PRODUCTION_WARNING_COPY, REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
 import { REVIEW_REPORT } from '../review.ts';
@@ -229,7 +230,7 @@ function renderAgentModal(frame: Frame, bounds: Rect, state: Extract<ModalState,
 function renderLaunchModal(frame: Frame, bounds: Rect, state: Extract<ModalState, { kind: 'launch' }>, rt: ModalRenderRuntime) {
   const styles = createStraddleStyles(rt.mono);
   const req = state.request;
-  const cmdLine = `wizard ${req.args.join(' ')}`;
+  const cmdLine = `${wizardCommandPrefix({ env: rt.opts.env })} ${req.args.join(' ')}`;
   const items = [
     { value: 'cancel', label: 'Cancel' },
     { value: 'approve', label: req.approveLabel ?? 'Launch' },
@@ -395,7 +396,14 @@ export function renderWorkbenchModal(frame: Frame, bounds: Rect, state: ModalSta
             id: 'modal-review-base-input', label: 'Git base ref', value: state.baseRef, placeholder: 'HEAD^',
             autoFocus: true, mono: rt.mono,
             onValueChange: value => { state.baseRef = sanitizeOneLine(value); state.error = undefined; },
-            onSubmit: value => rt.onSubmitReviewBase(value.trim() || 'HEAD^', state.dir),
+            onSubmit: value => {
+              const raw = value.trim();
+              if (raw && (raw.startsWith('-') || /\s/.test(raw))) {
+                state.error = 'Git base ref cannot start with "-" or contain spaces.';
+                return;
+              }
+              rt.onSubmitReviewBase(raw || 'HEAD^', state.dir);
+            },
           });
           if (state.error && y < inner.y + inner.rows) {
             text(frame, inner.x, y, truncate(state.error, inner.columns), styles.badge('warning', PALETTE.card), inner);

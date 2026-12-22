@@ -27,6 +27,7 @@ interface ShellRuntime {
   tooSmall: boolean;
   savedFocusBeforeTiny?: string;
   restoreAfterTiny?: string;
+  enterActions: Map<string, (key: Key) => void>;
 }
 
 const shellRuntimes = new WeakMap<Frame, ShellRuntime>();
@@ -42,6 +43,21 @@ function consumeHeldEnter(frame: Frame, key: Key | null | undefined): boolean {
   if (rt.heldReturn) return true;
   rt.heldReturn = heldReturnBase(key);
   return false;
+}
+
+function registerEnterAction(frame: Frame, id: string | undefined, handler: (key: Key) => void): void {
+  if (!id) return;
+  shellRuntimes.get(frame)?.enterActions.set(id, handler);
+}
+
+function dispatchFallbackEnter(frame: Frame, key: Key): boolean {
+  if (!isEnter(key) || (key.alone && key.name === 'enter')) return false;
+  const rt = shellRuntimes.get(frame);
+  const handler = rt?.enterActions.get(frame.focused);
+  if (!handler) return false;
+  if (consumeHeldEnter(frame, key)) return true;
+  handler(key);
+  return true;
 }
 
 export interface ShellFocusController {
@@ -494,7 +510,7 @@ export interface ShellAppConfig {
 export function createShellOptions(config: ShellAppConfig): AppOptions {
   const mono = config.mono ?? isMonoColor();
   const tabs = config.tabs ?? SHELL_TABS;
-  const runtime: ShellRuntime = { onExit: config.onExit, tooSmall: false };
+  const runtime: ShellRuntime = { onExit: config.onExit, tooSmall: false, enterActions: new Map() };
 
   return {
     input: config.input,
@@ -505,6 +521,7 @@ export function createShellOptions(config: ShellAppConfig): AppOptions {
     theme: createStraddleTheme({ mono }),
     onSignal: config.onSignal,
     view(frame) {
+      runtime.enterActions.clear();
       shellRuntimes.set(frame, runtime);
       if (runtime.heldReturn) {
         if (frame.held(runtime.heldReturn)) frame.animate();
@@ -528,6 +545,7 @@ export function createShellOptions(config: ShellAppConfig): AppOptions {
         return true;
       }
 
+      if (dispatchFallbackEnter(frame, key)) return true;
       if (isEnter(key)) {
         if (runtime.heldReturn) return true;
         runtime.heldReturn = heldReturnBase(key);
@@ -575,33 +593,14 @@ export function createShellApp(config: ShellAppConfig): ReturnType<typeof runApp
 
 // ---------- Reusable Straddle-styled tui@0.5.2 control wrappers ----------
 
-function sanitizeItems(items?: readonly ListboxItem[]): readonly ListboxItem[] | undefined {
-  return items?.map(item => ({ value: item.value, label: sanitizeOneLine(item.label) }));
-}
-
-function sanitizeTreeItems(items?: readonly TreeItem[]): readonly TreeItem[] | undefined {
-  return items?.map(item => ({
-    ...item,
-    label: sanitizeOneLine(item.label),
-    children: item.children ? sanitizeTreeItems(item.children) : undefined,
-  }));
-}
-
-function sanitizeTableRows(rows?: readonly TableRow[]): readonly TableRow[] | undefined {
-  return rows?.map(row => ({
-    value: row.value,
-    cells: row.cells.map(cell => sanitizeOneLine(cell)),
-  }));
-}
-
-function sanitizeFormFields(fields?: readonly FormField[]): readonly FormField[] | undefined {
-  return fields?.map(field => ({
-    ...field,
-    label: field.label !== undefined ? sanitizeOneLine(field.label) : undefined,
-    placeholder: field.placeholder !== undefined ? sanitizeOneLine(field.placeholder) : undefined,
-    description: field.description !== undefined ? sanitizeOneLine(field.description) : undefined,
-  }));
-}
+const sanitizeItems = (items?: readonly ListboxItem[]): readonly ListboxItem[] | undefined =>
+  items?.map(item => ({ value: item.value, label: sanitizeOneLine(item.label) }));
+const sanitizeTreeItems = (items?: readonly TreeItem[]): readonly TreeItem[] | undefined =>
+  items?.map(item => ({ ...item, label: sanitizeOneLine(item.label), children: item.children ? sanitizeTreeItems(item.children) : undefined }));
+const sanitizeTableRows = (rows?: readonly TableRow[]): readonly TableRow[] | undefined =>
+  rows?.map(row => ({ value: row.value, cells: row.cells.map(cell => sanitizeOneLine(cell)) }));
+const sanitizeFormFields = (fields?: readonly FormField[]): readonly FormField[] | undefined =>
+  fields?.map(f => ({ ...f, label: f.label !== undefined ? sanitizeOneLine(f.label) : undefined, placeholder: f.placeholder !== undefined ? sanitizeOneLine(f.placeholder) : undefined, description: f.description !== undefined ? sanitizeOneLine(f.description) : undefined }));
 
 export interface StraddleDialogOptions extends Omit<DialogProps, 'children'> {
   readonly width?: number;
@@ -633,6 +632,7 @@ export function StraddleDialog(frame: Frame, bounds: Rect, options: StraddleDial
         if (key.event === 'press') rt?.onExit?.();
         return Boolean(rt?.onExit) || key.event !== 'press';
       }
+      if (dispatchFallbackEnter(frame, key)) return true;
       if (key.event === 'press' && isEnter(key) && rt?.heldReturn) return true;
       if (key.event === 'repeat' && (key.name === 'enter' || key.newline === 'cr')) return true;
       return options.keys?.(key) ?? false;
@@ -666,6 +666,12 @@ export function StraddleTable(
       : undefined,
   };
   Table.Root(frame, safeProps, root => {
+    if (props.onValueChange) {
+      registerEnterAction(frame, props.id, key => {
+        const cur = root.api.current();
+        if (cur) root.api.select(cur, key);
+      });
+    }
     Table.Content(root, rect, body);
   });
 }
@@ -721,6 +727,12 @@ export function StraddleListbox(
       : undefined,
   };
   Listbox.Root(frame, safeProps, root => {
+    if (props.onValueChange) {
+      registerEnterAction(frame, props.id, key => {
+        const cur = root.api.current();
+        if (cur) root.api.select(cur, key);
+      });
+    }
     Listbox.Content(root, rect, body);
   });
 }
@@ -743,6 +755,7 @@ export function StraddleInput(frame: Frame, rect: Rect, options: StraddleInputOp
 
   const sanitizeSecretValue = (raw: string) => raw.replace(/[\r\n\t\s]+/g, '');
 
+  let liveValue = inputProps.value ?? '';
   Input.Root(frame, {
     ...inputProps,
     placeholder: safePlaceholder,
@@ -750,7 +763,10 @@ export function StraddleInput(frame: Frame, rect: Rect, options: StraddleInputOp
     description: safeDescription,
     agent: secret ? 'hidden' : inputProps.agent,
     onValueChange: inputProps.onValueChange
-      ? (value, details) => inputProps.onValueChange?.(secret ? sanitizeSecretValue(value) : value, details)
+      ? (value, details) => {
+        liveValue = secret ? sanitizeSecretValue(value) : value;
+        inputProps.onValueChange?.(liveValue, details);
+      }
       : undefined,
     onSubmit: inputProps.onSubmit
       ? (value, key) => {
@@ -758,12 +774,16 @@ export function StraddleInput(frame: Frame, rect: Rect, options: StraddleInputOp
         inputProps.onSubmit?.(secret ? sanitizeSecretValue(value) : value, key);
       }
       : undefined,
-    onKey: secret
-      ? key => {
-        if (key.name === 'left' || key.name === 'right' || key.name === 'home' || key.name === 'end') return true;
-        return inputProps.onKey?.(key) ?? false;
+    onKey: key => {
+      if (secret && (key.name === 'left' || key.name === 'right' || key.name === 'home' || key.name === 'end')) return true;
+      if (inputProps.onKey?.(key)) return true;
+      if (inputProps.onSubmit && isEnter(key) && (!key.alone || key.newline === 'cr')) {
+        if (consumeHeldEnter(frame, key)) return true;
+        inputProps.onSubmit(secret ? sanitizeSecretValue(liveValue) : liveValue, key);
+        return true;
       }
-      : inputProps.onKey,
+      return false;
+    },
   }, root => {
     if (secret) {
       Input.Field(root, fieldRect, field => {
@@ -862,84 +882,33 @@ export function StraddleScrollArea(frame: Frame, rect: Rect, options: StraddleSc
 
 export function StraddleForm(frame: Frame, rect: Rect, props: FormProps): void {
   Form.Root(frame, {
-    ...props,
-    fields: sanitizeFormFields(props.fields),
-    onSubmit: props.onSubmit
-      ? (values, key) => {
-        if (consumeHeldEnter(frame, key)) return;
-        props.onSubmit?.(values, key);
-      }
-      : undefined,
-  }, root => {
-    Form.Content(root, rect);
-  });
+    ...props, fields: sanitizeFormFields(props.fields),
+    onSubmit: props.onSubmit ? (values, key) => { if (!consumeHeldEnter(frame, key)) props.onSubmit?.(values, key); } : undefined,
+  }, root => Form.Content(root, rect));
 }
 
-export function StraddleSelect(
-  frame: Frame,
-  rect: Rect,
-  props: SelectProps,
-  body?: Parameters<typeof Select.Content>[2],
-): void {
+export function StraddleSelect(frame: Frame, rect: Rect, props: SelectProps, body?: Parameters<typeof Select.Content>[2]): void {
   Select.Root(frame, {
-    typeahead: false,
-    ...props,
+    typeahead: false, ...props,
     placeholder: props.placeholder !== undefined ? sanitizeOneLine(props.placeholder) : undefined,
     items: sanitizeItems(props.items),
-    onValueChange: props.onValueChange
-      ? (value, details) => {
-        if (consumeHeldEnter(frame, details.key)) return;
-        props.onValueChange?.(value, details);
-      }
-      : undefined,
-  }, root => {
-    Select.Content(root, rect, body);
-  });
+    onValueChange: props.onValueChange ? (value, details) => { if (!consumeHeldEnter(frame, details.key)) props.onValueChange?.(value, details); } : undefined,
+  }, root => Select.Content(root, rect, body));
 }
 
-export function StraddleRadioGroup(
-  frame: Frame,
-  rect: Rect,
-  props: RadioGroupProps,
-  body?: Parameters<typeof RadioGroup.Content>[2],
-): void {
-  RadioGroup.Root(frame, {
-    typeahead: false,
-    ...props,
-    items: sanitizeItems(props.items),
-  }, root => {
-    RadioGroup.Content(root, rect, body);
-  });
+export function StraddleRadioGroup(frame: Frame, rect: Rect, props: RadioGroupProps, body?: Parameters<typeof RadioGroup.Content>[2]): void {
+  RadioGroup.Root(frame, { typeahead: false, ...props, items: sanitizeItems(props.items) }, root => RadioGroup.Content(root, rect, body));
 }
 
-export function StraddleCheckboxGroup(
-  frame: Frame,
-  rect: Rect,
-  props: CheckboxGroupProps,
-  body?: Parameters<typeof CheckboxGroup.Content>[2],
-): void {
+export function StraddleCheckboxGroup(frame: Frame, rect: Rect, props: CheckboxGroupProps, body?: Parameters<typeof CheckboxGroup.Content>[2]): void {
   CheckboxGroup.Root(frame, {
-    typeahead: false,
-    ...props,
-    items: sanitizeItems(props.items),
-    onSubmit: props.onSubmit
-      ? (values, key) => {
-        if (consumeHeldEnter(frame, key)) return;
-        props.onSubmit?.(values, key);
-      }
-      : undefined,
-  }, root => {
-    CheckboxGroup.Content(root, rect, body);
-  });
+    typeahead: false, ...props, items: sanitizeItems(props.items),
+    onSubmit: props.onSubmit ? (values, key) => { if (!consumeHeldEnter(frame, key)) props.onSubmit?.(values, key); } : undefined,
+  }, root => CheckboxGroup.Content(root, rect, body));
 }
 
 export function StraddleSwitch(frame: Frame, rect: Rect, props: SwitchProps): void {
-  Switch.Root(frame, {
-    ...props,
-    label: props.label !== undefined ? sanitizeOneLine(props.label) : undefined,
-  }, root => {
-    Switch.Content(root, rect);
-  });
+  Switch.Root(frame, { ...props, label: props.label !== undefined ? sanitizeOneLine(props.label) : undefined }, root => Switch.Content(root, rect));
 }
 
 export function createStraddleMarkdown(styles: Styles, theme?: Theme, options?: MarkdownOptions) {

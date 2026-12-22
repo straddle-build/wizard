@@ -22,6 +22,7 @@ export interface ActionRouterDeps {
   readonly getEnvironment: () => WizardEnvironment;
   readonly getSnapshot: () => WorkbenchRepoSnapshot | null;
   readonly getSavedWork: () => SavedWorkSummary;
+  readonly getSelectedSetupClient: () => McpClientName;
   readonly getAgentState: () => {
     readonly saved: ClientName | null;
     readonly sessionOnly: boolean;
@@ -161,11 +162,12 @@ export function createActionRouter(deps: ActionRouterDeps) {
       }
       const requiredClients = clientsByAction[id];
       if (requiredClients && !opts?.clientOverride) {
+        const defaultIdx = Math.max(0, requiredClients.indexOf(deps.getSelectedSetupClient()));
         deps.openModal({
           kind: 'client-pick',
           title: `Choose a client for ${command.title}`,
           clients: requiredClients,
-          selectedIndex: 0,
+          selectedIndex: defaultIdx,
           onPick: client => requestAction(id, { ...opts, clientOverride: client }),
         });
         return;
@@ -243,7 +245,9 @@ export function createActionRouter(deps: ActionRouterDeps) {
         return;
       case 'investigate': deps.openInvestigateTab('playbooks'); return;
       case 'outcomes': deps.openInvestigateTab('outcomes'); return;
-      case 'setup': deps.openSetupTab();
+      case 'setup': deps.openSetupTab(); return;
+      case 'draft': deps.openDraft(); return;
+      case 'sandbox-key': deps.openSandboxKeyModal();
     }
   };
 

@@ -147,5 +147,6 @@ export function renderPaletteModal(frame: Frame, bounds: Rect, state: PaletteMod
 }
 
 export function findPlaybookId(id: string): string | undefined {
-  return PLAYBOOKS.find(p => p.id === id)?.id;
+  const slug = id.startsWith('playbook.') ? id.slice('playbook.'.length) : id;
+  return PLAYBOOKS.find(p => p.id === id || p.slug === slug)?.id;
 }

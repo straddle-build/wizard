@@ -187,6 +187,7 @@ export function createWorkbenchController(
     getEnvironment: () => environment,
     getSnapshot: () => snapshot,
     getSavedWork: () => savedWork,
+    getSelectedSetupClient: () => setupView.selectedClient(),
     getAgentState: () => ({ saved: savedAgent, sessionOnly, launcherChanged: launcher !== inheritedLauncher }),
     openModal, closeModal, showToast, openSandboxKeyModal, openAskModal,
     requireSandbox(taskLabel, proceed) {
