@@ -13,7 +13,7 @@ import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, ty
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, detectedDeliveries, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
-import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers, type Field } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
 import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, writeLog } from './log.ts';
 import { planChoice } from './plan-decisions.ts';
@@ -621,24 +621,8 @@ export class Workspace extends Prompter {
       detectedDeliveries: detectedDeliveries(context.straddleUsage),
       sdkSource: initialSdkSource,
     });
-    const baselineAnswers: { -readonly [K in keyof Answers]?: Answers[K] } = { ...draft.answers };
-    const baseline: {
-      language: string;
-      framework: string;
-      answers: { -readonly [K in keyof Answers]?: Answers[K] };
-      sdkSource: SdkSource;
-    } = {
-      language: context.language.value,
-      framework: context.framework.value,
-      answers: baselineAnswers,
-      sdkSource: draft.sdkSource,
-    };
-    const recordBaseline = <K extends Field>(key: K) => {
-      if (baseline.answers[key] === undefined && draft.answers[key] !== undefined) {
-        baseline.answers[key] = draft.answers[key];
-        if (key === 'sdk') baseline.sdkSource = draft.sdkSource;
-      }
-    };
+    const initialLanguage = context.language.value;
+    const initialFramework = context.framework.value;
     const resolveDraftDelivery = () => resolveDelivery({
       planRow: planLog.byKey.notificationPath,
       migrationPath,
@@ -667,7 +651,7 @@ export class Workspace extends Prompter {
         }
         : snapshot;
       return computeRevisionImpact({
-        initial: baseline,
+        initial: draft.initialSnapshot(initialLanguage, initialFramework),
         current: effectiveSnapshot,
         context,
         access: currentAccess,
@@ -677,22 +661,11 @@ export class Workspace extends Prompter {
         pendingRevision,
       });
     };
-    const revertDraft = () => {
-      for (const key of fields) {
-        const original = baseline.answers[key];
-        if (original === undefined) delete draft.answers[key];
-        else (draft.answers as Record<Field, Answers[Field]>)[key] = original;
-        delete draft.highlights[key];
-      }
-      draft.sdkSource = baseline.sdkSource;
+    const revertDraft = (session: SandboxSession) => {
+      draft.revert(context, session.access, session.workspace);
       developerDelivery = savedChoice?.source === 'developer' ? savedChoice : null;
       deliveryEdited = false;
       integrationTypeEdited = false;
-      draft.notificationSource = initialDelivery.source;
-      if (draft.active === 'review' && !draft.complete()) {
-        draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
-      }
-      this.summary = draft.summary();
     };
     for (; ;) {
       const language = context.language.value;
@@ -704,7 +677,6 @@ export class Workspace extends Prompter {
           connection = choice;
           if (choice.keyReplaced) keyReplaced = true;
           draft.setAccess(choice.session.access, choice.session.workspace);
-          recordBaseline('integrationType');
           this.summary = draft.summary();
         }
         changeConnection = false;
@@ -716,7 +688,7 @@ export class Workspace extends Prompter {
         const resolved = resolveAgent({ task: 'handoff', launcher: null, saved: savedPref, readiness });
         if (resolved.kind === 'active' && !draft.answers.client) {
           draft.answers.client = resolved.name;
-          recordBaseline('client');
+          draft.recordBaseline('client');
           if (draft.active === 'client') draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
           this.summary = draft.summary();
         } else if ((resolved.kind === 'choose' || resolved.kind === 'none') && resolved.blocked) {
@@ -733,16 +705,13 @@ export class Workspace extends Prompter {
       const currentDelivery = resolveDraftDelivery();
       const impact = computeDraftImpact(access, currentDelivery);
       const initialDeveloperDelivery = savedChoice?.source === 'developer' ? savedChoice.value : undefined;
-      const isDraftDirty = fields.some((key) => draft.answers[key] !== baseline.answers[key])
-        || (deliveryEdited && developerDelivery?.value !== initialDeveloperDelivery);
       const draftView: DraftViewState = {
         model: draft.answers.integrationType ?? 'not decided',
         products: draft.answers.products ?? 'not decided',
         usage: context.straddleUsage ?? null,
         impact,
         planLog,
-        dirty: isDraftDirty,
-        facts: this.facts,
+        dirty: draft.dirty || (deliveryEdited && developerDelivery?.value !== initialDeveloperDelivery),
       };
       const shared = { editable: true, correct: !!correct, privacy: true, detour: !!draft.origin, draftView };
       if (field !== 'review') {
@@ -782,7 +751,7 @@ export class Workspace extends Prompter {
             item ? [item.help ?? item.hint ?? '', item.detail ?? ''] : editor.items.map(option => option.label), index, item?.label);
           if (picked && !client) {
             draft.answers.client = client = picked;
-            recordBaseline('client');
+            draft.recordBaseline('client');
             page.summary = this.summary = draft.summary();
             blockedNotice = undefined;
           }
@@ -797,7 +766,7 @@ export class Workspace extends Prompter {
           }));
           if (cancel.kind === 'choose' && cancel.index === 1) return null;
         } else if (action.kind === 'revert') {
-          revertDraft();
+          revertDraft(session);
         } else if (action.kind === 'privacy') {
           await this.showPrivacy();
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
@@ -805,7 +774,6 @@ export class Workspace extends Prompter {
         else if (action.kind === 'choose') {
           if (field !== 'client') {
             draft.choose(field, action.index);
-            recordBaseline(field);
             if (field === 'integrationType') integrationTypeEdited = true;
             if (field === 'notificationPath' && draft.answers.notificationPath && draft.answers.notificationPath !== 'not decided') {
               developerDelivery = { value: draft.answers.notificationPath as Delivery, source: 'developer' };
@@ -822,8 +790,6 @@ export class Workspace extends Prompter {
               detection = undefined;
             } else {
               draft.chooseAgent(choice);
-              recordBaseline('client');
-              recordBaseline('mode');
               blockedNotice = undefined;
               if (choice !== 'existing') {
                 try {
@@ -903,7 +869,7 @@ export class Workspace extends Prompter {
       });
       const action = await this.show(review);
       if (action.kind === 'revert') {
-        revertDraft();
+        revertDraft(session);
         continue;
       }
       if (action.kind === 'privacy') {

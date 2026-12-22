@@ -193,7 +193,7 @@ export function drawDraftInspectorModal(
     title: draftInspectorTitle(draftView, opts?.selectedNode),
     open: true,
     width: bounds.columns <= 48 ? bounds.columns : Math.min(72, bounds.columns - 2),
-    height: Math.min(18, bounds.rows),
+    height: bounds.rows,
     mono,
     keys: key => {
       if (key.event === 'press' && key.name === 'f7') {
@@ -228,7 +228,7 @@ export function drawDraftTopology(
       : maxTopo >= 3 ? Math.min(maxTopo, 5)
         : rect.rows >= 9 ? 3 : 0;
   if (topoRows < 3) return rect;
-  drawObjectChain(frame, { ...rect, rows: topoRows }, nodes, 'customer', mono);
+  drawObjectChain(frame, { ...rect, rows: topoRows }, nodes, undefined, mono);
   const step = rect.rows - topoRows > minBelow ? topoRows + 1 : topoRows;
   return { ...rect, y: rect.y + step, rows: rect.rows - step };
 }

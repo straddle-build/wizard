@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, on } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { test, type TestContext } from 'node:test';
+import { beforeEach, test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { IntegrationDraft } from '../src/integration-draft.ts';
 import { planDecisionLog } from '../src/plan-decisions.ts';
 import { Workspace } from '../src/preview.ts';
+import { INTEGRATION_PLAN } from '../src/programs.ts';
 import { newReceipt } from '../src/receipt.ts';
 import { computeRevisionImpact } from '../src/revision.ts';
 import { buildChain, SECRET_MASK } from '../src/tui-models.ts';
@@ -18,6 +19,13 @@ import { createFrameHarness, tuiTestOptions } from './tui-frame.ts';
 
 const rich = tuiTestOptions(5000);
 const BANNED_COLORS = new Set(['#0ded62', '#7af3df', '#8bffed', '#3bbebe', '#081320', '#102036', '#164353']);
+
+beforeEach(t => {
+  const env = process.env;
+  process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '' };
+  delete process.env.NO_COLOR;
+  t.after(() => { process.env = env; });
+});
 
 function normHex(value: unknown): string {
   return typeof value === 'string' ? value.toLowerCase() : '';
@@ -34,15 +42,10 @@ async function createTerminalRig(t: TestContext, view: View, opts: { columns?: n
   });
   let bytes = '';
   output.on('data', chunk => { bytes += chunk; });
-  const prevEnv = process.env;
-  process.env = { ...prevEnv, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '' };
   if (opts.mono) process.env.NO_COLOR = '1';
   else delete process.env.NO_COLOR;
   const ui = new Terminal(input, output);
-  t.after(() => {
-    ui.release();
-    process.env = prevEnv;
-  });
+  t.after(() => ui.release());
   const actions: Action[] = [];
   const page: Page = { project: 'shop', stack: 'TypeScript · Next.js', items: [], lines: [], index: 0, ...view };
   const app = ui.show(page, action => actions.push(action));
@@ -89,14 +92,7 @@ function sampleDraftView(overrides: Partial<DraftViewState> = {}): DraftViewStat
   };
 }
 
-test('Noir Obsidian Wizard hero art renders sprite colors in-bounds, silver wordmark, 6 DotMatrix products, zero legacy cyan/#0ded62, and NO_COLOR parity', rich, async t => {
-  const prevNoColor = process.env.NO_COLOR;
-  delete process.env.NO_COLOR;
-  t.after(() => {
-    if (prevNoColor === undefined) delete process.env.NO_COLOR;
-    else process.env.NO_COLOR = prevNoColor;
-  });
-
+test('Noir Obsidian Wizard hero art renders sprite colors in-bounds, silver wordmark, 6 DotMatrix products, zero legacy cyan/#0ded62, and NO_COLOR parity', rich, async () => {
   const { drawNoirHero, landscape, NOIR_WIZARD_PX } = await import('../src/workspace-art.ts');
   const wizW = NOIR_WIZARD_PX[0].length;
   const wizH = NOIR_WIZARD_PX.length / 2;
@@ -241,12 +237,46 @@ test('Preview 2D Entity Topology renders every node at 80x24 and 120x34 without 
     for (const label of ['Customer', 'Paykey', 'Charge', 'Payout', 'Funding', 'Webhooks']) {
       assert.ok(out.includes(label), `Preview missing topology node ${label} at ${cols}x${rows}:\n${out}`);
     }
-    assert.ok(out.includes('· Customer') || out.includes('● Customer'), `Expected Customer glyph at ${cols}x${rows}`);
+    assert.ok(out.includes('· Customer'), `Expected neutral Customer at ${cols}x${rows}`);
     assert.ok(!out.includes('✓ Customer') && !out.includes('✓ Funding'), `Unscanned repo must not show fake ✓ on Customer/Funding at ${cols}x${rows}`);
   }
 });
 
-test('renderDraftInspector shows FOLLOW-UP even when changed is empty, distinguishes confirmed answer vs recommendation/assumption glyphs, and budgets short heights', rich, async () => {
+test('NO_COLOR keeps the focused choice in inverse video', rich, async t => {
+  const rig = await createTerminalRig(t, {
+    kind: 'menu', title: 'Products', items: [{ label: 'Charges' }, { label: 'Payouts' }],
+  }, { mono: true });
+  assert.match(rig.written(), /\x1b\[(?:\d+;)*7(?:;\d+)*m[^\x1b]*> Charges/);
+  rig.app.press('down');
+  assert.match(rig.written(), /\x1b\[(?:\d+;)*7(?:;\d+)*m[^\x1b]*> Payouts/);
+});
+
+for (const kind of ['edit', 'review'] as const) {
+  test(`dirty ${kind} keeps the Escape action visible down to 40 columns`, rich, async t => {
+    const draft = new IntegrationDraft({ products: 'charges' });
+    const rig = await createTerminalRig(t, {
+      kind, editable: true, correct: true, privacy: true, summary: draft.summary(), draftView: sampleDraftView(),
+      ...(kind === 'edit' ? { field: 0, askable: true, ...draft.editor('products') } : {
+        title: 'Review your integration', items: [{ label: 'Edit decisions' }, { label: 'Discard' }],
+        lines: Array(10).fill('Review the plan.'),
+      }),
+    });
+    for (const columns of [40, 42, 52, 54, 60, 80]) {
+      rig.resize(columns, 12);
+      const footer = rig.app.screen().at(-1)!;
+      assert.match(footer, /0 Stack/);
+      assert.match(footer, /F7/);
+      assert.match(footer, kind === 'edit' ? /Tab Draft/ : /Tab Scroll/);
+      assert.match(footer, /Esc Revert/);
+    }
+    rig.resize(39, 11);
+    assert.match(rig.screen(), /Esc Revert/);
+    rig.app.press('escape');
+    assert.deepEqual(rig.actions, [{ kind: 'revert' }]);
+  });
+}
+
+test('renderDraftInspector shows FOLLOW-UP even when changed is empty, distinguishes confirmed answer vs recommendation/assumption glyphs, and budgets short heights', rich, async t => {
   const { renderDraftInspector } = await import('../src/draft-inspector.ts');
 
   const snapshot = {
@@ -372,6 +402,14 @@ test('renderDraftInspector shows FOLLOW-UP even when changed is empty, distingui
   shortHarness.assertContains('FOLLOW-UP');
   shortHarness.assertContains('EVENTS');
 
+  const tall = await createTerminalRig(t, {
+    kind: 'review', title: 'Review your integration', editable: true,
+    items: [{ label: 'Edit decisions' }], draftView: { ...viewA, impact: heavyChangeImpact, dirty: true },
+  }, { columns: 80, rows: 40 });
+  tall.app.press('f7');
+  assert.match(tall.screen(), /PLAN DECISIONS/);
+  assert.match(tall.screen(), /\? Notification path: Open/);
+
   const monoHarness = await createFrameHarness({
     columns: 48,
     rows: 16,
@@ -409,6 +447,8 @@ test('Terminal F7 Inspector opens as narrow modal at 80x24, transitions to inlin
   rig.app.press('f7');
   assert.match(rig.screen(), /CHANGED/);
   assert.match(rig.screen(), /FOLLOW-UP/);
+  assert.match(rig.app.screen().at(-1)!, /Esc Close/);
+  assert.doesNotMatch(rig.app.screen().at(-1)!, /Esc Revert/);
 
   for (const ch of ['2', 'P', '?', 's', '/']) rig.app.type(ch);
   rig.app.press('enter');
@@ -461,8 +501,7 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
     setRawMode(raw: boolean) { this.isRaw = raw; },
   });
   const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, rows: 28 });
-  const prevEnv = process.env;
-  process.env = { ...prevEnv, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
+  process.env.NO_COLOR = '1';
   const ui = new Terminal(input, output);
   const events = new EventEmitter();
   const pages = on(events, 'page', { signal: t.signal });
@@ -476,10 +515,7 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
     update: patch => ui.update(patch),
   });
   workspace.project(repo);
-  t.after(() => {
-    workspace.release();
-    process.env = prevEnv;
-  });
+  t.after(() => workspace.release());
 
   const nextPage = async (kind: Page['kind']): Promise<Page> => {
     const [page] = (await pages.next()).value as [Page];
@@ -492,13 +528,14 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
   const context = newReceipt({ repo, program: 'integration', pid: process.pid }).context;
   context.language = { value: 'TypeScript', source: 'detected' };
   context.framework = { value: 'Next.js', source: 'detected' };
-  context.choices = {
-    products: 'charges',
-    integrationType: undefined as unknown as 'direct',
-    sdk: 'TypeScript',
-    notificationPath: 'webhook endpoint',
-  };
-  delete (context.choices as Partial<typeof context.choices>).integrationType;
+  writeFileSync(join(repo, INTEGRATION_PLAN), [
+    '## Decisions',
+    '| # | Decision | Answer | Source | Why |',
+    '| --- | --- | --- | --- | --- |',
+    '| 1 | Products | Charges | Developer | Collect payments |',
+    '| 2 | Bank connection | Bridge | Recommendation | Default |',
+  ].join('\n'));
+  let language = 'Python';
 
   const done = workspace.configure(context, {
     repo,
@@ -509,6 +546,8 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
     client: 'existing',
     mode: 'manual',
     bundlePath: undefined,
+  }, undefined, undefined, async () => {
+    context.language = { value: language, source: 'developer' };
   });
 
   const sandboxMenu = await nextPage('menu');
@@ -532,6 +571,8 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
   assert.equal(dirtyEdit.field, 1);
   assert.equal(dirtyEdit.draftView?.dirty, true);
   assert.equal(dirtyEdit.summary?.[0]?.tag, 'Payouts only');
+  assert.deepEqual(dirtyEdit.draftView?.impact.changed.map(c => c.field), ['products']);
+  assert.deepEqual(dirtyEdit.draftView?.planLog.rows.map(row => row.answer), ['Charges', 'Bridge']);
   assert.match(app!.screen().join('\n'), /Esc Revert/);
 
   app!.press('escape');
@@ -539,6 +580,7 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
   assert.equal(revertedEdit.field, 1);
   assert.equal(revertedEdit.draftView?.dirty, false);
   assert.equal(revertedEdit.summary?.[0]?.tag, 'Charges');
+  assert.deepEqual(revertedEdit.draftView?.impact.changed, []);
   assert.doesNotMatch(app!.screen().join('\n'), /Esc Revert/);
 
   app!.press('escape');
@@ -553,6 +595,61 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
   const firstReview = await nextPage('review');
   assert.equal(firstReview.draftView?.dirty, false, 'first-time integrationType selection on a fresh repo must keep dirty false');
   assert.doesNotMatch(app!.screen().join('\n'), /Esc Revert/);
+
+  app!.type('1');
+  await nextPage('edit');
+  app!.press('down');
+  app!.press('enter');
+  const dirtyReview = await nextPage('review');
+  assert.equal(dirtyReview.draftView?.dirty, true);
+  assert.equal(dirtyReview.summary?.[0]?.tag, 'Payouts only');
+  app!.press('f7');
+  assert.match(app!.screen().join('\n'), /Products: Charges → Payouts/);
+  assert.match(app!.screen().join('\n'), /Bank connection: Bridge/);
+  app!.press('escape');
+  const cleanReview = await nextPage('review');
+  assert.equal(cleanReview.draftView?.dirty, false);
+  assert.equal(cleanReview.summary?.[0]?.tag, 'Charges');
+  assert.deepEqual(cleanReview.draftView?.impact.changed, []);
+  app!.press('f7');
+
+  app!.type('3');
+  await nextPage('edit');
+  app!.press('enter');
+  const explicitSdk = await nextPage('review');
+  assert.equal(explicitSdk.summary?.[2]?.tag, 'TypeScript');
+  assert.equal(explicitSdk.draftView?.dirty, true);
+  app!.press('escape');
+  assert.equal((await nextPage('review')).summary?.[2]?.tag, 'TypeScript (detected)');
+
+  app!.type('0');
+  const corrected = await nextPage('review');
+  assert.equal(corrected.summary?.[2]?.tag, 'Python (detected)');
+  assert.equal(corrected.draftView?.dirty, false);
+  assert.deepEqual(corrected.draftView?.impact.changed.map(row => row.field), ['language', 'sdk']);
+  app!.type('3');
+  await nextPage('edit');
+  app!.press('down');
+  app!.press('enter');
+  assert.equal((await nextPage('review')).summary?.[2]?.tag, 'Ruby');
+  app!.press('escape');
+  const redetected = await nextPage('review');
+  assert.equal(redetected.summary?.[2]?.tag, 'Python (detected)');
+  assert.equal(redetected.draftView?.dirty, false);
+  assert.ok(!redetected.draftView?.impact.needsDecision.some(item => item.field === 'sdk'));
+
+  language = 'Other';
+  app!.type('0');
+  assert.equal((await nextPage('edit')).field, 2);
+  app!.press('enter');
+  assert.equal((await nextPage('review')).draftView?.dirty, true);
+  app!.press('escape');
+  const needsSdk = await nextPage('edit');
+  assert.equal(needsSdk.field, 2);
+  assert.equal(needsSdk.summary?.[2]?.tag, 'Choose');
+  assert.equal(needsSdk.draftView?.dirty, false);
+  app!.press('enter');
+  await nextPage('review');
 
   app!.press('end');
   app!.press('enter');

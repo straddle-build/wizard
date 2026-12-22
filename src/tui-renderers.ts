@@ -89,7 +89,7 @@ function drawCompactInlineChain(
   rect: Rect,
   mainNodes: readonly ChainNode[],
   webhook: ChainNode | undefined,
-  selectedId: ChainNode['id'],
+  selectedId: ChainNode['id'] | undefined,
   mono: boolean,
 ) {
   const segments: { text: string; active: boolean; proposed: boolean }[] = [];
@@ -170,7 +170,7 @@ function drawCompactObjectChain(
   frame: Frame,
   rect: Rect,
   nodes: readonly ChainNode[],
-  selectedId: ChainNode['id'],
+  selectedId: ChainNode['id'] | undefined,
   mono: boolean,
 ) {
   if (rect.rows < 1 || rect.columns < 12) return;
@@ -249,7 +249,7 @@ export function drawObjectChain(
   frame: Frame,
   rect: Rect,
   nodes: readonly ChainNode[],
-  selectedId: ChainNode['id'],
+  selectedId: ChainNode['id'] | undefined,
   mono: boolean = isMonoFrame(frame),
 ): void {
   const byId = new Map(nodes.map(n => [n.id, n]));

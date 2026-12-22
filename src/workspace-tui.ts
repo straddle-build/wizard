@@ -21,7 +21,6 @@ const accent = S.badge('wizard', PALETTE.canvas);
 const panelAccent = S.badge('wizard', PALETTE.card);
 const warn = S.badge('warning', PALETTE.canvas);
 const panelWarn = S.badge('warning', PALETTE.card);
-const theme = createStraddleTheme({ mono: false });
 const linesFor = (lines: readonly BodyLine[], width: number) => formatBody(lines, Math.max(1, width - 1), wrap);
 
 function line(frame: Frame, rect: Rect, offset: number, value: string, style: StyleInput = S.base) {
@@ -112,10 +111,11 @@ export class Terminal implements Screen {
   // tui offers a key release to no handler and stops on a Ctrl+C one, even when the press only closed a detour.
   // Awaiting the end keeps tui from exiting the process, and the page continues in a new app.
   private run(): ReturnType<typeof runApp> {
+    const mono = isMonoColor();
     const app = runApp({
       input: this.stdin, output: this.stdout, heldKeys: true,
       view: frame => this.view(frame), keys: (key, frame) => this.key(key, frame),
-      colors: isMonoColor() ? 'none' : undefined, mouse: { motion: false }, theme,
+      colors: mono ? 'none' : undefined, mouse: { motion: false }, theme: createStraddleTheme({ mono }),
     });
     void app.done().then(() => {
       if (this.app !== app) return;
@@ -192,8 +192,6 @@ export class Terminal implements Screen {
   private shortcuts(width: number) {
     const narrow = width < 76;
     const page = this.page;
-    const hasDraft = Boolean(page.draftView);
-    const dirty = Boolean(page.draftView?.dirty);
     if (page.kind === 'busy') return 'Esc Back';
     if (page.keyIndex === page.index || page.kind === 'secret') {
       if (page.items.length < 2) return 'Enter Review  Ctrl+U Clear  Esc Back';
@@ -219,6 +217,10 @@ export class Terminal implements Screen {
       return narrow ? '↑↓ Move  Enter Pick  Esc Clear filter'
         : `↑↓ Move    Enter Select    ${this.overflow ? 'Tab Scroll    ' : ''}Esc Clear filter`;
     }
+    const hasDraft = !!page.draftView;
+    const dirty = page.draftView?.dirty;
+    const tab = page.kind === 'edit' || !this.overflow ? 'Tab Draft' : 'Tab Scroll';
+    const compact = hasDraft && narrow && `1–6 ${page.correct ? '0 Stack ' : ''}F7 ${tab} ${dirty ? 'Esc Revert' : 'Esc'}`;
     if (page.kind === 'edit') {
       if (!narrow) {
         const wide = [
@@ -243,8 +245,10 @@ export class Terminal implements Screen {
         ...(hasDraft ? [width >= 66 ? 'F7 Inspector' : 'F7'] : []),
         'Tab Draft', dirty ? 'Esc Revert' : 'Esc',
       ].join(' ');
+      const size = widthOf(keys);
+      if (compact && size > width) return compact;
       const privacy = ' P Privacy';
-      return page.privacy && widthOf(keys) + privacy.length <= width ? keys + privacy : keys;
+      return page.privacy && size + privacy.length <= width ? keys + privacy : keys;
     }
     if (searchable(page)) {
       if (narrow) {
@@ -261,16 +265,13 @@ export class Terminal implements Screen {
       ].join('   ');
     }
     if (page.editable) {
-      const tab = this.overflow ? 'Tab Scroll' : 'Tab Draft';
-      const base = [
-        '1–6 Edit',
-        ...(page.correct && (!narrow || width >= 52) ? ['0 Stack'] : []),
-        ...(page.privacy ? ['P Privacy'] : []),
-      ];
-      if (narrow) return [...base, ...(hasDraft ? ['F7'] : []), tab, '↵', dirty ? 'Esc Revert' : 'Esc'].join('  ');
-      const esc = dirty ? 'Esc Revert' : 'Esc Back';
+      const stack = page.correct && (hasDraft || !narrow || width >= 52);
+      const base = ['1–6 Edit', ...(stack ? ['0 Stack'] : []), ...(page.privacy ? ['P Privacy'] : [])];
+      const esc = dirty ? 'Esc Revert' : narrow ? 'Esc' : 'Esc Back';
+      const keys = [...base, ...(hasDraft ? ['F7'] : []), tab, ...(narrow ? ['↵'] : []), esc].join('  ');
+      if (narrow) return compact && widthOf(keys) > width ? compact : keys;
       const full = ['↑↓ Move', 'Enter Select', ...base, ...(hasDraft ? ['F7 Inspector'] : []), tab, esc].join('  ');
-      return widthOf(full) <= width ? full : [...base, ...(hasDraft ? ['F7'] : []), tab, esc].join('  ');
+      return widthOf(full) <= width ? full : keys;
     }
     if (this.overflow) {
       return narrow ? 'Enter Select  Tab Scroll  Esc Back' : '↑↓ Move   Enter Select   Tab Scroll details   Esc Back';
@@ -595,14 +596,14 @@ export class Terminal implements Screen {
     this.list(frame, rect, p.items, false, slots);
   }
 
-  private home(frame: Frame, mono: boolean) {
+  private home(frame: Frame) {
     const p = this.page;
     const home = p.home!;
     const menu = align(inset(frame.rect, [0, frame.rect.columns < 60 ? 1 : 2]), {
       width: 100, height: 36, horizontal: 'center', vertical: 'center',
     });
     const { columns, rows } = menu;
-    const illustrated = !mono && frame.rect.columns >= 80 && rows >= 24;
+    const illustrated = frame.rect.columns >= 80 && rows >= 24 && !isMonoColor();
     const spacious = rows >= 30 || (!illustrated && rows >= 18);
     const tasks = p.items.length - 1;
     const agent = home.agent ? clean(home.agent) : '';
@@ -826,24 +827,25 @@ export class Terminal implements Screen {
       else this.heldReturn = undefined;
     }
     const p = this.page;
-    const mono = isMonoFrame(frame) || isMonoColor();
     const { columns, rows } = frame.rect;
-    const compact = rows < 18 || columns < 60;
-    const wide = columns >= 80 && rows >= 20 && (p.section ? !mono : !!(p.summary || p.stack));
     this.overflow = false;
     frame.mouse = p.kind === 'edit' || p.kind === 'home' || p.kind === 'review';
     paint(frame, frame.rect, S.base);
+    const modalInspector = Boolean(p.draftView && this.inspectorOpen && columns < INSPECTOR_INLINE_MIN_COLUMNS);
     if (tooSmall(frame.rect)) {
       this.pager = undefined;
+      const revert = p.draftView?.dirty && !this.showNav && !this.scrolling && !this.filter;
       line(frame, frame.rect, 0, 'Resize to 40×12', S.heading);
-      line(frame, frame.rect, 1, 'Esc Back    Ctrl+C Exit', S.muted);
+      line(frame, frame.rect, 1, `Esc ${modalInspector ? 'Close' : revert ? 'Revert' : 'Back'}    Ctrl+C Exit`, S.muted);
       return;
     }
-    if (p.kind === 'home') return this.home(frame, mono);
+    if (p.kind === 'home') return this.home(frame);
+    const mono = isMonoFrame(frame) || isMonoColor();
+    const compact = rows < 18 || columns < 60;
+    const wide = columns >= 80 && rows >= 20 && (p.section ? !mono : !!(p.summary || p.stack));
     const pad = compact ? 1 : columns >= 100 ? 4 : 2;
     const area = align(inset(frame.rect, [rows >= 26 ? 1 : 0, pad]), { width: 120, height: 38, horizontal: 'center', vertical: 'center' });
-    const inlineInspector = Boolean(p.draftView && this.inspectorOpen && columns >= INSPECTOR_INLINE_MIN_COLUMNS);
-    const modalInspector = Boolean(p.draftView && this.inspectorOpen && columns < INSPECTOR_INLINE_MIN_COLUMNS);
+    const inlineInspector = p.draftView && this.inspectorOpen && !modalInspector;
     const status = !wide && p.notice ? 1 : 0;
     const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
     const isProduction = p.environment === 'production';
@@ -887,7 +889,7 @@ export class Terminal implements Screen {
       this.scrolling = false;
       frame.focus(`${p.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
     }
-    line(frame, area, area.rows - 1, this.shortcuts(area.columns), S.muted);
+    line(frame, area, area.rows - 1, modalInspector ? 'F7 / Esc Close' : this.shortcuts(area.columns), S.muted);
     this.focusCtrl.syncDialog(frame, modalInspector);
     if (modalInspector && p.draftView) {
       drawDraftInspectorModal(frame, body!.rows >= 6 ? body! : frame.rect, `inspector-dialog${this.serial}`, p.draftView, () => this.closeInspector(frame), { mono });

@@ -1,6 +1,5 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
-import type { RepoFacts } from './discovery.ts';
 import { fields, type Item } from './integration-draft.ts';
 import type { PlanDecisionLog } from './plan-decisions.ts';
 import type { WizardEnvironment } from './programs.ts';
@@ -16,7 +15,6 @@ export interface DraftViewState {
   readonly impact: RevisionImpact;
   readonly planLog: PlanDecisionLog;
   readonly dirty: boolean;
-  readonly facts?: RepoFacts;
 }
 
 export type BodyLine = string | { readonly markdown: string };
