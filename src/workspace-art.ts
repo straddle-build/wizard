@@ -163,7 +163,7 @@ export function drawNoirHero(frame: Frame, rect: Rect, opts?: NoirHeroOptions): 
 
     drawDotMatrixWave(frame, rect, bg, [
       { x: lx - 2, y: ly - 1, columns: wizW + 4, rows: wizRows + 2 },
-      { x: wx - 2, y: wy - 1, columns: wordW + 4, rows: 7 },
+      { x: wx - 2, y: wy - 1, columns: wordW + 4, rows: 9 },
     ]);
     drawSprite(frame, NOIR_WIZARD_PX, lx, ly, bgInt);
 

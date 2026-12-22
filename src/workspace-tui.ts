@@ -1,31 +1,30 @@
 import {
-  align, defaultTheme, Input, inset, Listbox, paint, runApp, ScrollArea, split, text, truncate, widthOf, wrap,
+  align, Input, inset, Listbox, paint, runApp, ScrollArea, split, text, truncate, widthOf, wrap,
   type Frame, type Key, type Rect, type StyleInput,
 } from 'tui';
 import { DASHBOARD_API_KEYS_URL } from './dashboard.ts';
-import { heldReturnBase, isEnter } from './tui-app.ts';
-import { landscape } from './workspace-art.ts';
-import { clean, formatBody, matchingItems, searchable, type Action, type BodyLine, type Page, type PagePatch, type Screen } from './workspace-screen.ts';
+import { drawDraftInspectorModal, drawDraftInspectorPane, drawDraftTopology } from './draft-inspector.ts';
 import type { Item } from './integration-draft.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
+import { heldReturnBase, isEnter } from './tui-app.ts';
+import { INSPECTOR_INLINE_MIN_COLUMNS, SECRET_MASK } from './tui-models.ts';
+import { createShellFocus } from './tui-shell.ts';
+import { createStraddleStyles, createStraddleTheme, isMonoColor, PALETTE } from './tui-theme.ts';
+import { drawNoirHero, landscape } from './workspace-art.ts';
+import {
+  clean, formatBody, matchingItems, searchable,
+  type Action, type BodyLine, type Page, type PagePatch, type Screen,
+} from './workspace-screen.ts';
 
-const night = '#081320';
-const raised = '#102036';
-const sea = '#7af3df';
-const gold = '#ffd28c';
-const paper = '#edf6ff';
-const quiet = '#a5b9d0';
-const base = { bg: night, fg: paper } as const;
-const muted = { bg: night, fg: quiet } as const;
-const accent = { bg: night, fg: sea, bold: true } as const;
-const bold = { ...base, bold: true };
-const highlight = { bg: '#164353', fg: sea, bold: true } as const;
-const side = { bg: raised, fg: paper } as const;
-const secondary = { bg: raised, fg: quiet } as const;
-const theme = { ...defaultTheme, primary: accent, muted, highlight, selected: accent, surface: side };
+const S = createStraddleStyles(false);
+const accent = S.badge('wizard', PALETTE.canvas);
+const panelAccent = S.badge('wizard', PALETTE.card);
+const warn = S.badge('warning', PALETTE.canvas);
+const panelWarn = S.badge('warning', PALETTE.card);
+const theme = createStraddleTheme({ mono: false });
 const linesFor = (lines: readonly BodyLine[], width: number) => formatBody(lines, Math.max(1, width - 1), wrap);
 
-function line(frame: Frame, rect: Rect, offset: number, value: string, style: StyleInput = base) {
+function line(frame: Frame, rect: Rect, offset: number, value: string, style: StyleInput = S.base) {
   text(frame, rect.x, rect.y + offset, truncate(clean(value), rect.columns), style, rect);
 }
 
@@ -36,9 +35,7 @@ function pair(left: string, right: string, width: number) {
   return `${name}${' '.repeat(width - widthOf(name) - widthOf(right))}${right}`;
 }
 
-function tooSmall(rect: Rect) {
-  return rect.columns < 40 || rect.rows < 12;
-}
+const tooSmall = (rect: Rect) => rect.columns < 40 || rect.rows < 12;
 
 export class Terminal implements Screen {
   private app?: ReturnType<typeof runApp>;
@@ -63,6 +60,8 @@ export class Terminal implements Screen {
   private nav = 0;
   private showNav = false;
   private scrolling = false;
+  private inspectorOpen = false;
+  private readonly focusCtrl = createShellFocus();
   private serial = 0;
   private cached?: { serial: number; width: number; lines: string[] };
 
@@ -77,6 +76,7 @@ export class Terminal implements Screen {
     this.pendingPage = undefined;
     this.reply = undefined;
     this.heldReturn = undefined;
+    this.inspectorOpen = false;
     if (!this.app) return;
     this.input = '';
     this.filter = undefined;
@@ -115,7 +115,7 @@ export class Terminal implements Screen {
     const app = runApp({
       input: this.stdin, output: this.stdout, heldKeys: true,
       view: frame => this.view(frame), keys: (key, frame) => this.key(key, frame),
-      colors: process.env.NO_COLOR ? 'none' : undefined, mouse: { motion: false }, theme,
+      colors: isMonoColor() ? 'none' : undefined, mouse: { motion: false }, theme,
     });
     void app.done().then(() => {
       if (this.app !== app) return;
@@ -146,7 +146,7 @@ export class Terminal implements Screen {
 
   private present(page: Page, send: (action: Action) => void) {
     clearInterval(this.spinner);
-    if (page.kind === 'busy' && page.spinner && !process.env.NO_COLOR) {
+    if (page.kind === 'busy' && page.spinner && !isMonoColor()) {
       this.spinner = setInterval(() => {
         this.tick++;
         this.app?.redraw();
@@ -192,6 +192,8 @@ export class Terminal implements Screen {
   private shortcuts(width: number) {
     const narrow = width < 76;
     const page = this.page;
+    const hasDraft = Boolean(page.draftView);
+    const dirty = Boolean(page.draftView?.dirty);
     if (page.kind === 'busy') return 'Esc Back';
     if (page.keyIndex === page.index || page.kind === 'secret') {
       if (page.items.length < 2) return 'Enter Review  Ctrl+U Clear  Esc Back';
@@ -220,15 +222,13 @@ export class Terminal implements Screen {
     if (page.kind === 'edit') {
       if (!narrow) {
         const wide = [
-          '↑↓ Move',
-          '↵ Choose',
+          '↑↓ Move', '↵ Choose',
           ...(page.askable ? ['? Ask'] : []),
           ...(page.editable ? ['1–6 Edit'] : []),
           ...(page.editable && page.correct ? ['0 Stack'] : []),
           ...(page.privacy ? ['P Privacy'] : []),
-          '/ Filter',
-          'Tab Draft',
-          `Esc ${page.detour ? 'Cancel' : 'Back'}`,
+          ...(hasDraft ? ['F7 Inspector'] : []),
+          '/ Filter', 'Tab Draft', `Esc ${dirty ? 'Revert' : page.detour ? 'Cancel' : 'Back'}`,
         ].join('  ');
         const room = width - widthOf(wide);
         const explanation = ' about this choice';
@@ -240,8 +240,8 @@ export class Terminal implements Screen {
         ...(page.askable ? [width < 40 ? '?' : '? Ask'] : []),
         ...(page.editable ? ['1–6'] : []),
         ...(page.editable && page.correct ? ['0 Stack'] : []),
-        'Tab Draft',
-        'Esc',
+        ...(hasDraft ? [width >= 66 ? 'F7 Inspector' : 'F7'] : []),
+        'Tab Draft', dirty ? 'Esc Revert' : 'Esc',
       ].join(' ');
       const privacy = ' P Privacy';
       return page.privacy && widthOf(keys) + privacy.length <= width ? keys + privacy : keys;
@@ -251,40 +251,26 @@ export class Terminal implements Screen {
         return [
           page.askable ? '? Ask' : this.overflow ? '/ Filter' : '↑↓ Move',
           ...(page.privacy ? ['P Privacy'] : []),
-          this.overflow ? 'Tab Scroll' : '/ Filter',
-          '↵ Pick',
-          'Esc',
+          this.overflow ? 'Tab Scroll' : '/ Filter', '↵ Pick', 'Esc',
         ].join('  ');
       }
       return [
-        '↑↓ Move',
-        page.askable ? '? Ask' : 'Type to filter',
+        '↑↓ Move', page.askable ? '? Ask' : 'Type to filter',
         ...(page.privacy ? ['P Privacy'] : []),
-        'Enter Select',
-        ...(this.overflow ? ['Tab Scroll'] : []),
-        'Esc Back',
+        'Enter Select', ...(this.overflow ? ['Tab Scroll'] : []), 'Esc Back',
       ].join('   ');
     }
     if (page.editable) {
-      if (narrow) {
-        return [
-          '1–6 Edit',
-          ...(page.correct && width >= 52 ? ['0 Stack'] : []),
-          ...(page.privacy ? ['P Privacy'] : []),
-          this.overflow ? 'Tab Scroll' : 'Tab Draft',
-          '↵',
-          'Esc',
-        ].join('  ');
-      }
-      return [
-        '↑↓ Move',
-        'Enter Select',
+      const tab = this.overflow ? 'Tab Scroll' : 'Tab Draft';
+      const base = [
         '1–6 Edit',
-        ...(page.correct ? ['0 Stack'] : []),
+        ...(page.correct && (!narrow || width >= 52) ? ['0 Stack'] : []),
         ...(page.privacy ? ['P Privacy'] : []),
-        this.overflow ? 'Tab Scroll' : 'Tab Draft',
-        'Esc Back',
-      ].join('  ');
+      ];
+      if (narrow) return [...base, ...(hasDraft ? ['F7'] : []), tab, '↵', dirty ? 'Esc Revert' : 'Esc'].join('  ');
+      const esc = dirty ? 'Esc Revert' : 'Esc Back';
+      const full = ['↑↓ Move', 'Enter Select', ...base, ...(hasDraft ? ['F7 Inspector'] : []), tab, esc].join('  ');
+      return widthOf(full) <= width ? full : [...base, ...(hasDraft ? ['F7'] : []), tab, esc].join('  ');
     }
     if (this.overflow) {
       return narrow ? 'Enter Select  Tab Scroll  Esc Back' : '↑↓ Move   Enter Select   Tab Scroll details   Esc Back';
@@ -317,6 +303,14 @@ export class Terminal implements Screen {
     }
     if (!this.reply || key.event === 'release') return true;
     if (tooSmall(frame.rect) && key.name !== 'escape') return true;
+    if (key.event === 'press' && key.name === 'f7' && page.draftView &&
+      page.kind !== 'busy' && page.kind !== 'secret' && page.index !== page.keyIndex) {
+      if (!this.inspectorOpen) this.focusCtrl.captureBeforeDialog(frame.focused);
+      else this.focusCtrl.restore(`options${this.serial}`);
+      this.inspectorOpen = !this.inspectorOpen;
+      frame.redraw();
+      return true;
+    }
     if (page.home) {
       const home = page.home;
       if (isEnter(key)) {
@@ -397,6 +391,8 @@ export class Terminal implements Screen {
       } else if (this.filter) {
         page.index = this.filter.start;
         this.filter = undefined;
+      } else if (key.name === 'escape' && page.draftView?.dirty) {
+        this.send({ kind: 'revert' });
       } else this.send({ kind: 'back' });
       return true;
     }
@@ -451,7 +447,7 @@ export class Terminal implements Screen {
     if (page.home) content.shift();
     Listbox.Root(frame, {
       id, label: rail ? 'Edit integration' : page.title, items: content, value: '', highlighted: content.length ? String(current) : '',
-      style: filter || this.pager ? undefined : rail ? side : base, theme: filter || this.pager ? { surface: highlight } : undefined,
+      style: filter || this.pager ? undefined : rail ? S.panel : S.base, theme: filter || this.pager ? { surface: S.rowSelected } : undefined,
       focusable: !this.filter && !this.pager, agent: page.keyIndex !== undefined ? 'hidden' : undefined,
       typeahead: false, spaceSelects: false, autoFocus: page.home ? page.index > 0 : rail === this.showNav, wheelAsArrows: true,
       onFocus: () => {
@@ -479,16 +475,16 @@ export class Terminal implements Screen {
       if (this.pager) this.pager.navigate = root.api.navigate;
       if (filter) {
         const field = { ...rect, rows: 1 };
-        paint(frame, field, side);
-        line(frame, field, 0, ' Filter: ', { ...accent, bg: raised });
+        paint(frame, field, S.panel);
+        line(frame, field, 0, ' Filter: ', panelAccent);
         Input.Root(frame, {
-          id: `filter${this.serial}`, label: 'Filter', value: filter.query, style: side, autoFocus: true,
+          id: `filter${this.serial}`, label: 'Filter', value: filter.query, style: S.panel, autoFocus: true,
           onFocus: () => this.focus(frame, false),
           onValueChange: value => { if (this.reply) this.search(value); },
           onKey: key => !this.pager && root.api.navigate(key),
         }, input => Input.Field(input, { ...field, x: field.x + 9, columns: field.columns - 10 }));
         rect = { ...rect, y: rect.y + 1, rows: rect.rows - 1 };
-        if (!content.length) return line(frame, rect, 0, '  No matches', muted);
+        if (!content.length) return line(frame, rect, 0, '  No matches', S.muted);
       }
       Listbox.Content(root, rect, slots && ((list) => {
         // Like the SDK finder, give each action its own hit area but keep one keyboard owner.
@@ -502,24 +498,24 @@ export class Terminal implements Screen {
     if (!lines.length || rect.rows < 1) return;
     this.overflow = lines.length > rect.rows;
     ScrollArea.Root(frame, {
-      id: `detail${this.serial}`, label: 'Details', lines, style: base, focusable: this.overflow,
+      id: `detail${this.serial}`, label: 'Details', lines, style: S.base, focusable: this.overflow,
       onFocus: () => this.focus(frame, false, this.page.items.length > 0 || this.page.kind === 'input'),
     }, (root) => ScrollArea.Viewport(root, rect));
   }
 
   private maskedField(frame: Frame, rect: Rect, active: boolean) {
     // Only the fixed mask reaches the frame. Never bind a credential to an SDK input.
-    paint(frame, rect, side);
-    for (let i = 0; i < rect.rows; i++) line(frame, rect, i, '▌', { bg: raised, fg: active ? sea : quiet });
+    paint(frame, rect, S.panel);
+    for (let i = 0; i < rect.rows; i++) line(frame, rect, i, '▌', active ? panelAccent : S.panelMuted);
     const row = Math.floor(rect.rows / 2);
     const placeholder = this.keyRequired && active ? 'Enter a key to continue' : 'Paste or type a key';
-    const value = this.input ? '••••••••' : placeholder;
+    const value = this.input ? SECRET_MASK : placeholder;
     const field = inset(rect, [0, 2]);
-    line(frame, field, row, value, this.keyRequired && active ? { fg: gold, bg: raised } : this.input ? side : secondary);
+    line(frame, field, row, value, this.keyRequired && active ? panelWarn : this.input ? S.panel : S.panelMuted);
     if (active) {
-      frame.cursor = { x: field.x + (this.input ? 8 : 0), y: field.y + row };
+      frame.cursor = { x: field.x + (this.input ? SECRET_MASK.length : 0), y: field.y + row };
       if (field.columns >= widthOf(value) + 12) {
-        text(frame, field.x + field.columns - 8, field.y + row, '↵ Review', { fg: sea, bg: raised }, field);
+        text(frame, field.x + field.columns - 8, field.y + row, '↵ Review', S.badge('paper', PALETTE.card), field);
       }
     }
   }
@@ -549,24 +545,24 @@ export class Terminal implements Screen {
     const option = (i: number) => {
       slots.push(take());
       if (showHints) {
-        for (const hint of hints[i]!) line(frame, take(), 0, `   ${hint}`, muted);
+        for (const hint of hints[i]!) line(frame, take(), 0, `   ${hint}`, S.muted);
       }
     };
     const leadIn = take(lead);
-    for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, muted);
+    for (let i = 0; i < lead; i++) line(frame, leadIn, i, intro[i]!, S.muted);
     if (padding >= 1) y += spacious ? 2 : 1;
     for (let i = 0; i < keyIndex; i++) option(i);
     if (keyIndex && spacious) y++;
     const label = take();
-    line(frame, label, 0, 'Sandbox API key', bold);
+    line(frame, label, 0, 'Sandbox API key', S.heading);
     const link = 'Get a key ↗';
     text(frame, label.x + label.columns - widthOf(link), label.y, link,
-      { bg: night, fg: sea, link: DASHBOARD_API_KEYS_URL }, label);
+      { bg: PALETTE.canvas, fg: PALETTE.wizard, link: DASHBOARD_API_KEYS_URL }, label);
     slots.push(take(padding >= 5 ? 3 : 1));
-    privacy.forEach(s => line(frame, take(), 0, s, muted));
+    privacy.forEach(s => line(frame, take(), 0, s, S.muted));
     if (keyIndex + 1 < p.items.length) {
       if (padding >= 2) y += spacious ? 2 : 1;
-      if (padding >= 3) line(frame, take(), 0, 'Other ways to start', muted);
+      if (padding >= 3) line(frame, take(), 0, 'Other ways to start', S.muted);
       if (spacious) y++;
       for (let i = keyIndex + 1; i < p.items.length; i++) {
         option(i);
@@ -577,37 +573,37 @@ export class Terminal implements Screen {
       const activeHint = p.items[p.index]?.hint;
       if (activeHint) {
         const hint = linesFor([activeHint], rect.columns);
-        if (hint.length <= rect.y + rect.rows - y) hint.forEach(s => line(frame, take(), 0, s, muted));
+        if (hint.length <= rect.y + rect.rows - y) hint.forEach(s => line(frame, take(), 0, s, S.muted));
         else if (hint.length <= lead) {
-          paint(frame, leadIn, base);
-          hint.forEach((s, i) => line(frame, leadIn, i, s, muted));
+          paint(frame, leadIn, S.base);
+          hint.forEach((s, i) => line(frame, leadIn, i, s, S.muted));
         }
       }
     }
     this.list(frame, rect, p.items, false, slots);
   }
 
-  private home(frame: Frame) {
+  private home(frame: Frame, mono: boolean) {
     const p = this.page;
     const home = p.home!;
     const menu = align(inset(frame.rect, [0, frame.rect.columns < 60 ? 1 : 2]), {
       width: 100, height: 36, horizontal: 'center', vertical: 'center',
     });
     const { columns, rows } = menu;
-    const illustrated = !process.env.NO_COLOR && frame.rect.columns >= 80 && rows >= 24;
+    const illustrated = !mono && frame.rect.columns >= 80 && rows >= 24;
     const spacious = rows >= 30 || (!illustrated && rows >= 18);
     const tasks = p.items.length - 1;
     const agent = home.agent ? clean(home.agent) : '';
     let row = 0;
     if (illustrated) {
       row = Math.max(14, rows - 15);
-      landscape(frame, { ...frame.rect, y: menu.y, rows: row }, night);
+      drawNoirHero(frame, { ...frame.rect, y: menu.y, rows: row }, { bg: PALETTE.canvas, mono: false });
     } else {
       if (spacious) row = Math.max(0, Math.floor((rows - 16) / 2));
       const badge = agent.startsWith('Agent: ') && widthOf(p.title) + widthOf(agent) + 2 > columns ? agent.slice(7) : agent;
       if (badge && widthOf(p.title) + widthOf(badge) + 2 <= columns) {
         line(frame, menu, row, p.title, accent);
-        text(frame, menu.x + columns - widthOf(badge), menu.y + row, badge, muted, menu);
+        text(frame, menu.x + columns - widthOf(badge), menu.y + row, badge, S.muted, menu);
         row++;
       } else {
         line(frame, menu, row++, pair(p.title, badge, columns), accent);
@@ -615,10 +611,10 @@ export class Terminal implements Screen {
     }
     if (spacious) row++;
     const field = { ...menu, y: menu.y + row++, rows: 1 };
-    paint(frame, field, side);
-    line(frame, field, 0, p.index ? '  ' : '> ', { ...accent, bg: raised });
+    paint(frame, field, S.panel);
+    line(frame, field, 0, p.index ? '  ' : '> ', panelAccent);
     Input.Root(frame, {
-      id: `question${this.serial}`, label: p.items[0]!.label, autoFocus: !p.index, style: side,
+      id: `question${this.serial}`, label: p.items[0]!.label, autoFocus: !p.index, style: S.panel,
       value: home.draft, placeholder: home.placeholder,
       onFocus: () => {
         if (p.index) {
@@ -638,37 +634,37 @@ export class Terminal implements Screen {
     }, root => Input.Field(root, { ...field, x: field.x + 2, columns: columns - 2 }));
     const { warning, shortcuts } = home.suggest(home.draft);
     const hint = shortcuts ? `Ctrl+K  ${shortcuts}` : p.items[0]!.label;
-    line(frame, menu, row++, warning ?? hint, warning ? { bg: night, fg: gold } : muted);
+    line(frame, menu, row++, warning ?? hint, warning ? warn : S.muted);
     if (spacious) row++;
     const detail = columns < 72 && p.index && p.items[p.index]?.hint;
     const count = Math.min(tasks, rows - row - 2 - (detail && spacious ? 2 : 0));
     this.list(frame, { ...menu, y: menu.y + row, rows: count }, p.items);
-    if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, muted));
+    if (detail && spacious) linesFor([detail], columns).slice(0, 2).forEach((s, i) => line(frame, menu, row + count + i, s, S.muted));
     const isProduction = home.environment === 'production';
     const envBadge = isProduction ? 'PRODUCTION · read-only' : 'SANDBOX';
     const statusRight = illustrated && agent ? `${agent} · ${envBadge}` : envBadge;
     const statusLine = pair(p.project, statusRight, columns);
-    line(frame, menu, rows - 2, statusLine, muted);
+    line(frame, menu, rows - 2, statusLine, S.muted);
     if (isProduction && statusLine.endsWith(envBadge)) {
-      text(frame, menu.x + columns - widthOf(envBadge), menu.y + rows - 2, envBadge, { bg: night, fg: gold, bold: true }, menu);
+      text(frame, menu.x + columns - widthOf(envBadge), menu.y + rows - 2, envBadge, warn, menu);
     }
     const escape = home.draft ? 'Esc Clear' : 'Esc Exit';
     const key = p.index ? 'Open' : 'Ask';
     const keys = columns < 64 ? `↵ ${key}  ↑↓  Ctrl+K Find  ${escape}`
       : `Enter ${key}    ↑↓ Browse tasks    Ctrl+K Find an action    ${escape}`;
-    line(frame, menu, rows - 1, keys, muted);
+    line(frame, menu, rows - 1, keys, S.muted);
   }
 
-  private sidebar(frame: Frame, panel: Rect) {
+  private sidebar(frame: Frame, panel: Rect, mono: boolean) {
     const p = this.page;
-    paint(frame, panel, side);
-    const artRows = process.env.NO_COLOR ? 0 : Math.min(16, panel.rows - 13);
+    paint(frame, panel, S.panel);
+    const artRows = mono ? 0 : Math.min(16, panel.rows - 13);
     const portrait = artRows >= 6 ? artRows : 0;
-    if (portrait) landscape(frame, { ...panel, rows: portrait }, raised);
+    if (portrait) landscape(frame, { ...panel, rows: portrait }, PALETTE.card);
     const rect = inset(panel, [0, panel.columns >= 34 ? 2 : 1]);
     let row = portrait + 1;
-    line(frame, rect, row++, p.project, { ...side, bold: true });
-    line(frame, rect, row++, pair(p.stack, p.correct ? '0 Edit' : '', rect.columns), secondary);
+    line(frame, rect, row++, p.project, S.badge('paper', PALETTE.card));
+    line(frame, rect, row++, pair(p.stack, p.correct ? '0 Edit' : '', rect.columns), S.panelMuted);
     if (p.section) return;
     row += panel.rows - row >= 11 ? 2 : 1;
     const summary = p.summary;
@@ -679,20 +675,20 @@ export class Terminal implements Screen {
       steps.forEach((step, i) => {
         const marker = i < current ? '✓' : i === current ? '›' : '·';
         line(frame, rect, row + i * (panel.rows - row >= 8 ? 2 : 1), ` ${marker}  ${step}`,
-          i === current ? { ...accent, bg: raised } : secondary);
+          i === current ? panelAccent : S.panelMuted);
       });
       return;
     }
-    line(frame, rect, row++, pair(p.editable ? 'Edit integration' : 'Integration draft', `${count}/${summary.length}`, rect.columns), secondary);
+    line(frame, rect, row++, pair(p.editable ? 'Edit integration' : 'Integration draft', `${count}/${summary.length}`, rect.columns), S.panelMuted);
     if (panel.rows - row > summary.length) row++;
     if (p.editable) {
       this.list(frame, { ...rect, y: rect.y + row, rows: summary.length }, summary, true);
       const hintRow = row + summary.length + 1;
       if (hintRow < panel.rows) {
-        line(frame, rect, hintRow, p.privacy ? '1–6 Edit · P Privacy' : '1–6 Change answer', secondary);
+        line(frame, rect, hintRow, p.privacy ? '1–6 Edit · P Privacy' : '1–6 Change answer', S.panelMuted);
       }
     } else {
-      summary.forEach((item, i) => line(frame, rect, row + i, pair(item.label, item.tag ?? '', rect.columns), side));
+      summary.forEach((item, i) => line(frame, rect, row + i, pair(item.label, item.tag ?? '', rect.columns), S.panel));
     }
   }
 
@@ -700,7 +696,7 @@ export class Terminal implements Screen {
     const p = this.page;
     if (p.lines.length) {
       const warnings = linesFor(p.lines, rect.columns).slice(0, Math.max(0, rect.rows - 3));
-      warnings.forEach((text, i) => line(frame, rect, i, text, { bg: night, fg: gold }));
+      warnings.forEach((val, i) => line(frame, rect, i, val, warn));
       rect = { ...rect, y: rect.y + warnings.length, rows: rect.rows - warnings.length };
     }
     const item = p.items[p.index]!;
@@ -719,17 +715,17 @@ export class Terminal implements Screen {
     const start = compact ? 0 : spacious ? 3 : 1;
     const more = start + hint.length + top;
     const showDetail = more + detail.length <= rest.rows;
-    paint(frame, { ...rest, rows: (showDetail ? more + detail.length : start + hint.length) + top }, side);
-    if (!compact) line(frame, body, top, `${label}  ·  ${item.label}`, { ...accent, bg: raised });
-    hint.forEach((s, i) => line(frame, body, start + i, s, side));
-    if (showDetail) detail.forEach((s, i) => line(frame, body, more + i, s, secondary));
+    paint(frame, { ...rest, rows: (showDetail ? more + detail.length : start + hint.length) + top }, S.panel);
+    if (!compact) line(frame, body, top, `${label}  ·  ${item.label}`, panelAccent);
+    hint.forEach((s, i) => line(frame, body, start + i, s, S.panel));
+    if (showDetail) detail.forEach((s, i) => line(frame, body, more + i, s, S.panelMuted));
   }
 
   private choiceRows() {
     return this.filter ? 1 + Math.max(1, this.filter.indices.length) : this.page.items.length;
   }
 
-  private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean) {
+  private panel(frame: Frame, rect: Rect, compact: boolean, wide: boolean, mono: boolean) {
     const p = this.page;
     const rawBody = p.blocks ?? p.lines;
     const showStatus = p.keyIndex === undefined && (
@@ -739,7 +735,7 @@ export class Terminal implements Screen {
     const body: readonly BodyLine[] = showStatus && p.statusLines?.length
       ? [...p.statusLines, ...(rawBody.length ? [''] : []), ...rawBody]
       : rawBody;
-    const title = p.kind === 'busy' && p.spinner ? `${process.env.NO_COLOR ? '…' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[this.tick % 10]} ${p.title}`
+    const title = p.kind === 'busy' && p.spinner ? `${mono ? '…' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[this.tick % 10]} ${p.title}`
       : compact && p.field !== undefined ? `${p.field + 1}  ${p.summary![p.field]!.label}` : p.title;
     const headings = linesFor([title], rect.columns);
     const active = this.filter && !this.filter.indices.length ? undefined : p.items[p.index];
@@ -764,22 +760,28 @@ export class Terminal implements Screen {
       this.scrolling = false;
       const first = this.pager.current * available;
       for (let i = first; i < Math.min(first + available, lines.length); i++) {
-        line(frame, rect, i - first, lines[i]!, i < headings.length ? bold : base);
+        line(frame, rect, i - first, lines[i]!, i < headings.length ? S.heading : S.base);
       }
     } else {
       this.pager = undefined;
-      headings.forEach((s, i) => line(frame, rect, i, s, bold));
+      headings.forEach((s, i) => line(frame, rect, i, s, S.heading));
     }
-    const rest = { ...rect, y: rect.y + gap, rows: rect.rows - gap };
+    let rest = { ...rect, y: rect.y + gap, rows: rect.rows - gap };
+    if (p.draftView && (p.kind === 'edit' || p.kind === 'review') && frame.rect.rows >= 20) {
+      const minBelow = p.kind === 'edit'
+        ? Math.min(this.choiceRows(), 6) + Math.min(p.lines.length, 2) + 4
+        : Math.max(6, p.items.length + 4);
+      rest = drawDraftTopology(frame, rest, p.draftView, minBelow, mono);
+    }
     if (p.keyIndex !== undefined) return this.connection(frame, rest, p.keyIndex);
     if (p.kind === 'edit') return this.editor(frame, rest, compact);
     if (p.kind === 'input' || p.kind === 'secret') {
       const field = { ...rest, rows: fieldRows };
       if (p.kind === 'secret') this.maskedField(frame, field, true);
       else {
-        paint(frame, field, side);
+        paint(frame, field, S.panel);
         Input.Root(frame, {
-          id: `input${this.serial}`, label: p.title, value: this.input, placeholder: p.placeholder, style: side, autoFocus: true,
+          id: `input${this.serial}`, label: p.title, value: this.input, placeholder: p.placeholder, style: S.panel, autoFocus: true,
           onFocus: () => this.focus(frame, false),
           onValueChange: (value) => {
             this.heldReturn = undefined;
@@ -801,7 +803,7 @@ export class Terminal implements Screen {
     const space = compact || room <= rows + Math.min(copy.length, 1) || !copy.length && !target.length ? 0
       : room - rows - copy.length >= 4 ? 2 : 1;
     const description = Math.min(copy.length, room - rows - space);
-    target.forEach((s, i) => line(frame, rest, description + i, s, muted));
+    target.forEach((s, i) => line(frame, rest, description + i, s, S.muted));
     this.list(frame, { ...rest, y: rest.y + description + target.length + space, rows }, p.items);
     this.scroll(frame, { ...rest, rows: description }, copy);
   }
@@ -812,55 +814,75 @@ export class Terminal implements Screen {
       else this.heldReturn = undefined;
     }
     const p = this.page;
+    const mono = isMonoColor();
     const { columns, rows } = frame.rect;
     const compact = rows < 18 || columns < 60;
-    const wide = columns >= 80 && rows >= 20 && (p.section ? !process.env.NO_COLOR : !!(p.summary || p.stack));
+    const wide = columns >= 80 && rows >= 20 && (p.section ? !mono : !!(p.summary || p.stack));
     this.overflow = false;
     frame.mouse = p.kind === 'edit' || p.kind === 'home' || p.kind === 'review';
-    paint(frame, frame.rect, base);
+    paint(frame, frame.rect, S.base);
     if (tooSmall(frame.rect)) {
       this.pager = undefined;
-      line(frame, frame.rect, 0, 'Resize to 40×12', bold);
-      line(frame, frame.rect, 1, 'Esc Back    Ctrl+C Exit', muted);
+      line(frame, frame.rect, 0, 'Resize to 40×12', S.heading);
+      line(frame, frame.rect, 1, 'Esc Back    Ctrl+C Exit', S.muted);
       return;
     }
-    if (p.kind === 'home') return this.home(frame);
+    if (p.kind === 'home') return this.home(frame, mono);
     const pad = compact ? 1 : columns >= 100 ? 4 : 2;
     const area = align(inset(frame.rect, [rows >= 26 ? 1 : 0, pad]), { width: 120, height: 38, horizontal: 'center', vertical: 'center' });
-    {
-      const status = !wide && p.notice ? 1 : 0;
-      const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
-      const isProduction = p.environment === 'production';
-      const envTag = isProduction ? 'PRODUCTION' : 'SANDBOX';
-      const baseName = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'}`;
-      const name = `${baseName} · ${envTag}`;
-      const context = wide ? p.notice ?? (p.summary ? 'Integration draft' : '') : p.project;
-      const maxContext = Math.max(0, area.columns - widthOf(name) - 2);
-      const trimmedContext = maxContext >= 6 ? truncate(context, maxContext) : '';
-      line(frame, header!, 0, pair(name, trimmedContext, area.columns), isProduction ? { bg: night, fg: gold, bold: true } : accent);
-      if (status) line(frame, footer!, footer!.rows - 2, p.notice!, { bg: night, fg: gold });
-      let main = body!;
-      if (wide) {
-        const [rail, content] = split(main, 'columns', [{ percent: 34, min: 31 }, -1], columns >= 100 ? 5 : 3);
-        this.sidebar(frame, rail!);
-        main = inset(content!, [rows >= 28 ? 2 : 1, 0]);
-      } else if (p.editable && p.summary) {
-        if (this.showNav) {
-          line(frame, main, 0, pair('Edit answers (1–6)', p.correct ? '0 Stack' : '', main.columns), accent);
-          this.list(frame, { ...main, y: main.y + 1, rows: Math.max(1, main.rows - 1) }, p.summary, true);
-          this.list(frame, { ...main, rows: 0 }, p.items);
-        } else {
-          // Keep both focus owners mounted when only one pane fits.
-          this.list(frame, { ...main, rows: 0 }, p.summary, true);
-        }
-      }
-      if (wide || !this.showNav) this.panel(frame, main, compact, wide);
-      if (this.scrolling && !this.overflow) {
-        this.scrolling = false;
-        frame.focus(`${p.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
+    const inlineInspector = Boolean(p.draftView && this.inspectorOpen && columns >= INSPECTOR_INLINE_MIN_COLUMNS);
+    const modalInspector = Boolean(p.draftView && this.inspectorOpen && columns < INSPECTOR_INLINE_MIN_COLUMNS);
+    const status = !wide && p.notice ? 1 : 0;
+    const [header, body, footer] = split(area, 'rows', [compact ? 1 : 2, -1, compact ? 1 + status : 2 + status]);
+    const isProduction = p.environment === 'production';
+    const name = `${compact ? '✦' : '✦  Straddle Wizard  / '} ${p.section ?? 'Build'} · ${isProduction ? 'PRODUCTION' : 'SANDBOX'}`;
+    const context = wide ? p.notice ?? (p.summary ? 'Integration draft' : '') : p.project;
+    const maxContext = Math.max(0, area.columns - widthOf(name) - 2);
+    line(frame, header!, 0, pair(name, maxContext >= 6 ? truncate(context, maxContext) : '', area.columns), isProduction ? warn : accent);
+    if (status) line(frame, footer!, footer!.rows - 2, p.notice!, warn);
+
+    let workspace = body!;
+    let inspectorPane: Rect | undefined;
+    if (inlineInspector && p.draftView) {
+      const inspectorW = Math.max(30, Math.min(44, Math.floor(body!.columns * 0.34)));
+      const [left, divider, right] = split(body!, 'columns', [-1, 1, inspectorW]);
+      workspace = { ...left!, columns: Math.max(0, left!.columns - 1) };
+      inspectorPane = right!;
+      for (let y = divider!.y; y < divider!.y + divider!.rows; y++) {
+        text(frame, divider!.x, y, '│', { fg: PALETTE.hairline, bg: PALETTE.canvas }, divider!);
       }
     }
-    const keys = this.shortcuts(area.columns);
-    line(frame, area, area.rows - 1, keys, muted);
+
+    const showRail = wide && (!inlineInspector || workspace.columns >= 76);
+    let main = workspace;
+    if (showRail) {
+      const [rail, content] = split(workspace, 'columns', [{ percent: 34, min: 31 }, -1], columns >= 100 ? 5 : 3);
+      this.sidebar(frame, rail!, mono);
+      main = inset(content!, [rows >= 28 && !p.draftView ? 2 : 1, 0]);
+    } else if (p.editable && p.summary) {
+      if (this.showNav) {
+        line(frame, main, 0, pair('Edit answers (1–6)', p.correct ? '0 Stack' : '', main.columns), accent);
+        this.list(frame, { ...main, y: main.y + 1, rows: Math.max(1, main.rows - 1) }, p.summary, true);
+        this.list(frame, { ...main, rows: 0 }, p.items);
+      } else {
+        // Keep both focus owners mounted when only one pane fits.
+        this.list(frame, { ...main, rows: 0 }, p.summary, true);
+      }
+    }
+    if (showRail || !this.showNav) this.panel(frame, main, compact, showRail, mono);
+    if (inspectorPane && p.draftView) drawDraftInspectorPane(frame, inspectorPane, p.draftView, { mono });
+    if (this.scrolling && !this.overflow) {
+      this.scrolling = false;
+      frame.focus(`${p.kind === 'input' ? 'input' : this.filter ? 'filter' : 'options'}${this.serial}`);
+    }
+    line(frame, area, area.rows - 1, this.shortcuts(area.columns), S.muted);
+    this.focusCtrl.syncDialog(frame, modalInspector);
+    if (modalInspector && p.draftView) {
+      drawDraftInspectorModal(frame, body!.rows >= 6 ? body! : frame.rect, `inspector-dialog${this.serial}`, p.draftView, () => {
+        this.inspectorOpen = false;
+        this.focusCtrl.restore(`options${this.serial}`);
+        frame.redraw();
+      }, { mono });
+    }
   }
 }

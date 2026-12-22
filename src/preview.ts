@@ -29,7 +29,7 @@ import { sanitize } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
-import { clean, formatBody, type Action, type BodyLine, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type DraftViewState, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
 
 export type LaunchChoice = 'start' | 'stop' | 'edit';
 export type ResultAction =
@@ -677,6 +677,23 @@ export class Workspace extends Prompter {
         pendingRevision,
       });
     };
+    const revertDraft = () => {
+      for (const key of fields) {
+        const original = baseline.answers[key];
+        if (original === undefined) delete draft.answers[key];
+        else (draft.answers as Record<Field, Answers[Field]>)[key] = original;
+        delete draft.highlights[key];
+      }
+      draft.sdkSource = baseline.sdkSource;
+      developerDelivery = savedChoice?.source === 'developer' ? savedChoice : null;
+      deliveryEdited = false;
+      integrationTypeEdited = false;
+      draft.notificationSource = initialDelivery.source;
+      if (draft.active === 'review' && !draft.complete()) {
+        draft.active = fields.find((key) => !draft.answers[key]) ?? 'review';
+      }
+      this.summary = draft.summary();
+    };
     for (; ;) {
       const language = context.language.value;
       this.stack = `${clean(language)} · ${clean(context.framework.value)}`;
@@ -712,10 +729,22 @@ export class Workspace extends Prompter {
       const { session } = connection;
       const { access } = session;
       this.notice = `S Change · ${connectionLabel(session)}${connection.save ? ' · pending' : ''}`;
-      const shared = { editable: true, correct: !!correct, privacy: true, detour: !!draft.origin };
       const field = draft.active;
       const currentDelivery = resolveDraftDelivery();
       const impact = computeDraftImpact(access, currentDelivery);
+      const isDraftDirty = deliveryEdited
+        || integrationTypeEdited
+        || fields.some((key) => draft.answers[key] !== baseline.answers[key]);
+      const draftView: DraftViewState = {
+        model: draft.answers.integrationType ?? 'not decided',
+        products: draft.answers.products ?? 'not decided',
+        usage: context.straddleUsage ?? null,
+        impact,
+        planLog,
+        dirty: isDraftDirty,
+        facts: this.facts,
+      };
+      const shared = { editable: true, correct: !!correct, privacy: true, detour: !!draft.origin, draftView };
       if (field !== 'review') {
         const clientPicker = field === 'client'
           ? agentPicker(detection ??= await detectPickerAgents(opts.env, opts.repo, opts.resolvedBundle), draft.answers.client)
@@ -767,6 +796,8 @@ export class Workspace extends Prompter {
             items: [{ label: 'Keep editing' }, { label: 'Discard and go Home' }]
           }));
           if (cancel.kind === 'choose' && cancel.index === 1) return null;
+        } else if (action.kind === 'revert') {
+          revertDraft();
         } else if (action.kind === 'privacy') {
           await this.showPrivacy();
         } else if (action.kind === 'jump') draft.jump(fields[action.index]!);
@@ -871,6 +902,10 @@ export class Workspace extends Prompter {
         ]
       });
       const action = await this.show(review);
+      if (action.kind === 'revert') {
+        revertDraft();
+        continue;
+      }
       if (action.kind === 'privacy') {
         await this.showPrivacy();
         continue;
