@@ -97,6 +97,33 @@ if (process.argv[2] === 'auth') {
   return { repo, env, agent, questions, called, launched, hang, hangProbe, running, stopped };
 }
 
+test('a fresh Workbench Ask offers download consent before any release request', async t => {
+  const { repo, env, agent, launched } = fixture(t);
+  agent();
+  delete env.STRADDLE_WIZARD_BUNDLE;
+  let requested = false;
+  t.mock.method(globalThis, 'fetch', async () => { requested = true; throw new Error('Unexpected request'); });
+  const workspace = new Workspace({
+    show() { assert.fail('Expected the Workbench host'); },
+    release() { },
+    async runWorkbench(host) {
+      let prompts = 0;
+      const result = await host.ask('What is FIFO?', 'claude', t.signal, () => { }, async () => {
+        prompts++;
+        return false;
+      });
+      assert.equal(prompts, 1);
+      assert.equal(result?.answered, false);
+      assert.match(result!.text, /No verified plugin/);
+      return 0;
+    },
+  });
+  t.after(() => workspace.release());
+  await workspace.home({ repo, env, bundlePath: undefined }, async () => { assert.fail('Unexpected command'); });
+  assert.equal(requested, false);
+  assert.equal(launched(), false);
+});
+
 test('cancelling Ask before selection or at download consent never launches the agent or writes fallback links', async t => {
   const { env, agent, questions } = fixture(t);
   agent();

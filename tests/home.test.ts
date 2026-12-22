@@ -156,22 +156,27 @@ test('opening Home allows only neutral version and sign-in probes and never read
   writeFakeAgent(bin, 'codex', { loggedIn: false });
   writeFiles(cwd, { 'package.json': 'poisoned', '.straddle-wizard/receipt.json': 'broken' });
   for (const args of [[], ['--plain'], ['--preview']]) {
-    const waitResolved = richHome && !args.length;
-    const text = await interactive(cwd, args, [
-      [/SANDBOX[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
-      [waitResolved ? /Agent: Claude Code/ : /webhook/i, '\x1b'],
-      [/(?:Try "How|0 Exit:)/, '\x1b'],
-    ], { isolated: bin, env: { PATH: bin, TMPDIR: cwd, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
-    assert.match(text, /No project selected/);
-    assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
-    assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
-    assert.equal(readFileSync(receiptPath(cwd), 'utf8'), 'broken');
-    if (waitResolved) {
+    const workbench = richHome && !args.includes('--plain');
+    const steps: [RegExp, string][] = workbench
+      ? [[/Agent: Claude Code/, '\x1b']]
+      : [
+        [/SANDBOX[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
+        [/webhook/i, '\x1b'],
+        [/(?:Try "How|0 Exit:)/, '\x1b'],
+      ];
+    const text = await interactive(cwd, args, steps, { isolated: bin, env: { PATH: bin, TMPDIR: cwd, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
+    assert.match(text, /No\s*project\s*selected/);
+    if (workbench) {
+      assert.match(text, /1 BUILD INTEGRATION[\s\S]*2 QUICKSTART/);
       assert.match(text, /HOME_PROBE:claude:--version/);
       assert.match(text, /HOME_PROBE:claude:auth status --json/);
       assert.match(text, /HOME_PROBE:codex:--version/);
       assert.match(text, /HOME_PROBE:codex:login status/);
+    } else {
+      assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
     }
+    assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
+    assert.equal(readFileSync(receiptPath(cwd), 'utf8'), 'broken');
   }
 });
 
@@ -208,12 +213,19 @@ else { ${ASK_STREAM} guideAnswer('Partial answer from Docs.'); setTimeout(() => 
   try { import.meta.resolve('tui'); } catch { rich = false; }
   for (const [args, key] of [[[], '\x1b'], [['--plain'], '\x03']] as const) {
     const tui = rich && !args.length;
-    const output = await interactive(cwd, [...args], [
-      [tui ? /Agent: Claude Code/ : /0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
-      [tui ? /Checking sources/ : /Esc Back/, key],
-      [/Ctrl\+K|0 Exit:/, '\x1b'], [/Try "How|0 Exit:/, '\x1b'],
-    ], { env: { PATH: bin, STRADDLE_WIZARD_BUNDLE: bundle } });
-    if (tui) assert.match(output, /… Ask about public docs/);
+    const steps: [RegExp, string][] = tui
+      ? [
+        [/Agent: Claude Code/, '\x1bOS'],
+        [/Ask Public Docs/, 'What is FIFO?\r'],
+        [/Checking sources/, key],
+        [/1 BUILD INTEGRATION/, '\x1b'],
+      ]
+      : [
+        [/0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
+        [/Esc Back/, key],
+        [/0 Exit:/, '\x1b'], [/0 Exit:/, '\x1b'],
+      ];
+    const output = await interactive(cwd, [...args], steps, { env: { PATH: bin, STRADDLE_WIZARD_BUNDLE: bundle } });
     assert.doesNotMatch(output, /Choose an agent|Partial answer|Ask a follow-up|docs\.straddle\.com\/webhooks|guides\/overview/);
   }
 });
@@ -576,6 +588,24 @@ test('Find keeps Home and search local and dispatches the selected discovery com
   assert.deepEqual(commands, [['agent-context'], ['--help'], ['--version']]);
 });
 
+test('Numbered Home reviews open plan topics only after inspection, without launching or writing', async t => {
+  const cwd = directory(t);
+  const file = join(cwd, 'straddle-integration-plan.md');
+  const plan = '# Plan\n\n## Decisions\n| # | Decision | Answer | Source | Why |\n| --- | --- | --- | --- | --- |\n| 1 | Products | open | open | TBD |\n| 2 | SDK | Ruby | developer | Rails |\n';
+  writeFileSync(file, plan);
+  const { screens, commands } = await visit(cwd, [
+    'Select project', 'Inspect', 'Open plan decisions (1)',
+    view => {
+      assert.equal(view.kind, 'info');
+      assert.deepEqual(view.lines, ['Products']);
+      return 'Back';
+    }, 'Exit',
+  ]);
+  assert.doesNotMatch(screens[0]!, /Open plan decisions/);
+  assert.deepEqual(commands, []);
+  assert.equal(readFileSync(file, 'utf8'), plan);
+});
+
 test('only a selected project shows progress, including finished and unreadable receipts, without repair', async t => {
   const cwd = directory(t);
   const project = directory(t);
@@ -742,7 +772,7 @@ test('Esc during the one-time Home picker saves nothing and does not reopen the 
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
     [/Choose your coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b'],
-    [/Choose an agent/, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b'],
   ], { homeDir, env });
   assert.equal(loadAgentPreference(env), null);
   assert.match(output, /Choose an agent/);
@@ -769,17 +799,15 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   writeFakeAgent(bin, 'codex', { loggedIn: true, delayMs: 10_000, pidFile });
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
-    [/Checking agents…[\s\S]*Ctrl\+K/, 'How do holds work?'],
-    [/How do holds work\?/, '\x1b[B\x1b[B\x1b[B\r'],
-    [/Investigate payments/, async () => {
+    [/Checking agents…[\s\S]*1 BUILD INTEGRATION/, 'i'],
+    [/Playbooks \(7\)/, async () => {
       while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
       return '\x1b';
     }],
-    [/How do holds work\?/, '\x1b'],
-    [/Try "How/, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
-  assert.match(output, /Investigate payments/);
+  assert.match(output, /Playbooks \(7\)/);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
@@ -795,11 +823,14 @@ test('Change agent on Home keeps an existing draft and updates the saved prefere
 
   if (richHome) {
     const tuiOut = await interactive(cwd, [], [
-      [/Agent: Codex/, 'How do payment holds work?'],
-      [/How do payment holds work\?/, '\x1b[B'.repeat(7) + '\r'],
-      [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
-      [/Agent: Claude Code[\s\S]*How do payment holds work\?/, '\x1b'],
-      [/Try "How/, '\x1b'],
+      [/Agent: Codex/, '\x1bOS'],
+      [/Ask Public Docs/, 'How do payment holds work?'],
+      [/How do payment holds work\?/, '\x1b'],
+      [/1 BUILD INTEGRATION/, '\x1b[15~'],
+      [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
+      [/Agent: Claude Code/, '\x1bOS'],
+      [/How do payment holds work\?/, '\x1b'],
+      [/1 BUILD INTEGRATION/, '\x1b'],
     ], { homeDir, env });
     assert.match(tuiOut, /Agent: Claude Code/);
     assert.equal(loadAgentPreference(env), 'claude');
@@ -853,13 +884,15 @@ test('Home sends questions straight to the saved Codex agent with Codex permissi
   saveAgentPreference(env, 'codex');
 
   const output = await interactive(cwd, [], [
-    [/Agent: Codex/, 'How do payment holds work?\r'],
-    [/Codex answered payment holds\.[\s\S]*Esc Return/, '\r'],
-    [/Agent: Codex/, '\x1b[B'.repeat(7) + '\r'],
-    [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
-    [/Agent: Claude Code/, 'How do payment holds work?\r'],
-    [/Claude answered payment holds\.[\s\S]*Esc Return/, '\r'],
-    [/Agent: Claude Code/, '\x1b'],
+    [/Agent: Codex/, '\x1bOS'],
+    [/Ask Public Docs/, 'How do payment holds work?\r'],
+    [/Codex answered payment holds\./, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b[15~'],
+    [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
+    [/Agent: Claude Code/, '\x1bOS'],
+    [/Ask Public Docs/, 'How do payment holds work?\r'],
+    [/Claude answered payment holds\./, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b'],
   ], { homeDir, env });
   const matchesWrapped = (text: string, phrase: string) =>
     new RegExp(phrase.split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*')).test(text);
@@ -985,13 +1018,15 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
   saveAgentPreference(env, 'codex');
 
   const output = await interactive(cwd, [], [
-    [/Agent: Codex/, 'How do holds work?\r'],
+    [/Agent: Codex/, '\x1bOS'],
+    [/Ask Public Docs/, 'How do holds work?\r'],
     [/Checking sources/, '\x1b'],
-    [/Agent: Codex[\s\S]*How do holds work\?/, '\x1b[B'.repeat(7) + '\r'],
-    [/Choose your coding agent[\s\S]*Claude Code/, '\x1b[A\r'],
-    [/Agent: Claude Code[\s\S]*How do holds work\?/, '\r'],
-    [/Fresh Claude answer\.[\s\S]*Esc Return/, '\r'],
-    [/Agent: Claude Code/, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b[15~'],
+    [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
+    [/Agent: Claude Code/, '\x1bOS'],
+    [/How do holds work\?/, '\r'],
+    [/Fresh Claude answer\./, '\x1b'],
+    [/1 BUILD INTEGRATION/, '\x1b'],
   ], { homeDir, env });
   assert.doesNotMatch(output, /Partial Codex answer/);
   assert.match(output, /Fresh Claude answer\./);

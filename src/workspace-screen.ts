@@ -7,6 +7,7 @@ import type { RevisionImpact } from './revision.ts';
 import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
 import type { IntegrationModel, ProductSelection, TopologyUsage } from './tui-models.ts';
 import { markdown, sanitize } from './tui.ts';
+import type { WorkbenchHostOptions } from './workbench/types.ts';
 
 export interface DraftViewState {
   readonly model: IntegrationModel;
@@ -60,6 +61,7 @@ export type Action = { kind: 'choose' | 'jump'; index: number } | { kind: 'back'
 export type PagePatch = Partial<Pick<Page, 'title' | 'lines' | 'blocks' | 'notice' | 'items'>>;
 export interface Screen {
   show(page: Page, send: (action: Action) => void): void;
+  runWorkbench?(opts: WorkbenchHostOptions): Promise<number>;
   update?(patch: PagePatch): void;
   promptIfIdle?(action: Action): boolean;
   // Drops keys typed before the next page, for a screen whose show reads at once.

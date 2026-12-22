@@ -21,15 +21,18 @@ import { readObservedEvents } from './events.ts';
 import { runInvestigation } from './investigate.ts';
 import { savedStatus } from './journey.ts';
 import { looksPrivate } from './log.ts';
+import { readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
 import {
-  ASK_SKILL, PRODUCTION_WARNING_COPY, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId, programSkills,
-  type WizardEnvironment,
+  ASK_SKILL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId,
+  programSkills, type WizardEnvironment,
 } from './programs.ts';
 import { nextStep, progress } from './progress.ts';
-import { WIZARD_DIR, loadReceipt } from './receipt.ts';
+import { WIZARD_DIR, loadReceipt, type Receipt } from './receipt.ts';
+import { REVIEW_REPORT } from './review.ts';
 import type { Option } from './ui.ts';
 import { findActions, isWhichQuery } from './which.ts';
+import type { ClientMcpMethod } from './workbench/types.ts';
 import { clean, type Action, type PagePatch, type View } from './workspace-screen.ts';
 
 type Show = (view: View) => Promise<Action>;
@@ -48,48 +51,49 @@ interface HomeOptions {
 }
 
 export const PRODUCTION_HOME_IDS: ReadonlySet<string> = new Set([
-  'investigate',
-  'investigate.live',
-  'dashboard.webhooks',
-  'go-live',
-  'audit',
-  'audit.area',
-  'upgrade',
-  'upgrade.json',
-  'review',
-  'doctor',
-  'status',
-  'ask',
-  'reference',
-  'log',
-  'summary',
-  'skill.list',
-  'environment',
-  'agent',
-  'project',
-  'exit',
-  'find',
-  'agent-context',
-  'which',
-  'help',
-  'version',
+  'investigate', 'investigate.live', 'dashboard.webhooks', 'go-live', 'audit', 'audit.area', 'upgrade', 'upgrade.json',
+  'review', 'doctor', 'status', 'ask', 'reference', 'log', 'summary', 'skill.list', 'environment', 'agent', 'project',
+  'exit', 'find', 'agent-context', 'which', 'help', 'version',
 ]);
 
 export function isProductionAllowedHomeId(id: string): boolean {
   if (PRODUCTION_HOME_IDS.has(id)) return true;
   if (id.startsWith('investigate.') || id.startsWith('playbook.')) return true;
-  if (id.startsWith('audit.') && id !== 'audit.fix') return true;
-  return false;
+  return id.startsWith('audit.') && id !== 'audit.fix';
 }
 
-const ENV_EXCLUDED_HOME_IDS: ReadonlySet<string> = new Set([
-  'agent-context',
-  'which',
-  'help',
-  'version',
-  'mcp.tutorial',
-  'companion',
+export const ENV_EXCLUDED_HOME_IDS: ReadonlySet<string> = new Set([
+  'agent-context', 'which', 'help', 'version', 'mcp.tutorial', 'companion',
 ]);
+
+// Matches src/clients.ts:mcpAddPlan (CLI commands, JSON file edit, session-only, manual copy, or none).
+export function mcpMethodForClient(id: McpClientName): ClientMcpMethod {
+  if (id === 'claude' || id === 'codex' || id === 'antigravity') return 'CLI';
+  if (id === 'opencode' || id === 'vscode' || id === 'copilot') return 'JSON';
+  if (id === 'omp') return 'session';
+  return id === 'cursor' ? 'manual' : 'none';
+}
+
+export interface HomeFlowItem {
+  readonly id: string;
+  readonly label: string;
+  readonly hint: string;
+  readonly skillName?: string;
+  readonly reportFile?: string;
+  readonly productionAllowed: boolean;
+}
+
+export const MIGRATE_FLOWS: readonly HomeFlowItem[] = [
+  { id: 'migrate', label: 'Migrate from another provider', hint: 'Add Straddle alongside your current payment provider without removing it first', skillName: 'straddle-migrate', productionAllowed: false },
+  { id: 'adopt', label: 'Adopt an existing Straddle integration', hint: 'Document existing Straddle code into a reviewable baseline plan', skillName: 'straddle-plan', productionAllowed: false },
+];
+
+export const AUDIT_FLOWS: readonly HomeFlowItem[] = [
+  { id: 'audit', label: 'Audit an integration', hint: 'Review existing Straddle integration code and report findings with file:line', skillName: 'straddle-audit', productionAllowed: true },
+  { id: 'review', label: 'Review payment changes', hint: `Run ${REVIEW_SKILL} against a Git base ref and write ${REVIEW_REPORT}`, skillName: REVIEW_SKILL, reportFile: REVIEW_REPORT, productionAllowed: true },
+  { id: 'upgrade', label: 'Upgrade the Straddle SDK', hint: 'Check SDK and changelog gaps, then choose whether to upgrade or add a capability', skillName: 'straddle-upgrade', productionAllowed: true },
+  { id: 'go-live', label: 'Check production readiness', hint: 'Review Go Live evidence before production launch', skillName: 'straddle-go-live', productionAllowed: true },
+];
 
 function environmentItem(environment: WizardEnvironment) {
   return {
@@ -101,7 +105,7 @@ function environmentItem(environment: WizardEnvironment) {
   };
 }
 
-function resumeAllowedInProduction(project: string): boolean {
+export function resumeAllowedInProduction(project: string): boolean {
   const loaded = loadReceipt(project);
   if (loaded.kind !== 'found') return false;
   const { receipt } = loaded;
@@ -164,13 +168,55 @@ const tools = [
   { value: 'status', label: 'Project status' },
   { value: 'reference', label: 'Docs, CLI and SDK reference' },
 ];
-const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
+export const clientsByAction: Partial<Record<string, readonly McpClientName[]>> = {
   install: PLUGIN_INSTALL_CLIENTS,
   remove: PLUGIN_INSTALL_CLIENTS,
   'mcp.add': MCP_CLIENT_NAMES,
   'mcp.remove': MCP_CLIENT_NAMES,
 };
 type Catalog = ReturnType<typeof buildAgentContext>;
+
+export function resolveDirectoryPath(cwd: string, target: string): string {
+  if (!target || target === cwd) return resolve(cwd);
+  const trimmed = target.trim();
+  return trimmed ? resolve(cwd, trimmed) : resolve(cwd);
+}
+
+export interface BuildHomeCommandArgsParams {
+  readonly id: string; readonly catalog: Catalog; readonly tokens: readonly string[];
+  readonly environment: WizardEnvironment; readonly env: NodeJS.ProcessEnv;
+  readonly saved?: ClientName | null; readonly sessionOnly?: boolean; readonly launcherChanged?: boolean;
+  readonly baseRef?: string; readonly clientOverride?: McpClientName | null;
+  readonly modeOverride?: 'auto' | 'manual' | null; readonly customArgs?: readonly string[];
+}
+
+export type BuildHomeCommandArgsResult =
+  | { readonly ok: true; readonly args: string[]; readonly scoped: boolean }
+  | { readonly ok: false; readonly reason: 'unknown-action' | 'needs-review-client'; readonly scoped: boolean };
+
+export function buildHomeCommandArgs(params: BuildHomeCommandArgsParams): BuildHomeCommandArgsResult {
+  const { id, catalog, tokens, environment, env, saved = null, sessionOnly = false, launcherChanged = false, baseRef, clientOverride, modeOverride, customArgs } = params;
+  const command = catalog.actions.find(action => action.id === id);
+  if (!command && !customArgs) return { ok: false, reason: 'unknown-action', scoped: false };
+  const scoped = command ? command.flags.includes('--dir') : false;
+  const args = customArgs ? [...customArgs]
+    : id === 'review' ? ['review', '--base', baseRef?.trim() || 'HEAD^'] : command!.argv.slice(tokens.length);
+  const hasClientFlag = Boolean(command?.flags.includes('--client'));
+  if (clientsByAction[id]) {
+    if (clientOverride && !args.includes('--client')) args.push('--client', clientOverride);
+  } else if (clientOverride && hasClientFlag && !args.includes('--client')) {
+    args.push('--client', clientOverride);
+  } else if (clientOverride === undefined && (sessionOnly || launcherChanged) && saved && (scoped || id === 'quickstart') && hasClientFlag && !args.includes('--client')) {
+    if (id === 'review' && !supportsTask(saved, 'review')) return { ok: false, reason: 'needs-review-client', scoped };
+    args.push('--client', saved);
+  }
+  if (modeOverride && command?.flags.includes('--mode') && !args.includes('--mode')) args.push('--mode', modeOverride);
+  if (!ENV_EXCLUDED_HOME_IDS.has(id) && !id.startsWith('playbook.')) {
+    if (environment === 'production') args.push('--env', 'production');
+    else if (env.STRADDLE_ENVIRONMENT && env.STRADDLE_ENVIRONMENT !== 'sandbox') args.push('--env', 'sandbox');
+  }
+  return { ok: true, args, scoped };
+}
 const warning = 'Remove the credential or payment ID before asking.';
 const matches = (catalog: Catalog, query: string) => isWhichQuery(query) ? findActions(query, catalog).matches : [];
 
@@ -202,7 +248,7 @@ async function selectProject(show: Show, cwd: string, selected?: string) {
     if (!pick) return selected;
     if (pick === 'change') {
       const next = await input(show, 'Project directory', [`Current directory: ${clean(cwd)}`]);
-      if (next) path = resolve(cwd, next);
+      if (next) path = resolveDirectoryPath(cwd, next);
       continue;
     }
     try {
@@ -214,23 +260,43 @@ async function selectProject(show: Show, cwd: string, selected?: string) {
   }
 }
 
-function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
+export type SavedWorkSummary =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'invalid'; readonly label: string; readonly detail: string }
+  | { readonly kind: 'receipt'; readonly label: string; readonly progress: string; readonly state: Receipt['state']; readonly productionAllowed: boolean }
+  | { readonly kind: 'open-plan'; readonly label: string; readonly openCount: number; readonly detail: string };
+
+export function savedWorkSummary(project: string, env: NodeJS.ProcessEnv, planLog?: PlanDecisionLog): SavedWorkSummary {
   const saved = loadReceipt(project);
-  if (saved.kind === 'none') return [];
-  if (saved.kind === 'invalid') return [{ value: 'invalid', label: 'Saved receipt is unreadable', hint: 'Wizard left the file unchanged.' }];
-  const { progress } = savedStatus(saved.receipt, env);
-  const label = saved.receipt.state === 'completed' ? 'Finished' : 'Continue';
-  return [{ value: 'resume', label: `${label} ${clean(basename(project))} · ${clean(progress)}`, hint: `Check current files with ${prefix} resume` }];
+  if (saved.kind === 'invalid') return { kind: 'invalid', label: 'Saved receipt is unreadable', detail: 'Wizard left the file unchanged.' };
+  if (saved.kind === 'found') {
+    const { progress } = savedStatus(saved.receipt, env);
+    const verb = saved.receipt.state === 'completed' ? 'Finished' : 'Continue';
+    return { kind: 'receipt', label: `${verb} ${clean(basename(project))} · ${clean(progress)}`, progress: clean(progress), state: saved.receipt.state, productionAllowed: resumeAllowedInProduction(project) };
+  }
+  const openCount = (planLog ?? readPlanDecisionLog(project, [])).rows.filter(row => row.kind === 'open').length;
+  if (openCount > 0) return { kind: 'open-plan', label: `Open plan decisions (${openCount})`, openCount, detail: 'Open Workspace -> Draft to review open decisions' };
+  return { kind: 'none' };
 }
 
-function agentCapabilitiesHint(name: ClientName): string {
+function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
+  const summary = savedWorkSummary(project, env);
+  if (summary.kind === 'none') return [];
+  if (summary.kind === 'open-plan') return [{ value: 'open-plan', label: summary.label, hint: 'Review unresolved questions without changing the plan' }];
+  if (summary.kind === 'invalid') return [{ value: 'invalid', label: summary.label, hint: summary.detail }];
+  return [{ value: 'resume', label: summary.label, hint: `Check current files with ${prefix} resume` }];
+}
+
+export function agentCapabilitiesHint(name: ClientName, ready = true, reason?: string | null): string {
   const tasks: string[] = [];
   if (supportsTask(name, 'ask')) tasks.push('Ask');
   tasks.push('Plan', 'Integrate', 'Test');
   if (supportsTask(name, 'review')) tasks.push('Review');
+  const summary = tasks.join(', ');
+  if (!ready) return reason ? `${summary} · ${reason}` : `${summary} · Not ready`;
   return supportsTask(name, 'ask')
-    ? `${tasks.join(', ')} · Signed in`
-    : `${tasks.join(', ')} · Signed in (Ask uses a handoff message)`;
+    ? `${summary} · Signed in`
+    : `${summary} · Signed in (Ask uses a handoff message)`;
 }
 
 function agentDisplay(resolution: AgentResolution, saved: ClientName | null) {
@@ -384,7 +450,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
   return '';
 }
 
-function launchDashboardUrl(opts: Pick<HomeOptions, 'env' | 'openUrl'>, url: string): boolean {
+export function launchDashboardUrl(opts: Pick<HomeOptions, 'env' | 'openUrl'>, url: string): boolean {
   if (!isAllowedDashboardUrl(url)) return false;
   const launched = opts.openUrl ? opts.openUrl(url) : openDashboardUrl(url, opts.env);
   return launched !== false;
@@ -729,6 +795,14 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       project = await selectProject(show, cwd, project);
       continue;
     }
+    if (id === 'open-plan' && project) {
+      const open = readPlanDecisionLog(project, []).rows.filter(row => row.kind === 'open');
+      await show({
+        kind: 'info', title: 'Open plan decisions',
+        lines: open.length ? open.map(row => clean(row.topic)) : ['No open decisions remain.'],
+      });
+      continue;
+    }
     if (id === 'invalid') {
       await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Back up the project and .straddle-wizard together. Check receipt.json with the Wizard version that saved it.'] });
       continue;
@@ -781,7 +855,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       id = picked;
     }
     const command = catalog.actions.find(a => a.id === id)!;
-    let args = command.argv.slice(tokens.length);
+    let customArgs: string[] | undefined;
     if (id === 'skill.run' || id === 'audit.area') {
       const target = await pluginTarget(opts, id === 'skill.run');
       if (!target) continue;
@@ -789,7 +863,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
         if (!await offerSandboxSwitch(target)) continue;
       }
       if (id === 'skill.run' && target === ASK_SKILL) id = 'ask';
-      args = id === 'audit.area' ? ['audit', target] : target === 'list' || target === 'run' ? ['skill', 'run', target] : ['skill', target];
+      customArgs = id === 'audit.area' ? ['audit', target] : target === 'list' || target === 'run' ? ['skill', 'run', target] : ['skill', target];
     }
     if (id === 'ask') {
       home.draft = await conversation(opts, home.draft, {
@@ -803,16 +877,18 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
       });
       continue;
     }
+    let baseRef: string | undefined;
     if (id === 'review') {
       const base = await input(show, 'Git base ref [HEAD^]');
       if (base === undefined) continue;
-      args = ['review', '--base', base || 'HEAD^'];
+      baseRef = base || 'HEAD^';
     }
+    let clientOverride: McpClientName | undefined;
     const clients = clientsByAction[id];
     if (clients) {
       const client = await choose(show, 'Choose a client', clients.map(value => ({ value, label: MCP_CLIENT_LABEL[value] })));
       if (!client) continue;
-      args.push('--client', client);
+      clientOverride = client;
     }
     if (id === 'doctor' || id === 'mcp.tutorial') {
       const hint = id === 'doctor' ? 'Doctor checks installed agents and verifies configured Straddle credentials with Straddle.' : command.summary;
@@ -824,33 +900,27 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     if (id === 'resume' && environment === 'production' && project && !resumeAllowedInProduction(project)) {
       if (!await offerSandboxSwitch('Resume saved work')) continue;
     }
-    const needsOverride = sessionOnly || launcher !== inheritedLauncher;
-    if (needsOverride && saved && (scoped || id === 'quickstart') && command.flags.includes('--client')) {
-      if (id === 'review' && !supportsTask(saved, 'review')) {
-        if (!readiness) await detection;
-        const resolved = resolveAgent({ task: 'review', launcher: null, saved, readiness });
-        if (resolved.kind !== 'choose' || !resolved.blocked) {
-          await show({ kind: 'info', title: 'Payment review', lines: [`${CLIENT_LABEL[saved]} can't run payment review. Sign in to Claude Code or Codex.`] });
-          continue;
-        }
-        const client = await choose(show, 'Which agent should run the read-only payment review?',
-          resolved.options.map(value => ({ value, label: CLIENT_LABEL[value] })), [resolved.blocked.reason]);
-        if (!client) continue;
-        args.push('--client', client);
-      } else {
-        args.push('--client', saved);
+    const launcherChanged = launcher !== inheritedLauncher;
+    let built = buildHomeCommandArgs({
+      id, catalog, tokens, environment, env: opts.env, saved, sessionOnly, launcherChanged, baseRef, clientOverride, customArgs,
+    });
+    if (!built.ok && built.reason === 'needs-review-client' && saved) {
+      if (!readiness) await detection;
+      const resolved = resolveAgent({ task: 'review', launcher: null, saved, readiness });
+      if (resolved.kind !== 'choose' || !resolved.blocked) {
+        await show({ kind: 'info', title: 'Payment review', lines: [`${CLIENT_LABEL[saved]} can't run payment review. Sign in to Claude Code or Codex.`] });
+        continue;
       }
+      const client = await choose(show, 'Which agent should run the read-only payment review?',
+        resolved.options.map(value => ({ value, label: CLIENT_LABEL[value] })), [resolved.blocked.reason]);
+      if (!client) continue;
+      built = buildHomeCommandArgs({
+        id, catalog, tokens, environment, env: opts.env, saved, sessionOnly, launcherChanged, baseRef, clientOverride: client, customArgs,
+      });
     }
-    const supportsEnvFlag = !ENV_EXCLUDED_HOME_IDS.has(id) && !id.startsWith('playbook.');
-    if (supportsEnvFlag) {
-      if (environment === 'production') {
-        args.push('--env', 'production');
-      } else if (opts.env.STRADDLE_ENVIRONMENT && opts.env.STRADDLE_ENVIRONMENT !== 'sandbox') {
-        args.push('--env', 'sandbox');
-      }
-    }
+    if (!built.ok) continue;
     abort.current.abort();
-    await run(args, scoped ? project : undefined);
+    await run(built.args, built.scoped ? project : undefined);
     home.draft = '';
     if (!sessionOnly) saved = loadAgentPreference(opts.env);
     startDetection();

@@ -591,7 +591,7 @@ test('Terminal TUI exposes 1–6 edit, 0 stack, and P privacy shortcuts in the e
   correctRig.ui.release();
 });
 
-test('Terminal TUI never intercepts p or 0 while typing in filter, text input, secret key, or Home question fields', rich, async (t) => {
+test('Terminal TUI never intercepts p or 0 while typing in filters, text inputs, or secret keys', rich, async (t) => {
   const draft = new IntegrationDraft({ sdk: 'TypeScript' });
 
   const filterRig = await tuiRig(t, {
@@ -653,21 +653,6 @@ test('Terminal TUI never intercepts p or 0 while typing in filter, text input, s
   assert.deepEqual(keyMenuRig.actions, [{ kind: 'input', value: 'p0menuKey' }]);
   assert.doesNotMatch(keyMenuRig.written(), /p0menuKey/);
   keyMenuRig.ui.release();
-
-  const homeRig = await tuiRig(t, {
-    kind: 'home',
-    title: 'Straddle Wizard',
-    project: 'shop',
-    privacy: true,
-    correct: true,
-    items: [{ label: 'Ask about public docs' }, { label: 'Build an integration' }],
-    home: { draft: '', placeholder: 'Ask a question', suggest: () => ({}) },
-  }, 80, 24);
-  homeRig.app.type('p0 payouts?');
-  assert.deepEqual(homeRig.actions, []);
-  homeRig.app.press('enter');
-  assert.deepEqual(homeRig.actions, [{ kind: 'input', value: 'p0 payouts?' }]);
-  homeRig.ui.release();
 });
 
 test('Numbered keeps the SDK recommendation reason on an 18-row terminal', t => {
