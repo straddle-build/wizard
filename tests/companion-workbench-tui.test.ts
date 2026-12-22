@@ -338,6 +338,13 @@ for (const size of [VIEWPORTS.compact, VIEWPORTS.standard]) {
   });
 }
 
+test('continued prompt text wraps before the scrollbar at 60×18', rich, async t => {
+  // Two pinned lines, then Y in the last readable column and Z on the next row.
+  const prompt = `${'word '.repeat(22)}${'x'.repeat(54)}YZ`;
+  const { h } = await workbench(t, session({ question: { ...question, prompt } }), VIEWPORTS.compact);
+  assert.match(h.text(), /Question, continued.*\n +x{54}Y.*\n +Z/);
+});
+
 test('a prompt at the protocol limit leaves room for options and flow and can be read to its end', rich, async t => {
   const prompt = `${'word '.repeat(816)}LASTWORD`;
   const { h } = await workbench(t, session({ question: { ...question, prompt } }));
@@ -376,7 +383,7 @@ test('narrow footers shorten the scrolling hints instead of dropping them', rich
   const { h, s } = await workbench(t, session({ decisions: manyDecisions }), VIEWPORTS.tiny);
   assert.match(h.line(11), /^ ↑↓  Enter Select  Tab  PgDn +q Exit$/);
   h.resize(60, 18);
-  assert.match(h.line(17), /^  ↑↓ Preview  Enter Select  Tab  PgUp\/PgDn +q Exit$/);
+  assert.match(h.line(17), /^  ↑↓ Preview  Enter Select  Tab (?:Page|Decisions|Flow)  PgDn +q Exit$/);
   h.resize(80, 24);
   assert.match(h.line(23), /↑↓ Preview  Enter Select  Tab Decisions  PgUp\/PgDn Scroll  r Refresh +q Exit$/);
   await s.send({ question: null });

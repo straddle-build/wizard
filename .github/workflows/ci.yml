@@ -79,7 +79,7 @@ jobs:
           node-version: "22.18"
           cache: npm
       - run: npm ci
-      - run: node --experimental-strip-types --test tests/tui-foundation.test.ts
+      - run: node --experimental-strip-types --test tests/tui-foundation.test.ts tests/companion-workbench.test.ts tests/companion-workbench-tui.test.ts tests/companion-flow.test.ts
 
   check:
     name: check

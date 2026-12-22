@@ -150,16 +150,19 @@ const KEY_LABELS: Record<string, string> = {
 };
 const helpText = (entry: KeyHelpEntry) => `${entry.keys.join(' / ')} ${entry.description}`.trimEnd();
 
-// Shortens the hints until they fit: first without Refresh, then with bare scrolling keys, then with every key but Enter bare.
+// Keep Tab's destination visible by shortening the scrolling hint first.
 function fitHelp(entries: readonly KeyHelpEntry[], room: number): readonly KeyHelpEntry[] {
   const fits = (hints: readonly KeyHelpEntry[]) => hints.reduce((sum, hint) => sum + widthOf(helpText(hint)) + 2, 0) <= room;
   if (fits(entries)) return entries;
   const essential = entries.filter(entry => entry.action !== 'refresh');
   if (fits(essential)) return essential;
-  const bare = essential.map(entry => entry.action === 'pane' || entry.action === 'scroll' ? { ...entry, description: '' } : entry);
-  if (fits(bare)) return bare;
-  return bare.map(entry => entry.action === 'preview' ? { ...entry, description: '' }
-    : entry.action === 'scroll' ? { ...entry, keys: ['PgDn'] } : entry);
+  const bareScroll = essential.map(entry => entry.action === 'scroll' ? { ...entry, description: '' } : entry);
+  if (fits(bareScroll)) return bareScroll;
+  const shortScroll = bareScroll.map(entry => entry.action === 'scroll' ? { ...entry, keys: ['PgDn'] } : entry);
+  if (fits(shortScroll)) return shortScroll;
+  const barePane = shortScroll.map(entry => entry.action === 'pane' ? { ...entry, description: '' } : entry);
+  if (fits(barePane)) return barePane;
+  return barePane.map(entry => entry.action === 'preview' ? { ...entry, description: '' } : entry);
 }
 
 interface OptionRows {
@@ -327,20 +330,23 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
   }
 
   function sideContent(width: number, notices: readonly string[]): SideContent {
-    const title = wrap(model.questionTitle, width);
+    // Continued question lines share the decisions pane's scrollbar column.
+    const textWidth = Math.max(1, width - 1);
+    const title = wrap(model.questionTitle, textWidth);
+    const prompt = model.prompt;
     let optionRows = 0;
     const options = model.options.map(({ id, marker, label }): OptionRows => {
       const indent = ' '.repeat(marker.length);
       // The last column shows when more options are above or below.
-      const lines = wrap(label, width - marker.length - 1).map((line, i) => (i ? indent : marker) + line);
+      const lines = wrap(label, textWidth - marker.length).map((line, i) => (i ? indent : marker) + line);
       const start = optionRows;
       optionRows += lines.length;
       return { id, label, start, lines };
     });
     const details = model.details.flatMap(({ text: value, tone }): SideLine[] =>
-      value ? wrap(value, width - 1).map(line => ({ text: line, tone })) : [{ text: '', tone }]);
-    for (const line of notices) details.push(...wrap(line, width - 1).map((value): SideLine => ({ text: value, tone: 'notice' })));
-    return { question: model.prompt ? [...title, ...wrap(model.prompt, width)] : title, titleRows: title.length, options, optionRows, details };
+      value ? wrap(value, textWidth).map(line => ({ text: line, tone })) : [{ text: '', tone }]);
+    for (const line of notices) details.push(...wrap(line, textWidth).map((value): SideLine => ({ text: value, tone: 'notice' })));
+    return { question: prompt ? [...title, ...wrap(prompt, textWidth)] : title, titleRows: title.length, options, optionRows, details };
   }
 
   function drawOptions(frame: Frame, rect: Rect, { options, optionRows }: SideContent) {
