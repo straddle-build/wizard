@@ -132,6 +132,7 @@ export function createWorkbenchController(
       .then(result => {
         if (current.signal.aborted) return result;
         readiness = result;
+        if (snapshot) workspaceView.setActiveAgent(snapshot, currentActiveAgent());
         if (!interacted && !pickerDismissed && modal.kind === 'none') {
           const resolved = resolveAgent({ task: 'handoff', launcher, saved: savedAgent, readiness });
           if (resolved.kind === 'choose' && !resolved.blocked) {
@@ -280,12 +281,12 @@ export function createWorkbenchController(
 
     refreshAfterRun() {
       if (!sessionOnly) savedAgent = loadAgentPreference(opts.env);
-      startDetection();
-      sandboxKeyStatus = 'not-checked';
-      if (activeTab === 'Setup') ensureSandboxKeyStatus();
       if (snapshot) {
         try { applySnapshot(inspectRepo(snapshot.root)); } catch { /* Keep previous snapshot if dir disappeared. */ }
       }
+      startDetection();
+      sandboxKeyStatus = 'not-checked';
+      if (activeTab === 'Setup') ensureSandboxKeyStatus();
     },
 
     dispose() {
@@ -354,6 +355,7 @@ export function createWorkbenchController(
             onClearProject: () => { applySnapshot(null); closeModal(); showToast('Cleared selected project', 'paper'); },
             onSelectAgent: name => {
               launcher = null; savedAgent = name; pickerDismissed = true;
+              if (snapshot) workspaceView.setActiveAgent(snapshot, name);
               try {
                 saveAgentPreference(opts.env, name);
                 sessionOnly = false;

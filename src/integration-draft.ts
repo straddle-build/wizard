@@ -189,6 +189,11 @@ export class IntegrationDraft {
     if (key === 'integrationType') this.baseline.detectedModel = this.detectedModel;
   }
 
+  setDefaultAgent(client: AgentChoice | undefined) {
+    if (this.answers.client === this.baseline.answers.client) this.answers.client = client;
+    this.baseline.answers.client = client;
+  }
+
   initialSnapshot(language: string, framework: string): DraftSnapshot {
     return { language, framework, answers: this.baseline.answers, sdkSource: this.baseline.sdkSource };
   }

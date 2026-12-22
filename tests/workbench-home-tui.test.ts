@@ -268,6 +268,72 @@ test('an empty Draft keeps unknown SDK and agent unset, including after the firs
   assert.deepEqual(runs, [{ args: ['integration'], project: cwd }]);
 });
 
+for (const edit of ['none', 'products', 'agent']) {
+  test(`F5 changes the inspected Draft default without replacing edits (edit: ${edit})`, rich, async t => {
+    const cwd = makeTempDir(t);
+    const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+    saveAgentPreference(env, 'claude');
+    const { harness, ctrl, runs } = await mountWorkbench({
+      cwd, env, detectAgents: async () => READY_AGENTS.map(agent => ({ ...agent, ready: true, reason: null })),
+    });
+    t.after(() => ctrl.dispose());
+    harness.press('f2');
+    harness.press('enter');
+    harness.press('d');
+    harness.assertContains('L Launch Claude Code');
+    if (edit === 'products') harness.press('1');
+    if (edit === 'agent') { harness.press('5'); harness.press('5'); }
+    harness.press('f5');
+    harness.press('down');
+    harness.press('enter');
+    assert.equal(loadAgentPreference(env), 'codex');
+    if (edit === 'products') assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
+    assert.match(harness.text(), edit === 'agent' ? /5 Coding agent\s+Cursor\s+Edited/ : /5 Coding agent\s+Codex\s+Baseline/);
+    harness.assertContains(edit === 'agent' ? 'L Launch Cursor' : 'L Launch Codex');
+    harness.press('l');
+    const args = edit === 'agent' ? ['integration', '--client', 'cursor', '--mode', 'auto'] : ['integration', '--client', 'codex'];
+    harness.assertContains(args.join(' '));
+    harness.press('down');
+    harness.press('enter');
+    assert.deepEqual(runs, [{ args, project: cwd }]);
+  });
+}
+
+test('Draft follows late detection and keeps the only ready agent while refreshing', rich, async t => {
+  const cwd = makeTempDir(t);
+  let check = Promise.withResolvers<readonly AgentReadiness[]>();
+  const { harness, ctrl, runs } = await mountWorkbench({ cwd, detectAgents: () => check.promise });
+  t.after(() => ctrl.dispose());
+  const resolveReady = async (name: string) => {
+    check.resolve(READY_AGENTS.filter(agent => agent.name === name));
+    await new Promise(resolve => setImmediate(resolve));
+    harness.redraw();
+  };
+  harness.press('f2');
+  harness.press('enter');
+  harness.press('d');
+  harness.press('1');
+  await resolveReady('claude');
+  harness.assertContains('L Launch Claude Code');
+  check = Promise.withResolvers();
+  ctrl.refreshAfterRun();
+  harness.redraw();
+  harness.assertContains('L Launch Claude Code');
+  await resolveReady('claude');
+  assert.match(harness.text(), /5 Coding agent\s+Claude Code\s+Baseline/);
+  check = Promise.withResolvers();
+  ctrl.refreshAfterRun();
+  await resolveReady('codex');
+  assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
+  assert.match(harness.text(), /5 Coding agent\s+Codex\s+Baseline/);
+  harness.press('escape');
+  harness.assertContains('L Launch Codex');
+  harness.press('l');
+  harness.press('down');
+  harness.press('enter');
+  assert.deepEqual(runs, [{ args: ['integration', '--client', 'codex'], project: cwd }]);
+});
+
 test('a portable Draft stays manual even after F5 changes the launcher preference', rich, async t => {
   const cwd = makeTempDir(t);
   const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config'), CLAUDECODE: '1' };

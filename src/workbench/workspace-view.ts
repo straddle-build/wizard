@@ -39,6 +39,7 @@ export interface WorkspaceViewController {
   subTab(): WorkspaceSubTab;
   setSubTab(next: WorkspaceSubTab): void;
   setSnapshot(snapshot: WorkbenchRepoSnapshot | null, activeAgent: ClientName | null): void;
+  setActiveAgent(snapshot: WorkbenchRepoSnapshot, activeAgent: ClientName | null): void;
   isDirtyDraft(): boolean;
   isDiffMode(): boolean;
   inspectorTitle(snapshot: WorkbenchRepoSnapshot | null): string;
@@ -56,6 +57,10 @@ const SUB_TABS: readonly { readonly value: WorkspaceSubTab; readonly label: stri
 const AGENT_OPTIONS: readonly AgentChoice[] = [...CLIENT_NAMES, 'existing'];
 const DELIVERY_OPTIONS = CHOICE_VALUES.notificationPath.filter(v => v !== 'not decided');
 const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
+
+function draftClient(saved: Receipt | null, activeAgent: ClientName | null): AgentChoice | undefined {
+  return saved?.client === null && saved.mode === 'manual' ? 'existing' : saved?.client ?? activeAgent ?? undefined;
+}
 
 function receiptContextFor(snapshot: WorkbenchRepoSnapshot): Receipt['context'] {
   const saved = snapshot.receipt?.context;
@@ -164,12 +169,11 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       receiptContextFor(snapshot), snapshot.planLog, snapshot.delivery, snapshot.approvedPlanHash, saved?.context.planRevisionFor,
     );
     pendingRevision = initial.pendingRevision;
-    const portable = saved?.client === null && saved.mode === 'manual';
     draft = new IntegrationDraft({
       ...initial.answers,
       products: initial.answers.products ?? 'charges',
       integrationType: initial.answers.integrationType ?? 'direct',
-      client: portable ? 'existing' : saved?.client ?? activeAgent ?? undefined,
+      client: draftClient(saved, activeAgent),
       mode: saved?.mode ?? undefined,
     }, { ...initial.options, fixedBaseline: true });
     if (preservedEdits) {
@@ -190,6 +194,9 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
     subTab: () => sub,
     setSubTab(next) { sub = next; },
     setSnapshot,
+    setActiveAgent(snapshot, activeAgent) {
+      draft?.setDefaultAgent(draftClient(snapshot.receipt, activeAgent));
+    },
     isDirtyDraft: () => Boolean(sub === 'draft' && draft?.dirty),
     isDiffMode: () => sub === 'files' && filesView.isDiffMode(),
     inspectorTitle(snapshot) {
