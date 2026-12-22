@@ -43,7 +43,12 @@ export interface WorkbenchHostOptions {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly environment?: WizardEnvironment;
-  readonly ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
+  readonly ask: (
+    question: string,
+    client: AskClientName,
+    signal?: AbortSignal,
+    onUpdate?: (text: string) => void,
+  ) => ReturnType<typeof inlineAnswer>;
   readonly run: (args: string[], project?: string) => Promise<void>;
   readonly openUrl?: (url: string) => boolean | void;
   readonly inspectRepo?: (repo: string) => WorkbenchRepoSnapshot;
