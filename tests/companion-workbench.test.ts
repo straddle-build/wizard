@@ -532,21 +532,23 @@ test('approved view without a question uses the full panel in small terminals, s
       visualPath: '/work/shop/straddle-plan-visual.html', visualExists: true,
     },
     decisions: [
-      { number: 'Q1', topic: 'Integration type', choice: 'direct', source: 'developer', status: 'settled' },
-      { number: 'Q2', topic: 'Products', choice: 'Charges and payouts', source: 'developer', status: 'settled' },
-      { number: 'Q3', topic: 'Bank connection', choice: 'Plaid Link', source: 'developer', status: 'settled' },
-      { number: 'Q4', topic: 'Notification path', choice: 'Polling endpoint', source: 'developer', status: 'settled' },
+      { number: 'Q1', topic: 'Integration type', choice: 'direct', source: 'developer', kind: 'answer' },
+      { number: 'Q2', topic: 'Products', choice: 'Charges and payouts', source: 'developer', kind: 'answer' },
+      { number: 'Q3', topic: 'Bank connection', choice: 'Plaid Link', source: 'developer', kind: 'answer' },
+      { number: 'Q4', topic: 'Notification path', choice: 'Polling endpoint', source: 'developer', kind: 'answer' },
     ],
   });
   const { app, screen, resize } = await terminal(t, s);
   const small = resize(40, 12);
   assert.match(small, /Approved b301617d/);
-  assert.match(small, /PgUp\/PgDn  r Refresh  q Exit/);
-  assert.doesNotMatch(small, /Tab Scroll/);
+  assert.match(small, /PgUp\/PgDn Scroll  r Refresh +q Exit/);
+  assert.doesNotMatch(small, /Tab (?:Page|Decisions|Flow)/);
+  assert.doesNotMatch(small, /Ready for Integrate or Test/);
   app.press('pagedown');
   assert.match(screen(), /Ready for Integrate or Test/);
   app.press('home');
   assert.match(screen(), /Waiting for a question/);
+  assert.doesNotMatch(screen(), /Ready for Integrate or Test/);
   app.press('tab');
   assert.match(screen(), /Ready for Integrate or Test/);
 
