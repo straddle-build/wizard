@@ -178,7 +178,8 @@ export function readSafeFilePreview(snapshot: WorkbenchRepoSnapshot, relPath: st
     return { kind: 'message', text: read.kind === 'absent' ? 'File not found.' : `Skipped: ${read.reason}.` };
   }
   if (read.text.includes('\0')) return { kind: 'message', text: 'Binary file cannot be previewed.' };
-  const lines = redact(read.text, { prose: true }).replace(/\r\n?/g, '\n').split('\n');
+  const normalized = redact(read.text, { prose: true }).replace(/\r\n?/g, '\n');
+  const lines = (normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized).split('\n');
   if (lines.length > MAX_PREVIEW_LINES) {
     return { kind: 'ok', lines: [...lines.slice(0, MAX_PREVIEW_LINES), `… truncated after ${MAX_PREVIEW_LINES} lines`] };
   }
@@ -286,7 +287,7 @@ export function runGitDiff(repo: string, gitPath: string, safeEnv: NodeJS.Proces
     const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
     const stderr = err && typeof err === 'object' && 'stderr' in err ? String(err.stderr ?? '') : '';
     const message = err instanceof Error ? err.message : String(err);
-    if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/i.test(message)) {
+    if (code === 'ENOBUFS' || code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/i.test(message)) {
       return { ok: false, kind: 'too-large', message: 'Diff exceeds 2 MiB preview limit. Run `git diff` in your terminal.' };
     }
     if (code === 'ETIMEDOUT' || (err && typeof err === 'object' && 'killed' in err && err.killed === true)) {
@@ -324,10 +325,26 @@ function diffForPathspec(
   return { ok: true, ...redactDiffOutput(run.stdout, snapshot) };
 }
 
+function isInsideGitWorkTree(repo: string, gitPath: string, safeEnv: NodeJS.ProcessEnv): boolean {
+  try {
+    const out = execFileSync(
+      gitPath,
+      ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', 'rev-parse', '--is-inside-work-tree'],
+      { cwd: repo, env: safeEnv, encoding: 'utf8', stdio: 'pipe', timeout: DIFF_TIMEOUT_MS },
+    );
+    return out.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export function readSafeGitDiff(snapshot: WorkbenchRepoSnapshot, selectedFile: string | undefined): GitDiffResult {
   const safeEnv = safeSubprocessEnv(process.env, { cwd: snapshot.root });
   const gitPath = resolveExecutable('git', safeEnv, { cwd: snapshot.root });
   if (!gitPath) return { kind: 'error', message: 'git executable not found on PATH.' };
+  if (!isInsideGitWorkTree(snapshot.root, gitPath, safeEnv)) {
+    return { kind: 'not-git', message: 'Not a Git repository.' };
+  }
 
   const safeSelected = selectedFile && isSafeRepoPath(selectedFile, snapshot.excludePatterns, snapshot.excludedPaths)
     ? selectedFile
