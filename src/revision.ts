@@ -86,7 +86,8 @@ export function privacyLines(facts?: RepoFacts): string[] {
   const lines = [
     'I read package.json, pyproject.toml, requirements.txt, Pipfile, Gemfile, go.mod and *.csproj, and file names, in this repo only.',
     'I scan non-test source files locally for existing Straddle SDK and API usage.',
-    'When a manifest declares a payment provider, I search non-test source files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).',
+    'I also scan non-test source and template files locally for zero-SDK payment gateways (such as CSG Forte) and open-banking connectors (such as Quiltt).',
+    'When a manifest declares a payment provider, I also search non-test source and template files locally for its integration points (and for Plaid, its Transfer, Identity Verification and Link calls).',
     'I hash other non-sensitive files locally so I can tell you which files changed. Nothing leaves this machine.',
   ];
   if (facts) {
@@ -135,7 +136,7 @@ export function sdkRecommendation(
 
 export function onboardingOverview(opts: {
   facts: RepoFacts;
-  context: Pick<Receipt['context'], 'language' | 'framework' | 'providers' | 'bankLink'>;
+  context: Pick<Receipt['context'], 'language' | 'framework' | 'providers' | 'bankLink' | 'bankLinks'>;
   program: ProgramName;
   skills: readonly SkillName[];
   providersText: string;
@@ -167,8 +168,19 @@ export function onboardingOverview(opts: {
     || (context.providers?.length ? context.providers.map(cleanText).filter(Boolean).join(', ') : '');
   if (providers) found.push(`Payment providers: ${providers}`);
 
-  if (context.bankLink ?? facts.bankLink) {
-    found.push('Bank connection: Plaid Link found (Plan will ask whether to keep it or switch to Straddle Bridge)');
+  const activeBankLinks = context.bankLinks?.length
+    ? context.bankLinks
+    : facts.bankLinks?.length
+      ? facts.bankLinks
+      : (context.bankLink ?? facts.bankLink)
+        ? [(context.bankLink ?? facts.bankLink)!]
+        : [];
+  if (activeBankLinks.length > 1) {
+    const labels = activeBankLinks.map((b) => (b.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link')).join(' and ');
+    found.push(`Bank connection: ${labels} found (Plan will settle the bank connection)`);
+  } else if (activeBankLinks.length === 1) {
+    const label = activeBankLinks[0]!.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link';
+    found.push(`Bank connection: ${label} found (Plan will ask whether to keep it or switch to Straddle Bridge)`);
   }
   if (facts.truncated || facts.errors.length) {
     found.push('Some files could not be inspected; review the detected stack before continuing.');
@@ -182,7 +194,7 @@ export function onboardingOverview(opts: {
 
   const skipped = facts.excluded.length;
   const skippedSummary = skipped === 0 ? 'no sensitive files found' : `${skipped} ${skipped === 1 ? 'path' : 'paths'} skipped without opening`;
-  const permissions = `Read manifests and file names locally (${skippedSummary}). No files are edited and no Straddle API calls run without your permission.`;
+  const permissions = `Read manifests, file names, and non-test source/template files locally (${skippedSummary}). No files are edited and no Straddle API calls run without your permission.`;
   const hasExisting = facts.straddleSdk !== null || facts.straddleUsage !== null;
   const adjustHint = surface === 'workspace'
     ? 'Choose Change detected context to fix the language or framework, or Privacy and data to see what stays local. In the draft, press 1–6 (g1–g6 in the numbered workspace) to change an answer.'

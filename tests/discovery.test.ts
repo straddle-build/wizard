@@ -1653,3 +1653,255 @@ test('derives envFile from manifest env-loader dependencies without reading .env
     assert.ok(facts.excluded.some((e) => e.path === '.env.local' && e.reason === 'environment file'), c.name);
   }
 });
+
+test('detects CSG Forte, iCG Pay (iCheckGateway), and PaymentsGateway from source and template files without an SDK dependency', () => {
+  const positiveCases: Array<{ name: string; files: Record<string, string>; expectedFiles: string[]; expectedPackages?: string[] }> = [
+    {
+      name: 'REST API v3 in TypeScript',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+        'src/forte.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\nconst headers = { 'X-Forte-Auth-Organization-Id': 'org_1' };\n",
+      },
+      expectedFiles: ['src/forte.ts'],
+    },
+    {
+      name: 'Forte.js tokenization in HTML template',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+        'views/pay.html': '<script src="https://api.forte.net/js/v1"></script><input forte-data="account_number" />\n',
+      },
+      expectedFiles: ['views/pay.html'],
+    },
+    {
+      name: 'Forte Checkout v2 in Razor/HTML template',
+      files: {
+        'App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>',
+        'Views/Billing/Pay.cshtml': '<script src="https://checkout.forte.net/v2/js"></script><div id="fco_embedded"></div>\n',
+      },
+      expectedFiles: ['Views/Billing/Pay.cshtml'],
+    },
+    {
+      name: 'Secure Web Pay hosted link in JSP',
+      files: {
+        'pom.xml': '<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId><version>3.3.0</version></dependency></dependencies></project>',
+        'src/main/webapp/pay.jsp': '<form action="https://swp.paymentsgateway.net/swp/co/default.aspx"><input name="pg_api_login_id" /></form>\n',
+      },
+      expectedFiles: ['src/main/webapp/pay.jsp'],
+    },
+    {
+      name: 'BillPay hosted link in ERB',
+      files: {
+        Gemfile: "source 'https://rubygems.org'\ngem 'rails'\n",
+        'app/views/bills/pay.erb': '<a href="https://billpay.forte.net/acme">Pay Bill</a>\n',
+      },
+      expectedFiles: ['app/views/bills/pay.erb'],
+    },
+    {
+      name: 'Forte Checkout embed in Blazor Razor component',
+      files: {
+        'App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>',
+        'Components/Pay.razor': '<button api_access_id="key" method="sale" fco_embedded="true">Pay</button>\n',
+      },
+      expectedFiles: ['Components/Pay.razor'],
+    },
+    {
+      name: 'Legacy AGI / SOAP PaymentsGateway in Python',
+      files: {
+        'requirements.txt': 'fastapi==0.115.0\n',
+        'app/agi.py': "ENDPOINT = 'https://ws.paymentsgateway.net/pg/paymentsgateway.asmx'\npayload = {'pg_merchant_id': '111111', 'pg_transaction_type': '20'}\n",
+      },
+      expectedFiles: ['app/agi.py'],
+    },
+    {
+      name: 'FTP/PGP batch upload host',
+      files: {
+        'requirements.txt': 'django==5.1.0\n',
+        'billing/batch.py': "SFTP_HOST = 'ftp.paymentsgateway.net'\n",
+      },
+      expectedFiles: ['billing/batch.py'],
+    },
+    {
+      name: 'iCG Pay / iCheckGateway SOAP and REST',
+      files: {
+        'Gemfile': "source 'https://rubygems.org'\ngem 'rails'\n",
+        'app/services/icg.rb': "URL = 'https://api.icheckgateway.com/service.asmx'\nPARAMS = { APIMethod: 'ProcessCheck' }\n",
+      },
+      expectedFiles: ['app/services/icg.rb'],
+    },
+    {
+      name: 'CSG Forte React Native SDK package',
+      files: {
+        'package.json': JSON.stringify({ dependencies: { react: '19.0.0', '@fortepayments/forte-react-native-sdk': '^1.0.0' } }),
+        'src/mobilePay.ts': "import { Forte } from '@fortepayments/forte-react-native-sdk';\n",
+      },
+      expectedFiles: ['src/mobilePay.ts'],
+      expectedPackages: ['@fortepayments/forte-react-native-sdk'],
+    },
+  ];
+
+  for (const c of positiveCases) {
+    const dir = tempDir(`forte-${c.name.replaceAll(/[^a-z0-9]+/gi, '-')}`);
+    writeFiles(dir, c.files);
+    const facts = discover(dir, []);
+    assert.deepEqual(facts.providers, ['csg-forte'], c.name);
+    assert.equal(PROVIDER_LABEL['csg-forte'], 'CSG Forte');
+    assert.ok(PROVIDER_NAMES.includes('csg-forte'));
+    assert.deepEqual(facts.providerDetails[0]?.files, c.expectedFiles, c.name);
+    assert.deepEqual(facts.providerDetails[0]?.packages, c.expectedPackages ?? [], c.name);
+    assert.ok(programSkills('integration', facts.providers).includes('straddle-migrate'), c.name);
+  }
+});
+
+test('CSG Forte detection avoids false positives on unrelated forte npm packages, comments, and tests', () => {
+  const decoyRepo = tempDir('forte-decoy');
+  writeFiles(decoyRepo, {
+    'package.json': JSON.stringify({
+      dependencies: {
+        react: '19.0.0',
+        '@forte-ui/react': '^1.0.0',
+        'forte-ui': '^1.0.0',
+        '@forteplatforms/sdk': '^1.0.0',
+      },
+    }),
+    'src/ui.tsx': [
+      "import { Button } from '@forte-ui/react';",
+      '// Migrated away from https://api.forte.net/v3 years ago',
+      '/* https://checkout.forte.net/v2/js */',
+      'export const schedule = "monthly forte billpay";',
+    ].join('\n'),
+    'views/Commented.vue': '<template><!-- https://checkout.forte.net/v2/js --></template>\n<script>\n// https://api.forte.net/v3\n/* forte.createToken(data) */\nexport default {};\n</script>\n',
+    'views/pay.erb': '<%# https://swp.paymentsgateway.net/swp/co/default.aspx %>\n<p>Pay online</p>\n',
+    'views/pay.hbs': '{{!-- https://billpay.forte.net/demo --}}{{! pg_api_login_id }}\n',
+    'views/pay.twig': '{# https://api.icheckgateway.com/service.asmx #}\n',
+    'views/pay.blade.php': '{{-- <script src="https://api.forte.net/js/v1"></script> --}}\n<!-- https://billpay.forte.net/demo -->\n<p>Plain Blade</p>\n',
+    'Components/OldPay.razor': '@* <script src="https://api.forte.net/js/v1"></script> *@\n<p>No Forte</p>\n',
+    'views/Pay.spec.vue': '<script src="https://api.forte.net/js/v1"></script>\n',
+    'views/checkout.test.html': '<script src="https://api.forte.net/js/v1"></script>\n',
+    'scripts/legacy.pl': "# https://ws.paymentsgateway.net/pg/paymentsgateway.asmx\nmy $x = 'ok';\n",
+    'Legacy/Pay.vb': "' pg_merchant_id = 111111\nDim x As Integer = 1\n",
+    'tests/forte.test.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\n",
+  });
+  const facts = discover(decoyRepo, []);
+  assert.deepEqual(facts.providers, []);
+});
+
+test('detects co-installed Plaid Link or Quiltt alongside CSG Forte as bankLink without misclassifying Quiltt as a migration provider', () => {
+  const plaidAndForte = tempDir('forte-with-plaid');
+  writeFiles(plaidAndForte, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0', plaid: '30.0.0' } }),
+    'src/link.ts': 'await plaid.linkTokenCreate({ products: [Products.Auth] });\nawait plaid.itemPublicTokenExchange({ public_token });\n',
+    'src/forte.ts': "await fetch('https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions');\n",
+  });
+  const plaidFacts = discover(plaidAndForte, []);
+  assert.deepEqual(plaidFacts.providers, ['csg-forte']);
+  assert.deepEqual(plaidFacts.bankLink, { source: 'plaid', processorTokens: false });
+
+  const quilttAndForte = tempDir('forte-with-quiltt');
+  writeFiles(quilttAndForte, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0', '@quiltt/client': '^2.4.0' } }),
+    'src/quiltt.ts': "await fetch('https://api.quiltt.io/v1/accounts/acc_1/processor_tokens', { method: 'POST' });\n",
+    'src/icg.ts': "await fetch('https://portal.icheckgateway.com/pay');\n",
+  });
+  const quilttFacts = discover(quilttAndForte, []);
+  assert.deepEqual(quilttFacts.providers, ['csg-forte']);
+  assert.deepEqual(quilttFacts.bankLink, { source: 'quiltt', processorTokens: true });
+
+  // Source-only direct HTTP Plaid Link + Quiltt inside a Vue template, plus coexistence keeping both connectors.
+  const bothConnectors = tempDir('forte-plaid-and-quiltt');
+  writeFiles(bothConnectors, {
+    'package.json': JSON.stringify({ dependencies: { express: '4.21.0' } }),
+    'src/forte.ts': "const params = { pg_transaction_type: '20', ecom_payment_check_trn: '021000021', pg_response_code: 'A01' };\n",
+    'src/plaidHttp.ts': "await fetch('https://sandbox.plaid.com/link/token/create', { method: 'POST' });\n",
+    'views/Connect.vue': "<script>\nawait fetch('https://api.quiltt.io/v1/accounts/acc_1/processor_tokens', { method: 'POST' });\n</script>\n",
+  });
+  const bothFacts = discover(bothConnectors, []);
+  assert.deepEqual(bothFacts.providers, ['csg-forte']);
+  assert.deepEqual(bothFacts.manifestProviders, []);
+  assert.deepEqual(bothFacts.bankLink, { source: 'quiltt', processorTokens: true });
+  assert.deepEqual(bothFacts.bankLinks, [
+    { source: 'quiltt', processorTokens: true },
+    { source: 'plaid', processorTokens: false },
+  ]);
+
+  // Svelte `{#if}` / `{#each}` blocks must NEVER be stripped by Twig `{# ... #}` comment rules,
+  // while multiline Perl POD blocks (`=pod ... =cut`) must be stripped completely.
+  const svelteAndPod = tempDir('forte-svelte-pod');
+  writeFiles(svelteAndPod, {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.21.0' } }),
+    'views/Pay.svelte': '{#if showCheckout}\n<script src="https://api.forte.net/js/v1"></script>\n{/if}\n',
+    'scripts/legacy.pl': '=pod\nhttps://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions\n=cut\nprint "ok";\n',
+  });
+  const sveltePodFacts = discover(svelteAndPod, []);
+  assert.deepEqual(sveltePodFacts.providers, ['csg-forte']);
+  assert.deepEqual(sveltePodFacts.providerDetails, [
+    { name: 'csg-forte', manifests: [], packages: [], files: ['views/Pay.svelte'] },
+  ]);
+
+  // Manifest-declared Plaid with Link calls exclusively in a Vue template classifies as Link-only (not Transfer migration).
+  const vuePlaid = tempDir('plaid-vue-template');
+  writeFiles(vuePlaid, {
+    'package.json': JSON.stringify({ dependencies: { plaid: '^30.0.0' } }),
+    'views/LinkBank.vue': "<script>\nawait fetch('https://sandbox.plaid.com/link/token/create', { method: 'POST' });\n</script>\n",
+  });
+  const vuePlaidFacts = discover(vuePlaid, []);
+  assert.deepEqual(vuePlaidFacts.providers, []);
+  assert.deepEqual(vuePlaidFacts.manifestProviders, ['plaid']);
+  assert.deepEqual(vuePlaidFacts.bankLink, { source: 'plaid', processorTokens: false });
+
+  // Direct-HTTP Plaid Identity Verification (including split frontend CDN script + backend IDV token) must NOT register as a bankLink.
+  const directIdv = tempDir('plaid-direct-idv');
+  writeFiles(directIdv, {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.21.0' } }),
+    'views/kyc.html': '<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>\n',
+    'src/kyc.ts': "await fetch('https://sandbox.plaid.com/link/token/create', { body: JSON.stringify({ products: ['identity_verification'] }) });\n",
+  });
+  const directIdvFacts = discover(directIdv, []);
+  assert.deepEqual(directIdvFacts.providers, []);
+  assert.equal(directIdvFacts.bankLink, null);
+
+  // Incomplete template scan (excluded .vue file) must keep manifest-declared Plaid in providers conservatively.
+  const excludedTemplatePlaid = tempDir('plaid-excluded-template');
+  writeFiles(excludedTemplatePlaid, {
+    'package.json': JSON.stringify({ dependencies: { plaid: '^30.0.0' } }),
+    'src/link.ts': "await plaid.linkTokenCreate({ products: ['auth'] });\n",
+    'views/SecretTransfer.vue': "<script>\nawait plaid.transferCreate({ amount: '10.00' });\n</script>\n",
+  });
+  const excludedTemplateFacts = discover(excludedTemplatePlaid, ['views/SecretTransfer.vue']);
+  assert.deepEqual(excludedTemplateFacts.providers, ['plaid']);
+
+  // Bounded linear-time template comment stripping on large adversarial templates (unclosed Svelte, Perl POD, unclosed `<script `, and repeated complete `<script></script>` with no `<style>`).
+  const perfDir = tempDir('forte-template-perf');
+  writeFiles(perfDir, {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.21.0' } }),
+    'views/Huge.svelte': '{#if a}\n'.repeat(8000) + '<script src="https://api.forte.net/js/v1"></script>\n',
+    'views/UnclosedScript.html': '<script '.repeat(12000) + '\n',
+    'views/ManyScripts.html': '<script></script>'.repeat(15000) + '\n',
+    'scripts/Huge.pl': '=pod\ncomment line\n'.repeat(4000) + '=cut\n',
+  });
+  const t0 = performance.now();
+  const perfFacts = discover(perfDir, []);
+  const elapsedMs = performance.now() - t0;
+  assert.deepEqual(perfFacts.providers, ['csg-forte']);
+  assert.ok(elapsedMs < 2_000, `Expected bounded template scan (<2s), took ${elapsedMs.toFixed(1)}ms`);
+
+  // Manifest-only Quiltt declaration (no Quiltt API calls in source) still registers Quiltt bankLink with quilttInManifest=true.
+  const manifestQuiltt = tempDir('quiltt-manifest-only');
+  writeFiles(manifestQuiltt, {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.21.0', '@quiltt/react': '^3.0.0' } }),
+    'src/index.ts': 'export {};\n',
+  });
+  const mqFacts = discover(manifestQuiltt, []);
+  assert.deepEqual(mqFacts.providers, []);
+  assert.deepEqual(mqFacts.bankLink, { source: 'quiltt', processorTokens: false });
+  assert.equal(mqFacts.quilttInManifest, true);
+
+  // Declared non-Forte providers (e.g. Stripe) are also discovered when integration points live inside template files.
+  const stripeTemplate = tempDir('stripe-in-vue');
+  writeFiles(stripeTemplate, {
+    'package.json': JSON.stringify({ dependencies: { stripe: '^17.0.0' } }),
+    'views/Billing.vue': "<script>\nimport Stripe from 'stripe';\n</script>\n",
+  });
+  const stripeTemplateFacts = discover(stripeTemplate, []);
+  assert.deepEqual(stripeTemplateFacts.providers, ['stripe']);
+  assert.deepEqual(stripeTemplateFacts.providerDetails[0]?.files, ['views/Billing.vue']);
+});

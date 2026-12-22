@@ -3235,6 +3235,114 @@ esac
     }
   });
 
+  test('wizard migrate detects zero-SDK CSG Forte alongside co-installed Plaid Link and hands csg-forte.md context to the agent', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '30.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/forte.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\n",
+      'src/plaid.ts': 'await plaid.linkTokenCreate({ products: ["auth"] });\nawait plaid.itemPublicTokenExchange({ public_token });\n',
+    });
+    const claude = fakeClaude();
+
+    const r = await runWizard(['migrate', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOICES, '1'] });
+
+    assert.ok(r.stdout.includes('CSG Forte (integration points: src/forte.ts)'), r.stdout);
+    assert.ok(r.stdout.includes('Plaid Link found'), r.stdout);
+
+    const receipt = readReceipt(repo);
+    assert.deepEqual(receipt.context.providers, ['csg-forte']);
+    assert.deepEqual(receipt.context.bankLink, { source: 'plaid', processorTokens: false });
+
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.ok(prompt.includes('CSG Forte (references/providers/csg-forte.md; integration points: src/forte.ts)'), prompt);
+    assert.ok(prompt.includes('Bank connection already in the repo: Plaid Link'), prompt);
+    assert.ok(prompt.includes('straddle-migration-plan.md'), prompt);
+  });
+
+  test('legacy receipt without saved providers does not inject source-only CSG Forte into an existing run on status', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/forte.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\n",
+    });
+    const claude = fakeClaude();
+    await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOICES, '2'] });
+    // Simulate a legacy receipt created before Wizard persisted `providers` or source-detected CSG Forte.
+    const saved = readReceipt(repo);
+    delete saved.context.providers;
+    delete saved.context.providerDetails;
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(saved, null, 2));
+
+    const status = await runWizard(['status'], { cwd: repo, claude, env: CONFIGURED });
+    assert.doesNotMatch(status.stdout, /\bMigrate\b/, status.stdout);
+  });
+
+  test('coexisting Plaid Link and Quiltt Connector persist in bankLinks and both reach the agent prompt alongside CSG Forte', async () => {
+    const repo = nextRepo();
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '^30.0.0', '@quiltt/client': '^2.4.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/forte.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\n",
+      'src/plaid.ts': "await plaid.linkTokenCreate({ products: ['auth'] });\n",
+      'src/quiltt.ts': "await fetch('https://api.quiltt.io/v1/accounts/acc_1/processor_tokens', { method: 'POST' });\n",
+    });
+    const claude = fakeClaude();
+    const r = await runWizard(['migrate', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude, env: CONFIGURED, input: [...CHOICES, '1'] });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const receipt = readReceipt(repo);
+    assert.deepEqual(receipt.context.providers, ['csg-forte']);
+    assert.deepEqual(receipt.context.bankLink, { source: 'quiltt', processorTokens: true });
+    assert.deepEqual(receipt.context.bankLinks, [
+      { source: 'quiltt', processorTokens: true },
+      { source: 'plaid', processorTokens: false },
+    ]);
+    const prompt = launches(claude)[0]!.at(-1)!;
+    assert.ok(prompt.includes('Bank connections already in the repo: Quiltt Connector with processor tokens and Plaid Link (detected; a Plan decision, not part of a migration).'), prompt);
+
+    // Legacy integration-program receipt without saved providers preserves manifest-declared Plaid even when Quiltt wins primary bankLink.
+    const integrationRepo = nextRepo();
+    writeFiles(integrationRepo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0', plaid: '^30.0.0', '@quiltt/client': '^2.4.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/plaid.ts': "await plaid.linkTokenCreate({ products: ['auth'] });\n",
+      'src/quiltt.ts': "await fetch('https://api.quiltt.io/v1/accounts/acc_1/processor_tokens', { method: 'POST' });\n",
+    });
+    const claudeInt = fakeClaude();
+    await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: integrationRepo, claude: claudeInt, env: CONFIGURED, input: [...CHOICES, '1'] });
+    const intReceipt = readReceipt(integrationRepo);
+    assert.equal(intReceipt.program, 'integration');
+    delete intReceipt.context.providers;
+    delete intReceipt.context.providerDetails;
+    delete intReceipt.context.bankLinks;
+    writeFileSync(join(integrationRepo, '.straddle-wizard', 'receipt.json'), JSON.stringify(intReceipt, null, 2));
+    const statusWithManifestPlaid = await runWizard(['status'], { cwd: integrationRepo, claude: claudeInt, env: CONFIGURED });
+    assert.match(statusWithManifestPlaid.stdout, /\bMigrate\b/, statusWithManifestPlaid.stdout);
+
+    // Conversely, source-only direct-HTTP Plaid (no manifest dependency) must NOT inject Migrate into a legacy integration receipt.
+    const httpPlaidRepo = nextRepo();
+    writeFiles(httpPlaidRepo, {
+      'package.json': JSON.stringify({ dependencies: { next: '15.0.0' }, devDependencies: { typescript: '5.6.0' } }),
+      'src/plaidHttp.ts': "await fetch('https://sandbox.plaid.com/link/token/create', { method: 'POST' });\n",
+    });
+    const claudeHttp = fakeClaude();
+    await runWizard(['--client', 'claude', '--mode', 'auto'], { cwd: httpPlaidRepo, claude: claudeHttp, env: CONFIGURED, input: [...CHOICES, '1'] });
+    const httpReceipt = readReceipt(httpPlaidRepo);
+    delete httpReceipt.context.providers;
+    delete httpReceipt.context.providerDetails;
+    delete httpReceipt.context.bankLinks;
+    writeFileSync(join(httpPlaidRepo, '.straddle-wizard', 'receipt.json'), JSON.stringify(httpReceipt, null, 2));
+    const statusHttpOnly = await runWizard(['status'], { cwd: httpPlaidRepo, claude: claudeHttp, env: CONFIGURED });
+    assert.doesNotMatch(statusHttpOnly.stdout, /\bMigrate\b/, statusHttpOnly.stdout);
+
+    // Duplicate bankLinks sources in a saved receipt are rejected cleanly as invalid bank links.
+    const dupReceipt = readReceipt(repo);
+    dupReceipt.context.bankLinks = [
+      { source: 'plaid', processorTokens: false },
+      { source: 'plaid', processorTokens: true },
+    ];
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(dupReceipt, null, 2));
+    const dupStatus = await runWizard(['status'], { cwd: repo, claude, env: CONFIGURED });
+    assert.match(dupStatus.stdout + dupStatus.stderr, /invalid bank links/);
+  });
+
   test('Welcome names every searched provider even when Plaid Link is not a migration', async () => {
     for (const alsoMoov of [false, true]) {
       const repo = nextRepo();
