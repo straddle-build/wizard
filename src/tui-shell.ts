@@ -53,7 +53,9 @@ function registerEnterAction(frame: Frame, id: string | undefined, handler: (key
 function dispatchFallbackEnter(frame: Frame, key: Key): boolean {
   if (!isEnter(key) || (key.alone && key.name === 'enter')) return false;
   const rt = shellRuntimes.get(frame);
-  const handler = rt?.enterActions.get(frame.focused);
+  const focused = frame.focused;
+  const baseId = focused.includes('/') ? focused.slice(0, focused.indexOf('/')) : focused;
+  const handler = rt?.enterActions.get(focused) ?? rt?.enterActions.get(baseId);
   if (!handler) return false;
   if (consumeHeldEnter(frame, key)) return true;
   handler(key);
@@ -174,6 +176,7 @@ export interface ShellLayoutOptions {
   readonly inspector?: ShellInspectorOptions;
   readonly dialogOpen?: boolean;
   readonly focus?: ShellFocusController;
+  readonly globalKeysFirst?: (key: Key) => boolean;
   readonly renderBody: (bodyRect: Rect) => void;
   readonly renderDialog?: (screenRect: Rect) => void;
 }
@@ -454,6 +457,16 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     toast: options.toast,
     mono,
   });
+
+  if (options.globalKeysFirst) {
+    // Non-modal base layer lets Ctrl+P / global F-keys fire ahead of Listbox/Table Emacs Ctrl+P while still yielding to open Dialogs.
+    frame.layers.push({
+      id: 'shell-global-keys', owner: '', rect: frame.rect, modal: false, contains: null,
+      keysFirst: options.globalKeysFirst, keysFirstOwner: '', keys: null, keysOwner: '',
+      onEscape: null, onEscapeOwner: '', onOutsidePress: null, onOutsidePressOwner: '',
+      initialFocus: '', finalFocus: '', restoreFocus: false,
+    });
+  }
 
   const anyDialogOpen = Boolean(options.dialogOpen || narrowInspectorModal);
   options.focus?.syncDialog(frame, anyDialogOpen);

@@ -110,10 +110,9 @@ export function createHomeViewController(): HomeViewController {
       // Below or at 14 body rows (40x12 = 8 rows, 60x18 = 14 rows), use a single compact button row so all 6 operational rows fit.
       if (rect.rows <= 14) {
         let y = inner.y;
-        const headerRows = rect.rows >= 12 ? 2 : 0;
-        if (headerRows > 0) {
-          drawNoirHero(frame, { x: inner.x, y, columns: inner.columns, rows: headerRows }, { bg: PALETTE.canvas, mono: ctx.mono });
-          y += headerRows + 1;
+        if (rect.rows >= 12) {
+          text(frame, inner.x, y, truncate('STRADDLE WIZARD', inner.columns), styles.heading, inner);
+          y += 2;
         }
         const buildLabel = card1W >= 24 ? '1 BUILD INTEGRATION' : '1 Build integration';
         const qsLabel = card2W >= 16 ? '2 QUICKSTART' : '2 Quickstart';

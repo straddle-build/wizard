@@ -309,6 +309,16 @@ export function createWorkbenchController(
         rightHint: dirtyDraft ? 'Esc Revert' : activeTab === 'Home' ? 'Esc Exit' : 'Esc Home',
         rightHintTone: dirtyDraft ? 'warning' : undefined,
         toast, dialogOpen: modal.kind !== 'none', focus,
+        globalKeysFirst: key => {
+          if (modal.kind !== 'none' || key.event !== 'press') return false;
+          if (key.ctrl && (key.base === 'p' || key.base === 'k')) {
+            interacted = true;
+            focus.captureBeforeDialog(frame.focused);
+            openModal({ kind: 'palette', query: '', highlightedId: paletteEntries[0]?.id ?? '' });
+            return true;
+          }
+          return false;
+        },
         inspector: diffActive ? undefined : {
           open: inspectorOpen, title: inspectorTitle,
           onClose: () => { inspectorOpen = false; focus.restore(currentFocusTarget()); frame.redraw(); },

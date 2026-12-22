@@ -130,7 +130,7 @@ function renderInspectModal(frame: Frame, bounds: Rect, state: Extract<ModalStat
             let isDir = false;
             try { isDir = Boolean(statSync(candidate, { throwIfNoEntry: false })?.isDirectory()); } catch { isDir = false; }
             if (!isDir) {
-              state.error = `${sanitizeOneLine(candidate)} is not an accessible directory.`;
+              state.error = `Not an accessible directory: ${sanitizeOneLine(candidate)}`;
               return;
             }
             state.path = candidate;
@@ -174,7 +174,7 @@ function renderInspectModal(frame: Frame, bounds: Rect, state: Extract<ModalStat
           if (value === 'change') { state.editingPath = true; state.pathInput = state.path; state.error = undefined; return; }
           let isDir = false;
           try { isDir = Boolean(statSync(state.path, { throwIfNoEntry: false })?.isDirectory()); } catch { isDir = false; }
-          if (!isDir) { state.error = `${sanitizeOneLine(state.path)} is not an accessible directory.`; return; }
+          if (!isDir) { state.error = `Not an accessible directory: ${sanitizeOneLine(state.path)}`; return; }
           const launch = state.pendingLaunch ? { ...state.pendingLaunch, dir: state.path } : undefined;
           rt.onInspectDirectory(state.path, state.pendingTab, launch);
         },
