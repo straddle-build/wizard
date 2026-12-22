@@ -1,0 +1,75 @@
+import type { Frame, Key, Rect } from 'tui';
+import type { AddCapability } from '../add.ts';
+import type { AgentReadiness } from '../agent-choice.ts';
+import type { AskClientName } from '../clients.ts';
+import type { inlineAnswer } from '../choice-ask.ts';
+import type { RepoFacts, StraddleUsage } from '../discovery.ts';
+import type { PlanDecisionLog } from '../plan-decisions.ts';
+import type { WizardEnvironment } from '../programs.ts';
+import type { Receipt } from '../receipt.ts';
+import type { ShellFocusController, ShellToast } from '../tui-shell.ts';
+
+export type AddCapabilitySlug = AddCapability;
+export type WorkspaceSubTab = 'draft' | 'files' | 'quickstart';
+export type InvestigateSubTab = 'playbooks' | 'live' | 'outcomes';
+export type ClientMcpMethod = 'CLI' | 'JSON' | 'session' | 'manual' | 'none';
+
+export interface WorkbenchLaunchRequest {
+  readonly id: string;
+  readonly title: string;
+  readonly args: readonly string[];
+  readonly projectScoped: boolean;
+  readonly dir?: string;
+  readonly skillName?: string;
+  readonly gateLines: readonly string[];
+  readonly productionAllowed: boolean;
+  readonly approveLabel?: string;
+}
+
+export interface WorkbenchRepoSnapshot {
+  readonly root: string;
+  readonly facts: RepoFacts;
+  readonly usage: StraddleUsage | null;
+  readonly receipt: Receipt | null;
+  readonly receiptKind: 'none' | 'found' | 'invalid';
+  readonly planLog: PlanDecisionLog;
+  readonly excludePatterns: readonly RegExp[];
+  readonly excludedPaths: ReadonlySet<string>;
+  readonly files: readonly string[];
+  readonly capabilities: ReadonlySet<AddCapabilitySlug>;
+}
+
+export interface WorkbenchHostOptions {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly environment?: WizardEnvironment;
+  readonly ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
+  readonly run: (args: string[], project?: string) => Promise<void>;
+  readonly openUrl?: (url: string) => boolean | void;
+  readonly inspectRepo?: (repo: string) => WorkbenchRepoSnapshot;
+  readonly detectAgents?: (env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<readonly AgentReadiness[]>;
+  readonly verifySandboxKey?: (key: string) => Promise<{ ok: true; access: string } | { ok: false; reason: string }>;
+  readonly saveSandboxKey?: (key: string) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  readonly checkSandboxKeyStatus?: () => Promise<'connected' | 'not-set' | 'unknown'>;
+}
+
+export interface FilesViewContext {
+  readonly snapshot: WorkbenchRepoSnapshot | null;
+  readonly mono: boolean;
+  readonly focus: ShellFocusController;
+  readonly onRequestInspect: () => void;
+  readonly onRequestAddCapability: (slug: AddCapabilitySlug) => void;
+  readonly onDiffModeChange: (active: boolean) => void;
+  readonly onToast: (toast: ShellToast) => void;
+}
+
+export interface FilesViewController {
+  resetForSnapshot(snapshot: WorkbenchRepoSnapshot | null): void;
+  isDiffMode(): boolean;
+  isNarrowCodeView(): boolean;
+  selectedPath(): string | undefined;
+  inspectorTitle(snapshot: WorkbenchRepoSnapshot | null): string;
+  render(frame: Frame, rect: Rect, ctx: FilesViewContext): void;
+  renderInspector(frame: Frame, rect: Rect, snapshot: WorkbenchRepoSnapshot | null, mono: boolean): void;
+  handleKey(key: Key, frame: Frame, ctx: FilesViewContext): boolean;
+}
