@@ -1592,13 +1592,16 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
       .filter(isProviderName)
       .filter((slug) => !existsSync(join(cached.bundle.path, 'skills', 'straddle-migrate', providerReference(slug))));
     if (missingCachedGuides.length === 0) return cached.bundle;
+    const missing = missingCachedGuides.map((slug) => providerReference(slug)).join(', ');
     if (isOffline(opts.env)) {
-      const missing = missingCachedGuides.map((slug) => providerReference(slug)).join(', ');
-      const reason = `Wizard is offline (STRADDLE_WIZARD_OFFLINE is set), and the cached plugin release v${cached.bundle.pluginVersion} does not include ${missing}. Run online to download the newest Straddle skills release.`;
-      opts.io.say(`I can't use the Straddle skills: ${reason}`);
-      return receipt ? finish(receipt, 'blocked', `skill bundle: ${reason}`) : 1;
+      opts.io.say(`The cached plugin release v${cached.bundle.pluginVersion} does not include ${missing}; continuing offline without it.`);
+      return cached.bundle;
     }
-  } else if (isOffline(opts.env)) {
+    const refreshed = await prepareBundle(opts.io, { override: undefined, env: opts.env, signal }, Boolean(opts.yes));
+    if (signal?.aborted) return 130;
+    return refreshed?.ok ? refreshed.bundle : cached.bundle;
+  }
+  if (isOffline(opts.env)) {
     const reason = `Wizard is offline (STRADDLE_WIZARD_OFFLINE is set). ${cached.reason}`;
     opts.io.say(`I can't use the Straddle skills: ${reason}`);
     return receipt ? finish(receipt, 'blocked', `skill bundle: ${reason}`) : 1;
