@@ -410,6 +410,12 @@ test('Terminal F7 Inspector opens as narrow modal at 80x24, transitions to inlin
   assert.match(rig.screen(), /CHANGED/);
   assert.match(rig.screen(), /FOLLOW-UP/);
 
+  for (const ch of ['2', 'P', '?', 's', '/']) rig.app.type(ch);
+  rig.app.press('enter');
+  assert.deepEqual(rig.actions, [], 'background shortcuts must not leak while narrow F7 modal is open');
+  assert.match(rig.screen(), /FOLLOW-UP/, 'narrow F7 modal must remain open after blocked background keys');
+  assert.doesNotMatch(rig.screen(), /Filter:/, 'slash must not activate background filter behind narrow F7 modal');
+
   rig.app.press('escape');
   assert.deepEqual(rig.actions, [], 'Esc while narrow modal is open must close modal without emitting back/revert');
   assert.doesNotMatch(rig.screen(), /FOLLOW-UP/);
@@ -538,7 +544,17 @@ test('Esc Revert end-to-end on Workspace.configure + Terminal restores baseline 
   app!.press('escape');
   const leaveMenu = await nextPage('menu');
   assert.equal(leaveMenu.title, 'Leave this draft?');
-  app!.press('down');
+  app!.press('enter');
+  const keptEdit = await nextPage('edit');
+  assert.equal(keptEdit.field, 1);
+  assert.equal(keptEdit.draftView?.dirty, false);
+
+  app!.press('enter');
+  const firstReview = await nextPage('review');
+  assert.equal(firstReview.draftView?.dirty, false, 'first-time integrationType selection on a fresh repo must keep dirty false');
+  assert.doesNotMatch(app!.screen().join('\n'), /Esc Revert/);
+
+  app!.press('end');
   app!.press('enter');
   assert.equal(await done, null);
 });

@@ -9,7 +9,7 @@ import type { Input as InputStream, Output } from './terminal.ts';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { INSPECTOR_INLINE_MIN_COLUMNS, SECRET_MASK } from './tui-models.ts';
 import { createShellFocus } from './tui-shell.ts';
-import { createStraddleStyles, createStraddleTheme, isMonoColor, PALETTE } from './tui-theme.ts';
+import { createStraddleStyles, createStraddleTheme, isMonoColor, isMonoFrame, PALETTE } from './tui-theme.ts';
 import { drawNoirHero, landscape } from './workspace-art.ts';
 import {
   clean, formatBody, matchingItems, searchable,
@@ -305,10 +305,16 @@ export class Terminal implements Screen {
     if (tooSmall(frame.rect) && key.name !== 'escape') return true;
     if (key.event === 'press' && key.name === 'f7' && page.draftView &&
       page.kind !== 'busy' && page.kind !== 'secret' && page.index !== page.keyIndex) {
-      if (!this.inspectorOpen) this.focusCtrl.captureBeforeDialog(frame.focused);
-      else this.focusCtrl.restore(`options${this.serial}`);
-      this.inspectorOpen = !this.inspectorOpen;
-      frame.redraw();
+      if (this.inspectorOpen) this.closeInspector(frame);
+      else {
+        this.focusCtrl.captureBeforeDialog(frame.focused);
+        this.inspectorOpen = true;
+        frame.redraw();
+      }
+      return true;
+    }
+    if (this.inspectorOpen && page.draftView && frame.rect.columns < INSPECTOR_INLINE_MIN_COLUMNS) {
+      if (key.event === 'press' && key.name === 'escape') this.closeInspector(frame);
       return true;
     }
     if (page.home) {
@@ -414,6 +420,12 @@ export class Terminal implements Screen {
     else if (key.text.toLowerCase() === 's') this.send({ kind: 'sandbox' });
     else return false;
     return true;
+  }
+
+  private closeInspector(frame: Frame) {
+    this.inspectorOpen = false;
+    this.focusCtrl.restore(`options${this.serial}`);
+    frame.redraw();
   }
 
   private focus(frame: Frame, navigation: boolean, scrolling = false) {
@@ -814,7 +826,7 @@ export class Terminal implements Screen {
       else this.heldReturn = undefined;
     }
     const p = this.page;
-    const mono = isMonoColor();
+    const mono = isMonoFrame(frame) || isMonoColor();
     const { columns, rows } = frame.rect;
     const compact = rows < 18 || columns < 60;
     const wide = columns >= 80 && rows >= 20 && (p.section ? !mono : !!(p.summary || p.stack));
@@ -878,11 +890,7 @@ export class Terminal implements Screen {
     line(frame, area, area.rows - 1, this.shortcuts(area.columns), S.muted);
     this.focusCtrl.syncDialog(frame, modalInspector);
     if (modalInspector && p.draftView) {
-      drawDraftInspectorModal(frame, body!.rows >= 6 ? body! : frame.rect, `inspector-dialog${this.serial}`, p.draftView, () => {
-        this.inspectorOpen = false;
-        this.focusCtrl.restore(`options${this.serial}`);
-        frame.redraw();
-      }, { mono });
+      drawDraftInspectorModal(frame, body!.rows >= 6 ? body! : frame.rect, `inspector-dialog${this.serial}`, p.draftView, () => this.closeInspector(frame), { mono });
     }
   }
 }

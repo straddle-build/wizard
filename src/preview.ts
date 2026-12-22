@@ -732,9 +732,9 @@ export class Workspace extends Prompter {
       const field = draft.active;
       const currentDelivery = resolveDraftDelivery();
       const impact = computeDraftImpact(access, currentDelivery);
-      const isDraftDirty = deliveryEdited
-        || integrationTypeEdited
-        || fields.some((key) => draft.answers[key] !== baseline.answers[key]);
+      const initialDeveloperDelivery = savedChoice?.source === 'developer' ? savedChoice.value : undefined;
+      const isDraftDirty = fields.some((key) => draft.answers[key] !== baseline.answers[key])
+        || (deliveryEdited && developerDelivery?.value !== initialDeveloperDelivery);
       const draftView: DraftViewState = {
         model: draft.answers.integrationType ?? 'not decided',
         products: draft.answers.products ?? 'not decided',
