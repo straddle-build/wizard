@@ -177,7 +177,7 @@ export function onboardingOverview(opts: {
         : [];
   if (activeBankLinks.length > 1) {
     const labels = activeBankLinks.map((b) => (b.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link')).join(' and ');
-    found.push(`Bank connection: ${labels} found (Plan will ask which connection to keep or whether to switch to Straddle Bridge)`);
+    found.push(`Bank connection: ${labels} found (Plan will settle the bank connection)`);
   } else if (activeBankLinks.length === 1) {
     const label = activeBankLinks[0]!.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link';
     found.push(`Bank connection: ${label} found (Plan will ask whether to keep it or switch to Straddle Bridge)`);

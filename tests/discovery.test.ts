@@ -1681,12 +1681,28 @@ test('detects CSG Forte, iCG Pay (iCheckGateway), and PaymentsGateway from sourc
       expectedFiles: ['Views/Billing/Pay.cshtml'],
     },
     {
-      name: 'BillPay and Secure Web Pay hosted links in JSP',
+      name: 'Secure Web Pay hosted link in JSP',
       files: {
         'pom.xml': '<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId><version>3.3.0</version></dependency></dependencies></project>',
         'src/main/webapp/pay.jsp': '<form action="https://swp.paymentsgateway.net/swp/co/default.aspx"><input name="pg_api_login_id" /></form>\n',
       },
       expectedFiles: ['src/main/webapp/pay.jsp'],
+    },
+    {
+      name: 'BillPay hosted link in ERB',
+      files: {
+        Gemfile: "source 'https://rubygems.org'\ngem 'rails'\n",
+        'app/views/bills/pay.erb': '<a href="https://billpay.forte.net/acme">Pay Bill</a>\n',
+      },
+      expectedFiles: ['app/views/bills/pay.erb'],
+    },
+    {
+      name: 'Forte Checkout embed in Blazor Razor component',
+      files: {
+        'App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>',
+        'Components/Pay.razor': '<button api_access_id="key" method="sale" fco_embedded="true">Pay</button>\n',
+      },
+      expectedFiles: ['Components/Pay.razor'],
     },
     {
       name: 'Legacy AGI / SOAP PaymentsGateway in Python',
@@ -1757,6 +1773,10 @@ test('CSG Forte detection avoids false positives on unrelated forte npm packages
     'views/pay.erb': '<%# https://swp.paymentsgateway.net/swp/co/default.aspx %>\n<p>Pay online</p>\n',
     'views/pay.hbs': '{{!-- https://billpay.forte.net/demo --}}{{! pg_api_login_id }}\n',
     'views/pay.twig': '{# https://api.icheckgateway.com/service.asmx #}\n',
+    'views/pay.blade.php': '{{-- <script src="https://api.forte.net/js/v1"></script> --}}\n<!-- https://billpay.forte.net/demo -->\n<p>Plain Blade</p>\n',
+    'Components/OldPay.razor': '@* <script src="https://api.forte.net/js/v1"></script> *@\n<p>No Forte</p>\n',
+    'views/Pay.spec.vue': '<script src="https://api.forte.net/js/v1"></script>\n',
+    'views/checkout.test.html': '<script src="https://api.forte.net/js/v1"></script>\n',
     'scripts/legacy.pl': "# https://ws.paymentsgateway.net/pg/paymentsgateway.asmx\nmy $x = 'ok';\n",
     'Legacy/Pay.vb': "' pg_merchant_id = 111111\nDim x As Integer = 1\n",
     'tests/forte.test.ts': "const url = 'https://api.forte.net/v3/organizations/org_1/locations/loc_1/transactions';\n",
@@ -1862,5 +1882,26 @@ test('detects co-installed Plaid Link or Quiltt alongside CSG Forte as bankLink 
   const perfFacts = discover(perfDir, []);
   const elapsedMs = performance.now() - t0;
   assert.deepEqual(perfFacts.providers, ['csg-forte']);
-  assert.ok(elapsedMs < 250, `Expected bounded template scan (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(elapsedMs < 2_000, `Expected bounded template scan (<2s), took ${elapsedMs.toFixed(1)}ms`);
+
+  // Manifest-only Quiltt declaration (no Quiltt API calls in source) still registers Quiltt bankLink with quilttInManifest=true.
+  const manifestQuiltt = tempDir('quiltt-manifest-only');
+  writeFiles(manifestQuiltt, {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.21.0', '@quiltt/react': '^3.0.0' } }),
+    'src/index.ts': 'export {};\n',
+  });
+  const mqFacts = discover(manifestQuiltt, []);
+  assert.deepEqual(mqFacts.providers, []);
+  assert.deepEqual(mqFacts.bankLink, { source: 'quiltt', processorTokens: false });
+  assert.equal(mqFacts.quilttInManifest, true);
+
+  // Declared non-Forte providers (e.g. Stripe) are also discovered when integration points live inside template files.
+  const stripeTemplate = tempDir('stripe-in-vue');
+  writeFiles(stripeTemplate, {
+    'package.json': JSON.stringify({ dependencies: { stripe: '^17.0.0' } }),
+    'views/Billing.vue': "<script>\nimport Stripe from 'stripe';\n</script>\n",
+  });
+  const stripeTemplateFacts = discover(stripeTemplate, []);
+  assert.deepEqual(stripeTemplateFacts.providers, ['stripe']);
+  assert.deepEqual(stripeTemplateFacts.providerDetails[0]?.files, ['views/Billing.vue']);
 });

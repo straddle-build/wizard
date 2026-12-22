@@ -293,10 +293,6 @@ function persistableStraddleSdk(sdk: StraddleSdk | null): StraddleSdk | null {
   return sdk && isProviderPackage(sdk.package) && isProviderPath(sdk.manifest) ? sdk : null;
 }
 
-function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
-  return bankLink?.source === 'plaid' && !providers.includes('plaid') ? [...providers, bankLink.source].sort() : providers;
-}
-
 function bankConnectionLabel(link: { source: 'plaid' | 'quiltt' }): string {
   return link.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link';
 }
@@ -1591,8 +1587,18 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     return receipt ? finish(receipt, 'blocked', `skill bundle: ${local.reason}`) : 1;
   }
   const cached = loadCachedRelease(opts.env);
-  if (cached.ok) return cached.bundle;
-  if (isOffline(opts.env)) {
+  if (cached.ok) {
+    const missingCachedGuides = (receipt?.context.providers ?? [])
+      .filter(isProviderName)
+      .filter((slug) => !existsSync(join(cached.bundle.path, 'skills', 'straddle-migrate', providerReference(slug))));
+    if (missingCachedGuides.length === 0) return cached.bundle;
+    if (isOffline(opts.env)) {
+      const missing = missingCachedGuides.map((slug) => providerReference(slug)).join(', ');
+      const reason = `Wizard is offline (STRADDLE_WIZARD_OFFLINE is set), and the cached plugin release v${cached.bundle.pluginVersion} does not include ${missing}. Run online to download the newest Straddle skills release.`;
+      opts.io.say(`I can't use the Straddle skills: ${reason}`);
+      return receipt ? finish(receipt, 'blocked', `skill bundle: ${reason}`) : 1;
+    }
+  } else if (isOffline(opts.env)) {
     const reason = `Wizard is offline (STRADDLE_WIZARD_OFFLINE is set). ${cached.reason}`;
     opts.io.say(`I can't use the Straddle skills: ${reason}`);
     return receipt ? finish(receipt, 'blocked', `skill bundle: ${reason}`) : 1;
@@ -2211,7 +2217,7 @@ function contextForAgent(receipt: Receipt, env: NodeJS.ProcessEnv): string {
   const bank = !detectedLinks.length || plan.bankConnection
     ? ''
     : detectedLinks.length > 1
-      ? ` Bank connections already in the repo: ${detectedLinks.map(describeLink).join(' and ')} (detected; a Plan decision, not part of a migration — ask which connection to keep or whether to move to Straddle Bridge).`
+      ? ` Bank connections already in the repo: ${detectedLinks.map(describeLink).join(' and ')} (detected; a Plan decision, not part of a migration).`
       : ` Bank connection already in the repo: ${describeLink(detectedLinks[0]!)} (detected; a Plan decision, not part of a migration).`;
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
   const migrate = migrationContext(receipt);
@@ -5932,6 +5938,7 @@ async function applyGuidedUpgrade(
     providers: [],
     providerDetails: [],
     bankLink: facts.bankLink,
+    ...(facts.bankLinks?.length ? { bankLinks: facts.bankLinks } : {}),
     straddleSdk: persistableStraddleSdk(facts.straddleSdk),
     straddleUsage: facts.straddleUsage,
     existingGoal: 'upgrade-sdk',

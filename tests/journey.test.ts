@@ -3296,7 +3296,7 @@ esac
       { source: 'plaid', processorTokens: false },
     ]);
     const prompt = launches(claude)[0]!.at(-1)!;
-    assert.ok(prompt.includes('Bank connections already in the repo: Quiltt Connector with processor tokens and Plaid Link'), prompt);
+    assert.ok(prompt.includes('Bank connections already in the repo: Quiltt Connector with processor tokens and Plaid Link (detected; a Plan decision, not part of a migration).'), prompt);
 
     // Legacy integration-program receipt without saved providers preserves manifest-declared Plaid even when Quiltt wins primary bankLink.
     const integrationRepo = nextRepo();
@@ -3331,6 +3331,16 @@ esac
     writeFileSync(join(httpPlaidRepo, '.straddle-wizard', 'receipt.json'), JSON.stringify(httpReceipt, null, 2));
     const statusHttpOnly = await runWizard(['status'], { cwd: httpPlaidRepo, claude: claudeHttp, env: CONFIGURED });
     assert.doesNotMatch(statusHttpOnly.stdout, /\bMigrate\b/, statusHttpOnly.stdout);
+
+    // Duplicate bankLinks sources in a saved receipt are rejected cleanly as invalid bank links.
+    const dupReceipt = readReceipt(repo);
+    dupReceipt.context.bankLinks = [
+      { source: 'plaid', processorTokens: false },
+      { source: 'plaid', processorTokens: true },
+    ];
+    writeFileSync(join(repo, '.straddle-wizard', 'receipt.json'), JSON.stringify(dupReceipt, null, 2));
+    const dupStatus = await runWizard(['status'], { cwd: repo, claude, env: CONFIGURED });
+    assert.match(dupStatus.stdout + dupStatus.stderr, /invalid bank links/);
   });
 
   test('Welcome names every searched provider even when Plaid Link is not a migration', async () => {

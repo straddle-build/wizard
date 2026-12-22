@@ -530,9 +530,9 @@ const PLAID_EXCHANGE = plaidPattern(String.raw`item_?public_?token_?exchange`, S
 const PLAID_PROCESSOR = plaidPattern(String.raw`processor_?token_?create`, String.raw`processor\/token\/create`);
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb|cs|java|kt|php|rs)$/;
 // Hosted payment embeds (Forte.js, Forte Checkout v2, BillPay, Secure Web Pay) often live in server or HTML templates.
-const TEMPLATE_SOURCE = /\.(?:html?|aspx?|cshtml|vbhtml|jsp|erb|vue|svelte|twig|hbs|njk|ejs|vb|pl)$/i;
-// Tests, mocks, fixtures and installed packages name Plaid calls without the app making them.
-const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages|[^/]+\.Tests)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$|Tests?\.(?:cs|java|kt|php)$/;
+const TEMPLATE_SOURCE = /\.(?:html?|aspx?|cshtml|vbhtml|razor|jsp|jspx|erb|vue|svelte|twig|hbs|handlebars|njk|ejs|vb|pl|pm)$/i;
+// Tests, mocks, fixtures and installed packages name provider calls without the app making them.
+const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages|[^/]+\.Tests)\/|\.(?:test|spec)\.(?:[cm]?[jt]sx?|html?|aspx?|cshtml|vbhtml|razor|jsp|jspx|erb|vue|svelte|twig|hbs|handlebars|njk|ejs|vb|pl|pm)$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$|Tests?\.(?:cs|java|kt|php)$/;
 // Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
 // and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
 // Each comment span becomes a space, so the text around it can't join into a call.
@@ -593,6 +593,9 @@ function stripTemplateComments(code: string, rel: string): string {
     stripped = stripped
       .replace(/\{\{!--[\s\S]*?(?:--\}\}|$(?![\s\S]))/g, ' ')
       .replace(/\{\{![\s\S]*?(?:\}\}|$(?![\s\S]))/g, ' ');
+  }
+  if (lower.endsWith('.blade.php')) {
+    stripped = stripped.replace(/\{\{--[\s\S]*?(?:--\}\}|$(?![\s\S]))/g, ' ');
   }
   return stripInlineScriptStyleComments(stripped);
 }
@@ -894,8 +897,9 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
   }
   for (const rel of scan.files) {
     if (NOT_APP_CODE.test(rel)) continue;
-    const isSource = SOURCE.test(rel);
-    const isTemplate = !isSource && TEMPLATE_SOURCE.test(rel);
+    const isBlade = rel.toLowerCase().endsWith('.blade.php');
+    const isTemplate = isBlade || (!SOURCE.test(rel) && TEMPLATE_SOURCE.test(rel));
+    const isSource = !isTemplate && SOURCE.test(rel);
     if (!isSource && !isTemplate) continue;
     const file = openRegular(join(root, rel));
     if (!file) { if (hasPlaid) plaid.complete = false; continue; }
@@ -904,7 +908,8 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
       const code = readFileSync(file.fd, 'utf8');
       if (isTemplate) {
         const liveTemplate = stripTemplateComments(code, rel);
-        for (const name of SOURCE_DETECT_PROVIDERS) {
+        for (const name of inspectedProviders) {
+          if (name === 'plaid') continue;
           if (PROVIDER_BY_NAME[name].sourcePattern.test(liveTemplate) && isProviderPath(rel)) files.get(name)!.add(rel);
         }
         if (QUILTT_SOURCE.test(liveTemplate)) {
