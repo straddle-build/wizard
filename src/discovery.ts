@@ -187,7 +187,7 @@ export function isStraddleSdkVersion(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 64 && /^[A-Za-z0-9.*+~^<>=!|,()[\] _-]*$/.test(value);
 }
 
-export const PROVIDER_NAMES = ['stripe', 'plaid', 'moov', 'dwolla', 'modern-treasury'] as const;
+export const PROVIDER_NAMES = ['stripe', 'plaid', 'moov', 'dwolla', 'modern-treasury', 'csg-forte'] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
 
 export const MAX_PROVIDER_MANIFESTS = 20;
@@ -275,10 +275,16 @@ export interface RepoFacts {
   // Providers to migrate from. A declared Plaid leaves only when the whole scan shows Link calls and no Transfer or
   // Identity Verification call.
   providers: ProviderName[];
+  // Manifest-declared providers before Link-only Plaid filtering or source-only gateway detection.
+  manifestProviders?: ProviderName[];
+  // True when a manifest declares a Quiltt package (distinguishes manifest provenance from source/template detection).
+  quilttInManifest?: boolean;
   // Evidence for each provider in `providers`: manifests, SDK packages, and bounded source integration points.
   providerDetails: ProviderDetection[];
-  // A bank connection the code already uses (Plaid Link): a Plan decision, not a migration. Null when none was found.
+  // Primary bank connection the code already uses (Plaid Link or Quiltt): a Plan decision, not a migration.
   bankLink: BankLink | null;
+  // All detected bank connections (e.g., when both Plaid Link and Quiltt coexist in the same repository).
+  bankLinks?: BankLink[];
   // Detected candidate app directories under apps/*, services/*, or packages/* in a monorepo.
   workspaceApps: WorkspaceApp[];
   files: number;
@@ -336,6 +342,8 @@ interface ProviderSpec {
   label: string;
   packagePattern: RegExp;
   sourcePattern: RegExp;
+  // Providers without standard backend SDK packages are also detected directly from live app source and templates.
+  sourceDetect?: boolean;
 }
 
 const PROVIDER_SPECS: readonly ProviderSpec[] = [
@@ -444,7 +452,35 @@ const PROVIDER_SPECS: readonly ProviderSpec[] = [
       String.raw`\b(?:originating_account_id|receiving_account_id|plaid_processor_token|MODERN_TREASURY_API_KEY|MODERN_TREASURY_ORGANIZATION_ID|MODERN_TREASURY_WEBHOOK_KEY)\b`,
     ].join('|'), 'i'),
   },
+  {
+    name: 'csg-forte',
+    label: 'CSG Forte',
+    sourceDetect: true,
+    packagePattern: /^(?:@fortepayments\/.*|forte-payments(?:[-_].*)?|forte\.payments(?:\..*)?)$/i,
+    sourcePattern: new RegExp([
+      String.raw`from\s+['"]@fortepayments\/[^'"]+['"]`,
+      String.raw`require\s*\(\s*['"]@fortepayments\/[^'"]+['"]\s*\)`,
+      String.raw`\b(?:api|sandbox|checkout|billpay|console|login|restdocs)\.forte\.net\b`,
+      String.raw`\b(?:api|rest|portal|portals|ot|partnerzone|ach|process)\.icheckgateway\.com\b`,
+      String.raw`\b(?:swp|ws|sandbox|ftp|vt)\.paymentsgateway\.net\b`,
+      String.raw`\bX-Forte-(?:Auth-Organization-Id|Signature|Utc-Time?)\b`,
+      String.raw`\bforte-api-login-id\b`,
+      String.raw`\bforte-data\s*=`,
+      String.raw`\bforte\.createToken\s*\(`,
+      String.raw`\bfco[-_]embedded\b`,
+      String.raw`\bpg_(?:api_login_id|merchant_id|transaction_type|ts_hash|onetime_token|response_type|response_code)\b`,
+      String.raw`\becom_payment_check_(?:account(?:_trn|_type)?|trn)\b`,
+      String.raw`\bICheckGateway\b`,
+      String.raw`['"]?APIMethod['"]?\s*[:=]\s*['"]ProcessCheck['"]`,
+      String.raw`\bFORTE_(?:API_ACCESS_ID|API_SECURE_KEY|API_LOGIN_ID|ORGANIZATION_ID|ORG_ID|LOCATION_ID|WEBHOOK_KEY|SECURE_TRANSACTION_KEY)\b`,
+      String.raw`\b(?:ICG|ICHECKGATEWAY)_(?:API_TOKEN|GATEWAY_KEY|MERCHANT_ID)\b`,
+    ].join('|'), 'i'),
+  },
 ];
+
+const SOURCE_DETECT_PROVIDERS: readonly ProviderName[] = PROVIDER_SPECS
+  .filter((spec) => spec.sourceDetect)
+  .map((spec) => spec.name);
 
 const PROVIDER_BY_NAME: Record<ProviderName, ProviderSpec> = Object.fromEntries(
   PROVIDER_SPECS.map((spec) => [spec.name, spec]),
@@ -462,8 +498,19 @@ export function providerReference(provider: ProviderName): string {
   return `references/providers/${provider}.md`;
 }
 
-// `processorTokens`: the code calls processorTokenCreate, so it hands Plaid processor tokens to a partner.
-export interface BankLink { source: 'plaid'; processorTokens: boolean }
+// `processorTokens`: the code requests processor tokens (Plaid `/processor/token/create` or Quiltt `/processor_tokens`).
+export interface BankLink { source: 'plaid' | 'quiltt'; processorTokens: boolean }
+
+const QUILTT_PACKAGE = /^(?:@quiltt\/.*|quiltt)$/i;
+const QUILTT_SOURCE = new RegExp([
+  String.raw`from\s+['"]@quiltt\/[^'"]+['"]`,
+  String.raw`require\s*\(\s*['"]@quiltt\/[^'"]+['"]\s*\)`,
+  String.raw`\bapi\.quiltt\.io\b`,
+  String.raw`\bQUILTT_(?:API_KEY|CONNECTOR_ID)\b`,
+].join('|'), 'i');
+const QUILTT_PROCESSOR = /\/processor_tokens\b|\bprocessorTokens\b/i;
+const DIRECT_PLAID_LINK = /\b(?:sandbox|development|production)\.plaid\.com\/(?:link\/token\/create|item\/public_token\/exchange)\b/i;
+const DIRECT_PLAID_PROCESSOR = /\b(?:sandbox|development|production)\.plaid\.com\/processor\/token\/create\b/i;
 
 // Plaid is a competitor for payments (Transfer, Transfer UI, recurring and legacy Bank Transfers) and KYC (Identity
 // Verification, also started from a Link token whose products include identity_verification), and a bank connection
@@ -482,12 +529,146 @@ const PLAID_IDV_PRODUCT = /['"]identity_verification['"]|Products\.IdentityVerif
 const PLAID_EXCHANGE = plaidPattern(String.raw`item_?public_?token_?exchange`, String.raw`item\/public_token\/exchange`);
 const PLAID_PROCESSOR = plaidPattern(String.raw`processor_?token_?create`, String.raw`processor\/token\/create`);
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rb|cs|java|kt|php|rs)$/;
+// Hosted payment embeds (Forte.js, Forte Checkout v2, BillPay, Secure Web Pay) often live in server or HTML templates.
+const TEMPLATE_SOURCE = /\.(?:html?|aspx?|cshtml|vbhtml|jsp|erb|vue|svelte|twig|hbs|njk|ejs|vb|pl)$/i;
 // Tests, mocks, fixtures and installed packages name Plaid calls without the app making them.
 const NOT_APP_CODE = /(?:^|\/)(?:tests?|__tests__|__mocks__|mocks?|fixtures?|specs?|site-packages|[^/]+\.Tests)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.(?:py|go)$|Tests?\.(?:cs|java|kt|php)$/;
 // Comment spans, for the Link matchers only: Python docstrings, Ruby =begin blocks and `#` comments in .py/.rb files,
 // and string-aware `/* */` and `//` comment stripping elsewhere so URLs (`https://...`) and `"/*"` literals stay intact.
 // Each comment span becomes a space, so the text around it can't join into a call.
 const HASH_BLOCKS = /"""[\s\S]*?(?:"""|$(?![\s\S]))|'''[\s\S]*?(?:'''|$(?![\s\S]))|^=begin[\s\S]*?(?:^=end|$(?![\s\S]))/my;
+
+function stripLineCommentQuotes(code: string, marker: '#' | "'"): string {
+  let out = '';
+  let copied = 0;
+  let i = 0;
+  while (i < code.length) {
+    const c = code[i]!;
+    if (c === '"' || (marker === '#' && c === "'")) {
+      i++;
+      while (i < code.length && code[i] !== c && code[i] !== '\n') {
+        if (marker === '#' && code[i] === '\\') i++;
+        i++;
+      }
+      if (i < code.length && code[i] === c) i++;
+      continue;
+    }
+    if (c === marker) {
+      out += code.slice(copied, i) + ' ';
+      const end = code.indexOf('\n', i + 1);
+      i = end < 0 ? code.length : end;
+      copied = i;
+      continue;
+    }
+    i++;
+  }
+  return copied === 0 ? code : out + code.slice(copied);
+}
+
+function stripTemplateComments(code: string, rel: string): string {
+  const lower = rel.toLowerCase();
+  if (lower.endsWith('.pl') || lower.endsWith('.pm')) {
+    // Match Perl POD blocks across lines through `=cut` or true EOF (`$(?![\s\S])` avoids stopping at the first newline under `/m`).
+    const noPod = code.replace(/^=(?:pod|head[1-4]|over|item|back|begin|for|encoding)\b[\s\S]*?(?:^=cut\b[^\n]*|$(?![\s\S]))/gm, ' ');
+    return stripLineCommentQuotes(noPod, '#');
+  }
+  if (lower.endsWith('.vb')) {
+    return stripLineCommentQuotes(code, "'");
+  }
+  // Scope template comment syntax to each template language so Svelte `{#if}` / `{#each}` blocks are never stripped.
+  let stripped = code.replace(/<!--[\s\S]*?(?:-->|$(?![\s\S]))/g, ' ');
+  if (lower.endsWith('.cshtml') || lower.endsWith('.vbhtml') || lower.endsWith('.razor')) {
+    stripped = stripped.replace(/@\*[\s\S]*?(?:\*@|$(?![\s\S]))/g, ' ');
+  }
+  if (lower.endsWith('.jsp') || lower.endsWith('.jspx') || lower.endsWith('.asp') || lower.endsWith('.aspx') || lower.endsWith('.vbhtml')) {
+    stripped = stripped.replace(/<%--[\s\S]*?(?:--%>|$(?![\s\S]))/g, ' ');
+  }
+  if (lower.endsWith('.erb') || lower.endsWith('.ejs')) {
+    stripped = stripped.replace(/<%#[\s\S]*?(?:%>|$(?![\s\S]))/g, ' ');
+  }
+  if (lower.endsWith('.twig') || lower.endsWith('.njk')) {
+    stripped = stripped.replace(/\{#[\s\S]*?(?:#\}|$(?![\s\S]))/g, ' ');
+  }
+  if (lower.endsWith('.hbs') || lower.endsWith('.handlebars')) {
+    stripped = stripped
+      .replace(/\{\{!--[\s\S]*?(?:--\}\}|$(?![\s\S]))/g, ' ')
+      .replace(/\{\{![\s\S]*?(?:\}\}|$(?![\s\S]))/g, ' ');
+  }
+  return stripInlineScriptStyleComments(stripped);
+}
+
+function stripInlineScriptStyleComments(code: string): string {
+  const lower = code.toLowerCase();
+  let out = '';
+  let pos = 0;
+  let nextScript = lower.indexOf('<script', 0);
+  let nextStyle = lower.indexOf('<style', 0);
+  while (pos < code.length) {
+    if (nextScript >= 0 && nextScript < pos) nextScript = lower.indexOf('<script', pos);
+    if (nextStyle >= 0 && nextStyle < pos) nextStyle = lower.indexOf('<style', pos);
+    let start = -1;
+    let tag: 'script' | 'style' = 'script';
+    if (nextScript >= 0 && (nextStyle < 0 || nextScript < nextStyle)) {
+      start = nextScript;
+      tag = 'script';
+    } else if (nextStyle >= 0) {
+      start = nextStyle;
+      tag = 'style';
+    }
+    if (start < 0) break;
+    const afterName = start + 1 + tag.length;
+    const boundary = code[afterName];
+    if (boundary !== undefined && boundary !== '>' && !/\s|\//.test(boundary)) {
+      out += code.slice(pos, afterName);
+      pos = afterName;
+      continue;
+    }
+    const openEnd = code.indexOf('>', afterName);
+    if (openEnd < 0) break;
+    out += code.slice(pos, openEnd + 1);
+    const closeTag = `</${tag}>`;
+    const closeIdx = lower.indexOf(closeTag, openEnd + 1);
+    const innerEnd = closeIdx < 0 ? code.length : closeIdx;
+    out += stripComments(code.slice(openEnd + 1, innerEnd), 'inline.js');
+    if (closeIdx < 0) {
+      pos = code.length;
+      break;
+    }
+    out += code.slice(closeIdx, closeIdx + closeTag.length);
+    pos = closeIdx + closeTag.length;
+  }
+  return pos === 0 ? code : out + code.slice(pos);
+}
+
+function classifyPlaidCode(
+  live: string,
+  raw: string,
+  hasPlaid: boolean,
+  rel: string,
+  plaid: { link: boolean; processorTokens: boolean; migrate: boolean },
+  files: Map<ProviderName, Set<string>>,
+): void {
+  if (hasPlaid) {
+    const hasLinkToken = PLAID_LINK_TOKEN.test(live) || DIRECT_PLAID_LINK.test(live);
+    const idvLink = hasLinkToken && PLAID_IDV_PRODUCT.test(live);
+    const processor = PLAID_PROCESSOR.test(live) || DIRECT_PLAID_PROCESSOR.test(live);
+    const liveLink = (!idvLink && hasLinkToken) || processor || PLAID_EXCHANGE.test(live);
+    plaid.migrate ||= idvLink || PLAID_MIGRATE.test(raw);
+    plaid.link ||= liveLink;
+    plaid.processorTokens ||= processor;
+    if ((idvLink || liveLink || PLAID_MIGRATE.test(live) || PROVIDER_BY_NAME.plaid.sourcePattern.test(live)) && isProviderPath(rel)) {
+      files.get('plaid')!.add(rel);
+    }
+    return;
+  }
+  const directLink = DIRECT_PLAID_LINK.test(live);
+  const directProc = DIRECT_PLAID_PROCESSOR.test(live);
+  const directIdv = directLink && PLAID_IDV_PRODUCT.test(live);
+  if ((!directIdv && directLink) || directProc) {
+    plaid.link = true;
+    if (directProc) plaid.processorTokens = true;
+  }
+}
 
 function stripComments(code: string, rel: string): string {
   const hash = /\.(?:py|rb)$/.test(rel);
@@ -687,6 +868,7 @@ const STRADDLE_STATUS_GET = new RegExp([
 ].join('|'), 'i');
 
 interface PlaidUsage { migrate: boolean; link: boolean; processorTokens: boolean; complete: boolean }
+interface QuilttUsage { detected: boolean; processorTokens: boolean }
 interface StraddleSourceScan {
   matched: boolean;
   capabilities: Set<StraddleCapability>;
@@ -694,39 +876,51 @@ interface StraddleSourceScan {
   directApi: boolean;
   files: Set<string>;
 }
-interface AppSourceScan { plaid: PlaidUsage; files: Map<ProviderName, Set<string>>; straddle: StraddleSourceScan }
+interface AppSourceScan { plaid: PlaidUsage; quiltt: QuilttUsage; files: Map<ProviderName, Set<string>>; straddle: StraddleSourceScan }
 
-// Inspects regular non-test app source files once for Straddle usage and all declared providers under the same boundary
-// as hashing: walked files only, no symlinks, bounded by MAX_HASH_BYTES. Plaid Transfer and Identity Verification
-// classification counts comments conservatively, while Link, provider files, and Straddle usage inspect live code.
+// Inspects regular non-test app source files once for Straddle usage, declared providers, and source-detected providers
+// under the same boundary as hashing: walked files only, no symlinks, bounded by MAX_HASH_BYTES. Plaid Transfer and
+// Identity Verification classification counts comments conservatively, while Link, Quiltt, provider files, and Straddle
+// usage inspect live code.
 function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderName>, hasStraddleSdk: boolean): AppSourceScan {
   const hasPlaid = declared.has('plaid');
   const plaid: PlaidUsage = { migrate: false, link: false, processorTokens: false, complete: !scan.truncated };
-  const files = new Map<ProviderName, Set<string>>([...declared].map((name) => [name, new Set()]));
+  const quiltt: QuilttUsage = { detected: false, processorTokens: false };
+  const inspectedProviders = new Set<ProviderName>([...declared, ...SOURCE_DETECT_PROVIDERS]);
+  const files = new Map<ProviderName, Set<string>>([...inspectedProviders].map((name) => [name, new Set()]));
   const straddle: StraddleSourceScan = { matched: false, capabilities: new Set(), notifications: new Set(), directApi: false, files: new Set() };
-  if (hasPlaid && (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || (SOURCE.test(e.path) && !NOT_APP_CODE.test(e.path))))) {
+  if (hasPlaid && (scan.hidden.some((p) => !NOT_APP_CODE.test(`${p}/`)) || scan.excluded.some((e) => e.reason === 'unreadable' || ((SOURCE.test(e.path) || TEMPLATE_SOURCE.test(e.path)) && !NOT_APP_CODE.test(e.path))))) {
     plaid.complete = false;
   }
   for (const rel of scan.files) {
-    if (!SOURCE.test(rel) || NOT_APP_CODE.test(rel)) continue;
+    if (NOT_APP_CODE.test(rel)) continue;
+    const isSource = SOURCE.test(rel);
+    const isTemplate = !isSource && TEMPLATE_SOURCE.test(rel);
+    if (!isSource && !isTemplate) continue;
     const file = openRegular(join(root, rel));
     if (!file) { if (hasPlaid) plaid.complete = false; continue; }
     try {
       if (file.size > MAX_HASH_BYTES) { if (hasPlaid) plaid.complete = false; continue; }
       const code = readFileSync(file.fd, 'utf8');
-      const live = stripComments(code, rel);
-      if (hasPlaid) {
-        const idvLink = PLAID_LINK_TOKEN.test(live) && PLAID_IDV_PRODUCT.test(live);
-        const processor = PLAID_PROCESSOR.test(live);
-        const liveLink = (!idvLink && PLAID_LINK_TOKEN.test(live)) || processor || PLAID_EXCHANGE.test(live);
-        plaid.migrate ||= idvLink || PLAID_MIGRATE.test(code);
-        plaid.link ||= liveLink;
-        plaid.processorTokens ||= processor;
-        if ((idvLink || liveLink || PLAID_MIGRATE.test(live) || PROVIDER_BY_NAME.plaid.sourcePattern.test(live)) && isProviderPath(rel)) {
-          files.get('plaid')!.add(rel);
+      if (isTemplate) {
+        const liveTemplate = stripTemplateComments(code, rel);
+        for (const name of SOURCE_DETECT_PROVIDERS) {
+          if (PROVIDER_BY_NAME[name].sourcePattern.test(liveTemplate) && isProviderPath(rel)) files.get(name)!.add(rel);
         }
+        if (QUILTT_SOURCE.test(liveTemplate)) {
+          quiltt.detected = true;
+          if (QUILTT_PROCESSOR.test(liveTemplate)) quiltt.processorTokens = true;
+        }
+        classifyPlaidCode(liveTemplate, code, hasPlaid, rel, plaid, files);
+        continue;
       }
-      for (const name of declared) {
+      const live = stripComments(code, rel);
+      classifyPlaidCode(live, code, hasPlaid, rel, plaid, files);
+      if (QUILTT_SOURCE.test(live)) {
+        quiltt.detected = true;
+        if (QUILTT_PROCESSOR.test(live)) quiltt.processorTokens = true;
+      }
+      for (const name of inspectedProviders) {
         if (name === 'plaid') continue;
         if (PROVIDER_BY_NAME[name].sourcePattern.test(live) && isProviderPath(rel)) files.get(name)!.add(rel);
       }
@@ -760,7 +954,7 @@ function scanAppSource(root: string, scan: Walk, declared: ReadonlySet<ProviderN
       closeSync(file.fd);
     }
   }
-  return { plaid, files, straddle };
+  return { plaid, quiltt, files, straddle };
 }
 
 function stripTomlComment(line: string): string {
@@ -1273,6 +1467,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   let envFile: EnvFile | null = null;
   let straddleSdk: StraddleSdk | null = null;
   const declared = new Map<ProviderName, { manifests: Set<string>; packages: Set<string> }>();
+  let hasQuilttManifest = false;
   for (const m of manifests) {
     const hit = FRAMEWORKS[m.ecosystem].find(([dep]) => matchDep(m, dep) !== undefined);
     if (hit && framework === unknown) framework = { value: hit[1], evidence: [m.file] };
@@ -1296,6 +1491,7 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
       }
     }
     for (const dep of m.deps.keys()) {
+      if (QUILTT_PACKAGE.test(dep)) hasQuilttManifest = true;
       const spec = PROVIDER_SPECS.find((p) => p.packagePattern.test(dep));
       if (!spec) continue;
       let entry = declared.get(spec.name);
@@ -1310,13 +1506,27 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
   // Non-test app source files are inspected once locally for Straddle SDK/API usage and any declared providers.
   // Plaid leaves providers only on evidence: Link calls found, no Transfer or Identity Verification call, and a scan
   // that read every source file.
+  const manifestProviders = [...declared.keys()].sort();
   let bankLink: BankLink | null = null;
   const sourceScan = scanAppSource(root, scan, new Set(declared.keys()), straddleSdk !== null);
   const sourceFiles = sourceScan.files;
-  if (declared.has('plaid')) {
-    if (sourceScan.plaid.link) bankLink = { source: 'plaid', processorTokens: sourceScan.plaid.processorTokens };
-    if (sourceScan.plaid.link && !sourceScan.plaid.migrate && sourceScan.plaid.complete) declared.delete('plaid');
+  for (const name of SOURCE_DETECT_PROVIDERS) {
+    if (!declared.has(name) && (sourceFiles.get(name)?.size ?? 0) > 0) {
+      declared.set(name, { manifests: new Set(), packages: new Set() });
+    }
   }
+  const bankLinks: BankLink[] = [];
+  if (sourceScan.plaid.link) {
+    bankLinks.push({ source: 'plaid', processorTokens: sourceScan.plaid.processorTokens });
+  }
+  if (declared.has('plaid') && sourceScan.plaid.link && !sourceScan.plaid.migrate && sourceScan.plaid.complete) {
+    declared.delete('plaid');
+  }
+  if (hasQuilttManifest || sourceScan.quiltt.detected) {
+    bankLinks.push({ source: 'quiltt', processorTokens: sourceScan.quiltt.processorTokens });
+  }
+  bankLinks.sort((a, b) => Number(b.processorTokens) - Number(a.processorTokens) || a.source.localeCompare(b.source));
+  bankLink = bankLinks[0] ?? null;
   const straddleUsage: StraddleUsage | null = sourceScan.straddle.matched
     ? {
       capabilities: STRADDLE_CAPABILITIES.filter((cap) => sourceScan.straddle.capabilities.has(cap)),
@@ -1344,8 +1554,11 @@ export function discover(root: string, exclude: readonly string[]): RepoFacts {
     straddleSdk,
     straddleUsage,
     providers,
+    manifestProviders,
+    quilttInManifest: hasQuilttManifest,
     providerDetails,
     bankLink,
+    ...(bankLinks.length ? { bankLinks } : {}),
     workspaceApps,
     files: scan.files.length,
     excluded: scan.excluded,

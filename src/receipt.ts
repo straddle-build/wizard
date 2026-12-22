@@ -79,7 +79,7 @@ export interface Receipt {
   exclude: string[];
   // The run's providers (Migrate) and bank connection, decided when the run starts so Migrate's own edits can't change
   // the program. Optional: receipts saved before them load, and resume records them.
-  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; planRevisionFor?: string; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability; envWriteDecision?: EnvWriteDecision; readiness?: ReadinessSnapshot };
+  context: { language: Answer; framework: Answer; choices: Choices | null; notificationSource?: DeliverySource; sdkSource?: SdkSource; planRevisionFor?: string; providers?: string[]; providerDetails?: ProviderDetection[]; bankLink?: BankLink | null; bankLinks?: BankLink[]; straddleSdk?: StraddleSdk | null; straddleUsage?: StraddleUsage | null; existingGoal?: ExistingIntegrationGoal; addCapability?: AddCapability; envWriteDecision?: EnvWriteDecision; readiness?: ReadinessSnapshot };
   bundle: Pick<Bundle, 'kind' | 'pluginVersion' | 'contentSha256' | 'path'> | null;
   state: RunState;
   stateReason: string;
@@ -259,8 +259,14 @@ function receiptProblem(r: unknown): string | null {
   const providers = field(context, 'providers');
   if (providers !== undefined && !(Array.isArray(providers) && providers.every((p) => isProviderName(p)) && new Set(providers).size === providers.length)) return 'invalid providers';
   if (!validProviderDetails(field(context, 'providerDetails'), providers)) return 'invalid provider details';
+  const validBankLink = (item: unknown): boolean => {
+    const src = field(item, 'source');
+    return (src === 'plaid' || src === 'quiltt') && typeof field(item, 'processorTokens') === 'boolean';
+  };
   const bankLink = field(context, 'bankLink');
-  if (bankLink !== undefined && bankLink !== null && !(field(bankLink, 'source') === 'plaid' && typeof field(bankLink, 'processorTokens') === 'boolean')) return 'invalid bank link';
+  if (bankLink !== undefined && bankLink !== null && !validBankLink(bankLink)) return 'invalid bank link';
+  const bankLinks = field(context, 'bankLinks');
+  if (bankLinks !== undefined && !(Array.isArray(bankLinks) && bankLinks.every(validBankLink) && new Set(bankLinks.map((b) => field(b, 'source'))).size === bankLinks.length)) return 'invalid bank links';
   if (!validStraddleSdk(field(context, 'straddleSdk'))) return 'invalid Straddle SDK';
   if (!validStraddleUsage(field(context, 'straddleUsage'))) return 'invalid Straddle usage';
   const existingGoal = field(context, 'existingGoal');

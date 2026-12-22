@@ -294,15 +294,45 @@ function persistableStraddleSdk(sdk: StraddleSdk | null): StraddleSdk | null {
 }
 
 function declaredProviders({ providers, bankLink }: RepoFacts): ProviderName[] {
-  return bankLink && !providers.includes(bankLink.source) ? [...providers, bankLink.source].sort() : providers;
+  return bankLink?.source === 'plaid' && !providers.includes('plaid') ? [...providers, bankLink.source].sort() : providers;
+}
+
+function bankConnectionLabel(link: { source: 'plaid' | 'quiltt' }): string {
+  return link.source === 'quiltt' ? 'Quiltt Connector' : 'Plaid Link';
+}
+
+function manifestDeclaredProviders(facts: RepoFacts): ProviderName[] {
+  if (facts.manifestProviders) return [...facts.manifestProviders];
+  return facts.providerDetails.filter((d) => d.manifests.length > 0).map((d) => d.name).sort();
+}
+
+function sourceOnlyProviders(facts: RepoFacts): ProviderName[] {
+  return facts.providerDetails
+    .filter((d) => d.manifests.length === 0 && d.files.length > 0)
+    .map((d) => d.name)
+    .sort();
 }
 
 function privacySourceNote(facts: RepoFacts): string[] {
-  const searched = declaredProviders(facts);
-  if (!searched.length) return [];
-  const names = titleList(searched.map((p) => PROVIDER_LABEL[p]));
-  const plaidCalls = searched.includes('plaid') ? ' and Plaid Transfer, Identity Verification and Link calls' : '';
-  return [`${names} ${searched.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally for payment provider integration points${plaidCalls}.`];
+  const notes: string[] = [];
+  const declared = manifestDeclaredProviders(facts);
+  if (declared.length) {
+    const names = titleList(declared.map((p) => PROVIDER_LABEL[p]));
+    const plaidCalls = declared.includes('plaid') ? ' and Plaid Transfer, Identity Verification and Link calls' : '';
+    notes.push(`${names} ${declared.length === 1 ? 'is' : 'are'} declared, so I also searched your source files locally (and templates) for payment provider integration points${plaidCalls}.`);
+  }
+  const sourceOnly = sourceOnlyProviders(facts);
+  if (sourceOnly.length) {
+    const names = titleList(sourceOnly.map((p) => PROVIDER_LABEL[p]));
+    notes.push(`Found ${names} integration points in local non-test source or template files.`);
+  }
+  const hasQuiltt = Boolean(facts.bankLinks?.some((b) => b.source === 'quiltt') || facts.bankLink?.source === 'quiltt');
+  if (hasQuiltt) {
+    notes.push(facts.quilttInManifest
+      ? 'Quiltt Connector is declared in your project manifest, so I also checked local source and template files for Quiltt processor token calls.'
+      : 'Found Quiltt Connector calls in local non-test source or template files.');
+  }
+  return notes;
 }
 
 function formatAddCapabilityRow(capability: AddCapability, usage: StraddleUsage | null | undefined): string {
@@ -331,7 +361,9 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     ['Straddle SDK', formatStraddleSdk(facts.straddleSdk)],
     ...existing ? [['Straddle usage', formatStraddleUsage(facts.straddleUsage)] as [string, string]] : [],
     ['Provider code', providersText],
-    ...facts.bankLink ? [['Bank connection', 'Plaid Link found: Plan will ask whether to keep Plaid tokens or move to Straddle Bridge'] as [string, string]] : [],
+    ...facts.bankLink ? [['Bank connection', facts.bankLinks && facts.bankLinks.length > 1
+      ? `${facts.bankLinks.map(bankConnectionLabel).join(' and ')} found: Plan will ask which connection to keep or whether to move to Straddle Bridge`
+      : `${bankConnectionLabel(facts.bankLink)} found: Plan will ask whether to keep ${facts.bankLink.source === 'quiltt' ? 'Quiltt' : 'Plaid'} tokens or move to Straddle Bridge`] as [string, string]] : [],
     ...existingMenu ? [] : [
       ...program === 'add' && context.addCapability ? [['Capability', formatAddCapabilityRow(context.addCapability, facts.straddleUsage)] as [string, string]] : [],
       ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')] as [string, string],
@@ -342,7 +374,7 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   const errors = facts.errors.map((err) => `Detection error: ${err}`);
   const privacy = [
     'Your coding agent reads and edits this repo on your machine. I read dependency manifests and file names, scan',
-    `non-test source files locally for Straddle usage, and hash other files locally so I can tell you what changed. I skip .env files, keys and credential files (${facts.excluded.length} skipped).`,
+    `non-test source files locally for Straddle usage (plus non-test source and template files for zero-SDK payment gateways and open-banking connectors), and hash other files locally so I can tell you what changed. I skip .env files, keys and credential files (${facts.excluded.length} skipped).`,
     'I check Sandbox access only with your permission.',
     ...privacySourceNote(facts),
   ];
@@ -2173,7 +2205,14 @@ function contextForAgent(receipt: Receipt, env: NodeJS.ProcessEnv): string {
   const plan = planLog.settled;
   const revised = revisedChoices(receipt, planLog);
   // A bank connection the plan settled supersedes the detected one, so the agent isn't told both.
-  const bank = link && !plan.bankConnection ? ` Bank connection already in the repo: Plaid Link${link.processorTokens ? ' with processor tokens' : ''} (detected; a Plan decision, not part of a migration).` : '';
+  const detectedLinks = receipt.context.bankLinks?.length ? receipt.context.bankLinks : (link ? [link] : []);
+  const describeLink = (b: { source: 'plaid' | 'quiltt'; processorTokens: boolean }) =>
+    `${bankConnectionLabel(b)}${b.processorTokens ? ' with processor tokens' : ''}`;
+  const bank = !detectedLinks.length || plan.bankConnection
+    ? ''
+    : detectedLinks.length > 1
+      ? ` Bank connections already in the repo: ${detectedLinks.map(describeLink).join(' and ')} (detected; a Plan decision, not part of a migration — ask which connection to keep or whether to move to Straddle Bridge).`
+      : ` Bank connection already in the repo: ${describeLink(detectedLinks[0]!)} (detected; a Plan decision, not part of a migration).`;
   const context = `Repository context confirmed in the Straddle Wizard: language ${language.value} (${origin(language)}); framework ${framework.value} (${origin(framework)}).${bank}`;
   const migrate = migrationContext(receipt);
   const existing = existingStraddleContext(receipt, env);
@@ -4793,9 +4832,19 @@ function savedProgress(receipt: Receipt, providers: readonly string[]): Progress
 function withRunFacts(receipt: Receipt): Receipt {
   if (receipt.context.providers) return receipt;
   const facts = discover(receipt.repo, receipt.exclude);
+  // Historical receipts saved before `providers` existed could only have started under manifest-declared providers
+  // from the pre-CSG-Forte provider set (including Plaid before Link-only filtering), never source-only detections.
+  const legacyProviders: ProviderName[] = manifestDeclaredProviders(facts).filter((p) => p !== 'csg-forte');
+  const legacyDetails = facts.providerDetails.filter((d) => legacyProviders.includes(d.name));
   return {
     ...receipt,
-    context: { ...receipt.context, providers: declaredProviders(facts), providerDetails: facts.providerDetails, bankLink: facts.bankLink },
+    context: {
+      ...receipt.context,
+      providers: legacyProviders,
+      providerDetails: legacyDetails,
+      bankLink: facts.bankLink,
+      ...(facts.bankLinks?.length ? { bankLinks: facts.bankLinks } : {}),
+    },
   };
 }
 
@@ -5420,6 +5469,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
     providers: program === 'add' ? [] : [...facts.providers],
     providerDetails: program === 'add' ? [] : facts.providerDetails,
     bankLink: facts.bankLink,
+    ...(facts.bankLinks?.length ? { bankLinks: facts.bankLinks } : {}),
     ...(hasExistingStraddle(facts) ? { straddleSdk: persistableStraddleSdk(facts.straddleSdk), straddleUsage: facts.straddleUsage } : {}),
     ...(program === 'add' ? { existingGoal: 'add-capability' as const, ...(opts.addCapability ? { addCapability: opts.addCapability } : {}) } : {}),
   };
