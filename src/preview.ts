@@ -23,7 +23,7 @@ import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt, type SdkSour
 import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
 import { formatStopRecoveryLines } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
-import { modelMatches, sandboxEnv, type SandboxSession } from './sandbox.ts';
+import { cliStore, modelMatches, sandboxEnv, verifySandbox, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
@@ -284,6 +284,36 @@ export class Workspace extends Prompter {
     opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
     run: (args: string[], project?: string) => Promise<void>,
   ) {
+    if (this.screen.runWorkbench) {
+      return this.screen.runWorkbench({
+        cwd: opts.repo,
+        env: opts.env,
+        environment: opts.environment ?? this.environment,
+        run,
+        ask: (question, client, signal, onUpdate) => inlineAnswer(
+          question,
+          { env: opts.env, bundlePath: opts.bundlePath, client },
+          signal ?? new AbortController().signal,
+          async () => false,
+          onUpdate,
+        ),
+        // Lazy CLI credential check runs only when the user opens Setup or K, never on Day-0 Home startup.
+        checkSandboxKeyStatus: async () => {
+          const store = cliStore(opts.repo, opts.env);
+          if (store.present) return 'connected';
+          return store.reason ? 'unknown' : 'not-set';
+        },
+        verifySandboxKey: async key => {
+          const res = await verifySandbox(key, new AbortController().signal);
+          return 'access' in res ? { ok: true, access: res.access } : { ok: false, reason: res.reason };
+        },
+        saveSandboxKey: async key => {
+          const store = cliStore(opts.repo, opts.env);
+          if (!store.save) return { ok: false, reason: store.reason ?? 'Straddle CLI credential store is unavailable.' };
+          return store.save(key) ? { ok: true } : { ok: false, reason: 'Could not save Sandbox key to the Straddle CLI store.' };
+        },
+      });
+    }
     const { runHome } = await import('./home.ts');
     return runHome({
       cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,

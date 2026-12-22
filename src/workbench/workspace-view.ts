@@ -206,7 +206,8 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
     },
     focusTarget() {
       if (sub === 'draft') return draft ? 'workspace-draft-table' : 'workspace-inspect-btn';
-      return sub === 'files' ? 'files-tree' : 'workspace-launch-quickstart';
+      if (sub === 'files') return draft ? 'workbench-files-tree' : 'workbench-files-inspect';
+      return 'workspace-launch-quickstart';
     },
 
     render(frame, rect, ctx) {
