@@ -27,7 +27,7 @@ Run `straddle-wizard agent-context --json` to [discover commands and their appro
 
 ## Ask a question or choose a task
 
-Run `straddle-wizard` to open Home. You don't need a project, an agent, or a Straddle account to browse. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project while keeping typing and task selection usable. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
+Run `straddle-wizard` to open Home. You don't need a project, an agent, or a Straddle account to browse. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project and downloads the newest compatible Straddle skills, verified against the release's `SHA256SUMS`, while keeping typing and task selection usable. Opening Home doesn't inspect project files, check Straddle credentials, or start a conversation.
 
 Home shows your active agent and session environment. Every fresh launch starts in **Sandbox** unless you pass `--env production` or set `STRADDLE_ENVIRONMENT=production`. Wizard never saves the environment to disk. Choose **Switch environment** on Home (or search `environment`, `sandbox`, or `production` in Ctrl+K) to toggle for the current session without losing a typed draft. Production mode allows read-only checks (`go-live`, `audit`, `upgrade`, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`) and blocks build or write tasks with a one-step option to switch back to Sandbox. Wizard does not sandbox your coding agent from running the Straddle CLI directly. See [Switch environment](docs/usage.md#switch-environment).
 
@@ -51,7 +51,7 @@ The guided run takes you through the following steps:
 1. Confirm the detected language, framework, and existing payment providers, along with what happens next and what requires permission.
 2. Choose charges, payouts, or both and your integration type. Wizard selects a matching SDK when it detects one and defaults to HTTP POST webhooks for new integrations. Leave a choice undecided if you need help during planning.
 3. Choose your coding agent and Auto or Manual mode.
-4. Review the launch summary and approve any plugin download or setup commands Wizard proposes. To revise an answer, choose **Back to draft** on **Continue with** or **Change an answer** on the **Start** screen.
+4. Review the launch summary and approve any plugin install or setup commands Wizard proposes. To revise an answer, choose **Back to draft** on **Continue with** or **Change an answer** on the **Start** screen.
 5. Work with your agent to approve the integration plan, implement it, test it in sandbox, and check production readiness.
 
 You can revise the draft without starting over. Wizard keeps valid answers and summarizes what changed.

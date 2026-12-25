@@ -5,6 +5,7 @@ import {
 import { DASHBOARD_API_KEYS_URL } from './dashboard.ts';
 import { drawDraftInspectorModal, drawDraftInspectorPane, drawDraftTopology } from './draft-inspector.ts';
 import type { Item } from './integration-draft.ts';
+import { drawLiveStatusPanel, drawReadinessPanel, drawStopRecoveryPanel } from './journey-tui.ts';
 import type { Input as InputStream, Output } from './terminal.ts';
 import { heldReturnBase, isEnter } from './tui-app.ts';
 import { INSPECTOR_INLINE_MIN_COLUMNS, SECRET_MASK } from './tui-models.ts';
@@ -36,6 +37,7 @@ function pair(left: string, right: string, width: number) {
 }
 
 const tooSmall = (rect: Rect) => rect.columns < 40 || rect.rows < 12;
+const VIEW_MIN_ROWS = 3;
 
 export class Terminal implements Screen {
   private app?: ReturnType<typeof runApp>;
@@ -213,6 +215,9 @@ export class Terminal implements Screen {
     if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
     if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
     if (this.showNav) return page.privacy ? '↑↓ Move   Enter Edit   P Privacy   Esc Back' : '↑↓ Move    Enter Edit    Esc Back';
+    if (page.stopRecoveryView && !this.filter) {
+      return `Enter Select  ${this.overflow ? 'Tab Scroll  ' : ''}Esc Stop`;
+    }
     if (this.filter) {
       if (!this.filter.indices.length) return 'Backspace Edit    Esc Clear filter';
       if (this.overflow && narrow) return '↑↓  Tab Scroll  ↵ Pick  Esc Clear';
@@ -320,6 +325,13 @@ export class Terminal implements Screen {
       if (key.event === 'press' && key.name === 'escape') this.closeInspector(frame);
       return true;
     }
+    if (page.stopRecoveryView && !this.filter && !this.scrolling && key.event === 'press' && key.name === 'char' && !key.alt && !key.ctrl) {
+      const index = page.stopRecoveryView.actions.findIndex(action => action.key === key.text.toUpperCase());
+      if (index >= 0) {
+        this.choose(index, false, key);
+        return true;
+      }
+    }
     if (this.pager) {
       if (key.name === 'pagedown' || key.name === 'pageup') {
         if (key.event === 'press') {
@@ -425,7 +437,8 @@ export class Terminal implements Screen {
       let { label, tag } = items[index]!;
       const pointer = index === current ? '›' : ' ';
       const marker = rail ? `${pointer}${index + 1} ` : index === current ? '> ' : index === page.selected ? '● ' : '  ';
-      const badge = !rail && index === page.selected && !tag ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
+      const badge = !rail && page.stopRecoveryView ? page.stopRecoveryView.actions[index]!.key
+        : !rail && index === page.selected && !tag ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
       const width = Math.max(1, rect.columns - 2);
       if (rail && widthOf(marker + label + badge) >= width) {
         if (label === 'Payment updates') label = 'Updates';
@@ -629,6 +642,19 @@ export class Terminal implements Screen {
     if (showDetail) detail.forEach((s, i) => line(frame, body, more + i, s, S.panelMuted));
   }
 
+  // Draws the page's structured view and returns the rows left for its menu.
+  private structured(frame: Frame, rect: Rect, reserveBottom: number, mono: boolean): Rect {
+    const { stopRecoveryView, liveStatusView, readinessView } = this.page;
+    const id = `view${this.serial}`;
+    const opts = { mono, reserveBottom, onScroll: () => { this.overflow = true; } };
+    const below = stopRecoveryView ? drawStopRecoveryPanel(frame, rect, stopRecoveryView, { ...opts, scrollId: id })
+      : liveStatusView ? drawLiveStatusPanel(frame, rect, liveStatusView, { ...opts, tableId: id })
+        : drawReadinessPanel(frame, rect, readinessView!, { ...opts, tableId: id });
+    // As with plain details, Enter and Esc leave a focused view for the choices instead of answering.
+    if (frame.focused.startsWith(id)) this.overflow = this.scrolling = true;
+    return below;
+  }
+
   private choiceRows() {
     return this.filter ? 1 + Math.max(1, this.filter.indices.length) : this.page.items.length;
   }
@@ -657,6 +683,20 @@ export class Terminal implements Screen {
     const available = rect.rows - controls;
     const required = headings.length + target.length + Math.min(1, body.length);
     const paged = (p.kind === 'input' || (p.kind === 'menu' && p.keyIndex === undefined)) && required > available;
+    if (!paged && (p.stopRecoveryView || p.liveStatusView || p.readinessView)) {
+      // The recovery view leads with its own headline.
+      const title = p.stopRecoveryView ? 0 : headings.length + (compact ? 0 : 1);
+      const room = rect.rows - title - target.length;
+      const rows = p.items.length ? Math.min(this.choiceRows(), Math.max(controls, room - 6)) : 0;
+      if (room - rows >= VIEW_MIN_ROWS) {
+        this.pager = undefined;
+        if (title) headings.forEach((s, i) => line(frame, rect, i, s, S.heading));
+        const below = this.structured(frame, { ...rect, y: rect.y + title, rows: rect.rows - title }, target.length + rows, mono);
+        target.forEach((s, i) => line(frame, below, i, s, S.muted));
+        if (rows) this.list(frame, { ...below, y: below.y + target.length, rows: Math.min(this.choiceRows(), below.rows - target.length) }, p.items);
+        return;
+      }
+    }
     let gap = headings.length + (compact || required >= available ? 0 : 1);
     if (paged) {
       gap = available;

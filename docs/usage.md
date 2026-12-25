@@ -21,7 +21,7 @@ If your scripts call `wizard` from npm 0.2.1, change them to `straddle-wizard` w
 
 ## Use the interactive workspace
 
-Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project without blocking typing or menu navigation. Opening Home doesn't inspect project files, check Straddle credentials, download anything, or start a conversation.
+Run `straddle-wizard` to open Home. You can browse without a project, an agent, or a Straddle account. Before opening Home, Wizard checks for a pending [Companion request](#answer-plan-questions-in-companion) for the current directory. While Home opens, Wizard checks installed coding agents' versions and sign-in status outside your project and downloads the newest compatible [plugin release](#select-a-plugin-release) without blocking typing or menu navigation. If the download fails or you're offline, Home still opens and Wizard tries again when a task needs the skills. Opening Home doesn't inspect project files, check Straddle credentials, or start a conversation.
 
 Home shows the active agent and current session environment (`SANDBOX` or `PRODUCTION · read-only` in the workspace, and `Environment: SANDBOX` or `Environment: PRODUCTION (live account, read-only)` in `--plain` mode, including with `NO_COLOR`). Choose **Change agent** or **Switch environment** to switch without losing a typed draft. If a recognized agent launched Wizard, Home uses it until you choose another agent. Otherwise, Home checks your saved choice. If that agent isn't ready, Wizard asks before using another one. With no saved choice, Wizard selects the only ready agent automatically or asks once and saves your pick when several are ready.
 
@@ -290,6 +290,8 @@ straddle-wizard resume --mode manual
 - **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
 - **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
 
+When a recognized coding agent launches Wizard, **Use existing session** is the default. To start a second session, choose **Launch agent** or pass `--mode auto`. On resume, Wizard uses the saved mode, including **Launch agent**, unless you pass `--mode`.
+
 In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `straddle-wizard resume` to see what remains.
 
 Program sessions use your client's permission and sandbox settings. For Claude Code, Wizard adds a checklist status line and progress hooks through session settings. That status line replaces your usual one for the session. If your Claude Code policy disables those hooks, Wizard uses the saved files when you return and starts a new session when a prior session ID is unavailable.
@@ -361,7 +363,7 @@ With `--json`, Wizard writes one document to standard output. Exit code `0` mean
 
 Wizard `0.3.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
-Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
+Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Wizard downloads a missing or older release automatically. Two flows ask first unless you pass `--yes`: `ask` and guided setup when Sandbox checks are also pending. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
 The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice. Setting `STRADDLE_WIZARD_OFFLINE=1` disables release lookups and downloads and uses only an intact cached release or an explicit `--bundle` or `STRADDLE_WIZARD_BUNDLE`.
 
@@ -379,7 +381,7 @@ straddle-wizard skill <name>
 
 `straddle-wizard audit` runs the default full integration audit declared by `metadata.audit-area: full` in the resolved plugin bundle, falling back to `straddle-audit` when reading older bundles without that metadata. Skills that declare another `metadata.audit-area` slug are exposed automatically as `straddle-wizard audit <area>` from the same resolved bundle without updating Wizard. Unknown audit areas exit non-zero and list declared areas without starting an agent.
 
-`--yes` accepts plugin downloads and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
+`--yes` approves the Sandbox setup checks and runs install, update, remove, or MCP configuration commands without another prompt. Approving those setup operations does not approve a plan or a sandbox write inside the agent session.
 
 For a mirror, `STRADDLE_WIZARD_RELEASES` can point to a URL that serves the GitHub releases JSON format. A local `--bundle` takes precedence over release discovery; see [Develop and test Wizard](#develop-and-test-wizard).
 
@@ -593,7 +595,7 @@ With **Launch agent**, Wizard reopens the saved session at the next step or star
 
 When Wizard launches Claude Code, session hooks and the status line report progress. For Codex, Wizard follows the session log and serves a local checklist at `127.0.0.1`. Wizard uses step files and recorded events to track progress. It reads structured handoff markers in agent replies instead of interpreting the conversation. For both clients, a checkmark requires the saved skill file and the agent's successful handoff to agree.
 
-While Wizard controls the terminal, it shows `Complete`, `Now`, and `Waiting on you` during Sandbox and readiness checks, at launch, and in the results after the agent exits. `Steps` appears once the run has program steps. Wizard keeps routine progress out of chat and never writes over a running interactive agent.
+While Wizard controls the terminal, it shows `Complete`, `Now`, and `Waiting on you` during Sandbox and readiness checks, at launch, and in the results after the agent exits. `Steps` appears once the run has program steps. In a full-screen terminal, the same details appear as a table with a progress meter, and Esc cancels checks that are still running. Wizard keeps routine progress out of chat and never writes over a running interactive agent.
 
 Codex's local checklist page shows the same block in the browser while Codex runs. Wizard can't tell whether Codex needs your input, so `Waiting on you` tells you to check Codex for prompts or approvals.
 
@@ -699,7 +701,7 @@ Run `straddle-wizard update` without `--client` to bring a setup up to date:
 straddle-wizard update
 ```
 
-Wizard selects the newest compatible plugin release. When the cached release is older, Wizard lists what changed since that version before asking to download:
+Wizard selects the newest compatible plugin release. When the cached release is older, Wizard lists what changed since that version before downloading:
 
 - The notes of each newer release, without the build line that every release carries.
 - Up to 15 commits between the two release tags that change the skills. Merges, tests, evals, kit, CI, chore, documentation, and no-mistakes commits are left out, as are internal ticket and pull-request references. A link to the full comparison on GitHub follows the list.

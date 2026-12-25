@@ -52,7 +52,7 @@ test('the versioned catalog covers the public programs, direct tools and command
     assert.deepEqual(byId.get(cmd.replace(' ', '.'))?.argv, ['straddle-wizard', ...cmd.split(' ')]);
   }
   assert.deepEqual(byId.get('home')?.argv, ['straddle-wizard']);
-  assert.deepEqual(byId.get('home')?.effects, []);
+  assert.deepEqual(byId.get('home')?.effects, ['release_lookup', 'plugin_download', 'cache_write']);
   assert.deepEqual(byId.get('home')?.prerequisites, ['Interactive terminal']);
   assert.ok(!byId.get('home')?.flags.includes('--dir'));
   assert.deepEqual(byId.get('help')?.argv, ['straddle-wizard', '--help']);

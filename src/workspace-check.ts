@@ -5,16 +5,13 @@ import { prepareBundle } from './journey.ts';
 import type { SkillName } from './programs.ts';
 import type { Choices, Mode } from './receipt.ts';
 import {
-  SEPARATE_APPROVALS_NOTE,
   runUpfrontSetupChecks,
-  skillsDownloadTarget,
   upfrontSetupPlan,
   type EnvWriteDecision,
   type ReadinessSnapshot,
   type UpfrontSetupAction,
 } from './readiness.ts';
 import type { SandboxConflict, SandboxSession } from './sandbox.ts';
-import { Prompter, type Option } from './ui.ts';
 
 export type CheckMessage =
   | { kind: 'confirm'; title: string; lines: string[]; options: string[]; readonly completed?: readonly string[] }
@@ -37,23 +34,6 @@ export type CheckMessage =
     readonly invalidateEnvWriteDecision?: boolean;
     readonly mcpDetail?: string;
   };
-
-class CheckPrompter extends Prompter {
-  readonly lines: string[] = [];
-  override say(line = '') { this.lines.push(line); }
-  override async choose<T>(title: string, options: readonly Option<T>[]) {
-    const answer = new Promise<number | null>((resolve) => parentPort!.once('message', resolve));
-    parentPort!.postMessage({
-      kind: 'confirm',
-      lines: this.lines.splice(0),
-      title,
-      options: options.map((o) => o.label),
-      completed: ['Local cache checked'],
-    } satisfies CheckMessage);
-    const index = await answer;
-    return index === null ? null : options[index]?.value ?? null;
-  }
-}
 
 interface WorkerInput {
   bundlePath?: string;
@@ -79,7 +59,8 @@ interface WorkerInput {
 
 const data = workerData as WorkerInput;
 const { bundlePath, client, label, yes } = data;
-const io = new CheckPrompter(process.stdin, process.stderr);
+const reported: string[] = [];
+const reporter = { say: (line = '') => { reported.push(line); }, bold: (value: string) => value };
 const controller = new AbortController();
 parentPort!.on('message', choice => {
   if (choice === null) controller.abort();
@@ -113,21 +94,8 @@ async function runSimpleCheck(): Promise<void> {
     } satisfies CheckMessage);
     return;
   } else {
-    if (!yes) {
-      const approved = await confirmBeforeNetwork(
-        'Download the Straddle skills?',
-        [
-          'Will run:',
-          `  • Download and verify the newest compatible Straddle skills release (SHA256SUMS) (${skillsDownloadTarget(process.env)})`,
-          'Declining sends zero network requests and keeps your draft.',
-          SEPARATE_APPROVALS_NOTE,
-        ],
-        ['Download', 'Cancel'],
-        ['Local cache checked'],
-      );
-      if (!approved) return;
-    }
-    const downloaded = await prepareBundle(io, { env: process.env, override: bundlePath, signal }, true);
+    parentPort!.postMessage({ kind: 'checking', title: 'Downloading and verifying skills…', completed: ['Local cache checked'] } satisfies CheckMessage);
+    const downloaded = await prepareBundle(reporter, { env: process.env, override: bundlePath, signal });
     if (!downloaded || signal.aborted) return;
     if (!downloaded.ok) {
       parentPort!.postMessage({ kind: 'failed', reason: downloaded.reason } satisfies CheckMessage);
@@ -140,7 +108,7 @@ async function runSimpleCheck(): Promise<void> {
   const state = client ? await inspectClient(client, process.env, bundle, process.platform, { signal }) : undefined;
   if (signal.aborted) return;
   if (client) completed.push(`${label} checked`);
-  parentPort!.postMessage({ kind: 'ready', bundle, state, lines: io.lines, completed } satisfies CheckMessage);
+  parentPort!.postMessage({ kind: 'ready', bundle, state, lines: reported, completed } satisfies CheckMessage);
 }
 
 async function runUnifiedSetupCheck(): Promise<void> {
@@ -200,30 +168,24 @@ async function runUnifiedSetupCheck(): Promise<void> {
     return allowedActions ? allowedActions.has(action.id) : true;
   });
 
-  const effectivePlan = {
-    ...plan,
-    actions: filteredActions,
-    needsConsent: filteredActions.length > 0,
-  };
-
-  if (effectivePlan.needsConsent && !data.approvedActions && !yes) {
-    const onlyDownload = filteredActions.length === 1 && filteredActions[0]!.id === 'download-skills';
+  const hasSandbox = filteredActions.some((action) => action.id !== 'download-skills');
+  if (hasSandbox && !data.approvedActions && !yes) {
     const approved = await confirmBeforeNetwork(
-      onlyDownload ? 'Download the Straddle skills?' : 'Run setup checks?',
+      'Run setup checks?',
       [
         ...plan.offlineSummary,
         'Will run:',
         ...filteredActions.map((a) => `  • ${a.summary} (${a.target})`),
-        'Declining sends zero network requests and keeps your draft.',
+        'Declining sends zero network requests for this setup and keeps your draft.',
         plan.separateApprovalsNote,
       ],
-      [onlyDownload ? 'Download' : 'Run setup checks', 'Cancel'],
+      ['Run setup checks', 'Cancel'],
       ['Local cache checked'],
     );
     if (!approved) return;
   }
 
-  const setupResult = await runUpfrontSetupChecks(effectivePlan, {
+  const setupResult = await runUpfrontSetupChecks({ ...plan, actions: filteredActions }, {
     repo: data.repo!,
     env: process.env,
     expectedModel: data.expectedModel,
@@ -232,7 +194,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
     onProgress: ({ title, completed }) => {
       parentPort!.postMessage({ kind: 'checking', title, completed } satisfies CheckMessage);
     },
-    downloadSkills: () => prepareBundle(io, { env: process.env, override: bundlePath, signal }, true),
+    downloadSkills: () => prepareBundle(reporter, { env: process.env, override: bundlePath, signal }),
   });
 
   if (setupResult.cancelled || signal.aborted) return;
@@ -257,7 +219,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
     kind: 'ready',
     bundle: setupResult.bundle,
     state,
-    lines: io.lines,
+    lines: reported,
     completed,
     readiness: setupResult.snapshot,
     invalidateEnvWriteDecision: setupResult.invalidateEnvWriteDecision,

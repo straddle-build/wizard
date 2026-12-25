@@ -53,6 +53,7 @@ export interface WorkbenchHostOptions {
     confirmDownload: () => Promise<boolean>,
   ) => ReturnType<typeof inlineAnswer>;
   readonly run: (args: string[], project?: string) => Promise<void>;
+  readonly bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   readonly openUrl?: (url: string) => boolean | void;
   readonly inspectRepo?: (repo: string) => WorkbenchRepoSnapshot;
   readonly detectAgents?: (env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<readonly AgentReadiness[]>;

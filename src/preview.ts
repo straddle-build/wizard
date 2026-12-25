@@ -1,26 +1,31 @@
 import { basename, extname } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import {
-  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
+  detectAgentReadiness, launchingAgent, loadAgentPreference, nestedAgentHint, resolveAgent, saveAgentPreference,
 } from './agent-choice.ts';
 import { askHandoffLines, askPermissionNotice } from './ask.ts';
 import {
   ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
   type InlineOptions,
 } from './choice-ask.ts';
-import { bundleLabel } from './bundle.ts';
+import { bundleLabel, editedCopy, isOffline } from './bundle.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, initialDraftAnswers, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
-import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
+import {
+  diagnoseSavedStop, isGuidedUpgrade, observedRun, pendingSkillsFor, prepareBundle, resume, retryStep, savedProgressItems, savedStatus, setupReadinessView, start,
+  type JourneyOptions,
+} from './journey.ts';
+import { buildLiveStatusViewModel, type LiveStatusViewModel, type ReadinessViewModel } from './journey-models.ts';
 import { openFile, writeLog } from './log.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt } from './receipt.ts';
-import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction } from './readiness.ts';
-import { formatStopRecoveryLines } from './recovery.ts';
+import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction, type UpfrontSetupPlan } from './readiness.ts';
+import { buildStopRecoveryView, formatStopRecoveryLines, type StopRecoveryActionId, type StopRecoveryViewModel } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { cliStore, modelMatches, sandboxEnv, verifySandbox, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
@@ -28,7 +33,7 @@ import { sanitize } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
-import { clean, formatBody, type Action, type BodyLine, type DraftViewState, type Page, type PagePatch, type Screen, type View } from './workspace-screen.ts';
+import { clean, formatBody, type Action, type BodyLine, type DraftViewState, type Page, type PagePatch, type PageViews, type Screen, type View } from './workspace-screen.ts';
 
 export type LaunchChoice = 'start' | 'stop' | 'edit';
 export type ResultAction =
@@ -53,6 +58,7 @@ export class Workspace extends Prompter {
   private printOnExit?: string;
   private facts?: RepoFacts;
   private readinessDetails?: readonly string[];
+  private views: PageViews = {};
   checked?: ClientState;
   sandbox?: SandboxSession;
   readiness?: ReadinessSnapshot;
@@ -87,6 +93,29 @@ export class Workspace extends Prompter {
   override get reportLook() { return super.reportLook ?? { width: 80, color: false }; }
   override say(line = '') { this.blocks.push(...sanitize(line).split('\n')); }
   override sayMarkdown(text: string) { this.blocks.push({ markdown: sanitize(text) }); }
+
+  // Gives the next question a structured view of the lines said before it.
+  attach(views: PageViews) {
+    this.views = views;
+  }
+
+  // Shows a running check until the next page. Esc cancels it.
+  showCheck(readinessView: ReadinessViewModel, progress: { readonly current: string; readonly completed: readonly string[] }, cancel: () => void, escape = 'cancel') {
+    this.screen.show(this.page({
+      kind: 'busy',
+      title: progress.current,
+      statusLines: formatRunStatus({
+        completed: progress.completed,
+        current: progress.current.replace(/…$/, ''),
+        waitingForUser: false,
+        waitingDetail: `readiness check in progress; press Esc to ${escape}.`,
+      }),
+      lines: [...readinessView.notices],
+      readinessView,
+    }), (action) => {
+      if (action.kind === 'back') cancel();
+    });
+  }
 
   private takeBlocks() {
     const blocks = this.blocks;
@@ -283,12 +312,21 @@ export class Workspace extends Prompter {
     opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
     run: (args: string[], project?: string) => Promise<void>,
   ) {
+    const bootstrapSkills = async (signal: AbortSignal) => {
+      if (opts.bundlePath || isOffline(opts.env)) return;
+      // Checking the cached copy hashes every file, so Home draws first.
+      await setImmediate();
+      // Replacing an edited copy needs a visible notice, so that waits for a run that can print it.
+      if (signal.aborted || editedCopy(opts.env)) return;
+      await prepareBundle({ say() { }, bold: value => value }, { override: undefined, env: opts.env, signal });
+    };
     if (this.screen.runWorkbench) {
       return this.screen.runWorkbench({
         cwd: opts.repo,
         env: opts.env,
         environment: opts.environment ?? this.environment,
         run,
+        bootstrapSkills,
         ask: (question, client, signal, onUpdate, confirmDownload) => inlineAnswer(
           question, { env: opts.env, bundlePath: opts.bundlePath, client }, signal, confirmDownload, onUpdate,
         ),
@@ -311,7 +349,7 @@ export class Workspace extends Prompter {
     }
     const { runHome } = await import('./home.ts');
     return runHome({
-      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
+      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run, bootstrapSkills,
       show: view => {
         if (view.environment) this.setEnvironment(view.environment);
         return this.show(this.page(view));
@@ -378,6 +416,18 @@ export class Workspace extends Prompter {
     return action.kind === 'input' ? action.value : null;
   }
 
+  async showReport(report = this.takeBlocks()) {
+    await this.show(this.page({ kind: 'info', title: 'Run report', detour: true, ...this.body(report) }));
+  }
+
+  async showLog() {
+    const path = await writeLog(this.repo);
+    if (path) openFile(path);
+    await this.show(this.page({
+      kind: 'info', title: 'Session log', detour: true, lines: [path ? clean(path) : 'No session log was recorded.'],
+    }));
+  }
+
   private async showConfigurationDetails(details: readonly string[]) {
     await this.show(this.page({
       kind: 'info', title: 'Configuration details', detour: true,
@@ -408,8 +458,10 @@ export class Workspace extends Prompter {
     this.reviewing = false;
     const privacy = Boolean(shortcuts?.some((s) => s.key === 'p'));
     const details = shortcuts?.some((s) => s.key === 'd') ? this.readinessDetails : undefined;
+    const views = this.views;
+    this.views = {};
     const picked = await this.chooseMenu(this.page({
-      kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, items, index, askable: Boolean(ask), privacy,
+      kind: 'menu', title: review ? 'Review your project' : clean(question), ...body, ...views, items, index, askable: Boolean(ask), privacy,
     }), details, ask);
     return picked === null ? null : options[picked]?.value ?? null;
   }
@@ -422,9 +474,14 @@ export class Workspace extends Prompter {
       readonly details?: readonly string[];
       readonly canEdit?: boolean;
       readonly statusLines?: readonly string[];
+      readonly view?: LiveStatusViewModel;
     },
   ): Promise<LaunchChoice> {
     const body = this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]);
+    // The page's own lines already carry the readiness summary. Rendered Markdown has no place in the view, so such a
+    // page keeps its body.
+    const liveStatusView = options?.view && !body.blocks
+      ? { ...options.view, readinessSummary: [], notes: body.lines.filter(Boolean) } : undefined;
     const details = options?.details ?? this.readinessDetails ?? [];
     const items: Array<{ label: string; hint?: string; value: 'start' | 'stop' | 'details' | 'edit' }> = [
       { label: 'Start', value: 'start' },
@@ -437,6 +494,7 @@ export class Workspace extends Prompter {
         kind: 'menu',
         title: `Start ${label} here?`,
         statusLines: options?.statusLines,
+        liveStatusView,
         privacy: true,
         ...body,
         items: items.map(({ label: itemLabel, hint }) => ({ label: itemLabel, hint })),
@@ -486,14 +544,15 @@ export class Workspace extends Prompter {
   private async check(
     opts: JourneyOptions,
     answers: Answers,
-    setupOpts?: {
+    plan: UpfrontSetupPlan,
+    setupOpts: {
       readonly skills: readonly SkillName[];
       readonly sandbox?: SandboxSession;
       readonly previousReadiness?: ReadinessSnapshot;
       readonly expectedModel?: Choices['integrationType'];
       readonly envWriteDecision?: Receipt['context']['envWriteDecision'];
       readonly keyReplaced?: boolean;
-      readonly approvedActions?: readonly UpfrontSetupAction['id'][];
+      readonly approvedActions: readonly UpfrontSetupAction['id'][];
       readonly approvedConfigMtime?: string | null;
       readonly approvedAccountScope?: string;
       readonly skipSandboxChecks?: boolean;
@@ -508,25 +567,19 @@ export class Workspace extends Prompter {
         bundlePath: opts.bundlePath,
         resolvedBundle: opts.resolvedBundle,
         yes: opts.yes,
-        ...(setupOpts ? {
-          repo: opts.repo,
-          environment: this.environment,
-          skills: setupOpts.skills,
-          sandbox: setupOpts.sandbox,
-          previousReadiness: setupOpts.previousReadiness,
-          expectedModel: setupOpts.expectedModel,
-          envWriteDecision: setupOpts.envWriteDecision,
-          keyReplaced: setupOpts.keyReplaced,
-          mode: answers.mode,
-          approvedActions: setupOpts.approvedActions,
-          approvedConfigMtime: setupOpts.approvedConfigMtime,
-          approvedAccountScope: setupOpts.approvedAccountScope,
-          skipSandboxChecks: setupOpts.skipSandboxChecks,
-        } : {}),
+        repo: opts.repo,
+        environment: this.environment,
+        mode: answers.mode,
+        ...setupOpts,
       },
       env: opts.env,
     });
-    type Outcome = Extract<CheckMessage, { kind: 'ready' | 'failed' }> | null;
+    // `current`: the check that was running when the worker answered.
+    type Outcome = (Extract<CheckMessage, { kind: 'ready' | 'failed' }> & { readonly current: string }) | null;
+    const approved = plan.actions.filter(({ id }) => setupOpts.approvedActions.includes(id));
+    const totalChecks = 1 + approved.filter(({ id }) => id !== 'download-skills').length + (client ? 1 : 0);
+    let running = setupOpts.approvedActions.includes('download-skills')
+      ? 'Downloading and verifying Straddle skills…' : 'Checking Straddle skills…';
     let current = true;
     const cancel = () => {
       current = false;
@@ -534,20 +587,14 @@ export class Workspace extends Prompter {
     };
     try {
       return await new Promise<Outcome>((resolve) => {
-        const waiting = (title: string, completed: readonly string[] = []) => this.screen.show(this.page({
-          kind: 'busy',
-          title,
-          statusLines: formatRunStatus({
-            completed,
-            current: title.replace(/…$/, ''),
-            waitingForUser: false,
-            waitingDetail: 'readiness check in progress; press Esc to go back without saving.',
-          }),
-          lines: ['Your draft is still here. Press Esc to go back without saving.'],
-        }), (action) => {
-          if (action.kind === 'back') cancel();
-        });
-        waiting('Checking Straddle skills…');
+        const waiting = (title: string, completed: readonly string[] = []) => {
+          running = title;
+          this.showCheck(setupReadinessView({ ...plan, actions: approved }, {
+            title: 'Checking your setup', current: title, completed, totalChecks,
+            notices: ['Your draft is still here. Press Esc to go back without saving.'],
+          }), { current: title, completed }, cancel, 'go back without saving');
+        };
+        waiting(running);
         worker.on('message', (message: CheckMessage) => {
           if (!current) return;
           if (message.kind === 'checking') { waiting(message.title, message.completed); return; }
@@ -573,10 +620,10 @@ export class Workspace extends Prompter {
             });
             return;
           }
-          resolve(message);
+          resolve({ ...message, current: running });
         });
-        worker.once('error', (error) => resolve(current ? { kind: 'failed', reason: error.message } : null));
-        worker.once('exit', (code) => resolve(current ? { kind: 'failed', reason: `Readiness check stopped (exit ${code}).` } : null));
+        worker.once('error', (error) => resolve(current ? { kind: 'failed', reason: error.message, current: running } : null));
+        worker.once('exit', (code) => resolve(current ? { kind: 'failed', reason: `Readiness check stopped (exit ${code}).`, current: running } : null));
       });
     } finally {
       current = false;
@@ -625,8 +672,9 @@ export class Workspace extends Prompter {
       ?? (portableManual ? 'existing' as const : undefined)
       ?? launcher
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
+    const chosenMode = opts.mode ?? saved?.mode ?? undefined;
     const draft = new IntegrationDraft({
-      ...answers, client: fixedClient, mode: opts.mode ?? saved?.mode ?? undefined,
+      ...answers, client: fixedClient, mode: chosenMode ?? (launcher ? 'manual' : undefined),
     }, options);
     const initialLanguage = context.language.value;
     const initialFramework = context.framework.value;
@@ -863,7 +911,7 @@ export class Workspace extends Prompter {
             ? `${planRevisionSubject} now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
             : `${planRevisionSubject} now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
-          mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
+          mode === 'manual' ? launcher === client ? `${nestedAgentHint(launcher)}, or change Handoff to launch ${label}.` : `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
           ...(status ? [status.progress, ...(planRevision ? [] : ['Decisions in a saved plan take precedence. To change the plan, review it with your agent.'])] : []),
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
@@ -951,29 +999,21 @@ export class Workspace extends Prompter {
           }
           break;
         }
-        let approvedActions: UpfrontSetupAction['id'][] = [];
-        if (setupPlan.needsConsent && !opts.yes && !skipSandboxChecks) {
-          const hasDownload = setupPlan.actions.some((a) => a.id === 'download-skills');
-          const hasSandbox = setupPlan.actions.some((a) => a.id !== 'download-skills');
-          const promptTitle = hasDownload && hasSandbox
-            ? 'Run setup checks?'
-            : hasDownload
-              ? 'Download the Straddle skills?'
-              : 'Check Sandbox access before starting?';
-          const approveLabel = hasDownload && hasSandbox
-            ? 'Download skills and run Sandbox checks'
-            : hasDownload
-              ? 'Download'
-              : 'Run Sandbox checks';
+        const hasDownload = setupPlan.actions.some((a) => a.id === 'download-skills');
+        const hasSandbox = setupPlan.actions.some((a) => a.id !== 'download-skills');
+        if (hasSandbox && !opts.yes && !skipSandboxChecks) {
+          const promptTitle = hasDownload ? 'Run setup checks?' : 'Check Sandbox access before starting?';
           const choiceItems: Array<{ label: string; value: 'approve' | 'plan' | 'skip' | 'back' }> = [
-            { label: approveLabel, value: 'approve' },
-            ...(!hasDownload && hasSandbox && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
-            ...(!hasDownload && hasSandbox ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
+            { label: hasDownload ? 'Download skills and run Sandbox checks' : 'Run Sandbox checks', value: 'approve' },
+            ...(!hasDownload && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+            ...(!hasDownload ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
             { label: 'Back to draft', value: 'back' },
           ];
+          const declineNote = 'Declining sends zero network requests for this setup and keeps your draft.';
           const consent = await this.show(this.page({
             kind: 'menu',
             title: promptTitle,
+            readinessView: setupReadinessView(setupPlan, { title: promptTitle, notices: [declineNote] }),
             statusLines: formatRunStatus({
               completed: ['Local tools and cache checked'],
               current: promptTitle.replace(/\?$/, ''),
@@ -986,7 +1026,7 @@ export class Workspace extends Prompter {
               ...setupPlan.offlineSummary.map(clean),
               'Will run:',
               ...setupPlan.actionSummary.map((line) => `  • ${clean(line)}`),
-              'Declining sends zero network requests and keeps your draft.',
+              declineNote,
               setupPlan.separateApprovalsNote,
             ],
             items: choiceItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
@@ -998,15 +1038,11 @@ export class Workspace extends Prompter {
             skipSandboxChecks = true;
             continue;
           }
-          if (picked === 'skip') {
-            skipSandboxChecks = true;
-          } else {
-            approvedActions = setupPlan.actions.map((a) => a.id);
-          }
-        } else if (setupPlan.needsConsent && opts.yes && !skipSandboxChecks) {
-          approvedActions = setupPlan.actions.map((a) => a.id);
+          if (picked === 'skip') skipSandboxChecks = true;
         }
-        const result = await this.check({ ...opts, env }, answers, {
+        const approvedActions = setupPlan.actions.map((a) => a.id)
+          .filter((id) => id === 'download-skills' || !skipSandboxChecks);
+        const result = await this.check({ ...opts, env }, answers, setupPlan, {
           skills: pending,
           sandbox: planSandbox,
           previousReadiness,
@@ -1042,13 +1078,18 @@ export class Workspace extends Prompter {
             ...(result.kind === 'ready' ? [{ label: 'Change coding agent', value: 'client' as const }] : []),
             ...(result.kind === 'ready' && mode === 'auto' ? [{ label: 'Use existing session', value: 'existing' as const }] : []),
           ];
+          const recoverTitle = isConflictFailure ? 'Sandbox verification stopped' : 'Readiness check failed';
           const recover = await this.show(this.page({
             kind: 'menu',
-            title: isConflictFailure ? 'Sandbox verification stopped' : 'Readiness check failed',
+            title: recoverTitle,
             lines: [failure!],
+            readinessView: setupReadinessView(
+              { ...setupPlan, actions: setupPlan.actions.filter(({ id }) => approvedActions.includes(id)) },
+              { title: recoverTitle, completed: completed.filter((step) => result.kind === 'failed' || step !== `${label} checked`), current: result.current, failureReason: failure! },
+            ),
             statusLines: formatRunStatus({
               completed,
-              current: isConflictFailure ? 'Sandbox verification stopped' : 'Readiness check failed',
+              current: recoverTitle,
               waitingForUser: true,
               waitingDetail: 'choose how to retry or go back to the draft.',
             }),
@@ -1165,8 +1206,9 @@ export class Workspace extends Prompter {
     const lines: string[] = [];
     let title = code ? 'Wizard stopped' : 'Run complete';
     let statusLines: string[];
-    type MenuAction = 'reconnect' | 'retry' | 'report' | 'log' | 'edit' | 'exit';
-    const menuItems: Array<{ label: string; hint?: string; value: MenuAction }> = [];
+    let stopRecoveryView: StopRecoveryViewModel | undefined;
+    let status: Parameters<typeof formatProgramRunStatus>[0] | undefined;
+    const menuItems: Array<{ label: string; value: StopRecoveryActionId }> = [];
     let recoveryStep: SkillName | undefined;
 
     if (loaded.kind === 'found') {
@@ -1200,17 +1242,11 @@ export class Workspace extends Prompter {
           });
         lines.push(...formatStopRecoveryLines(recovery, 'workspace'));
         if (changed?.length) lines.push(`Changed files: ${changed.map(clean).join(', ')}`);
-        const hasReport = lines.length > 0 && report.length > 0;
-        if (recovery.canReconnectSandbox && recovery.canRetryStep) {
-          menuItems.push({ label: `Reconnect Sandbox and retry ${recovery.stepTitle}`, value: 'reconnect' });
-        }
-        if (recovery.canRetryStep) {
-          menuItems.push({ label: `Retry ${recovery.stepTitle}`, value: 'retry' });
-        }
-        if (hasReport) menuItems.push({ label: 'View full report', value: 'report' });
-        if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
-        if (saved.program === 'integration') menuItems.push({ label: 'Edit saved answers', value: 'edit' });
-        menuItems.push({ label: 'Exit to terminal', value: 'exit' });
+        stopRecoveryView = buildStopRecoveryView(recovery, {
+          items, changedFiles: changed, hasReport: report.length > 0, canOpenLog: this.logAvailable,
+          canEditAnswers: saved.program === 'integration', stopLabel: 'Exit to terminal',
+        });
+        menuItems.push(...stopRecoveryView.actions.map(({ id, label }) => ({ label, value: id })));
       } else {
         const program = guidedUpgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
         title = `${program} · ${saved.state}`;
@@ -1239,17 +1275,17 @@ export class Workspace extends Prompter {
             : guidedUpgrade
               ? 'Run the upgrade command below to check your current files.'
               : saved.state === 'ready' ? continueHint : 'Review the status below and run the Wizard when ready.';
-        statusLines = items.length
-          ? formatProgramRunStatus({ items, start: lastStart, currentAction, waitingForUser, waitingDetail })
+        if (items.length) status = { items, start: lastStart, currentAction, waitingForUser, waitingDetail };
+        statusLines = status
+          ? formatProgramRunStatus(status)
           : formatRunStatus({
             completed: saved.state === 'completed' ? ['Guided SDK upgrade'] : [],
             current: currentAction,
             waitingForUser,
             waitingDetail,
           });
-        const hasReport = lines.length > 0 && report.length > 0;
-        menuItems.push({ label: 'Exit to terminal', value: 'exit' });
-        if (hasReport) menuItems.push({ label: 'View full report', value: 'report' });
+        menuItems.push({ label: 'Exit to terminal', value: 'stop' });
+        if (report.length) menuItems.push({ label: 'View full report', value: 'report' });
         if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
         if (saved.program === 'integration' && saved.state !== 'completed') {
           menuItems.push({ label: 'Edit saved answers', value: 'edit' });
@@ -1262,27 +1298,25 @@ export class Workspace extends Prompter {
         waitingForUser: false,
         waitingDetail: code ? 'review the output below or exit to the terminal.' : 'run finished; exit to the terminal when ready.',
       });
-      menuItems.push({ label: 'Exit to terminal', value: 'exit' });
+      menuItems.push({ label: 'Exit to terminal', value: 'stop' });
       if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
     }
 
     const body: BodyLine[] = lines.length ? lines : [...report];
-    const items = menuItems.map(({ label, hint }) => ({ label, hint }));
+    const items = menuItems.map(({ label }) => ({ label }));
     for (; ;) {
-      const action = await this.show(this.page({ kind: 'result', title, statusLines, ...this.body(body), items }));
+      const liveStatusView = status && loaded.kind === 'found' ? buildLiveStatusViewModel({
+        ...status, title, environment: this.environment, observed: observedRun(loaded.receipt), program: loaded.receipt.program, notes: lines,
+      }) : undefined;
+      const action = await this.show(this.page({ kind: 'result', title, statusLines, stopRecoveryView, liveStatusView, ...this.body(body), items }));
       if (action.kind !== 'choose') break;
       const picked = menuItems[action.index]?.value;
-      if (!picked || picked === 'exit') break;
+      if (!picked || picked === 'stop') break;
       if (picked === 'reconnect') return { kind: 'retry', repo: this.repo, reconnectSandbox: true, step: recoveryStep };
       if (picked === 'retry') return { kind: 'retry', repo: this.repo, reconnectSandbox: false, step: recoveryStep };
       if (picked === 'edit') return { kind: 'edit', repo: this.repo };
-      if (picked === 'report') {
-        await this.show(this.page({ kind: 'info', title: 'Run report', detour: true, ...this.body(report) }));
-      } else {
-        const path = await writeLog(this.repo);
-        if (path) openFile(path);
-        body.push(path ? `Session log: ${clean(path)}` : 'No session log was recorded.');
-      }
+      if (picked === 'report') await this.showReport(report);
+      else await this.showLog();
     }
     return undefined;
   }

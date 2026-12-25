@@ -104,7 +104,7 @@ Options
   --fix               Remediate selected Critical/High audit findings, then run payment review. With closed piped input, select all.
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
-  --yes               Download the skills and run install/update/remove/mcp commands without asking
+  --yes               Approve setup checks, the ask skills download, and install/update/remove/mcp commands
   --dry-run           Print the ${prefix} mcp add/remove plan without modifying anything
   --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, agent-context, and which`;
 }
@@ -484,7 +484,7 @@ let workspace: Workspace | undefined;
 
 async function preparedBundle(): Promise<{ ok: true; bundle: Bundle; releaseListed: boolean } | { ok: false; exitCode: number; reason: string }> {
   const targetIo = workspace ?? lines;
-  const check = await prepareBundle(targetIo, { override: bundlePath, env }, Boolean(values.yes));
+  const check = await prepareBundle(targetIo, { override: bundlePath, env });
   workspace?.release();
   if (check === null) {
     const reason = "Cancelled. I didn't download anything.";
@@ -970,7 +970,7 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
         }
         return { ok: true, client, bundle: resolvedBundle };
       }
-      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env, signal }, Boolean(values.yes || ci));
+      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env, signal });
       workspace?.release();
       if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
       if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };

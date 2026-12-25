@@ -7,7 +7,7 @@ import {
 import { buildAgentContext } from '../agent-context.ts';
 import { CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
 import { wizardCommandTokens } from '../command.ts';
-import { savedWorkSummary, type SavedWorkSummary } from '../home.ts';
+import { savedWorkSummary, skillsBootstrap, type SavedWorkSummary } from '../home.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { Input, Output } from '../terminal.ts';
 import {
@@ -76,6 +76,7 @@ export function createWorkbenchController(
   let interacted = false;
   let pickerDismissed = false;
 
+  const skills = skillsBootstrap(opts.bootstrapSkills);
   let detectAbort = new AbortController();
   let detection: Promise<readonly AgentReadiness[]> = Promise.resolve([]);
   let askAbort: AbortController | null = null;
@@ -86,7 +87,7 @@ export function createWorkbenchController(
   const setupView = createSetupViewController();
   const investigateView = createInvestigateViewController();
   const filesView = extras.filesView ?? createFilesViewController();
-  const workspaceView = createWorkspaceViewController(filesView);
+  const workspaceView = createWorkspaceViewController(filesView, inheritedLauncher);
   const inspectRepo = opts.inspectRepo ?? ((dir: string) => inspectWorkbenchRepo(dir, opts.env));
 
   const showToast = (msg: string, tone: ShellToast['tone'] = 'paper') => { toast = { text: msg, tone }; redraw?.(); };
@@ -190,6 +191,14 @@ export function createWorkbenchController(
     openModal({ kind: 'ask', phase: 'input', draft: askDraft, statusText: '', answerText: '', selectedChoice: 0, lines: [] });
   };
 
+  const requestRun = (args: string[], project?: string) => {
+    modal = { kind: 'none' };
+    detectAbort.abort();
+    skills.stop();
+    extras.onRequestRun?.(args, project);
+    redraw?.();
+  };
+
   const { requestAction, handleHomeAction } = createActionRouter({
     catalog, tokens, env: opts.env, openUrl: opts.openUrl,
     getEnvironment: () => environment,
@@ -206,12 +215,7 @@ export function createWorkbenchController(
       }
       openModal({ kind: 'launch', request: { ...req, dir: req.projectScoped ? (req.dir ?? snapshot?.root) : undefined }, selectedIndex: 0 });
     },
-    dispatchCommand(args, project) {
-      modal = { kind: 'none' };
-      detectAbort.abort();
-      extras.onRequestRun?.(args, project);
-      redraw?.();
-    },
+    dispatchCommand: requestRun,
     openPlaybook(id) {
       activeTab = 'Investigate';
       investigateView.selectPlaybook(id);
@@ -264,6 +268,7 @@ export function createWorkbenchController(
   };
 
   startDetection();
+  skills.start();
 
   return {
     getActiveTab: () => activeTab,
@@ -285,12 +290,14 @@ export function createWorkbenchController(
         try { applySnapshot(inspectRepo(snapshot.root)); } catch { /* Keep previous snapshot if dir disappeared. */ }
       }
       startDetection();
+      skills.start();
       sandboxKeyStatus = 'not-checked';
       if (activeTab === 'Setup') ensureSandboxKeyStatus();
     },
 
     dispose() {
       detectAbort.abort();
+      skills.stop();
       askAbort?.abort();
       askAbort = null;
     },
@@ -374,12 +381,7 @@ export function createWorkbenchController(
               showToast(`Environment: ${envChoice === 'production' ? 'PRODUCTION (read-only)' : 'SANDBOX'}`, envChoice === 'production' ? 'warning' : 'paper');
             },
             onSubmitReviewBase: baseRef => requestAction('review', { baseRef }),
-            onApproveLaunch: req => {
-              modal = { kind: 'none' };
-              detectAbort.abort();
-              extras.onRequestRun?.([...req.args], req.dir);
-              redraw?.();
-            },
+            onApproveLaunch: req => requestRun([...req.args], req.dir),
           });
         },
       });

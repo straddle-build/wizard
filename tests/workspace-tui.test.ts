@@ -6,9 +6,12 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { agentPicker, IntegrationDraft, setupCatalog } from '../src/integration-draft.ts';
+import { diagnoseSavedStop } from '../src/journey.ts';
+import { buildLiveStatusViewModel, buildReadinessViewModel } from '../src/journey-models.ts';
 import { Workspace } from '../src/preview.ts';
 import { formatRunStatus } from '../src/progress.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
+import { buildStopRecoveryView } from '../src/recovery.ts';
 import type { Action, Page, View } from '../src/workspace-screen.ts';
 
 const rich = { skip: Number.parseInt(process.versions.node) < 24, timeout: 3000 };
@@ -440,6 +443,74 @@ test('widening past scrollable details returns focus to choices and text input',
   input.app.type('Remix');
   input.app.press('enter');
   assert.deepEqual(input.actions, [{ kind: 'input', value: 'Remix' }]);
+});
+
+test('named menus and integration results bind each available stop action before type-to-filter', rich, async t => {
+  const saved = newReceipt({ repo: tmpdir(), program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  const { items, recovery } = diagnoseSavedStop(saved, { env: { HOME: tmpdir(), PATH: '' } });
+  const stopRecoveryView = buildStopRecoveryView(recovery, { items, canOpenLog: true, canEditAnswers: true });
+  for (const kind of ['menu', 'result'] as const) {
+    for (const [index, key] of ['r', 'T', 'v', 'L', 'e', 'escape'].entries()) {
+      const { terminal: screen, app, actions } = await terminal(t, {
+        kind, title: recovery.headline, stopRecoveryView, items: stopRecoveryView.actions.map(({ label }) => ({ label })),
+      });
+      if (key === 'escape') app.press(key);
+      else app.type(key);
+      screen.release();
+      assert.deepEqual(actions, [key === 'escape' ? { kind: 'back' } : { kind: 'choose', index }], `${kind}: ${key}`);
+    }
+  }
+});
+
+test('structured views lead with what to do next, and Enter in their details never picks an action', rich, async t => {
+  const saved = newReceipt({ repo: tmpdir(), program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  const { items, recovery } = diagnoseSavedStop(saved, { env: { HOME: tmpdir(), PATH: '' } });
+  const stopRecoveryView = buildStopRecoveryView(recovery, { items, stopLabel: 'Exit to terminal' });
+  const actions = [{ label: 'Start' }, { label: 'Stop and resume later' }];
+  const views: { view: View; shows: RegExp[] }[] = [
+    {
+      view: { kind: 'result', title: recovery.headline, stopRecoveryView, items: stopRecoveryView.actions.map(({ label }) => ({ label })) },
+      shows: [/× Straddle Sandbox sign-in needed/, /ACTION/, /0 of 5 steps/, /> Reconnect Sandbox/],
+    },
+    {
+      view: {
+        kind: 'menu', title: 'Start Claude Code here?', items: actions,
+        liveStatusView: buildLiveStatusViewModel({
+          title: 'Start Claude Code here?', environment: 'sandbox', items, observed: true, currentAction: 'Ready to start Setup',
+          waitingForUser: true, waitingDetail: 'choose Start', notes: Array.from({ length: 30 }, (_, i) => `Session note ${i}`),
+        }),
+      },
+      shows: [/Start Claude Code here\?/, /0 of 5 steps/, /NOW +Ready to start Setup/, /▶ Setup/, /> Start/],
+    },
+    {
+      view: {
+        kind: 'menu', title: 'Readiness check failed', items: [{ label: 'Retry' }],
+        readinessView: buildReadinessViewModel({
+          title: 'Readiness check failed', environment: 'sandbox', completed: ['Bundle verified'],
+          current: 'Checking Straddle CLI Sandbox access…', failureReason: 'HTTP 401 unauthorized',
+        }),
+      },
+      shows: [/✓ Straddle skills/, /× Sandbox CLI/, /401/, /> Retry/],
+    },
+  ];
+  for (const { view, shows } of views) {
+    const { app, actions: sent, resize, screen } = await terminal(t, view);
+    for (const [columns, rows] of [[40, 12], [80, 24], [120, 36]] as const) {
+      resize(columns, rows);
+      for (const text of shows) assert.match(screen(), text, `${columns}x${rows}`);
+    }
+    resize(80, 24);
+    if (!view.liveStatusView) continue;
+    assert.match(screen(), /Tab Scroll/);
+    while (!/Enter Back to choices/.test(screen())) app.press('tab');
+    app.press('enter');
+    assert.deepEqual(sent, []);
+    app.press('down');
+    app.press('enter');
+    assert.deepEqual(sent, [{ kind: 'choose', index: 1 }]);
+  }
 });
 
 test('View full report lays out Markdown tables at panel width across wide and narrow resizes', rich, async t => {

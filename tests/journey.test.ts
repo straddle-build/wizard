@@ -23,6 +23,7 @@ import { cliStore } from '../src/sandbox.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { bundleWithoutReview, CURSOR_CHAT, ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles, type FakeClaude, type ReleaseServer } from './helpers.ts';
+import { canRunTuiTests, fullTerminal } from './tui-frame.ts';
 
 function existingStraddleRepo(extraFiles: Record<string, string> = {}): string {
   const repo = tempDir('existing-straddle');
@@ -241,26 +242,21 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
   // Plugin releases served from a local fixture server, so the real download and verification run offline.
   const RELEASES = (cache: string, server: ReleaseServer) => ({ STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url });
 
-  test('first run without a bundle previews the release download, and cancelling it downloads nothing', async () => {
+  test('an offline first run without cached skills stops with the reason and sends no request', async () => {
     const repo = nextRepo();
     const cache = tempDir('cache');
-    const claude = fakeClaude();
-    claude.setState({ installed: true });
     const server = await releaseServer([{ tag: 'v0.1.0' }]);
 
-    const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOICES, '2'] });
+    const r = await runWizard([], { cwd: repo, claude: fakeClaude(), env: { ...CONFIGURED, ...RELEASES(cache, server), STRADDLE_WIZARD_OFFLINE: '1' }, input: CHOICES });
     await server.close();
 
-    assert.equal(r.code, 130, r.stdout + r.stderr);
-    assert.match(r.stdout, /Upfront setup/);
-    assert.match(r.stdout, /Download and verify the newest compatible Straddle skills release/);
-    assert.match(r.stdout, /Declining sends zero network requests/);
+    assert.equal(r.code, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /I can't use the Straddle skills: Wizard is offline \(STRADDLE_WIZARD_OFFLINE is set\)/);
     assert.deepEqual(server.requests, []);
-    assert.deepEqual(readdirSync(cache), []);
-    assert.equal(readReceipt(repo).state, 'aborted');
+    assert.equal(readReceipt(repo).state, 'blocked');
   });
 
-  test('first run downloads the newest release after confirmation, verifies it, and later runs reuse it without asking', async () => {
+  test('first run downloads the newest release without a prompt, verifies it, and later runs reuse it', async () => {
     const repo = nextRepo();
     const cache = tempDir('cache');
     const claude = fakeClaude();
@@ -269,12 +265,14 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const server = await releaseServer([{ tag: 'v0.1.0' }]);
     const env = { ...CONFIGURED, ...RELEASES(cache, server) };
 
-    const first = await runWizard(['setup'], { cwd: repo, claude, env, input: [...CHOOSE_CONTEXT, '1', '1'] });
+    const first = await runWizard(['setup'], { cwd: repo, claude, env, input: [...CHOOSE_CONTEXT, '1'] });
     const status = await runWizard(['status', '--json'], { cwd: repo, claude, env });
     const list = await runWizard(['skill', 'list'], { cwd: repo, claude, env });
     await server.close();
 
     assert.equal(first.code, 0, first.stdout + first.stderr);
+    assert.doesNotMatch(first.stdout, /Download the Straddle skills\?/);
+    assert.match(first.stdout, /Verified straddle-plugin-0\.1\.0\.zip against the v0\.1\.0 SHA256SUMS\./);
     const release = join(cache, 'straddle-wizard', 'plugin');
     assert.equal(readReceipt(repo).bundle?.path, release);
     assert.match(first.stdout, /Skill bundle\s+plugin release v0\.1\.0 of straddle-build\/skills \(\d+ skills, verified against its published SHA256SUMS\)/);
@@ -463,6 +461,8 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
         if (page.title === 'Readiness check failed' || page.title === 'Sandbox verification stopped') assert.fail(page.lines.join('\n'));
         if (page.title === 'Start Claude Code here?' && page.lines[0]?.includes('Go Live')) {
           assert.match(page.statusLines!.join('\n'), /Now: Ready to start Go Live in Claude Code\nWaiting on you: Yes/);
+          assert.deepEqual(page.liveStatusView?.steps.slice(-2).map(({ mark, title }) => `${mark} ${title}`), ['✓ Test', '▶ Go Live']);
+          assert.ok(page.liveStatusView?.notes.some(line => line.includes('Starting isn’t approval of anything')));
           assert.doesNotMatch(page.lines.join('\n'), /Running read-only payment review|Waiting on you: No/);
           return send({ kind: 'choose', index: 1 });
         }
@@ -2491,6 +2491,159 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       release();
     }
   }
+
+  test('native screens hand the terminal to the agent, then recover the stopped step without repeating the interview', { skip: !canRunTuiTests() }, async t => {
+    const release = await acquireRunner(t.signal);
+    // Restores process.env before the next in-process run starts.
+    const terminal = fullTerminal(t);
+    t.after(release);
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-setup': [
+        { steps: ['01-begin'], text: 'STRADDLE_ABORT {"skill":"straddle-setup","reason":"the CLI needs an update"}' },
+        DEFAULT_SESSIONS['straddle-setup'],
+      ],
+    });
+    const env = {
+      ...CONFIGURED, HOME: tempDir('native-home'), FAKE_CLAUDE_STATE: claude.state, STRADDLE_WIZARD_OFFLINE: '1',
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    };
+    const run = start('setup', {
+      repo, env, io: new Prompter(terminal.input, terminal.output), bundlePath: bundleWithoutReview(),
+      client: 'claude', mode: 'auto', exclude: [], offerLog: false,
+    });
+    await terminal.play([
+      [/Ready\?[^]*Choose \[1\]/, '\r'],
+      [/What do you want to build\?[^]*Choose:/, '1\r'],
+      [/How does your business use Straddle\?[^]*Choose:/, '1\r'],
+      [/Start Claude Code here\?/, '\r'],
+      [/Setup stopped[^]*the CLI needs an update/, 'v'],
+      [/Run report[^]*Straddle Wizard report: setup program, aborted/, '\x1b'],
+      [/─/, 't'],
+      [/Start Claude Code here\?/, '\r'],
+    ]);
+    assert.equal(await run, 0, terminal.written());
+
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.state, 'completed');
+    assert.equal(launches(claude).length, 2);
+    assert.equal(terminal.written().match(/What do you want to build\?/g)?.length, 1);
+    // The agent owned a plain terminal for the whole of both sessions, and Wizard left one behind.
+    for (const session of receipt.sessions) {
+      const [from, to] = [Date.parse(session.startedAt), Date.parse(session.endedAt!)];
+      const before = terminal.modes.findLast(({ at }) => at <= from);
+      assert.deepEqual([before?.raw, before?.altScreen], [false, false]);
+      assert.deepEqual(terminal.modes.filter(({ at }) => at > from && at < to), []);
+    }
+    assert.deepEqual([terminal.modes.at(-1)?.raw, terminal.modes.at(-1)?.altScreen], [false, false]);
+    assert.equal(terminal.input.listenerCount('data'), 0);
+  });
+
+  test('named CLI opens native pickers and revision, then restores structured recovery after the report', { skip: !canRunTuiTests() }, async t => {
+    const release = await acquireRunner(t.signal);
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"plan interrupted"}' } });
+    const codex = fakeClients('✓ Logged in as dev@example.com');
+    const terminal = fullTerminal(t);
+    t.after(release);
+    const tty = `
+      Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+      Object.assign(process.stdout, { isTTY: true, columns: 120, rows: 40 });
+    `;
+    const child = spawn(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(tty)}`, join(ROOT, 'src', 'cli.ts'), 'plan'], {
+      cwd: repo, timeout: 15_000,
+      env: {
+        HOME: tempDir('native-cli'), TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1',
+        STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(), FAKE_CLAUDE_STATE: claude.state,
+        PATH: [claude.bin, codex.env.PATH, dirname(process.execPath)].join(':'),
+      },
+    });
+    const closed = once(child, 'close');
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    terminal.input.pipe(child.stdin);
+    child.stdout.pipe(terminal.output);
+    let errors = '';
+    child.stderr.on('data', chunk => { errors += chunk; });
+    await terminal.play([
+      [/Review your project/, '\r'],
+      [/What do you want to build\?/, '\r'],
+      [/How does your business use Straddle\?/, '\r'],
+      [/Where do you want to work\?/, 'b'],
+      [/Change an answer[^]*Products/, '5'],
+      [/Language and framework/, '\x1b[B'.repeat(6) + '\r\r'],
+      [/Decide with my agent/, '5'],
+      [/Language and framework/, '\x1b[A'.repeat(4) + '\r\r'],
+      [/Python/, 'd'],
+      [/Where do you want to work\?/, '\r'],
+      [/How do you want to run the setup\?/, '\r'],
+      [/Start Claude Code here\?/, '\r'],
+      [/View full report[^]*Open session log/, 'v'],
+      [/Run report[^]*Straddle Wizard report/, '\x1b'],
+      [/ACTION[^]*Edit saved answers/, 'e'],
+      [/Change an answer[^]*Products/, '\x1b'],
+      [/ACTION[^]*Retry Plan/, '\x1b'],
+    ]);
+    const [code] = await closed;
+    assert.equal(code, 130, errors + terminal.written());
+    const saved = readReceipt(repo);
+    assert.equal(saved.context.language.value, 'Python');
+    assert.equal(saved.context.choices?.sdk, 'Python');
+    assert.equal(saved.context.sdkSource, 'detected');
+    assert.equal(launches(claude).length, 1);
+  });
+
+  test('the native pickers keep B, revise answers in place, and never open for --plain or --yes', { skip: !canRunTuiTests() }, async t => {
+    const release = await acquireRunner(t.signal);
+    const terminal = fullTerminal(t);
+    t.after(release);
+    const claude = fakeClaude();
+    const codex = fakeClients('✓ Logged in as dev@example.com');
+    const env = {
+      ...CONFIGURED, HOME: tempDir('native-home'), FAKE_CLAUDE_STATE: claude.state, STRADDLE_WIZARD_OFFLINE: '1',
+      PATH: [claude.bin, codex.env.PATH, dirname(process.execPath)].join(':'),
+    };
+    const repo = nextRepo();
+    const options = { repo, env, bundlePath: bundleWithoutReview(), client: undefined, mode: undefined, exclude: [], offerLog: false };
+    const run = start('setup', { ...options, io: new Prompter(terminal.input, terminal.output) });
+    await terminal.play([
+      [/Ready\?[^]*Choose \[1\]/, '\r'],
+      [/What do you want to build\?[^]*Choose:/, '1\r'],
+      [/How does your business use Straddle\?[^]*Choose:/, '1\r'],
+      [/Where do you want to work\?/, 'b'],
+      [/Change an answer[^]*Products/, '1'],
+      [/Payouts \(send money\)/, '\x1b[B'],
+      [/Payouts/, '\r'],
+      [/Payouts only/, 'd'],
+      [/Where do you want to work\?/, '\r'],
+      [/How do you want to run the setup\?/, '\x1b[B'],
+      [/Use existing session/, '\r'],
+      [/How should I get the plugin\?[^]*Choose \[/, '3\r'],
+    ]);
+    assert.equal(await run, 130, terminal.written());
+    const receipt = readReceipt(repo);
+    assert.equal(receipt.context.choices?.products, 'payouts');
+    assert.equal(receipt.client, 'claude');
+    assert.equal(receipt.mode, 'manual');
+    assert.match(terminal.written(), /Revised scope/);
+    assert.deepEqual(launches(claude), []);
+
+    for (const quiet of [{ plain: true, yes: false }, { plain: false, yes: true }]) {
+      const plain = fullTerminal(t);
+      const done = start('setup', {
+        ...options, repo: nextRepo(), client: 'claude', yes: quiet.yes, io: new Prompter(plain.input, plain.output, quiet.plain),
+      });
+      await plain.play([
+        [/Ready\?[^]*Choose \[1\]/, '\r'],
+        [/What do you want to build\?[^]*Choose:/, '1\r'],
+        [/How does your business use Straddle\?[^]*Choose:/, '1\r'],
+        [/How do you want to run the setup\?[^]*Choose \[1\]/, '3\r'],
+      ]);
+      assert.equal(await done, 130, plain.written());
+      assert.ok(plain.modes.every(({ altScreen }) => !altScreen));
+    }
+  });
 
   test('in a terminal the end-of-session report renders the Audit report boxed; a pipe still prints none of it', async () => {
     const fake = fakeClients('✓ Logged in as dev@example.com');

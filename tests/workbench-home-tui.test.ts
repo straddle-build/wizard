@@ -78,6 +78,7 @@ async function mountWorkbench(
     environment: opts.environment ?? 'sandbox',
     ask: opts.ask ?? (async () => ({ text: 'Default answer.', answered: true })),
     run: opts.run ?? (async () => { }),
+    bootstrapSkills: opts.bootstrapSkills,
     openUrl: opts.openUrl,
     inspectRepo: opts.inspectRepo,
     detectAgents: opts.detectAgents ?? (async () => READY_AGENTS),
@@ -229,7 +230,7 @@ test('Draft honors settled choices, current detected SDK, approval and the displ
   assert.match(harness.text(), /1 Products\s+Charges\s+Baseline/);
   harness.assertContains('Revise and re-approve');
   harness.press('f7');
-  harness.assertContains('Launch Claude Code');
+  harness.assertContains('L Prepare handoff');
   harness.press('l');
   harness.assertContains('integration --client claude --mode manual');
   harness.assertContains('what-if preview');
@@ -356,6 +357,28 @@ test('a portable Draft stays manual even after F5 changes the launcher preferenc
   assert.deepEqual(runs, [{ args: ['integration', '--mode', 'manual'], project: cwd }]);
 });
 
+test('a Draft inside a coding agent prepares a handoff until the developer switches to Launch agent', rich, async t => {
+  const cwd = makeTempDir(t);
+  const { harness, ctrl, runs } = await mountWorkbench({
+    cwd, env: { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config'), CODEX_THREAD_ID: 'thread-1' },
+  });
+  t.after(() => ctrl.dispose());
+  const launch = () => { for (const key of ['l', 'down', 'enter']) harness.press(key); };
+  harness.press('f2');
+  harness.press('enter');
+  harness.press('d');
+  assert.match(harness.text(), /6 Handoff\s+Use existing session\s+Baseline/);
+  harness.assertContains('L Prepare handoff');
+  launch();
+  harness.press('6');
+  harness.assertContains('L Launch Codex');
+  launch();
+  assert.deepEqual(runs.map(run => run.args), [
+    ['integration', '--client', 'codex', '--mode', 'manual'],
+    ['integration', '--client', 'codex', '--mode', 'auto'],
+  ]);
+});
+
 test('Files chooses a capability before approval; Quickstart describes Git checks before launching', rich, async t => {
   const cwd = makeTempDir(t);
   const { harness, ctrl, runs } = await mountWorkbench({ cwd, detectAgents: async () => [] });
@@ -378,6 +401,48 @@ test('Files chooses a capability before approval; Quickstart describes Git check
   harness.assertContains('current folder and Git status');
   harness.press('f7');
   harness.assertContains('Confirms the destination');
+});
+
+test('Home fetches skills in the background, stops for a launch, resumes an interrupted fetch, and aborts on exit', rich, async t => {
+  const fetches: { signal: AbortSignal; fetch: PromiseWithResolvers<void> }[] = [];
+  const { harness, ctrl, runs } = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: async () => [],
+    bootstrapSkills: signal => {
+      const fetch = Promise.withResolvers<void>();
+      signal.addEventListener('abort', () => fetch.resolve());
+      fetches.push({ signal, fetch });
+      return fetch.promise;
+    },
+  });
+  t.after(() => ctrl.dispose());
+  assert.equal(fetches.length, 1);
+  harness.assertContains('BUILD INTEGRATION');
+  harness.press('f4');
+  harness.assertContains('Ask');
+  harness.press('escape');
+
+  harness.press('2');
+  harness.press('down');
+  harness.press('enter');
+  assert.equal(runs.length, 1);
+  assert.equal(fetches[0]!.signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl.refreshAfterRun();
+  assert.equal(fetches.length, 2);
+
+  fetches[1]!.fetch.reject(new Error('GitHub is unreachable'));
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.assertAbsent('unreachable');
+  ctrl.refreshAfterRun();
+  assert.equal(fetches.length, 2, 'a finished fetch is not repeated');
+
+  const exiting = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: async () => [],
+    bootstrapSkills: async signal => { fetches.push({ signal, fetch: Promise.withResolvers<void>() }); },
+  });
+  exiting.ctrl.dispose();
+  assert.equal(fetches[2]!.signal.aborted, true);
 });
 
 test('Ask defaults to Cancel, retains unanswered drafts and clears completed questions', rich, async t => {

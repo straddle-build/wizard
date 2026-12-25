@@ -46,8 +46,27 @@ interface HomeOptions {
   wait?: <T>(title: string, promise: Promise<T>) => Promise<T | null>;
   ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
+  bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   openUrl?: (url: string) => boolean | void;
   cli?: Parameters<typeof runInvestigation>[0]['cli'];
+}
+
+// Fetches the skills behind Home. Home works without them and the next run reports why they are missing, so a failure
+// stays silent. A launch stops the fetch, so it never replaces the release under a session that just loaded it; Home
+// starts an interrupted fetch again on return.
+export function skillsBootstrap(bootstrap: HomeOptions['bootstrapSkills']) {
+  let abort = new AbortController();
+  let settled = !bootstrap;
+  return {
+    start() {
+      if (settled) return;
+      abort = new AbortController();
+      const { signal } = abort;
+      const settle = () => { settled ||= !signal.aborted; };
+      bootstrap!(signal).then(settle, settle);
+    },
+    stop: () => abort.abort(),
+  };
 }
 
 export const PRODUCTION_HOME_IDS: ReadonlySet<string> = new Set([
@@ -162,7 +181,7 @@ const tools = [
   { value: 'mcp.add', label: 'Add MCP servers' },
   { value: 'mcp.remove', label: 'Remove MCP servers' },
   { value: 'mcp.tutorial', label: 'MCP tutorial' },
-  { value: 'skill.list', label: 'List skills', hint: 'Check plugin releases and confirm any download' },
+  { value: 'skill.list', label: 'List skills', hint: 'Check plugin releases and download any update' },
   { value: 'skill.run', label: 'Run a skill' },
   { value: 'doctor', label: 'Diagnostics' },
   { value: 'status', label: 'Project status' },
@@ -571,14 +590,17 @@ async function pluginTarget({ show, env }: HomeOptions, skill: boolean) {
 
 export async function runHome(opts: HomeOptions) {
   const abort = { current: new AbortController() };
+  const skills = skillsBootstrap(opts.bootstrapSkills);
+  skills.start();
   try {
-    return await homeLoop(opts, abort);
+    return await homeLoop(opts, abort, skills);
   } finally {
     abort.current.abort();
+    skills.stop();
   }
 }
 
-async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) {
+async function homeLoop(opts: HomeOptions, abort: { current: AbortController }, skills: ReturnType<typeof skillsBootstrap>) {
   const { show, cwd, run } = opts;
   const tokens = wizardCommandTokens({ env: opts.env });
   const prefix = tokens.join(' ');
@@ -920,7 +942,9 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }) 
     }
     if (!built.ok) continue;
     abort.current.abort();
+    skills.stop();
     await run(built.args, built.scoped ? project : undefined);
+    skills.start();
     home.draft = '';
     if (!sessionOnly) saved = loadAgentPreference(opts.env);
     startDetection();

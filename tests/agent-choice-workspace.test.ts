@@ -159,6 +159,51 @@ test('Workspace.configure honors --client and launcher without modifying saved p
   assert.equal(existsSync(agentPreferencePath(onlyEnv)), false);
 });
 
+test('Workspace.configure hands off to the agent that launched Wizard unless a mode was chosen or the Draft changes it', async () => {
+  const repo = nextRepo();
+  const handoff = async (launcher: NodeJS.ProcessEnv, opts: { mode?: 'auto' | 'manual'; savedMode?: 'auto'; pick?: boolean; client?: 'codex' } = {}) => {
+    const saved = newReceipt({ repo, program: 'integration', pid: process.pid });
+    saved.mode = opts.savedMode ?? null;
+    saved.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
+    const { workspace, pages } = scriptedWorkspace([
+      skipSandbox,
+      ...(opts.pick ? [
+        (): Action => ({ kind: 'jump', index: 5 }),
+        (page: Page): Action => ({ kind: 'choose', index: page.items.findIndex(item => item.label === 'Launch agent') }),
+      ] : []),
+      page => {
+        assert.equal(page.kind, 'review');
+        return { kind: 'choose', index: 2 };
+      },
+    ]);
+    workspace.project(repo);
+    await workspace.configure(saved.context, {
+      repo, env: { HOME: tempDir('ws-nested'), PATH: '/usr/bin:/bin', ...launcher }, io: workspace, exclude: [], offerLog: false,
+      client: opts.client, mode: opts.mode, bundlePath: undefined,
+    }, {}, saved);
+    workspace.release();
+    const review = pages.at(-1)!;
+    return { mode: review.summary?.[5]?.tag, lines: review.lines.join('\n') };
+  };
+
+  for (const launcher of [
+    { CLAUDE_CODE_SESSION_ID: 's' }, { CODEX_THREAD_ID: 't' }, { CURSOR_AGENT: '1' }, { OPENCODE: '1' },
+    { PI_SESSION_ID: 'p' }, { OMP_BASH_SESSION: 'o@1' }, { ANTIGRAVITY_AGENT: '1' },
+  ]) {
+    const nested = await handoff(launcher);
+    assert.equal(nested.mode, 'Use existing session');
+    assert.match(nested.lines, /You're already in .+ Copy the handoff there instead of nesting a session/);
+    assert.equal((await handoff(launcher, { mode: 'auto' })).mode, 'Launch agent');
+  }
+  const different = await handoff({ CLAUDE_CODE_SESSION_ID: 's' }, { client: 'codex' });
+  assert.match(different.lines, /Copy the handoff into Codex/);
+  assert.doesNotMatch(different.lines, /You're already in Claude/);
+  const fromDraft = await handoff({ CODEX_THREAD_ID: 't' }, { client: 'codex', mode: 'manual' });
+  assert.match(fromDraft.lines, /You're already in Codex/);
+  assert.equal((await handoff({ CODEX_THREAD_ID: 't' }, { savedMode: 'auto' })).mode, 'Launch agent');
+  assert.equal((await handoff({ CODEX_THREAD_ID: 't' }, { pick: true })).mode, 'Launch agent');
+});
+
 test('Workspace.configure surfaces blocked saved agent without switching silently and saves an explicit pick', async () => {
   const repo = nextRepo();
   const home = tempDir('ws-blocked-home');

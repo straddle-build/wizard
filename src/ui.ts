@@ -15,6 +15,8 @@ export interface Option<T> { label: string; value: T; hint?: string }
 export interface InteractiveShortcut<R> {
   readonly key: string;
   readonly label: string;
+  // What `run` prints, for a native screen that shows it in place.
+  readonly lines?: readonly string[];
   readonly run: () => Promise<{ readonly kind: 'stay' } | { readonly kind: 'return'; readonly value: R }>;
 }
 
@@ -32,6 +34,14 @@ export class Prompter {
     this.#reader = getStreamLineReader(input);
     // No color in a pipe, with NO_COLOR, on a dumb terminal (as the Straddle CLI), or in CI.
     this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !isCIEnv();
+  }
+
+  get input(): Input {
+    return this.#input;
+  }
+
+  get output(): Output {
+    return this.#output;
   }
 
   #nextLine(signal?: AbortSignal): Promise<string | null> {

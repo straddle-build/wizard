@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import { test, type TestContext } from 'node:test';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
+import { loadCachedRelease } from '../src/bundle.ts';
 import { DASHBOARD_API_KEYS_URL } from '../src/dashboard.ts';
 import { WEBHOOK_GUIDE } from '../src/delivery.ts';
 import { discover } from '../src/discovery.ts';
@@ -747,7 +748,8 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   let out = '';
   output.on('data', chunk => { out += String(chunk); });
   input.write(Buffer.from('How do holds work?\n'));
-  const homeDone = workspace.home({ repo: process.cwd(), env: { PATH: '', HOME: process.cwd() }, bundlePath: undefined }, async () => { });
+  const homeEnv = { PATH: '', HOME: process.cwd(), STRADDLE_WIZARD_OFFLINE: '1' };
+  const homeDone = workspace.home({ repo: process.cwd(), env: homeEnv, bundlePath: undefined }, async () => { });
   const waitFor = async (text: string) => {
     while (!out.includes(text)) await sleep(10, undefined, { signal: t.signal });
   };
@@ -771,7 +773,7 @@ test('Workspace preserves startup typing on initial Home while discarding typeah
   workspace.release();
   out = '';
   input.write(Buffer.from('stale'));
-  const reopened = workspace.home({ repo: process.cwd(), env: { PATH: '', HOME: process.cwd() }, bundlePath: undefined }, async () => { });
+  const reopened = workspace.home({ repo: process.cwd(), env: homeEnv, bundlePath: undefined }, async () => { });
   await waitFor('0 Exit:');
   await sleep(20);
   assert.doesNotMatch(out, /stale/);
@@ -1492,7 +1494,51 @@ test('Numbered renders statusLines cleanly at narrow width and NO_COLOR and stri
   assert.deepEqual(actions, [{ kind: 'back' }]);
 });
 
-test('workspace-check worker emits completed milestones across confirm, checking, and ready, and Workspace.check renders statusLines', async t => {
+test('Home downloads the skills silently, and leaves offline, unreachable and edited caches alone', async t => {
+  const server = await releaseServer([{ tag: 'v0.1.2' }]);
+  t.after(() => server.close());
+  const bootstrap = async (env: NodeJS.ProcessEnv) => {
+    const workspace = new Workspace({
+      show(page) { assert.fail(`unexpected page: ${page.title}`); },
+      release() { },
+      async runWorkbench(host) {
+        await host.bootstrapSkills!(t.signal);
+        return 0;
+      },
+    });
+    t.after(() => workspace.release());
+    await workspace.home({ repo: tempDir('home'), env, bundlePath: undefined }, async () => { });
+    return loadCachedRelease(env);
+  };
+  const cold = { HOME: tempDir('bootstrap'), XDG_CACHE_HOME: tempDir('bootstrap-cache'), STRADDLE_WIZARD_RELEASES: server.url };
+
+  assert.equal((await bootstrap({ ...cold, STRADDLE_WIZARD_OFFLINE: '1' })).ok, false);
+  assert.deepEqual(server.requests, []);
+
+  const downloaded = await bootstrap(cold);
+  assert.ok(downloaded.ok);
+  assert.equal(downloaded.bundle.pluginVersion, '0.1.2');
+  assert.ok(server.requests.includes('/v0.1.2/SHA256SUMS'));
+
+  assert.ok((await bootstrap({ ...cold, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' })).ok);
+
+  const newer = await releaseServer([{ tag: 'v0.1.3' }]);
+  t.after(() => newer.close());
+  const warm = { ...cold, STRADDLE_WIZARD_RELEASES: newer.url };
+  const upgraded = await bootstrap(warm);
+  assert.ok(upgraded.ok);
+  assert.equal(upgraded.bundle.pluginVersion, '0.1.3');
+  assert.ok(newer.requests.includes('/v0.1.3/SHA256SUMS'));
+
+  const skill = join(upgraded.bundle.path, 'skills', 'straddle-plan', 'SKILL.md');
+  appendFileSync(skill, '\nMy local edit.\n');
+  const before = newer.requests.length;
+  assert.equal((await bootstrap(warm)).ok, false);
+  assert.match(readFileSync(skill, 'utf8'), /My local edit\./);
+  assert.equal(newer.requests.length, before);
+});
+
+test('workspace-check downloads the skills without a confirmation, and Workspace.check renders each milestone', async t => {
   const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
   t.after(() => server.close());
   const cache = tempDir('check-cache');
@@ -1517,10 +1563,6 @@ test('workspace-check worker emits completed milestones across confirm, checking
     await new Promise<void>((resolve, reject) => {
       worker.on('message', (message: CheckMessage) => {
         messages.push(message);
-        if (message.kind === 'confirm') {
-          assert.deepEqual(server.requests, [], 'zero network requests may run before upfront confirmation');
-          worker.postMessage(0);
-        }
         if (message.kind === 'ready' || message.kind === 'failed') resolve();
       });
       worker.once('error', reject);
@@ -1529,35 +1571,24 @@ test('workspace-check worker emits completed milestones across confirm, checking
   } finally {
     await worker.terminate();
   }
-  const confirm = messages.find((m): m is Extract<CheckMessage, { kind: 'confirm' }> => m.kind === 'confirm');
-  const checking = messages.find((m): m is Extract<CheckMessage, { kind: 'checking' }> => m.kind === 'checking');
-  const ready = messages.find((m): m is Extract<CheckMessage, { kind: 'ready' }> => m.kind === 'ready');
-  assert.deepEqual(confirm?.completed, ['Local cache checked']);
-  assert.ok(confirm?.lines.some(line => line.includes(new URL(server.url).origin)));
-  assert.deepEqual(checking?.completed, ['Bundle verified']);
-  assert.deepEqual(ready?.completed, ['Bundle verified', 'Claude Code checked']);
+  assert.deepEqual(messages.slice(0, -1), [
+    { kind: 'checking', title: 'Downloading and verifying skills…', completed: ['Local cache checked'] },
+    { kind: 'checking', title: 'Checking Claude Code…', completed: ['Bundle verified'] },
+  ]);
+  const ready = messages.at(-1)!;
+  assert.ok(ready.kind === 'ready');
+  assert.deepEqual(ready.completed, ['Bundle verified', 'Claude Code checked']);
 
-  // Drive Workspace.configure -> Workspace.check on a fresh cache so declining sends zero requests and approving downloads once, then reuses cache offline.
+  // Workspace.configure on a fresh cache downloads once without a prompt, then reuses the cache.
   const freshCache = tempDir('check-workspace-cache');
   const repo = nextRepo();
-  const declineServer = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
-  t.after(() => declineServer.close());
+  const freshServer = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+  t.after(() => freshServer.close());
   const seenPages: Page[] = [];
-  let downloadPrompts = 0;
   const workspace = new Workspace({
     show(page, send) {
       seenPages.push(page);
       if (page.kind === 'busy') return;
-      if (page.title === 'Download the Straddle skills?') {
-        downloadPrompts++;
-        if (downloadPrompts === 1) {
-          assert.deepEqual(declineServer.requests, [], 'zero requests before declining download');
-          const backIdx = page.items.findIndex((item) => item.label === 'Back to draft');
-          return send({ kind: 'choose', index: backIdx });
-        }
-        assert.deepEqual(declineServer.requests, [], 'still zero requests after declining once');
-        return send({ kind: 'choose', index: 0 });
-      }
       if (page.keyIndex !== undefined) {
         const planIdx = page.items.findIndex((item) => item.label === 'Plan without credentials');
         return send({ kind: 'choose', index: planIdx });
@@ -1574,7 +1605,7 @@ test('workspace-check worker emits completed milestones across confirm, checking
   receipt.context.choices = { products: 'charges', integrationType: 'direct', sdk: 'TypeScript', notificationPath: 'webhook endpoint' };
   const configured = await workspace.configure(receipt.context, {
     repo,
-    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: declineServer.url },
+    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: freshServer.url },
     io: workspace,
     exclude: [],
     offerLog: false,
@@ -1582,17 +1613,13 @@ test('workspace-check worker emits completed milestones across confirm, checking
     mode: 'auto',
   }, {}, receipt);
   assert.ok(configured);
-  assert.equal(downloadPrompts, 2);
-  const requestCountAfterFirstRun = declineServer.requests.length;
+  const requestCountAfterFirstRun = freshServer.requests.length;
   assert.ok(requestCountAfterFirstRun > 0);
 
-  const confirmPage = seenPages.find((p) => p.kind === 'menu' && p.title === 'Download the Straddle skills?');
+  const downloading = seenPages.find((p) => p.kind === 'busy');
+  assert.equal(downloading?.title, 'Downloading and verifying Straddle skills…');
+  assert.deepEqual(downloading?.readinessView?.rows.map(({ glyph, label }) => `${glyph} ${label}`), ['▶ Straddle skills']);
   const agentBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Claude Code…');
-  assert.deepEqual(confirmPage?.statusLines, [
-    'Complete: Local tools and cache checked',
-    'Now: Download the Straddle skills',
-    'Waiting on you: Yes — choose whether to download and verify the Straddle skills or cancel.',
-  ]);
   assert.deepEqual(agentBusy?.statusLines, [
     'Complete: Bundle verified',
     'Now: Checking Claude Code',
@@ -1605,7 +1632,7 @@ test('workspace-check worker emits completed milestones across confirm, checking
     'Waiting on you: Yes — choose whether to save the draft or go back.',
   ]);
 
-  // Re-running with the verified cached release sends zero additional requests and shows no download prompt.
+  // Re-running with the verified cached release sends zero additional requests.
   const cachedRun = scriptedWorkspace(t, [
     (page) => ({ kind: 'choose', index: page.items.findIndex((item) => item.label === 'Plan without credentials') }),
     (page) => { assert.equal(page.kind, 'review'); return { kind: 'choose', index: 0 }; },
@@ -1614,7 +1641,7 @@ test('workspace-check worker emits completed milestones across confirm, checking
   cachedRun.project(repo);
   const second = await cachedRun.configure(receipt.context, {
     repo,
-    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: declineServer.url },
+    env: { ...env, HOME: freshCache, XDG_CACHE_HOME: freshCache, STRADDLE_WIZARD_RELEASES: freshServer.url },
     io: cachedRun,
     exclude: [],
     offerLog: false,
@@ -1622,7 +1649,7 @@ test('workspace-check worker emits completed milestones across confirm, checking
     mode: 'auto',
   }, {}, receipt);
   assert.ok(second);
-  assert.equal(declineServer.requests.length, requestCountAfterFirstRun, 'cached release must be reused offline without network calls');
+  assert.equal(freshServer.requests.length, requestCountAfterFirstRun, 'the cached release must be reused without network calls');
 });
 
 test('a failed agent check keeps the completed milestones visible while the developer chooses how to proceed', async t => {
@@ -1640,6 +1667,7 @@ test('a failed agent check keeps the completed milestones visible while the deve
         'Now: Readiness check failed',
         'Waiting on you: Yes — choose how to retry or go back to the draft.',
       ]);
+      assert.deepEqual(page.readinessView?.rows.map(({ glyph, label }) => `${glyph} ${label}`), ['✓ Straddle skills', '× Checking Claude Code']);
       return { kind: 'choose', index: 1 };
     },
     () => ({ kind: 'choose', index: 2 }),
@@ -1865,6 +1893,8 @@ test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and ret
       assert.equal(labels[2], 'View full report');
       assert.ok(labels.includes('Edit saved answers'));
       assert.equal(labels.at(-1), 'Exit to terminal');
+      assert.deepEqual(page.stopRecoveryView?.actions.map((action) => action.label), labels);
+      assert.equal(page.stopRecoveryView?.headline, page.title);
       const bodyText = page.lines.join('\n');
       assert.match(bodyText, /Action to unblock:/);
       assert.match(bodyText, /Sign in to: Straddle Sandbox/);
