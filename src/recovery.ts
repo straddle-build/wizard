@@ -5,7 +5,7 @@ import type { ObservedEvent, ReportedMarker } from './events.ts';
 import { redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
 import { ADD_INTEGRATION_REPORT, ADD_TEST_EVIDENCE, skillRoute, type SkillName } from './programs.ts';
-import { latestTestRun, nextStep, runningAppRows, testEvidenceIncompleteReason, type StepProgress } from './progress.ts';
+import { latestTestRun, nextStep, runningAppRows, statusLine, testEvidenceIncompleteReason, type StepProgress } from './progress.ts';
 import type { Choices, Receipt } from './receipt.ts';
 import { modelMatches, sandboxConflict, workspaceAccess, type SandboxConflict, type SandboxSession } from './sandbox.ts';
 import { sanitize } from './tui.ts';
@@ -35,6 +35,50 @@ export interface StopRecovery {
   readonly recheckItems: readonly string[];
   readonly permissionNote: string;
   readonly plainContinueHint: string;
+}
+
+export type StopRecoveryTone = 'danger' | 'warning' | 'success';
+export type StopRecoveryActionId = 'reconnect' | 'retry' | 'report' | 'log' | 'edit' | 'stop';
+
+export interface StopRecoveryActionOption {
+  readonly id: StopRecoveryActionId;
+  readonly key: string;
+  readonly label: string;
+  readonly hint?: string;
+  readonly primary?: boolean;
+}
+
+export interface StopRecoveryViewModel {
+  readonly kind: StopRecoveryKind;
+  readonly tone: StopRecoveryTone;
+  readonly step: SkillName | null;
+  readonly stepTitle: string;
+  readonly headline: string;
+  readonly summary: string;
+  readonly action: string;
+  readonly signInTarget?: string;
+  readonly signInReason?: string;
+  readonly recheckItems: readonly string[];
+  readonly keptAnswers: readonly string[];
+  readonly changedFiles: readonly string[];
+  readonly permissionNote: string;
+  readonly plainContinueHint: string;
+  readonly canReconnectSandbox: boolean;
+  readonly canRetryStep: boolean;
+  readonly completedSteps: number;
+  readonly totalSteps: number;
+  readonly stepSummary?: string;
+  readonly actions: readonly StopRecoveryActionOption[];
+}
+
+export interface BuildStopRecoveryViewOptions {
+  readonly items?: readonly StepProgress[];
+  readonly changedFiles?: readonly string[];
+  readonly continueCommand?: string;
+  readonly hasReport?: boolean;
+  readonly canOpenLog?: boolean;
+  readonly canEditAnswers?: boolean;
+  readonly stopLabel?: string;
 }
 
 const RETRY_PERMISSION_NOTE = 'Retrying resumes from this step without repeating the interview. It never counts as approving a plan, permission to edit files, or permission for any Sandbox write.';
@@ -1207,6 +1251,58 @@ export function diagnoseStop(opts: {
     ?? (planOnly || production ? null : diagnoseIntegrationReport(ctx, opts.integrationReportText))
     ?? diagnoseBlockedOrAborted(receipt, items, events, ctx);
   return buildStopRecovery(ctx, draft);
+}
+
+const STOP_TONES: Record<StopRecoveryKind, StopRecoveryTone> = {
+  'sandbox-auth': 'danger',
+  'agent-auth': 'danger',
+  config: 'danger',
+  'mcp-oauth': 'warning',
+  'plan-approval': 'warning',
+  'step-blocked': 'warning',
+  aborted: 'warning',
+  complete: 'success',
+};
+
+export function buildStopRecoveryView(
+  recovery: StopRecovery,
+  opts: BuildStopRecoveryViewOptions = {},
+): StopRecoveryViewModel {
+  const { canRetryStep, canReconnectSandbox } = recovery;
+  const items = opts.items ?? [];
+  const stepTitle = cleanLine(recovery.stepTitle);
+  const reconnect = canRetryStep && canReconnectSandbox;
+  const stopLabel = opts.stopLabel ?? (opts.continueCommand ? `Stop here (resume later with ${opts.continueCommand})` : 'Stop here');
+  const actions: StopRecoveryActionOption[] = [];
+  if (reconnect) actions.push({ id: 'reconnect', key: 'R', label: `Reconnect Sandbox and retry ${stepTitle}`, primary: true });
+  if (canRetryStep) actions.push({ id: 'retry', key: 'T', label: `Retry ${stepTitle}`, ...(reconnect ? {} : { primary: true }) });
+  if (opts.hasReport !== false) actions.push({ id: 'report', key: 'V', label: 'View full report' });
+  if (opts.canOpenLog) actions.push({ id: 'log', key: 'L', label: 'Open session log' });
+  if (opts.canEditAnswers) actions.push({ id: 'edit', key: 'E', label: 'Edit saved answers' });
+  actions.push({ id: 'stop', key: 'Esc', label: cleanLine(stopLabel) });
+
+  return {
+    kind: recovery.kind,
+    tone: STOP_TONES[recovery.kind],
+    step: recovery.step,
+    stepTitle,
+    headline: cleanLine(recovery.headline),
+    summary: cleanLine(recovery.summary),
+    action: cleanLine(recovery.action),
+    ...(recovery.signInTarget ? { signInTarget: cleanLine(recovery.signInTarget) } : {}),
+    ...(recovery.signInReason ? { signInReason: cleanLine(recovery.signInReason) } : {}),
+    recheckItems: recovery.recheckItems.map(cleanLine),
+    keptAnswers: recovery.keptAnswers.map(cleanLine),
+    changedFiles: (opts.changedFiles ?? []).map(cleanLine).filter(Boolean),
+    permissionNote: cleanLine(recovery.permissionNote),
+    plainContinueHint: cleanLine(recovery.plainContinueHint),
+    canReconnectSandbox,
+    canRetryStep,
+    completedSteps: items.filter((p) => p.done || p.skipped).length,
+    totalSteps: items.length,
+    ...(items.length ? { stepSummary: cleanLine(statusLine(items, recovery.step ?? undefined)) } : {}),
+    actions,
+  };
 }
 
 export function formatStopRecoveryLines(
