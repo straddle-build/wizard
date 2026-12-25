@@ -208,9 +208,10 @@ export function outcomeMarkdown(choice: TestChoice): string {
       "Your agent checks which Sandbox controls can produce this outcome. If none can, it says so and stops. It doesn't try a different case instead.",
     ];
   return [
-    '## NEEDS', needs, '', '## WHAT CHANGES', changes, '', '## EXPECT', expect, '', '## RESULTS',
-    `Results go to \`${EXPERIMENTS_FILE}\`. An experiment never replaces \`straddle-test-evidence.md\` or your required checks.`,
-  ].join('\n');
+    ...(choice.kind === 'catalog' ? [`**${choice.entry.inYourWords}**, create with ${choice.entry.createWith}`] : []),
+    `**NEEDS** ${needs}`, `**WHAT CHANGES** ${changes}`, `**EXPECT** ${expect}`,
+    `**RESULTS** go to \`${EXPERIMENTS_FILE}\`. An experiment never replaces \`straddle-test-evidence.md\` or your required checks.`,
+  ].join('\n\n');
 }
 
 export function requiredChecksMarkdown(planFile: string, checks: readonly RequiredCheck[]): string {
@@ -225,13 +226,10 @@ export function requiredChecksMarkdown(planFile: string, checks: readonly Requir
 // ---------- Playbooks ----------
 
 export function playbookMarkdown(guide: PlaybookGuide): string {
-  const list = (items: readonly string[]) => items.map(item => `- ${item}`);
+  const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
   return [
-    `**${guide.answers}**`, '', guide.executionNote,
-    '', '## Time basis', guide.timeBasis,
-    '', '## Evidence', ...list(guide.evidence),
-    '', '## Caveats', ...list(guide.caveats),
-    '', '## Command', `\`${guide.argv.join(' ')}\``,
-    '', guide.sourceUrl,
-  ].join('\n');
+    `**${guide.answers}**`, guide.executionNote, `**Time basis** ${guide.timeBasis}`,
+    `**Evidence**\n${list(guide.evidence)}`, `**Caveats**\n${list(guide.caveats)}`,
+    `**Command** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
+  ].join('\n\n');
 }

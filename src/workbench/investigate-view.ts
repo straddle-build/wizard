@@ -69,7 +69,7 @@ export function createInvestigateViewController(): InvestigateViewController {
   const outcomes = createOutcomesView();
 
   const liveContext = (ctx: InvestigateViewContext): LiveLookupViewContext => ({
-    mono: ctx.mono, environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
+    mono: ctx.mono, heading: 'Guided live payment lookup', environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
     onSubmit: ctx.onLaunchLiveLookup,
     openDashboard(url) {
       const opened = launchDashboardUrl({ env: ctx.env ?? process.env, openUrl: ctx.openUrl }, url);
@@ -122,7 +122,7 @@ export function createInvestigateViewController(): InvestigateViewController {
 
       const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
       const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 1, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-      const titleW = bodyRect.columns >= 64 ? 38 : Math.max(14, Math.floor(bodyRect.columns * 0.45));
+      const titleW = bodyRect.columns >= 64 ? 41 : Math.max(14, Math.floor(bodyRect.columns * 0.45));
       StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
         id: 'investigate-playbooks-table',
         label: 'Offline payment playbooks',

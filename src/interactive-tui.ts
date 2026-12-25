@@ -54,7 +54,7 @@ export function drawViewDialog<C>(frame: Frame, bounds: Rect, view: InteractiveV
 
 // ---------- Fields: a label column, and rows that give way when the terminal is short ----------
 
-const LABEL_COLUMNS = 11;
+const LABEL_COLUMNS = 12;
 const LABELS_MIN_COLUMNS = 56;
 
 interface Field {
@@ -109,7 +109,7 @@ function drawWrapped(frame: Frame, rect: Rect, value: string, style: StyleInput)
   const lines = wrap(sanitizeOneLine(value), rect.columns);
   lines.slice(0, rect.rows).forEach((line, i) => {
     const cut = i === rect.rows - 1 && lines.length > rect.rows;
-    text(frame, rect.x, rect.y + i, cut ? truncate(`${line}…`.padEnd(rect.columns + 1), rect.columns) : line, style, rect);
+    text(frame, rect.x, rect.y + i, cut ? truncate(`${line}…`, rect.columns) : line, style, rect);
   });
 }
 
@@ -439,6 +439,8 @@ export function createQuickstartView(): InteractiveView<QuickstartViewContext> {
 
 export interface LiveLookupViewContext {
   readonly mono: boolean;
+  // For a host whose title does not already say what this is.
+  readonly heading?: string;
   // Left out when nothing has settled it yet, so the form asks.
   readonly environment?: WizardEnvironment;
   readonly scope?: LiveLookupScopeInfo;
@@ -615,14 +617,14 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
       const shownProblem = problem ?? ctx.scope?.error;
 
       drawFields(frame, rect, [
-        {
+        ...(ctx.heading ? [{
           rows: 1, min: 0, gapAfter: true,
-          draw: area => { text(frame, area.x, area.y, truncate('Guided live payment lookup', area.columns), styles.heading, area); },
-        },
+          draw: (area: Rect) => { text(frame, area.x, area.y, truncate(ctx.heading!, area.columns), styles.heading, area); },
+        }] : []),
         ...(ctx.environment ? [] : [{
-          label: 'Account in', rows: 2, min: 1, yields: 3, gapAfter: true,
+          label: 'Environment', rows: 2, min: 1, yields: 3, gapAfter: true,
           draw: (area: Rect) => radio(area, LOOKUP_ENV, 'Environment', environment, [
-            { value: 'sandbox', label: 'Sandbox' }, { value: 'production', label: 'Production (live, read-only)' },
+            { value: 'sandbox', label: 'Sandbox' }, { value: 'production', label: 'Production (read-only)' },
           ], value => { environment = value as WizardEnvironment; }, () => frame.focus(LOOKUP_TARGET)),
         }]),
         target ? fixed('Read', target.kind === 'payments' ? `Recent ${target.limit} payments` : `${target.kind} ${target.id}`) : {
@@ -673,6 +675,7 @@ export interface OutcomesViewContext {
 const OUTCOMES = 'outcomes-table';
 const OWN_WORDS = 'outcomes-own-words';
 const PLAN = 'outcomes-plan';
+const WORDS_MIN_COLUMNS = 30;
 const plainCell = (value: string) => value.replaceAll('`', '');
 
 export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
@@ -698,7 +701,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
   const entryOf = (model: OutcomesViewModel) => model.entries.find(({ id }) => id === highlighted) ?? model.entries[0];
   const blockedBy = (ctx: OutcomesViewContext) => ctx.plans === undefined
     ? 'Inspect a project to find its approved plan.'
-    : ctx.plans.kind === 'none' ? 'No approved plan yet. Outcomes run against an approved straddle-integration-plan.md or straddle-migration-plan.md.' : undefined;
+    : ctx.plans.kind === 'none' ? 'No approved plan yet. Approve an integration or migration plan to try these.' : undefined;
 
   // Runs `next` with the approved plan, once the session is in Sandbox.
   function withPlan(ctx: OutcomesViewContext, next: (file: ApprovedPlanFile) => void) {
@@ -724,7 +727,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       const choice: TestChoice = { kind: 'catalog', entry };
       approval.ask({
         id: 'outcomes-approval', title: 'Try this outcome?',
-        body: `**${entry.inYourWords}** · create with ${entry.createWith}\n\n${outcomeMarkdown(choice)}`,
+        body: outcomeMarkdown(choice),
         options: ['Cancel', 'Start experiment'],
         onPick: index => index === 1 ? submit(ctx, { kind: 'experiment', planFile: file, choice }) : approval.close(),
       });
@@ -828,10 +831,12 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       }
 
       const entry = entryOf(model)!;
-      const wide = rect.columns >= LABELS_MIN_COLUMNS;
       const createWith = entries.reduce((most, item) => Math.max(most, widthOf(plainCell(item.createWith))), 0);
+      // Both columns only while the developer's words stay readable. The details always name the recipe.
+      const words = rect.columns - createWith - 3;
+      const wide = words >= WORDS_MIN_COLUMNS;
       const checkCount = `${checks.length} required ${checks.length === 1 ? 'check' : 'checks'}`;
-      const detail = { id: 'outcomes-detail', label: 'Outcome', source: `**${entry.inYourWords}**\n\n${outcomeMarkdown({ kind: 'catalog', entry })}`, mono };
+      const detail = { id: 'outcomes-detail', label: 'Outcome', source: outcomeMarkdown({ kind: 'catalog', entry }), mono };
       const detailRows = ctx.inspectorOpen ? 0 : StraddleMarkdown(frame, { ...rect, rows: 0 }, detail);
       const plan = planScopes(model.plans);
       drawFields(frame, rect, [
@@ -842,7 +847,8 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
         } : {
           label: 'Plan', rows: 1, min: 0, yields: 3, gapAfter: true,
           draw: (area: Rect) => {
-            const count = `${checks.length ? checkCount : 'no Verification table'}${plan.length > 1 ? ` · plan ${plan.findIndex(({ file }) => file === selectedPlanFile) + 1} of ${plan.length}` : ''}`;
+            const position = plan.length > 1 ? `${plan.findIndex(({ file }) => file === selectedPlanFile) + 1} of ${plan.length} · ` : '';
+            const count = `${position}${checks.length ? checkCount : 'no Verification table'}`;
             const x = plan.length > 1
               ? drawButtons(frame, area, mono, [{ id: PLAN, label: `T ${selectedPlanFile}`, onPress: () => nextPlan(ctx) }]) + 1
               : text(frame, area.x, area.y, selectedPlanFile!, styles.base, area) + 2;
@@ -850,11 +856,11 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
           },
         },
         {
-          rows: entries.length + 1, min: 3, yields: 4, gapAfter: true,
+          rows: entries.length + 1, min: 3, yields: 4,
           draw: area => StraddleTable(frame, area, {
             id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: entry.id, autoFocus: true, wheelAsArrows: true, style: styles.base,
             columns: [
-              { label: 'In your words', ...(wide ? { width: Math.max(20, area.columns - createWith - 3) } : {}) },
+              { label: 'In your words', ...(wide ? { width: words } : {}) },
               ...(wide ? [{ label: 'Create with' }] : []),
             ],
             rows: entries.map(item => ({ value: item.id, cells: [plainCell(item.inYourWords), ...(wide ? [plainCell(item.createWith)] : [])] })),
@@ -866,9 +872,9 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
           }),
         },
         {
-          rows: detailRows, min: 0, yields: 0, gapAfter: true,
-          // Two rows of it would say nothing, so it shows whole sections or stays in the Inspector.
-          draw: area => { if (area.rows >= 3) StraddleMarkdown(frame, area, detail); },
+          // A blank row sets it apart from the table. Two rows of text would say nothing, so then it stays in the Inspector.
+          rows: detailRows && detailRows + 1, min: 0, yields: 0, gapAfter: true,
+          draw: area => { if (area.rows >= 4) StraddleMarkdown(frame, { ...area, y: area.y + 1, rows: area.rows - 1 }, detail); },
         },
         {
           rows: 1, min: 0, yields: 1,
@@ -887,7 +893,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       const model = modelOf(ctx);
       const entry = entryOf(model);
       const source = entry
-        ? `**${entry.inYourWords}**\n\nCreate with ${entry.createWith}\n\n${outcomeMarkdown({ kind: 'catalog', entry })}`
+        ? outcomeMarkdown({ kind: 'catalog', entry })
         : model.catalog.kind === 'unavailable' ? model.catalog.reason : '';
       StraddleMarkdown(frame, rect, { id: 'outcomes-inspector', label: 'Outcome', source, surface: 'card', mono: ctx.mono });
     },
@@ -918,10 +924,10 @@ interface HostedView<C> {
 }
 
 export function createViewScreen<C>({ view, title, environment, mono, enter, keys, context, cancel }: HostedView<C>) {
-  let focused = '';
+  let at: Frame | undefined;
   let inline = false;
   const ctx = () => context(done => screen.finish(done), inline);
-  const typing = () => TEXT_FIELDS.some(id => focused.startsWith(id));
+  const typing = () => TEXT_FIELDS.some(id => at?.focused.startsWith(id));
   const stop = () => screen.finish(cancel);
   const screen = createScreen({
     mono, home: view.focusTarget(), cancel: stop,
@@ -950,7 +956,7 @@ export function createViewScreen<C>({ view, title, environment, mono, enter, key
     },
     escape: () => ({ label: 'Cancel', run: stop }),
     body(frame, rect) {
-      focused = frame.focused;
+      at = frame;
       inline = view.renderInspector !== undefined && frame.rect.columns >= INSPECTOR_INLINE_MIN_COLUMNS;
       let main = rect;
       if (inline) {
@@ -964,9 +970,9 @@ export function createViewScreen<C>({ view, title, environment, mono, enter, key
         view.renderInspector!(frame, { ...inner, y: inner.y + 2, rows: inner.rows - 2 }, ctx());
       } else view.render(frame, main, ctx());
       if (view.dialogOpen()) {
-        screen.open(at => {
-          const spec = view.dialog?.(at, ctx());
-          if (spec) screen.drawDialog(at, spec);
+        screen.open(() => {
+          const spec = view.dialog?.(frame, ctx());
+          if (spec) screen.drawDialog(frame, spec);
         }, view.dialogOpen);
       }
     },
@@ -1045,7 +1051,7 @@ export function createQuickstartDiscardScreen(
         onHighlight: next => { index = next; },
         onSelect: next => next === 1 ? confirm() : keep(),
       });
-      if (approval.isOpen()) screen.open(at => { screen.drawDialog(at, approval.dialog(at, mono)!); }, approval.isOpen);
+      if (approval.isOpen()) screen.open(() => { screen.drawDialog(frame, approval.dialog(frame, mono)!); }, approval.isOpen);
     },
   });
   return screen;
@@ -1096,7 +1102,7 @@ export function createOutcomesScreen(
   { environment, plans, catalog, initialPlanFile }: OutcomesPickerOptions, mono: boolean, answer: (payload: OutcomeSubmitPayload | null) => void,
 ) {
   return createViewScreen<OutcomesViewContext>({
-    view: createOutcomesView(), title: 'Sandbox outcomes', environment, mono, enter: 'Try outcome',
+    view: createOutcomesView(), title: 'Sandbox outcomes', environment, mono, enter: 'Try',
     keys: { r: 'Required checks', w: 'Own words', t: 'Plan' },
     cancel: () => answer(null),
     context: (finish, inspectorOpen) => ({
