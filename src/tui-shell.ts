@@ -991,15 +991,16 @@ export interface StraddleMarkdownOptions extends Omit<ScrollAreaProps, 'lines' |
 export function StraddleMarkdown(frame: Frame, rect: Rect, options: StraddleMarkdownOptions): number {
   const { source, surface = 'canvas', mono: monoOpt, ...scrollProps } = options;
   const styles = createStraddleStyles(monoOpt ?? isMonoFrame(frame));
+  const panel = surface === 'card' ? styles.panel : styles.base;
   let panes = markdownPanes.get(frame.styles);
   if (!panes) markdownPanes.set(frame.styles, panes = new Map());
   let layout = panes.get(options.id);
-  if (!layout) panes.set(options.id, layout = markdownOn(frame.styles, frame.theme, surface === 'card' ? styles.panel : styles.base));
+  if (!layout) panes.set(options.id, layout = markdownOn(frame.styles, frame.theme, panel));
   // The last column belongs to the scrollbar.
   const lines = layout(source, Math.max(1, Math.min(rect.columns - 1, MARKDOWN_COLUMNS)));
   if (rect.rows < 1) return lines.length;
   StraddleScrollArea(frame, rect, {
-    ...scrollProps, total: lines.length, focusable: lines.length > rect.rows,
+    style: panel, ...scrollProps, total: lines.length, focusable: lines.length > rect.rows,
     renderViewport: (view, offset) => drawStraddleMarkdown(frame, view, lines, offset),
   });
   return lines.length;
