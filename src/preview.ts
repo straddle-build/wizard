@@ -416,6 +416,18 @@ export class Workspace extends Prompter {
     return action.kind === 'input' ? action.value : null;
   }
 
+  async showReport(report = this.takeBlocks()) {
+    await this.show(this.page({ kind: 'info', title: 'Run report', detour: true, ...this.body(report) }));
+  }
+
+  async showLog() {
+    const path = await writeLog(this.repo);
+    if (path) openFile(path);
+    await this.show(this.page({
+      kind: 'info', title: 'Session log', detour: true, lines: [path ? clean(path) : 'No session log was recorded.'],
+    }));
+  }
+
   private async showConfigurationDetails(details: readonly string[]) {
     await this.show(this.page({
       kind: 'info', title: 'Configuration details', detour: true,
@@ -566,7 +578,8 @@ export class Workspace extends Prompter {
     type Outcome = (Extract<CheckMessage, { kind: 'ready' | 'failed' }> & { readonly current: string }) | null;
     const approved = plan.actions.filter(({ id }) => setupOpts.approvedActions.includes(id));
     const totalChecks = 1 + approved.filter(({ id }) => id !== 'download-skills').length + (client ? 1 : 0);
-    let running = 'Checking Straddle skills…';
+    let running = setupOpts.approvedActions.includes('download-skills')
+      ? 'Downloading and verifying Straddle skills…' : 'Checking Straddle skills…';
     let current = true;
     const cancel = () => {
       current = false;
@@ -898,7 +911,7 @@ export class Workspace extends Prompter {
             ? `${planRevisionSubject} now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
             : `${planRevisionSubject} now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
-          mode === 'manual' ? launcher && !chosenMode ? `${nestedAgentHint(launcher)}, or change Handoff to launch ${label}.` : `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
+          mode === 'manual' ? launcher === client ? `${nestedAgentHint(launcher)}, or change Handoff to launch ${label}.` : `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
           ...(status ? [status.progress, ...(planRevision ? [] : ['Decisions in a saved plan take precedence. To change the plan, review it with your agent.'])] : []),
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',
@@ -996,7 +1009,7 @@ export class Workspace extends Prompter {
             ...(!hasDownload ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
             { label: 'Back to draft', value: 'back' },
           ];
-          const declineNote = 'Declining sends zero network requests and keeps your draft.';
+          const declineNote = 'Declining sends zero network requests for this setup and keeps your draft.';
           const consent = await this.show(this.page({
             kind: 'menu',
             title: promptTitle,
@@ -1302,15 +1315,8 @@ export class Workspace extends Prompter {
       if (picked === 'reconnect') return { kind: 'retry', repo: this.repo, reconnectSandbox: true, step: recoveryStep };
       if (picked === 'retry') return { kind: 'retry', repo: this.repo, reconnectSandbox: false, step: recoveryStep };
       if (picked === 'edit') return { kind: 'edit', repo: this.repo };
-      if (picked === 'report') {
-        await this.show(this.page({ kind: 'info', title: 'Run report', detour: true, ...this.body(report) }));
-      } else {
-        const path = await writeLog(this.repo);
-        if (path) openFile(path);
-        await this.show(this.page({
-          kind: 'info', title: 'Session log', detour: true, lines: [path ? clean(path) : 'No session log was recorded.'],
-        }));
-      }
+      if (picked === 'report') await this.showReport(report);
+      else await this.showLog();
     }
     return undefined;
   }

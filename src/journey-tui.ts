@@ -276,7 +276,7 @@ export function drawLiveStatusPanel(
         value: step.skill,
         cells: [step.mark, step.title, ...(medium ? [step.handoff] : []), ...(wide ? [step.progress] : []), step.fileStatus],
       })),
-      current: steps.find(step => step.mark === '▶')?.skill,
+      current: model.activeStep,
     },
     rest: [
       ...steps.filter(step => (step.mark === '▶' || step.tone === 'danger') && cut(step)).map((step): Note => ({
@@ -523,9 +523,11 @@ function createScreen(spec: ScreenSpec) {
   function drawFooter(frame: Frame, rect: Rect, margin: number) {
     const { label, tone } = spec.escape();
     const exit = `Esc ${label}`;
-    const hints = keymap.help().map(entry => ({ ...entry, keys: [
-      entry.action === 'scroll' ? 'PgDn' : entry.action === 'select' ? 'enter' : entry.keys[0]!.toUpperCase(),
-    ] }));
+    const hints = keymap.help().map(entry => ({
+      ...entry, keys: [
+        entry.action === 'scroll' ? 'PgDn' : entry.action === 'select' ? 'enter' : entry.keys[0]!.toUpperCase(),
+      ]
+    }));
     drawShellFooter(frame, rect, {
       mono, toast: spec.toast?.(), rightHint: exit, ...(tone ? { rightHintTone: tone } : {}),
       entries: fitHints(hints, rect.columns - margin * 2 - widthOf(exit) - 2),
@@ -918,9 +920,8 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
 
   function openContext(editor: RevisionContextEditorModel) {
     const known = (value: string) => value && value !== 'unknown';
-    const languages = !known(editor.language) || editor.languages.includes(editor.language)
-      ? editor.languages : [editor.language, ...editor.languages];
-    let language = languages.includes(editor.language) ? editor.language : languages[0] ?? editor.language;
+    const languages = editor.languages.includes(editor.language) ? editor.languages : [editor.language, ...editor.languages];
+    let language = editor.language;
     let framework = known(editor.framework) ? editor.framework : '';
     screen.open(frame => {
       const { panel, panelMuted, badge } = screen.styles;

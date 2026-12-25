@@ -897,6 +897,16 @@ esac
   assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
 });
 
+test('CLI: audit --fix with closed input inside an agent does not implicitly launch a second agent', async () => {
+  const repo = nextRepo();
+  const claude = fakeClaude();
+  const result = await runWizard(['audit', '--fix'], { cwd: repo, claude, env: { CLAUDE_CODE_SESSION_ID: 'host' } });
+  assert.equal(result.code, 130, result.stdout + result.stderr);
+  assert.match(result.stdout, /Manual remediation needs input/);
+  assert.equal(existsSync(join(repo, WIZARD_DIR)), false);
+  assert.deepEqual(claude.calls().filter(call => call.includes('--settings')), []);
+});
+
 test('CLI: audit --fix with closed stdin runs automated remediation for an explicit working client', async () => {
   const repo = nextRepo();
   const claude = fakeClaude();
@@ -928,7 +938,9 @@ test('CLI: audit --fix with closed stdin runs automated remediation for an expli
       { steps: ['06-recover'], writes: [{ path: 'src/webhooks.ts', content: '// fixed\n' }, { path: 'straddle-audit-report.md', content: reportAfter }], text: 'STRADDLE_HANDOFF {"skill":"straddle-audit","status":"findings","next":"done"}' },
     ],
   });
-  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], { cwd: repo, claude });
+  const r = await runWizard(['audit', '--fix', '--client', 'claude', '--mode', 'auto'], {
+    cwd: repo, claude, env: { CLAUDE_CODE_SESSION_ID: 'host' },
+  });
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(readFileSync(join(repo, 'src/webhooks.ts'), 'utf8'), '// fixed\n');
   assert.equal(readReceipt(repo).state, 'completed');

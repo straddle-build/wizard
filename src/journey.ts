@@ -36,7 +36,7 @@ import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL,
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, labels, names, setupCatalog, type AgentChoice, type Answers, type DetectedSdk } from './integration-draft.ts';
-import { offerLog, redact } from './log.ts';
+import { offerLog, openFile, redact, writeLog } from './log.ts';
 import {
   FILE_LEGEND, HANDOFF_LEGEND, buildLiveStatusViewModel, buildReadinessViewModel,
   type BuildReadinessViewOptions, type JourneyPickerViewModel, type ReadinessViewModel, type RevisionFieldKey, type RevisionFieldRow, type RevisionViewModel,
@@ -59,6 +59,7 @@ import { StateFileError } from './state-files.ts';
 import { cliStore, environmentEnv, modelMatches, sandboxConflict, sandboxEnv, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
+import { resolveDisplayMode } from './tui-app.ts';
 import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { LaunchChoice, Workspace } from './preview.ts';
@@ -487,12 +488,15 @@ export async function prepareSandbox(
 
 // ---------- Native screens ----------
 
-// The native screens for a run in a full terminal without a Workspace, or null to keep the plain prompts. Everything a
-// screen shows is still printed first, so it stays in the scrollback. Loaded only here: Node 22 can't resolve tui.
+// Named Workspace commands yield their terminal to the native pickers and editor. The integration
+// workspace has its own draft, and the Workspace prompter always formats its buffered text as plain.
 async function journeyTui({ workspace, io, env, yes, noInput }: JourneyOptions) {
-  if (workspace || yes || noInput || isCiEnv(env) || io.display !== 'tui') return null;
+  if (yes || noInput || isCiEnv(env) || (workspace && !workspace.section)) return null;
+  const streams = { input: io.input, output: io.output, env };
+  if ((workspace ? resolveDisplayMode(streams) : io.display) !== 'tui') return null;
+  workspace?.release();
   const screens = await import('./journey-tui.ts');
-  return { ...screens, streams: { input: io.input, output: io.output, env } };
+  return { ...screens, streams };
 }
 
 type NativeOutcome<T> = { readonly kind: 'select'; readonly value: T | null } | { readonly kind: 'shortcut'; readonly key: string };
@@ -826,11 +830,10 @@ async function revisePlainAnswers(params: {
   // Keeps a detected SDK in step with a corrected language. False when the language has none, so the SDK needs an answer.
   const followLanguage = () => {
     if (state.sdkSource !== 'detected') return true;
-    const detected = detectSdkForContext(context);
-    if (!detected) return false;
+    const detected = detectSdkForContext(context) ?? 'not decided';
     if (detected !== state.sdk) state.choicesEdited = true;
     state.sdk = detected;
-    return true;
+    return detected !== 'not decided';
   };
   const answerRows = (changed: ReadonlySet<string> = new Set()): RevisionFieldRow[] => {
     const deliveryValue = state.selectedDelivery?.source === 'developer' ? state.selectedDelivery.value : currentDelivery().value;
@@ -889,7 +892,7 @@ async function revisePlainAnswers(params: {
       onApplyContext: (language, framework) => edit(() => {
         if (language !== context.language.value) context.language = { value: language, source: 'developer' };
         if (framework !== context.framework.value) context.framework = { value: framework, source: 'developer' };
-        if (!followLanguage()) apply('sdk', 'not decided');
+        followLanguage();
       }),
       onRevert: () => edit(revert),
     });
@@ -1239,7 +1242,7 @@ async function chooseHandoff(
   let choice: AgentChoice | null = null;
   let mode = opts.mode ?? receipt.mode;
   const handoffShortcuts: readonly InteractiveShortcut<typeof REVISED>[] | undefined = (
-    opts.io.isInteractive && !opts.workspace
+    opts.io.isInteractive && (!opts.workspace || opts.workspace.section)
       ? [
         ...(revise ? [{
           key: 'b',
@@ -1354,12 +1357,12 @@ async function chooseMode<T = never>(
   const options: Option<Mode>[] = [
     { label: names.auto, value: 'auto', hint: `Start ${state.label} in this terminal` },
     // The native picker explains a nested agent above its rows.
-    { label: names.manual, value: 'manual', hint: launcher && !tui ? nestedAgentHint(launcher) : 'Copy the handoff into your own conversation' },
+    { label: names.manual, value: 'manual', hint: launcher === client && !tui ? nestedAgentHint(client) : 'Copy the handoff into your own conversation' },
   ];
   const defaultIndex = ready && !launcher ? 0 : 1;
   const picked = tui
-    ? await pickNative<Mode | T>(tui, { title, environment: journeyEnvironment(opts), options, defaultIndex, nestedAgent: launcher }, shortcuts)
-    : await io.choose<Mode | T | null>(title, [...options, { label: 'Cancel', value: null }], defaultIndex, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
+    ? await pickNative<Mode | T>(tui, { title, environment: journeyEnvironment(opts), options, defaultIndex, nestedAgent: launcher === client ? launcher : null }, shortcuts)
+    : await io.choose<Mode | T | null>(title, [...options, { label: 'Cancel', value: null }], defaultIndex, fix && ready ? options[defaultIndex]!.value : undefined, undefined, undefined, shortcuts);
   if (!picked && fix && io.pipedEof && !ready) {
     io.say(auditAgentIssue(state) ?? `Use a ${state.label} executable that accepts multiline prompts.`);
   }
@@ -1679,7 +1682,7 @@ export function setupReadinessView<T extends string = never>(
 
 // Asks a readiness question on the native screen, on a Workspace page that shows the same view, or as a plain prompt.
 async function askReadiness<T extends string>(opts: JourneyOptions, question: string, view: ReadinessViewModel<T>, signal?: AbortSignal): Promise<T | null> {
-  const tui = await journeyTui(opts);
+  const tui = opts.workspace ? null : await journeyTui(opts);
   if (tui) return tui.runReadinessPromptTui(view, { ...tui.streams, signal });
   opts.workspace?.attach({ readinessView: view });
   return opts.io.choose<T>(question, view.actions, view.defaultIndex, undefined, undefined, signal);
@@ -1698,7 +1701,7 @@ async function runApprovedChecks(
       ...checks, env, signal, onProgress,
       downloadSkills: () => prepareBundle(reporter, { override: opts.bundlePath, env, signal }),
     });
-  const tui = await journeyTui(opts);
+  const tui = workspace ? null : await journeyTui(opts);
   if (!tui && !workspace) return run(io, ({ title }) => io.say(`  ${title}`));
 
   const controller = new AbortController();
@@ -1811,7 +1814,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     for (const line of plan.offlineSummary) opts.io.say(`  ${sanitize(line)}`);
     opts.io.say('  Will run:');
     for (const line of plan.actionSummary) opts.io.say(`    • ${sanitize(line)}`);
-    const cancelNote = 'Cancel sends zero network requests. Downloading skills only skips Sandbox checks.';
+    const cancelNote = 'Cancel sends zero network requests for this setup. Downloading skills only skips Sandbox checks.';
     opts.io.say(`  ${cancelNote}`);
     opts.io.say(`  ${plan.separateApprovalsNote}`);
     const title = 'Run setup checks?';
@@ -3556,10 +3559,14 @@ async function offerInteractiveStopRecovery(
   io.say();
   for (const line of formatStopRecoveryLines(recovery, 'plain').slice(1)) io.say(`  ${line}`);
   io.say();
+  const tui = opts.workspace ? null : await journeyTui(opts);
+  const fullScreen = Boolean(tui || opts.workspace);
   const view = buildStopRecoveryView(recovery, {
     items,
     changedFiles: receipt.sessions.at(-1)?.changedFiles,
     continueCommand: `\`${continueCommand}\``,
+    canOpenLog: fullScreen && opts.offerLog && readObservedEvents(eventsPath(receipt.repo)).events.length > 0,
+    canEditAnswers: fullScreen && !!context.bundle && !!receipt.context.choices && programFor(receipt.program).asksChoices,
   });
   const options = view.actions.map(({ id, label }) => ({ label, value: id }));
   const report = (to: Prompter) => printReport(to, receipt, progressSnapshot, context.bundle ?? null, opts.env, {
@@ -3567,23 +3574,40 @@ async function offerInteractiveStopRecovery(
     environment,
     sandbox: opts.sandbox,
   });
-  const tui = await journeyTui(opts);
   // The report can ask to finish without Go Live, which a read-only dialog can't. It prints in the scrollback then.
   const reportLines = tui && !goLiveSkippable(items) ? await reportText(io, report) : undefined;
-  opts.workspace?.attach({ stopRecoveryView: view });
   for (; ;) {
     active.settled = EXIT_CODE[receipt.state];
+    opts.workspace?.attach({ stopRecoveryView: view });
     const pick = tui ? await tui.runStopRecoveryTui(view, { ...tui.streams, reportLines }) : await io.choose('Next', options, 0);
     io.say();
     if (pick === 'report') {
       await report(io);
       if (receipt.state !== 'blocked' && receipt.state !== 'aborted') return EXIT_CODE[receipt.state];
+      await opts.workspace?.showReport();
       io.say();
       continue;
+    }
+    if (pick === 'log') {
+      if (opts.workspace) await opts.workspace.showLog();
+      else {
+        const path = await writeLog(receipt.repo);
+        if (path) {
+          openFile(path);
+          io.say(`Opened ${path}`);
+        }
+      }
+      continue;
+    }
+    if (pick === 'edit' && context.bundle) {
+      const edited = await reviseReceiptChoices(io, receipt, opts, context.bundle, items, undefined, false);
+      if (!edited.changed && !edited.agentChanged) continue;
+      return restartAfterEdit(receipt, opts, context.bundle, items, edited);
     }
     if (pick === 'reconnect' || pick === 'retry') {
       return retryStep(opts, { reconnectSandbox: pick === 'reconnect', step: targetStep });
     }
+    if (!fullScreen && opts.offerLog && receipt.mode === 'auto') await offerLog(io, receipt.repo);
     return EXIT_CODE[receipt.state];
   }
 }
@@ -3604,11 +3628,20 @@ async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, 
       const recovered = await offerInteractiveStopRecovery(io, receipt, opts, { now: latest, bundle: ready.bundle });
       if (recovered !== null) return recovered;
     }
-    return await printReport(io, receipt, latest, ready.bundle, opts.env, {
+    const code = await printReport(io, receipt, latest, ready.bundle, opts.env, {
       leadRecovery: !opts.workspace && !io.isInteractive,
       environment: journeyEnvironment(opts),
       sandbox: opts.sandbox,
     });
+    if (receipt.mode === 'auto' && opts.offerLog && readObservedEvents(eventsPath(receipt.repo)).events.length) {
+      active.settled = code;
+      if (opts.workspace && !opts.workspace.section) opts.workspace.logAvailable = true;
+      else {
+        opts.workspace?.release();
+        await offerLog(io, receipt.repo);
+      }
+    }
+    return code;
   } finally {
     auditFollowUp = false;
   }
@@ -4068,16 +4101,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   }
   io.say();
   if (skills.includes('straddle-audit')) showAuditFindings(io, receipt);
-  const code = await printSessionReport(io, receipt, steps, atEnd, ready, opts);
-  if (opts.offerLog && readObservedEvents(eventsFile).events.length) {
-    active.settled = code;
-    if (opts.workspace && !opts.workspace.section) opts.workspace.logAvailable = true;
-    else {
-      opts.workspace?.release();
-      await offerLog(io, repo);
-    }
-  }
-  return code;
+  return printSessionReport(io, receipt, steps, atEnd, ready, opts);
 }
 
 function interrupted(io: Prompter, receipt: Receipt, session: SessionRun, reason: string, env: NodeJS.ProcessEnv): void {
@@ -4780,7 +4804,7 @@ async function ensureUpfrontReadiness(
       for (const line of plan.offlineSummary) io.say(`  ${sanitize(line)}`);
       io.say('  Will run:');
       for (const line of plan.actionSummary) io.say(`    • ${sanitize(line)}`);
-      const declineNote = 'Declining sends zero network requests.';
+      const declineNote = 'Declining sends zero network requests for these Sandbox checks.';
       io.say(`  ${declineNote}`);
       io.say(`  ${plan.separateApprovalsNote}`);
       const title = 'Check Sandbox access before starting?';

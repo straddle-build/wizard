@@ -377,7 +377,7 @@ export function buildAgentContext(bundle?: Bundle, command = wizardCommandTokens
   const actions = (Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[]).map(name => programAction(command, name));
   const add = actions.find(item => item.id === 'add')!;
   actions.unshift(buildAction(command, {
-    ...discovery, id: 'home', title: 'Open Wizard Home', summary: 'Ask a question or browse tasks without inspecting a project.',
+    ...discovery, id: 'home', effects: pluginEffects, title: 'Open Wizard Home', summary: 'Ask a question or browse tasks without inspecting a project.',
     argv: [], flags: ['--plain', '--preview'], output: 'interactive', prerequisites: ['Interactive terminal'],
     handoff: 'Open Wizard in a terminal. Choose a project before starting project work.',
     next: ['ask', 'which', 'integration', 'resume', 'playbook.list'],

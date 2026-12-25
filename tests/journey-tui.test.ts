@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
@@ -15,7 +18,7 @@ import { newReceipt, type Receipt } from '../src/receipt.ts';
 import { buildStopRecoveryView, diagnoseStop, type StopRecoveryActionId, type StopRecoveryViewModel } from '../src/recovery.ts';
 import { computeRevisionImpact, type DraftSnapshot } from '../src/revision.ts';
 import { PALETTE } from '../src/tui-theme.ts';
-import { createFrameHarness, tuiTestOptions, VIEWPORTS, type FrameHarness, type ViewportSize } from './tui-frame.ts';
+import { createFrameHarness, fullTerminal, tuiTestOptions, VIEWPORTS, type FrameHarness, type ViewportSize } from './tui-frame.ts';
 
 const rich = tuiTestOptions(10_000);
 const ROOT = join(import.meta.dirname, '..');
@@ -131,6 +134,47 @@ test('the view models load where the optional tui package is missing', () => {
   assert.equal(stdout.trim(), 'Checks function', stderr);
 });
 
+test('without tui, guided readiness and stop recovery stay numbered; --yes never retries', async t => {
+  const hook = registerHooks({
+    resolve(name, context, next) {
+      if (name === 'tui' || name.startsWith('tui/')) throw Object.assign(new Error(name), { code: 'ERR_MODULE_NOT_FOUND' });
+      return next(name, context);
+    }
+  });
+  t.after(() => hook.deregister());
+  const { start } = await import('../src/journey.ts');
+  const { Prompter } = await import('../src/ui.ts');
+  const root = mkdtempSync(join(tmpdir(), 'wizard-fallback-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bundlePath = join(root, 'bundle');
+  mkdirSync(join(bundlePath, 'skills', 'straddle-plan'), { recursive: true });
+  writeFileSync(join(bundlePath, 'plugin.json'), '{"version":"0.1.2"}');
+  writeFileSync(join(bundlePath, 'skills', 'straddle-plan', 'SKILL.md'), '# Plan');
+  for (const flag of ['numbered', 'plain', 'yes']) {
+    const terminal = fullTerminal(t);
+    const io = new Prompter(terminal.input, terminal.output, flag === 'plain');
+    const repo = join(root, flag);
+    mkdirSync(repo);
+    const run = start('plan', {
+      repo, io, bundlePath, yes: flag === 'yes', client: 'claude', mode: 'auto', exclude: [], offerLog: false,
+      env: { HOME: root, PATH: '', STRADDLE_WIZARD_OFFLINE: '1' },
+    });
+    await terminal.play([
+      [/Ready\?[^]*Choose \[1\]/, '\r'],
+      [/What do you want to build\?[^]*Choose:/, '1\r'],
+      [/How does your business use Straddle\?[^]*Choose:/, '1\r'],
+      [/Which Straddle SDK\?[^]*Choose:/, '1\r'],
+      [/1\) Switch to Use existing session[^]*2\) Stop here[^]*Choose:/, '2\r'],
+    ]);
+    if (flag !== 'yes') {
+      await terminal.play([[/Action to unblock:[^]*1\) Retry Plan[^]*2\) View full report[^]*3\) Stop here[^]*Choose \[1\]/, '3\r']]);
+    }
+    assert.equal(await run, 1, terminal.written());
+    if (flag === 'yes') assert.doesNotMatch(terminal.written(), /1\) Retry Plan/);
+    assert.ok(terminal.modes.every(mode => !mode.altScreen));
+  }
+});
+
 test('a setup check keeps one row from planned to running to verified', () => {
   const row = (model: ReturnType<typeof readiness>, id: string) => {
     const found = model.rows.filter(item => item.id === id);
@@ -191,6 +235,15 @@ test('live status marks the same current step and completed steps as plain outpu
     const complete = formatProgramRunStatus({ items, currentAction: '', waitingForUser: true, waitingDetail: '' })[0]!.replace('Complete: ', '');
     assert.equal(model.completed, complete === 'None yet' ? 0 : complete.split(', ').length);
   }
+});
+
+test('a short live table scrolls to the resumed step, not the first step with opened files', rich, async () => {
+  const model = buildLiveStatusViewModel({
+    title: 'Resume', environment: 'sandbox', observed: true, currentAction: '', waitingForUser: true, waitingDetail: '',
+    items: steps(0, { 'straddle-setup': { entered: 2 } }), start: 'straddle-go-live', actions: launch().actions,
+  });
+  const { h } = await launchScreen(VIEWPORTS.tiny, false, model);
+  assert.match(h.text(), /▶ Go Live/);
 });
 
 test('only a problem reading progress is drawn as a warning, not the notes about the session', rich, async () => {
@@ -614,6 +667,21 @@ test('Done editing can be reached with Tab, and keeps the focus through a termin
   h.resize(40, 12);
   h.press('enter');
   assert.deepEqual(calls, ['done']);
+});
+
+test('a framework-only edit keeps an unknown language', rich, async () => {
+  const { createAnswerRevisionController } = await tui();
+  const state = draft();
+  const model = state.getModel();
+  const h = await draw(createAnswerRevisionController({
+    ...state, getModel: () => ({ ...model, contextEditor: { ...model.contextEditor!, language: 'unknown' } }),
+  }));
+  h.press('5');
+  h.press('tab');
+  h.press('ctrl+u');
+  h.type('Custom');
+  h.press('enter');
+  assert.deepEqual(state.calls, ['context=unknown/Custom']);
 });
 
 test('language and framework are edited together, and a blank framework keeps the current one', rich, async () => {

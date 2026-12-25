@@ -212,6 +212,7 @@ export interface LiveStatusViewModel<T extends string = string> {
   readonly completed: number;
   readonly total: number;
   readonly meterValue: number;
+  readonly activeStep?: SkillName;
   readonly steps: readonly LiveStepRow[];
   readonly readinessSummary: readonly (readonly [string, string])[];
   readonly notes: readonly string[];
@@ -281,6 +282,7 @@ export function buildLiveStatusViewModel<T extends string = string>(
     completed,
     total: items.length,
     meterValue: meter(completed, items.length),
+    activeStep: items[active]?.skill,
     steps: items.map((item, i) => stepRow(item, i === active, observed, program)),
     readinessSummary: (opts.readinessSummary ?? []).map(([label, value]) => [oneLine(label), oneLine(value)] as const),
     notes: cleanLines(opts.notes),

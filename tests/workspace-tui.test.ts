@@ -445,6 +445,24 @@ test('widening past scrollable details returns focus to choices and text input',
   assert.deepEqual(input.actions, [{ kind: 'input', value: 'Remix' }]);
 });
 
+test('named menus and integration results bind each available stop action before type-to-filter', rich, async t => {
+  const saved = newReceipt({ repo: tmpdir(), program: 'integration', pid: process.pid });
+  saved.state = 'blocked';
+  const { items, recovery } = diagnoseSavedStop(saved, { env: { HOME: tmpdir(), PATH: '' } });
+  const stopRecoveryView = buildStopRecoveryView(recovery, { items, canOpenLog: true, canEditAnswers: true });
+  for (const kind of ['menu', 'result'] as const) {
+    for (const [index, key] of ['r', 'T', 'v', 'L', 'e', 'escape'].entries()) {
+      const { terminal: screen, app, actions } = await terminal(t, {
+        kind, title: recovery.headline, stopRecoveryView, items: stopRecoveryView.actions.map(({ label }) => ({ label })),
+      });
+      if (key === 'escape') app.press(key);
+      else app.type(key);
+      screen.release();
+      assert.deepEqual(actions, [key === 'escape' ? { kind: 'back' } : { kind: 'choose', index }], `${kind}: ${key}`);
+    }
+  }
+});
+
 test('structured views lead with what to do next, and Enter in their details never picks an action', rich, async t => {
   const saved = newReceipt({ repo: tmpdir(), program: 'integration', pid: process.pid });
   saved.state = 'blocked';

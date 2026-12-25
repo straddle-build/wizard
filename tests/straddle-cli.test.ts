@@ -569,29 +569,44 @@ test('Workspace carries an optional MCP failure through launch without repeating
   }
 });
 
-test('native readiness screens run the approved checks live, and Esc cancels them with the terminal restored', { skip: !canRunTuiTests() }, async t => {
-  for (const cancel of [false, true]) {
+test('native readiness screens send no requests on Cancel and stop live checks on Esc', { skip: !canRunTuiTests() }, async t => {
+  const server = await releaseServer([{ tag: `v${SKILLS_PLUGIN_VERSION}` }]);
+  t.after(() => server.close());
+  for (const action of ['decline', 'approve', 'cancel']) {
+    const cancel = action === 'cancel';
+    const decline = action === 'decline';
     const { root, cwd, claude, baseEnv, reads } = readinessInstall();
     const { start } = await import(join(root, 'src', 'journey.ts')) as typeof import('../src/journey.ts');
     const { Prompter } = await import(join(root, 'src', 'ui.ts')) as typeof import('../src/ui.ts');
     const env = {
       ...baseEnv, FAKE_CLAUDE_STATE: claude.state, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      STRADDLE_WIZARD_RELEASES: server.url, XDG_CACHE_HOME: tempDir('native-readiness-cache'),
       ...(cancel ? { STUB_MCP_FAILURE: 'hang' } : {}),
     };
     const terminal = fullTerminal(t);
     const run = start('setup', {
-      repo: cwd, env, io: new Prompter(terminal.input, terminal.output), bundlePath: SKILLS_SOURCE,
+      repo: cwd, env, io: new Prompter(terminal.input, terminal.output), bundlePath: decline ? undefined : SKILLS_SOURCE,
       client: 'claude', mode: 'auto', exclude: [], offerLog: false,
     });
     await terminal.play([
       [/Ready\?[^]*Choose \[1\]/, '\r'],
       [/What do you want to build\?[^]*Choose:/, '1\r'],
-      [/Check Sandbox access before starting\?[^]*Run Sandbox checks/, '\r'],
-      ...(cancel ? [[/Checking your setup[^]*Managed API MCP/, '\x1b']] as const : [[/Start Claude Code here\?/, '\x1b']] as const),
     ]);
-    assert.equal(await run, cancel ? 130 : 0, terminal.written());
+    if (decline) {
+      await terminal.play([[/Run setup checks\?[^]*Download skills and run Sandbox checks[^]*Cancel/, '\x1b[B\x1b[B\r']]);
+    } else {
+      await terminal.play([
+        [/Check Sandbox access before starting\?[^]*Run Sandbox checks/, '\r'],
+        [cancel ? /Checking your setup[^]*Managed API MCP/ : /Start Claude Code here\?/, '\x1b'],
+      ]);
+    }
+    assert.equal(await run, cancel || decline ? 130 : 0, terminal.written());
     const readiness = readReceipt(cwd).context.readiness;
-    if (cancel) assert.equal(readReceipt(cwd).state, 'aborted');
+    if (decline) {
+      assert.deepEqual(server.requests, []);
+      assert.deepEqual(reads(), []);
+    }
+    if (cancel || decline) assert.equal(readReceipt(cwd).state, 'aborted');
     else {
       assert.equal(readiness?.cliAuth, 'passed');
       assert.equal(reads().length, 3);

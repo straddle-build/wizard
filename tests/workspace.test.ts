@@ -1522,12 +1522,20 @@ test('Home downloads the skills silently, and leaves offline, unreachable and ed
 
   assert.ok((await bootstrap({ ...cold, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' })).ok);
 
-  const skill = join(downloaded.bundle.path, 'skills', 'straddle-plan', 'SKILL.md');
+  const newer = await releaseServer([{ tag: 'v0.1.3' }]);
+  t.after(() => newer.close());
+  const warm = { ...cold, STRADDLE_WIZARD_RELEASES: newer.url };
+  const upgraded = await bootstrap(warm);
+  assert.ok(upgraded.ok);
+  assert.equal(upgraded.bundle.pluginVersion, '0.1.3');
+  assert.ok(newer.requests.includes('/v0.1.3/SHA256SUMS'));
+
+  const skill = join(upgraded.bundle.path, 'skills', 'straddle-plan', 'SKILL.md');
   appendFileSync(skill, '\nMy local edit.\n');
-  const before = server.requests.length;
-  assert.equal((await bootstrap(cold)).ok, false);
+  const before = newer.requests.length;
+  assert.equal((await bootstrap(warm)).ok, false);
   assert.match(readFileSync(skill, 'utf8'), /My local edit\./);
-  assert.equal(server.requests.length, before);
+  assert.equal(newer.requests.length, before);
 });
 
 test('workspace-check downloads the skills without a confirmation, and Workspace.check renders each milestone', async t => {
@@ -1608,7 +1616,8 @@ test('workspace-check downloads the skills without a confirmation, and Workspace
   const requestCountAfterFirstRun = freshServer.requests.length;
   assert.ok(requestCountAfterFirstRun > 0);
 
-  const downloading = seenPages.find((p) => p.kind === 'busy' && p.title === 'Downloading and verifying Straddle skills…');
+  const downloading = seenPages.find((p) => p.kind === 'busy');
+  assert.equal(downloading?.title, 'Downloading and verifying Straddle skills…');
   assert.deepEqual(downloading?.readinessView?.rows.map(({ glyph, label }) => `${glyph} ${label}`), ['▶ Straddle skills']);
   const agentBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Claude Code…');
   assert.deepEqual(agentBusy?.statusLines, [

@@ -2540,6 +2540,60 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.equal(terminal.input.listenerCount('data'), 0);
   });
 
+  test('named CLI opens native pickers and revision, then restores structured recovery after the report', { skip: !canRunTuiTests() }, async t => {
+    const release = await acquireRunner(t.signal);
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"plan interrupted"}' } });
+    const codex = fakeClients('✓ Logged in as dev@example.com');
+    const terminal = fullTerminal(t);
+    t.after(release);
+    const tty = `
+      Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+      Object.assign(process.stdout, { isTTY: true, columns: 120, rows: 40 });
+    `;
+    const child = spawn(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(tty)}`, join(ROOT, 'src', 'cli.ts'), 'plan'], {
+      cwd: repo, timeout: 15_000,
+      env: {
+        HOME: tempDir('native-cli'), TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1',
+        STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(), FAKE_CLAUDE_STATE: claude.state,
+        PATH: [claude.bin, codex.env.PATH, dirname(process.execPath)].join(':'),
+      },
+    });
+    const closed = once(child, 'close');
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    terminal.input.pipe(child.stdin);
+    child.stdout.pipe(terminal.output);
+    let errors = '';
+    child.stderr.on('data', chunk => { errors += chunk; });
+    await terminal.play([
+      [/Review your project/, '\r'],
+      [/What do you want to build\?/, '\r'],
+      [/How does your business use Straddle\?/, '\r'],
+      [/Where do you want to work\?/, 'b'],
+      [/Change an answer[^]*Products/, '5'],
+      [/Language and framework/, '\x1b[B'.repeat(6) + '\r\r'],
+      [/Decide with my agent/, '5'],
+      [/Language and framework/, '\x1b[A'.repeat(4) + '\r\r'],
+      [/Python/, 'd'],
+      [/Where do you want to work\?/, '\r'],
+      [/How do you want to run the setup\?/, '\r'],
+      [/Start Claude Code here\?/, '\r'],
+      [/View full report[^]*Open session log/, 'v'],
+      [/Run report[^]*Straddle Wizard report/, '\x1b'],
+      [/ACTION[^]*Edit saved answers/, 'e'],
+      [/Change an answer[^]*Products/, '\x1b'],
+      [/ACTION[^]*Retry Plan/, '\x1b'],
+    ]);
+    const [code] = await closed;
+    assert.equal(code, 130, errors + terminal.written());
+    const saved = readReceipt(repo);
+    assert.equal(saved.context.language.value, 'Python');
+    assert.equal(saved.context.choices?.sdk, 'Python');
+    assert.equal(saved.context.sdkSource, 'detected');
+    assert.equal(launches(claude).length, 1);
+  });
+
   test('the native pickers keep B, revise answers in place, and never open for --plain or --yes', { skip: !canRunTuiTests() }, async t => {
     const release = await acquireRunner(t.signal);
     const terminal = fullTerminal(t);

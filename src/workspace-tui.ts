@@ -215,6 +215,9 @@ export class Terminal implements Screen {
     if (page.kind === 'input') return '←→ Edit    Enter Confirm    Esc Back';
     if (page.kind === 'info') return this.overflow ? '↑↓ Scroll    Esc Return' : 'Esc Return';
     if (this.showNav) return page.privacy ? '↑↓ Move   Enter Edit   P Privacy   Esc Back' : '↑↓ Move    Enter Edit    Esc Back';
+    if (page.stopRecoveryView && !this.filter) {
+      return `Enter Select  ${this.overflow ? 'Tab Scroll  ' : ''}Esc Stop`;
+    }
     if (this.filter) {
       if (!this.filter.indices.length) return 'Backspace Edit    Esc Clear filter';
       if (this.overflow && narrow) return '↑↓  Tab Scroll  ↵ Pick  Esc Clear';
@@ -322,6 +325,13 @@ export class Terminal implements Screen {
       if (key.event === 'press' && key.name === 'escape') this.closeInspector(frame);
       return true;
     }
+    if (page.stopRecoveryView && !this.filter && !this.scrolling && key.event === 'press' && key.name === 'char' && !key.alt && !key.ctrl) {
+      const index = page.stopRecoveryView.actions.findIndex(action => action.key === key.text.toUpperCase());
+      if (index >= 0) {
+        this.choose(index, false, key);
+        return true;
+      }
+    }
     if (this.pager) {
       if (key.name === 'pagedown' || key.name === 'pageup') {
         if (key.event === 'press') {
@@ -427,7 +437,8 @@ export class Terminal implements Screen {
       let { label, tag } = items[index]!;
       const pointer = index === current ? '›' : ' ';
       const marker = rail ? `${pointer}${index + 1} ` : index === current ? '> ' : index === page.selected ? '● ' : '  ';
-      const badge = !rail && index === page.selected && !tag ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
+      const badge = !rail && page.stopRecoveryView ? page.stopRecoveryView.actions[index]!.key
+        : !rail && index === page.selected && !tag ? 'In draft' : rail && !this.showNav && tag === 'Choose' ? '' : tag ?? '';
       const width = Math.max(1, rect.columns - 2);
       if (rail && widthOf(marker + label + badge) >= width) {
         if (label === 'Payment updates') label = 'Updates';

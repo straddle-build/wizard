@@ -181,7 +181,7 @@ const tools = [
   { value: 'mcp.add', label: 'Add MCP servers' },
   { value: 'mcp.remove', label: 'Remove MCP servers' },
   { value: 'mcp.tutorial', label: 'MCP tutorial' },
-  { value: 'skill.list', label: 'List skills', hint: 'Check plugin releases and confirm any download' },
+  { value: 'skill.list', label: 'List skills', hint: 'Check plugin releases and download any update' },
   { value: 'skill.run', label: 'Run a skill' },
   { value: 'doctor', label: 'Diagnostics' },
   { value: 'status', label: 'Project status' },

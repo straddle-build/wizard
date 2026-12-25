@@ -176,7 +176,7 @@ async function runUnifiedSetupCheck(): Promise<void> {
         ...plan.offlineSummary,
         'Will run:',
         ...filteredActions.map((a) => `  • ${a.summary} (${a.target})`),
-        'Declining sends zero network requests and keeps your draft.',
+        'Declining sends zero network requests for this setup and keeps your draft.',
         plan.separateApprovalsNote,
       ],
       ['Run setup checks', 'Cancel'],

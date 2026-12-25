@@ -290,7 +290,7 @@ straddle-wizard resume --mode manual
 - **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
 - **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
 
-When a recognized coding agent launched Wizard, **Use existing session** is the default, so Wizard doesn't start a second session inside that agent. To launch one anyway, choose **Launch agent** or pass `--mode auto`.
+When a recognized coding agent launches Wizard, **Use existing session** is the default. To start a second session, choose **Launch agent** or pass `--mode auto`. On resume, Wizard uses the saved mode, including **Launch agent**, unless you pass `--mode`.
 
 In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `straddle-wizard resume` to see what remains.
 
@@ -363,7 +363,7 @@ With `--json`, Wizard writes one document to standard output. Exit code `0` mean
 
 Wizard `0.3.1` accepts Straddle plugin releases in the `0.1.x` range. It selects the newest compatible published release from [straddle-build/skills](https://github.com/straddle-build/skills/releases), excluding drafts and prereleases.
 
-Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Wizard downloads a missing or older release without asking. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
+Each release supplies `straddle-plugin-<version>.zip` and `SHA256SUMS`. Wizard downloads a missing or older release automatically. Two flows ask first unless you pass `--yes`: `ask` and guided setup when Sandbox checks are also pending. Before using a download, Wizard verifies its checksum, plugin version, archive paths, file types, and allowed plugin contents. It reuses an intact cached copy of the selected release.
 
 The cache directory is `${XDG_CACHE_HOME:-~/.cache}/straddle-wizard/plugin`. Its adjacent `release.json` stores the verified content digest. Wizard checks that digest on later uses. An edited or damaged cache requires a fresh download. If the release list is unavailable, Wizard can use the verified release already cached on your machine and reports that choice. Setting `STRADDLE_WIZARD_OFFLINE=1` disables release lookups and downloads and uses only an intact cached release or an explicit `--bundle` or `STRADDLE_WIZARD_BUNDLE`.
 
