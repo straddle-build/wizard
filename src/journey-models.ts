@@ -113,8 +113,9 @@ function checkRows(opts: BuildReadinessViewOptions, completed: readonly string[]
   for (const { id, summary, target } of opts.planActions ?? []) {
     if (started.has(id)) continue;
     rows.push({
-      id, label: CHECKS.find(item => item.id === id)?.label ?? oneLine(id), glyph: '○', status: failure ? 'Not run' : 'Will run',
-      detail: `${oneLine(summary)} (${oneLine(target)})`, tone: 'muted',
+      id, label: CHECKS.find(item => item.id === id)?.label ?? oneLine(id), glyph: '○', status: failure ? 'Not run' : 'Will run', tone: 'muted',
+      // What a check sends and where matters while it is still a question. Once the checks run, it is noise.
+      ...(current || failure ? {} : { detail: `${oneLine(summary)} (${oneLine(target)})` }),
     });
   }
   return rows;
