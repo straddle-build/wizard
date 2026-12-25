@@ -6,7 +6,7 @@ import type { ObservedEvent } from '../src/events.ts';
 import type { SkillName } from '../src/programs.ts';
 import type { StepProgress } from '../src/progress.ts';
 import { newReceipt, type Receipt } from '../src/receipt.ts';
-import { diagnoseStop, formatStopRecoveryLines } from '../src/recovery.ts';
+import { buildStopRecoveryView, diagnoseStop, formatStopRecoveryLines, type StopRecovery } from '../src/recovery.ts';
 
 function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
   const base = newReceipt({ repo: '/tmp/example-app', program: 'integration', pid: process.pid });
@@ -1414,4 +1414,42 @@ test('diagnoseStop handles optional missing MCP rows non-blockingly and distingu
   assert.equal(deniedConflict.canRetryStep, true);
   assert.match(deniedConflict.headline, /access denied \(HTTP 403\)/i);
   assert.match(deniedConflict.signInReason ?? '', /without routing around the denial/i);
+});
+
+const stopped = (patch: Partial<StopRecovery> = {}): StopRecovery => ({
+  kind: 'sandbox-auth', step: 'straddle-integrate', stepTitle: 'Integrate', headline: 'Sign-in needed', summary: 'The login expired.',
+  action: 'Sign in again.', canReconnectSandbox: true, canRetryStep: true, keptAnswers: ['SDK: TypeScript'], recheckItems: ['CLI login'],
+  permissionNote: 'Retrying approves nothing.', plainContinueHint: 'Run `straddle-wizard resume`.', ...patch,
+});
+const actionsOf = (recovery: StopRecovery, opts?: Parameters<typeof buildStopRecoveryView>[1]) =>
+  buildStopRecoveryView(recovery, opts).actions.map(({ key, id, label, primary }) => `${key} ${id}: ${label}${primary ? ' (primary)' : ''}`);
+
+test('buildStopRecoveryView offers only the actions that can work, in a fixed order with one primary', () => {
+  assert.deepEqual(actionsOf(stopped(), { canOpenLog: true, canEditAnswers: true, continueCommand: 'straddle-wizard resume' }), [
+    'R reconnect: Reconnect Sandbox and retry Integrate (primary)',
+    'T retry: Retry Integrate',
+    'V report: View full report',
+    'L log: Open session log',
+    'E edit: Edit saved answers',
+    'Esc stop: Stop here (resume later with straddle-wizard resume)',
+  ]);
+  assert.deepEqual(actionsOf(stopped({ canReconnectSandbox: false }), { hasReport: false }), ['T retry: Retry Integrate (primary)', 'Esc stop: Stop here']);
+  assert.deepEqual(actionsOf(stopped({ canRetryStep: false }), { stopLabel: 'Exit to terminal' }), ['V report: View full report', 'Esc stop: Exit to terminal']);
+});
+
+test('buildStopRecoveryView tones each kind of stop', () => {
+  const tones = (['sandbox-auth', 'agent-auth', 'config', 'mcp-oauth', 'plan-approval', 'step-blocked', 'aborted', 'complete'] as const)
+    .map((kind) => buildStopRecoveryView(stopped({ kind })).tone);
+  assert.deepEqual(tones, ['danger', 'danger', 'danger', 'warning', 'warning', 'warning', 'warning', 'success']);
+});
+
+test('buildStopRecoveryView counts steps as plain output does and cleans untrusted file names', () => {
+  const items = integrationSteps(2, { 'straddle-go-live': { finished: true, skipped: true } });
+  const view = buildStopRecoveryView(stopped(), { items, changedFiles: ['src/\x1b[31mpay.ts', 'SRC/pay.ts', ' \x07 ', 'a\nb.ts'] });
+  assert.deepEqual([view.completedSteps, view.totalSteps], [3, 5]);
+  assert.equal(view.stepSummary, 'Setup ✓ · Plan ✓ · Integrate ▶ 0/5 · Test · Go Live skipped');
+  assert.deepEqual(view.changedFiles, ['src/pay.ts', 'SRC/pay.ts', 'a b.ts']);
+  const bare = buildStopRecoveryView(stopped());
+  assert.deepEqual([bare.completedSteps, bare.totalSteps, bare.stepSummary, bare.changedFiles], [0, 0, undefined, []]);
+  assert.equal('signInTarget' in bare, false);
 });
