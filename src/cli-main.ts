@@ -326,7 +326,7 @@ if (askArgs) {
   const { askFallbackLines, askHandoffLines, askPermissionNotice, askRefusal, runAsk } = await import('./ask.ts');
   if (values.client !== undefined && !flag) {
     if (question && isClientName(values.client)) {
-      fail(askHandoffLines(question, env.STRADDLE_API_KEY, values.client).join('\n'));
+      fail(askRefusal(question, env) ?? askHandoffLines(question, env.STRADDLE_API_KEY, values.client).join('\n'));
     }
     fail('Use --client claude or --client codex for headless Ask, or copy your question into your own agent. No agent was started.');
   }

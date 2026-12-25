@@ -262,7 +262,7 @@ function makeTerminal() {
     }
     consumed = raw.length;
     if (value) input.write(value);
-    input.write('\r');
+    input.write(input.isRaw ? '\r' : '\n');
   };
   return { io: new Prompter(input, output, true), answer, text: () => stripAnsi(raw) };
 }
@@ -355,9 +355,9 @@ test('Quickstart is blocked in Production non-interactively and offers Switch to
     });
     await term.answer('Choose [1]:', '1');
     await term.answer('What do you want to build?', 'a tutoring marketplace');
-    await term.answer('Choose [1]:', '');
-    await term.answer('Choose [1]:', '');
-    await term.answer('Choose [1]:', '3');
+    await term.answer('Who receives the money', '');
+    await term.answer('Where should Quickstart write', '');
+    await term.answer('Start Quickstart?', '3');
     assert.equal(await done, 130, term.text());
     assert.match(term.text(), /Using your saved Straddle CLI login for Sandbox/);
     assert.match(term.text(), /Start Quickstart\?/);

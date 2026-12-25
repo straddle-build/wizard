@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -170,6 +170,31 @@ test('Quickstart takes a recipient, a new branch or a typed folder, and says wha
   ]);
 });
 
+test('Quickstart keeps the form usable when a custom folder cannot be checked', {
+  ...rich, skip: rich.skip || process.platform === 'win32' || process.getuid?.() === 0,
+}, async t => {
+  const { h, answers, parent } = await quickstart(t);
+  const locked = join(parent, 'locked');
+  mkdirSync(locked, { mode: 0 });
+  try {
+    h.type('Pay tutors');
+    for (const key of ['enter', 'down', 'down', 'enter']) h.press(key);
+    for (const path of ['../locked', '../locked/child']) {
+      h.type(path);
+      h.press('enter');
+      assert.match(prose(h), /can't check that folder/);
+      assert.deepEqual(answers, []);
+      clear(h);
+    }
+    h.type('../mine');
+    h.press('enter');
+    h.press('enter');
+    assert.deepEqual(answers, [{ idea: 'Pay tutors', destination: { mode: 'new-folder', path: join(parent, 'mine') } }]);
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+});
+
 test('Quickstart keeps an empty, long or private idea in the form', rich, async t => {
   const { h, answers } = await quickstart(t);
   const refuses = (reason: RegExp) => {
@@ -280,7 +305,8 @@ test('Live Lookup asks only what setup has not settled, and reads nothing until 
 
 test('Live Lookup needs an ID for one payment and an account for a platform', rich, async () => {
   for (const integrationType of ['saas', 'marketplace'] as const) {
-    const { h, answers } = await lookup({ environment: 'production', scopeInfo: { integrationType } });
+    const { h, answers } = await lookup({ environment: 'production', scopeInfo: { integrationType, currentAccount: 'tenantB' } });
+    h.assertAbsent('tenantB');
     h.press('down');
     h.press('l');
     h.assertContains('× Enter the charge ID.');

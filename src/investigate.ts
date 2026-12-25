@@ -229,12 +229,9 @@ function scopeFor(
 }
 
 async function chooseScope(
-  show: Show, env: NodeJS.ProcessEnv, requested: IntegrationType | undefined, accountId: string | undefined, label: string,
+  show: Show, context: PlatformContext, scope: ReturnType<typeof scopeFor>, accountId: string | undefined, label: string,
 ): Promise<Scope | undefined> {
-  const context = platformContext(env);
-  for (; ;) {
-    const scope = scopeFor(context, requested, accountId);
-    if (!('missing' in scope)) return scope;
+  while ('missing' in scope) {
     if (scope.missing === 'integration-type') {
       const choices = accountId === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
       const pick = await show({
@@ -243,13 +240,14 @@ async function chooseScope(
         }))
       });
       if (pick.kind !== 'choose') return;
-      requested = choices[pick.index];
+      scope = scopeFor(context, choices[pick.index], accountId);
     } else {
       const input = await show({ kind: 'input', title: `Enter the ${integrations[scope.integrationType]} embedded account ID`, lines: ['This read requires an explicit --account.'] });
       if (input.kind !== 'input') return;
-      accountId = input.value;
+      scope = scopeFor(context, scope.integrationType, input.value);
     }
   }
+  return scope;
 }
 
 function scopeLabel(scope: Scope) {
@@ -475,6 +473,8 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
       });
       throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>. Or view in Dashboard: ${dashboard.line}`);
     }
+    const context = platformContext(env);
+    const initialScope = scopeFor(context, integrationType, values.account);
     const cancelled = { code: 0, lines: [] };
     const environment = preset ?? await pickEnvironment(show);
     if (!environment) return cancelled;
@@ -482,7 +482,7 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
     const child = childEnvironment(environment, env);
     const target = requested ?? await pickTarget(show, label);
     if (!target) return cancelled;
-    const scope = await chooseScope(show, child, integrationType, values.account, label);
+    const scope = await chooseScope(show, context, initialScope, values.account, label);
     if (!scope) return cancelled;
     const plan = planFor(environment, scope, target, child);
     const approval = await show({
@@ -540,20 +540,19 @@ export async function runInvestigationCommand(
     return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
   }
   let request: LookupRequest;
+  let scope: ReturnType<typeof scopeFor>;
   try {
     request = requestFor(positionals, values, env);
+    scope = scopeFor(platformContext(env), request.integrationType, values.account);
   } catch (error) {
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;
   }
-  const scopeInfo = readPlatformScope(env);
-  if (scopeInfo.error) return { code: 2, lines: [scopeInfo.error] };
   const { target, environment } = request;
-  const integrationType = request.integrationType ?? scopeInfo.integrationType;
-  if (target && (integrationType === 'direct' || (integrationType && values.account !== undefined))) {
+  if (target && !('missing' in scope)) {
     return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
   }
-  // The form edits the count only, so filters from the command stay with every payments read it previews.
+  // The form doesn't edit command-line filters. Keep them on both the preview and the approved read.
   const prepare = (payload: LiveLookupSubmitPayload) => prepareInvestigation(payload.target.kind === 'payments' ? {
     ...payload,
     target: {
@@ -563,7 +562,7 @@ export async function runInvestigationCommand(
   } : payload, env);
   const { runLiveLookupTui } = await import('./interactive-tui.ts');
   const payload = await runLiveLookupTui({
-    input, output, env, environment, scopeInfo,
+    input, output, env, environment, scopeInfo: 'integrationType' in scope ? { integrationType: scope.integrationType } : {},
     presetTarget: target?.kind === 'payments' ? { kind: 'payments', limit: target.limit } : target,
     presetIntegrationType: request.integrationType, presetAccountId: values.account,
     preview: chosen => {

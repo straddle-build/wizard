@@ -10,11 +10,12 @@ import { straddleConfiguration } from './configuration.ts';
 import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardWebhooksGuidance } from './dashboard.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
-import { validateQuickstartIdea, type QuickstartSubmitPayload } from './interactive-models.ts';
+import { checkQuickstartFolder, QUICKSTART_RECIPIENTS, quickstartTargets, validateQuickstartIdea, type QuickstartSubmitPayload } from './interactive-models.ts';
 import { agentRunning, gateProduction, nativeStreams, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
 import { redact } from './log.ts';
 import { header } from './markdown.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
+import { createInlinePrompter, type InlinePrompter } from './tui-prompt.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
 import type { Option, Prompter } from './ui.ts';
 
@@ -49,7 +50,7 @@ export interface QuickstartBrief {
 
 export type PathProblem =
   | 'exists-not-empty' | 'exists-not-directory' | 'is-symlink' | 'inside-start' | 'contains-start'
-  | 'parent-missing' | 'parent-not-directory' | 'parent-not-writable' | 'system-directory';
+  | 'parent-missing' | 'parent-not-directory' | 'parent-not-writable' | 'system-directory' | 'unreadable';
 export type PathCheck = { readonly ok: true; readonly path: string } | { readonly ok: false; readonly problem: PathProblem; readonly path: string };
 
 const validated = Symbol('validated');
@@ -81,6 +82,7 @@ export const PATH_PROBLEM: Record<PathProblem, string> = {
   'parent-not-directory': "The path that would hold it isn't a folder.",
   'parent-not-writable': "I can't create a folder there.",
   'system-directory': 'Choose a folder of its own, not your home, temporary or root folder.',
+  'unreadable': "I can't check that folder. Check the path and permissions or choose another folder.",
 };
 
 function git(env: NodeJS.ProcessEnv, cwd: string, args: readonly string[]): { ok: boolean; out: string } {
@@ -234,6 +236,15 @@ export function destinationOptions(start: StartingPoint, slug: string, home: str
 export function checkNewFolder(input: string, start: StartingPoint, cwd: string, home: string): PathCheck {
   const expanded = input === '~' ? home : input.startsWith(`~${sep}`) || input.startsWith('~/') ? join(home, input.slice(2)) : input;
   const target = resolve(cwd, expanded);
+  try {
+    return inspectNewFolder(target, start, home);
+  } catch (error) {
+    if (!(error instanceof Error && 'syscall' in error)) throw error;
+    return { ok: false, problem: 'unreadable', path: target };
+  }
+}
+
+function inspectNewFolder(target: string, start: StartingPoint, home: string): PathCheck {
   const stat = lstatOrNull(target);
   if (stat?.isSymbolicLink()) return { ok: false, problem: 'is-symlink', path: target };
   const parent = dirname(target);
@@ -462,29 +473,26 @@ const cancelled = (io: Prompter) => {
   return 130;
 };
 
-async function askIdea(io: Prompter): Promise<string | null> {
-  for (; ;) {
-    const raw = await io.ask('What do you want to build? One line, for example "a tutoring marketplace that pays tutors": ');
-    if (raw === null) return null;
-    const check = validateQuickstartIdea(raw);
-    if (check.ok) return check.idea;
-    io.say(check.reason);
-  }
+function inlinePrompts({ io, env }: JourneyOptions) {
+  return createInlinePrompter({ input: io.input, output: io.output, env, plain: io.display === 'lines' });
 }
 
-async function chooseLocation(io: Prompter, start: StartingPoint, slug: string, home: string, opts: JourneyOptions): Promise<DestinationChoice | null> {
-  const { options, notes } = destinationOptions(start, slug, home, opts.env);
+async function chooseLocation(prompts: InlinePrompter, start: StartingPoint, slug: string, home: string, { io, env, yes }: JourneyOptions): Promise<DestinationChoice | null> {
+  const { targets, notes } = quickstartTargets(start, slug, home, env);
+  for (const note of notes) io.say(note);
+  if (yes) return targets[0]!.destination!;
+  const items = targets.map(({ id, label, detail }) => ({ value: id, label: detail ? `${label} · ${detail}` : label }));
   for (; ;) {
-    for (const note of notes) io.say(note);
-    const pick = opts.yes ? options[0]!.value : await io.choose('Where should Quickstart write the example?', options, 0);
+    const pick = await prompts.select({ message: 'Where should Quickstart write the example?', items });
     io.say();
     if (!pick) return null;
-    if (pick !== 'other') return pick;
-    const typed = await io.ask('Folder for the example (new or empty, outside your project): ');
-    if (!typed?.trim()) continue;
-    const check = checkNewFolder(typed.trim(), start, start.dir, home);
-    if (check.ok) return { mode: 'new-folder', path: check.path };
-    io.say(sanitizeOneLine(`${check.path}: ${PATH_PROBLEM[check.problem]}`));
+    if (pick !== 'other') return targets.find(target => target.id === pick)!.destination!;
+    const typed = await prompts.text({ message: 'Folder for the example (new or empty, outside your project):' });
+    if (typed === null) return null;
+    if (!typed.trim()) continue;
+    const check = checkQuickstartFolder(typed, start, home);
+    if (check.ok) return check.destination;
+    io.say(check.reason);
   }
 }
 
@@ -531,10 +539,14 @@ async function confirmDiscard(
     io.say('Kept. Nothing was removed.');
     return null;
   }
-  const pick = await io.choose('Keep or discard the example?', [
-    { label: 'Keep the example', value: 'keep' as const },
-    { label: 'Discard the example', value: 'discard' as const, hint: 'Shows exactly what would be deleted and asks again' },
-  ], 0, 'keep');
+  const prompts = inlinePrompts(opts);
+  const pick = await prompts.select({
+    message: 'Keep or discard the example?', defaultValue: 'keep',
+    items: [
+      { label: 'Keep the example', value: 'keep' },
+      { label: 'Discard the example · Shows exactly what would be deleted and asks again', value: 'discard' },
+    ],
+  });
   io.say();
   if (pick !== 'discard') {
     io.say('Kept. Nothing was removed.');
@@ -545,12 +557,12 @@ async function confirmDiscard(
   io.say(io.bold('Discard the example'));
   for (const line of check.plan.lines) io.say(`  ${line}`);
   io.say(`  ${SANDBOX_STAYS}`);
-  const sure = await io.choose('Delete these now?', [
-    { label: 'Keep the example', value: false },
-    { label: 'Delete them', value: true },
-  ], 0, false);
+  const sure = await prompts.select({
+    message: 'Delete these now?', defaultValue: 'keep',
+    items: [{ label: 'Keep the example', value: 'keep' }, { label: 'Delete them', value: 'delete' }],
+  });
   io.say();
-  if (sure) return check.plan;
+  if (sure === 'delete') return check.plan;
   io.say('Kept. Nothing was removed.');
   return null;
 }
@@ -591,23 +603,21 @@ async function finishQuickstart(opts: JourneyOptions, workspace: AcquiredWorkspa
   return code;
 }
 
-async function askBrief(io: Prompter, start: StartingPoint, home: string, opts: JourneyOptions): Promise<QuickstartSubmitPayload | null> {
-  const idea = await askIdea(io);
-  if (idea === null) return null;
-  io.say();
-  let whoGetsPaid: QuickstartBrief['whoGetsPaid'];
-  if (!opts.yes) {
-    const paid = await io.choose('Who receives the money in your idea?', [
-      { label: 'Let your agent ask', value: 'agent' as const, hint: 'It asks only if the example needs it' },
-      { label: 'My business', value: 'own-business' as const },
-      { label: 'Merchants or providers on my platform', value: 'platform-merchants' as const },
-    ], 0);
-    io.say();
-    if (!paid) return null;
-    if (paid !== 'agent') whoGetsPaid = paid;
+async function askBrief(prompts: InlinePrompter, start: StartingPoint, home: string, opts: JourneyOptions): Promise<QuickstartSubmitPayload | null> {
+  for (; ;) {
+    const raw = await prompts.text({ message: 'What do you want to build? One line, for example "a tutoring marketplace that pays tutors":' });
+    if (raw === null) return null;
+    const check = validateQuickstartIdea(raw);
+    if (!check.ok) {
+      opts.io.say(check.reason);
+      continue;
+    }
+    const paid = opts.yes ? 'agent' : await prompts.select({ message: 'Who receives the money in your idea?', items: QUICKSTART_RECIPIENTS });
+    if (paid === null) return null;
+    const destination = await chooseLocation(prompts, start, check.slug, home, opts);
+    if (!destination) return null;
+    return { idea: check.idea, destination, ...(paid === 'own-business' || paid === 'platform-merchants' ? { whoGetsPaid: paid } : {}) };
   }
-  const destination = await chooseLocation(io, start, slugFor(idea), home, opts);
-  return destination && { idea, whoGetsPaid, destination };
 }
 
 // `approved` is a form the developer already filled in and started, so its questions and the start prompt don't repeat.
@@ -639,6 +649,7 @@ export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartS
   }
   const start = inspectStart(opts.repo, opts.env);
   let brief: QuickstartSubmitPayload | null;
+  let prompts: InlinePrompter | undefined;
   if (approved) {
     brief = approved;
   } else if (streams) {
@@ -650,7 +661,8 @@ export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartS
       ...streams, start, home, environment: 'sandbox', introLines: introLines(prefix), activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
     });
   } else {
-    brief = await askBrief(io, start, home, opts);
+    prompts = inlinePrompts(opts);
+    brief = await askBrief(prompts, start, home, opts);
   }
   if (!brief) return cancelled(io);
   const { idea, whoGetsPaid } = brief;
@@ -670,19 +682,22 @@ export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartS
   }
   for (; ;) {
     for (const line of confirmLines(choice, start)) io.say(sanitizeOneLine(line));
-    if (opts.yes || approved || streams) {
+    if (opts.yes || !prompts) {
       io.say();
       break;
     }
-    const next = await io.choose('Start Quickstart?', [
-      { label: 'Start Quickstart', value: 'start' as const },
-      { label: 'Change where it writes', value: 'change' as const },
-      { label: 'Cancel', value: 'cancel' as const },
-    ], 0);
+    const next = await prompts.select({
+      message: 'Start Quickstart?',
+      items: [
+        { label: 'Start Quickstart', value: 'start' },
+        { label: 'Change where it writes', value: 'change' },
+        { label: 'Cancel', value: 'cancel' },
+      ],
+    });
     io.say();
     if (next === 'start') break;
     if (next !== 'change') return cancelled(io);
-    const changed = await chooseLocation(io, start, slugFor(idea), home, opts);
+    const changed = await chooseLocation(prompts, start, slugFor(idea), home, opts);
     if (!changed) return cancelled(io);
     choice = changed;
   }

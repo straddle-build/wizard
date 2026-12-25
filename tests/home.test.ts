@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,8 +11,9 @@ import { loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts
 import { askPermissionNotice } from '../src/ask.ts';
 import { runHome } from '../src/home.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
+import { bundledCli } from '../src/straddle-cli.ts';
 import { Numbered, type Action, type View } from '../src/workspace-screen.ts';
-import { ASK_STREAM, CLI, CODEX_ASK_STREAM, ROOT, guard, writeFiles } from './helpers.ts';
+import { ASK_STREAM, CLI, CODEX_ASK_STREAM, ROOT, SKILLS_SOURCE, guard, writeFiles } from './helpers.ts';
 function directory(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'wizard-home-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -776,6 +777,35 @@ test('Esc during the one-time Home picker saves nothing and does not reopen the 
   ], { homeDir, env });
   assert.equal(loadAgentPreference(env), null);
   assert.match(output, /Choose an agent/);
+});
+
+test('Home runs Quickstart with the saved Sandbox login after a Production switch and reopens the Workbench', { skip: !richHome }, async t => {
+  const cwd = directory(t);
+  const homeDir = directory(t);
+  const cli = bundledCli();
+  assert.equal(cli.kind, 'bundled');
+  const config = join(homeDir, '.config', 'straddle', 'config.toml');
+  assert.equal(spawnSync(cli.path, ['auth', 'set-token', '--stdin', '--config', config], {
+    env: { HOME: homeDir }, input: 'sk_test_saved_env_fixture',
+  }).status, 0);
+  const text = await interactive(cwd, [], [
+    [/2 QUICKSTART/, '2'],
+    [/Quickstart requires Sandbox/, '\x1b[B\r'],
+    [/isolated Quickstart example/, 'a bakery\r'],
+    [/L Start.*W Recipient/, 'l'],
+    [/Use an existing agent/, '\r'],
+    [/When your agent finishes/, '\x1b[B\r'],
+    [/Press Enter to return to Home/, '\r'],
+    [/isolated Quickstart example/, '\x1b'],
+    [/2 QUICKSTART/, '\x1b'],
+  ], {
+    columns: 120, homeDir,
+    env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, STRADDLE_ENVIRONMENT: 'production', STRADDLE_API_KEY: 'sk_live_home_fixture' },
+  });
+  assert.match(text, /Using your saved Straddle CLI login for Sandbox/);
+  assert.ok(text.includes(`Quickstart will write only in this folder: ${cwd}`), text);
+  assert.match(text, /Kept for later/);
+  assert.doesNotMatch(text, /sk_live_home_fixture|What do you want to build\?|Start Quickstart\?/);
 });
 
 test('one ready agent selects automatically on Home without a picker and without saving a preference', { skip: !richHome }, async t => {

@@ -211,7 +211,7 @@ export class Workspace extends Prompter {
     const title = `Return to: ${label}`;
     let chosen: AskClientName | undefined;
     let pickedDefault: AskClientName | undefined;
-    await askAboutChoice(field, index, async (placeholder, answer) => {
+    await askAboutChoice(field, index, opts.env, async (placeholder, answer) => {
       const input = await this.show(this.page({
         kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
         lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],

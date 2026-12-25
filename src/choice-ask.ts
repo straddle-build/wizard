@@ -2,7 +2,7 @@ import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, supportsTask,
   type AgentResolution, type Blocked,
 } from './agent-choice.ts';
-import { askDocLinks, askHandoffLines, askPermissionNotice, runAsk, type AskOptions } from './ask.ts';
+import { askDocLinks, askHandoffLines, askPermissionNotice, askRefusal, runAsk, type AskOptions } from './ask.ts';
 import { CLIENT_LABEL, HEADLESS_ASK_CLIENTS, type AskClientName } from './clients.ts';
 import { labels, names, type Field } from './integration-draft.ts';
 import type { JourneyOptions } from './journey.ts';
@@ -81,7 +81,7 @@ export async function inlineAnswer(
 }
 
 export async function askAboutChoice(
-  field: ChoiceField, index: number | undefined,
+  field: ChoiceField, index: number | undefined, env: NodeJS.ProcessEnv,
   prompt: (placeholder: string, answer?: string) => Promise<string | null>,
   ask: (question: string, asked: string) => ReturnType<typeof inlineAnswer>,
 ) {
@@ -95,6 +95,11 @@ export async function askAboutChoice(
       : 'Ask a follow-up (blank Enter or Esc to return)…';
     const question = (await prompt(placeholder, answer))?.trim();
     if (!question) return;
+    const refusal = askRefusal(question, env);
+    if (refusal) {
+      answer = refusal;
+      continue;
+    }
     const result = await ask([topic, ...history, question].join('\n'), question);
     if (!result) return;
     answer = result.text;

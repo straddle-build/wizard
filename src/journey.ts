@@ -5462,12 +5462,16 @@ export async function runTestCommand(opts: JourneyOptions, submitted?: OutcomeSu
   if (typeof target === 'number') return target;
   const scoped: JourneyOptions = { ...target, explicitDir: true };
   const plans = inspectApprovedPlans(scoped.repo, receiptExcludes(loadReceipt(scoped.repo), scoped.exclude));
-  if (plans.kind === 'none') return start('test', scoped);
+  if (plans.kind === 'none' && !submitted?.planFile) return start('test', scoped);
   const bundle = await journeyBundle(scoped, null, undefined, programFor('test').skills);
   if (typeof bundle === 'number') return bundle;
   const withBundle = { ...scoped, resolvedBundle: bundle };
   const catalog = loadOutcomeCatalog(bundle);
   if (catalog.kind === 'unavailable') {
+    if (submitted?.kind === 'experiment') {
+      opts.io.say(sanitizeOneLine(`${catalog.reason} The experiment didn't start.`));
+      return 1;
+    }
     opts.io.say(sanitizeOneLine(`${catalog.reason} Test runs required verification only.`));
     opts.io.say();
     return start('test', withBundle);

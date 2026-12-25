@@ -610,6 +610,20 @@ test('in a full terminal the form asks only for the missing scope, keeps the com
   }
 });
 
+test('conflicting saved and explicit scopes fail before either picker opens, even without a target', tuiTestOptions(), async t => {
+  const f = fixture(t);
+  for (const plain of [false, true]) {
+    const { input, output, written } = fullTerminal(t);
+    const refused = await runInvestigationCommand({
+      env: f.env, cli: f.options.cli, positionals: [], values: { 'integration-type': 'saas' }, input, output, plain,
+    });
+    assert.equal(refused.code, 2);
+    assert.match(refused.lines.join('\n'), /integration type conflicts with platform\.toml/);
+    assert.equal(written(), '');
+    assert.equal(existsSync(f.log), false);
+  }
+});
+
 test('in a full terminal a complete command goes straight to its preview, and a broken scope stops with exit code 2', tuiTestOptions(30_000), async t => {
   const f = fixture(t);
   const terminal = fullTerminal(t);

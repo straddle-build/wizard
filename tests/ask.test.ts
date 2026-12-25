@@ -580,6 +580,8 @@ test('wizard ask refuses private text typed as an argument or at the prompt, on 
   for (const [args, input] of [
     [['ask', secret, '--yes'], undefined],
     [['ask', '--client', 'codex', secret, '--yes'], undefined],
+    [['ask', '--client', 'cursor', 'Why did pay_12345 fail?'], undefined],
+    [['ask', question, 'sk_test_private123', '--client', 'opencode'], undefined],
     [['ask', secret, '--no-input'], undefined],
     [['skill', 'straddle-ask', secret], undefined],
     [['ask'], [secret]],
@@ -588,7 +590,7 @@ test('wizard ask refuses private text typed as an argument or at the prompt, on 
     const r = await runWizard([...args], { cwd: f.project, env, tty: Boolean(input), input: input && [...input] });
     assert.equal(r.code, 2, r.stdout + r.stderr);
     assert.match(r.stderr, /Remove the credential, paykey, payment ID or personal detail before asking/);
-    assert.doesNotMatch(r.stdout + r.stderr, /paykey_01hxyz|sk_test_private123/);
+    assert.doesNotMatch(r.stdout + r.stderr, /paykey_01hxyz|sk_test_private123|pay_12345|Open in your agent/);
   }
   assert.equal(starts(), '');
   assert.deepEqual(server.requests, []);
@@ -821,10 +823,14 @@ test('Ask refuses non-headless agents and never falls back to another installed 
   f.agent('codex', 'process.exit(90)');
   for (const client of ['cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
     f.agent(client === 'cursor' ? 'cursor-agent' : client === 'antigravity' ? 'agy' : client, 'process.exit(91)');
-    const r = await runWizard(['ask', question, 'private-credential', '--client', client], { cwd: f.project, env: f.env });
+    const refused = await runWizard(['ask', question, 'private-credential', '--client', client], { cwd: f.project, env: f.env });
+    assert.equal(refused.code, 2, client);
+    assert.match(refused.stderr, /Your question was not sent/, client);
+    assert.doesNotMatch(refused.stdout + refused.stderr, /private-credential|Open in your agent|Use the straddle-ask skill/, client);
+    const r = await runWizard(['ask', question, '--client', client], { cwd: f.project, env: f.env });
     assert.equal(r.code, 2, client);
     assert.match(r.stderr, /does not support headless Ask.*--client claude or --client codex/, client);
-    assert.match(r.stderr, /Use the straddle-ask skill\.\nHow do payment holds work\?.*redacted[\s\S]*guides\/payments\/statuses/, client);
+    assert.match(r.stderr, /Use the straddle-ask skill\.\nHow do payment holds work\?[\s\S]*guides\/payments\/statuses/, client);
     assert.doesNotMatch(r.stderr, /private-credential/, client);
     assert.equal(r.stdout, '', client);
     f.chunks.length = 0;
@@ -841,7 +847,7 @@ test('Ask rejects project and workflow options without forwarding or echoing cre
   const f = fixture(t);
   for (const options of [
     ['--dir', '/missing'], ['--exclude', '*'], ['--mode', 'manual'], ['--base', 'HEAD'], ['--ci'], ['--fix'],
-    ['--dry-run'], ['--json'], ['--preview'], ['--client', 'opencode'], ['--client', 'vscode'], ['--client', 'copilot'],
+    ['--dry-run'], ['--json'], ['--preview'], ['--client', 'vscode'], ['--client', 'copilot'],
     ['--client', 'sk_live_private123'], ['--bad-sk_test_private123'], ['--bundle', ' '],
   ]) {
     const r = await runWizard(['ask', question, 'sk_test_private123', ...options], { cwd: f.project, env: f.env });

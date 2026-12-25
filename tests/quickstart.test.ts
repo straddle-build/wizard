@@ -499,7 +499,7 @@ async function runApproved(repo: string, home: string, destination: DestinationC
   let text = '';
   output.on('data', chunk => {
     text += chunk;
-    if (/Choose \[1\]: $/.test(text) && lines.length) setImmediate(() => input.write(`${lines.shift()}\n`));
+    if (/(?:Choose \[1\]: |> )$/.test(text) && lines.length) setImmediate(() => input.write(`${lines.shift()}\n`));
   });
   const { STRADDLE_WIZARD_BUNDLE: bundlePath, ...rest } = quickstartEnv(home);
   const code = await runQuickstart({
@@ -520,6 +520,27 @@ test('a form started in the Workbench runs without asking for the idea, recipien
   assert.match(text, /When your agent finishes[\s\S]*Keep or discard the example\?[\s\S]*Kept\. Nothing was removed\./);
   assert.ok(lstatSync(path).isDirectory());
   assert.deepEqual(snapshot(repo), before);
+});
+
+test('a short terminal accepts arrow-key choices inline and cancels before creating the example', tuiTestOptions(15_000), async t => {
+  const { repo, home, parent } = project();
+  const terminal = fullTerminal(t);
+  terminal.output.rows = 10;
+  const { STRADDLE_WIZARD_BUNDLE: bundlePath, ...env } = quickstartEnv(home, { PATH: process.env.PATH! });
+  const done = runQuickstart({
+    repo, env, io: new Prompter(terminal.input, terminal.output), bundlePath, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+  });
+  await terminal.play([
+    [/What do you want to build/, 'a bakery\r'],
+    [/Who receives the money/, '\x1b[B\r'],
+    [/Where should Quickstart write/, '\x1b[B\r'],
+    [/Start Quickstart\?/, '\x1b[B\x1b[B\r'],
+  ]);
+  assert.equal(await done, 130, terminal.written());
+  assert.match(terminal.written(), /Quickstart will create the branch straddle-quickstart\/a-bakery/);
+  assert.deepEqual(readdirSync(parent), ['shop']);
+  assert.equal(terminal.modes.some(mode => mode.altScreen), false);
+  assert.equal(terminal.input.isRaw, false);
 });
 
 test('in a full terminal one form replaces the questions, and Discard deletes only after a second confirmation', tuiTestOptions(60_000), async t => {
@@ -573,21 +594,21 @@ test('Quickstart without a key connects Sandbox in the terminal and keeps the id
     }
     consumed = text.length;
     if (value) input.write(value);
-    input.write('\r');
+    input.write(input.isRaw ? '\r' : '\n');
   };
   const done = runQuickstart({
     repo, env: { HOME: home, PATH: process.env.PATH }, io: new Prompter(input, output, true), bundlePath: bundleWithQuickstart(),
     client: 'claude', mode: 'manual', exclude: [], offerLog: false,
   });
   await answer('What do you want to build?', 'a tutoring marketplace');
-  await answer('Choose [1]:', '');
-  await answer('Choose [1]:', '');
+  await answer('Who receives the money', '');
+  await answer('Where should Quickstart write', '');
   await answer('0 Back:', '2');
   await answer('Key (hidden)', key);
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');
   await answer('Choose [2]:', '1');
-  await answer('Choose [1]:', '');
+  await answer('Start Quickstart?', '');
   await answer('Choose [1]:', '2');
   assert.equal(await done, 0, stripAnsi(text));
   const out = stripAnsi(text);

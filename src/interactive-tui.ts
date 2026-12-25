@@ -473,7 +473,7 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
   let kind: LiveLookupSubmitPayload['target']['kind'] = 'payments';
   let id = '';
   let picked: LiveLookupIntegration | undefined;
-  let account: string | undefined;
+  let account = '';
   let problem: string | undefined;
   let opened = false;
   let arrived = false;
@@ -485,7 +485,7 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
   const scopesFor = (ctx: LiveLookupViewContext) => LOOKUP_SCOPES.filter(({ value }) => ctx.accountId === undefined || value !== 'direct');
   const scopeOf = (ctx: LiveLookupViewContext) => ctx.scope?.integrationType ?? picked ?? scopesFor(ctx)[0]!.value;
   const accountOf = (ctx: LiveLookupViewContext) =>
-    ctx.accountId ?? (scopeOf(ctx) === 'direct' ? '' : account ?? ctx.scope?.currentAccount ?? '');
+    ctx.accountId ?? (scopeOf(ctx) === 'direct' ? '' : account);
 
   function read(ctx: LiveLookupViewContext, payload: LiveLookupSubmitPayload) {
     approval.close();

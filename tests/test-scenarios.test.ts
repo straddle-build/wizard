@@ -328,7 +328,7 @@ test('every outcome in the published catalog can be chosen', async () => {
 });
 
 // Runs Test in this process with a choice the developer already started in the Workbench.
-async function runSubmitted(files: Record<string, string>, payload: OutcomeSubmitPayload) {
+async function runSubmitted(files: Record<string, string>, payload: OutcomeSubmitPayload, withOutcomes = true) {
   const repo = nextRepo();
   writeFiles(repo, files);
   const input = Object.assign(new PassThrough(), { isTTY: true });
@@ -340,7 +340,7 @@ async function runSubmitted(files: Record<string, string>, payload: OutcomeSubmi
   });
   const env = { ...process.env, CI: '', HOME: tempDir('submitted-home'), STRADDLE_API_KEY: 'sk_test_experiment_secret_007', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_OFFLINE: '1' };
   const code = await runTestCommand({
-    repo, explicitDir: true, env, io: new Prompter(input, output, true), bundlePath: bundle(true).path, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+    repo, explicitDir: true, env, io: new Prompter(input, output, true), bundlePath: bundle(withOutcomes).path, client: undefined, mode: 'manual', exclude: [], offerLog: false,
   }, payload);
   return { repo, code, text };
 }
@@ -408,6 +408,17 @@ test('an outcome whose plan lost approval or left the catalog after it was start
   assert.equal(gone.code, 1, gone.text);
   assert.match(gone.text, /no longer include the outcome "The bank returns a payment after I ship"/);
   assert.doesNotMatch(lost.text + gone.text, /Use the straddle-test skill/);
+});
+
+test('losing the last plan or the whole catalog never turns a submitted experiment into required Test', { timeout: 10_000 }, async () => {
+  const experiment = { kind: 'experiment', planFile: 'straddle-integration-plan.md', choice: { kind: 'catalog', entry: RETURNED } } as const;
+  const lost = await runSubmitted({ 'straddle-integration-plan.md': DRAFT }, experiment);
+  assert.equal(lost.code, 1, lost.text);
+  assert.match(lost.text, /straddle-integration-plan\.md is no longer approved/);
+  const older = await runSubmitted({ 'straddle-integration-plan.md': PLAN }, experiment, false);
+  assert.equal(older.code, 1, older.text);
+  assert.match(older.text, /doesn't include payment outcome experiments.*experiment didn't start/);
+  for (const { repo } of [lost, older]) assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
 test('an older skills bundle says why Test offers required verification only', async () => {

@@ -91,7 +91,9 @@ Quickstart is separate from an integration:
 
 The example doesn't count as an integration plan, approval, or test. To add Straddle to your app, run `straddle-wizard integration` in your project.
 
-In a full-screen terminal, one form asks for your idea, who receives the money, and where to write the example. **Start Quickstart** on that form is the only approval Wizard asks for. Home opens the same form under **Workspace** > **Quickstart**. With `--plain`, or in a terminal without the full-screen workspace, Wizard asks the same questions one at a time.
+Quickstart runs only in Sandbox. If you're in Production, Wizard asks you to switch to Sandbox before you continue.
+
+In a full-screen terminal, one form asks for your idea, who receives the money, and where to write the example. Choose **Start Quickstart** on the form instead of answering a separate start prompt. Home opens the same form under **Workspace** > **Quickstart**. With `--plain`, or in a terminal without the full-screen workspace, Wizard asks the same questions one at a time.
 
 Wizard checks your skills, your agent, and your Sandbox credentials before it creates anything. If you cancel before **Start Quickstart**, nothing is created. Leave keys, payment IDs, and personal details out of your idea. Wizard asks again if it finds one.
 
@@ -111,7 +113,7 @@ A new folder goes next to your project, named after your idea, such as `straddle
 
 **Choose another folder** takes a path to a new or empty folder. Wizard refuses a folder that has files, a link, a folder inside or around your project, a missing parent folder, and your home, temporary, or root folder.
 
-Wizard shows exactly where Quickstart will write before it starts. With `--plain`, choose **Change where it writes** to pick again.
+Wizard shows exactly where Quickstart will write before it starts. If Wizard asks the questions one at a time, choose **Change where it writes** to pick again.
 
 ### Keep or discard the example
 
@@ -414,7 +416,7 @@ Wizard checks the whole reply before showing excerpts from public docs or the se
 - **Claude Code:** Runs in a restricted Docs-only session (`--restricted`, `--tools ""`, `--strict-mcp-config`, `--no-session-persistence`, `--permission-mode dontAsk`, hooks disabled) in an empty temporary directory without `STRADDLE_*` variables. Wizard verifies the installed CLI supports the required flags and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. Claude Code can search public Straddle docs, with no shell, file, or account access.
 - **Codex:** Runs `codex exec` in `--sandbox read-only` with `approval_policy="never"`, `web_search="disabled"`, `--disable apps`, `--disable hooks`, `-c features.plugins=false`, `--skip-git-repo-check`, `--ephemeral`, and `--json`, in a fresh empty temporary directory without `STRADDLE_*` variables. Wizard disables your configured MCP servers for that process only, enables public `https://mcp.straddle.com/docs`, and verifies the override with `codex mcp list --json`. Read-only prevents edits. Wizard gives Codex no Straddle credentials or API tools. Codex can still read local files, including saved Straddle CLI credentials.
 
-If you pass `--client` with Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI, Wizard exits with `2` without starting an agent. If you supplied a question, Wizard prints the **Open in your agent** message and related docs links. Review the message before you paste it; Wizard doesn't send it automatically, and your agent keeps its existing project, account, and tool permissions.
+If you pass `--client` with Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI, Wizard exits with `2` without starting an agent. If your question passes the privacy check, Wizard prints the **Open in your agent** message and related docs links. Review the message before you paste it; Wizard doesn't send it automatically, and your agent keeps its existing project, account, and tool permissions.
 
 Wizard refuses a question that holds a credential, a paykey, a payment ID, or a personal detail such as an email address. It exits with `2` before it starts an agent or downloads anything. Names such as `payment_type` look like IDs, so describe the field in words instead. To look up one payment, use [`straddle-wizard investigate`](#check-a-payment-with-a-live-read). The agent sends your question to its own provider, and that agent's history settings apply.
 

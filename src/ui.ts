@@ -130,7 +130,7 @@ export class Prompter {
 
   async askChoice(field: keyof Choices, opts: InlineOptions) {
     let chosen: AskClientName | undefined;
-    await askAboutChoice(field, undefined, (placeholder, answer) => {
+    await askAboutChoice(field, undefined, opts.env, (placeholder, answer) => {
       this.say(answer ?? ASK_NOTICE);
       return this.#line(`${placeholder} `, true);
     }, async (question, asked) => {
