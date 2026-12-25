@@ -383,6 +383,12 @@ interface DialogSpec {
   readonly render: (inner: Rect) => void;
 }
 
+interface OpenDialog {
+  readonly draw: (frame: Frame) => void;
+  // Closes the dialog when a resize leaves no use for it.
+  readonly wanted?: (screen: Rect) => boolean;
+}
+
 interface ScreenSpec {
   readonly mono?: boolean;
   readonly home: string;
@@ -414,7 +420,7 @@ function createScreen(spec: ScreenSpec) {
   const focus = createShellFocus(spec.home);
   let heldReturn: string | undefined;
   let finished: (() => void) | undefined;
-  let dialog: ((frame: Frame) => void) | undefined;
+  let dialog: OpenDialog | undefined;
   let scroller: ScrollApi | undefined;
   let focusedBeforeTiny: string | undefined;
 
@@ -444,8 +450,8 @@ function createScreen(spec: ScreenSpec) {
     focus.restore(spec.home);
   }
 
-  function open(next: (frame: Frame) => void) {
-    dialog = next;
+  function open(draw: OpenDialog['draw'], wanted?: OpenDialog['wanted']) {
+    dialog = { draw, wanted };
   }
 
   function drawDialog(frame: Frame, { id, title, width, height, keys, render }: DialogSpec) {
@@ -457,7 +463,7 @@ function createScreen(spec: ScreenSpec) {
     });
   }
 
-  function openNotes(title: string, notes: () => readonly Note[], toggle: string) {
+  function openNotes(title: string, notes: () => readonly Note[], toggle: string, wanted?: OpenDialog['wanted']) {
     open(frame => {
       const width = Math.min(NOTES_DIALOG_COLUMNS, frame.rect.columns <= 48 ? frame.rect.columns : frame.rect.columns - 2);
       // The border and padding take four columns.
@@ -476,7 +482,7 @@ function createScreen(spec: ScreenSpec) {
           text(frame, inner.x, inner.y + inner.rows - 1, truncate(hint, inner.columns), styles.panelMuted, inner);
         },
       });
-    });
+    }, wanted);
   }
 
   function route(key: Key): boolean {
@@ -566,8 +572,9 @@ function createScreen(spec: ScreenSpec) {
       onEscape: null, onEscapeOwner: '', onOutsidePress: null, onOutsidePressOwner: '',
       initialFocus: '', finalFocus: '', restoreFocus: false,
     });
+    if (dialog?.wanted?.(frame.rect) === false) close();
     focus.syncDialog(frame, dialog !== undefined);
-    dialog?.(frame);
+    dialog?.draw(frame);
   }
 
   function appOptions(streams: JourneyTuiStreamOptions = {}) {
@@ -959,8 +966,9 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     else screen.finish(() => opts.onDelegate?.(key));
   }
 
+  // Below this width the inspector is a dialog. Above it, a pane beside the table.
+  const isNarrow = ({ columns }: Rect) => columns < INSPECTOR_INLINE_MIN_COLUMNS;
   let narrow = false;
-  let inspecting = false;
   const digits = Array.from({ length: 9 }, (_, i): KeyBinding => (
     { keys: String(i + 1), action: `edit:${i + 1}`, when: () => model().rows.some(row => row.index === i + 1) }));
   const screen = createScreen({
@@ -981,19 +989,13 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     onAction(action) {
       if (action === 'done') done();
       else if (action === 'privacy') screen.openNotes('Privacy and data', () => bullets(model().privacyLines ?? []), 'p');
-      else if (action === 'inspector') {
-        inspecting = true;
-        screen.openNotes('Inspector', () => impactNotes(model()), 'f7');
-      } else edit(model().rows.find(row => row.index === Number(action.slice('edit:'.length)))!.key);
+      else if (action === 'inspector') screen.openNotes('Inspector', () => impactNotes(model()), 'f7', isNarrow);
+      else edit(model().rows.find(row => row.index === Number(action.slice('edit:'.length)))!.key);
     },
     escape: () => model().dirty ? { label: 'Revert', tone: 'warning', run: opts.onRevert } : { label: 'Done', run: done },
     body(frame, rect) {
       const { rows, impact } = model();
-      narrow = frame.rect.columns < INSPECTOR_INLINE_MIN_COLUMNS;
-      // The pane beside the table replaces the dialog once there is room for it.
-      if (inspecting && !narrow) screen.close();
-      if (!narrow) inspecting = false;
-
+      narrow = isNarrow(frame.rect);
       let main = rect;
       if (!narrow) {
         const width = Math.max(30, Math.min(48, Math.floor(frame.rect.columns * 0.34)));
