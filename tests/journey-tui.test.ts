@@ -667,7 +667,10 @@ test('F7 opens the inspector below 96 columns, and growing the terminal swaps it
   }
   h.press('escape');
   h.press('3');
+  h.resize(160, 46);
   h.assertContains('Use Python');
+  h.press('enter');
+  assert.deepEqual(calls, ['products=payouts', 'sdk=TypeScript']);
 });
 
 test('an open field survives resizing below the minimum and back', rich, async () => {
