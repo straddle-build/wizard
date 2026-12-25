@@ -272,8 +272,8 @@ test('the prompt carries the idea once, verified Sandbox Dashboard guidance, and
   assert.doesNotMatch(prompt, BANNED);
   assert.doesNotMatch(prompt, /Production/i);
   assert.equal(quickstartPrompt({ idea: 'bakery', location: 'this folder' }).split('\n')[1], 'Straddle Wizard quickstart brief: {"idea":"bakery","location":"this folder"}');
-  for (const idea of ['use key sk_test_abc123', 'refund chg_123', 'STRADDLE_API_KEY=x', 'email jane@example.com']) assert.ok(looksPrivate(idea), idea);
-  assert.ok(!looksPrivate('a tutoring marketplace that pays tutors'));
+  for (const idea of ['use key sk_test_abc123', 'refund chg_123', 'STRADDLE_API_KEY=x', 'email jane@example.com', 'charge paykey_01hxyz', 'charge 758c519d.02.2c16f91ab']) assert.ok(looksPrivate(idea), idea);
+  for (const idea of ['a tutoring marketplace that pays tutors', 'How do paykeys work?', 'upgrade from 0.5.2 to 1.4.0']) assert.ok(!looksPrivate(idea), idea);
 });
 
 const KEY = 'sk_test_quickstart_secret_123';

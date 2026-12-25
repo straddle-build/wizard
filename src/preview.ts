@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, nestedAgentHint, resolveAgent, saveAgentPreference,
 } from './agent-choice.ts';
-import { askHandoffLines, askPermissionNotice } from './ask.ts';
+import { askHandoffLines, askPermissionNotice, type AskOptions } from './ask.ts';
 import {
   ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
   type InlineOptions,
@@ -155,7 +155,7 @@ export class Workspace extends Prompter {
   }
 
   private async answer(
-    question: string, opts: InlineOptions, title: string,
+    question: string, opts: InlineOptions & Pick<AskOptions, 'asked'>, title: string,
     active?: { controller: AbortController; busy: () => void; streaming: () => boolean; setStreaming: (value: boolean) => void },
   ) {
     const controller = active?.controller ?? new AbortController();
@@ -214,9 +214,9 @@ export class Workspace extends Prompter {
         lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],
       }));
       return input.kind === 'input' ? input.value : null;
-    }, async question => {
+    }, async (question, asked) => {
       if (chosen) {
-        const result = await this.answer(question, { ...opts, client: chosen }, title);
+        const result = await this.answer(question, { ...opts, client: chosen, asked }, title);
         chosen = result?.switchedTo ?? chosen;
         return result;
       }
@@ -276,7 +276,7 @@ export class Workspace extends Prompter {
       } else {
         return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
       }
-      const result = await this.answer(question, { ...opts, client: chosen }, title, {
+      const result = await this.answer(question, { ...opts, client: chosen, asked }, title, {
         controller,
         busy,
         streaming: () => isStreaming,
@@ -357,7 +357,7 @@ export class Workspace extends Prompter {
       update: patch => this.update(patch),
       promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
       wait: (title, promise) => this.wait(title, promise),
-      ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
+      ask: (question, client, asked) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client, asked }, 'Ask about public docs'),
     });
   }
 

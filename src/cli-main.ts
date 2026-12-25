@@ -41,6 +41,7 @@ import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSki
 import { generatePrSummary } from './summary.ts';
 import { discardPending, numberedLine, spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
+import { createInlinePrompter, shouldUseInlineTuiPrompt } from './tui-prompt.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
@@ -330,19 +331,21 @@ if (askArgs) {
   if (values.bundle !== undefined && !values.bundle.trim()) fail('--bundle requires a non-empty path.');
   const flag = HEADLESS_ASK_CLIENTS.find(name => name === values.client);
   let question = askArgs.join(' ').trim();
-  const { askFallbackLines, askHandoffLines, askPermissionNotice, runAsk } = await import('./ask.ts');
+  const { askFallbackLines, askHandoffLines, askPermissionNotice, askRefusal, runAsk } = await import('./ask.ts');
   if (values.client !== undefined && !flag) {
     if (question && isClientName(values.client)) {
       fail(askHandoffLines(question, env.STRADDLE_API_KEY, values.client).join('\n'));
     }
     fail('Use --client claude or --client codex for headless Ask, or copy your question into your own agent. No agent was started.');
   }
-  const io = !values['no-input'] && process.stdin.isTTY && process.stdout.isTTY ? new Prompter(process.stdin, process.stdout, values.plain) : undefined;
-  if (!question && io) {
-    question = await io.ask('What would you like to know about Straddle? ') ?? '';
+  const prompts = !values['no-input'] && process.stdin.isTTY && process.stdout.isTTY ? createInlinePrompter({ plain: values.plain, env }) : undefined;
+  if (!question && prompts) {
+    question = (await prompts.text({ message: 'What would you like to know about Straddle?' }))?.trim() ?? '';
     if (!question) process.exit(130);
   }
   if (!sanitize(question).trim()) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
+  const refusal = askRefusal(question, env);
+  if (refusal) fail(refusal);
   const controller = new AbortController();
   let interrupted: number | undefined;
   const onInt = () => { interrupted = 130; controller.abort(); };
@@ -376,30 +379,26 @@ if (askArgs) {
     client = HEADLESS_ASK_CLIENTS.find(name => name === resolution.name);
   } else if (resolution.kind === 'choose') {
     const inCI = !['', 'false', '0'].includes(env.CI ?? '');
-    const canPrompt = Boolean(io && !values.yes && !inCI);
     const askOptions = resolution.options.filter((name): name is AskClientName => HEADLESS_ASK_CLIENTS.some(c => c === name));
-    if (canPrompt) {
-      if (resolution.blocked) io!.say(formatBlocked(resolution.blocked));
-      const picked = await io!.choose<AskClientName | 'handoff'>(
-        'Choose an agent for Ask:',
-        [
-          ...askOptions.map(name => ({ label: CLIENT_LABEL[name], value: name, hint: askPermissionNotice(name) })),
-          { label: 'Open in your agent', value: 'handoff', hint: 'Copy the straddle-ask message without starting an agent' },
+    if (prompts && !values.yes && !inCI) {
+      if (resolution.blocked) say(formatBlocked(resolution.blocked));
+      for (const name of askOptions) say(askPermissionNotice(name));
+      const picked = await prompts.select({
+        message: 'Choose an agent for Ask:',
+        items: [
+          ...askOptions.map(name => ({ label: CLIENT_LABEL[name], value: name })),
+          { label: 'Open in your agent (copy the message, start nothing)', value: 'handoff' },
         ],
-        0,
-      );
-      if (!picked) process.exit(130);
-      if (picked === 'handoff') {
-        await writeAndExit(askHandoffLines(question, env.STRADDLE_API_KEY), 1);
-      } else {
-        if (!resolution.blocked) {
-          try {
-            saveAgentPreference(env, picked);
-          } catch (error) {
-            process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-          }
+      });
+      if (picked === null) process.exit(130);
+      if (picked === 'handoff') await writeAndExit(askHandoffLines(question, env.STRADDLE_API_KEY), 1);
+      client = askOptions.find(name => name === picked);
+      if (client && !resolution.blocked) {
+        try {
+          saveAgentPreference(env, client);
+        } catch (error) {
+          process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
         }
-        client = picked;
       }
     } else if (resolution.blocked) {
       await writeAndExit(askFallbackLines(question, formatBlocked(resolution.blocked), env.STRADDLE_API_KEY), 1);
@@ -414,13 +413,16 @@ if (askArgs) {
   const code = await runAsk({
     question, env, client, bundlePath: values.bundle, yes: values.yes, signal: controller.signal,
     write: chunk => process.stdout.write(chunk),
-    confirmDownload: io ? async () => await io.choose('Download the Straddle skills?', [
-      { label: 'Download', value: true }, { label: 'Cancel', value: false },
-    ], 0, undefined, undefined, controller.signal) ?? false : undefined,
+    status: prompts && shouldUseInlineTuiPrompt({ plain: values.plain, env }) ? message => prompts.spinner({ message }) : undefined,
+    confirmDownload: prompts && (async () => {
+      const aborted = new Promise<null>(done => controller.signal.addEventListener('abort', () => done(null), { once: true }));
+      const approved = await Promise.race([prompts.confirm({ message: 'Download the Straddle skills?', defaultValue: false }), aborted]);
+      if (approved === null) controller.abort();
+      return approved === true;
+    }),
   });
   process.off('SIGINT', onInt);
   process.off('SIGTERM', onTerm);
-  if (code === 2) fail(`Pass a question, for example: ${prefix} ask "How do payment holds work?"`);
   await new Promise<void>(done => process.stdout.write('', () => done()));
   process.exit(interrupted ?? code);
 }

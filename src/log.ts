@@ -252,9 +252,9 @@ export function redact(raw: string, opts: { prose?: boolean } = {}): string {
   return apply(redactNamed(redactAuthSchemes(apply(stripAnsi(raw), SECRETS), opts.prose === true)), AFTER_NAMED);
 }
 
-const CREDENTIAL_OR_PAYMENT_ID = /\b(?:(?:sk|pk|rk|whsec|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
+const CREDENTIAL_OR_PAYMENT_ID = /\b(?:(?:sk|pk|rk|whsec|paykey|chg|charge|pay|payment|payout)_[\w-]*|STRADDLE_API_KEY\b|[\da-f]{8}\.\d{2}\.[\w-]{6,}|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b)/i;
 
-// Text a developer typed that must not leave the Wizard: a credential, a payment ID, or anything redaction would change.
+// Text a developer typed that must not leave the Wizard: a credential, a paykey, a payment ID, or anything redaction would change.
 export function looksPrivate(text: string): boolean {
   return CREDENTIAL_OR_PAYMENT_ID.test(text) || redact(text, { prose: true }) !== text;
 }

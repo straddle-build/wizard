@@ -180,6 +180,21 @@ test('a follow-up carries public FIFO context but another decision starts fresh'
   assert.doesNotMatch(next!, /FIFO|ordered batch|suggested/);
 });
 
+test('a follow-up keeps an answer that names a payment field, but private text in the follow-up itself is not sent', async t => {
+  const { agent, questions, env } = fixture(t);
+  agent(`docs('guides/payments', 'Set payment_date on each charge.'); answer('Set payment_date on each charge.');`);
+  const input = ['How does it work?', 'Can I change it later?', 'What about chg_12345?', ''];
+  const answers: (string | undefined)[] = [];
+  await askAboutChoice('products', 0, async (_placeholder, answer) => {
+    answers.push(answer);
+    return input.shift() ?? null;
+  }, (question, asked) => inlineAnswer(question, { env, bundlePath: undefined, client: undefined, asked }, t.signal, async () => false));
+  const sent = questions();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!, /Set payment_date on each charge[\s\S]+Can I change it later\?/);
+  assert.match(answers.at(-1)!, /Remove the credential, paykey, payment ID or personal detail before asking/);
+});
+
 test('aborting pending release lookup stops the request without starting an agent or writing fallback links', async t => {
   const { agent, env, questions } = fixture(t);
   agent();

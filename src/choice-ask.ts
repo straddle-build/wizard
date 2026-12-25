@@ -55,7 +55,7 @@ export function inlineNoAgentMessage(question: string, opts: InlineOptions, bloc
 }
 
 export async function inlineAnswer(
-  question: string, { env, bundlePath, client }: InlineOptions, signal: AbortSignal,
+  question: string, { env, bundlePath, client, asked }: InlineOptions & Pick<AskOptions, 'asked'>, signal: AbortSignal,
   confirmDownload: NonNullable<AskOptions['confirmDownload']>, update?: (text: string) => void,
   chooseAlternative?: AskOptions['chooseAlternative'],
 ): Promise<{ text: string; answered: boolean; switchedTo?: AskClientName } | null> {
@@ -63,7 +63,7 @@ export async function inlineAnswer(
   let text = '';
   let switchedTo: AskClientName | undefined;
   const code = await runAsk({
-    question, env, bundlePath, client, signal, confirmDownload,
+    question, asked, env, bundlePath, client, signal, confirmDownload,
     chooseAlternative: chooseAlternative && (async (reason, alternative) => {
       const accepted = await chooseAlternative(reason, alternative);
       if (accepted) switchedTo = alternative;
@@ -83,7 +83,7 @@ export async function inlineAnswer(
 export async function askAboutChoice(
   field: ChoiceField, index: number | undefined,
   prompt: (placeholder: string, answer?: string) => Promise<string | null>,
-  ask: (question: string) => ReturnType<typeof inlineAnswer>,
+  ask: (question: string, asked: string) => ReturnType<typeof inlineAnswer>,
 ) {
   const options = optionNames(field);
   const label = index === undefined ? undefined : options[index];
@@ -95,7 +95,7 @@ export async function askAboutChoice(
       : 'Ask a follow-up (blank Enter or Esc to return)…';
     const question = (await prompt(placeholder, answer))?.trim();
     if (!question) return;
-    const result = await ask([topic, ...history, question].join('\n'));
+    const result = await ask([topic, ...history, question].join('\n'), question);
     if (!result) return;
     answer = result.text;
     if (result.answered && question.length <= 1024) {

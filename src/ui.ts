@@ -133,7 +133,7 @@ export class Prompter {
     await askAboutChoice(field, undefined, (placeholder, answer) => {
       this.say(answer ?? ASK_NOTICE);
       return this.#line(`${placeholder} `, true);
-    }, async question => {
+    }, async (question, asked) => {
       const controller = new AbortController();
       const input = this.#input;
       const wasRaw = Boolean(input.isRaw);
@@ -196,7 +196,7 @@ export class Prompter {
             return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
           }
         }
-        const result = await inlineAnswer(question, { ...opts, client: chosen }, controller.signal, async () => {
+        const result = await inlineAnswer(question, { ...opts, client: chosen, asked }, controller.signal, async () => {
           stop();
           const answer = await this.#line('Download the Straddle skills? [y/N] ', true);
           if (answer === null) controller.abort();

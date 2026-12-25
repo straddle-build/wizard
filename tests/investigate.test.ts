@@ -5,7 +5,7 @@ import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } 
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
-import { runInvestigation } from '../src/investigate.ts';
+import { executeInvestigation, prepareInvestigation, readPlatformScope, runInvestigation } from '../src/investigate.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
 import { ROOT, tempDir, writeFiles } from './helpers.ts';
 
@@ -507,6 +507,81 @@ test('incomplete live data names missing evidence and strips control sequences a
   assert.match(output, /request.*(?:not reported|unknown)/i);
   assert.match(output, /Declined/);
   assert.doesNotMatch(output, /private-value|\x1b|undefined|null/);
+});
+
+test('the saved platform scope reads as Direct or platform with its acting account, and an unreadable scope names the fix', t => {
+  assert.deepEqual(readPlatformScope(fixture(t).env), { integrationType: 'direct' });
+  assert.deepEqual(readPlatformScope(fixture(t, '').env), {});
+  assert.deepEqual(readPlatformScope(fixture(t, "integration_type = 'saas'\ncurrent_account = 'tenantB'").env), { integrationType: 'saas', currentAccount: 'tenantB' });
+  for (const broken of ["integration_type = 'direct'", "integration_type = 'broken"]) {
+    const scope = readPlatformScope(fixture(t, broken).env);
+    assert.match(scope.error!, /platform\.toml.*`straddle setup`/);
+    assert.equal(scope.integrationType, undefined);
+  }
+});
+
+test('a prepared lookup previews the exact command it then runs, inheriting a saved Direct scope', t => {
+  const f = fixture(t);
+  const prepared = prepareInvestigation({ environment: 'sandbox', target: { kind: 'charge', id: 'chg_abc' } }, f.env);
+  assert.ok(prepared.ok);
+  assert.match(prepared.previewLines.join('\n'), /Scope: Direct account[\s\S]*straddle charges get chg_abc --data-source live --json --no-cache --no-input/);
+  assert.equal(existsSync(f.log), false, 'preparing sends nothing');
+  const result = executeInvestigation(prepared.plan, f.env, f.options.cli);
+  assert.equal(result.code, 0, result.lines.join('\n'));
+  assert.match(result.lines.join('\n'), /chg_abc · Status: failed/);
+  assert.deepEqual(f.calls(), [{
+    args: ['charges', 'get', 'chg_abc', '--data-source', 'live', '--json', '--no-cache', '--no-input'],
+    environment: 'sandbox', base: 'https://sandbox.straddle.com',
+  }]);
+});
+
+test('a prepared payments lookup carries its limit, filters and explicit embedded account', t => {
+  const f = fixture(t, "integration_type = 'marketplace'\ncurrent_account = 'tenantB'");
+  f.env.STRADDLE_API_KEY = 'sk_live_synthetic';
+  f.respond(live([], { page_number: 1, total_pages: 0, total_items: 0 }));
+  const prepared = prepareInvestigation({
+    environment: 'production', accountId: 'tenantA',
+    target: { kind: 'payments', limit: 5, externalId: 'order 7', paymentStatus: 'failed' },
+  }, f.env);
+  assert.ok(prepared.ok);
+  assert.match(prepared.previewLines.join('\n'), /PRODUCTION[\s\S]*Marketplace.*account tenantA/);
+  assert.equal(executeInvestigation(prepared.plan, f.env, f.options.cli).code, 0);
+  assert.deepEqual(f.calls(), [{
+    args: ['payments', '--data-source', 'live', '--json', '--no-cache', '--no-input', '--page-size', '5', '--sort-by', 'created_at', '--sort-order', 'desc',
+      '--external-id', 'order 7', '--payment-status', 'failed', '--account', 'tenantA'],
+    environment: 'production', base: 'https://production.straddle.com',
+  }]);
+});
+
+test('a lookup with an unsafe target, scope, key or host is never prepared, and an approved plan is checked again before it runs', t => {
+  const payment = { kind: 'charge', id: 'chg_abc' } as const;
+  for (const [platform, input, extra, expected] of [
+    ["integration_type = 'saas'", { target: payment }, {}, /SaaS embedded account ID.*explicit --account/],
+    ["integration_type = 'saas'", { target: payment, accountId: '' }, {}, /--account requires/],
+    ["integration_type = 'saas'", { target: payment, integrationType: 'direct' }, {}, /conflicts with platform\.toml/],
+    ["integration_type = 'account'", { target: payment, accountId: 'tenantA' }, {}, /Direct accounts cannot use --account/],
+    ["current_account = 'tenantB'", { target: payment, integrationType: 'direct' }, {}, /saved acting account/],
+    ['', { target: payment }, {}, /Choose a Direct account, or a SaaS or Marketplace platform/],
+    [undefined, { target: { kind: 'charge', id: '--evil' } }, {}, /Use investigate charge <id>|leading dash/],
+    [undefined, { target: { kind: 'charge', id: 'sk_test_abc' } }, {}, /Remove credentials/],
+    [undefined, { target: { kind: 'payments', limit: 26 } }, {}, /1 to 25/],
+    [undefined, { target: { kind: 'payments', limit: 1.5 } }, {}, /1 to 25/],
+    [undefined, { target: payment }, { STRADDLE_API_KEY: 'sk_live_synthetic' }, /Sandbox key/],
+    [undefined, { target: payment }, { STRADDLE_BASE_URL: 'https://sandbox.straddle.com.evil.invalid' }, /Sandbox host/],
+  ] as const) {
+    const f = fixture(t, platform);
+    Object.assign(f.env, extra);
+    const prepared = prepareInvestigation({ environment: 'sandbox', ...input }, f.env);
+    assert.ok(!prepared.ok, JSON.stringify(input));
+    assert.match(prepared.message, expected);
+  }
+  const f = fixture(t);
+  const prepared = prepareInvestigation({ environment: 'sandbox', target: payment }, f.env);
+  assert.ok(prepared.ok);
+  const swapped = executeInvestigation(prepared.plan, { ...f.env, STRADDLE_API_KEY: 'sk_live_synthetic' }, f.options.cli);
+  assert.equal(swapped.code, 2);
+  assert.match(swapped.lines.join('\n'), /Sandbox key/);
+  assert.equal(existsSync(f.log), false);
 });
 
 function installedWizard(t: TestContext, platform?: string, env: NodeJS.ProcessEnv = {}) {

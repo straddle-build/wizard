@@ -44,7 +44,7 @@ interface HomeOptions {
   update?: (patch: PagePatch) => void;
   promptIfIdle?: (action: Action) => boolean;
   wait?: <T>(title: string, promise: Promise<T>) => Promise<T | null>;
-  ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
+  ask: (question: string, client: AskClientName, asked: string) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
   bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   openUrl?: (url: string) => boolean | void;
@@ -456,7 +456,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
         return question;
       }
     }
-    const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
+    const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client, question);
     if (!answer) return question;
     if (!answer.answered) {
       await show({ kind: 'info', title: 'Ask about public docs', lines: answer.text.split('\n') });
