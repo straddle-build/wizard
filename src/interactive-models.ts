@@ -154,7 +154,7 @@ export function liveLookupPayload(
     payload: {
       environment, integrationType,
       target: target.kind === 'payments' ? target : { kind: target.kind, id: target.id.trim() },
-      ...(integrationType === 'direct' ? {} : { accountId: account }),
+      ...(account ? { accountId: account } : {}),
     },
   };
 }
@@ -199,8 +199,6 @@ export function buildOutcomesModel(input: {
   };
 }
 
-const ISOLATION = `Results go to \`${EXPERIMENTS_FILE}\`. An experiment never replaces \`straddle-test-evidence.md\` or your required checks.`;
-
 export function outcomeMarkdown(choice: TestChoice): string {
   const [needs, changes, expect] = choice.kind === 'catalog'
     ? [choice.entry.needs, choice.entry.changes, choice.entry.expect]
@@ -209,7 +207,10 @@ export function outcomeMarkdown(choice: TestChoice): string {
       'Only what your agent previews and you approve.',
       "Your agent checks which Sandbox controls can produce this outcome. If none can, it says so and stops. It doesn't try a different case instead.",
     ];
-  return ['## NEEDS', needs, '', '## WHAT CHANGES', changes, '', '## EXPECT', expect, '', '## RESULTS', ISOLATION].join('\n');
+  return [
+    '## NEEDS', needs, '', '## WHAT CHANGES', changes, '', '## EXPECT', expect, '', '## RESULTS',
+    `Results go to \`${EXPERIMENTS_FILE}\`. An experiment never replaces \`straddle-test-evidence.md\` or your required checks.`,
+  ].join('\n');
 }
 
 export function requiredChecksMarkdown(planFile: string, checks: readonly RequiredCheck[]): string {

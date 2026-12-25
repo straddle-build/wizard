@@ -1,16 +1,37 @@
-import { inset, text, truncate, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
-import { formatPlaybook, PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
+import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
+import { launchDashboardUrl } from '../home.ts';
+import {
+  playbookMarkdown,
+  type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload, type OutcomeSubmitPayload,
+} from '../interactive-models.ts';
+import {
+  createLiveLookupView, createOutcomesView, drawViewDialog, pressViewKey, type LiveLookupViewContext, type OutcomesViewContext,
+} from '../interactive-tui.ts';
+import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
-import { StraddleButton, StraddleScrollArea, StraddleTable, StraddleTabs } from '../tui-shell.ts';
-import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
-import { sanitizeOneLine } from '../tui.ts';
-import type { InvestigateSubTab } from './types.ts';
+import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
+import { StraddleMarkdown, StraddleTable, StraddleTabs, type ShellToast } from '../tui-shell.ts';
+import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface InvestigateViewContext {
+  readonly snapshot?: WorkbenchRepoSnapshot | null;
+  readonly env?: NodeJS.ProcessEnv;
   readonly environment: WizardEnvironment;
   readonly mono: boolean;
-  readonly onLaunchLiveLookup: () => void;
-  readonly onLaunchOutcomes: () => void;
+  // The inline Inspector is showing, so the body leaves the details to it.
+  readonly inspectorOpen?: boolean;
+  readonly platformScope?: LiveLookupScopeInfo;
+  readonly outcomeCatalog?: OutcomeCatalog;
+  readonly approvedPlans?: ApprovedPlans;
+  readonly previewLiveLookup?: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
+  readonly executeLiveLookup?: (payload: LiveLookupSubmitPayload) => Promise<LiveLookupResult>;
+  readonly openUrl?: (url: string) => boolean | void;
+  // An approved read, when `executeLiveLookup` is not there to show it in place.
+  readonly onLaunchLiveLookup: (payload?: LiveLookupSubmitPayload) => void;
+  // Already approved in the view. Without a payload, the guided Test asks for everything.
+  readonly onLaunchOutcomes: (payload?: OutcomeSubmitPayload) => void;
+  readonly onRequireSandbox?: (taskLabel: string, proceed: () => void) => void;
+  readonly onToast?: (toast: ShellToast) => void;
 }
 
 export interface InvestigateViewController {
@@ -18,8 +39,13 @@ export interface InvestigateViewController {
   setSubTab(next: InvestigateSubTab): void;
   selectPlaybook(id: string): void;
   focusTarget(): string;
+  // The keys of the open sub-tab, for the footer.
+  footerEntries(): readonly KeyHelpEntry[];
   render(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
+  dialogOpen(): boolean;
+  // Drawn by the shell after its own layers, so the dialog keeps every key.
+  renderDialog(frame: Frame, bounds: Rect, ctx: InvestigateViewContext): void;
   handleKey(key: Key, ctx: InvestigateViewContext): boolean;
 }
 
@@ -29,9 +55,33 @@ const SUB_TABS: readonly { readonly value: InvestigateSubTab; readonly label: st
   { value: 'outcomes', label: 'Outcomes' },
 ];
 
+const entry = (key: string, description: string): KeyHelpEntry => ({ action: description, keys: [key], description });
+const FOOTERS: Record<InvestigateSubTab, readonly KeyHelpEntry[]> = {
+  playbooks: [entry('S', 'Sub-tab'), entry('F4', 'Ask'), entry('F7', 'Inspector'), entry('?', 'Keys')],
+  live: [entry('enter', 'Next'), entry('L', 'Preview'), entry('S', 'Sub-tab'), entry('F10', 'Environment'), entry('?', 'Keys')],
+  outcomes: [entry('enter', 'Try'), entry('R', 'Required'), entry('W', 'Own words'), entry('S', 'Sub-tab'), entry('F7', 'Inspector')],
+};
+
 export function createInvestigateViewController(): InvestigateViewController {
   let sub: InvestigateSubTab = 'playbooks';
   let selectedPlaybookId: string = PLAYBOOKS[0]!.id;
+  const live = createLiveLookupView();
+  const outcomes = createOutcomesView();
+
+  const liveContext = (ctx: InvestigateViewContext): LiveLookupViewContext => ({
+    mono: ctx.mono, environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
+    onSubmit: ctx.onLaunchLiveLookup,
+    openDashboard(url) {
+      const opened = launchDashboardUrl({ env: ctx.env ?? process.env, openUrl: ctx.openUrl }, url);
+      ctx.onToast?.(opened ? { text: 'Opened in Dashboard', tone: 'success' } : { text: 'Open the Dashboard link above in your browser', tone: 'warning' });
+    },
+  });
+  const outcomesContext = (ctx: InvestigateViewContext): OutcomesViewContext => ({
+    mono: ctx.mono, environment: ctx.environment, plans: ctx.approvedPlans, catalog: ctx.outcomeCatalog, inspectorOpen: ctx.inspectorOpen,
+    onSubmit: ctx.onLaunchOutcomes,
+    onBlocked: reason => ctx.onToast?.({ text: reason, tone: 'warning' }),
+    ...(ctx.onRequireSandbox ? { requireSandbox: proceed => ctx.onRequireSandbox!('Test outcomes', proceed) } : {}),
+  });
 
   const currentGuide = (): PlaybookGuide =>
     PLAYBOOKS.find(guide => guide.id === selectedPlaybookId) ?? PLAYBOOKS[0]!;
@@ -50,15 +100,11 @@ export function createInvestigateViewController(): InvestigateViewController {
         sub = 'playbooks';
       }
     },
-    focusTarget() {
-      if (sub === 'playbooks') return 'investigate-playbooks-table';
-      if (sub === 'live') return 'investigate-launch-live';
-      return 'investigate-launch-outcomes';
-    },
+    focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks-table' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
+    footerEntries: () => FOOTERS[sub],
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
-      const styles = createStraddleStyles(ctx.mono);
       const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
       let y = inner.y;
 
@@ -71,143 +117,64 @@ export function createInvestigateViewController(): InvestigateViewController {
       y += inner.rows >= 10 ? 2 : 1;
 
       const bodyRect: Rect = { x: inner.x, y, columns: inner.columns, rows: Math.max(1, inner.y + inner.rows - y) };
+      if (sub === 'live') { live.render(frame, bodyRect, liveContext(ctx)); return; }
+      if (sub === 'outcomes') { outcomes.render(frame, bodyRect, outcomesContext(ctx)); return; }
 
-      if (sub === 'playbooks') {
-        const showInlineGuide = bodyRect.rows >= 12;
-        const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 2, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-        const titleW = bodyRect.columns >= 64 ? 26 : Math.max(14, Math.floor(bodyRect.columns * 0.45));
-        StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
-          id: 'investigate-playbooks-table',
-          label: 'Offline payment playbooks',
-          columns: [
-            { label: 'Playbook', width: titleW },
-            ...(bodyRect.columns >= 44 ? [{ label: 'Question answered', width: Math.max(12, bodyRect.columns - titleW - 4) }] : []),
-          ],
-          rows: PLAYBOOKS.map(guide => ({
-            value: guide.id,
-            cells: [
-              guide.title,
-              ...(bodyRect.columns >= 44 ? [guide.answers] : []),
-            ],
-          })),
-          value: '',
-          highlighted: selectedPlaybookId,
-          autoFocus: true,
-          onHighlight: value => { selectedPlaybookId = value; },
-          onValueChange: value => { selectedPlaybookId = value; },
-        });
-
-        if (showInlineGuide) {
-          const viewerY = bodyRect.y + tableRows + 1;
-          const viewerRows = Math.max(1, bodyRect.y + bodyRect.rows - viewerY);
-          const guideLines = formatPlaybook(currentGuide(), false)
-            .split('\n')
-            .flatMap(line => (line ? wrap(sanitizeOneLine(line), Math.max(12, bodyRect.columns - 2)) : ['']));
-          StraddleScrollArea(frame, { x: bodyRect.x, y: viewerY, columns: bodyRect.columns, rows: viewerRows }, {
-            id: 'investigate-playbook-viewer',
-            label: currentGuide().title,
-            lines: guideLines,
-          });
-        }
-        return;
-      }
-
-      if (sub === 'live') {
-        const envLabel = ctx.environment === 'production' ? 'PRODUCTION (read-only)' : 'SANDBOX';
-        const copy = [
-          `Guided live payment lookup  ·  ${envLabel}`,
-          'Runs canonical `wizard investigate` in this terminal.',
-          'Environment, account scope, and charge or payout target are chosen inside the guided lookup with an explicit preview before any read.',
-          'Cancel is selected by default before any CLI request runs.',
-        ];
-        let row = bodyRect.y;
-        for (const paragraph of copy) {
-          for (const wrapped of wrap(paragraph, bodyRect.columns)) {
-            if (row >= bodyRect.y + bodyRect.rows - 2) break;
-            text(frame, bodyRect.x, row, wrapped, row === bodyRect.y ? styles.heading : styles.muted, bodyRect);
-            row += 1;
-          }
-        }
-        const btnY = Math.min(bodyRect.y + bodyRect.rows - 1, row + 1);
-        StraddleButton(frame, { x: bodyRect.x, y: btnY, columns: Math.min(34, bodyRect.columns), rows: 1 }, {
-          id: 'investigate-launch-live',
-          label: 'L Launch Live Lookup',
-          primary: true,
-          autoFocus: true,
-          mono: ctx.mono,
-          onPress: () => ctx.onLaunchLiveLookup(),
-        });
-        return;
-      }
-
-      const prodNote = ctx.environment === 'production'
-        ? 'Production is active. Launching asks to switch this session to Sandbox first.'
-        : 'Runs in Sandbox against your approved integration or migration plan.';
-      const copy = [
-        'Sandbox verification & payment outcomes',
-        'Runs canonical `wizard test` in this terminal.',
-        'Executes required verification or optional payment outcomes from your approved plan without modifying required verification evidence.',
-        prodNote,
-      ];
-      let row = bodyRect.y;
-      for (const paragraph of copy) {
-        for (const wrapped of wrap(paragraph, bodyRect.columns)) {
-          if (row >= bodyRect.y + bodyRect.rows - 2) break;
-          const style: StyleInput = row === bodyRect.y
-            ? styles.heading
-            : paragraph === prodNote && ctx.environment === 'production'
-              ? styles.badge('warning', PALETTE.canvas)
-              : styles.muted;
-          text(frame, bodyRect.x, row, wrapped, style, bodyRect);
-          row += 1;
-        }
-      }
-      const btnY = Math.min(bodyRect.y + bodyRect.rows - 1, row + 1);
-      StraddleButton(frame, { x: bodyRect.x, y: btnY, columns: Math.min(34, bodyRect.columns), rows: 1 }, {
-        id: 'investigate-launch-outcomes',
-        label: 'L Launch Sandbox Test',
-        primary: true,
+      const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
+      const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 1, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
+      const titleW = bodyRect.columns >= 64 ? 38 : Math.max(14, Math.floor(bodyRect.columns * 0.45));
+      StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
+        id: 'investigate-playbooks-table',
+        label: 'Offline payment playbooks',
+        columns: [
+          { label: 'Playbook', width: titleW },
+          ...(bodyRect.columns >= 44 ? [{ label: 'Question answered', width: Math.max(12, bodyRect.columns - titleW - 4) }] : []),
+        ],
+        rows: PLAYBOOKS.map(guide => ({
+          value: guide.id,
+          cells: [guide.title, ...(bodyRect.columns >= 44 ? [guide.answers] : [])],
+        })),
+        value: '',
+        highlighted: selectedPlaybookId,
         autoFocus: true,
-        mono: ctx.mono,
-        onPress: () => ctx.onLaunchOutcomes(),
+        onHighlight: value => { selectedPlaybookId = value; },
+        onValueChange: value => { selectedPlaybookId = value; },
       });
+
+      if (showInlineGuide) {
+        const viewerY = bodyRect.y + tableRows + 1;
+        StraddleMarkdown(frame, { ...bodyRect, y: viewerY, rows: Math.max(1, bodyRect.y + bodyRect.rows - viewerY) }, {
+          id: 'investigate-playbook-viewer', label: currentGuide().title, source: playbookMarkdown(currentGuide()), mono: ctx.mono,
+        });
+      }
     },
 
     renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
-      const styles = createStraddleStyles(ctx.mono);
-      const rawLines = sub === 'playbooks'
-        ? formatPlaybook(currentGuide(), false).split('\n')
-        : sub === 'live'
-          ? [
-            'LIVE LOOKUP',
-            'Guided read-only lookup (`wizard investigate`).',
-            'Scope, environment, and payment ID or list filters are chosen during the guided lookup.',
-            'No live account data is read until you confirm the preview.',
-          ]
-          : [
-            'SANDBOX OUTCOMES',
-            'Guided verification and optional outcomes (`wizard test`).',
-            'Sandbox-only: switches from Production only after explicit consent.',
-            'Requires an approved integration or migration plan in the inspected project.',
-          ];
-      const wrapped = rawLines.flatMap(line => (line ? wrap(sanitizeOneLine(line), rect.columns) : ['']));
-      for (let i = 0; i < Math.min(rect.rows, wrapped.length); i++) {
-        const line = wrapped[i]!;
-        if (!line) continue;
-        text(frame, rect.x, rect.y + i, truncate(line, rect.columns), i === 0 ? styles.heading : styles.panelMuted, rect);
-      }
+      if (sub === 'outcomes') { outcomes.renderInspector?.(frame, rect, outcomesContext(ctx)); return; }
+      const source = sub === 'playbooks' ? `## ${currentGuide().title}\n\n${playbookMarkdown(currentGuide())}` : [
+        '## One read, once',
+        'Nothing is read until you confirm the exact `straddle` command. Cancel is selected first.',
+        '', '## What you see',
+        'Statuses, amounts and dates. Paykeys stay masked. Nothing goes to an agent or a local sync.',
+        '', '## Scope',
+        'Comes from `straddle setup`. Platform reads name one embedded account.',
+      ].join('\n');
+      StraddleMarkdown(frame, rect, { id: `investigate-inspector-${sub}`, label: 'Inspector', source, surface: 'card', mono: ctx.mono });
+    },
+
+    dialogOpen: () => (sub === 'live' && live.dialogOpen()) || (sub === 'outcomes' && outcomes.dialogOpen()),
+    renderDialog(frame, bounds, ctx) {
+      if (sub === 'live') drawViewDialog(frame, bounds, live, liveContext(ctx), ctx.mono);
+      if (sub === 'outcomes') drawViewDialog(frame, bounds, outcomes, outcomesContext(ctx), ctx.mono);
     },
 
     handleKey(key, ctx) {
-      if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char') return false;
-      const ch = key.text.toLowerCase();
-      if (ch === 's') { cycleSubTab(); return true; }
-      if (ch === 'l') {
-        if (sub === 'live') { ctx.onLaunchLiveLookup(); return true; }
-        if (sub === 'outcomes') { ctx.onLaunchOutcomes(); return true; }
-      }
-      return false;
+      if (sub === 'live' && pressViewKey(live, key, liveContext(ctx))) return true;
+      if (sub === 'outcomes' && pressViewKey(outcomes, key, outcomesContext(ctx))) return true;
+      if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char' || key.text.toLowerCase() !== 's') return false;
+      cycleSubTab();
+      return true;
     },
   };
 }
