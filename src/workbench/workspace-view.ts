@@ -72,6 +72,12 @@ const QUICKSTART_KEYS: readonly KeyHelpEntry[] = [
   { action: 'subtab', keys: ['S'], description: 'Sub-tab' },
   { action: 'inspector', keys: ['F7'], description: 'Inspector' },
 ];
+const QUICKSTART_TYPING_KEYS: readonly KeyHelpEntry[] = [
+  { action: 'next', keys: ['enter'], description: 'Next' },
+  { action: 'field', keys: ['Tab'], description: 'Next field' },
+  { action: 'inspector', keys: ['F7'], description: 'Inspector' },
+  { action: 'keys', keys: ['F1'], description: 'Keys' },
+];
 
 function draftClient(saved: Receipt | null, activeAgent: ClientName | null): AgentChoice | undefined {
   return saved?.client === null && saved.mode === 'manual' ? 'existing' : saved?.client ?? activeAgent ?? undefined;
@@ -230,7 +236,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       if (sub === 'files') return draft ? 'workbench-files-tree' : 'workbench-files-inspect';
       return quickstart.focusTarget();
     },
-    footerEntries: () => sub === 'quickstart' ? QUICKSTART_KEYS : undefined,
+    footerEntries: () => sub !== 'quickstart' ? undefined : quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;

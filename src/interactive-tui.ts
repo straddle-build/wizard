@@ -32,7 +32,8 @@ export interface InteractiveView<C> {
   readonly focusTarget: () => string;
   readonly render: (frame: Frame, rect: Rect, ctx: C) => void;
   readonly renderInspector?: (frame: Frame, rect: Rect, ctx: C) => void;
-  // Single-letter shortcuts that work now. A focused text field takes letters first.
+  // A text field has the focus, so letters are text and not shortcuts.
+  readonly typing: () => boolean;
   readonly actions: (ctx: C) => readonly ViewAction[];
   readonly dialogOpen: () => boolean;
   readonly dialog?: (frame: Frame, ctx: C) => DialogSpec | undefined;
@@ -103,6 +104,8 @@ function drawFields(frame: Frame, rect: Rect, fields: readonly Field[], styles: 
   });
 }
 
+const focusIn = (frame: Frame | undefined, ids: readonly string[]) => ids.some(id => frame?.focused.startsWith(`${id}/`));
+
 const valueColumns = (columns: number) => columns - (columns >= LABELS_MIN_COLUMNS ? LABEL_COLUMNS : 0);
 
 function drawWrapped(frame: Frame, rect: Rect, value: string, style: StyleInput) {
@@ -137,7 +140,8 @@ function productionField(frame: Frame, environment: WizardEnvironment, styles: S
   return [{
     label: '', rows: 1, gapAfter: true,
     draw(area) {
-      text(frame, area.x, area.y, truncate('Production is active. Starting asks to switch to Sandbox first.', area.columns), styles.badge('warning', PALETTE.canvas), area);
+      const full = 'Production is active. Starting asks to switch to Sandbox first.';
+      text(frame, area.x, area.y, widthOf(full) <= area.columns ? full : 'Asks to switch to Sandbox first.', styles.badge('warning', PALETTE.canvas), area);
     },
   }];
 }
@@ -241,7 +245,7 @@ const START = 'quickstart-start';
 // Finding a free folder or branch asks Git, so it waits for a pause in the typing.
 const SETTLE_MS = 150;
 
-const QUICKSTART_CHECKS = 'Checks the current folder and Git status, then writes only where you choose.';
+const QUICKSTART_CHECKS = 'Checks the current folder and Git status. Writes only where you choose.';
 
 type Places = { readonly dir: string; readonly slug: string } & (
   | { readonly start: StartingPoint; readonly targets: readonly QuickstartTarget[]; readonly notes: readonly string[] }
@@ -312,6 +316,7 @@ export function createQuickstartView(): InteractiveView<QuickstartViewContext> {
 
   return {
     focusTarget: () => IDEA,
+    typing: () => focusIn(at, [IDEA, FOLDER]),
     dialogOpen: () => false,
     actions: ctx => [{ key: 'w', run: nextRecipient }, { key: 'l', run: () => start(ctx) }],
 
@@ -321,7 +326,7 @@ export function createQuickstartView(): InteractiveView<QuickstartViewContext> {
       const styles = createStraddleStyles(mono);
       const check = validateQuickstartIdea(idea);
       const slug = slugNow();
-      const typing = frame.focused.startsWith(`${IDEA}/`) && frame.time - editedAt < SETTLE_MS;
+      const typing = focusIn(frame, [IDEA]) && frame.time - editedAt < SETTLE_MS;
       if (!places || places.dir !== ctx.dir || (places.slug !== slug && !typing)) look(ctx, slug);
       else if (places.slug !== slug) frame.animate();
 
@@ -471,6 +476,7 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
   let account: string | undefined;
   let problem: string | undefined;
   let opened = false;
+  let arrived = false;
   let phase: { readonly kind: 'form' } | { readonly kind: 'reading' } | { readonly kind: 'result'; readonly result: LiveLookupResult } = { kind: 'form' };
   let at: Frame | undefined;
   const approval = createApproval();
@@ -489,6 +495,7 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
     }
     const show = (result: LiveLookupResult) => {
       phase = { kind: 'result', result };
+      arrived = true;
       at?.redraw();
     };
     phase = { kind: 'reading' };
@@ -543,15 +550,19 @@ export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
     const gap = rect.rows >= 10 ? 1 : 0;
     const area = { ...rect, y: rect.y + 1 + gap, rows: Math.max(1, rect.rows - 2 - gap * 2) };
     const notes = layoutNotes(lines.map(line => ({ text: line })), area.columns);
-    drawNotes(frame, area, { id: 'lookup-result', lines: notes, styles, bg: PALETTE.canvas, autoFocus: notes.length > area.rows });
+    drawNotes(frame, area, { id: 'lookup-result', lines: notes, styles, bg: PALETTE.canvas });
     drawButtons(frame, { ...rect, y: rect.y + rect.rows - 1, rows: 1 }, ctx.mono, [
       ...(dashboardUrl && ctx.openDashboard ? [{ id: 'lookup-open', label: 'O Open in Dashboard', primary: true, onPress: () => ctx.openDashboard!(dashboardUrl) }] : []),
       { id: 'lookup-again', label: 'N New lookup', onPress: reset },
     ]);
+    // The form that had the focus is gone.
+    if (arrived) frame.focus(notes.length > area.rows ? 'lookup-result' : dashboardUrl && ctx.openDashboard ? 'lookup-open' : 'lookup-again');
+    arrived = false;
   }
 
   return {
     focusTarget: () => phase.kind === 'form' ? LOOKUP_TARGET : 'lookup-result',
+    typing: () => focusIn(at, [LOOKUP_ID, LOOKUP_ACCOUNT]),
     dialogOpen: approval.isOpen,
     dialog: (frame, ctx) => approval.dialog(frame, ctx.mono),
     actions(ctx) {
@@ -792,6 +803,8 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
 
   return {
     focusTarget: () => OUTCOMES,
+    // Your own words are typed in a dialog, which keeps every key.
+    typing: () => false,
     dialogOpen: () => writing || approval.isOpen(),
     dialog: (frame, ctx) => writing ? ownWordsDialog(frame, ctx) : approval.dialog(frame, ctx.mono),
     actions(ctx) {
@@ -856,7 +869,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
           },
         },
         {
-          rows: entries.length + 1, min: 3, yields: 4,
+          rows: entries.length + 1, min: 3, yields: 4, gapAfter: !detailRows,
           draw: area => StraddleTable(frame, area, {
             id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: entry.id, autoFocus: true, wheelAsArrows: true, style: styles.base,
             columns: [
@@ -909,7 +922,6 @@ export interface TuiStreamOptions {
   readonly mono?: boolean;
 }
 
-const TEXT_FIELDS = [IDEA, FOLDER, LOOKUP_ID, LOOKUP_ACCOUNT].map(id => `${id}/`);
 const INSPECTOR = 'inspector';
 
 interface HostedView<C> {
@@ -924,10 +936,8 @@ interface HostedView<C> {
 }
 
 export function createViewScreen<C>({ view, title, environment, mono, enter, keys, context, cancel }: HostedView<C>) {
-  let at: Frame | undefined;
   let inline = false;
   const ctx = () => context(done => screen.finish(done), inline);
-  const typing = () => TEXT_FIELDS.some(id => at?.focused.startsWith(id));
   const stop = () => screen.finish(cancel);
   const screen = createScreen({
     mono, home: view.focusTarget(), cancel: stop,
@@ -935,7 +945,7 @@ export function createViewScreen<C>({ view, title, environment, mono, enter, key
     bindings: [
       { keys: 'enter', action: 'select', description: enter },
       ...Object.entries(keys).map(([key, description]) => ({
-        keys: letter(key), action: key, description, when: () => !typing() && view.actions(ctx()).some(action => action.key === key),
+        keys: letter(key), action: key, description, when: () => !view.typing() && view.actions(ctx()).some(action => action.key === key),
       })),
       { keys: 'f7', action: INSPECTOR, description: 'Inspector', when: () => view.renderInspector !== undefined && !inline },
     ],
@@ -956,7 +966,6 @@ export function createViewScreen<C>({ view, title, environment, mono, enter, key
     },
     escape: () => ({ label: 'Cancel', run: stop }),
     body(frame, rect) {
-      at = frame;
       inline = view.renderInspector !== undefined && frame.rect.columns >= INSPECTOR_INLINE_MIN_COLUMNS;
       let main = rect;
       if (inline) {

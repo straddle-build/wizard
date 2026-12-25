@@ -11,6 +11,7 @@ import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
 import { StraddleMarkdown, StraddleTable, StraddleTabs, type ShellToast } from '../tui-shell.ts';
+import { createStraddleStyles } from '../tui-theme.ts';
 import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface InvestigateViewContext {
@@ -56,9 +57,11 @@ const SUB_TABS: readonly { readonly value: InvestigateSubTab; readonly label: st
 ];
 
 const entry = (key: string, description: string): KeyHelpEntry => ({ action: description, keys: [key], description });
-const FOOTERS: Record<InvestigateSubTab, readonly KeyHelpEntry[]> = {
+const FOOTERS = {
   playbooks: [entry('S', 'Sub-tab'), entry('F4', 'Ask'), entry('F7', 'Inspector'), entry('?', 'Keys')],
   live: [entry('enter', 'Next'), entry('L', 'Preview'), entry('S', 'Sub-tab'), entry('F10', 'Environment'), entry('?', 'Keys')],
+  liveTyping: [entry('enter', 'Preview'), entry('Tab', 'Next field'), entry('F10', 'Environment'), entry('F1', 'Keys')],
+  liveResult: [entry('N', 'New lookup'), entry('S', 'Sub-tab'), entry('F7', 'Inspector'), entry('?', 'Keys')],
   outcomes: [entry('enter', 'Try'), entry('R', 'Required'), entry('W', 'Own words'), entry('S', 'Sub-tab'), entry('F7', 'Inspector')],
 };
 
@@ -101,7 +104,8 @@ export function createInvestigateViewController(): InvestigateViewController {
       }
     },
     focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks-table' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
-    footerEntries: () => FOOTERS[sub],
+    footerEntries: () => sub !== 'live' ? FOOTERS[sub] : live.typing() ? FOOTERS.liveTyping
+      : live.focusTarget() === 'lookup-result' ? FOOTERS.liveResult : FOOTERS.live,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
@@ -122,17 +126,18 @@ export function createInvestigateViewController(): InvestigateViewController {
 
       const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
       const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 1, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-      const titleW = bodyRect.columns >= 64 ? 41 : Math.max(14, Math.floor(bodyRect.columns * 0.45));
+      const wide = bodyRect.columns >= 64;
       StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
         id: 'investigate-playbooks-table',
         label: 'Offline payment playbooks',
+        style: createStraddleStyles(ctx.mono).base,
         columns: [
-          { label: 'Playbook', width: titleW },
-          ...(bodyRect.columns >= 44 ? [{ label: 'Question answered', width: Math.max(12, bodyRect.columns - titleW - 4) }] : []),
+          { label: 'Playbook', ...(wide ? { width: 41 } : {}) },
+          ...(wide ? [{ label: 'Question answered' }] : []),
         ],
         rows: PLAYBOOKS.map(guide => ({
           value: guide.id,
-          cells: [guide.title, ...(bodyRect.columns >= 44 ? [guide.answers] : [])],
+          cells: [guide.title, ...(wide ? [guide.answers] : [])],
         })),
         value: '',
         highlighted: selectedPlaybookId,
