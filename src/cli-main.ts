@@ -24,7 +24,7 @@ import type { CompanionDisclosureRequest } from './companion-view.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { runDoctorCommand } from './doctor.ts';
 import { resolveExecutable } from './exec-path.ts';
-import { investigationOnlyOptions, runInvestigation } from './investigate.ts';
+import { investigationOnlyOptions, runInvestigationCommand } from './investigate.ts';
 import { findBundle, handleInterrupt, prepareBundle, printPlan, resume, runTestCommand, savedHandoff, savedStatus, start, upgrade, type JourneyOptions } from './journey.ts';
 import { preview, Workspace } from './preview.ts';
 import { ASK_SKILL, PRODUCTION_WARNING_COPY, PROGRAMS, QUICKSTART_SKILL, REVIEW_SKILL, resolveEnvironment, type ProgramName, type WizardEnvironment } from './programs.ts';
@@ -47,7 +47,8 @@ import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { findActions, formatWhich, isWhichQuery } from './which.ts';
-import { Numbered, type Action, type Screen } from './workspace-screen.ts';
+import type { WorkbenchTask } from './workbench/types.ts';
+import { Numbered } from './workspace-screen.ts';
 
 function usage(env: NodeJS.ProcessEnv): string {
   const prefix = wizardCommandPrefix({ env });
@@ -304,16 +305,7 @@ if (positionals[0] === 'playbook') {
 if (positionals[0] === 'investigate') {
   const unsupported = Object.keys(values).find(key => key !== 'plain' && key !== 'env' && !Object.hasOwn(investigationOnlyOptions, key));
   if (unsupported) fail(`\`--${unsupported}\` is not supported with \`${prefix} investigate\`. Approve the preview interactively.`);
-  const io = new Prompter(process.stdin, process.stdout, values.plain);
-  const screen: Screen | undefined = !io.isInteractive || !process.stdin.setRawMode ? undefined
-    : io.display === 'tui' ? new (await import('./workspace-tui.ts')).Terminal() : new Numbered();
-  const result = await runInvestigation({
-    env, values, positionals: positionals.slice(1),
-    show: screen && (async view => {
-      await screen.discardInput?.();
-      return new Promise<Action>(resolve => screen.show({ project: '', stack: '', section: 'Investigate', lines: [], items: [], index: 0, ...view }, resolve));
-    }),
-  }).finally(() => screen?.release());
+  const result = await runInvestigationCommand({ env, values, positionals: positionals.slice(1), plain: values.plain });
   if (result.code) fail(result.lines.join('\n'), result.code);
   if (result.lines.length) say(result.lines.join('\n'));
   await new Promise<void>(done => process.stdout.write('', () => done()));
@@ -792,21 +784,14 @@ async function runUpgradeJson(): Promise<number> {
   return 0;
 }
 
-async function journey(
-  run: (opts: JourneyOptions) => Promise<number>,
-  environment: WizardEnvironment,
-  extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>,
-  onInterrupt: (io: Prompter, env: NodeJS.ProcessEnv) => void = handleInterrupt,
-): Promise<number> {
-  // Options first, so a bad --client or --mode fails before the splash.
-  // The end-of-session log question needs someone at a terminal, and never interrupts --json.
-  const rawOpts = {
+function journeyOptions(environment: WizardEnvironment, ui: Workspace | undefined, extra?: Partial<JourneyOptions>): JourneyOptions {
+  return {
     repo,
     explicitDir: values.dir !== undefined,
     env: environment === 'sandbox' && (env.STRADDLE_ENVIRONMENT === 'production' || values.env === 'production')
       ? sandboxEnv(env) : values.env ? { ...env, STRADDLE_ENVIRONMENT: environment } : env,
-    io: workspace ?? lines,
-    workspace,
+    io: ui ?? lines,
+    workspace: ui,
     bundlePath,
     client: clientOption(),
     mode: modeOption(),
@@ -814,10 +799,20 @@ async function journey(
     yes: Boolean(values.yes),
     noInput,
     environment,
+    // The end-of-session log question needs someone at a terminal, and never interrupts --json.
     offerLog: !noInput && !values.json && Boolean(process.stdin.isTTY && process.stdout.isTTY),
     ...extra,
   };
-  const opts: JourneyOptions = rawOpts;
+}
+
+async function journey(
+  run: (opts: JourneyOptions) => Promise<number>,
+  environment: WizardEnvironment,
+  extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>,
+  onInterrupt: (io: Prompter, env: NodeJS.ProcessEnv) => void = handleInterrupt,
+): Promise<number> {
+  // Options first, so a bad --client or --mode fails before the splash.
+  const opts = journeyOptions(environment, workspace, extra);
   process.on('SIGINT', () => onInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
   if (!workspace) await lines.splash();
@@ -1025,6 +1020,32 @@ async function runFromHome(args: string[], project?: string) {
   if (lines.display === 'tui') await numberedLine(process.stdin, process.stdout, '\nPress Enter to return to Home: ');
 }
 
+const isStateConflict = (error: unknown): error is Error => error instanceof ReceiptConflict || error instanceof StateFileError;
+
+// Runs what the developer filled in and started in a Workbench tab, then returns there. It stays in this process because
+// their idea or outcome must not become a command-line argument.
+async function runTaskFromHome(task: WorkbenchTask) {
+  workspace!.release();
+  await discardPending(process.stdin);
+  const { Terminal } = await import('./workspace-tui.ts');
+  const ui = new Workspace(new Terminal(), task.kind === 'quickstart' ? 'Quickstart' : 'Test');
+  ui.project(task.repo);
+  const opts = journeyOptions('sandbox', ui, { repo: task.repo, explicitDir: true, client: task.client });
+  const interrupt = () => (task.kind === 'quickstart' ? handleQuickstartInterrupt(lines) : handleInterrupt(lines, env));
+  process.on('SIGINT', interrupt);
+  let code = 1;
+  try {
+    code = task.kind === 'quickstart' ? await runQuickstart(opts, task.payload) : await runTestCommand(opts, task.payload);
+  } catch (error) {
+    if (!isStateConflict(error)) throw error;
+    ui.say(sanitize(error.message));
+  } finally {
+    process.off('SIGINT', interrupt);
+    ui.release();
+  }
+  if (code !== 130) await numberedLine(process.stdin, process.stdout, '\nPress Enter to return to Home: ');
+}
+
 async function main(): Promise<number> {
   const [command, sub, name, ...rest] = positionals;
   if (values.preview && values.plain) failOrReviewJson('Choose either `--preview` or `--plain`.');
@@ -1092,7 +1113,7 @@ async function main(): Promise<number> {
       const section = openHome ? 'Home' : !command || command === 'integration' ? undefined
         : command === 'mcp' ? 'MCP' : command[0]!.toUpperCase() + command.slice(1).replaceAll('-', ' ');
       workspace = new Workspace(screen, section, environment);
-      if (openHome) return workspace.home({ repo, env, bundlePath, environment }, runFromHome);
+      if (openHome) return workspace.home({ repo, env, bundlePath, environment }, runFromHome, runTaskFromHome);
       workspace.project(repo);
     }
   }
@@ -1128,7 +1149,7 @@ async function main(): Promise<number> {
   fail(`Unknown command "${[command, sub].filter(Boolean).join(' ')}".\n\n${usage(env)}`);
 }
 process.exitCode = await main().finally(() => workspace?.release()).catch(error => {
-  if (!(error instanceof ReceiptConflict || error instanceof StateFileError)) throw error;
+  if (!isStateConflict(error)) throw error;
   process.stderr.write(`${sanitize(error.message)}\n`);
   return 1;
 });

@@ -14,7 +14,7 @@ import type { ShellTab, ShellToast } from '../tui-shell.ts';
 import type { HomeActionId } from './home-view.ts';
 import { findPlaybookId } from './modal-palette.ts';
 import type { ModalState } from './modals.ts';
-import type { WorkbenchLaunchRequest, WorkbenchRepoSnapshot } from './types.ts';
+import type { InvestigateSubTab, WorkbenchLaunchRequest, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface ActionRouterDeps {
   readonly catalog: ReturnType<typeof buildAgentContext>;
@@ -40,7 +40,8 @@ export interface ActionRouterDeps {
   readonly openAskModal: () => void;
   readonly openPlaybook: (id: string) => void;
   readonly openDraft: () => void;
-  readonly openInvestigateTab: (sub: 'playbooks' | 'outcomes') => void;
+  readonly openQuickstart: () => void;
+  readonly openInvestigateTab: (sub: InvestigateSubTab) => void;
   readonly openSetupTab: () => void;
 }
 
@@ -133,11 +134,8 @@ export function createActionRouter(deps: ActionRouterDeps) {
     const playbookId = findPlaybookId(id);
     if (playbookId) { deps.closeModal(); deps.openPlaybook(playbookId); return; }
     if (id === 'ask') { deps.openAskModal(); return; }
-    if (id === 'investigate' || id === 'investigate.live') {
-      const built = buildHomeCommandArgs({ id: 'investigate.live', catalog: deps.catalog, tokens: deps.tokens, environment, env: deps.env });
-      if (built.ok) deps.dispatchCommand(built.args, undefined);
-      return;
-    }
+    if (id === 'investigate' || id === 'investigate.live') { deps.closeModal(); deps.openInvestigateTab('live'); return; }
+    if (id === 'quickstart') { deps.closeModal(); deps.requireSandbox('Quickstart', deps.openQuickstart); return; }
     if (id === 'resume') {
       if (!snapshot || savedWork.kind === 'none') {
         deps.closeModal();

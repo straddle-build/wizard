@@ -2,14 +2,17 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { launchingAgent, loadAgentPreference } from './agent-choice.ts';
 import { bundleLabel, type Bundle } from './bundle.ts';
+import { CLIENT_LABEL } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { straddleConfiguration } from './configuration.ts';
 import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardWebhooksGuidance } from './dashboard.ts';
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
-import { agentRunning, gateProduction, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
-import { looksPrivate, redact } from './log.ts';
+import { validateQuickstartIdea, type QuickstartSubmitPayload } from './interactive-models.ts';
+import { agentRunning, gateProduction, nativeStreams, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
+import { redact } from './log.ts';
 import { header } from './markdown.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
@@ -64,7 +67,6 @@ export class QuickstartError extends Error { }
 
 export const EXAMPLE_DIR = 'straddle-quickstart';
 export const SANDBOX_STAYS = 'Your Sandbox workspace, customers, paykeys, and transactions stay in Straddle.';
-const MAX_IDEA = 280;
 const LOCATION: Record<DestinationChoice['mode'], QuickstartBrief['location']> = {
   'this-folder': 'this folder', 'new-folder': 'new folder', 'new-branch': 'new branch',
 };
@@ -464,11 +466,9 @@ async function askIdea(io: Prompter): Promise<string | null> {
   for (; ;) {
     const raw = await io.ask('What do you want to build? One line, for example "a tutoring marketplace that pays tutors": ');
     if (raw === null) return null;
-    const idea = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
-    if (!idea) io.say('Describe your app or payment idea in a few words.');
-    else if (idea.length > MAX_IDEA) io.say(`Keep it to one line of ${MAX_IDEA} characters or fewer.`);
-    else if (looksPrivate(idea)) io.say('Remove the credential, payment ID or personal detail and describe the idea again. Nothing was saved.');
-    else return idea;
+    const check = validateQuickstartIdea(raw);
+    if (check.ok) return check.idea;
+    io.say(check.reason);
   }
 }
 
@@ -508,6 +508,53 @@ export function readReport(workspace: AcquiredWorkspace): { status?: string; app
   return { status: value('Status'), app: value('App') };
 }
 
+// The plan to delete, after the developer saw exactly what it removes and confirmed it, or null to keep the example.
+async function confirmDiscard(
+  opts: JourneyOptions, workspace: AcquiredWorkspace, report: { status?: string; app?: string }, home: string,
+): Promise<ConfirmedDiscardPlan | null> {
+  const { io, env } = opts;
+  const refused = (check: Extract<DiscardCheck, { ok: false }>) => {
+    io.say(check.reason);
+    for (const line of check.kept) io.say(line);
+    return null;
+  };
+  const streams = nativeStreams(opts);
+  if (streams) {
+    const { runQuickstartDiscardTui } = await import('./interactive-tui.ts');
+    let shown: DiscardCheck | undefined;
+    const answer = await runQuickstartDiscardTui({
+      ...streams, workspacePath: workspace.path, reportStatus: report.status, reportApp: report.app, sandboxStays: SANDBOX_STAYS,
+      planDiscard: () => shown = planDiscard(workspace, env, home),
+    });
+    if (shown && !shown.ok) return refused(shown);
+    if (answer === 'discard' && shown) return shown.plan;
+    io.say('Kept. Nothing was removed.');
+    return null;
+  }
+  const pick = await io.choose('Keep or discard the example?', [
+    { label: 'Keep the example', value: 'keep' as const },
+    { label: 'Discard the example', value: 'discard' as const, hint: 'Shows exactly what would be deleted and asks again' },
+  ], 0, 'keep');
+  io.say();
+  if (pick !== 'discard') {
+    io.say('Kept. Nothing was removed.');
+    return null;
+  }
+  const check = planDiscard(workspace, env, home);
+  if (!check.ok) return refused(check);
+  io.say(io.bold('Discard the example'));
+  for (const line of check.plan.lines) io.say(`  ${line}`);
+  io.say(`  ${SANDBOX_STAYS}`);
+  const sure = await io.choose('Delete these now?', [
+    { label: 'Keep the example', value: false },
+    { label: 'Delete them', value: true },
+  ], 0, false);
+  io.say();
+  if (sure) return check.plan;
+  io.say('Kept. Nothing was removed.');
+  return null;
+}
+
 async function finishQuickstart(opts: JourneyOptions, workspace: AcquiredWorkspace, result: OneShotResult, prefix: string, home: string): Promise<number> {
   const { io, env } = opts;
   const code = oneShotExitCode(result);
@@ -531,34 +578,9 @@ async function finishQuickstart(opts: JourneyOptions, workspace: AcquiredWorkspa
     io.say(`Kept. ${keptLine(workspace)}`);
     return code;
   }
-  const pick = await io.choose('Keep or discard the example?', [
-    { label: 'Keep the example', value: 'keep' as const },
-    { label: 'Discard the example', value: 'discard' as const, hint: 'Shows exactly what would be deleted and asks again' },
-  ], 0, 'keep');
-  io.say();
-  if (pick !== 'discard') {
-    io.say('Kept. Nothing was removed.');
-    return code;
-  }
-  const check = planDiscard(workspace, env, home);
-  if (!check.ok) {
-    io.say(check.reason);
-    for (const line of check.kept) io.say(line);
-    return code;
-  }
-  io.say(io.bold('Discard the example'));
-  for (const line of check.plan.lines) io.say(`  ${line}`);
-  io.say(`  ${SANDBOX_STAYS}`);
-  const sure = await io.choose('Delete these now?', [
-    { label: 'Keep the example', value: false },
-    { label: 'Delete them', value: true },
-  ], 0, false);
-  io.say();
-  if (!sure) {
-    io.say('Kept. Nothing was removed.');
-    return code;
-  }
-  const done = discard(check.plan, env, home);
+  const plan = await confirmDiscard(opts, workspace, report, home);
+  if (!plan) return code;
+  const done = discard(plan, env, home);
   if (!done.ok) {
     io.say(done.reason);
     for (const line of done.kept) io.say(line);
@@ -569,7 +591,28 @@ async function finishQuickstart(opts: JourneyOptions, workspace: AcquiredWorkspa
   return code;
 }
 
-export async function runQuickstart(opts: JourneyOptions): Promise<number> {
+async function askBrief(io: Prompter, start: StartingPoint, home: string, opts: JourneyOptions): Promise<QuickstartSubmitPayload | null> {
+  const idea = await askIdea(io);
+  if (idea === null) return null;
+  io.say();
+  let whoGetsPaid: QuickstartBrief['whoGetsPaid'];
+  if (!opts.yes) {
+    const paid = await io.choose('Who receives the money in your idea?', [
+      { label: 'Let your agent ask', value: 'agent' as const, hint: 'It asks only if the example needs it' },
+      { label: 'My business', value: 'own-business' as const },
+      { label: 'Merchants or providers on my platform', value: 'platform-merchants' as const },
+    ], 0);
+    io.say();
+    if (!paid) return null;
+    if (paid !== 'agent') whoGetsPaid = paid;
+  }
+  const destination = await chooseLocation(io, start, slugFor(idea), home, opts);
+  return destination && { idea, whoGetsPaid, destination };
+}
+
+// `approved` is a form the developer already filled in and started, so its questions and the start prompt don't repeat.
+export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartSubmitPayload): Promise<number> {
+  created = null;
   const gated = await gateProduction(opts, [QUICKSTART_SKILL], 'Quickstart');
   if (typeof gated === 'number') return gated;
   opts = gated;
@@ -582,32 +625,36 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     if (typeof ready === 'number') return ready;
     preflightReady = ready;
   }
-  io.say(io.bold('Try a Quickstart example'));
-  for (const line of introLines(prefix)) io.say(`  ${line}`);
-  io.say();
+  const streams = approved ? null : nativeStreams(opts);
+  if (!approved && !streams) {
+    io.say(io.bold('Try a Quickstart example'));
+    for (const line of introLines(prefix)) io.say(`  ${line}`);
+    io.say();
+  }
   const bundle = await quickstartBundle(opts);
   if (typeof bundle === 'number') return bundle;
   if (!Object.hasOwn(bundle.skills, QUICKSTART_SKILL)) {
     io.say(sanitize(`The ${bundleLabel(bundle)} doesn't include Quickstart. Run \`${prefix} update\`, then try again. Nothing was created.`));
     return 1;
   }
-  const idea = await askIdea(io);
-  if (idea === null) return cancelled(io);
-  io.say();
-  let whoGetsPaid: QuickstartBrief['whoGetsPaid'];
-  if (!opts.yes) {
-    const paid = await io.choose('Who receives the money in your idea?', [
-      { label: 'Let your agent ask', value: 'agent' as const, hint: 'It asks only if the example needs it' },
-      { label: 'My business', value: 'own-business' as const },
-      { label: 'Merchants or providers on my platform', value: 'platform-merchants' as const },
-    ], 0);
-    io.say();
-    if (!paid) return cancelled(io);
-    if (paid !== 'agent') whoGetsPaid = paid;
-  }
   const start = inspectStart(opts.repo, opts.env);
-  let choice = await chooseLocation(io, start, slugFor(idea), home, opts);
-  if (!choice) return cancelled(io);
+  let brief: QuickstartSubmitPayload | null;
+  if (approved) {
+    brief = approved;
+  } else if (streams) {
+    // Checking the skills can ask a question, which takes the terminal back.
+    opts.workspace?.release();
+    const { runQuickstartFormTui } = await import('./interactive-tui.ts');
+    const client = opts.client ?? launchingAgent(opts.env) ?? loadAgentPreference(opts.env);
+    brief = await runQuickstartFormTui({
+      ...streams, start, home, environment: 'sandbox', introLines: introLines(prefix), activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
+    });
+  } else {
+    brief = await askBrief(io, start, home, opts);
+  }
+  if (!brief) return cancelled(io);
+  const { idea, whoGetsPaid } = brief;
+  let choice = brief.destination;
   const agent = await prepareOneShot(opts, bundle, QUICKSTART_SKILL);
   if (agent === 130) return cancelled(io);
   if (typeof agent === 'number') {
@@ -623,7 +670,7 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
   }
   for (; ;) {
     for (const line of confirmLines(choice, start)) io.say(sanitizeOneLine(line));
-    if (opts.yes) {
+    if (opts.yes || approved || streams) {
       io.say();
       break;
     }
@@ -635,8 +682,9 @@ export async function runQuickstart(opts: JourneyOptions): Promise<number> {
     io.say();
     if (next === 'start') break;
     if (next !== 'change') return cancelled(io);
-    choice = await chooseLocation(io, start, slugFor(idea), home, opts);
-    if (!choice) return cancelled(io);
+    const changed = await chooseLocation(io, start, slugFor(idea), home, opts);
+    if (!changed) return cancelled(io);
+    choice = changed;
   }
   let workspace: AcquiredWorkspace;
   try {

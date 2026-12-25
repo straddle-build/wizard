@@ -5,9 +5,10 @@ import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } 
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
-import { executeInvestigation, prepareInvestigation, readPlatformScope, runInvestigation } from '../src/investigate.ts';
+import { executeInvestigation, prepareInvestigation, readPlatformScope, runInvestigation, runInvestigationCommand } from '../src/investigate.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
 import { ROOT, tempDir, writeFiles } from './helpers.ts';
+import { fullTerminal, tuiTestOptions } from './tui-frame.ts';
 
 const request = { api_request_id: 'req_sandbox', api_request_timestamp: '2026-09-02T12:30:00Z' };
 const charge = {
@@ -520,13 +521,13 @@ test('the saved platform scope reads as Direct or platform with its acting accou
   }
 });
 
-test('a prepared lookup previews the exact command it then runs, inheriting a saved Direct scope', t => {
+test('a prepared lookup previews the exact command it then runs, inheriting a saved Direct scope', async t => {
   const f = fixture(t);
   const prepared = prepareInvestigation({ environment: 'sandbox', target: { kind: 'charge', id: 'chg_abc' } }, f.env);
   assert.ok(prepared.ok);
   assert.match(prepared.previewLines.join('\n'), /Scope: Direct account[\s\S]*straddle charges get chg_abc --data-source live --json --no-cache --no-input/);
   assert.equal(existsSync(f.log), false, 'preparing sends nothing');
-  const result = executeInvestigation(prepared.plan, f.env, f.options.cli);
+  const result = await executeInvestigation(prepared.plan, f.env, f.options.cli);
   assert.equal(result.code, 0, result.lines.join('\n'));
   assert.match(result.lines.join('\n'), /chg_abc · Status: failed/);
   assert.deepEqual(f.calls(), [{
@@ -535,7 +536,7 @@ test('a prepared lookup previews the exact command it then runs, inheriting a sa
   }]);
 });
 
-test('a prepared payments lookup carries its limit, filters and explicit embedded account', t => {
+test('a prepared payments lookup carries its limit, filters and explicit embedded account', async t => {
   const f = fixture(t, "integration_type = 'marketplace'\ncurrent_account = 'tenantB'");
   f.env.STRADDLE_API_KEY = 'sk_live_synthetic';
   f.respond(live([], { page_number: 1, total_pages: 0, total_items: 0 }));
@@ -545,7 +546,7 @@ test('a prepared payments lookup carries its limit, filters and explicit embedde
   }, f.env);
   assert.ok(prepared.ok);
   assert.match(prepared.previewLines.join('\n'), /PRODUCTION[\s\S]*Marketplace.*account tenantA/);
-  assert.equal(executeInvestigation(prepared.plan, f.env, f.options.cli).code, 0);
+  assert.equal((await executeInvestigation(prepared.plan, f.env, f.options.cli)).code, 0);
   assert.deepEqual(f.calls(), [{
     args: ['payments', '--data-source', 'live', '--json', '--no-cache', '--no-input', '--page-size', '5', '--sort-by', 'created_at', '--sort-order', 'desc',
       '--external-id', 'order 7', '--payment-status', 'failed', '--account', 'tenantA'],
@@ -553,7 +554,7 @@ test('a prepared payments lookup carries its limit, filters and explicit embedde
   }]);
 });
 
-test('a lookup with an unsafe target, scope, key or host is never prepared, and an approved plan is checked again before it runs', t => {
+test('a lookup with an unsafe target, scope, key or host is never prepared, and an approved plan is checked again before it runs', async t => {
   const payment = { kind: 'charge', id: 'chg_abc' } as const;
   for (const [platform, input, extra, expected] of [
     ["integration_type = 'saas'", { target: payment }, {}, /SaaS embedded account ID.*explicit --account/],
@@ -578,10 +579,51 @@ test('a lookup with an unsafe target, scope, key or host is never prepared, and 
   const f = fixture(t);
   const prepared = prepareInvestigation({ environment: 'sandbox', target: payment }, f.env);
   assert.ok(prepared.ok);
-  const swapped = executeInvestigation(prepared.plan, { ...f.env, STRADDLE_API_KEY: 'sk_live_synthetic' }, f.options.cli);
+  const swapped = await executeInvestigation(prepared.plan, { ...f.env, STRADDLE_API_KEY: 'sk_live_synthetic' }, f.options.cli);
   assert.equal(swapped.code, 2);
   assert.match(swapped.lines.join('\n'), /Sandbox key/);
   assert.equal(existsSync(f.log), false);
+});
+
+test('in a full terminal the form asks only for the missing scope, keeps the command filters, and reads once after approval', tuiTestOptions(30_000), async t => {
+  for (const approve of [false, true]) {
+    const f = fixture(t, '');
+    f.respond(live([], { page_number: 1, total_pages: 0, total_items: 0 }));
+    const terminal = fullTerminal(t);
+    const done = runInvestigationCommand({
+      env: f.env, cli: f.options.cli, positionals: ['payments'], input: terminal.input, output: terminal.output,
+      values: { account: 'tenantA', 'payment-status': 'failed', limit: '5' },
+    });
+    await terminal.play([
+      [/Recent 5 payments[\s\S]*Platform \(SaaS\)[\s\S]*Preview read/, 'l'],
+      [/Preview Sandbox payment read[\s\S]*--payment-status failed[\s\S]*Cancel[\s\S]*Read once in Sandbox/, approve ? '\x1b[B\r' : '\r'],
+    ]);
+    const result = await done;
+    assert.equal(result.code, 0, result.lines.join('\n'));
+    assert.equal(existsSync(f.log), approve);
+    if (!approve) { assert.deepEqual(result.lines, []); continue; }
+    assert.match(result.lines.join('\n'), /SaaS.*account tenantA[\s\S]*No matching payments\./);
+    assert.deepEqual(f.calls().map(call => call.args), [['payments', '--data-source', 'live', '--json', '--no-cache', '--no-input', '--page-size', '5',
+      '--sort-by', 'created_at', '--sort-order', 'desc', '--payment-status', 'failed', '--account', 'tenantA']]);
+    assert.equal(terminal.input.isRaw, false);
+    assert.equal(terminal.modes.at(-1)!.altScreen, false);
+  }
+});
+
+test('in a full terminal a complete command goes straight to its preview, and a broken scope stops with exit code 2', tuiTestOptions(30_000), async t => {
+  const f = fixture(t);
+  const terminal = fullTerminal(t);
+  const done = runInvestigationCommand({ env: f.env, cli: f.options.cli, positionals: ['charge', 'chg_abc'], values: {}, input: terminal.input, output: terminal.output });
+  await terminal.play([[/straddle charges get chg_abc[\s\S]*Read once in Sandbox\?/, 'y']]);
+  assert.match((await done).lines.join('\n'), /chg_abc · Status: failed/);
+  assert.doesNotMatch(terminal.written(), /Live payment lookup/);
+  assert.equal(f.calls().length, 1);
+
+  const broken = fixture(t, "integration_type = 'broken");
+  const refused = await runInvestigationCommand({ env: broken.env, cli: broken.options.cli, positionals: [], values: {}, input: terminal.input, output: terminal.output });
+  assert.equal(refused.code, 2);
+  assert.match(refused.lines.join('\n'), /platform\.toml/);
+  assert.equal(existsSync(broken.log), false);
 });
 
 function installedWizard(t: TestContext, platform?: string, env: NodeJS.ProcessEnv = {}) {
@@ -599,8 +641,8 @@ function installedWizard(t: TestContext, platform?: string, env: NodeJS.ProcessE
     Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; } });
     Object.assign(process.stdout, { isTTY: true, columns: 80, rows: 24 });
   `)}`;
-  const interactive = async (args: string[], steps: [RegExp, string][]) => {
-    const child = spawn(process.execPath, ['--import', tty, cli, ...args, '--plain'], options);
+  const interactive = async (args: string[], steps: [RegExp, string][], flags = ['--plain']) => {
+    const child = spawn(process.execPath, ['--import', tty, cli, ...args, ...flags], options);
     let output = '';
     let screen = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk; });
@@ -615,7 +657,7 @@ function installedWizard(t: TestContext, platform?: string, env: NodeJS.ProcessE
     const [code] = await once(child, 'close');
     assert.equal(code, 0, output);
     assert.deepEqual(steps, [], output);
-    return stripAnsi(output);
+    return output;
   };
   return { ...f, interactive, run: (args: string[]) => spawnSync(process.execPath, [cli, ...args], { ...options, encoding: 'utf8', input: '2\n' }) };
 }
@@ -647,15 +689,31 @@ test('investigate rejects unattended approval, unsupported options, and flag-sha
   assert.equal(existsSync(f.log), false);
 });
 
-test('Enter, Escape, and Ctrl+C at the actual preview never spawn a version check or payment command in either environment', async t => {
+test('Enter, n, Escape, and Ctrl+C at the actual preview never spawn a version check or payment command in either environment', async t => {
   const f = installedWizard(t, undefined, { STRADDLE_API_KEY: '' });
   for (const [args, label] of [[[], 'Sandbox'], [['--env', 'production'], 'Production']] as const) {
-    for (const key of ['\r', '\x1b', '\x03']) {
-      const output = await f.interactive(['investigate', 'charge', 'chg_abc', ...args], [[/Choose \[1\]/, key]]);
-      assert.match(output, new RegExp(`straddle charges get chg_abc[\\s\\S]*1\\) Cancel[\\s\\S]*2\\) Read once in ${label}`));
+    // This install has no `tui` package, so a run without --plain takes the numbered prompts, as on Node 22.
+    for (const [key, flags] of [['\n', ['--plain']], ['n\n', ['--plain']], ['\r', []], ['\x1b', []], ['\x03', []]] as const) {
+      const output = await f.interactive(['investigate', 'charge', 'chg_abc', ...args], [[/\(y\/N\)[\s\S]*> /, key]], [...flags]);
+      assert.match(output, new RegExp(`straddle charges get chg_abc[\\s\\S]*Read once in ${label}\\? \\(y/N\\)`));
       assert.equal(existsSync(f.log), false);
     }
   }
+});
+
+test('plain investigate asks for the environment, payment and scope, reads after y, and prints no escape codes', async t => {
+  const f = installedWizard(t, '');
+  const output = await f.interactive(['investigate'], [
+    [/Which environment[\s\S]*1\) Sandbox[\s\S]*2\) Production[\s\S]*> /, '\n'],
+    [/Charge by ID[\s\S]*Payout by ID[\s\S]*Search recent payments[\s\S]*> /, '1\n'],
+    [/Enter the Sandbox charge ID[\s\S]*> /, 'chg_abc\n'],
+    [/Direct account[\s\S]*Platform \(SaaS\)[\s\S]*> /, '2\n'],
+    [/requires an explicit --account[\s\S]*embedded account ID[\s\S]*> /, 'tenantA\n'],
+    [/account tenantA[\s\S]*Read once in Sandbox\? \(y\/N\)[\s\S]*> /, 'y\n'],
+  ]);
+  assert.match(output, /Sandbox · Platform \(SaaS\) · account tenantA[\s\S]*chg_abc · Status: failed/);
+  assert.doesNotMatch(output, /\x1b|sk_test_/);
+  assert.deepEqual(f.calls().map(call => call.args.slice(-2)), [['--account', 'tenantA']]);
 });
 
 test('the payments command takes one explicit approval and starts only the bundled executable with the displayed filters', async t => {
@@ -663,7 +721,7 @@ test('the payments command takes one explicit approval and starts only the bundl
   f.respond(live([{ ...charge, payment_type: 'charge' }], { page_number: 1, total_pages: 2, total_items: 2 }));
   const output = await f.interactive(['investigate', 'payments', '--integration-type', 'marketplace', '--account', 'tenantA',
     '--external-id', 'order-7', '--limit', '1', '--payment-type', 'charge', '--payment-status', 'failed'],
-    [[/Choose \[1\]/, '2'], [/2/, '\r']]);
+    [[/\(y\/N\)[\s\S]*> /, 'y\n']]);
   assert.match(output, /Marketplace.*tenantA[\s\S]*--page-size 1[\s\S]*Showing 1 of 2 matching payments, newest first[\s\S]*Partial page/);
   assert.deepEqual(f.calls(), [{
     args: ['payments', '--data-source', 'live', '--json', '--no-cache', '--no-input', '--page-size', '1', '--sort-by', 'created_at', '--sort-order', 'desc',
@@ -676,7 +734,7 @@ test('investigate --env production takes one explicit approval and starts the bu
   const f = installedWizard(t, "integration_type = 'saas'", { STRADDLE_API_KEY: 'sk_live_synthetic', STRADDLE_ENVIRONMENT: 'sandbox' });
   f.respond(live({ ...charge, id: 'payout_abc', status: 'paid' }));
   const output = await f.interactive(['investigate', 'payout', 'payout_abc', '--env', 'production', '--account', 'tenantA'],
-    [[/1\) Cancel[\s\S]*2\) Read once in Production[\s\S]*Choose \[1\]/, '2'], [/2/, '\r']]);
+    [[/Read once in Production\? \(y\/N\)[\s\S]*> /, 'y\n']]);
   assert.match(output, /Environment: PRODUCTION \(STRADDLE_ENVIRONMENT=production/);
   assert.match(output, /Production · Platform \(SaaS\) · account tenantA[\s\S]*payout payout_abc · Status: paid/);
   assert.doesNotMatch(output, /sk_live_/);
@@ -688,12 +746,12 @@ test('investigate --env production takes one explicit approval and starts the bu
 
 test('the eighth Home investigation uses the current environment, defaults to Cancel, and returns without starting the CLI', async t => {
   const f = installedWizard(t);
-  const output = await f.interactive([], [
+  const output = stripAnsi(await f.interactive([], [
     [/0 Exit:/, '4'], [/4/, '\r'], [/8\) Check a payment \(live read\)[\s\S]*Choose/, '8'], [/8/, '\r'],
     [/Charge by ID[\s\S]*Choose \[1\]/, '\r'], [/charge ID[\s\S]*> /, 'chg_abc'], [/chg_abc/, '\r'],
     [/Read once in Sandbox[\s\S]*Choose \[1\]/, '\r'],
     [/Investigate payments[\s\S]*8\) Check a payment \(live read\)[\s\S]*Choose/, '\x1b'], [/0 Exit:/, '\x1b'],
-  ]);
+  ]));
   assert.doesNotMatch(output, /Which environment/);
   assert.match(output, /Check a Sandbox payment[\s\S]*straddle charges get chg_abc[\s\S]*1\) Cancel/);
   assert.equal(existsSync(f.log), false);

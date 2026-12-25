@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,7 +7,11 @@ import { dashboardApiKeysGuidance, dashboardPaymentGuidance, isAllowedDashboardU
 import { safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
+import type { LiveLookupSubmitPayload } from './interactive-models.ts';
 import { bundledCliBinary } from './straddle-cli.ts';
+import type { Input, Output } from './terminal.ts';
+import { resolveDisplayMode } from './tui-app.ts';
+import { createInlinePrompter, type InlinePrompter } from './tui-prompt.ts';
 import { sanitize } from './tui.ts';
 import type { Action, View } from './workspace-screen.ts';
 
@@ -405,10 +409,29 @@ export function prepareInvestigation(input: LiveLookupInput, env: NodeJS.Process
   }
 }
 
+interface CliRun { readonly status: number | null; readonly problem: string; readonly stdout: string; readonly stderr: string }
+
+function runCli(path: string, args: readonly string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<CliRun> {
+  return new Promise(resolve => {
+    const child = execFile(path, [...args], { env, encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576, windowsHide: true, signal }, (error, stdout, stderr) => {
+      process.off('exit', stop);
+      const code = error?.code;
+      resolve({
+        status: error ? typeof code === 'number' ? code : null : 0,
+        problem: typeof code === 'string' ? code : error?.killed ? 'ETIMEDOUT' : '',
+        stdout, stderr,
+      });
+    });
+    const stop = () => { child.kill(); };
+    process.once('exit', stop);
+    child.stdin?.end();
+  });
+}
+
 // Runs one approved read. The child environment is pinned again here, so no caller can pass an unchecked key or host.
-export function executeInvestigation(
-  plan: InvestigationPlan, env: NodeJS.ProcessEnv, cli = bundledCliBinary(),
-): InvestigationResult {
+export async function executeInvestigation(
+  plan: InvestigationPlan, env: NodeJS.ProcessEnv, cli = bundledCliBinary(), signal?: AbortSignal,
+): Promise<InvestigationResult> {
   if (cli.kind === 'missing') return { code: 1, lines: [`The bundled Straddle CLI is missing. To fix it, ${cli.fix}.`] };
   let child: NodeJS.ProcessEnv;
   try {
@@ -417,26 +440,30 @@ export function executeInvestigation(
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;
   }
-  const result = spawnSync(cli.path, plan.cliArgs, {
-    env: safeSubprocessEnv(child), encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576,
-    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  // A process that never started has no output streams.
-  const stderr = result.stderr ?? '';
-  const outcome: InvestigationResult = result.status !== 0 || result.error
-    ? { code: 1, lines: [failure(plan, result.status, `${field(result.error, 'code')}\n${stderr}\n${result.stdout}`)] }
-    : formatResult(plan, result.stdout, stderr);
+  const { status, problem, stdout, stderr } = await runCli(cli.path, plan.cliArgs, safeSubprocessEnv(child), signal);
+  const outcome: InvestigationResult = status === 0
+    ? formatResult(plan, stdout, stderr)
+    : { code: 1, lines: [failure(plan, status, `${problem}\n${stderr}\n${stdout}`)] };
   return { ...outcome, lines: [...retryNotice(stderr), ...outcome.lines] };
+}
+
+interface LookupRequest {
+  readonly target?: Target;
+  readonly environment?: EnvironmentName;
+  readonly integrationType?: IntegrationType;
+}
+
+function requestFor(positionals: string[], values: Values, env: NodeJS.ProcessEnv): LookupRequest {
+  const target = targetFor(positionals, values);
+  if (values.account !== undefined) account(values.account);
+  return { target, integrationType: integrationFor(values['integration-type']), environment: environmentFor(values, env, target !== undefined) };
 }
 
 export async function runInvestigation({ env, show, cli, positionals = [], values = {} }: {
   env: NodeJS.ProcessEnv; show?: Show; cli?: ReturnType<typeof bundledCliBinary>; positionals?: string[]; values?: Values;
 }): Promise<InvestigationResult> {
   try {
-    const requested = targetFor(positionals, values);
-    if (values.account !== undefined) account(values.account);
-    const integrationType = integrationFor(values['integration-type']);
-    const preset = environmentFor(values, env, requested !== undefined);
+    const { target: requested, integrationType, environment: preset } = requestFor(positionals, values, env);
     if (!show) {
       const environment = preset ?? 'sandbox';
       const { label, origin } = environments[environment];
@@ -463,9 +490,94 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
       items: [{ label: 'Cancel' }, { label: `Read once in ${label}` }],
     });
     if (approval.kind !== 'choose' || approval.index !== 1) return cancelled;
-    return executeInvestigation(plan, env, cli);
+    return await executeInvestigation(plan, env, cli);
   } catch (error) {
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;
+  }
+}
+
+// Asks the same questions one line at a time. The preview is a yes or no question that Enter answers with No.
+function inlineShow(prompts: InlinePrompter, say: (line: string) => void): Show {
+  return async view => {
+    if (view.kind === 'review') {
+      say(view.title);
+      for (const line of view.lines ?? []) say(line);
+      const approved = await prompts.confirm({ message: `${view.items![1]!.label}?`, defaultValue: false });
+      return approved ? { kind: 'choose', index: 1 } : { kind: 'back' };
+    }
+    for (const line of view.lines ?? []) say(line);
+    if (view.kind === 'input') {
+      const value = await prompts.text({ message: view.title });
+      return value === null ? { kind: 'back' } : { kind: 'input', value };
+    }
+    // The prompt matches a typed number against values before positions, so a value must not look like a number.
+    const items = view.items!.map(({ label, hint }) => ({ value: label, label: hint ? `${label} · ${hint}` : label }));
+    const value = await prompts.select({ message: view.title, items });
+    return value === null ? { kind: 'back' } : { kind: 'choose', index: items.findIndex(item => item.value === value) };
+  };
+}
+
+export interface InvestigationCommand {
+  readonly env: NodeJS.ProcessEnv;
+  readonly positionals: string[];
+  readonly values: Values;
+  readonly plain?: boolean;
+  readonly cli?: ReturnType<typeof bundledCliBinary>;
+  readonly input?: Input;
+  readonly output?: Output;
+}
+
+// `straddle-wizard investigate`. A full terminal shows the form only for what the command left out; a complete command
+// goes straight to its preview.
+export async function runInvestigationCommand(
+  { env, positionals, values, plain, cli, input = process.stdin, output = process.stdout }: InvestigationCommand,
+): Promise<InvestigationResult> {
+  if (!input.isTTY || !output.isTTY || !input.setRawMode) return runInvestigation({ env, positionals, values, cli });
+  const prompts = createInlinePrompter({ input, output, plain, env });
+  const say = (line: string) => { output.write(`${sanitize(line)}\n`); };
+  if (resolveDisplayMode({ input, output, plain, env }) !== 'tui') {
+    return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
+  }
+  let request: LookupRequest;
+  try {
+    request = requestFor(positionals, values, env);
+  } catch (error) {
+    if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
+    throw error;
+  }
+  const scopeInfo = readPlatformScope(env);
+  if (scopeInfo.error) return { code: 2, lines: [scopeInfo.error] };
+  const { target, environment } = request;
+  const integrationType = request.integrationType ?? scopeInfo.integrationType;
+  if (target && (integrationType === 'direct' || (integrationType && values.account !== undefined))) {
+    return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
+  }
+  // The form edits the count only, so filters from the command stay with every payments read it previews.
+  const prepare = (payload: LiveLookupSubmitPayload) => prepareInvestigation(payload.target.kind === 'payments' ? {
+    ...payload,
+    target: {
+      ...payload.target, externalId: values['external-id'], customerId: values['customer-id'],
+      paymentStatus: values['payment-status'], paymentType: values['payment-type'],
+    },
+  } : payload, env);
+  const { runLiveLookupTui } = await import('./interactive-tui.ts');
+  const payload = await runLiveLookupTui({
+    input, output, env, environment, scopeInfo,
+    presetTarget: target?.kind === 'payments' ? { kind: 'payments', limit: target.limit } : target,
+    presetIntegrationType: request.integrationType, presetAccountId: values.account,
+    preview: chosen => {
+      const prepared = prepare(chosen);
+      return prepared.ok ? { ok: true, lines: prepared.previewLines } : prepared;
+    },
+  });
+  if (!payload) return { code: 0, lines: [] };
+  const prepared = prepare(payload);
+  if (!prepared.ok) return { code: 2, lines: [prepared.message] };
+  const reading = prompts.spinner({ message: `Reading ${environments[payload.environment].label}…` });
+  try {
+    return await executeInvestigation(prepared.plan, env, cli);
+  } finally {
+    reading.stop();
   }
 }

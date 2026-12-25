@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Bundle } from './bundle.ts';
 import { readRepoFile } from './discovery.ts';
-import { looksPrivate } from './log.ts';
+import { validateOwnWordsOutcome, type OutcomeSubmitPayload } from './interactive-models.ts';
 import { section, tableRows } from './markdown.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN } from './programs.ts';
 import { oneLine, planApprovalFromText } from './progress.ts';
@@ -14,7 +14,6 @@ const CATALOG = 'skills/straddle-test/references/outcome-catalog.md';
 const RUNNING_APP = 'skills/straddle-test/references/running-app.md';
 const CATALOG_COLUMNS = ['ID', 'In your words', 'Create with', 'Needs', 'What changes', 'Expect'];
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MAX_OWN_WORDS = 280;
 
 export const REQUIRED_RUNNING_APP_GUIDANCE = 'Running-app verification: exercise the approved payment flow through the running application, correlate app state, delivered event, and Straddle record, and do not mark skipped or unverified required flows as passed.';
 
@@ -106,11 +105,9 @@ async function askOwnWords(io: Prompter): Promise<string | null> {
   for (; ;) {
     const raw = await io.ask('Describe the outcome in one line, for example "the payment fails after I ship": ');
     if (raw === null) return null;
-    const text = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
-    if (!text) io.say('Describe the payment outcome in a few words.');
-    else if (text.length > MAX_OWN_WORDS) io.say(`Keep it to one line of ${MAX_OWN_WORDS} characters or fewer.`);
-    else if (looksPrivate(text)) io.say('Remove the credential, payment ID or personal detail and describe it again. Nothing was saved.');
-    else return text;
+    const check = validateOwnWordsOutcome(raw);
+    if (check.ok) return check.text;
+    io.say(check.reason);
   }
 }
 
@@ -144,6 +141,19 @@ async function chooseOutcome(io: Prompter, entries: readonly OutcomeEntry[]): Pr
   const text = await askOwnWords(io);
   io.say();
   return text === null ? null : { kind: 'own-words', text };
+}
+
+// Turns an approved form into a run. The plan and the catalog are read again, so a plan edited since then, or an outcome a
+// skills update removed, stops here.
+export function submittedIntent(payload: OutcomeSubmitPayload, scopes: readonly ApprovedPlanScope[], entries: readonly OutcomeEntry[]): TestIntent | { readonly kind: 'stale'; readonly reason: string } {
+  const scope = payload.planFile ? scopes.find(({ file }) => file === payload.planFile) : scopes[0];
+  if (!scope) return { kind: 'stale', reason: `${payload.planFile} is no longer approved. Review the plan with your agent, then try again.` };
+  if (payload.kind === 'required') return { kind: 'required', scope };
+  const { choice } = payload;
+  if (choice.kind === 'own-words') return { kind: 'experiment', scope, choice, runId: newRunId() };
+  const entry = entries.find(({ id }) => id === choice.entry.id);
+  if (!entry) return { kind: 'stale', reason: `Your Straddle skills no longer include the outcome "${choice.entry.inYourWords}". Choose another one.` };
+  return { kind: 'experiment', scope, choice: { kind: 'catalog', entry }, runId: newRunId() };
 }
 
 export async function chooseTestIntent(io: Prompter, scope: ApprovedPlanScope, entries: readonly OutcomeEntry[]): Promise<TestIntent | null> {

@@ -13,8 +13,10 @@ import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { REVIEW_REPORT } from '../src/review.ts';
+import { loadOutcomeCatalog } from '../src/test-scenarios.ts';
 import { isMonoColor } from '../src/tui-theme.ts';
-import type { WorkbenchHostOptions, WorkbenchRepoSnapshot } from '../src/workbench/types.ts';
+import type { WorkbenchHostOptions, WorkbenchRepoSnapshot, WorkbenchTask } from '../src/workbench/types.ts';
+import { SKILLS_SOURCE, writeFiles } from './helpers.ts';
 import { createFrameHarness, tuiTestOptions, VIEWPORTS } from './tui-frame.ts';
 
 const rich = tuiTestOptions(5000);
@@ -71,6 +73,7 @@ async function mountWorkbench(
   const { createShellOptions } = await import('../src/tui-shell.ts');
   const { createWorkbenchController } = await import('../src/workbench/shell.ts');
   const runs: { args: string[]; project?: string }[] = [];
+  const tasks: WorkbenchTask[] = [];
   let exited = false;
   const hostOpts: WorkbenchHostOptions = {
     cwd: opts.cwd,
@@ -78,6 +81,10 @@ async function mountWorkbench(
     environment: opts.environment ?? 'sandbox',
     ask: opts.ask ?? (async () => ({ text: 'Default answer.', answered: true })),
     run: opts.run ?? (async () => { }),
+    platformScope: opts.platformScope,
+    loadOutcomeCatalog: opts.loadOutcomeCatalog,
+    previewLiveLookup: opts.previewLiveLookup,
+    executeLiveLookup: opts.executeLiveLookup,
     bootstrapSkills: opts.bootstrapSkills,
     openUrl: opts.openUrl,
     inspectRepo: opts.inspectRepo,
@@ -89,6 +96,7 @@ async function mountWorkbench(
   const ctrl = createWorkbenchController(hostOpts, {
     mono: cfg.mono,
     onRequestRun: (args, project) => runs.push({ args, project }),
+    onRequestTask: task => tasks.push(task),
     onExit: () => { exited = true; },
   });
   const shellOpts = createShellOptions({
@@ -107,7 +115,7 @@ async function mountWorkbench(
     view: shellOpts.view,
     keys: shellOpts.keys,
   });
-  return { harness, ctrl, runs, exited: () => exited };
+  return { harness, ctrl, runs, tasks, exited: () => exited };
 }
 
 // ---------- 1. Pure Node-22-safe Home router tests ----------
@@ -403,9 +411,212 @@ test('Files chooses a capability before approval; Quickstart describes Git check
   harness.assertContains('Confirms the destination');
 });
 
+type Harness = Awaited<ReturnType<typeof mountWorkbench>>['harness'];
+
+// Fills in the open Quickstart form: the idea, then Enter through the first target to Start.
+function startQuickstart(harness: Harness, idea = 'a bakery') {
+  harness.type(idea);
+  harness.press('enter');
+  harness.press('enter');
+  harness.press('enter');
+}
+
+const APPROVED_PLAN = (() => {
+  const body = [
+    '# Plan', '', '## Verification', '| Scenario | Create with | Must observe | Proves |', '| --- | --- | --- | --- |',
+    '| Happy path | charge `paid` | `paid` | Fulfillment |', '',
+  ].join('\n');
+  return `- Plan state: Approved\n- Approval: sha256 ${approvalHash(body)}\n${body}`;
+})();
+
+test('a Quickstart form starts one typed task for the open folder, and never puts the idea on a command line', rich, async t => {
+  const cwd = makeTempDir(t);
+  const { harness, ctrl, runs, tasks } = await mountWorkbench({ cwd, detectAgents: async () => [] });
+  t.after(() => ctrl.dispose());
+  harness.press('2');
+  harness.type('refund chg_123');
+  harness.press('enter');
+  harness.assertContains('Remove the credential, payment ID or personal detail');
+  assert.equal(tasks.length, 0);
+  for (let i = 0; i < 'refund chg_123'.length; i++) harness.press('backspace');
+  startQuickstart(harness);
+  assert.equal(tasks.length, 1);
+  const task = tasks[0]!;
+  assert.ok(task.kind === 'quickstart');
+  assert.equal(task.repo, cwd);
+  assert.equal(task.client, undefined);
+  assert.equal(task.payload.idea, 'a bakery');
+  assert.equal(task.payload.whoGetsPaid, undefined);
+  assert.ok(task.payload.destination.mode === 'new-folder' || task.payload.destination.mode === 'this-folder');
+  assert.deepEqual(runs, []);
+});
+
+test('starting Quickstart from Production switches to Sandbox only after consent, and an unsaved agent choice goes with it', rich, async t => {
+  const cwd = makeTempDir(t);
+  const blocked = join(cwd, 'not-a-dir');
+  writeFileSync(blocked, '');
+  const { harness, ctrl, tasks } = await mountWorkbench({ cwd, env: { HOME: blocked, XDG_CONFIG_HOME: blocked }, detectAgents: async () => READY_AGENTS });
+  t.after(() => ctrl.dispose());
+  await new Promise(resolve => setTimeout(resolve, 15));
+  harness.redraw();
+  harness.press('enter'); // Claude Code, which cannot be saved here.
+  harness.press('2');
+  harness.type('a bakery');
+  harness.press('f10');
+  harness.press('down');
+  harness.press('enter');
+  assert.equal(ctrl.getEnvironment(), 'production');
+  harness.assertContains('Production is active');
+  harness.focus('quickstart-start');
+  harness.press('enter');
+  harness.assertContains('requires Sandbox');
+  harness.press('enter');
+  assert.equal(ctrl.getEnvironment(), 'production');
+  assert.equal(tasks.length, 0);
+  harness.focus('quickstart-start');
+  harness.press('enter');
+  harness.press('down');
+  harness.press('enter');
+  assert.equal(ctrl.getEnvironment(), 'sandbox');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0]!.client, 'claude');
+});
+
+test('Live Lookup inherits the saved scope, sends nothing until Read is chosen, and shows the masked result in the tab', rich, async t => {
+  const lookups: { payload: unknown; signal: AbortSignal }[] = [];
+  const opened: string[] = [];
+  let scopeReads = 0;
+  const read = Promise.withResolvers<{ code: number; lines: string[]; dashboardUrl: string }>();
+  const { harness, ctrl, runs, tasks } = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: async () => [],
+    platformScope: () => { scopeReads += 1; return { integrationType: 'direct' }; },
+    previewLiveLookup: payload => ({ ok: true, lines: [`Environment: ${payload.environment}`, 'Command: straddle payments --data-source live'] }),
+    executeLiveLookup: (payload, signal) => { lookups.push({ payload, signal }); return read.promise; },
+    openUrl: url => { opened.push(url); return true; },
+  });
+  assert.equal(scopeReads, 0, 'Home reads no account scope');
+  harness.press('ctrl+p');
+  harness.type('investigate live');
+  harness.press('enter');
+  assert.equal(ctrl.getActiveTab(), 'Investigate');
+  assert.ok(scopeReads > 0);
+  harness.assertContains('Direct account');
+  harness.press('l');
+  harness.assertContains('Command: straddle payments --data-source live');
+  harness.press(']');
+  assert.equal(ctrl.getActiveTab(), 'Investigate', 'the preview keeps every key');
+  harness.press('enter');
+  harness.assertAbsent('Command: straddle payments');
+  assert.equal(lookups.length, 0);
+  harness.press('l');
+  harness.press('down');
+  harness.press('enter');
+  assert.deepEqual(lookups.map(({ payload }) => payload), [{ environment: 'sandbox', target: { kind: 'payments', limit: 10 }, integrationType: 'direct' }]);
+  harness.assertContains('Reading once in Sandbox');
+  read.resolve({ code: 0, lines: ['Paykey: ****863'], dashboardUrl: 'https://dashboard.straddle.com/payments' });
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.assertContains('Paykey: ****863');
+  harness.press('o');
+  assert.deepEqual(opened, ['https://dashboard.straddle.com/payments']);
+  assert.deepEqual(runs, []);
+  assert.deepEqual(tasks, []);
+  ctrl.dispose();
+  assert.equal(lookups[0]!.signal.aborted, true, 'closing Wizard stops a running read');
+});
+
+test('Outcomes lists the whole catalog once the skills arrive and starts one typed task after Cancel is passed over', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN });
+  const fetched = Promise.withResolvers<void>();
+  let ready = false;
+  const { harness, ctrl, runs, tasks } = await mountWorkbench({
+    cwd, detectAgents: async () => [],
+    bootstrapSkills: () => fetched.promise,
+    loadOutcomeCatalog: () => ready
+      ? loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() })
+      : { kind: 'unavailable', reason: 'No verified plugin yet.' },
+  });
+  t.after(() => ctrl.dispose());
+  harness.press('f2');
+  harness.press('enter');
+  harness.press('escape');
+  harness.press('o');
+  harness.assertContains('No verified plugin yet.');
+  ready = true;
+  fetched.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  for (const words of [
+    'My customer pays successfully', 'The bank declines the payment', 'The bank returns a payment after I ship', 'My customer is under review',
+    'The customer disputes the payment as unauthorized', 'A bank connection is held for review',
+  ]) harness.assertContains(words);
+  harness.assertAbsent('more');
+  harness.press('enter');
+  harness.assertContains('Try this outcome?');
+  harness.press('enter');
+  assert.equal(tasks.length, 0);
+  harness.press('down');
+  harness.press('enter');
+  harness.press('down');
+  harness.press('enter');
+  assert.equal(tasks.length, 1);
+  const [task] = tasks;
+  assert.ok(task!.kind === 'test' && task.payload.kind === 'experiment' && task.payload.choice.kind === 'catalog');
+  assert.equal(task.repo, cwd);
+  assert.equal(task.payload.planFile, INTEGRATION_PLAN);
+  assert.equal(task.payload.choice.entry.id, 'failed-before-funding');
+
+  harness.press('w');
+  harness.type('why does sk_test_abc123 fail');
+  harness.press('enter');
+  assert.equal(tasks.length, 1);
+  harness.assertContains('Remove the credential');
+  harness.press('escape');
+
+  harness.press('f10');
+  harness.press('down');
+  harness.press('enter');
+  harness.press('r');
+  harness.assertContains('requires Sandbox');
+  harness.press('enter');
+  assert.equal(ctrl.getEnvironment(), 'production');
+  assert.equal(tasks.length, 1);
+  assert.deepEqual(runs, []);
+});
+
+test('the real host previews a lookup without a request, and names why a lookup or the catalog is unavailable', async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { '.config/straddle/platform.toml': "integration_type = 'saas'\ncurrent_account = 'tenantB'\n" });
+  const env = { HOME: cwd, USERPROFILE: cwd, STRADDLE_API_KEY: 'sk_test_synthetic', STRADDLE_WIZARD_OFFLINE: '1' };
+  let host: WorkbenchHostOptions | undefined;
+  const { Workspace } = await import('../src/preview.ts');
+  for (const bundlePath of [SKILLS_SOURCE, undefined]) {
+    const workspace = new Workspace({ show() { assert.fail('Expected the Workbench host'); }, release() { }, async runWorkbench(opts) { host = opts; return 0; } });
+    await workspace.home({ repo: cwd, env, bundlePath }, async () => { });
+    const catalog = host!.loadOutcomeCatalog!();
+    if (bundlePath) assert.equal(catalog.kind === 'available' && catalog.entries.length, 6);
+    else assert.equal(catalog.kind, 'unavailable');
+  }
+  assert.deepEqual(host!.platformScope!(), { integrationType: 'saas', currentAccount: 'tenantB' });
+  const target = { kind: 'payments', limit: 10 } as const;
+  const preview = host!.previewLiveLookup!({ environment: 'sandbox', target, integrationType: 'saas', accountId: 'tenantA' });
+  assert.match(preview.ok ? preview.lines.join('\n') : preview.message, /account tenantA[\s\S]*--account tenantA/);
+  for (const [payload, expected] of [
+    [{ environment: 'sandbox', target, integrationType: 'saas' }, /explicit --account/],
+    [{ environment: 'sandbox', target, integrationType: 'direct' }, /conflicts with platform\.toml/],
+    [{ environment: 'production', target, integrationType: 'saas', accountId: 'tenantA' }, /Production key/],
+  ] as const) {
+    const refused = host!.previewLiveLookup!(payload);
+    assert.ok(!refused.ok);
+    assert.match(refused.message, expected);
+    assert.equal((await host!.executeLiveLookup!(payload, t.signal)).code, 2);
+  }
+});
+
 test('Home fetches skills in the background, stops for a launch, resumes an interrupted fetch, and aborts on exit', rich, async t => {
   const fetches: { signal: AbortSignal; fetch: PromiseWithResolvers<void> }[] = [];
-  const { harness, ctrl, runs } = await mountWorkbench({
+  const { harness, ctrl, tasks } = await mountWorkbench({
     cwd: makeTempDir(t), detectAgents: async () => [],
     bootstrapSkills: signal => {
       const fetch = Promise.withResolvers<void>();
@@ -422,9 +633,8 @@ test('Home fetches skills in the background, stops for a launch, resumes an inte
   harness.press('escape');
 
   harness.press('2');
-  harness.press('down');
-  harness.press('enter');
-  assert.equal(runs.length, 1);
+  startQuickstart(harness);
+  assert.equal(tasks.length, 1);
   assert.equal(fetches[0]!.signal.aborted, true);
   await new Promise(resolve => setImmediate(resolve));
   ctrl.refreshAfterRun();
@@ -1018,7 +1228,8 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('down'); // Switch to Sandbox and continue
   harness.press('enter');
   assert.equal(ctrl.getEnvironment(), 'sandbox');
-  harness.assertContains('Try a Quickstart example');
+  harness.assertContains('Try an isolated Quickstart example');
+  assert.equal(ctrl.getActiveTab(), 'Workspace');
   harness.press('escape');
 
   // Workspace -> Draft: node stepping, dirty edit, refreshAfterRun preserves dirty edit, Esc Revert restores baseline
@@ -1051,8 +1262,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('s'); // Live Lookup
   harness.assertContains('Guided live payment lookup');
   harness.assertAbsent('****4821');
-  harness.press('l');
-  assert.deepEqual(runs.at(-1), { args: ['investigate'], project: undefined });
+  assert.equal(runs.length, 0);
 
   // Agent Picker save failure preserves warning toast (not overwritten by success toast)
   harness.press('f5');
