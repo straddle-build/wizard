@@ -85,7 +85,7 @@ function fieldOptions(field: Field): readonly Answers[Field][] {
   }
 }
 
-export function createWorkspaceViewController(filesView: FilesViewController): WorkspaceViewController {
+export function createWorkspaceViewController(filesView: FilesViewController, launcher: ClientName | null): WorkspaceViewController {
   let sub: WorkspaceSubTab = 'draft';
   let snapshotRoot: string | null = null;
   let draft: IntegrationDraft | null = null;
@@ -121,7 +121,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
     if (field === 'client') {
       const next = value as AgentChoice;
       draft.chooseAgent(next);
-      if (next !== 'existing' && !draft.answers.mode) draft.answers.mode = 'auto';
+      if (next !== 'existing' && !draft.answers.mode) draft.answers.mode = launcher ? 'manual' : 'auto';
       return;
     }
     const idx = fieldOptions(field).indexOf(value);
@@ -174,7 +174,7 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
       products: initial.answers.products ?? 'charges',
       integrationType: initial.answers.integrationType ?? 'direct',
       client: draftClient(saved, activeAgent),
-      mode: saved?.mode ?? undefined,
+      mode: saved?.mode ?? (launcher ? 'manual' : undefined),
     }, { ...initial.options, fixedBaseline: true });
     if (preservedEdits) {
       for (const key of fields) {
@@ -306,8 +306,8 @@ export function createWorkspaceViewController(filesView: FilesViewController): W
 
       if (showButtons) {
         const btnY = bodyRect.y + bodyRect.rows - 1;
-        const client = draft.answers.client;
-        const launchLabel = `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`;
+        const { client, mode } = draft.answers;
+        const launchLabel = mode === 'manual' ? 'L Prepare handoff' : `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`;
         const launchW = Math.min(launchLabel.length + 4, Math.max(14, bodyRect.columns - 14));
         StraddleButton(frame, { x: bodyRect.x, y: btnY, columns: launchW, rows: 1 }, {
           id: 'workspace-draft-launch', label: launchLabel, primary: true, mono: ctx.mono, onPress: () => launchIntegration(ctx),

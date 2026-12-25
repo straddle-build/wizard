@@ -133,6 +133,9 @@ export function launchingAgent(env: NodeJS.ProcessEnv): ClientName | null {
   return detected.length === 1 ? detected[0]! : null;
 }
 
+export const nestedAgentHint = (launcher: ClientName): string =>
+  `You're already in ${CLIENT_LABEL[launcher]}. Copy the handoff there instead of nesting a session`;
+
 export async function detectAgentReadiness(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,

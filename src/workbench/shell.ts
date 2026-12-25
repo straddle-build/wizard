@@ -87,7 +87,7 @@ export function createWorkbenchController(
   const setupView = createSetupViewController();
   const investigateView = createInvestigateViewController();
   const filesView = extras.filesView ?? createFilesViewController();
-  const workspaceView = createWorkspaceViewController(filesView);
+  const workspaceView = createWorkspaceViewController(filesView, inheritedLauncher);
   const inspectRepo = opts.inspectRepo ?? ((dir: string) => inspectWorkbenchRepo(dir, opts.env));
 
   const showToast = (msg: string, tone: ShellToast['tone'] = 'paper') => { toast = { text: msg, tone }; redraw?.(); };

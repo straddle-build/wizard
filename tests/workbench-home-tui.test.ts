@@ -230,7 +230,7 @@ test('Draft honors settled choices, current detected SDK, approval and the displ
   assert.match(harness.text(), /1 Products\s+Charges\s+Baseline/);
   harness.assertContains('Revise and re-approve');
   harness.press('f7');
-  harness.assertContains('Launch Claude Code');
+  harness.assertContains('L Prepare handoff');
   harness.press('l');
   harness.assertContains('integration --client claude --mode manual');
   harness.assertContains('what-if preview');
@@ -355,6 +355,28 @@ test('a portable Draft stays manual even after F5 changes the launcher preferenc
   harness.press('down');
   harness.press('enter');
   assert.deepEqual(runs, [{ args: ['integration', '--mode', 'manual'], project: cwd }]);
+});
+
+test('a Draft inside a coding agent prepares a handoff until the developer switches to Launch agent', rich, async t => {
+  const cwd = makeTempDir(t);
+  const { harness, ctrl, runs } = await mountWorkbench({
+    cwd, env: { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config'), CODEX_THREAD_ID: 'thread-1' },
+  });
+  t.after(() => ctrl.dispose());
+  const launch = () => { for (const key of ['l', 'down', 'enter']) harness.press(key); };
+  harness.press('f2');
+  harness.press('enter');
+  harness.press('d');
+  assert.match(harness.text(), /6 Handoff\s+Use existing session\s+Baseline/);
+  harness.assertContains('L Prepare handoff');
+  launch();
+  harness.press('6');
+  harness.assertContains('L Launch Codex');
+  launch();
+  assert.deepEqual(runs.map(run => run.args), [
+    ['integration', '--client', 'codex', '--mode', 'manual'],
+    ['integration', '--client', 'codex', '--mode', 'auto'],
+  ]);
 });
 
 test('Files chooses a capability before approval; Quickstart describes Git checks before launching', rich, async t => {

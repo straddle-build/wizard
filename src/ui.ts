@@ -34,6 +34,14 @@ export class Prompter {
     this.#color = !plain && Boolean(output.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !isCIEnv();
   }
 
+  get input(): Input {
+    return this.#input;
+  }
+
+  get output(): Output {
+    return this.#output;
+  }
+
   #nextLine(signal?: AbortSignal): Promise<string | null> {
     return this.#reader.nextLine(signal);
   }

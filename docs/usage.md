@@ -290,6 +290,8 @@ straddle-wizard resume --mode manual
 - **Launch agent** (`--mode auto`) starts the selected CLI in your project. If it can't start, switch to **Use existing session** without losing your answers.
 - **Use existing session** (`--mode manual`) prints the steps and a message to paste into your conversation. Wizard doesn't start a session or send the message. For a named agent, it can check the version and plugin and run configuration commands you approve.
 
+When a recognized coding agent launched Wizard, **Use existing session** is the default, so Wizard doesn't start a second session inside that agent. To launch one anyway, choose **Launch agent** or pass `--mode auto`.
+
 In either case, review `straddle-plan-visual.html` and approve the plan and each Sandbox write in your agent. Copying the message doesn't complete a step or grant approval. Returning to Wizard is optional. Choose **I'm back: read the files** or run `straddle-wizard resume` to see what remains.
 
 Program sessions use your client's permission and sandbox settings. For Claude Code, Wizard adds a checklist status line and progress hooks through session settings. That status line replaces your usual one for the session. If your Claude Code policy disables those hooks, Wizard uses the saved files when you return and starts a new session when a prior session ID is unavailable.

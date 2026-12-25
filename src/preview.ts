@@ -2,7 +2,7 @@ import { basename, extname } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import {
-  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
+  detectAgentReadiness, launchingAgent, loadAgentPreference, nestedAgentHint, resolveAgent, saveAgentPreference,
 } from './agent-choice.ts';
 import { askHandoffLines, askPermissionNotice } from './ask.ts';
 import {
@@ -635,8 +635,9 @@ export class Workspace extends Prompter {
       ?? (portableManual ? 'existing' as const : undefined)
       ?? launcher
       ?? (!savedPref ? saved?.client ?? undefined : undefined);
+    const chosenMode = opts.mode ?? saved?.mode ?? undefined;
     const draft = new IntegrationDraft({
-      ...answers, client: fixedClient, mode: opts.mode ?? saved?.mode ?? undefined,
+      ...answers, client: fixedClient, mode: chosenMode ?? (launcher ? 'manual' : undefined),
     }, options);
     const initialLanguage = context.language.value;
     const initialFramework = context.framework.value;
@@ -873,7 +874,7 @@ export class Workspace extends Prompter {
             ? `${planRevisionSubject} now differ from the approved plan. Wizard will resume at ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} to revise it.`
             : `${planRevisionSubject} now differ from the approved plan. Wizard will start with ${first === 'straddle-plan' ? 'Plan' : 'Setup'} and revise ${planRevision === 'straddle-migrate' ? 'Migrate' : 'Plan'} before Integrate.`] : []),
           `Start with ${first}. ${handoff}`,
-          mode === 'manual' ? `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
+          mode === 'manual' ? launcher && !chosenMode ? `${nestedAgentHint(launcher)}, or change Handoff to launch ${label}.` : `Copy the handoff into ${label}. Wizard won’t start an agent.` : `${label} will take over this terminal only after you choose Start.`,
           ...(context.providers?.length ? [`Include migration from ${context.providers.join(', ')}.`] : []),
           ...(status ? [status.progress, ...(planRevision ? [] : ['Decisions in a saved plan take precedence. To change the plan, review it with your agent.'])] : []),
           '', 'Review straddle-plan-visual.html and approve the plan and each Sandbox write in the agent.',

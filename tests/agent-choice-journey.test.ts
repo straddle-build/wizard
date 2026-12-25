@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { agentPreferencePath, loadAgentPreference, saveAgentPreference } from '../src/agent-choice.ts';
+import { CLIENT_NAMES, PLUGIN_LOAD_MODE, type ClientName } from '../src/clients.ts';
 import { start } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
 import { Prompter } from '../src/ui.ts';
@@ -206,6 +207,76 @@ test('launching agent wins for that session without saving, and clean env falls 
   assert.equal(clean.code, 0, clean.stdout + clean.stderr);
   assert.doesNotMatch(clean.stdout, /Where do you want to work\?/);
   assert.equal(readReceipt(repoWithoutLauncher).client, 'claude');
+});
+
+// Every supported agent, installed and signed in, recording each session it is asked to start.
+function readyAgents() {
+  const bin = tempDir('ready-agents-bin');
+  const log = join(tempDir('ready-agents-log'), 'launches.log');
+  for (const name of ['claude', 'codex', 'cursor-agent', 'opencode', 'pi', 'omp', 'agy']) {
+    const file = join(bin, name);
+    writeFileSync(file, `#!/bin/sh
+case "$*" in
+  --version) echo '2.1.347';;
+  'auth status --json') echo '{"loggedIn":true}';;
+  'status --format json') echo 'Logged in as dev@example.com';;
+  models|--list-models) echo 'anthropic/claude-opus';;
+  'login status'|'login --status') ;;
+  *straddle-plan*) echo '${name}' >> '${log}';;
+  *) echo '[]';;
+esac
+`);
+    chmodSync(file, 0o755);
+  }
+  return { bin, launches: () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+}
+
+const LAUNCHERS: Record<ClientName, Record<string, string>> = {
+  claude: { CLAUDE_CODE_SESSION_ID: 'session-1' },
+  codex: { CODEX_THREAD_ID: 'thread-1' },
+  cursor: { CURSOR_AGENT: '1' },
+  opencode: { OPENCODE: '1' },
+  pi: { PI_SESSION_ID: 'pi-1' },
+  omp: { OMP_BASH_SESSION: 'omp@1', PI_SESSION_ID: 'pi-1', CLAUDECODE: '1' },
+  antigravity: { ANTIGRAVITY_CONVERSATION_ID: 'conv-1' },
+};
+
+for (const client of CLIENT_NAMES) {
+  test(`inside ${client}, the handoff defaults to the current session and --mode auto still launches`, async () => {
+    const agents = readyAgents();
+    const env = { ...CONFIGURED, HOME: tempDir('nested-home'), PATH: `${agents.bin}:/usr/bin:/bin`, ...LAUNCHERS[client] };
+    const run = async (mode: 'auto' | undefined, answers: string[]) => {
+      const repo = nextRepo();
+      const { io, output } = interactiveIo([...PLAN_CHOICES, ...answers]);
+      await start('plan', {
+        repo, env, io, bundlePath: bundleWithoutReview(), client: undefined, mode, exclude: [], offerLog: false,
+      });
+      return { receipt: readReceipt(repo), output: output() };
+    };
+
+    const nested = await run(undefined, ['']);
+    assert.match(nested.output, /How do you want to run the setup\?[^]*You're already in [^]*Choose \[2\]/);
+    assert.equal(nested.receipt.client, client);
+    assert.equal(nested.receipt.mode, 'manual');
+    assert.deepEqual(agents.launches(), []);
+
+    const override = await run('auto', ['1']);
+    assert.doesNotMatch(override.output, /How do you want to run the setup\?/);
+    assert.equal(override.receipt.client, client);
+    assert.equal(override.receipt.mode, 'auto');
+    if (PLUGIN_LOAD_MODE[client] === 'session') assert.equal(agents.launches().length, 1, override.output);
+  });
+}
+
+test('conflicting launcher variables do not count as a nested agent', async () => {
+  const repo = nextRepo();
+  const { io, output } = interactiveIo([...PLAN_CHOICES, '']);
+  await start('plan', {
+    repo, env: { ...CONFIGURED, HOME: tempDir('ambiguous-home'), PATH: `${readyAgents().bin}:/usr/bin:/bin`, ...LAUNCHERS.claude, ...LAUNCHERS.codex },
+    io, bundlePath: bundleWithoutReview(), client: 'claude', mode: undefined, exclude: [], offerLog: false,
+  });
+  assert.match(output(), /How do you want to run the setup\?[^]*Choose \[1\]/);
+  assert.equal(readReceipt(repo).mode, 'auto');
 });
 
 test('script run with a signed-out saved agent stops with the reason and never starts another ready agent', async () => {

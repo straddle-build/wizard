@@ -9,7 +9,7 @@ import {
   isCapabilityDetected, missingAddCapabilities, resolveAddCapability, type AddCapability,
 } from './add.ts';
 import {
-  detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
+  detectAgentReadiness, launchingAgent, loadAgentPreference, nestedAgentHint, resolveAgent, saveAgentPreference, supportsTask,
   type Blocked,
 } from './agent-choice.ts';
 import {
@@ -1238,7 +1238,8 @@ async function auditFixBlocked(io: Prompter, receipt: Receipt, opts: JourneyOpti
 }
 
 // Clients without a login probe can still open an interactive session. A client behind a plain Windows batch wrapper
-// can't take Auto's multiline prompt, so Manual comes first for it.
+// can't take Auto's multiline prompt, so Manual comes first for it. It also comes first inside a coding agent, where
+// Auto would nest a second session in that agent's terminal.
 async function chooseMode<T = never>(
   { io, env, repo }: JourneyOptions,
   client: ClientName,
@@ -1249,11 +1250,12 @@ async function chooseMode<T = never>(
   const state = await inspect(client);
   const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
   const ready = state.version !== null && (client === 'cursor' ? state.loggedIn === true : state.loggedIn !== false) && (!bin || acceptsMultilineArgs(bin));
+  const launcher = launchingAgent(env);
   const picked = await io.choose<Mode | T | null>('How do you want to run the setup?', [
     { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
-    { label: names.manual, value: 'manual' as const, hint: 'Copy the handoff into your own conversation' },
+    { label: names.manual, value: 'manual' as const, hint: launcher ? nestedAgentHint(launcher) : 'Copy the handoff into your own conversation' },
     { label: 'Cancel', value: null },
-  ], ready ? 0 : 1, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
+  ], ready && !launcher ? 0 : 1, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
   if (!picked && fix && io.pipedEof && !ready) {
     io.say(auditAgentIssue(state) ?? `Use a ${state.label} executable that accepts multiline prompts.`);
   }
