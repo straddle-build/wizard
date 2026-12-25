@@ -78,6 +78,7 @@ async function mountWorkbench(
     environment: opts.environment ?? 'sandbox',
     ask: opts.ask ?? (async () => ({ text: 'Default answer.', answered: true })),
     run: opts.run ?? (async () => { }),
+    bootstrapSkills: opts.bootstrapSkills,
     openUrl: opts.openUrl,
     inspectRepo: opts.inspectRepo,
     detectAgents: opts.detectAgents ?? (async () => READY_AGENTS),
@@ -378,6 +379,48 @@ test('Files chooses a capability before approval; Quickstart describes Git check
   harness.assertContains('current folder and Git status');
   harness.press('f7');
   harness.assertContains('Confirms the destination');
+});
+
+test('Home fetches skills in the background, stops for a launch, resumes an interrupted fetch, and aborts on exit', rich, async t => {
+  const fetches: { signal: AbortSignal; fetch: PromiseWithResolvers<void> }[] = [];
+  const { harness, ctrl, runs } = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: async () => [],
+    bootstrapSkills: signal => {
+      const fetch = Promise.withResolvers<void>();
+      signal.addEventListener('abort', () => fetch.resolve());
+      fetches.push({ signal, fetch });
+      return fetch.promise;
+    },
+  });
+  t.after(() => ctrl.dispose());
+  assert.equal(fetches.length, 1);
+  harness.assertContains('BUILD INTEGRATION');
+  harness.press('f4');
+  harness.assertContains('Ask');
+  harness.press('escape');
+
+  harness.press('2');
+  harness.press('down');
+  harness.press('enter');
+  assert.equal(runs.length, 1);
+  assert.equal(fetches[0]!.signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  ctrl.refreshAfterRun();
+  assert.equal(fetches.length, 2);
+
+  fetches[1]!.fetch.reject(new Error('GitHub is unreachable'));
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.assertAbsent('unreachable');
+  ctrl.refreshAfterRun();
+  assert.equal(fetches.length, 2, 'a finished fetch is not repeated');
+
+  const exiting = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: async () => [],
+    bootstrapSkills: async signal => { fetches.push({ signal, fetch: Promise.withResolvers<void>() }); },
+  });
+  exiting.ctrl.dispose();
+  assert.equal(fetches[2]!.signal.aborted, true);
 });
 
 test('Ask defaults to Cancel, retains unanswered drafts and clears completed questions', rich, async t => {

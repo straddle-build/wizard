@@ -506,20 +506,17 @@ test('CLI: skill list --json honors STRADDLE_WIZARD_OFFLINE across uncached, cac
   assert.match(overrideInvalidJson.error, /not a Straddle skills bundle/);
 });
 
-test('CLI: online skill list --json returns parseable JSON and exit 130 when download prompt cancels on EOF', async (t) => {
+test('CLI: a cold-cache skill list --json downloads and verifies the newest release without a prompt and keeps stdout valid JSON', async (t) => {
   const server = await releaseServer([{ tag: 'v0.1.2' }]);
   t.after(() => server.close());
-  const cache = tempDir('eof-cancel-cache');
 
-  const cancelled = await runWizard(['skill', 'list', '--json'], {
+  const listed = await runWizard(['skill', 'list', '--json'], {
     cwd: nextRepo(),
-    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '0' },
+    env: { STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: tempDir('cold-cache'), STRADDLE_WIZARD_RELEASES: server.url, STRADDLE_WIZARD_OFFLINE: '0' },
   });
-  assert.equal(cancelled.code, 130, cancelled.stdout + cancelled.stderr);
-  assert.match(cancelled.stderr, /Download the Straddle skills\?/);
-  assert.match(cancelled.stderr, /Cancelled\. I didn't download anything\./);
-  assert.deepEqual(server.requests, ['/releases']);
-  const parsed = JSON.parse(cancelled.stdout) as { ok: boolean; error: string };
-  assert.equal(parsed.ok, false);
-  assert.equal(parsed.error, "Cancelled. I didn't download anything.");
+  assert.equal(listed.code, 0, listed.stdout + listed.stderr);
+  assert.doesNotMatch(listed.stderr, /Download the Straddle skills\?/);
+  assert.match(listed.stderr, /Verified straddle-plugin-0\.1\.2\.zip against the v0\.1\.2 SHA256SUMS\./);
+  assert.deepEqual(server.requests.toSorted(), ['/releases', '/v0.1.2/SHA256SUMS', '/v0.1.2/straddle-plugin-0.1.2.zip']);
+  assert.match(JSON.parse(listed.stdout).bundle, /plugin release v0\.1\.2/);
 });

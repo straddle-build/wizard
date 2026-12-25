@@ -256,7 +256,7 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
       summary: command === 'update' ? 'Refresh the skills and update the selected client or all installed copies.' : 'Change the plugin in the selected coding client.',
       argv: [command], inputs: [{ ...client, choices: PLUGIN_INSTALL_CLIENTS }], flags: ['--client', '--bundle', '--plain', '--yes'],
       effects: command === 'remove' ? ['client_check', 'client_configuration'] : [...pluginEffects, 'client_check', 'client_configuration'],
-      approval: command === 'remove' ? config.approval : 'Confirm any plugin download, then the proposed client changes, or pass --yes.',
+      approval: command === 'remove' ? config.approval : 'The plugin downloads without a prompt. Confirm the proposed client changes or pass --yes.',
     })),
     action({
       id: 'log', title: 'Open the session log', summary: 'Write a redacted HTML page. Open it in a terminal or print its path in a pipe.',
@@ -273,13 +273,13 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
       argv: ['review', '--base', '<ref>'], inputs: [{ name: '--base', required: true }, reviewClient, reviewMode],
       flags: [...skillFlags, '--ci', '--json'],
       effects: ['project_read', ...pluginEffects, 'client_check', 'review_scope_write', 'agent_session', 'transcript_read', 'report_write'],
-      approval: 'Confirm plugin downloads unless using --yes or --ci.',
+      approval: 'No prompt before a plugin download.',
       output: 'report', prerequisites: ['Git repository and base ref', 'Claude Code or Codex in Auto mode', 'Payment review skill'], recovery: listSkills, next: ['summary'],
     }),
     action({
       id: 'skill.list', title: 'List plugin skills', summary: 'Resolve the plugin release and list its published skills.',
       argv: ['skill', 'list'], flags: ['--bundle', '--yes', ...jsonFlags], effects: pluginEffects,
-      approval: 'Confirm any download or pass --yes.', output: 'catalog', prerequisites: ['Local bundle or access to plugin releases'], recovery: checkSetup, next: ['skill.run'],
+      approval: 'No prompt before a plugin download.', output: 'catalog', prerequisites: ['Local bundle or access to plugin releases'], recovery: checkSetup, next: ['skill.run'],
     }),
     action({
       ...journey, id: 'skill.run', title: 'Run a published skill', summary: 'Only straddle-payment-review accepts --base. It requires Claude Code or Codex in Auto mode.',

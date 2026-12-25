@@ -1281,11 +1281,13 @@ export function findBundle(req: BundleRequest): BundleCheck {
   return req.override ? loadLocalBundle(req.override) : loadCachedRelease(req.env);
 }
 
+type BundleReporter = Pick<Prompter, 'say' | 'bold'>;
+
 // The developer's --bundle, else the newest plugin release in range: the cached copy when it is that release,
-// otherwise downloaded and verified after the developer agrees, with what changed since the cached release. An edited
-// cached copy is kept beside the clean release. When the release list cannot be read, the release already on this
-// machine is used. Resolves null when the developer cancels.
-export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boolean): Promise<PreparedBundleCheck | null> {
+// otherwise downloaded and verified without asking, reporting what changed since the cached release. An edited cached
+// copy is kept beside the clean release. When the release list cannot be read, the release already on this machine is
+// used. Resolves null when `req.signal` aborts.
+export async function prepareBundle(io: BundleReporter, req: BundleRequest): Promise<PreparedBundleCheck | null> {
   if (req.signal?.aborted) return null;
   if (req.override) return { ...loadLocalBundle(req.override), releaseListed: false };
   const cached = loadCachedRelease(req.env);
@@ -1320,15 +1322,9 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
   if (installed && releasesSince(listed, installed, release).length) await printChanges(io, req.env, listed, `v${installed}`, release, req.signal);
   if (req.signal?.aborted) return null;
   if (edited) printEdited(io, edited, editedDir(req.env));
-  io.say(sanitize(`  I'll download it into ${releaseDir(req.env)}, check it against the release's SHA256SUMS, and change nothing else:`));
+  io.say(sanitize(`  I'm downloading it into ${releaseDir(req.env)}, checking it against the release's SHA256SUMS, and changing nothing else:`));
   io.say(sanitize(`    GET ${release.archiveUrl}`));
   io.say(sanitize(`    GET ${release.sumsUrl}`));
-  if (!yes) {
-    const go = await io.choose('Download the Straddle skills?', [{ label: 'Download', value: true }, { label: 'Cancel', value: false }], 0, undefined, undefined, req.signal);
-    if (req.signal?.aborted) return null;
-    io.say();
-    if (!go) return null;
-  }
   const check = await downloadRelease(release, req.env, req.signal);
   if (req.signal?.aborted) return null;
   if (check.ok) {
@@ -1351,7 +1347,7 @@ export async function prepareBundle(io: Prompter, req: BundleRequest, yes: boole
 const MAX_COMMITS = 15;
 
 // What changed from release `from` to `release`: each newer release's notes, then the commits that change the plugin.
-async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release, signal?: AbortSignal): Promise<void> {
+async function printChanges(io: BundleReporter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release, signal?: AbortSignal): Promise<void> {
   io.say(sanitize(`  What changed since ${from}:`));
   for (const r of releasesSince(listed, from.slice(1), release)) {
     const notes = releaseNotes(r);
@@ -1376,17 +1372,17 @@ async function printChanges(io: Prompter, env: NodeJS.ProcessEnv, listed: unknow
   }
 }
 
-function printChanged(io: Prompter, copy: EditedCopy): void {
+function printChanged(io: BundleReporter, copy: EditedCopy): void {
   if (copy.changed === null) { io.say('    An earlier Wizard downloaded that copy without recording each file, so I can\'t list the files that differ.'); return; }
   for (const file of copy.changed) io.say(sanitize(`    ${file}`));
 }
 
-function printEdited(io: Prompter, edited: EditedCopy, keep: string): void {
+function printEdited(io: BundleReporter, edited: EditedCopy, keep: string): void {
   io.say(sanitize(`  Your copy at ${edited.path} no longer matches ${edited.version ? `release v${edited.version}` : 'the release the Wizard verified'}. I'll move it into ${keep} rather than delete it, then install the clean release:`));
   printChanged(io, edited);
 }
 
-function printKeptEdits(io: Prompter, kept: KeptEdits, dir: string): void {
+function printKeptEdits(io: BundleReporter, kept: KeptEdits, dir: string): void {
   io.say(sanitize(`Your edited copy of the Straddle skills is kept at ${kept.backup}; ${dir} now holds the clean release. Files that differed from ${kept.version ? `release v${kept.version}` : 'the verified release'}:`));
   printChanged(io, kept);
   io.say('  Carry over any edit you still need. The Wizard never loads the kept copy.');
@@ -1597,7 +1593,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
       opts.io.say(`The cached plugin release v${cached.bundle.pluginVersion} does not include ${missing}; continuing offline without it.`);
       return cached.bundle;
     }
-    const refreshed = await prepareBundle(opts.io, { override: undefined, env: opts.env, signal }, Boolean(opts.yes));
+    const refreshed = await prepareBundle(opts.io, { override: undefined, env: opts.env, signal });
     if (signal?.aborted) return 130;
     return refreshed?.ok ? refreshed.bundle : cached.bundle;
   }
@@ -1638,19 +1634,19 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
   type SetupChoice = 'all' | 'download' | 'plan';
   let choice: SetupChoice = 'all';
   const hasSandbox = plan.actions.some((action) => action.id !== 'download-skills');
-  if (!opts.yes) {
+  if (hasSandbox && !opts.yes) {
     opts.io.say(opts.io.bold('Upfront setup'));
     for (const line of plan.offlineSummary) opts.io.say(`  ${sanitize(line)}`);
     opts.io.say('  Will run:');
     for (const line of plan.actionSummary) opts.io.say(`    • ${sanitize(line)}`);
-    opts.io.say(hasSandbox ? '  Cancel sends zero network requests. Downloading skills only skips Sandbox checks.' : '  Declining sends zero network requests.');
+    opts.io.say('  Cancel sends zero network requests. Downloading skills only skips Sandbox checks.');
     opts.io.say(`  ${plan.separateApprovalsNote}`);
     const go = await opts.io.choose<SetupChoice | false>(
-      hasSandbox ? 'Run setup checks?' : 'Download the Straddle skills?',
+      'Run setup checks?',
       [
-        { label: hasSandbox ? 'Download skills and run Sandbox checks' : 'Download', value: 'all' },
-        ...(hasSandbox ? [{ label: 'Download skills only', value: 'download' as const }] : []),
-        ...(hasSandbox && plan.planOnlyAvailable ? [{ label: 'Download skills and plan without credentials', value: 'plan' as const }] : []),
+        { label: 'Download skills and run Sandbox checks', value: 'all' },
+        { label: 'Download skills only', value: 'download' },
+        ...(plan.planOnlyAvailable ? [{ label: 'Download skills and plan without credentials', value: 'plan' as const }] : []),
         { label: 'Cancel', value: false },
       ],
       0,
@@ -1670,7 +1666,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     expectedModel: receipt?.context.choices?.integrationType,
     signal,
     onProgress: ({ title }) => opts.io.say(`  ${title}`),
-    downloadSkills: () => prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env, signal }, true),
+    downloadSkills: () => prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env, signal }),
   });
   if (choice === 'download') opts.upfrontChoiceMade = true;
   if (choice === 'plan') {

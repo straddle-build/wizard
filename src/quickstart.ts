@@ -490,7 +490,7 @@ async function chooseLocation(io: Prompter, start: StartingPoint, slug: string, 
 
 async function quickstartBundle(opts: JourneyOptions): Promise<Bundle | number> {
   if (opts.resolvedBundle) return opts.resolvedBundle;
-  const check = await prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env }, Boolean(opts.yes));
+  const check = await prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env });
   if (!check) return cancelled(opts.io);
   if (check.ok) return check.bundle;
   opts.io.say(`I can't use the Straddle skills: ${sanitize(check.reason)}`);

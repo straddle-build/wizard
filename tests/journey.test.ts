@@ -241,26 +241,21 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
   // Plugin releases served from a local fixture server, so the real download and verification run offline.
   const RELEASES = (cache: string, server: ReleaseServer) => ({ STRADDLE_WIZARD_BUNDLE: '', XDG_CACHE_HOME: cache, STRADDLE_WIZARD_RELEASES: server.url });
 
-  test('first run without a bundle previews the release download, and cancelling it downloads nothing', async () => {
+  test('an offline first run without cached skills stops with the reason and sends no request', async () => {
     const repo = nextRepo();
     const cache = tempDir('cache');
-    const claude = fakeClaude();
-    claude.setState({ installed: true });
     const server = await releaseServer([{ tag: 'v0.1.0' }]);
 
-    const r = await runWizard([], { cwd: repo, claude, env: { ...CONFIGURED, ...RELEASES(cache, server) }, input: [...CHOICES, '2'] });
+    const r = await runWizard([], { cwd: repo, claude: fakeClaude(), env: { ...CONFIGURED, ...RELEASES(cache, server), STRADDLE_WIZARD_OFFLINE: '1' }, input: CHOICES });
     await server.close();
 
-    assert.equal(r.code, 130, r.stdout + r.stderr);
-    assert.match(r.stdout, /Upfront setup/);
-    assert.match(r.stdout, /Download and verify the newest compatible Straddle skills release/);
-    assert.match(r.stdout, /Declining sends zero network requests/);
+    assert.equal(r.code, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /I can't use the Straddle skills: Wizard is offline \(STRADDLE_WIZARD_OFFLINE is set\)/);
     assert.deepEqual(server.requests, []);
-    assert.deepEqual(readdirSync(cache), []);
-    assert.equal(readReceipt(repo).state, 'aborted');
+    assert.equal(readReceipt(repo).state, 'blocked');
   });
 
-  test('first run downloads the newest release after confirmation, verifies it, and later runs reuse it without asking', async () => {
+  test('first run downloads the newest release without a prompt, verifies it, and later runs reuse it', async () => {
     const repo = nextRepo();
     const cache = tempDir('cache');
     const claude = fakeClaude();
@@ -269,12 +264,14 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const server = await releaseServer([{ tag: 'v0.1.0' }]);
     const env = { ...CONFIGURED, ...RELEASES(cache, server) };
 
-    const first = await runWizard(['setup'], { cwd: repo, claude, env, input: [...CHOOSE_CONTEXT, '1', '1'] });
+    const first = await runWizard(['setup'], { cwd: repo, claude, env, input: [...CHOOSE_CONTEXT, '1'] });
     const status = await runWizard(['status', '--json'], { cwd: repo, claude, env });
     const list = await runWizard(['skill', 'list'], { cwd: repo, claude, env });
     await server.close();
 
     assert.equal(first.code, 0, first.stdout + first.stderr);
+    assert.doesNotMatch(first.stdout, /Download the Straddle skills\?/);
+    assert.match(first.stdout, /Verified straddle-plugin-0\.1\.0\.zip against the v0\.1\.0 SHA256SUMS\./);
     const release = join(cache, 'straddle-wizard', 'plugin');
     assert.equal(readReceipt(repo).bundle?.path, release);
     assert.match(first.stdout, /Skill bundle\s+plugin release v0\.1\.0 of straddle-build\/skills \(\d+ skills, verified against its published SHA256SUMS\)/);

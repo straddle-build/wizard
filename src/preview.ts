@@ -1,4 +1,5 @@
 import { basename, extname } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference,
@@ -8,13 +9,13 @@ import {
   ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
   type InlineOptions,
 } from './choice-ask.ts';
-import { bundleLabel } from './bundle.ts';
+import { bundleLabel, editedCopy, isOffline } from './bundle.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, initialDraftAnswers, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
-import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
+import { diagnoseSavedStop, isGuidedUpgrade, pendingSkillsFor, prepareBundle, resume, retryStep, savedProgressItems, savedStatus, start, type JourneyOptions } from './journey.ts';
 import { openFile, writeLog } from './log.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type SkillName, type WizardEnvironment } from './programs.ts';
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
@@ -283,12 +284,21 @@ export class Workspace extends Prompter {
     opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
     run: (args: string[], project?: string) => Promise<void>,
   ) {
+    const bootstrapSkills = async (signal: AbortSignal) => {
+      if (opts.bundlePath || isOffline(opts.env)) return;
+      // Checking the cached copy hashes every file, so Home draws first.
+      await setImmediate();
+      // Replacing an edited copy needs a visible notice, so that waits for a run that can print it.
+      if (signal.aborted || editedCopy(opts.env)) return;
+      await prepareBundle({ say() { }, bold: value => value }, { override: undefined, env: opts.env, signal });
+    };
     if (this.screen.runWorkbench) {
       return this.screen.runWorkbench({
         cwd: opts.repo,
         env: opts.env,
         environment: opts.environment ?? this.environment,
         run,
+        bootstrapSkills,
         ask: (question, client, signal, onUpdate, confirmDownload) => inlineAnswer(
           question, { env: opts.env, bundlePath: opts.bundlePath, client }, signal, confirmDownload, onUpdate,
         ),
@@ -311,7 +321,7 @@ export class Workspace extends Prompter {
     }
     const { runHome } = await import('./home.ts');
     return runHome({
-      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run,
+      cwd: opts.repo, env: opts.env, environment: opts.environment ?? this.environment, run, bootstrapSkills,
       show: view => {
         if (view.environment) this.setEnvironment(view.environment);
         return this.show(this.page(view));
@@ -951,24 +961,14 @@ export class Workspace extends Prompter {
           }
           break;
         }
-        let approvedActions: UpfrontSetupAction['id'][] = [];
-        if (setupPlan.needsConsent && !opts.yes && !skipSandboxChecks) {
-          const hasDownload = setupPlan.actions.some((a) => a.id === 'download-skills');
-          const hasSandbox = setupPlan.actions.some((a) => a.id !== 'download-skills');
-          const promptTitle = hasDownload && hasSandbox
-            ? 'Run setup checks?'
-            : hasDownload
-              ? 'Download the Straddle skills?'
-              : 'Check Sandbox access before starting?';
-          const approveLabel = hasDownload && hasSandbox
-            ? 'Download skills and run Sandbox checks'
-            : hasDownload
-              ? 'Download'
-              : 'Run Sandbox checks';
+        const hasDownload = setupPlan.actions.some((a) => a.id === 'download-skills');
+        const hasSandbox = setupPlan.actions.some((a) => a.id !== 'download-skills');
+        if (hasSandbox && !opts.yes && !skipSandboxChecks) {
+          const promptTitle = hasDownload ? 'Run setup checks?' : 'Check Sandbox access before starting?';
           const choiceItems: Array<{ label: string; value: 'approve' | 'plan' | 'skip' | 'back' }> = [
-            { label: approveLabel, value: 'approve' },
-            ...(!hasDownload && hasSandbox && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
-            ...(!hasDownload && hasSandbox ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
+            { label: hasDownload ? 'Download skills and run Sandbox checks' : 'Run Sandbox checks', value: 'approve' },
+            ...(!hasDownload && setupPlan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
+            ...(!hasDownload ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
             { label: 'Back to draft', value: 'back' },
           ];
           const consent = await this.show(this.page({
@@ -998,14 +998,10 @@ export class Workspace extends Prompter {
             skipSandboxChecks = true;
             continue;
           }
-          if (picked === 'skip') {
-            skipSandboxChecks = true;
-          } else {
-            approvedActions = setupPlan.actions.map((a) => a.id);
-          }
-        } else if (setupPlan.needsConsent && opts.yes && !skipSandboxChecks) {
-          approvedActions = setupPlan.actions.map((a) => a.id);
+          if (picked === 'skip') skipSandboxChecks = true;
         }
+        const approvedActions = setupPlan.actions.map((a) => a.id)
+          .filter((id) => id === 'download-skills' || !skipSandboxChecks);
         const result = await this.check({ ...opts, env }, answers, {
           skills: pending,
           sandbox: planSandbox,
