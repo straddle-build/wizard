@@ -21,8 +21,7 @@ export interface JourneyActionOption<T extends string = string> {
 
 // Control characters go first, so they cannot split a secret across the redaction rules.
 const cleanUntrusted = (value: string) => oneLine(redact(sanitize(value), { prose: true }));
-const cleanLines = (values: readonly (string | null | undefined)[] | undefined) =>
-  (values ?? []).flatMap(value => (value && cleanUntrusted(value)) || []);
+const cleanLines = (values: readonly string[] = []) => values.map(cleanUntrusted).filter(Boolean);
 
 // An explicit index wins, then the primary action, then the first one.
 function defaultActionIndex(actions: readonly JourneyActionOption[], index: number | undefined): number {
@@ -216,6 +215,7 @@ export interface LiveStatusViewModel<T extends string = string> {
   readonly steps: readonly LiveStepRow[];
   readonly readinessSummary: readonly (readonly [string, string])[];
   readonly notes: readonly string[];
+  readonly eventNote?: string;
   readonly legend: string;
   readonly actions: readonly JourneyActionOption<T>[];
   readonly defaultIndex: number;
@@ -268,6 +268,7 @@ export function buildLiveStatusViewModel<T extends string = string>(
   const completed = items.filter(item => item.done || item.skipped).length;
   const allFinished = items.length > 0 && items.every(item => item.finished);
   const actions = opts.actions ?? [];
+  const eventNote = opts.eventNote ? cleanUntrusted(opts.eventNote) : '';
   return {
     title: oneLine(opts.title),
     ...(opts.subtitle ? { subtitle: oneLine(opts.subtitle) } : {}),
@@ -282,7 +283,8 @@ export function buildLiveStatusViewModel<T extends string = string>(
     meterValue: meter(completed, items.length),
     steps: items.map((item, i) => stepRow(item, i === active, observed, program)),
     readinessSummary: (opts.readinessSummary ?? []).map(([label, value]) => [oneLine(label), oneLine(value)] as const),
-    notes: cleanLines([...(opts.notes ?? []), opts.eventNote]),
+    notes: cleanLines(opts.notes),
+    ...(eventNote ? { eventNote } : {}),
     legend: observed ? HANDOFF_LEGEND : FILE_LEGEND,
     actions,
     defaultIndex: defaultActionIndex(actions, opts.defaultIndex),

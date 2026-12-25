@@ -46,6 +46,7 @@ interface Note {
   readonly label?: string;
   readonly text: string | readonly string[];
   readonly tone?: RowTone | 'body';
+  readonly bullet?: boolean;
 }
 
 interface NoteLine {
@@ -62,9 +63,9 @@ function layoutNotes(notes: readonly Note[], columns: number, aligned = notes): 
   const labelColumn = columns >= LABEL_COLUMN_MIN
     ? aligned.reduce((width, note) => Math.max(width, note.label ? widthOf(sanitizeOneLine(note.label)) + 2 : 0), 0) : 0;
   return notes.flatMap(note => {
-    const label = note.label ? sanitizeOneLine(note.label) : '';
+    const label = note.bullet ? '·' : note.label ? sanitizeOneLine(note.label) : '';
     const values = (typeof note.text === 'string' ? [note.text] : note.text).map(sanitizeOneLine);
-    const indent = label ? Math.min(labelColumn, Math.floor(room / 2)) : 0;
+    const indent = note.bullet ? 2 : label ? Math.min(labelColumn, Math.floor(room / 2)) : 0;
     const paragraphs = indent || !label ? values : [`${label} ${values.join(' · ')}`];
     return paragraphs
       .flatMap(value => value ? wrap(value, room - indent) : [''])
@@ -281,7 +282,8 @@ export function drawLiveStatusPanel(
       ...steps.filter(step => (step.mark === '▶' || step.tone === 'danger') && cut(step)).map((step): Note => ({
         label: step.title, text: [step.fileStatus, step.handoff, step.progress], tone: step.tone === 'danger' ? 'danger' : 'body',
       })),
-      ...model.notes.map((note): Note => ({ text: note, tone: 'warning' })),
+      ...(model.eventNote ? [{ text: model.eventNote, tone: 'warning' } as const] : []),
+      ...paragraphs(model.notes),
       ...model.readinessSummary.map(([label, value]): Note => ({ label, text: value })),
       { text: model.legend, tone: 'muted' },
     ],
@@ -340,6 +342,7 @@ function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onH
   if (!choices.length || rect.rows < 1) return;
   const first = Math.max(0, Math.min(index, choices.length - 1) - rect.rows + 1);
   const last = Math.min(choices.length, first + rect.rows);
+  const hintAt = choices.reduce((width, { label }) => Math.max(width, widthOf(sanitizeOneLine(label))), 0) + 2;
   StraddleListbox(frame, rect, {
     id, items: choices.map(({ label }, i) => ({ value: String(i), label })), value: '', highlighted: String(index),
     autoFocus: true, wheelAsArrows: true, style: styles.base,
@@ -361,8 +364,9 @@ function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onH
         const room = end - line.x - 2 - (key ? widthOf(key) + 1 : 0);
         const shown = truncate(sanitizeOneLine(label), room);
         text(frame, line.x + 2, line.y, shown, style, line);
-        const left = room - widthOf(shown) - 2;
-        if (hint && left >= HINT_MIN) text(frame, line.x + 4 + widthOf(shown), line.y, truncate(sanitizeOneLine(hint), left), quiet, line);
+        // Hints line up unless one long label would push them all out.
+        const at = hintAt <= room / 2 ? hintAt : widthOf(shown) + 2;
+        if (hint && room - at >= HINT_MIN) text(frame, line.x + 2 + at, line.y, truncate(sanitizeOneLine(hint), room - at), quiet, line);
       }, { value: String(i), label });
     }
   });
@@ -394,7 +398,7 @@ interface ScreenSpec {
 // Shortens the last hints to their keys, then drops them, so the hints that show are never cut off.
 function fitHints(entries: readonly KeyHelpEntry[], room: number): readonly KeyHelpEntry[] {
   const hints = [...entries];
-  const width = () => hints.reduce((sum, { keys, description }) => sum + widthOf(`${keys[0]} ${description}`.trimEnd()) + 3, -3);
+  const width = () => hints.reduce((sum, { keys, description }) => sum + widthOf(`${keys[0]} ${description}`) + 3, -3);
   for (let i = hints.length - 1; i > 0 && width() > room; i--) hints[i] = { ...hints[i]!, description: '' };
   while (hints.length > 1 && width() > room) hints.pop();
   return hints;
@@ -402,6 +406,7 @@ function fitHints(entries: readonly KeyHelpEntry[], room: number): readonly KeyH
 
 const letter = (key: string) => [key.toLowerCase(), `shift+${key.toLowerCase()}`];
 const NOTES_DIALOG_COLUMNS = 92;
+const TITLE_ROWS = 2;
 
 function createScreen(spec: ScreenSpec) {
   const mono = spec.mono ?? isMonoColor();
@@ -475,7 +480,7 @@ function createScreen(spec: ScreenSpec) {
   }
 
   function route(key: Key): boolean {
-    if (swallowHeldReturn(key) || finished) return true;
+    if (swallowHeldReturn(key)) return true;
     if (key.name === 'escape') {
       if (key.event === 'press') spec.escape().run();
       return true;
@@ -488,8 +493,10 @@ function createScreen(spec: ScreenSpec) {
     return true;
   }
 
-  function drawHeader(frame: Frame, rect: Rect, margin: number) {
-    const { title, environment } = spec.header();
+  // Returns the title when the header has no room for it, so the body can lead with it instead.
+  function drawHeader(frame: Frame, rect: Rect, margin: number): string {
+    const { environment, ...header } = spec.header();
+    const title = sanitizeOneLine(header.title);
     paint(frame, rect, styles.chrome);
     const line = inset({ ...rect, rows: 1 }, [0, margin]);
     let room = line.columns - 2;
@@ -499,10 +506,12 @@ function createScreen(spec: ScreenSpec) {
       text(frame, line.x + line.columns - widthOf(value), line.y, value, cue.style, line);
       room -= widthOf(value) + 2;
     }
-    const name = `${rect.columns >= 80 ? 'Straddle Wizard · ' : ''}${sanitizeOneLine(title)}`;
+    const fits = widthOf(title) <= room;
+    const full = `Straddle Wizard · ${title}`;
     text(frame, line.x, line.y, '◆', styles.badge('wizard', PALETTE.well), line);
-    text(frame, line.x + 2, line.y, truncate(name, room), styles.chromeStrong, line);
+    text(frame, line.x + 2, line.y, !fits ? 'Straddle Wizard' : widthOf(full) <= room ? full : title, styles.chromeStrong, line);
     if (rect.rows > 1) text(frame, rect.x, rect.y + 1, '─'.repeat(rect.columns), styles.hairline, rect);
+    return fits ? '' : title;
   }
 
   function drawFooter(frame: Frame, rect: Rect, margin: number) {
@@ -542,8 +551,12 @@ function createScreen(spec: ScreenSpec) {
     const margin = columns < 60 ? 1 : 2;
     const headerRows = rows < 16 ? 1 : 2;
     const pad = rows < 20 ? 0 : 1;
-    spec.body(frame, { x: margin, y: headerRows + pad, columns: columns - margin * 2, rows: rows - headerRows - pad - 1 });
-    drawHeader(frame, { x: 0, y: 0, columns, rows: headerRows }, margin);
+    const long = drawHeader(frame, { x: 0, y: 0, columns, rows: headerRows }, margin);
+    const body = { x: margin, y: headerRows + pad, columns: columns - margin * 2, rows: rows - headerRows - pad - 1 };
+    const heading = long ? wrap(long, body.columns).slice(0, TITLE_ROWS) : [];
+    heading.forEach((line, i) => text(frame, body.x, body.y + i, line, styles.heading, body));
+    const below = heading.length ? heading.length + pad : 0;
+    spec.body(frame, { ...body, y: body.y + below, rows: body.rows - below });
     drawFooter(frame, { x: 0, y: rows - 1, columns, rows: 1 }, margin);
 
     // Shortcuts and paging act before the focused list sees the key. An open dialog sits above this layer.
@@ -563,7 +576,7 @@ function createScreen(spec: ScreenSpec) {
       // The layer above takes every key it can. Only a terminal too small to draw it leaves one here.
       keys(key, frame) {
         if (!tooSmall(frame.rect)) return false;
-        if (key.event === 'press' && key.name === 'escape' && !finished) spec.escape().run();
+        if (key.event === 'press' && key.name === 'escape') spec.escape().run();
         return true;
       },
     });
@@ -579,6 +592,7 @@ function createScreen(spec: ScreenSpec) {
 type Screen = ReturnType<typeof createScreen>;
 
 const paragraphs = (lines: readonly string[]) => lines.map((line): Note => ({ text: line }));
+const bullets = (lines: readonly string[]) => lines.map((line): Note => ({ text: line, bullet: true }));
 const SELECT: KeyBinding = { keys: 'enter', action: 'select', description: 'Select' };
 
 // Runs one screen until it answers. The terminal is back in line mode, with typed-ahead keys dropped, before this resolves.
@@ -718,8 +732,8 @@ function liveStatusScreen<T extends string>(model: LiveStatusViewModel<T>, opts:
     header: () => model,
     bindings: [...(actions.length ? [SELECT] : []), ...shortcutBindings(model.shortcuts, own), ...own],
     onAction(action) {
-      if (action === 'details') screen.openNotes('Details', () => paragraphs(detailsLines), 'd');
-      else if (action === 'privacy') screen.openNotes('Privacy and data', () => paragraphs(privacyLines), 'p');
+      if (action === 'details') screen.openNotes('Details', () => bullets(detailsLines), 'd');
+      else if (action === 'privacy') screen.openNotes('Privacy and data', () => bullets(privacyLines), 'p');
       else screen.finish(() => opts.onShortcut?.(action.slice(SHORTCUT.length)));
     },
     escape: () => ({ label: 'Stop', run: cancel }),
@@ -966,7 +980,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     ],
     onAction(action) {
       if (action === 'done') done();
-      else if (action === 'privacy') screen.openNotes('Privacy and data', () => paragraphs(model().privacyLines ?? []), 'p');
+      else if (action === 'privacy') screen.openNotes('Privacy and data', () => bullets(model().privacyLines ?? []), 'p');
       else if (action === 'inspector') {
         inspecting = true;
         screen.openNotes('Inspector', () => impactNotes(model()), 'f7');
@@ -1065,7 +1079,7 @@ function pickerScreen<T>(model: JourneyPickerViewModel<T>, opts: PickerOptions<T
     header: () => model,
     bindings: [SELECT, ...shortcutBindings(model.shortcuts ?? [], own), ...own],
     onAction(action) {
-      if (action === 'privacy') screen.openNotes('Privacy and data', () => paragraphs(privacyLines), 'p');
+      if (action === 'privacy') screen.openNotes('Privacy and data', () => bullets(privacyLines), 'p');
       else screen.finish(() => opts.onShortcut?.(action.slice(SHORTCUT.length)));
     },
     escape: () => ({ label: 'Cancel', run: cancel }),
