@@ -644,10 +644,10 @@ export function StraddleDialog(frame: Frame, bounds: Rect, options: StraddleDial
         if (key.event === 'press') rt?.onExit?.();
         return Boolean(rt?.onExit) || key.event !== 'press';
       }
-      if (dispatchFallbackEnter(frame, key)) return true;
       if (key.event === 'press' && isEnter(key) && rt?.heldReturn) return true;
       if (key.event === 'repeat' && (key.name === 'enter' || key.newline === 'cr')) return true;
-      return options.keys?.(key) ?? false;
+      // The dialog's own Enter comes before the focused control's, whichever way the terminal reports the key.
+      return options.keys?.(key) || dispatchFallbackEnter(frame, key);
     },
     style: options.style ?? (mono ? {} : { fg: PALETTE.paper, bg: PALETTE.card }),
   }, root => {
@@ -896,7 +896,13 @@ export function StraddleForm(frame: Frame, rect: Rect, props: FormProps): void {
   Form.Root(frame, {
     ...props, fields: sanitizeFormFields(props.fields),
     onSubmit: props.onSubmit ? (values, key) => { if (!consumeHeldEnter(frame, key)) props.onSubmit?.(values, key); } : undefined,
-  }, root => Form.Content(root, rect));
+  }, root => {
+    // Enter belongs to the text in a textarea, so only one-line fields submit.
+    for (const field of props.fields ?? []) {
+      if (field.type !== 'textarea') registerEnterAction(frame, `${root.core.id}:${field.name}`, key => { root.api.submit(key); });
+    }
+    Form.Content(root, rect);
+  });
 }
 
 export function StraddleSelect(frame: Frame, rect: Rect, props: SelectProps, body?: Parameters<typeof Select.Content>[2]): void {
@@ -905,18 +911,37 @@ export function StraddleSelect(frame: Frame, rect: Rect, props: SelectProps, bod
     placeholder: props.placeholder !== undefined ? sanitizeOneLine(props.placeholder) : undefined,
     items: sanitizeItems(props.items),
     onValueChange: props.onValueChange ? (value, details) => { if (!consumeHeldEnter(frame, details.key)) props.onValueChange?.(value, details); } : undefined,
-  }, root => Select.Content(root, rect, body));
+  }, root => {
+    registerEnterAction(frame, root.core.id, key => {
+      if (root.state.open.get()) root.api.select(root.api.current(), key);
+      else if (!consumeHeldEnter(frame, key)) root.api.open(key);
+    });
+    Select.Content(root, rect, body);
+  });
 }
 
 export function StraddleRadioGroup(frame: Frame, rect: Rect, props: RadioGroupProps, body?: Parameters<typeof RadioGroup.Content>[2]): void {
-  RadioGroup.Root(frame, { typeahead: false, ...props, items: sanitizeItems(props.items) }, root => RadioGroup.Content(root, rect, body));
+  RadioGroup.Root(frame, {
+    typeahead: false, ...props, items: sanitizeItems(props.items),
+    onValueChange: props.onValueChange ? (value, details) => { if (!consumeHeldEnter(frame, details.key)) props.onValueChange?.(value, details); } : undefined,
+  }, root => {
+    registerEnterAction(frame, root.core.id, key => { root.api.select(root.api.current(), key); });
+    RadioGroup.Content(root, rect, body);
+  });
 }
 
 export function StraddleCheckboxGroup(frame: Frame, rect: Rect, props: CheckboxGroupProps, body?: Parameters<typeof CheckboxGroup.Content>[2]): void {
   CheckboxGroup.Root(frame, {
     typeahead: false, ...props, items: sanitizeItems(props.items),
     onSubmit: props.onSubmit ? (values, key) => { if (!consumeHeldEnter(frame, key)) props.onSubmit?.(values, key); } : undefined,
-  }, root => CheckboxGroup.Content(root, rect, body));
+  }, root => {
+    registerEnterAction(frame, root.core.id, key => {
+      if (consumeHeldEnter(frame, key)) return;
+      if (props.onSubmit) props.onSubmit(root.state.value.get(), key);
+      else root.api.toggle(root.api.current(), key);
+    });
+    CheckboxGroup.Content(root, rect, body);
+  });
 }
 
 export function StraddleSwitch(frame: Frame, rect: Rect, props: SwitchProps): void {
@@ -928,6 +953,56 @@ export function createStraddleMarkdown(styles: Styles, theme?: Theme, options?: 
   return {
     lines: (source: string, columns: number): Line[] => md.lines(sanitize(source), Math.max(1, columns)),
   };
+}
+
+// Markdown leaves plain text and list indents unstyled, which would punch the terminal's own background into a painted
+// panel. Everything it lays out takes the panel's colors instead.
+function markdownOn(styles: Styles, theme: Theme, panel: StyleInput) {
+  const md = createStraddleMarkdown({
+    ...styles, style: input => styles.style({ ...input, fg: input.fg ?? panel.fg, bg: panel.bg }),
+  }, theme);
+  let source: string | undefined;
+  let columns = 0;
+  let generation = -1;
+  let lines: Line[] = [];
+  return (nextSource: string, nextColumns: number): Line[] => {
+    // A full style table starts over, and the ids in lines laid out before that name other styles.
+    if (nextSource === source && nextColumns === columns && generation === styles.generation()) return lines;
+    source = nextSource;
+    columns = nextColumns;
+    const base = styles.style(panel);
+    lines = md.lines(source, columns).map(line => line.map(span => (span.style === 0 ? { ...span, style: base } : span)));
+    generation = styles.generation();
+    return lines;
+  };
+}
+
+const MARKDOWN_COLUMNS = 88;
+const markdownPanes = new WeakMap<Styles, Map<string, ReturnType<typeof markdownOn>>>();
+
+export interface StraddleMarkdownOptions extends Omit<ScrollAreaProps, 'lines' | 'total' | 'id'> {
+  readonly id: string;
+  readonly source: string;
+  readonly surface?: 'canvas' | 'card';
+  readonly mono?: boolean;
+}
+
+// A markdown reading pane that scrolls, and takes focus only when there is more to scroll to. Returns the rows it needs.
+export function StraddleMarkdown(frame: Frame, rect: Rect, options: StraddleMarkdownOptions): number {
+  const { source, surface = 'canvas', mono: monoOpt, ...scrollProps } = options;
+  const styles = createStraddleStyles(monoOpt ?? isMonoFrame(frame));
+  let panes = markdownPanes.get(frame.styles);
+  if (!panes) markdownPanes.set(frame.styles, panes = new Map());
+  let layout = panes.get(options.id);
+  if (!layout) panes.set(options.id, layout = markdownOn(frame.styles, frame.theme, surface === 'card' ? styles.panel : styles.base));
+  // The last column belongs to the scrollbar.
+  const lines = layout(source, Math.max(1, Math.min(rect.columns - 1, MARKDOWN_COLUMNS)));
+  if (rect.rows < 1) return lines.length;
+  StraddleScrollArea(frame, rect, {
+    ...scrollProps, total: lines.length, focusable: lines.length > rect.rows,
+    renderViewport: (view, offset) => drawStraddleMarkdown(frame, view, lines, offset),
+  });
+  return lines.length;
 }
 
 export function drawStraddleMarkdown(frame: Frame, rect: Rect, lines: readonly Line[], offset = 0): void {
