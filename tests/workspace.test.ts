@@ -1608,7 +1608,8 @@ test('workspace-check downloads the skills without a confirmation, and Workspace
   const requestCountAfterFirstRun = freshServer.requests.length;
   assert.ok(requestCountAfterFirstRun > 0);
 
-  assert.ok(seenPages.some((p) => p.kind === 'busy' && p.title === 'Downloading and verifying Straddle skills…'));
+  const downloading = seenPages.find((p) => p.kind === 'busy' && p.title === 'Downloading and verifying Straddle skills…');
+  assert.deepEqual(downloading?.readinessView?.rows.map(({ glyph, label }) => `${glyph} ${label}`), ['▶ Straddle skills']);
   const agentBusy = seenPages.find((p) => p.kind === 'busy' && p.title === 'Checking Claude Code…');
   assert.deepEqual(agentBusy?.statusLines, [
     'Complete: Bundle verified',
@@ -1657,6 +1658,7 @@ test('a failed agent check keeps the completed milestones visible while the deve
         'Now: Readiness check failed',
         'Waiting on you: Yes — choose how to retry or go back to the draft.',
       ]);
+      assert.deepEqual(page.readinessView?.rows.map(({ glyph, label }) => `${glyph} ${label}`), ['✓ Straddle skills', '× Checking Claude Code']);
       return { kind: 'choose', index: 1 };
     },
     () => ({ kind: 'choose', index: 2 }),
@@ -1882,6 +1884,8 @@ test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and ret
       assert.equal(labels[2], 'View full report');
       assert.ok(labels.includes('Edit saved answers'));
       assert.equal(labels.at(-1), 'Exit to terminal');
+      assert.deepEqual(page.stopRecoveryView?.actions.map((action) => action.label), labels);
+      assert.equal(page.stopRecoveryView?.headline, page.title);
       const bodyText = page.lines.join('\n');
       assert.match(bodyText, /Action to unblock:/);
       assert.match(bodyText, /Sign in to: Straddle Sandbox/);

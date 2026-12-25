@@ -1,8 +1,10 @@
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { fields, type Item } from './integration-draft.ts';
+import type { LiveStatusViewModel, ReadinessViewModel } from './journey-models.ts';
 import type { PlanDecisionLog } from './plan-decisions.ts';
 import type { WizardEnvironment } from './programs.ts';
+import type { StopRecoveryViewModel } from './recovery.ts';
 import type { RevisionImpact } from './revision.ts';
 import { createPasteFramer, discardPending, type Input, type Output } from './terminal.ts';
 import type { IntegrationModel, ProductSelection, TopologyUsage } from './tui-models.ts';
@@ -28,7 +30,14 @@ export interface HomePageState {
   suggest: (draft: string) => { warning?: string; shortcuts?: string };
 }
 
-export interface Page {
+// A structured view of the page's own lines. A full terminal draws it instead; Numbered prints the lines.
+export interface PageViews {
+  readonly readinessView?: ReadinessViewModel;
+  readonly liveStatusView?: LiveStatusViewModel;
+  readonly stopRecoveryView?: StopRecoveryViewModel;
+}
+
+export interface Page extends PageViews {
   kind: 'home' | 'menu' | 'input' | 'secret' | 'edit' | 'review' | 'info' | 'busy' | 'handoff' | 'result';
   title: string;
   section?: string;

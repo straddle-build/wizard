@@ -15,6 +15,8 @@ export interface Option<T> { label: string; value: T; hint?: string }
 export interface InteractiveShortcut<R> {
   readonly key: string;
   readonly label: string;
+  // What `run` prints, for a native screen that shows it in place.
+  readonly lines?: readonly string[];
   readonly run: () => Promise<{ readonly kind: 'stay' } | { readonly kind: 'return'; readonly value: R }>;
 }
 

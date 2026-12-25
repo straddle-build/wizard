@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, getEventListeners, on, once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
@@ -15,7 +17,7 @@ import { newReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { Numbered, type Page } from '../src/workspace-screen.ts';
 import type { Terminal } from '../src/workspace-tui.ts';
-import { ASK_STREAM, CODEX_ASK_STREAM, SKILLS_SOURCE, readReceipt, tempDir, writeFiles } from './helpers.ts';
+import { ASK_STREAM, CODEX_ASK_STREAM, SKILLS_SOURCE, readReceipt, releaseServer, tempDir, writeFiles } from './helpers.ts';
 function fixture(t: TestContext) {
   const root = tempDir('choice-ask');
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -392,6 +394,9 @@ for (const numbered of [false, true]) {
 test('plain integration skips auto-detected SDK, asks two upfront choices plus Advanced payment updates, and requires a new number', { timeout: 30000 }, async t => {
   const { repo, env, agent, questions } = fixture(t);
   agent();
+  const releases = await releaseServer([{ tag: 'v0.1.2' }]);
+  t.after(() => releases.close());
+  env.STRADDLE_WIZARD_RELEASES = releases.url;
   writeFiles(repo, { 'package.json': '{"name":"private-shop","dependencies":{"next":"15.0.0"}}', 'tsconfig.json': '{}' });
   const { input, output, line, see } = streams(t);
   const io = new Prompter(input, output, true);
@@ -591,6 +596,11 @@ for (const numbered of [false, true]) {
   }, async t => {
     const ui = await rig(t, numbered, 'Plan');
     ui.agent();
+    // A release host that never answers, so the download is still running when Esc cancels it.
+    const releases = createServer(() => { });
+    await new Promise<void>(resolve => releases.listen(0, '127.0.0.1', resolve));
+    t.after(() => { releases.closeAllConnections(); releases.close(); });
+    ui.env.STRADDLE_WIZARD_RELEASES = `http://127.0.0.1:${(releases.address() as AddressInfo).port}/releases`;
     const choose = (option: number) => {
       if (numbered) ui.line(String(option));
       else {
@@ -635,7 +645,7 @@ for (const numbered of [false, true]) {
       assert.equal(page.askable, true);
       choose(2);
     }
-    assert.equal((await ui.next('menu')).askable, false);
+    assert.equal((await ui.next('busy')).title, 'Downloading and verifying Straddle skills…');
     ui.input.write('\x1b');
     assert.equal(await done, 130);
     const receipt = readReceipt(ui.repo);

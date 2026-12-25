@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, sep } from 'node:path';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   ADD_CAPABILITY_SPECS, addBuildPrompt, addPlanPrompt, capabilityPickerHint, detectedAddCapabilities,
@@ -34,8 +35,12 @@ import { deliveryContext, deliveryLines, persistDelivery, repoDelivery, resolveD
 import { PROVIDER_LABEL, STRADDLE_CAPABILITY_LABEL, STRADDLE_NOTIFICATION_LABEL, changedFiles, discover, discoverWorkspaceApps, globPattern, isProviderName, isProviderPackage, isProviderPath, providerReference, readRepoFile, snapshot, type ProviderName, type RepoFacts, type Snapshot, type StraddleSdk, type StraddleUsage, type WorkspaceApp } from './discovery.ts';
 import { appendEvents, parseMarkers, readObservedEvents, transcriptAssistantMessages, verifyChecklist, type Rollout } from './events.ts';
 import { acceptsMultilineArgs, resolveExecutable, safeSubprocessEnv, shellCommand, terminateProcessTree } from './exec-path.ts';
-import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, names, setupCatalog, type AgentChoice, type Answers, type DetectedSdk } from './integration-draft.ts';
+import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, labels, names, setupCatalog, type AgentChoice, type Answers, type DetectedSdk } from './integration-draft.ts';
 import { offerLog, redact } from './log.ts';
+import {
+  FILE_LEGEND, HANDOFF_LEGEND, buildLiveStatusViewModel, buildReadinessViewModel,
+  type BuildReadinessViewOptions, type JourneyPickerViewModel, type ReadinessViewModel, type RevisionFieldKey, type RevisionFieldRow, type RevisionViewModel,
+} from './journey-models.ts';
 import { header, section, tableRows } from './markdown.ts';
 import { PLAN_LABELS, planChoice, planDecisionLog, readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
 import { REVIEW_LINE, REVIEW_REPORT, REVIEW_SCOPE_LINE, codeHash, currentBaseline, ensureBaseline, formatReviewSummary, hasReview, parseReport, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeReviewScope, type ReviewClientName, type ReviewStatus } from './review.ts';
@@ -45,17 +50,17 @@ import { CHOICE_KEYS, SESSION_ID, WIZARD_DIR, isAdoptedReceipt, loadReceipt, new
 import {
   appEnvFromDecision, formatReadinessHandoff, offlineManagedMcpServer, readinessSource, reconcileReadiness,
   runUpfrontSetupChecks, upfrontSetupPlan,
-  type EnvWriteDecision, type ReadinessSession, type ReadinessSnapshot,
+  type EnvWriteDecision, type ReadinessSession, type ReadinessSnapshot, type RunUpfrontSetupChecksOptions, type UpfrontSetupCheckResult, type UpfrontSetupPlan,
 } from './readiness.ts';
 import { checkRunOwner, ReceiptConflict } from './receipt-store.ts';
-import { diagnoseStop, formatStopRecoveryLines, type StopRecovery } from './recovery.ts';
+import { buildStopRecoveryView, diagnoseStop, formatStopRecoveryLines, type StopRecovery } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { StateFileError } from './state-files.ts';
 import { cliStore, environmentEnv, modelMatches, sandboxConflict, sandboxEnv, workspaceAccess, workspaceIntegrationType, workspaceTypeLabel, writeSandboxEnv, type SandboxSession } from './sandbox.ts';
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
-import type { InteractiveShortcut, Option, Prompter } from './ui.ts';
+import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { LaunchChoice, Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
 import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
@@ -480,6 +485,32 @@ export async function prepareSandbox(
   return opts;
 }
 
+// ---------- Native screens ----------
+
+// The native screens for a run in a full terminal without a Workspace, or null to keep the plain prompts. Everything a
+// screen shows is still printed first, so it stays in the scrollback. Loaded only here: Node 22 can't resolve tui.
+async function journeyTui({ workspace, io, env, yes, noInput }: JourneyOptions) {
+  if (workspace || yes || noInput || isCiEnv(env) || io.display !== 'tui') return null;
+  const screens = await import('./journey-tui.ts');
+  return { ...screens, streams: { input: io.input, output: io.output, env } };
+}
+
+type NativeOutcome<T> = { readonly kind: 'select'; readonly value: T | null } | { readonly kind: 'shortcut'; readonly key: string };
+
+// Shows a native screen until it gives an answer. A shortcut that opens its own prompts leaves the screen and comes back.
+async function answerNative<T>(show: () => Promise<NativeOutcome<T>>, shortcuts: readonly InteractiveShortcut<T>[] = []): Promise<T | null> {
+  for (; ;) {
+    const outcome = await show();
+    if (outcome.kind === 'select') return outcome.value;
+    const detour = await shortcuts.find(({ key }) => key === outcome.key)?.run();
+    if (detour?.kind === 'return') return detour.value;
+  }
+}
+
+const shownInPlace = (shortcuts: readonly InteractiveShortcut<unknown>[] | undefined, key: string) =>
+  shortcuts?.find((shortcut) => shortcut.key === key)?.lines;
+const leavesScreen = (shortcuts: readonly InteractiveShortcut<unknown>[] | undefined) => shortcuts?.filter(({ lines }) => !lines);
+
 function printPrivacy(io: Prompter, facts?: RepoFacts): void {
   io.say(io.bold('Privacy and data'));
   for (const line of privacyLines(facts)) io.say(`  ${line}`);
@@ -490,6 +521,7 @@ function privacyShortcut(io: Prompter, facts?: RepoFacts): InteractiveShortcut<n
   return {
     key: 'p',
     label: 'Privacy and data',
+    lines: privacyLines(facts),
     run: async () => {
       printPrivacy(io, facts);
       return { kind: 'stay' };
@@ -501,6 +533,7 @@ function detailsShortcut<T>(io: Prompter, details: readonly string[]): Interacti
   return {
     key: 'd',
     label: 'Configuration details',
+    lines: details,
     run: async () => {
       io.say(io.bold('Configuration details'));
       for (const line of details) io.say(`  ${line}`);
@@ -534,6 +567,24 @@ async function correctContext(io: Prompter, context: Receipt['context'], facts?:
   io.say();
 }
 
+const DELIVERY_OPTIONS: readonly Option<Delivery>[] = [
+  {
+    label: 'Webhook endpoint (default)',
+    value: 'webhook endpoint',
+    hint: 'Straddle sends one signed HTTP POST per event to your public HTTPS endpoint.',
+  },
+  {
+    label: 'Advanced: FIFO endpoint (ordered delivery)',
+    value: 'FIFO endpoint',
+    hint: 'Straddle sends ordered event batches to your public HTTPS endpoint; a rejected batch delays later updates.',
+  },
+  {
+    label: 'Advanced: Polling endpoint (outbound-only, no public URL)',
+    value: 'polling endpoint',
+    hint: 'Your app pulls ordered event batches over outbound HTTPS and commits its offset after storing each batch.',
+  },
+];
+
 async function chooseDeliveryOption(
   io: Prompter,
   delivery: DeliveryDecision,
@@ -541,24 +592,7 @@ async function chooseDeliveryOption(
   cancelLabel: 'Back' | 'Cancel' = 'Back',
   facts?: RepoFacts,
 ): Promise<Delivery | null> {
-  const options = [
-    {
-      label: 'Webhook endpoint (default)',
-      value: 'webhook endpoint' as const,
-      hint: 'Straddle sends one signed HTTP POST per event to your public HTTPS endpoint.',
-    },
-    {
-      label: 'Advanced: FIFO endpoint (ordered delivery)',
-      value: 'FIFO endpoint' as const,
-      hint: 'Straddle sends ordered event batches to your public HTTPS endpoint; a rejected batch delays later updates.',
-    },
-    {
-      label: 'Advanced: Polling endpoint (outbound-only, no public URL)',
-      value: 'polling endpoint' as const,
-      hint: 'Your app pulls ordered event batches over outbound HTTPS and commits its offset after storing each batch.',
-    },
-    { label: cancelLabel, value: null },
-  ];
+  const options: Option<Delivery | null>[] = [...DELIVERY_OPTIONS, { label: cancelLabel, value: null }];
   const currentIndex = delivery.value ? options.findIndex((o) => o.value === delivery.value) : 0;
   const picked = await io.choose<Delivery | null>(
     'Payment updates (Advanced)',
@@ -661,6 +695,32 @@ function plainDraftSnapshot(
   };
 }
 
+const PRODUCT_OPTIONS: readonly Option<Choices['products']>[] = [
+  { label: 'Pay by Bank charges (collect from customers)', value: 'charges' },
+  { label: 'Payouts (send money)', value: 'payouts' },
+  { label: 'Charges and payouts', value: 'charges and payouts' },
+  { label: 'Not decided yet (your agent asks later)', value: 'not decided' },
+];
+
+const MODEL_OPTIONS: readonly Option<Choices['integrationType']>[] = [
+  { label: 'Direct: payments for your own business', value: 'direct' },
+  { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' },
+  { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' },
+  { label: 'Not decided yet (your agent asks later)', value: 'not decided' },
+];
+
+function sdkOptions(context: Receipt['context']): Option<Choices['sdk']>[] {
+  const recommended = sdkRecommendation(context);
+  return [
+    ...(['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((sdk) => ({
+      label: sdk,
+      value: sdk,
+      ...(recommended?.sdk === sdk ? { hint: `${recommended.shortLabel} (${recommended.reason})` } : {}),
+    })),
+    { label: 'Not decided yet (your agent asks later)', value: 'not decided' },
+  ];
+}
+
 function askProductsChoice<T extends Choices['products'] | typeof BACK_STEP | null>(
   io: Prompter,
   opts: JourneyOptions,
@@ -668,13 +728,7 @@ function askProductsChoice<T extends Choices['products'] | typeof BACK_STEP | nu
 ): Promise<T | null> {
   return io.choose<T>(
     'What do you want to build?',
-    [
-      { label: 'Pay by Bank charges (collect from customers)', value: 'charges' as T },
-      { label: 'Payouts (send money)', value: 'payouts' as T },
-      { label: 'Charges and payouts', value: 'charges and payouts' as T },
-      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
-      { label: 'Cancel', value: null as T },
-    ],
+    [...PRODUCT_OPTIONS as readonly Option<T>[], { label: 'Cancel', value: null as T }],
     undefined,
     undefined,
     () => io.askChoice('products', opts),
@@ -690,13 +744,7 @@ function askIntegrationTypeChoice<T extends Choices['integrationType'] | typeof 
 ): Promise<T | null> {
   return io.choose<T>(
     'How does your business use Straddle?',
-    [
-      { label: 'Direct: payments for your own business', value: 'direct' as T },
-      { label: "SaaS platform: payments for your customers' businesses", value: 'SaaS' as T },
-      { label: 'Marketplace: payments between parties you onboard', value: 'marketplace' as T },
-      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
-      { label: 'Cancel', value: null as T },
-    ],
+    [...MODEL_OPTIONS as readonly Option<T>[], { label: 'Cancel', value: null as T }],
     undefined,
     undefined,
     () => io.askChoice('integrationType', opts),
@@ -711,19 +759,9 @@ function askSdkChoice<T extends Choices['sdk'] | typeof BACK_STEP | null>(
   opts: JourneyOptions,
   shortcuts?: readonly InteractiveShortcut<T>[],
 ): Promise<T | null> {
-  const recommended = sdkRecommendation(context);
-  const sdkOptions = (['TypeScript', 'Python', 'Ruby', 'C#', 'Go'] as const).map((s) => ({
-    label: s,
-    value: s as T,
-    ...(recommended?.sdk === s ? { hint: `${recommended.shortLabel} (${recommended.reason})` } : {}),
-  }));
   return io.choose<T>(
     'Which Straddle SDK?',
-    [
-      ...sdkOptions,
-      { label: 'Not decided yet (your agent asks later)', value: 'not decided' as T },
-      { label: 'Cancel', value: null as T },
-    ],
+    [...sdkOptions(context) as Option<T>[], { label: 'Cancel', value: null as T }],
     undefined,
     undefined,
     () => io.askChoice('sdk', opts),
@@ -774,68 +812,110 @@ async function revisePlainAnswers(params: {
     return impact;
   };
 
+  // Answers that need no further prompt. The native table applies them in place.
+  const apply = (key: 'products' | 'integrationType' | 'sdk' | 'notificationPath', value: string) => {
+    if (key === 'notificationPath') {
+      state.selectedDelivery = { value: value as Delivery, source: 'developer' };
+      state.deliveryEdited = true;
+      return;
+    }
+    if (value !== state[key]) state.choicesEdited = true;
+    Object.assign(state, { [key]: value });
+    if (key === 'sdk') state.sdkSource = 'developer';
+  };
+  // Keeps a detected SDK in step with a corrected language. False when the language has none, so the SDK needs an answer.
+  const followLanguage = () => {
+    if (state.sdkSource !== 'detected') return true;
+    const detected = detectSdkForContext(context);
+    if (!detected) return false;
+    if (detected !== state.sdk) state.choicesEdited = true;
+    state.sdk = detected;
+    return true;
+  };
+  const answerRows = (changed: ReadonlySet<string> = new Set()): RevisionFieldRow[] => {
+    const deliveryValue = state.selectedDelivery?.source === 'developer' ? state.selectedDelivery.value : currentDelivery().value;
+    const answer = (key: keyof Answers, value: AgentChoice | Answers[keyof Answers] | null | undefined, options?: readonly Option<string>[]) => ({
+      key, label: labels[key], valueLabel: value ? names[value] : 'Unset', changed: changed.has(key),
+      ...(options ? { options, currentValue: value ?? undefined } : {}),
+    });
+    return [
+      answer('products', state.products, PRODUCT_OPTIONS),
+      answer('integrationType', state.integrationType, MODEL_OPTIONS),
+      answer('sdk', state.sdk, sdkOptions(context)),
+      answer('notificationPath', deliveryValue, DELIVERY_OPTIONS),
+      {
+        key: 'context' as const, label: 'Language or framework', valueLabel: `${context.language.value} · ${context.framework.value}`,
+        changed: changed.has('language') || changed.has('framework'),
+      },
+      ...(agentControl ? [answer('client', state.client), answer('mode', state.mode)] : []),
+    ].map((row, i) => ({ ...row, index: i + 1 }));
+  };
+  const entry = { state: { ...state }, language: context.language, framework: context.framework };
+  const current = () => JSON.stringify([state, context.language, context.framework]);
+  const unedited = current();
+  const revert = () => {
+    for (const key of Object.keys(state)) delete state[key as keyof PlainDraftState];
+    Object.assign(state, entry.state);
+    context.language = entry.language;
+    context.framework = entry.framework;
+  };
+  const revisionView = (): RevisionViewModel => {
+    const { impact } = computeImpact();
+    return {
+      title: 'Change an answer', environment: journeyEnvironment(opts), impact, planLog, dirty: current() !== unedited,
+      rows: answerRows(new Set(impact.changed.map(({ field }) => field))),
+      contextEditor: { language: context.language.value, framework: context.framework.value, languages: LANGUAGES },
+      privacyLines: privacyLines(facts),
+    };
+  };
+  const tui = await journeyTui(opts);
+  const pickAnswer = async (): Promise<RevisionFieldKey | 'done' | null> => {
+    if (!tui) {
+      const options: Option<RevisionFieldKey | 'done'>[] = [
+        ...answerRows().map(({ key, label, valueLabel }) => ({ label: `${label} (${valueLabel})`, value: key })),
+        { label: 'Done editing', value: 'done' },
+      ];
+      const pick = await io.choose('Change an answer', options, options.length - 1, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
+      io.say();
+      return pick;
+    }
+    // The table reads its model many times a frame, so the impact is computed once per edit.
+    let view = revisionView();
+    const edit = (change: () => void) => { change(); view = revisionView(); };
+    const outcome = await tui.runAnswerRevisionTui({
+      ...tui.streams,
+      getModel: () => view,
+      onApplyChoice: (key, value) => edit(() => apply(key as Parameters<typeof apply>[0], value)),
+      onApplyContext: (language, framework) => edit(() => {
+        if (language !== context.language.value) context.language = { value: language, source: 'developer' };
+        if (framework !== context.framework.value) context.framework = { value: framework, source: 'developer' };
+        if (!followLanguage()) apply('sdk', 'not decided');
+      }),
+      onRevert: () => edit(revert),
+    });
+    return outcome.kind === 'delegate' ? outcome.key : 'done';
+  };
+
   for (; ;) {
-    const delivery = currentDelivery();
-    const deliveryValue = state.selectedDelivery?.source === 'developer' ? state.selectedDelivery.value : delivery.value;
-    const options: Array<Option<'products' | 'integrationType' | 'sdk' | 'notificationPath' | 'context' | 'client' | 'mode' | 'done'>> = [
-      { label: `Products (${state.products ? names[state.products] : 'Unset'})`, value: 'products' },
-      { label: `Business model (${state.integrationType ? names[state.integrationType] : 'Unset'})`, value: 'integrationType' },
-      { label: `SDK (${state.sdk ? names[state.sdk] : 'Unset'})`, value: 'sdk' },
-      { label: `Payment updates (${deliveryValue ? names[deliveryValue] : 'Unset'})`, value: 'notificationPath' },
-      { label: `Language or framework (${context.language.value} · ${context.framework.value})`, value: 'context' },
-      ...(agentControl ? [
-        { label: `Coding agent (${state.client ? names[state.client] : 'Unset'})`, value: 'client' as const },
-        { label: `Handoff (${state.mode ? names[state.mode] : 'Unset'})`, value: 'mode' as const },
-      ] : []),
-      { label: 'Done editing', value: 'done' },
-    ];
-    const pick = await io.choose('Change an answer', options, options.length - 1, undefined, undefined, undefined, [privacyShortcut(io, facts)]);
-    io.say();
+    const pick = await pickAnswer();
     if (!pick || pick === 'done') break;
     if (pick === 'products') {
       const next = await askProductsChoice<Choices['products'] | null>(io, opts, [privacyShortcut(io, facts)]);
-      if (next) {
-        if (next !== state.products) state.choicesEdited = true;
-        state.products = next;
-      }
+      if (next) apply(pick, next);
     } else if (pick === 'integrationType') {
       const next = await askIntegrationTypeChoice<Choices['integrationType'] | null>(io, opts, [privacyShortcut(io, facts)]);
-      if (next) {
-        if (next !== state.integrationType) state.choicesEdited = true;
-        state.integrationType = next;
-      }
+      if (next) apply(pick, next);
     } else if (pick === 'sdk') {
       const next = await askSdkChoice<Choices['sdk'] | null>(io, context, opts, [privacyShortcut(io, facts)]);
-      if (next) {
-        if (next !== state.sdk) state.choicesEdited = true;
-        state.sdk = next;
-        state.sdkSource = 'developer';
-      }
+      if (next) apply(pick, next);
     } else if (pick === 'notificationPath') {
       const next = await chooseDeliveryOption(io, currentDelivery(), opts, 'Back', facts);
-      if (next) {
-        state.selectedDelivery = { value: next, source: 'developer' };
-        state.deliveryEdited = true;
-      }
+      if (next) apply(pick, next);
     } else if (pick === 'context') {
       await correctContext(io, context, facts);
-      if (state.sdkSource === 'detected') {
-        const detected = detectSdkForContext(context);
-        if (detected) {
-          if (detected !== state.sdk) state.choicesEdited = true;
-          state.sdk = detected;
-        } else {
-          const pickedSdk = await askSdkChoice<Choices['sdk'] | null>(io, context, opts, [privacyShortcut(io, facts)]);
-          if (pickedSdk) {
-            state.sdk = pickedSdk;
-            state.sdkSource = 'developer';
-            state.choicesEdited = true;
-          } else {
-            state.sdk = 'not decided';
-            state.sdkSource = 'developer';
-            state.choicesEdited = true;
-          }
-        }
+      if (!followLanguage()) {
+        apply('sdk', await askSdkChoice<Choices['sdk'] | null>(io, context, opts, [privacyShortcut(io, facts)]) ?? 'not decided');
+        state.choicesEdited = true;
       }
     } else if (pick === 'client' && agentControl) {
       const next = await chooseClient(opts, agentControl.bundle, false, [privacyShortcut(io, facts)]);
@@ -1088,7 +1168,10 @@ async function chooseClient<T = never>(
     const { title, items } = agentPicker(detection);
     const options = items.map(({ label, tag, value, hint }) => ({ label: tag ? `${label} (${tag})` : label, value, hint }));
     const first = detection.agents.find(a => a.status === 'ready' && a.loggedIn === true);
-    const choice = await io.choose<AgentChoice | 'catalog' | T | null>(
+    const tui = await journeyTui(opts);
+    const choice = tui ? await pickNative<AgentChoice | 'catalog' | T>(tui, {
+      title, environment: journeyEnvironment(opts), options: items, defaultIndex: 0,
+    }, shortcuts) : await io.choose<AgentChoice | 'catalog' | T | null>(
       title,
       [...options, { label: 'Cancel', value: null }],
       0,
@@ -1106,6 +1189,20 @@ async function chooseClient<T = never>(
     if (opts.workspace) await opts.workspace.browseSetup(detection, opts.env);
     else await browseSetup(io, detection, opts.env);
   }
+}
+
+// The native agent and mode pickers. Cancel is a row of its own here too, not only Esc.
+function pickNative<T>(
+  tui: NonNullable<Awaited<ReturnType<typeof journeyTui>>>,
+  model: JourneyPickerViewModel<T>,
+  shortcuts?: readonly InteractiveShortcut<T>[],
+): Promise<T | null> {
+  return answerNative<T>(() => tui.runPickerTui<T | null>({
+    ...model,
+    options: [...model.options, { label: 'Cancel', value: null }],
+    shortcuts: leavesScreen(shortcuts),
+    privacyLines: shownInPlace(shortcuts, 'p'),
+  }, tui.streams), shortcuts);
 }
 
 type HandoffStop =
@@ -1241,21 +1338,28 @@ async function auditFixBlocked(io: Prompter, receipt: Receipt, opts: JourneyOpti
 // can't take Auto's multiline prompt, so Manual comes first for it. It also comes first inside a coding agent, where
 // Auto would nest a second session in that agent's terminal.
 async function chooseMode<T = never>(
-  { io, env, repo }: JourneyOptions,
+  opts: JourneyOptions,
   client: ClientName,
   inspect: ClientInspector,
   fix = false,
   shortcuts?: readonly InteractiveShortcut<T>[],
 ): Promise<Mode | T | null> {
+  const { io, env, repo } = opts;
   const state = await inspect(client);
   const bin = resolveExecutable(BINARY[client], env, { cwd: repo });
   const ready = state.version !== null && (client === 'cursor' ? state.loggedIn === true : state.loggedIn !== false) && (!bin || acceptsMultilineArgs(bin));
   const launcher = launchingAgent(env);
-  const picked = await io.choose<Mode | T | null>('How do you want to run the setup?', [
-    { label: names.auto, value: 'auto' as const, hint: `Start ${state.label} in this terminal` },
-    { label: names.manual, value: 'manual' as const, hint: launcher ? nestedAgentHint(launcher) : 'Copy the handoff into your own conversation' },
-    { label: 'Cancel', value: null },
-  ], ready && !launcher ? 0 : 1, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
+  const tui = await journeyTui(opts);
+  const title = 'How do you want to run the setup?';
+  const options: Option<Mode>[] = [
+    { label: names.auto, value: 'auto', hint: `Start ${state.label} in this terminal` },
+    // The native picker explains a nested agent above its rows.
+    { label: names.manual, value: 'manual', hint: launcher && !tui ? nestedAgentHint(launcher) : 'Copy the handoff into your own conversation' },
+  ];
+  const defaultIndex = ready && !launcher ? 0 : 1;
+  const picked = tui
+    ? await pickNative<Mode | T>(tui, { title, environment: journeyEnvironment(opts), options, defaultIndex, nestedAgent: launcher }, shortcuts)
+    : await io.choose<Mode | T | null>(title, [...options, { label: 'Cancel', value: null }], defaultIndex, fix && ready ? 'auto' : undefined, undefined, undefined, shortcuts);
   if (!picked && fix && io.pipedEof && !ready) {
     io.say(auditAgentIssue(state) ?? `Use a ${state.label} executable that accepts multiline prompts.`);
   }
@@ -1283,13 +1387,13 @@ export function findBundle(req: BundleRequest): BundleCheck {
   return req.override ? loadLocalBundle(req.override) : loadCachedRelease(req.env);
 }
 
-type BundleReporter = Pick<Prompter, 'say' | 'bold'>;
+type Reporter = Pick<Prompter, 'say' | 'bold'>;
 
 // The developer's --bundle, else the newest plugin release in range: the cached copy when it is that release,
 // otherwise downloaded and verified without asking, reporting what changed since the cached release. An edited cached
 // copy is kept beside the clean release. When the release list cannot be read, the release already on this machine is
 // used. Resolves null when `req.signal` aborts.
-export async function prepareBundle(io: BundleReporter, req: BundleRequest): Promise<PreparedBundleCheck | null> {
+export async function prepareBundle(io: Reporter, req: BundleRequest): Promise<PreparedBundleCheck | null> {
   if (req.signal?.aborted) return null;
   if (req.override) return { ...loadLocalBundle(req.override), releaseListed: false };
   const cached = loadCachedRelease(req.env);
@@ -1349,7 +1453,7 @@ export async function prepareBundle(io: BundleReporter, req: BundleRequest): Pro
 const MAX_COMMITS = 15;
 
 // What changed from release `from` to `release`: each newer release's notes, then the commits that change the plugin.
-async function printChanges(io: BundleReporter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release, signal?: AbortSignal): Promise<void> {
+async function printChanges(io: Reporter, env: NodeJS.ProcessEnv, listed: unknown, from: string, release: Release, signal?: AbortSignal): Promise<void> {
   io.say(sanitize(`  What changed since ${from}:`));
   for (const r of releasesSince(listed, from.slice(1), release)) {
     const notes = releaseNotes(r);
@@ -1374,17 +1478,17 @@ async function printChanges(io: BundleReporter, env: NodeJS.ProcessEnv, listed: 
   }
 }
 
-function printChanged(io: BundleReporter, copy: EditedCopy): void {
+function printChanged(io: Reporter, copy: EditedCopy): void {
   if (copy.changed === null) { io.say('    An earlier Wizard downloaded that copy without recording each file, so I can\'t list the files that differ.'); return; }
   for (const file of copy.changed) io.say(sanitize(`    ${file}`));
 }
 
-function printEdited(io: BundleReporter, edited: EditedCopy, keep: string): void {
+function printEdited(io: Reporter, edited: EditedCopy, keep: string): void {
   io.say(sanitize(`  Your copy at ${edited.path} no longer matches ${edited.version ? `release v${edited.version}` : 'the release the Wizard verified'}. I'll move it into ${keep} rather than delete it, then install the clean release:`));
   printChanged(io, edited);
 }
 
-function printKeptEdits(io: BundleReporter, kept: KeptEdits, dir: string): void {
+function printKeptEdits(io: Reporter, kept: KeptEdits, dir: string): void {
   io.say(sanitize(`Your edited copy of the Straddle skills is kept at ${kept.backup}; ${dir} now holds the clean release. Files that differed from ${kept.version ? `release v${kept.version}` : 'the verified release'}:`));
   printChanged(io, kept);
   io.say('  Carry over any edit you still need. The Wizard never loads the kept copy.');
@@ -1512,7 +1616,7 @@ function printReadinessSummary(
   sandbox?: SandboxSession,
   environment: 'sandbox' | 'production' = 'sandbox',
   workspace = false,
-): void {
+): [string, string][] {
   const config = straddleConfiguration(env, environment === 'production' ? receipt.repo : undefined, environment);
   const modeText = receipt.mode === 'manual' ? `${names.manual} (${client.label})` : `${names.auto} (${client.label})`;
   const envText = environment === 'production' ? 'Production (read-only)' : 'Sandbox';
@@ -1530,15 +1634,15 @@ function printReadinessSummary(
   if (environment === 'production' && receipt.mode !== 'manual' && (env.STRADDLE_API_KEY?.trim() || env.STRADDLE_BASE_URL?.trim())) {
     io.say('Production sessions use the saved Production CLI login, not the shell key or base URL.');
   }
+  const summary: [string, string][] = [['Agent', modeText], ['Environment', `${envText} · ${keyText}`]];
   if (workspace) {
-    io.say(`Agent: ${modeText}`);
-    io.say(`Environment: ${envText} · ${keyText}`);
-    return;
+    for (const [label, value] of summary) io.say(`${label}: ${value}`);
+    return summary;
   }
   io.say(io.bold(`Ready with ${client.label}`));
-  row(io, 'Agent', modeText);
-  row(io, 'Environment', `${envText} · ${keyText}`);
+  for (const [label, value] of summary) row(io, label, value);
   io.say();
+  return summary;
 }
 
 function selectPlanOnly(opts: JourneyOptions, receipt: Receipt | null, session: ReadinessSession): void {
@@ -1555,12 +1659,78 @@ function selectPlanOnly(opts: JourneyOptions, receipt: Receipt | null, session: 
   }).snapshot;
 }
 
-async function planAfterConflict(opts: JourneyOptions, planAvailable: boolean): Promise<boolean> {
-  if (!planAvailable || !opts.io.isInteractive || opts.yes || opts.noInput || isCiEnv(opts.env)) return false;
-  return Boolean(await opts.io.choose('Continue without Sandbox access?', [
-    { label: 'Plan without credentials', value: true },
-    { label: 'Stop and fix the connection', value: false },
-  ], 1));
+// The checks a setup plan will run, for the native readiness screens. Until they run (`completed`), it also shows what is
+// already known and which approvals stay separate.
+export function setupReadinessView<T extends string = never>(
+  plan: UpfrontSetupPlan,
+  view: Omit<BuildReadinessViewOptions<T>, 'environment' | 'planActions' | 'detailRows' | 'separateApprovalsNote'>,
+): ReadinessViewModel<T> {
+  const { environment, actions: planActions, separateApprovalsNote } = plan;
+  if (view.completed) return buildReadinessViewModel({ ...view, environment, planActions });
+  const detailRows: [string, string][] = [];
+  const notices = [...view.notices ?? []];
+  for (const line of plan.offlineSummary) {
+    const colon = line.indexOf(': ');
+    if (colon > 0) detailRows.push([line.slice(0, colon), line.slice(colon + 2)]);
+    else notices.push(line);
+  }
+  return buildReadinessViewModel({ ...view, environment, planActions, detailRows, notices, separateApprovalsNote });
+}
+
+// Asks a readiness question on the native screen, on a Workspace page that shows the same view, or as a plain prompt.
+async function askReadiness<T extends string>(opts: JourneyOptions, question: string, view: ReadinessViewModel<T>, signal?: AbortSignal): Promise<T | null> {
+  const tui = await journeyTui(opts);
+  if (tui) return tui.runReadinessPromptTui(view, { ...tui.streams, signal });
+  opts.workspace?.attach({ readinessView: view });
+  return opts.io.choose<T>(question, view.actions, view.defaultIndex, undefined, undefined, signal);
+}
+
+// Runs the approved checks. A full terminal shows them live and can cancel them; plain output names each one as it starts.
+async function runApprovedChecks(
+  opts: JourneyOptions,
+  plan: UpfrontSetupPlan,
+  checks: Pick<RunUpfrontSetupChecksOptions, 'repo' | 'expectedModel' | 'signal'>,
+): Promise<UpfrontSetupCheckResult & { readonly current?: string }> {
+  const { io, env, workspace } = opts;
+  let current: string | undefined;
+  const run = (reporter: Reporter, onProgress: NonNullable<RunUpfrontSetupChecksOptions['onProgress']>, signal = checks.signal) =>
+    runUpfrontSetupChecks(plan, {
+      ...checks, env, signal, onProgress,
+      downloadSkills: () => prepareBundle(reporter, { override: opts.bundlePath, env, signal }),
+    });
+  const tui = await journeyTui(opts);
+  if (!tui && !workspace) return run(io, ({ title }) => io.say(`  ${title}`));
+
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const view = (progress: { current?: string; completed: readonly string[] }) => setupReadinessView(plan, { title: 'Checking your setup', ...progress });
+  const live = tui?.startLiveReadinessTui(view({ completed: [] }), { ...tui.streams, onCancel: cancel });
+  // Printing under a full-screen view would tear it, so what the download reports waits for the screen to close.
+  const reported: string[] = [];
+  try {
+    const result = await run({ say: (line = '') => { reported.push(line); }, bold: (value) => io.bold(value) }, ({ title, completed }) => {
+      current = title;
+      const progress = { current: title, completed };
+      live?.update(view(progress));
+      workspace?.showCheck(view(progress), progress, cancel);
+    }, checks.signal ? AbortSignal.any([checks.signal, controller.signal]) : controller.signal);
+    return { ...result, current };
+  } finally {
+    await live?.stop();
+    for (const line of reported) io.say(line);
+  }
+}
+
+async function planAfterConflict(opts: JourneyOptions, plan: UpfrontSetupPlan, reason: string): Promise<boolean> {
+  if (!plan.planOnlyAvailable || !opts.io.isInteractive || opts.yes || opts.noInput || isCiEnv(opts.env)) return false;
+  const title = 'Continue without Sandbox access?';
+  return await askReadiness(opts, title, setupReadinessView(plan, {
+    title, failureReason: reason, defaultIndex: 1,
+    actions: [
+      { label: 'Plan without credentials', value: 'plan' },
+      { label: 'Stop and fix the connection', value: 'stop' },
+    ],
+  })) === 'plan';
 }
 
 async function upfrontClient(opts: JourneyOptions, receipt: Receipt | null): Promise<ClientName | null> {
@@ -1622,7 +1792,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
   if (plan.conflicts.length > 0) {
     const reason = plan.conflicts.map((c) => c.detail).join('; ');
     opts.io.say(`Configuration error (Sandbox conflict, zero network requests sent): ${reason}`);
-    if (await planAfterConflict(opts, plan.planOnlyAvailable)) {
+    if (await planAfterConflict(opts, plan, reason)) {
       selectPlanOnly(opts, receipt, plan.session);
       return journeyBundle(opts, receipt, signal, targetSkills);
     }
@@ -1641,34 +1811,30 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     for (const line of plan.offlineSummary) opts.io.say(`  ${sanitize(line)}`);
     opts.io.say('  Will run:');
     for (const line of plan.actionSummary) opts.io.say(`    • ${sanitize(line)}`);
-    opts.io.say('  Cancel sends zero network requests. Downloading skills only skips Sandbox checks.');
+    const cancelNote = 'Cancel sends zero network requests. Downloading skills only skips Sandbox checks.';
+    opts.io.say(`  ${cancelNote}`);
     opts.io.say(`  ${plan.separateApprovalsNote}`);
-    const go = await opts.io.choose<SetupChoice | false>(
-      'Run setup checks?',
-      [
+    const title = 'Run setup checks?';
+    const go = await askReadiness<SetupChoice | 'cancel'>(opts, title, setupReadinessView(plan, {
+      title,
+      notices: [cancelNote],
+      actions: [
         { label: 'Download skills and run Sandbox checks', value: 'all' },
         { label: 'Download skills only', value: 'download' },
         ...(plan.planOnlyAvailable ? [{ label: 'Download skills and plan without credentials', value: 'plan' as const }] : []),
-        { label: 'Cancel', value: false },
+        { label: 'Cancel', value: 'cancel' },
       ],
-      0,
-      undefined,
-      undefined,
-      signal,
-    );
+    }), signal);
     if (signal?.aborted) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
     opts.io.say();
-    if (!go) return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
+    if (!go || go === 'cancel') return receipt ? finish(receipt, 'aborted', 'you cancelled the Straddle skills download') : 130;
     choice = go;
   }
   const approved = choice === 'all' ? plan : { ...plan, actions: plan.actions.filter((action) => action.id === 'download-skills') };
-  const result = await runUpfrontSetupChecks(approved, {
+  const result = await runApprovedChecks(opts, approved, {
     repo: opts.repo,
-    env: opts.env,
     expectedModel: receipt?.context.choices?.integrationType,
     signal,
-    onProgress: ({ title }) => opts.io.say(`  ${title}`),
-    downloadSkills: () => prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env, signal }),
   });
   if (choice === 'download') opts.upfrontChoiceMade = true;
   if (choice === 'plan') {
@@ -1691,7 +1857,7 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
   if (result.conflict) {
     const reason = result.failureReason ?? result.conflict.detail;
     opts.io.say(`Sandbox verification stopped: ${reason}`);
-    if (result.bundle && await planAfterConflict(opts, plan.planOnlyAvailable)) {
+    if (result.bundle && await planAfterConflict(opts, plan, reason)) {
       selectPlanOnly(opts, receipt, plan.session);
       return result.bundle;
     }
@@ -1811,6 +1977,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
   };
   const environment = journeyEnvironment(opts);
   let readinessDetails: string[] | undefined;
+  let readinessSummary: [string, string][] | undefined;
   const result = await checkClient(opts, inspect, name, bundle, {
     manual, switchOption, stopOption,
     accept: (client) => {
@@ -1818,9 +1985,9 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
       readinessDetails = [`Checking ${client.label}`, ...rows.map(([label, value]) => `${label}: ${value}`)];
       if (opts.workspace) {
         opts.workspace.setReadinessDetails(readinessDetails);
-        printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, true);
+        readinessSummary = printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, true);
       } else if (io.isInteractive) {
-        printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, false);
+        readinessSummary = printReadinessSummary(io, receipt, client, opts.env, opts.sandbox, environment, false);
       } else {
         io.say(io.bold(`Checking ${client.label}`));
         for (const [label, value] of rows) row(io, label, value);
@@ -1831,7 +1998,7 @@ async function ensureReady(io: Prompter, receipt: Receipt, opts: JourneyOptions,
     },
   });
   switch (result.kind) {
-    case 'ready': return { bundle, readinessDetails, ...(resolvedMcp ? { resolvedMcp } : {}) };
+    case 'ready': return { bundle, readinessDetails, readinessSummary, ...(resolvedMcp ? { resolvedMcp } : {}) };
     case 'switch': return fallback();
     case 'stopped': return finish(receipt, 'blocked', result.reason);
     case 'cancelled': return finish(receipt, 'aborted', 'you cancelled at the readiness check');
@@ -1864,7 +2031,7 @@ function stepCounts(bundle: Bundle | null, skills: readonly SkillName[]): Steps 
 interface Progress { items: StepProgress[]; skipped: number; eventProblem?: string }
 
 // Claude Code and Codex in Auto show the Wizard the agent's handoffs; Cursor and Manual don't.
-const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
+export const observedRun = (receipt: Receipt) => receipt.client !== null && receipt.mode !== 'manual' && EVENT_SURFACE[receipt.client] === 'observed';
 
 function currentProgress(receipt: Receipt, steps: Steps): Progress {
   const { events, skipped, problem: eventProblem } = readObservedEvents(eventsPath(receipt.repo));
@@ -1920,13 +2087,10 @@ function printSteps(io: Prompter, now: Progress, observed: boolean, program?: Pr
   if (note) io.say(`  ${note}`);
 }
 
-const LEGEND = "✓ means the file and your agent's handoff agree. I read each file myself; a handoff is what your agent reported.";
-const FILE_LEGEND = "✓ means the file says the step is done. I read each file myself; I can't see your agent's handoffs here.";
-
 // ---------- Session ----------
 
 // Integrate and Test apply the same approval rule to the plan (skills straddle-integrate and straddle-test, step 01-begin).
-function showPlan(io: Prompter, receipt: Receipt, skill: SkillName): void {
+function showPlan(io: Reporter, receipt: Receipt, skill: SkillName): void {
   const route = skillRoute(skill);
   const requires = skillRequiresFor(skill, receipt.program);
   const planFile = requires.find((f) => existsSync(join(receipt.repo, f))) ?? requires[0];
@@ -2361,7 +2525,7 @@ function auditRemediationPrompt(selectedNumbers: readonly number[], receipt: Rec
   ].join('\n');
 }
 
-function printConfigurationError(io: Prompter, errors: string[], env: NodeJS.ProcessEnv, canRun: readonly SkillName[], stopsAt: SkillName): void {
+function printConfigurationError(io: Reporter, errors: string[], env: NodeJS.ProcessEnv, canRun: readonly SkillName[], stopsAt: SkillName): void {
   io.say(`Configuration error: ${errors.join('; ')}.`);
   const titles = canRun.map((s) => skillRoute(s).title).join(' and ');
   if (titles) io.say(`  ${titles} ${canRun.length === 1 ? 'sends' : 'send'} no Straddle request, so I'll start the session there and list only ${titles}.`);
@@ -2420,7 +2584,12 @@ function runInteractive(command: Command, cwd: string, env: NodeJS.ProcessEnv, o
   return promise;
 }
 
-interface Ready { bundle: Bundle; readinessDetails?: readonly string[]; resolvedMcp?: ResolvedManagedMcp }
+interface Ready {
+  bundle: Bundle;
+  readinessDetails?: readonly string[];
+  readinessSummary?: readonly (readonly [string, string])[];
+  resolvedMcp?: ResolvedManagedMcp;
+}
 
 export interface PreparedClientMcp {
   mcp?: ManagedMcpServer;
@@ -3387,22 +3556,27 @@ async function offerInteractiveStopRecovery(
   io.say();
   for (const line of formatStopRecoveryLines(recovery, 'plain').slice(1)) io.say(`  ${line}`);
   io.say();
-  const options: Array<Option<'reconnect' | 'retry' | 'report' | 'stop'>> = [
-    ...(recovery.canRetryStep && recovery.canReconnectSandbox ? [{ label: `Reconnect Sandbox and retry ${recovery.stepTitle}`, value: 'reconnect' as const }] : []),
-    ...(recovery.canRetryStep ? [{ label: `Retry ${recovery.stepTitle}`, value: 'retry' as const }] : []),
-    { label: 'View full report', value: 'report' },
-    { label: `Stop here (resume later with \`${continueCommand}\`)`, value: 'stop' },
-  ];
+  const view = buildStopRecoveryView(recovery, {
+    items,
+    changedFiles: receipt.sessions.at(-1)?.changedFiles,
+    continueCommand: `\`${continueCommand}\``,
+  });
+  const options = view.actions.map(({ id, label }) => ({ label, value: id }));
+  const report = (to: Prompter) => printReport(to, receipt, progressSnapshot, context.bundle ?? null, opts.env, {
+    leadRecovery: false,
+    environment,
+    sandbox: opts.sandbox,
+  });
+  const tui = await journeyTui(opts);
+  // The report can ask to finish without Go Live, which a read-only dialog can't. It prints in the scrollback then.
+  const reportLines = tui && !goLiveSkippable(items) ? await reportText(io, report) : undefined;
+  opts.workspace?.attach({ stopRecoveryView: view });
   for (; ;) {
     active.settled = EXIT_CODE[receipt.state];
-    const pick = await io.choose('Next', options, 0);
+    const pick = tui ? await tui.runStopRecoveryTui(view, { ...tui.streams, reportLines }) : await io.choose('Next', options, 0);
     io.say();
     if (pick === 'report') {
-      await printReport(io, receipt, progressSnapshot, context.bundle ?? null, opts.env, {
-        leadRecovery: false,
-        environment,
-        sandbox: opts.sandbox,
-      });
+      await report(io);
       if (receipt.state !== 'blocked' && receipt.state !== 'aborted') return EXIT_CODE[receipt.state];
       io.say();
       continue;
@@ -3412,6 +3586,14 @@ async function offerInteractiveStopRecovery(
     }
     return EXIT_CODE[receipt.state];
   }
+}
+
+// A report as plain lines, sized for the native report dialog.
+async function reportText(io: Prompter, report: (to: Prompter) => Promise<number>): Promise<string[]> {
+  let text = '';
+  const page = new Writable({ write(chunk, _encoding, done) { text += chunk; done(); } });
+  await report(new Prompter(io.input, Object.assign(page, { isTTY: true, columns: Math.min((io.output.columns ?? 80) - 7, 87) }), true));
+  return text.trimEnd().split('\n');
 }
 
 async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, now: Progress, ready: Ready, opts: JourneyOptions): Promise<number> {
@@ -3504,12 +3686,15 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
     const code = finish(receipt, 'blocked', `${first.title} blocked: ${blockedPlan.file} (${detail})`);
     return await offerInteractiveStopRecovery(io, receipt, opts, { now: currentProgress(receipt, steps), bundle: ready.bundle, step: begin }) ?? code;
   }
+  // What the developer reads before Start: printed here, and repeated on the native launch screen.
+  const briefing: string[] = [];
+  const brief: Reporter = { say: (line = '') => { briefing.push(line); io.say(line); }, bold: (value) => io.bold(value) };
   if (begin === 'straddle-integrate' || begin === 'straddle-test') {
-    showPlan(io, receipt, begin);
+    showPlan(brief, receipt, begin);
   }
   await maybeWriteSandboxEnv(io, receipt, run, opts);
   if (sends >= 0) {
-    printConfigurationError(io, config.errors, opts.env, planned.slice(0, sends), planned[sends]!);
+    printConfigurationError(brief, config.errors, opts.env, planned.slice(0, sends), planned[sends]!);
     if (sends === 0) {
       const code = finish(receipt, 'blocked', `configuration error: ${config.errors.join('; ')}`);
       return await offerInteractiveStopRecovery(io, receipt, opts, { now: currentProgress(receipt, steps), bundle: ready.bundle, step: begin }) ?? code;
@@ -3556,7 +3741,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       waitingForUser: 'unknown',
       waitingDetail: 'Check Codex for prompts or approvals',
     });
-    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', ...summary, '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', LEGEND].join('\n');
+    return [`Straddle Wizard: ${stepTitles(skills)} in Codex`, '', ...summary, '', ...stepRows(now.items, true, receipt.program), ...(note ? [note] : []), '', HANDOFF_LEGEND].join('\n');
   };
   const manual = receipt.mode === 'manual';
   const page = client === 'codex' && !manual ? await checklistPage(render) : null;
@@ -3570,8 +3755,8 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
   let addBaseline: { ready: boolean; skipReason: string | null } = { ready: false, skipReason: null };
   let mcpConfig: PreparedClientMcp | undefined;
   try {
-    io.say(io.bold(`Your session in ${label}: ${stepTitles(run)}`));
-    if (done.length) io.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
+    brief.say(brief.bold(`Your session in ${label}: ${stepTitles(run)}`));
+    if (done.length) brief.say(`  ${titleList(done)} ${done.length === 1 ? 'is' : 'are'} done; I read that from ${done.length === 1 ? 'its file' : 'their files'}. I'll start at ${first.title}.`);
     if (manual || !client) {
       saveReceipt(receipt, {
         prepare() {
@@ -3588,18 +3773,28 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         : client === 'codex'
           ? "I couldn't start the local checklist page; when Codex stops I read its session log and the files the skills wrote"
           : `I can't watch ${label}'s progress; when it stops I read the files the skills wrote`;
-    io.say(`  ${label} opens here and runs ${run.length === 1 ? 'the step' : 'these steps'} in one session. ${watch}.`);
+    brief.say(`  ${label} opens here and runs ${run.length === 1 ? 'the step' : 'these steps'} in one session. ${watch}.`);
     const sendsRequests = leg.some(skill => skillRoute(skill).sendsStraddleRequests);
-    io.say(`  Review straddle-plan-visual.html and approve the plan and ${sendsRequests ? 'each Sandbox write' : 'any changes'} in the agent. Starting isn’t approval of anything.`);
-    io.say('  Returning to Wizard is optional. Companion won’t start automatically.');
-    if (previous && sendsRequests) io.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
-    io.say(`  To stop, exit ${label} (${EXIT_HINT[client]}). Run \`${prefix} resume\` later to continue at the next unfinished step.`);
-    const statusLines = formatProgramRunStatus({
+    brief.say(`  Review straddle-plan-visual.html and approve the plan and ${sendsRequests ? 'each Sandbox write' : 'any changes'} in the agent. Starting isn’t approval of anything.`);
+    brief.say('  Returning to Wizard is optional. Companion won’t start automatically.');
+    if (previous && sendsRequests) brief.say("  I'm reopening your earlier session, so I tell your agent that approvals from before don't count: every Sandbox write gets a fresh preview and question.");
+    brief.say(`  To stop, exit ${label} (${EXIT_HINT[client]}). Run \`${prefix} resume\` later to continue at the next unfinished step.`);
+    const status = {
       items: atStart,
       start: begin,
       currentAction: `Ready to start ${first.title} in ${label}`,
       waitingForUser: true,
       waitingDetail: `choose Start to hand control to ${label}`,
+    };
+    const statusLines = formatProgramRunStatus(status);
+    const launchOptions: Option<LaunchChoice>[] = [
+      { label: 'Start', value: 'start' },
+      { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' },
+    ];
+    const launchView = buildLiveStatusViewModel<LaunchChoice>({
+      ...status, title: `Start ${label} here?`, environment: journeyEnvironment(opts), agentLabel: label,
+      observed: observedRun(receipt), program: receipt.program, actions: launchOptions,
+      notes: briefing, eventNote: eventNote(currentProgress(receipt, steps)), readinessSummary: ready.readinessSummary,
     });
     let launchAction: LaunchChoice | 'revised' = 'stop';
     if (opts.workspace) {
@@ -3607,6 +3802,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         details: ready.readinessDetails,
         canEdit: (!opts.workspace.section || opts.workspace.section === 'Resume') && !opts.yes && receipt.program === 'integration',
         statusLines,
+        view: launchView,
       });
     } else {
       let lastEdit = { deliveryEdited: false, choicesEdited: false };
@@ -3626,12 +3822,14 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
         privacyShortcut(io),
       ];
       printRunStatus(io, statusLines);
-      const picked = await io.choose<LaunchChoice | 'revised'>(
+      const tui = await journeyTui(opts);
+      const picked = tui ? await answerNative<LaunchChoice | 'revised'>(() => tui.runLiveStatusTui({
+        ...launchView, shortcuts: leavesScreen(launchShortcuts) ?? [],
+      }, {
+        ...tui.streams, detailsLines: shownInPlace(launchShortcuts, 'd'), privacyLines: shownInPlace(launchShortcuts, 'p'),
+      }), launchShortcuts) : await io.choose<LaunchChoice | 'revised'>(
         'Next',
-        [
-          { label: 'Start', value: 'start' },
-          { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' },
-        ],
+        launchOptions,
         0,
         opts.fix && receipt.program === 'audit' ? 'start' : undefined,
         undefined,
@@ -4227,7 +4425,7 @@ async function printReport(
   io.say(io.bold('Steps'));
   const observed = observedRun(receipt);
   printSteps(io, now, observed, receipt.program);
-  io.say(`  ${observed ? LEGEND : FILE_LEGEND}`);
+  io.say(`  ${observed ? HANDOFF_LEGEND : FILE_LEGEND}`);
   io.say();
   const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
   io.say(io.bold('Changed files (I compared them before and after each session)'));
@@ -4570,7 +4768,7 @@ async function ensureUpfrontReadiness(
         io.say(`Configuration error (Sandbox conflict, zero network requests sent): ${reason}`);
         io.say();
       }
-      if (await planAfterConflict(opts, plan.planOnlyAvailable)) return planOnly();
+      if (await planAfterConflict(opts, plan, reason)) return planOnly();
       return finish(receipt, 'blocked', reason);
     }
     if (plan.actions.length === 0 || opts.upfrontChoiceMade || mcpDetail || (!opts.yes && (!io.isInteractive || opts.noInput || isCiEnv(opts.env)))) {
@@ -4582,18 +4780,20 @@ async function ensureUpfrontReadiness(
       for (const line of plan.offlineSummary) io.say(`  ${sanitize(line)}`);
       io.say('  Will run:');
       for (const line of plan.actionSummary) io.say(`    • ${sanitize(line)}`);
-      io.say('  Declining sends zero network requests.');
+      const declineNote = 'Declining sends zero network requests.';
+      io.say(`  ${declineNote}`);
       io.say(`  ${plan.separateApprovalsNote}`);
-      const picked = await io.choose<'run' | 'plan' | 'skip' | 'cancel'>(
-        'Check Sandbox access before starting?',
-        [
+      const title = 'Check Sandbox access before starting?';
+      const picked = await askReadiness<'run' | 'plan' | 'skip' | 'cancel'>(opts, title, setupReadinessView(plan, {
+        title,
+        notices: [declineNote],
+        actions: [
           { label: 'Run Sandbox checks', value: 'run' },
           ...(plan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
           { label: 'Continue without checking', value: 'skip' },
           { label: 'Cancel', value: 'cancel' },
         ],
-        0,
-      );
+      }));
       io.say();
       if (!picked || picked === 'cancel') return finish(receipt, 'aborted', 'you cancelled upfront Sandbox setup');
       if (picked === 'plan') return planOnly();
@@ -4603,12 +4803,11 @@ async function ensureUpfrontReadiness(
         return { opts, resolvedMcp };
       }
     }
-    const result = await runUpfrontSetupChecks(plan, {
+    const result = await runApprovedChecks(opts, plan, {
       repo: receipt.repo,
-      env: opts.env,
       expectedModel: receipt.context.choices?.integrationType,
-      onProgress: ({ title }) => io.say(`  ${title}`),
     });
+    if (result.cancelled) return finish(receipt, 'aborted', 'you cancelled upfront Sandbox setup');
     receipt.context.readiness = result.snapshot;
     if (result.invalidateEnvWriteDecision) delete receipt.context.envWriteDecision;
     saveReceipt(receipt);
@@ -4624,23 +4823,25 @@ async function ensureUpfrontReadiness(
       const reason = result.failureReason ?? result.conflict.detail;
       io.say(`Sandbox verification stopped: ${reason}`);
       io.say();
-      if (await planAfterConflict(opts, plan.planOnlyAvailable)) return planOnly();
+      if (await planAfterConflict(opts, plan, reason)) return planOnly();
       return finish(receipt, 'blocked', reason);
     }
     const detail = result.failureReason ?? 'Sandbox readiness check failed.';
     io.say(`Sandbox check did not pass: ${detail}`);
     io.say();
     if (opts.yes || !io.isInteractive) return { opts, resolvedMcp };
-    const recover = await io.choose<'retry' | 'plan' | 'skip' | 'cancel'>(
-      'Next',
-      [
+    const recover = await askReadiness<'retry' | 'plan' | 'skip' | 'cancel'>(opts, 'Next', setupReadinessView(plan, {
+      title: 'Sandbox check did not pass',
+      completed: result.completed,
+      current: result.current,
+      failureReason: detail,
+      actions: [
         { label: 'Retry Sandbox checks', value: 'retry' },
         ...(plan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),
         { label: 'Continue without verified Sandbox access', value: 'skip' },
         { label: 'Cancel', value: 'cancel' },
       ],
-      0,
-    );
+    }));
     io.say();
     if (recover === 'retry') {
       opts = { ...opts, keyReplaced: false, upfrontReadiness: undefined };

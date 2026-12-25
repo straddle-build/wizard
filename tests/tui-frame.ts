@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import type { TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import stripAnsi from 'strip-ansi';
 import type { AppOptions, Frame, Key, TestCell } from 'tui';
 import { hasTuiPackage, TUI_MIN_NODE_MAJOR } from '../src/tui-app.ts';
 import { createStraddleTheme, type StraddleThemeOptions } from '../src/tui-theme.ts';
@@ -25,6 +30,57 @@ export function canRunTuiTests(): boolean {
 
 export function tuiTestOptions(timeout = 3000): { skip: boolean; timeout: number } {
   return { skip: !canRunTuiTests(), timeout };
+}
+
+const terminalTests = new WeakSet<TestContext>();
+
+// A full terminal for runs that open native screens. `play` waits for each cue in what was drawn since the last one, then
+// types. `modes` records raw mode and the alternate screen as they change, with the time.
+export function fullTerminal(t: TestContext) {
+  const modes: { readonly at: number; readonly raw: boolean; readonly altScreen: boolean }[] = [];
+  let altScreen = false;
+  let unread = '';
+  let written = '';
+  const note = () => { modes.push({ at: Date.now(), raw: input.isRaw, altScreen }); };
+  const input = Object.assign(new PassThrough(), {
+    isTTY: true, isRaw: false,
+    setRawMode(raw: boolean) { this.isRaw = raw; note(); },
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 40 });
+  output.on('data', (chunk: Buffer) => {
+    const text = chunk.toString();
+    written += text;
+    unread += stripAnsi(text);
+    for (const [, on] of text.matchAll(/\x1b\[\?1049([hl])/g)) { altScreen = on === 'h'; note(); }
+  });
+  if (!terminalTests.has(t)) {
+    terminalTests.add(t);
+    const env = process.env;
+    process.env = { ...env, TERM: 'xterm-256color', TERM_PROGRAM: '', CI: '', NO_COLOR: '1' };
+    t.after(() => { process.env = env; });
+  }
+  return {
+    input, output, modes,
+    written: () => stripAnsi(written),
+    async play(cues: readonly (readonly [RegExp, string])[]) {
+      for (const [cue, keys] of cues) {
+        const signal = AbortSignal.any([t.signal, AbortSignal.timeout(20_000)]);
+        while (!cue.test(unread)) {
+          try {
+            await once(output, 'data', { signal });
+          } catch (error) {
+            throw new Error(`Waiting for ${cue}, got:\n${unread}`, { cause: error });
+          }
+        }
+        unread = '';
+        // Wizard drops keys that arrive while a screen opens, and takes an Enter only as a read of its own.
+        for (const key of keys.split(/(?=\r)/)) {
+          await sleep(20);
+          input.write(key);
+        }
+      }
+    },
+  };
 }
 
 export interface FrameHarnessOptions {

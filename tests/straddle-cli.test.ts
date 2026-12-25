@@ -11,6 +11,7 @@ import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { sessionEnv } from '../src/straddle-cli.ts';
 import { Prompter } from '../src/ui.ts';
 import { ROOT, SKILLS_PLUGIN_VERSION, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, releaseServer, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { canRunTuiTests, fullTerminal } from './tui-frame.ts';
 
 const CONFIGURED = { STRADDLE_API_KEY: 'sk_test_value_in_test_env', STRADDLE_ENVIRONMENT: 'sandbox' };
 const AUTO_START = ['1', '1', '3', '1', '1'];
@@ -477,6 +478,7 @@ if [ "$1" = "mcp" ] && [ "$2" = "stdio" ]; then
         console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "straddle_get_account_context" }] } }));
       } else if (req.method === "tools/call") {
         require("node:fs").appendFileSync("${probeLog}", "MCP read\\n");
+        if (process.env.STUB_MCP_FAILURE === "hang") return;
         if (process.env.STUB_MCP_FAILURE) {
           if (process.env.STUB_MCP_FAILURE === "rotate") {
             require("node:fs").utimesSync(process.env.HOME + "/.config/straddle/config.toml", 1, 1);
@@ -564,6 +566,39 @@ test('Workspace carries an optional MCP failure through launch without repeating
     assert.match(launch, /cli_auth=passed; api_mcp=unavailable/);
   } finally {
     workspace.release();
+  }
+});
+
+test('native readiness screens run the approved checks live, and Esc cancels them with the terminal restored', { skip: !canRunTuiTests() }, async t => {
+  for (const cancel of [false, true]) {
+    const { root, cwd, claude, baseEnv, reads } = readinessInstall();
+    const { start } = await import(join(root, 'src', 'journey.ts')) as typeof import('../src/journey.ts');
+    const { Prompter } = await import(join(root, 'src', 'ui.ts')) as typeof import('../src/ui.ts');
+    const env = {
+      ...baseEnv, FAKE_CLAUDE_STATE: claude.state, PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+      ...(cancel ? { STUB_MCP_FAILURE: 'hang' } : {}),
+    };
+    const terminal = fullTerminal(t);
+    const run = start('setup', {
+      repo: cwd, env, io: new Prompter(terminal.input, terminal.output), bundlePath: SKILLS_SOURCE,
+      client: 'claude', mode: 'auto', exclude: [], offerLog: false,
+    });
+    await terminal.play([
+      [/Ready\?[^]*Choose \[1\]/, '\r'],
+      [/What do you want to build\?[^]*Choose:/, '1\r'],
+      [/Check Sandbox access before starting\?[^]*Run Sandbox checks/, '\r'],
+      ...(cancel ? [[/Checking your setup[^]*Managed API MCP/, '\x1b']] as const : [[/Start Claude Code here\?/, '\x1b']] as const),
+    ]);
+    assert.equal(await run, cancel ? 130 : 0, terminal.written());
+    const readiness = readReceipt(cwd).context.readiness;
+    if (cancel) assert.equal(readReceipt(cwd).state, 'aborted');
+    else {
+      assert.equal(readiness?.cliAuth, 'passed');
+      assert.equal(reads().length, 3);
+    }
+    assert.deepEqual(claude.calls().filter(call => call.includes('--settings')), []);
+    assert.deepEqual([terminal.modes.at(-1)?.raw, terminal.modes.at(-1)?.altScreen], [false, false]);
+    assert.equal(terminal.input.listenerCount('data'), 0);
   }
 });
 
