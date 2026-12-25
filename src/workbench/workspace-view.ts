@@ -1,10 +1,12 @@
-import { inset, text, truncate, wrap, type Frame, type Key, type Rect, type TableColumn } from 'tui';
+import { inset, text, truncate, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
 import { CLIENT_LABEL, CLIENT_NAMES, type ClientName } from '../clients.ts';
 import { draftInspectorTitle, renderDraftInspector } from '../draft-inspector.ts';
 import {
   fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
+import type { QuickstartSubmitPayload } from '../interactive-models.ts';
+import { createQuickstartView, pressViewKey, type QuickstartViewContext } from '../interactive-tui.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
 import { computeRevisionImpact } from '../revision.ts';
@@ -22,13 +24,16 @@ export interface DraftLaunchPayload {
 
 export interface WorkspaceViewContext {
   readonly snapshot: WorkbenchRepoSnapshot | null;
+  // Where Quickstart starts from until a project is inspected.
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly environment: WizardEnvironment;
   readonly activeAgent: ClientName | null;
   readonly mono: boolean;
   readonly focus: ShellFocusController;
   readonly onRequestInspect: (targetTab?: WorkspaceSubTab) => void;
   readonly onLaunchIntegration: (payload: DraftLaunchPayload) => void;
-  readonly onLaunchQuickstart: () => void;
+  readonly onLaunchQuickstart: (payload?: QuickstartSubmitPayload) => void;
   readonly onOpenPrivacy: () => void;
   readonly onRequestAddCapability: () => void;
   readonly onDiffModeChange: (active: boolean) => void;
@@ -44,6 +49,8 @@ export interface WorkspaceViewController {
   isDiffMode(): boolean;
   inspectorTitle(snapshot: WorkbenchRepoSnapshot | null): string;
   focusTarget(): string;
+  // The keys of the open sub-tab, for the footer.
+  footerEntries(): readonly KeyHelpEntry[] | undefined;
   render(frame: Frame, rect: Rect, ctx: WorkspaceViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: WorkspaceViewContext): void;
   handleKey(key: Key, frame: Frame, ctx: WorkspaceViewContext): boolean;
@@ -57,6 +64,14 @@ const SUB_TABS: readonly { readonly value: WorkspaceSubTab; readonly label: stri
 const AGENT_OPTIONS: readonly AgentChoice[] = [...CLIENT_NAMES, 'existing'];
 const DELIVERY_OPTIONS = CHOICE_VALUES.notificationPath.filter(v => v !== 'not decided');
 const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
+
+const QUICKSTART_KEYS: readonly KeyHelpEntry[] = [
+  { action: 'next', keys: ['enter'], description: 'Next' },
+  { action: 'start', keys: ['L'], description: 'Start' },
+  { action: 'recipient', keys: ['W'], description: 'Recipient' },
+  { action: 'subtab', keys: ['S'], description: 'Sub-tab' },
+  { action: 'inspector', keys: ['F7'], description: 'Inspector' },
+];
 
 function draftClient(saved: Receipt | null, activeAgent: ClientName | null): AgentChoice | undefined {
   return saved?.client === null && saved.mode === 'manual' ? 'existing' : saved?.client ?? activeAgent ?? undefined;
@@ -92,6 +107,11 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   let pendingRevision = false;
   let highlightedField: Field = 'products';
   let selectedNodeIndex = 0;
+  const quickstart = createQuickstartView();
+
+  const quickstartContext = ({ snapshot, cwd = process.cwd(), env = process.env, environment, activeAgent, mono, onLaunchQuickstart }: WorkspaceViewContext): QuickstartViewContext => ({
+    dir: snapshot?.root ?? cwd, env, environment, mono, agentLabel: activeAgent ? CLIENT_LABEL[activeAgent] : undefined, onStart: onLaunchQuickstart,
+  });
 
   const buildDraftView = (snapshot: WorkbenchRepoSnapshot): { draftView: DraftViewState; nodes: ChainNode[]; selectedNode: ChainNode | undefined } | null => {
     if (!draft) return null;
@@ -208,8 +228,9 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     focusTarget() {
       if (sub === 'draft') return draft ? 'workspace-draft-table' : 'workspace-inspect-btn';
       if (sub === 'files') return draft ? 'workbench-files-tree' : 'workbench-files-inspect';
-      return 'workspace-launch-quickstart';
+      return quickstart.focusTarget();
     },
+    footerEntries: () => sub === 'quickstart' ? QUICKSTART_KEYS : undefined,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
@@ -234,21 +255,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       }
 
       if (sub === 'quickstart') {
-        const prodNote = ctx.environment === 'production'
-          ? 'Production is active. Launching asks to switch this session to Sandbox first.'
-          : 'Runs in Sandbox. Your existing project and plans stay untouched.';
-        const copy = ['Try an isolated Quickstart example', 'Builds a small runnable Sandbox app from your idea in an empty folder, new folder, or new Git branch.', 'Quickstart checks the current folder and Git status, then asks where to write the example.', prodNote];
-        let row = bodyRect.y;
-        for (const p of copy) {
-          for (const line of wrap(p, bodyRect.columns)) {
-            if (row >= bodyRect.y + bodyRect.rows - 2) break;
-            text(frame, bodyRect.x, row, line, row === bodyRect.y ? styles.heading : p === prodNote && ctx.environment === 'production' ? styles.badge('warning', PALETTE.canvas) : styles.muted, bodyRect);
-            row += 1;
-          }
-        }
-        StraddleButton(frame, { x: bodyRect.x, y: Math.min(bodyRect.y + bodyRect.rows - 1, row + 1), columns: Math.min(30, bodyRect.columns), rows: 1 }, {
-          id: 'workspace-launch-quickstart', label: 'L Launch Quickstart', primary: true, autoFocus: true, mono: ctx.mono, onPress: () => ctx.onLaunchQuickstart(),
-        });
+        quickstart.render(frame, bodyRect, quickstartContext(ctx));
         return;
       }
 
@@ -324,11 +331,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     renderInspector(frame, rect, ctx) {
       if (sub === 'files') { filesView.renderInspector(frame, rect, ctx.snapshot, ctx.mono); return; }
       const styles = createStraddleStyles(ctx.mono);
-      if (sub === 'quickstart') {
-        const lines = ['QUICKSTART', 'Checks the current folder and Git status.', 'Confirms the destination before writing the example.', 'Sandbox-only (asks before switching from Production).'].flatMap(line => wrap(line, rect.columns));
-        for (let i = 0; i < Math.min(rect.rows, lines.length); i++) text(frame, rect.x, rect.y + i, truncate(sanitizeOneLine(lines[i]!), rect.columns), i === 0 ? styles.heading : styles.panelMuted, rect);
-        return;
-      }
+      if (sub === 'quickstart') { quickstart.renderInspector?.(frame, rect, quickstartContext(ctx)); return; }
       const built = ctx.snapshot ? buildDraftView(ctx.snapshot) : null;
       if (!built) {
         text(frame, rect.x, rect.y, truncate('No project inspected', rect.columns), styles.heading, rect);
@@ -371,7 +374,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
           if (ch === 'p') { ctx.onOpenPrivacy(); return true; }
         }
       }
-      if (sub === 'quickstart' && !key.ctrl && !key.alt && key.name === 'char' && key.text.toLowerCase() === 'l') { ctx.onLaunchQuickstart(); return true; }
+      if (sub === 'quickstart' && pressViewKey(quickstart, key, quickstartContext(ctx))) return true;
       if (!key.ctrl && !key.alt && key.name === 'char' && key.text.toLowerCase() === 's') { cycleSubTab(); return true; }
       return false;
     },

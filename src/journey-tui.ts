@@ -42,7 +42,7 @@ const pressed = (key: Key) => key.event === 'press' && key.alone;
 const READING_COLUMNS = 104;
 const LABEL_COLUMN_MIN = 64;
 
-interface Note {
+export interface Note {
   readonly label?: string;
   readonly text: string | readonly string[];
   readonly tone?: RowTone | 'body';
@@ -57,7 +57,7 @@ interface NoteLine {
 }
 
 // Labels get a column of their own when there is room, shared with `aligned`. Otherwise they lead the first line and a list runs on.
-function layoutNotes(notes: readonly Note[], columns: number, aligned = notes): NoteLine[] {
+export function layoutNotes(notes: readonly Note[], columns: number, aligned = notes): NoteLine[] {
   // The last column belongs to the scrollbar.
   const room = Math.max(1, Math.min(columns - 1, READING_COLUMNS));
   const labelColumn = columns >= LABEL_COLUMN_MIN
@@ -94,7 +94,7 @@ interface NotesOptions {
   readonly onScroll?: (api: ScrollApi) => void;
 }
 
-function drawNotes(frame: Frame, rect: Rect, { id, lines, styles, bg, autoFocus = false, onScroll }: NotesOptions) {
+export function drawNotes(frame: Frame, rect: Rect, { id, lines, styles, bg, autoFocus = false, onScroll }: NotesOptions) {
   const overflows = lines.length > rect.rows;
   StraddleScrollArea(frame, rect, {
     id, total: lines.length, autoFocus, focusable: autoFocus || overflows, style: styles.mono ? {} : { fg: PALETTE.body, bg },
@@ -336,9 +336,9 @@ interface ChoicesOptions {
 }
 
 const HINT_MIN = 12;
-const choiceRows = (count: number, rows: number) => Math.min(count, Math.max(3, Math.floor(rows / 3)));
+export const choiceRows = (count: number, rows: number) => Math.min(count, Math.max(3, Math.floor(rows / 3)));
 
-function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onHighlight, onSelect }: ChoicesOptions) {
+export function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onHighlight, onSelect }: ChoicesOptions) {
   if (!choices.length || rect.rows < 1) return;
   const first = Math.max(0, Math.min(index, choices.length - 1) - rect.rows + 1);
   const last = Math.min(choices.length, first + rect.rows);
@@ -374,7 +374,7 @@ function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onH
 
 // ---------- Screen: header, body, footer, dialogs and keys for every guided view ----------
 
-interface DialogSpec {
+export interface DialogSpec {
   readonly id: string;
   readonly title: string;
   readonly width: number;
@@ -410,11 +410,11 @@ function fitHints(entries: readonly KeyHelpEntry[], room: number): readonly KeyH
   return hints;
 }
 
-const letter = (key: string) => [key.toLowerCase(), `shift+${key.toLowerCase()}`];
+export const letter = (key: string) => [key.toLowerCase(), `shift+${key.toLowerCase()}`];
 const NOTES_DIALOG_COLUMNS = 92;
 const TITLE_ROWS = 2;
 
-function createScreen(spec: ScreenSpec) {
+export function createScreen(spec: ScreenSpec) {
   const mono = spec.mono ?? isMonoColor();
   const styles = createStraddleStyles(mono);
   const focus = createShellFocus(spec.home);
@@ -605,7 +605,7 @@ const bullets = (lines: readonly string[]) => lines.map((line): Note => ({ text:
 const SELECT: KeyBinding = { keys: 'enter', action: 'select', description: 'Select' };
 
 // Runs one screen until it answers. The terminal is back in line mode, with typed-ahead keys dropped, before this resolves.
-async function present<T>(
+export async function present<T>(
   cancelled: T, streams: JourneyTuiStreamOptions, build: (mono: boolean, answer: (value: T) => void) => Pick<Screen, 'appOptions'>,
 ): Promise<T> {
   if (streams.signal?.aborted) return cancelled;
