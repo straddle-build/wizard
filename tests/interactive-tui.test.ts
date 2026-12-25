@@ -60,16 +60,21 @@ function ghostty(t: TestContext) {
   });
 }
 
-// Every size keeps its layout, without color under NO_COLOR, and never shows the terminal's own background with color.
+// With color, the terminal's own background never shows through.
+function assertPainted(h: FrameHarness) {
+  for (let y = 0; y < h.rows(); y++) for (let x = 0; x < h.columns(); x++) assert.notEqual(h.cell(x, y).bg, 'default', `(${x},${y}) at ${h.columns()}x${h.rows()}\n${h.text()}`);
+}
+
+// Every size keeps its layout, and NO_COLOR sets no colors at all.
 async function sweep(build: (mono: boolean) => Pick<FrameHarnessOptions, 'view' | 'keys'>, reach: (h: FrameHarness) => void, check: (h: FrameHarness) => void) {
   for (const mono of [false, true]) {
     const h = await createFrameHarness({ ...build(mono), ...VIEWPORTS.medium, mono });
     reach(h);
-    h.resizeSweep([...SIZES, VIEWPORTS.compact], ({ columns, rows }) => {
+    h.resizeSweep([...SIZES, VIEWPORTS.compact], () => {
       h.advance(200);
       check(h);
       if (mono) h.assertMonoClean();
-      else for (let y = 0; y < rows; y++) for (let x = 0; x < columns; x++) assert.notEqual(h.cell(x, y).bg, 'default', `(${x},${y}) at ${columns}x${rows}\n${h.text()}`);
+      else assertPainted(h);
     });
   }
 }
@@ -456,11 +461,13 @@ test('an approved read stays in the tab: masked result, Dashboard link, and a wa
   h.settle();
   h.assertContains('✓ Masked result');
   h.assertContains('Paykey: ****4821');
+  assert.equal(h.focused(), 'lookup-open/content');
   h.press('o');
   assert.deepEqual(opened, [dashboardUrl]);
   assert.deepEqual(toasts, ['Opened in Dashboard']);
   h.press('n');
   h.assertContains('Recent 10 payments');
+  assert.equal(h.focused(), 'lookup-target/content');
   assert.equal(reads.length, 1);
   assert.deepEqual(launched, []);
 });
@@ -505,6 +512,7 @@ test('Playbooks lists all seven guides and reads the selected one, in the viewer
     const shown = (inspectorOpen ? h.screen().map(line => line.split('│')[1] ?? '').join(' ') : prose(h)).replace(/\s+/g, ' ');
     for (const part of [guide.answers, 'Guide only.', 'Time basis', 'Evidence', 'Caveats', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
     h.assertAbsent('**');
+    assertPainted(h);
   }
   for (const item of PLAYBOOKS) assert.ok(playbookMarkdown(item).includes(item.caveats[0]!));
 });
