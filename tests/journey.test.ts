@@ -2591,10 +2591,10 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       [/How do you want to run the setup\?/, '\r'],
       [/Start Claude Code here\?/, '\r'],
       [/View full report[^]*Open session log/, 'v'],
-      [/Run report[^]*Straddle Wizard report/, '\x1b'],
-      [/ACTION[^]*Edit saved answers/, 'e'],
+      [/Run report[^]*Action to unblock:[^]*Checks to re-run:[^]*Straddle Wizard report/, '\x1b'],
+      [/WHY[^]*Retry Plan[^]*Esc Stop/, 'e'],
       [/Change an answer[^]*Products/, '\x1b'],
-      [/ACTION[^]*Retry Plan/, '\x1b'],
+      [/WHY[^]*Retry Plan/, '\x1b'],
     ]);
     assert.equal(code, 130, stderr + stripAnsi(stdout));
     const saved = readReceipt(repo);

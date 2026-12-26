@@ -535,7 +535,7 @@ async function confirmDiscard(
     const { runQuickstartDiscardTui } = await import('./quickstart-tui.ts');
     let shown: DiscardCheck | undefined;
     const answer = await runQuickstartDiscardTui({
-      ...streams, workspacePath: workspace.path, reportStatus: report.status, reportApp: report.app, sandboxStays: SANDBOX_STAYS,
+      ...streams, workspacePath: workspace.path, reportStatus: report.status, reportApp: report.app,
       planDiscard: () => shown = planDiscard(workspace, env, home),
     });
     if (shown && !shown.ok) return refused(shown);
@@ -632,7 +632,7 @@ interface ResolvedBrief {
 
 // The brief from the full-screen form when `streams` can show one, otherwise from inline questions.
 async function resolveQuickstartBrief(
-  opts: JourneyOptions, streams: ReturnType<typeof nativeStreams>, start: StartingPoint, home: string, prefix: string,
+  opts: JourneyOptions, streams: ReturnType<typeof nativeStreams>, start: StartingPoint, home: string,
 ): Promise<ResolvedBrief | null> {
   if (!streams) {
     const prompts = inlinePrompts(opts);
@@ -644,7 +644,7 @@ async function resolveQuickstartBrief(
   const { runQuickstartFormTui } = await import('./quickstart-tui.ts');
   const client = opts.client ?? launchingAgent(opts.env) ?? loadAgentPreference(opts.env);
   const brief = await runQuickstartFormTui({
-    ...streams, start, home, environment: 'sandbox', introLines: introLines(prefix), activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
+    ...streams, start, home, environment: 'sandbox', activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
   });
   return brief && { brief };
 }
@@ -734,7 +734,7 @@ export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartS
   const bundle = await quickstartBundle(opts, prefix);
   if (typeof bundle === 'number') return bundle;
   const start = inspectStart(opts.repo, opts.env);
-  const resolved = approved ? { brief: approved } : await resolveQuickstartBrief(opts, streams, start, home, prefix);
+  const resolved = approved ? { brief: approved } : await resolveQuickstartBrief(opts, streams, start, home);
   if (!resolved) return cancelled(io);
   const run = await prepareRun(opts, bundle, prefix, preflight);
   if (typeof run === 'number') return run;

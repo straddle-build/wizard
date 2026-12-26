@@ -1026,11 +1026,10 @@ export class Workspace extends Prompter {
             ...(!hasDownload ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
             { label: 'Back to draft', value: 'back' },
           ];
-          const declineNote = 'Declining sends zero network requests for this setup and keeps your draft.';
           const consent = await this.show(this.page({
             kind: 'menu',
             title: promptTitle,
-            readinessView: setupReadinessView(setupPlan, { title: promptTitle, notices: [declineNote] }),
+            readinessView: setupReadinessView(setupPlan, { title: promptTitle }),
             statusLines: formatRunStatus({
               completed: ['Local tools and cache checked'],
               current: promptTitle.replace(/\?$/, ''),
@@ -1043,7 +1042,7 @@ export class Workspace extends Prompter {
               ...setupPlan.offlineSummary.map(clean),
               'Will run:',
               ...setupPlan.actionSummary.map((line) => `  • ${clean(line)}`),
-              declineNote,
+              'Declining sends zero network requests for this setup and keeps your draft.',
               setupPlan.separateApprovalsNote,
             ],
             items: choiceItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
@@ -1264,6 +1263,8 @@ export class Workspace extends Prompter {
           canEditAnswers: saved.program === 'integration', stopLabel: 'Exit to terminal',
         });
         menuItems.push(...stopRecoveryView.actions.map(({ id, label }) => ({ label, value: id })));
+        // The stop screen names only the cause, so how to fix it leads the report.
+        report.unshift(...lines, '');
       } else {
         const program = guidedUpgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
         title = `${program} · ${saved.state}`;

@@ -791,12 +791,12 @@ test('Home runs Quickstart with the saved Sandbox login after a Production switc
   const text = await interactive(cwd, [], [
     [/2 QUICKSTART/, '2'],
     [/Quickstart requires Sandbox/, '\x1b[B\r'],
-    [/isolated Quickstart example/, 'a bakery\r'],
+    [/Idea[\s\S]*L Start/, 'a bakery\r'],
     [/L Start.*W Recipient/, 'l'],
     [/Use an existing agent/, '\r'],
     [/When your agent finishes/, '\x1b[B\r'],
     [/Press Enter to return to Home/, '\r'],
-    [/isolated Quickstart example/, '\x1b'],
+    [/Idea[\s\S]*L Start/, '\x1b'],
     [/2 QUICKSTART/, '\x1b'],
   ], {
     columns: 120, homeDir,

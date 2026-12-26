@@ -554,7 +554,7 @@ test('in a full terminal one form replaces the questions, and Discard deletes on
     });
     const example = join(parent, 'straddle-quickstart-a-bakery');
     await terminal.play([
-      [/Try a Quickstart example[\s\S]*Start Quickstart/, 'a bakery\r\r\r'],
+      [/Straddle Wizard · Quickstart[\s\S]*L Start/, 'a bakery\r\r\r'],
       [/When your agent finishes[\s\S]*Choose \[1\]: $/, '\r'],
       [/Your Quickstart example[\s\S]*Keep the example[\s\S]*Discard the example/, '\x1b[B\r'],
       [/Delete these now\?[\s\S]*Keep the example[\s\S]*Delete them/, second],

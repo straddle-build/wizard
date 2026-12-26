@@ -7,7 +7,7 @@ import {
   liveLookupPayload, LOOKUP_SCOPES, LOOKUP_TARGETS, RECENT_PAYMENTS,
   type LiveLookupIntegration, type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload,
 } from './interactive-models.ts';
-import { drawNotes, layoutNotes, present } from './journey-tui.ts';
+import { drawNotes, layoutNotes, present, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import { isEnter } from './tui-app.ts';
 import { StraddleInput, StraddleRadioGroup } from './tui-shell.ts';
@@ -36,6 +36,9 @@ const LOOKUP_SCOPE = 'lookup-scope';
 const LOOKUP_ACCOUNT = 'lookup-account';
 const LOOKUP_PREVIEW = 'lookup-preview';
 const LOOKUP_RESULT = 'lookup-result';
+
+// The title names the environment and the command names the account, so only what they leave out is repeated.
+const DECIDES_READ = /^(?:Command|Loopback target):/;
 
 const ENVIRONMENTS = [{ value: 'sandbox', label: 'Sandbox' }, { value: 'production', label: 'Production (read-only)' }] as const;
 
@@ -120,7 +123,10 @@ function previewRead(form: LookupForm, ctx: LiveLookupViewContext) {
   const where = environmentLabel(payload.environment);
   form.approval.ask({
     id: 'lookup-approval', title: `Preview ${where} payment read`,
-    body: checked.lines.map(line => ({ text: line, tone: line.startsWith('Command:') ? 'paper' : 'body' })),
+    body: [
+      ...checked.lines.filter(line => DECIDES_READ.test(line)).map((line): Note => ({ text: line, tone: line.startsWith('Command:') ? 'paper' : 'warning' })),
+      { text: 'Masked, read-only, terminal only', tone: 'muted' },
+    ],
     options: ['Cancel', `Read once in ${where}`],
     onPick(index) {
       if (index === 1) {
@@ -202,27 +208,21 @@ interface TypedField {
   // What a screen reader calls it.
   readonly name: string;
   readonly value: string;
-  readonly placeholder: string;
   readonly type: (value: string) => void;
 }
 
 const typedField = (
-  frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext, { id, label, name, value, placeholder, type }: TypedField,
+  frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext, { id, label, name, value, type }: TypedField,
 ): Field => ({
   label, rows: 1, gapAfter: true,
   draw: area => StraddleInput(frame, area, {
-    id, label: name, value, placeholder, mono: styles.mono,
+    id, label: name, value, placeholder: 'Paste ID', mono: styles.mono,
     onValueChange: typed => {
       type(sanitizeOneLine(typed));
       form.problem = undefined;
     },
     onSubmit: () => previewRead(form, ctx),
   }),
-});
-
-const fixedField = (frame: Frame, styles: StraddleStyles, label: string, value: string): Field => ({
-  label, rows: 1, min: 0, yields: 1, gapAfter: true,
-  draw: area => { text(frame, area.x, area.y, truncate(sanitizeOneLine(value), area.columns), styles.base, area); },
 });
 
 function environmentFields(frame: Frame, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
@@ -242,7 +242,13 @@ function afterScope(frame: Frame, form: LookupForm, ctx: LiveLookupViewContext) 
 
 function lookupTargetFields(frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
   const { target, scope } = ctx;
-  if (target) return [fixedField(frame, styles, 'Read', target.kind === 'payments' ? `Recent ${target.limit} payments` : `${target.kind} ${target.id}`)];
+  if (target) {
+    const read = sanitizeOneLine(target.kind === 'payments' ? `Recent ${target.limit} payments` : `${target.kind} ${target.id}`);
+    return [{
+      label: 'Read', rows: 1, min: 0, yields: 1, gapAfter: true,
+      draw: area => { text(frame, area.x, area.y, truncate(read, area.columns), styles.base, area); },
+    }];
+  }
   const { kind } = form;
   const choice = (next: () => void) => choiceField(frame, form, {
     id: LOOKUP_TARGET, label: 'Read', value: kind, items: LOOKUP_TARGETS, yields: 4, gapAfter: kind === 'payments',
@@ -252,7 +258,7 @@ function lookupTargetFields(frame: Frame, styles: StraddleStyles, form: LookupFo
   return [
     choice(() => frame.focus(LOOKUP_ID)),
     typedField(frame, styles, form, ctx, {
-      id: LOOKUP_ID, label: kind === 'charge' ? 'Charge ID' : 'Payout ID', name: `${kind} ID`, value: form.id, placeholder: `Paste the ${kind} ID`,
+      id: LOOKUP_ID, label: kind === 'charge' ? 'Charge ID' : 'Payout ID', name: `${kind} ID`, value: form.id,
       type: value => { form.id = value; },
     }),
   ];
@@ -261,9 +267,7 @@ function lookupTargetFields(frame: Frame, styles: StraddleStyles, form: LookupFo
 function lookupScopeFields(frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
   const { integrationType, error } = ctx.scope ?? {};
   const fields: Field[] = [];
-  if (integrationType) {
-    fields.push(fixedField(frame, styles, 'Scope', LOOKUP_SCOPES.find(({ value }) => value === integrationType)!.label));
-  } else if (!error) {
+  if (!integrationType && !error) {
     fields.push(choiceField(frame, form, {
       id: LOOKUP_SCOPE, label: 'Scope', value: scopeOf(form, ctx), items: scopesFor(ctx), yields: 2,
       choose: value => { form.picked = value; },
@@ -272,7 +276,7 @@ function lookupScopeFields(frame: Frame, styles: StraddleStyles, form: LookupFor
   }
   if (!error && asksAccount(form, ctx)) {
     fields.push(typedField(frame, styles, form, ctx, {
-      id: LOOKUP_ACCOUNT, label: 'Account ID', name: 'Embedded account ID', value: form.account, placeholder: 'The embedded account to read',
+      id: LOOKUP_ACCOUNT, label: 'Account ID', name: 'Embedded account ID', value: form.account,
       type: value => { form.account = value; },
     }));
   }
@@ -292,7 +296,7 @@ function drawLookupForm(frame: Frame, rect: Rect, styles: StraddleStyles, form: 
     {
       label: '', rows: 1,
       draw(area) {
-        drawButtons(frame, area, ctx.mono, [{ id: LOOKUP_PREVIEW, label: 'L Preview read', primary: true, onPress: () => previewRead(form, ctx) }]);
+        drawButtons(frame, area, ctx.mono, [{ id: LOOKUP_PREVIEW, label: 'L Preview', primary: true, onPress: () => previewRead(form, ctx) }]);
       },
     },
   ], styles);

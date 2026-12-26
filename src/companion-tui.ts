@@ -99,11 +99,11 @@ export function createCompanionDisclosureController(request: CompanionDisclosure
     const width = dialogColumns(frame.rect.columns, 78);
     const lines = copy.flatMap(line => line ? wrap(line, width - 5) : ['']);
     StraddleDialog(frame, frame.rect, {
-      id: 'companion-disclosure', title: COMPANION_TITLE, open: true, mono, width, height: lines.length + 5,
+      id: 'companion-disclosure', title: COMPANION_TITLE, open: true, mono, width, height: lines.length + 4,
       onOpenChange: open => { if (!open) decide('decline'); },
       keys: key => route(key, frame),
       renderContent(inner) {
-        StraddleScrollArea(frame, { ...inner, rows: inner.rows - 3 }, {
+        StraddleScrollArea(frame, { ...inner, rows: inner.rows - 2 }, {
           id: 'companion-disclosure-copy', total: lines.length, style: styles.panel, autoFocus: true,
           renderViewport(rect, offset, api) {
             scroll = api;
@@ -111,7 +111,7 @@ export function createCompanionDisclosureController(request: CompanionDisclosure
               text(frame, rect.x, rect.y + i, line, offset + i ? styles.panel : styles.badge('paper', PALETTE.card), rect));
           },
         });
-        const row = inner.y + inner.rows - 2;
+        const row = inner.y + inner.rows - 1;
         if (scroll && !scroll.isAtEnd()) {
           text(frame, inner.x, row, 'PgDn Read more   Esc Decline', styles.panelMuted, inner);
           return;
@@ -119,7 +119,6 @@ export function createCompanionDisclosureController(request: CompanionDisclosure
         const button = { x: inner.x, y: row, columns: 13, rows: 1 };
         StraddleButton(frame, button, { id: ALLOW, label: '1 Allow', mono, onPress: () => decide('allow') });
         StraddleButton(frame, { ...button, x: inner.x + 15 }, { id: DECLINE, label: '2 Decline', mono, onPress: () => decide('decline') });
-        text(frame, inner.x, row + 1, 'Press 1 or 2, or use ↑↓ and Enter', styles.panelMuted, inner);
       },
     });
   }
@@ -164,7 +163,7 @@ interface SideContent {
 
 interface SideLine {
   readonly text: string;
-  readonly tone: DetailLine['tone'] | 'notice';
+  readonly tone: Exclude<DetailLine['tone'], 'ready'> | 'notice';
 }
 
 // Shares a short panel so the prompt, the options and the decisions each keep at least one row. Rows cut from the prompt
@@ -210,8 +209,7 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
   const divider: StyleInput = mono ? {} : { fg: PALETTE.hairline, bg: PALETTE.canvas };
   const border: StyleInput = mono ? {} : { fg: PALETTE.borderStrong, bg: PALETTE.canvas };
   const tones: Record<SideLine['tone'], StyleInput> = {
-    heading: styles.badge('paper', PALETTE.card), body: styles.panel, muted: styles.panelMuted,
-    ready: styles.badge('success', PALETTE.card), notice: styles.badge('warning', PALETTE.card),
+    heading: styles.badge('paper', PALETTE.card), body: styles.panel, muted: styles.panelMuted, notice: styles.badge('warning', PALETTE.card),
   };
   const model = new Workbench(host.initialSnapshot());
   const focus = createShellFocus(OPTIONS);
@@ -325,8 +323,9 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
       optionRows += lines.length;
       return { id, label, start, lines };
     });
+    // The header already says the plan is approved, which is all a 'ready' line adds.
     const details = model.details.flatMap(({ text: value, tone }): SideLine[] =>
-      value ? wrap(value, textWidth).map(line => ({ text: line, tone })) : [{ text: '', tone }]);
+      tone === 'ready' ? [] : value ? wrap(value, textWidth).map(line => ({ text: line, tone })) : [{ text: '', tone }]);
     for (const line of notices) details.push(...wrap(line, textWidth).map((value): SideLine => ({ text: value, tone: 'notice' })));
     return { question: prompt ? [...title, ...wrap(prompt, textWidth)] : title, titleRows: title.length, options, optionRows, details };
   }

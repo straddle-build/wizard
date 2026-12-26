@@ -5,7 +5,7 @@ import type { ObservedEvent, ReportedMarker } from './events.ts';
 import { redact } from './log.ts';
 import { header, section, tableRows } from './markdown.ts';
 import { ADD_INTEGRATION_REPORT, ADD_TEST_EVIDENCE, skillRoute, type SkillName } from './programs.ts';
-import { latestTestRun, nextStep, runningAppRows, statusLine, testEvidenceIncompleteReason, type StepProgress } from './progress.ts';
+import { latestTestRun, nextStep, runningAppRows, testEvidenceIncompleteReason, type StepProgress } from './progress.ts';
 import type { Choices, Receipt } from './receipt.ts';
 import { modelMatches, sandboxConflict, workspaceAccess, type SandboxConflict, type SandboxSession } from './sandbox.ts';
 import { sanitize } from './tui.ts';
@@ -57,17 +57,12 @@ export interface StopRecoveryViewModel {
   readonly summary: string;
   readonly action: string;
   readonly signInTarget?: string;
-  readonly signInReason?: string;
   readonly recheckItems: readonly string[];
-  readonly keptAnswers: readonly string[];
   readonly changedFiles: readonly string[];
-  readonly permissionNote: string;
-  readonly plainContinueHint: string;
   readonly canReconnectSandbox: boolean;
   readonly canRetryStep: boolean;
   readonly completedSteps: number;
   readonly totalSteps: number;
-  readonly stepSummary?: string;
   readonly actions: readonly StopRecoveryActionOption[];
 }
 
@@ -1290,17 +1285,12 @@ export function buildStopRecoveryView(
     summary: cleanLine(recovery.summary),
     action: cleanLine(recovery.action),
     ...(recovery.signInTarget ? { signInTarget: cleanLine(recovery.signInTarget) } : {}),
-    ...(recovery.signInReason ? { signInReason: cleanLine(recovery.signInReason) } : {}),
     recheckItems: recovery.recheckItems.map(cleanLine),
-    keptAnswers: recovery.keptAnswers.map(cleanLine),
     changedFiles: (opts.changedFiles ?? []).map(cleanLine).filter(Boolean),
-    permissionNote: cleanLine(recovery.permissionNote),
-    plainContinueHint: cleanLine(recovery.plainContinueHint),
     canReconnectSandbox,
     canRetryStep,
     completedSteps: items.filter((p) => p.done || p.skipped).length,
     totalSteps: items.length,
-    ...(items.length ? { stepSummary: cleanLine(statusLine(items, recovery.step ?? undefined)) } : {}),
     actions,
   };
 }
