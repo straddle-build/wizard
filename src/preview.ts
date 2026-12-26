@@ -92,7 +92,6 @@ export class Workspace extends Prompter {
     }
   }
 
-  override get look() { return null; }
   override get reportLook() { return super.reportLook ?? { width: 80, color: false }; }
   override say(line = '') { this.blocks.push(...sanitize(line).split('\n')); }
   override sayMarkdown(text: string) { this.blocks.push({ markdown: sanitize(text) }); }

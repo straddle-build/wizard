@@ -524,7 +524,7 @@ straddle-wizard upgrade
 straddle-wizard upgrade --json
 ```
 
-`straddle-wizard upgrade --json` runs completely read-only with no startup splash, no repository file writes, and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
+`straddle-wizard upgrade --json` runs completely read-only with no repository file writes and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
 
 Interactive `straddle-wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
 
@@ -611,7 +611,9 @@ For all other agents and existing sessions, Wizard checks the saved files when t
 
 The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
-`NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
+Reports print in your terminal's scrollback, so you can scroll, select, and copy them. In a terminal that meets the workspace requirements (Node.js 24 or later, the optional `tui` package, and at least 40 columns by 12 rows), they print as styled text with tables. Otherwise, and with `--plain`, `CI`, `TERM=dumb`, or piped output, facts and steps print as plain lines. `NO_COLOR` removes color.
+
+Tables in rendered report files wrap to the available width, up to 100 columns. A table that is still too wide shows each row in its own box.
 
 ### Recover from a stopped step
 
