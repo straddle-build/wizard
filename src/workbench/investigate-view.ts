@@ -1,6 +1,6 @@
 import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
-import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
+import { drawInspectorFacts, drawViewDialog, pressViewKey, type Fact } from '../interactive-host.ts';
 import {
   playbookMarkdown,
   type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload, type OutcomeSubmitPayload,
@@ -11,7 +11,6 @@ import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
 import { hint, StraddleListbox, StraddleMarkdown, StraddleTabs, type ShellToast } from '../tui-shell.ts';
-import { drawFacts, type Fact } from './facts.ts';
 import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface InvestigateViewContext {
@@ -66,9 +65,9 @@ const FOOTERS = {
 };
 
 const LIVE_FACTS: readonly Fact[] = [
-  { label: 'Mode', value: 'Read-only, masked' },
-  { label: 'Confirm', value: 'Preview before read' },
-  { label: 'Scope', value: 'straddle setup' },
+  { label: 'Mode', text: 'Read-only, masked' },
+  { label: 'Confirm', text: 'Preview before read' },
+  { label: 'Scope', text: 'straddle setup' },
 ];
 
 export function createInvestigateViewController(): InvestigateViewController {
@@ -151,7 +150,7 @@ export function createInvestigateViewController(): InvestigateViewController {
     renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
       if (sub === 'outcomes') { outcomes.renderInspector?.(frame, rect, outcomesContext(ctx)); return; }
-      if (sub === 'live') { drawFacts(frame, rect, 'live', LIVE_FACTS, ctx.mono); return; }
+      if (sub === 'live') { drawInspectorFacts(frame, rect, 'live', LIVE_FACTS, ctx.mono); return; }
       StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(currentGuide()), surface: 'card', mono: ctx.mono });
     },
 

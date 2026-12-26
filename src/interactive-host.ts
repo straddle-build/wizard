@@ -1,5 +1,5 @@
 import { text, truncate, widthOf, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
-import { createScreen, drawNotes, LABEL_COLUMN_MIN, layoutNotes, letter, type DialogSpec, type Note } from './journey-tui.ts';
+import { createScreen, drawNotes, layoutNotes, letter, type DialogSpec, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import type { Input, Output } from './terminal.ts';
 import { isEnter } from './tui-app.ts';
@@ -306,20 +306,16 @@ export function createApproval() {
 
 // ---------- Inspector ----------
 
-// Wraps every line, and scrolls what is left over.
-export function drawInspectorNotes(frame: Frame, rect: Rect, id: string, notes: readonly Note[], styles: StraddleStyles) {
-  drawNotes(frame, rect, { id: `${id}-inspector`, lines: layoutNotes(notes, rect.columns), styles, bg: PALETTE.card });
-}
-
 export interface Fact {
   readonly label: string;
   readonly text: string;
+  readonly tone?: Note['tone'];
 }
 
-// Without room for a label column, each label heads its own value.
-export function drawInspectorFacts(frame: Frame, rect: Rect, id: string, facts: readonly Fact[], styles: StraddleStyles) {
-  const stacked = () => facts.flatMap(({ label, text: value }): Note[] => [{ text: label, tone: 'paper' }, { text: value }, { text: '' }]).slice(0, -1);
-  drawInspectorNotes(frame, rect, id, rect.columns < LABEL_COLUMN_MIN ? stacked() : facts, styles);
+export function drawInspectorFacts(frame: Frame, rect: Rect, id: string, facts: readonly Fact[], mono: boolean, more?: readonly Note[]) {
+  const lines = layoutNotes(facts, rect.columns);
+  if (more) lines.push(...layoutNotes(more, rect.columns));
+  drawNotes(frame, rect, { id: `${id}-inspector`, lines, styles: createStraddleStyles(mono), bg: PALETTE.card });
 }
 
 // ---------- Full-screen commands ----------

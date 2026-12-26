@@ -26,7 +26,7 @@ import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt } from './receipt.ts';
 import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction, type UpfrontSetupPlan } from './readiness.ts';
-import { buildStopRecoveryView, formatStopRecoveryLines, type StopRecoveryActionId, type StopRecoveryViewModel } from './recovery.ts';
+import { buildStopRecoveryView, formatStopRecoveryLines, type StopRecoveryActionId } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { cliStore, modelMatches, sandboxEnv, verifySandbox, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
@@ -1215,6 +1215,84 @@ export class Workspace extends Prompter {
     }
   }
 
+  private stoppedResult(saved: Receipt, env: NodeJS.ProcessEnv, report: BodyLine[]): View {
+    const { items, recovery } = diagnoseSavedStop(saved, { env, sandbox: this.sandbox, environment: this.environment });
+    const changedFiles = saved.sessions.at(-1)?.changedFiles;
+    const lines = formatStopRecoveryLines(recovery, 'workspace');
+    if (changedFiles?.length) lines.push(`Changed files: ${changedFiles.map(clean).join(', ')}`);
+    // The structured stop panel shows the cause. Even without other output, the report holds the fix.
+    report.unshift(...lines, '');
+    const title = recovery.headline;
+    const waiting = { waitingForUser: true, waitingDetail: recovery.action };
+    return {
+      kind: 'result', title, lines,
+      statusLines: items.length
+        ? formatProgramRunStatus({ items, start: recovery.step ?? undefined, currentAction: title, ...waiting })
+        : formatRunStatus({ completed: [], current: title, ...waiting }),
+      stopRecoveryView: buildStopRecoveryView(recovery, {
+        items, changedFiles, canOpenLog: this.logAvailable,
+        canEditAnswers: saved.program === 'integration', stopLabel: 'Exit to terminal',
+      }),
+    };
+  }
+
+  private savedResult(saved: Receipt, env: NodeJS.ProcessEnv, report: BodyLine[]): View {
+    const upgrade = isGuidedUpgrade(saved);
+    if (!upgrade && (saved.state === 'blocked' || saved.state === 'aborted')) return this.stoppedResult(saved, env, report);
+
+    const program = upgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
+    const title = `${program} · ${saved.state}`;
+    const changed = saved.sessions.at(-1)?.changedFiles;
+    const lines = [clean(saved.stateReason), savedStatus(saved, env).progress];
+    if (changed?.length) lines.push(`Changed files: ${changed.map(clean).join(', ')}`);
+    const { currentAction, waitingDetail, continueHint } = this.resultStatus(saved, env, upgrade);
+    if (continueHint) lines.push(continueHint);
+    const waitingForUser = saved.state !== 'completed';
+    const items = savedProgressItems(saved);
+    if (!items.length) {
+      return {
+        kind: 'result', title, lines,
+        statusLines: formatRunStatus({
+          completed: saved.state === 'completed' ? ['Guided SDK upgrade'] : [],
+          current: currentAction, waitingForUser, waitingDetail,
+        }),
+      };
+    }
+    const status = { items, start: saved.sessions.at(-1)?.skills[0], currentAction, waitingForUser, waitingDetail };
+    return {
+      kind: 'result', title, lines, statusLines: formatProgramRunStatus(status),
+      liveStatusView: buildLiveStatusViewModel({
+        ...status, title, environment: this.environment, observed: observedRun(saved), program: saved.program, notes: lines,
+      }),
+    };
+  }
+
+  private resultStatus(saved: Receipt, env: NodeJS.ProcessEnv, upgrade: boolean) {
+    if (saved.state === 'completed') {
+      return { currentAction: 'Run complete', waitingDetail: 'run finished; review the report or exit to the terminal.' };
+    }
+    if (upgrade) {
+      return { currentAction: 'Guided SDK upgrade', waitingDetail: 'Run the upgrade command below to check your current files.' };
+    }
+    const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
+    if (setup && !setup.done) {
+      return { currentAction: 'Setup pending', waitingDetail: 'Connect to Sandbox before implementation, or reopen this draft.' };
+    }
+    const continueHint = `Run ${wizardCommandPrefix({ env })} to continue from the saved files.`;
+    return {
+      currentAction: '', continueHint,
+      waitingDetail: saved.state === 'ready' ? continueHint : 'Review the status below and run the Wizard when ready.',
+    };
+  }
+
+  private resultActions(saved: Receipt | undefined, report: BodyLine[]) {
+    const actions: Array<{ id: StopRecoveryActionId; label: string }> = [{ id: 'stop', label: 'Exit to terminal' }];
+    if (saved && report.length) actions.push({ id: 'report', label: 'View full report' });
+    if (this.logAvailable) actions.push({ id: 'log', label: 'Open session log' });
+    if (saved?.program === 'integration' && saved.state !== 'completed') actions.push({ id: 'edit', label: 'Edit saved answers' });
+    return actions;
+  }
+
   async result(code: number, env: NodeJS.ProcessEnv = process.env): Promise<ResultAction | undefined> {
     if (this.printOnExit) {
       this.release();
@@ -1222,125 +1300,31 @@ export class Workspace extends Prompter {
       return undefined;
     }
     const loaded = loadReceipt(this.repo);
+    const saved = loaded.kind === 'found' ? loaded.receipt : undefined;
     const report = this.takeBlocks();
-    const lines: string[] = [];
-    let title = code ? 'Wizard stopped' : 'Run complete';
-    let statusLines: string[];
-    let stopRecoveryView: StopRecoveryViewModel | undefined;
-    let status: Parameters<typeof formatProgramRunStatus>[0] | undefined;
-    const menuItems: Array<{ label: string; value: StopRecoveryActionId }> = [];
-    let recoveryStep: SkillName | undefined;
-
-    if (loaded.kind === 'found') {
-      const saved = loaded.receipt;
-      const items = savedProgressItems(saved);
-      const changed = saved.sessions.at(-1)?.changedFiles;
-      const stopped = saved.state === 'blocked' || saved.state === 'aborted';
-      const guidedUpgrade = isGuidedUpgrade(saved);
-      if (stopped && !guidedUpgrade) {
-        const { recovery } = diagnoseSavedStop(saved, {
-          items,
-          env,
-          sandbox: this.sandbox,
-          environment: this.environment,
-        });
-        title = recovery.headline;
-        recoveryStep = recovery.step ?? undefined;
-        statusLines = items.length
-          ? formatProgramRunStatus({
-            items,
-            start: recovery.step ?? undefined,
-            currentAction: recovery.headline,
-            waitingForUser: true,
-            waitingDetail: recovery.action,
-          })
-          : formatRunStatus({
-            completed: [],
-            current: recovery.headline,
-            waitingForUser: true,
-            waitingDetail: recovery.action,
-          });
-        lines.push(...formatStopRecoveryLines(recovery, 'workspace'));
-        if (changed?.length) lines.push(`Changed files: ${changed.map(clean).join(', ')}`);
-        stopRecoveryView = buildStopRecoveryView(recovery, {
-          items, changedFiles: changed, hasReport: report.length > 0, canOpenLog: this.logAvailable,
-          canEditAnswers: saved.program === 'integration', stopLabel: 'Exit to terminal',
-        });
-        menuItems.push(...stopRecoveryView.actions.map(({ id, label }) => ({ label, value: id })));
-        // The stop screen names only the cause, so how to fix it leads the report.
-        report.unshift(...lines, '');
-      } else {
-        const program = guidedUpgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
-        title = `${program} · ${saved.state}`;
-        const setup = saved.program === 'integration' && stepRecord(saved.repo, saved.exclude, 'straddle-setup');
-        const setupPending = Boolean(setup && !setup.done);
-        const continueHint = setupPending || guidedUpgrade || saved.state === 'completed'
-          ? ''
-          : `Run ${wizardCommandPrefix({ env })} to continue from the saved files.`;
-        lines.push(
-          clean(saved.stateReason),
-          savedStatus(saved, env).progress,
-          ...(changed?.length ? [`Changed files: ${changed.map(clean).join(', ')}`] : []),
-          ...(continueHint ? [continueHint] : []),
-        );
-        const lastStart = saved.sessions.at(-1)?.skills[0];
-        const currentAction = saved.state === 'completed'
-          ? 'Run complete'
-          : setupPending
-            ? 'Setup pending'
-            : guidedUpgrade ? 'Guided SDK upgrade' : '';
-        const waitingForUser = saved.state !== 'completed';
-        const waitingDetail = saved.state === 'completed'
-          ? 'run finished; review the report or exit to the terminal.'
-          : setupPending
-            ? 'Connect to Sandbox before implementation, or reopen this draft.'
-            : guidedUpgrade
-              ? 'Run the upgrade command below to check your current files.'
-              : saved.state === 'ready' ? continueHint : 'Review the status below and run the Wizard when ready.';
-        if (items.length) status = { items, start: lastStart, currentAction, waitingForUser, waitingDetail };
-        statusLines = status
-          ? formatProgramRunStatus(status)
-          : formatRunStatus({
-            completed: saved.state === 'completed' ? ['Guided SDK upgrade'] : [],
-            current: currentAction,
-            waitingForUser,
-            waitingDetail,
-          });
-        menuItems.push({ label: 'Exit to terminal', value: 'stop' });
-        if (report.length) menuItems.push({ label: 'View full report', value: 'report' });
-        if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
-        if (saved.program === 'integration' && saved.state !== 'completed') {
-          menuItems.push({ label: 'Edit saved answers', value: 'edit' });
-        }
-      }
-    } else {
-      statusLines = formatRunStatus({
-        completed: [],
-        current: code ? 'Wizard stopped' : 'Run complete',
-        waitingForUser: false,
+    const title = code ? 'Wizard stopped' : 'Run complete';
+    const view: View = saved ? this.savedResult(saved, env, report) : {
+      kind: 'result', title, ...this.body(report),
+      statusLines: formatRunStatus({
+        completed: [], current: title, waitingForUser: false,
         waitingDetail: code ? 'review the output below or exit to the terminal.' : 'run finished; exit to the terminal when ready.',
-      });
-      menuItems.push({ label: 'Exit to terminal', value: 'stop' });
-      if (this.logAvailable) menuItems.push({ label: 'Open session log', value: 'log' });
-    }
-
-    const body: BodyLine[] = lines.length ? lines : [...report];
-    const items = menuItems.map(({ label }) => ({ label }));
+      }),
+    };
+    const actions = view.stopRecoveryView?.actions ?? this.resultActions(saved, report);
+    const items = actions.map(({ label }) => ({ label }));
     for (; ;) {
-      const liveStatusView = status && loaded.kind === 'found' ? buildLiveStatusViewModel({
-        ...status, title, environment: this.environment, observed: observedRun(loaded.receipt), program: loaded.receipt.program, notes: lines,
-      }) : undefined;
-      const action = await this.show(this.page({ kind: 'result', title, statusLines, stopRecoveryView, liveStatusView, ...this.body(body), items }));
-      if (action.kind !== 'choose') break;
-      const picked = menuItems[action.index]?.value;
-      if (!picked || picked === 'stop') break;
-      if (picked === 'reconnect') return { kind: 'retry', repo: this.repo, reconnectSandbox: true, step: recoveryStep };
-      if (picked === 'retry') return { kind: 'retry', repo: this.repo, reconnectSandbox: false, step: recoveryStep };
-      if (picked === 'edit') return { kind: 'edit', repo: this.repo };
-      if (picked === 'report') await this.showReport(report);
-      else await this.showLog();
+      const action = await this.show(this.page({ ...view, items }));
+      const picked = action.kind === 'choose' ? actions[action.index]?.id : 'stop';
+      switch (picked) {
+        case 'reconnect':
+        case 'retry':
+          return { kind: 'retry', repo: this.repo, reconnectSandbox: picked === 'reconnect', step: view.stopRecoveryView?.step ?? undefined };
+        case 'edit': return { kind: 'edit', repo: this.repo };
+        case 'report': await this.showReport(report); break;
+        case 'log': await this.showLog(); break;
+        default: return undefined;
+      }
     }
-    return undefined;
   }
 }
 

@@ -268,7 +268,7 @@ export function createQuickstartView(): InteractiveView<QuickstartViewContext> {
       ], styles);
     },
 
-    renderInspector: (frame, rect, ctx) => drawInspectorFacts(frame, rect, 'quickstart', inspectorFacts(form, ctx), createStraddleStyles(ctx.mono)),
+    renderInspector: (frame, rect, ctx) => drawInspectorFacts(frame, rect, 'quickstart', inspectorFacts(form, ctx), ctx.mono),
   };
 }
 

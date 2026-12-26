@@ -149,7 +149,9 @@ function ownWordsDialog(frame: Frame, state: OutcomesState, ctx: OutcomesViewCon
   const problem = wordsProblem(state);
   return {
     ...fieldDialog(frame, createStraddleStyles(ctx.mono), {
-      id: 'outcomes-own-words', title: 'Describe another outcome', problem, note: `Writes ${EXPERIMENTS_FILE}`, keys: 'Enter Start experiment   Esc Close',
+      id: 'outcomes-own-words', title: 'Describe another outcome', problem,
+      lead: 'Sandbox check: no match → stop · Preview + approval per write',
+      note: `Writes ${EXPERIMENTS_FILE}`, keys: 'Enter Start experiment   Esc Close',
       field: {
         label: 'Outcome', value: state.words, error: problem, placeholder: 'the payment fails after I ship',
         onValueChange: value => { state.words = sanitizeOneLine(value); },
@@ -225,7 +227,7 @@ function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx
 // Until the outcome recipes are here, the body already says what is missing.
 function drawOutcomesInspector(frame: Frame, rect: Rect, state: OutcomesState, ctx: OutcomesViewContext) {
   const entry = entryOf(state, modelOf(state, ctx));
-  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry) : [], createStraddleStyles(ctx.mono));
+  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry) : [], ctx.mono);
 }
 
 export function createOutcomesView(): InteractiveView<OutcomesViewContext> {

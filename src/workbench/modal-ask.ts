@@ -220,7 +220,10 @@ export function renderAskModal(frame: Frame, bounds: Rect, state: AskModalState,
     });
   } else if (state.phase === 'choose-agent') chooseAskAgent(frame, bounds, state, rt, onClose);
   else if (state.phase === 'handoff') {
-    const notes = state.lines.map(line => ({ text: line }));
+    const notes = [
+      { text: 'Your agent’s permissions apply: project, account, tools', tone: 'warning' as const },
+      ...state.lines.map(line => ({ text: line })),
+    ];
     drawModal(frame, bounds, notesDialog(frame, { id: 'modal-ask', title: 'Handoff text', notes, styles: createStraddleStyles(rt.mono), toggle: [], close: onClose }), host);
   } else drawModal(frame, bounds, answerDialog(frame, state, rt.mono), host);
 }

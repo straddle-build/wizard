@@ -453,9 +453,9 @@ const STOPS: Record<string, { readonly view: () => StopRecoveryViewModel; readon
 };
 
 for (const [name, { view, headline, fix, first }] of Object.entries(STOPS)) {
-  test(`${name} shows what happened and what to press, and the report leads with the fix`, rich, async () => {
-    const model = view();
-    for (const size of [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium]) {
+  for (const size of [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium]) {
+    test(`${name} at ${size.columns}×${size.rows} shows what happened and what to press, and the report leads with the fix`, rich, async () => {
+      const model = view();
       const { h, picked } = await stopScreen(model, size, false, ['Report line']);
       const shows = (seen: string, text: string) => {
         for (const word of text.split(' ')) assert.ok(seen.includes(word), `${size.columns}×${size.rows} should show ${word} of ${text}`);
@@ -475,12 +475,12 @@ for (const [name, { view, headline, fix, first }] of Object.entries(STOPS)) {
       const report = readAll(h);
       assert.match(report, /Report line/);
       if (fix) {
-        assert.match(report, fix);
+        assert.match(report.slice(0, report.indexOf('Report line')), fix);
         for (const item of model.recheckItems) shows(report, item);
       } else assert.doesNotMatch(report, /FIX/);
       assert.deepEqual(picked, []);
-    }
-  });
+    });
+  }
 }
 
 test('a stop offers Reconnect and Retry only when they can work', rich, async () => {

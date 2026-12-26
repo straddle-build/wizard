@@ -1,10 +1,10 @@
 import { Button, drawBox, inset, paint, text, truncate, widthOf, type Frame, type Key, type Rect, type StyleInput } from 'tui';
 import type { SavedWorkSummary } from '../home.ts';
+import { drawInspectorFacts, type Fact } from '../interactive-host.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { fitParts, StraddleButton, StraddleListbox } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { drawNoirHero } from '../workspace-art.ts';
-import { drawFacts, type Fact } from './facts.ts';
 import type { WorkbenchRepoSnapshot } from './types.ts';
 
 export type HomeActionId = 'build' | 'quickstart' | 'resume' | 'migrate' | 'add' | 'audit' | 'investigate' | 'outcomes' | 'setup' | 'draft' | 'sandbox-key';
@@ -111,11 +111,11 @@ function drawStage(frame: Frame, area: Rect, operations: number, ctx: HomeViewCo
 function homeFacts({ snapshot, savedWork, agentSummary, environment }: HomeViewContext): readonly Fact[] {
   const production = environment === 'production';
   return [
-    { label: 'Project', value: snapshot?.root ?? 'None' },
-    ...(snapshot ? [{ label: 'SDK', value: snapshot.facts.straddleSdk?.package ?? 'None' }] : []),
-    { label: 'Agent', value: agentSummary },
-    { label: 'Environment', value: production ? 'Production (read-only)' : 'Sandbox', tone: production ? 'warning' : 'body' },
-    ...(snapshot && savedWork.kind !== 'none' ? [{ label: 'Saved', value: savedLabel(savedWork) }] : []),
+    { label: 'Project', text: snapshot?.root ?? 'None' },
+    ...(snapshot ? [{ label: 'SDK', text: snapshot.facts.straddleSdk?.package ?? 'None' }] : []),
+    { label: 'Agent', text: agentSummary },
+    { label: 'Environment', text: production ? 'Production (read-only)' : 'Sandbox', tone: production ? 'warning' : 'body' },
+    ...(snapshot && savedWork.kind !== 'none' ? [{ label: 'Saved', text: savedLabel(savedWork) }] : []),
   ];
 }
 
@@ -139,7 +139,7 @@ export function createHomeViewController(): HomeViewController {
       });
     },
 
-    renderInspector: (frame, rect, ctx) => drawFacts(frame, rect, 'home', homeFacts(ctx), ctx.mono),
+    renderInspector: (frame, rect, ctx) => drawInspectorFacts(frame, rect, 'home', homeFacts(ctx), ctx.mono),
 
     handleKey(key, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char') return false;

@@ -432,6 +432,9 @@ test('an outcome in your own words is checked before it starts, against the plan
   clear(h);
   assert.deepEqual(answers, []);
   h.type('It fails after I ship');
+  h.assertContains('Sandbox check: no match → stop');
+  h.assertContains('Preview + approval per write');
+  h.assertContains('Writes straddle-test-experiments.md');
   h.press('enter');
   assert.deepEqual(answers, [{ kind: 'experiment', planFile: MIGRATION_PLAN, choice: { kind: 'own-words', text: 'It fails after I ship' } }]);
 });

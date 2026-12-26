@@ -42,7 +42,7 @@ const pressed = (key: Key) => key.event === 'press' && key.alone;
 // ---------- Notes: labelled text that wraps and scrolls ----------
 
 const READING_COLUMNS = 104;
-export const LABEL_COLUMN_MIN = 64;
+const LABEL_COLUMN_MIN = 64;
 
 export interface Note {
   readonly label?: string;

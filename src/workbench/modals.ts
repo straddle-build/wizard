@@ -127,13 +127,13 @@ function renderInspectModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'
   };
   const change = () => Object.assign(state, { editingPath: true, pathInput: state.path, error: undefined });
   const options = [
-    { label: 'Inspect', run: inspect },
+    { label: 'Read local manifests and source', run: inspect },
     { label: 'Choose directory…', run: change },
     ...(rt.snapshot ? [{ label: 'Clear project', run: rt.onClearProject }] : []),
     { label: 'Cancel', run: rt.onClose },
   ];
   drawChoiceModal(frame, bounds, rt, state, {
-    id: 'modal-inspect', title: 'Inspect project', options, pick: index => options[index]!.run(),
+    id: 'modal-inspect', title: 'Inspect project (read-only)', options, pick: index => options[index]!.run(),
     body: [state.error ? { text: `× ${state.error}`, tone: 'danger' } : { text: state.path, tone: 'paper' }],
   });
 }

@@ -6,10 +6,10 @@ import {
   isClientName, type ClientName, type McpClientName,
 } from '../clients.ts';
 import { mcpMethodForClient } from '../home.ts';
+import { drawInspectorFacts, type Fact } from '../interactive-host.ts';
 import { hint, StraddleTable } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE, TONE_MARKS, type BadgeTone } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
-import { drawFacts, type Fact } from './facts.ts';
 import type { WorkbenchRepoSnapshot } from './types.ts';
 
 export type SandboxKeyStatus = 'not-checked' | 'checking' | 'connected' | 'not-set' | 'unknown';
@@ -111,12 +111,12 @@ const CLIENT_COLUMNS: readonly ClientColumn[] = [
 ];
 
 const clientFacts = (id: McpClientName, { readiness, sandboxKeyStatus }: SetupViewContext): readonly Fact[] => [
-  { label: 'Status', value: readinessTag(id, readiness) },
-  { label: 'MCP', value: mcpMethodForClient(id) },
-  { label: 'Companion', value: companionCell(id) },
-  { label: 'Headless', value: headlessCell(id) },
-  { label: 'Plugin', value: pluginCell(id) },
-  { label: 'Sandbox key', value: KEY_STATUS[sandboxKeyStatus] },
+  { label: 'Status', text: readinessTag(id, readiness) },
+  { label: 'MCP', text: mcpMethodForClient(id) },
+  { label: 'Companion', text: companionCell(id) },
+  { label: 'Headless', text: headlessCell(id) },
+  { label: 'Plugin', text: pluginCell(id) },
+  { label: 'Sandbox key', text: KEY_STATUS[sandboxKeyStatus] },
 ];
 
 export function createSetupViewController(): SetupViewController {
@@ -151,7 +151,7 @@ export function createSetupViewController(): SetupViewController {
       });
     },
 
-    renderInspector: (frame, rect, ctx) => drawFacts(frame, rect, 'setup', clientFacts(selected, ctx), ctx.mono),
+    renderInspector: (frame, rect, ctx) => drawInspectorFacts(frame, rect, 'setup', clientFacts(selected, ctx), ctx.mono),
 
     handleKey(key, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char') return false;

@@ -29,7 +29,7 @@ Type a question and press Enter. With Claude Code or Codex resolved, Wizard send
 
 Press Ctrl+K or choose **Find an action** to search locally. Search for `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
-Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment and account to select and what to do in Webhooks. Wizard opens a browser only when you choose **Open in Dashboard**. When you return to Home, your draft is intact.
+Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment to select. Choose **Open in Dashboard**, then select that environment and the matching account. When you return to Home, your draft is intact.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -617,7 +617,7 @@ Wizard styles reports when standard output is a terminal at least 40 columns wid
 
 ### Recover from a stopped step
 
-When a step stops, Wizard shows what stopped it. Choose **View full report** to see what to fix, which checks to run again, and the evidence.
+When a step stops, Wizard shows what stopped it. In the full-screen workspace, choose **View full report** to see what to fix and which checks to run again. With `--plain`, Wizard prints the fix and checks above the menu.
 
 - **Missing capability (no permitted route):** If a step blocks because neither CLI nor MCP can perform a required action, Wizard names the missing capability, explains how to restore it, and offers retrying that step without prompting you to sign in to an unused service.
 - **Denied access (`403` or declined approval):** Wizard stops without routing around a denial or relaxing an approval. Check account permissions and selection, or approve the required step when ready, then retry.

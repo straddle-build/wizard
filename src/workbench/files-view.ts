@@ -1,6 +1,7 @@
 import { basename, extname } from 'node:path';
 import { paint, split, text, truncate, type Frame, type Rect, type StyleInput, type TreeItem } from 'tui';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from '../add.ts';
+import { drawInspectorFacts, type Fact } from '../interactive-host.ts';
 import type { Note } from '../journey-tui.ts';
 import { isEnter } from '../tui-app.ts';
 import { canSplitDiff, prepareDiffLayout, type DiffLayout, type DiffRow } from '../tui-models.ts';
@@ -8,7 +9,6 @@ import { drawCodeLines, drawDiffView } from '../tui-renderers.ts';
 import { flattenTree, hint, StraddleScrollArea, StraddleTree, treeFromPaths } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE, TONE_MARKS } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
-import { drawFacts, type Fact } from './facts.ts';
 import {
   inspectWorkbenchRepo, readSafeFilePreview, readSafeGitDiff,
   type FilePreviewResult, type GitDiffResult,
@@ -68,9 +68,9 @@ function drawMessagePane(frame: Frame, rect: Rect, message: string, style: Style
 
 function repoFacts({ root, files, excludedPaths }: WorkbenchRepoSnapshot, selected: string | undefined): readonly Fact[] {
   return [
-    { label: 'Repository', value: basename(root) },
-    { label: 'Files', value: `${files.length}${excludedPaths.size ? ` · ${excludedPaths.size} protected` : ''}` },
-    ...(selected ? [{ label: 'Selected', value: selected }] : []),
+    { label: 'Repository', text: basename(root) },
+    { label: 'Files', text: `${files.length}${excludedPaths.size ? ` · ${excludedPaths.size} protected` : ''}` },
+    ...(selected ? [{ label: 'Selected', text: selected }] : []),
   ];
 }
 
@@ -312,8 +312,8 @@ export function createFilesViewController(): FilesViewController {
       renderCodePane(frame, rightRect!, currentSnapshot, ctx.mono);
     },
     renderInspector: (frame, rect, snapshot, mono) => snapshot
-      ? drawFacts(frame, rect, 'files', repoFacts(snapshot, selectedFile), mono, capabilityNotes(snapshot))
-      : drawFacts(frame, rect, 'files', [{ label: 'Repository', value: 'None' }], mono),
+      ? drawInspectorFacts(frame, rect, 'files', repoFacts(snapshot, selectedFile), mono, capabilityNotes(snapshot))
+      : drawInspectorFacts(frame, rect, 'files', [{ label: 'Repository', text: 'None' }], mono),
     handleKey(key, frame, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt) return false;
       if (key.name === 'escape') return stepBack(frame, ctx);

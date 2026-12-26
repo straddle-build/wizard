@@ -5,7 +5,7 @@ import {
   fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
-import { drawButtons, pressViewKey } from '../interactive-host.ts';
+import { drawButtons, drawInspectorFacts, pressViewKey } from '../interactive-host.ts';
 import type { QuickstartSubmitPayload } from '../interactive-models.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { createQuickstartView, type QuickstartViewContext } from '../quickstart-tui.ts';
@@ -15,7 +15,6 @@ import { buildChain, drawObjectChain, type ChainNode } from '../tui-renderers.ts
 import { hint, StraddleButton, StraddleListbox, StraddleTabs, type ShellFocusController, type ShellToast } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import type { DraftViewState } from '../workspace-screen.ts';
-import { drawFacts } from './facts.ts';
 import type { FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
 
 export interface DraftLaunchPayload {
@@ -111,6 +110,14 @@ function fieldOptions(field: Field): readonly Answers[Field][] {
     case 'client': return AGENT_OPTIONS;
     case 'mode': return MODE_OPTIONS;
   }
+}
+
+function draftLaunchLabel({ answers: { client, mode }, dirty }: IntegrationDraft, columns: number): string {
+  const scope = ' · agent + handoff only';
+  if (mode === 'manual') return dirty ? `L Prepare${scope}` : 'L Prepare handoff';
+  const launch = `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`;
+  if (!dirty) return launch;
+  return widthOf(launch + scope) + 4 <= columns ? launch + scope : `L Launch${scope}`;
 }
 
 export function createWorkspaceViewController(filesView: FilesViewController, launcher: ClientName | null): WorkspaceViewController {
@@ -261,10 +268,9 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
 
     const answers = Math.max(1, Math.min(fields.length, bottom - y - 1));
     drawAnswers(frame, { ...rect, y, rows: answers }, ctx, snapshot, current);
-    const { client, mode } = current.answers;
     drawButtons(frame, { ...rect, y: Math.min(bottom - 1, y + answers + 1), rows: 1 }, ctx.mono, [{
       id: 'workspace-draft-launch', primary: true, onPress: () => launchIntegration(ctx),
-      label: mode === 'manual' ? 'L Prepare handoff' : `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`,
+      label: draftLaunchLabel(current, rect.columns),
     }]);
   };
 
@@ -326,7 +332,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       if (sub === 'quickstart') { quickstart.renderInspector?.(frame, rect, quickstartContext(ctx)); return; }
       const built = ctx.snapshot ? buildDraftView(ctx.snapshot) : null;
       if (!built) {
-        drawFacts(frame, rect, 'draft', [{ label: 'Project', value: 'None' }], ctx.mono);
+        drawInspectorFacts(frame, rect, 'draft', [{ label: 'Project', text: 'None' }], ctx.mono);
         return;
       }
       renderDraftInspector(frame, rect, built.draftView, { mono: ctx.mono, selectedNode: built.selectedNode });

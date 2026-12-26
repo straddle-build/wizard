@@ -277,6 +277,7 @@ for (const edit of ['none', 'products', 'agent']) {
     harness.press('enter');
     assert.equal(loadAgentPreference(env), 'codex');
     if (edit === 'products') assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
+    assert.equal(harness.contains('agent + handoff only'), edit !== 'none');
     assert.match(harness.text(), edit === 'agent' ? /5 Coding agent\s+Cursor\s+Edited/ : unedited('5 Coding agent +Codex'));
     harness.assertContains(edit === 'agent' ? 'L Launch Cursor' : 'L Launch Codex');
     harness.press('l');
@@ -728,6 +729,7 @@ test('palette closes for unavailable Resume and opens Dashboard webhooks only af
     harness.assertContains('Dashboard webhooks');
     harness.press('enter');
     harness.assertContains('https://dashboard.straddle.com/webhooks');
+    harness.assertContains('Select Sandbox + matching account');
     harness.assertContains('Open in Dashboard');
     assert.deepEqual(opened, []);
     if (approve) harness.press('down');
@@ -862,7 +864,8 @@ test('Day-0 project-scoped launch validates directory input, requires re-consent
   t.after(() => ctrl.dispose());
 
   harness.press('1'); // Build integration on Day-0 uninspected Home
-  harness.assertContains('Inspect project');
+  harness.assertContains('Inspect project (read-only)');
+  harness.assertContains('Read local manifests and source');
   assert.deepEqual(inspectedDirs, []);
 
   // Choose another directory…
@@ -918,6 +921,7 @@ test('Ask shows the handoff to paste without sending the question to either agen
   harness.press('down');
   harness.assertContains('Show handoff text');
   harness.press('enter');
+  harness.assertContains('Your agent’s permissions apply: project, account, tools');
   harness.assertContains('Use the straddle-ask skill.');
   harness.assertContains('What is a paykey?');
 });
@@ -1062,6 +1066,7 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
   await new Promise(resolve => setTimeout(resolve, 15));
   harness.redraw();
   harness.assertContains('✓ Verified · Direct');
+  harness.assertContains('Save for Straddle CLI');
   assert.equal(ctrl.getSandboxKeyStatus(), 'not-set', 'Verify-only must not mark keyConnected');
 
   harness.press('enter');
@@ -1199,7 +1204,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.resize(120, 34);
   assert.match(harness.line(0), /Ctrl\+P/);
   harness.assertContains('1 Build');
-  assert.match(harness.text(), /Project +None/);
+  harness.assertContains('Project: None');
   harness.press('f7'); // Close inline inspector
 
   // F10 Production switch + Cancel-default Switch to Sandbox?

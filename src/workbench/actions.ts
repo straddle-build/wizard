@@ -72,7 +72,8 @@ const unpromptedStep = (approval = ''): string | undefined => /[^.]*\bprompt\b[^
 
 export function createActionRouter(deps: ActionRouterDeps) {
   const openWebhooks = () => deps.openModal({
-    kind: 'picker', title: 'Dashboard webhooks', subtitle: DASHBOARD_WEBHOOKS_URL,
+    kind: 'picker', title: 'Dashboard webhooks',
+    subtitle: `Select ${deps.getEnvironment() === 'production' ? 'Production' : 'Sandbox'} + matching account · ${DASHBOARD_WEBHOOKS_URL}`,
     items: [{ id: 'back', label: 'Cancel' }, { id: 'open', label: 'Open in Dashboard' }],
     selectedIndex: 0,
     onPick(choice) {

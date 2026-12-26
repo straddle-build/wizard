@@ -58,14 +58,14 @@ function drawInspectorSection(frame: Frame, rect: Rect, { text: title, style, ro
   const beside = widthOf(title) + 1;
   draw(0, title, style);
   if (rect.rows < 2 || (tight && rows.length === 1 && beside + widthOf(rows[0]!.text) <= rect.columns)) {
-    if (beside < rect.columns) draw(0, rows[0]!.text, rows[0]!.style, beside);
+    const first = rows[0]!;
+    if (beside < rect.columns) draw(0, rows.length > 1 ? `${first.text} …` : first.text, first.style, beside);
     return 1;
   }
-  const shown = rows.length < rect.rows ? rows.length : rect.rows - 2;
-  rows.slice(0, shown).forEach((row, i) => draw(i + 1, row.text, row.style));
-  if (shown === rows.length) return 1 + shown;
-  draw(1 + shown, `+${rows.length - shown} more`, more);
-  return 2 + shown;
+  const shown = Math.min(rows.length, rect.rows - 1);
+  if (shown < rows.length) draw(0, `+${rows.length - shown} more`, more, beside);
+  for (let i = 0; i < shown; i++) draw(i + 1, rows[i]!.text, rows[i]!.style);
+  return 1 + shown;
 }
 
 function inspectorSections({ impact, planLog, dirty }: DraftViewState, columns: number, mono: boolean, bg: Color, node?: ChainNode): readonly InspectorSection[] {

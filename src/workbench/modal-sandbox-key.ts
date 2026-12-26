@@ -107,7 +107,7 @@ export function renderSandboxKeyModal(frame: Frame, bounds: Rect, state: Sandbox
     case 'confirm-save': return drawChoiceModal(frame, bounds, rt, state, {
       id: ID, title: TITLE,
       body: [{ text: `✓ Verified · ${state.access ?? 'Sandbox'}`, tone: 'success' }],
-      options: [{ label: 'Cancel' }, { label: 'Save' }],
+      options: [{ label: 'Cancel' }, { label: 'Save for Straddle CLI' }],
       pick: index => index === 1 ? save(frame, state, rt) : rt.onClose(),
     });
     case 'result': return drawChoiceModal(frame, bounds, rt, state, {
