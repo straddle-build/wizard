@@ -1659,6 +1659,10 @@ const DIFF_MAX_LINES = 200;
 
 export interface ReviewedDiff { readonly text: string; readonly note?: string }
 
+// The rest of a private key's first line, or a line that is only base64. A hunk can show the middle of a key without
+// its BEGIN line, and Git repeats an earlier line after the hunk's second `@@`.
+const KEY_BODY = /(?<=-----BEGIN [A-Z ]*PRIVATE KEY-----).+|(?<=^(?:@@ [-+,\d ]+ @@ )?)[^\S\n]*["'`]?[A-Za-z0-9+/]{40,}={0,2}(?:\\n)?["'`]?[^\S\n]*[,;+]?$/gm;
+
 // Redacts the old text and the new text each as a whole, because a label can sit on the line above its value.
 function redactDiff(diff: string): string {
   const rows = diff.split('\n').map((raw) => {
@@ -1668,7 +1672,8 @@ function redactDiff(diff: string): string {
   });
   for (const otherSide of ['+', '-']) {
     const side = rows.filter((row) => row.mark !== otherSide);
-    const safe = redact(side.map((row) => row.text).join('\n'), { prose: true }).split('\n');
+    const text = side.map((row) => row.text).join('\n').replace(KEY_BODY, '[redacted]');
+    const safe = redact(text, { prose: true }).split('\n');
     for (const [i, row] of side.entries()) row.text = safe[i]!;
   }
   return rows.map(({ mark, text }) => mark + text).join('\n');

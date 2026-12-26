@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -1710,6 +1710,30 @@ test('the reviewed diff leaves out excluded and sensitive files and redacts secr
   assert.deepEqual(readdirSync(repo).filter((name) => name.startsWith('ran-')), []);
   // Without a saved report there is no reviewed diff to show.
   assert.equal(readReviewedUnifiedDiff({ ...result, reportPath: null }, env), null);
+});
+
+test('the reviewed diff hides a private key pasted into source, on one line, over many, or changed in the middle', () => {
+  const { repo, env } = gitRepo('reviewed-diff-key');
+  const pem = () => generateKeyPairSync('rsa', {
+    modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
+  }).privateKey.trim();
+  const [first, second, inline] = [pem(), pem(), pem()] as [string, string, string];
+  const body = (key: string) => key.split('\n').slice(1, -1).filter((line) => line.length === 64);
+  writeFileSync(join(repo, 'src', 'app.ts'), `export const signer = \`${first}\`;\n`);
+  const baseSha = gitCommitAll(repo, env, 'base');
+  const changed = first.split('\n');
+  changed[12] = body(second)[0]!;
+  writeFileSync(join(repo, 'src', 'app.ts'), `export const signer = \`${changed.join('\n')}\`;\n`);
+  writeFileSync(join(repo, 'src', 'new.ts'), `export const a = \`${second}\`;\nexport const b = ${JSON.stringify(inline)};\nexport const amount = 100;\n`);
+  gitCommitAll(repo, env, 'change');
+
+  const diff = readReviewedUnifiedDiff(savedReview(repo, env, baseSha), env);
+  assert.ok(diff);
+  for (const line of [first, second, inline].flatMap(body)) {
+    for (const part of line.match(/.{16}/g)!) assert.ok(!diff.text.includes(part), 'part of a key is visible');
+  }
+  assert.match(diff.text, /^\+export const amount = 100;$/m);
+  assert.match(diff.text, /^@@ -\d+,\d+ \+\d+,\d+ @@/m);
 });
 
 test('a reviewed diff too large for the terminal stops at a whole line and says how to see the rest', () => {
