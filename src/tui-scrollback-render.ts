@@ -175,10 +175,8 @@ function stackedRows(page: Page, headers: readonly string[], rows: readonly (rea
 function tableLines(page: Page, headers: readonly string[], rows: readonly (readonly string[])[], columns: number): Line[] {
   if (!rows.length) return [];
   if (columns < headers.length * MIN_TABLE_CELL_COLUMNS) return stackedRows(page, headers, rows, columns);
-  const sourceRow = (cells: readonly string[]) => `| ${cells.join(' | ')} |`;
-  const source = [headers, headers.map(() => '---'), ...rows]
-    .map((row, i) => sourceRow(i === 1 ? row : row.map(cell => literal(cell, true))))
-    .join('\n');
+  const sourceRow = (cells: readonly string[]) => `| ${cells.map(cell => literal(cell, true)).join(' | ')} |`;
+  const source = [sourceRow(headers), `|${' --- |'.repeat(headers.length)}`, ...rows.map(sourceRow)].join('\n');
   const open = page.openTable(source, columns);
   // Once a cell wraps, only rules between the rows show where each one ends.
   const wrapped = open.length > rows.length + 2;
