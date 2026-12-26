@@ -4,15 +4,17 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import type { Bundle } from '../src/bundle.ts';
 import { reviewCommand } from '../src/clients.ts';
 import { discover } from '../src/discovery.ts';
 import { resolveExecutable } from '../src/exec-path.ts';
 import { findBundle } from '../src/journey.ts';
 import { approvalHash } from '../src/progress.ts';
-import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, formatReviewSummary, parseReport, parseReviewFindings, pruneReviewArtifacts, runRef, runStandaloneReview, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
+import { cleanReviewReport, codeHash, currentBaseline, diffHeadTreeHash, ensureBaseline, formatReviewSummary, parseReport, parseReviewFindings, pruneReviewArtifacts, readReviewedUnifiedDiff, reviewErrorResult, runRef, runStandaloneReview, saveReport, validateBaseRef, writeDiffReviewScope, writeReviewScope } from '../src/review.ts';
 import { followCodex } from '../src/codex.ts';
-import { SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
+import { CLI, SKILLS_SOURCE, fakeClaude, nextRepo, readReceipt, runWizard, tempDir } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 const HASH = 'a'.repeat(64);
 const REPORT = ['# Straddle payment review', '', 'Status: findings', `Plan hash: ${HASH}`, `Code hash: ${'b'.repeat(64)}`, '', '| Severity | File:line | Risk | Fix |', '| --- | --- | --- | --- |', '| High | src/refund.ts:9 | any user can refund any order | check the order owner |'];
@@ -1673,4 +1675,165 @@ fs.writeFileSync(${JSON.stringify(codexLaunchMarker)}, 'launched');
   assert.equal(existsSync(codexLaunchMarker), false);
   assert.deepEqual(readdirSync(join(codexRepo, '.straddle-wizard', 'reviews')), ['.gitignore']);
   assert.equal(readFileSync(join(codexRepo, 'straddle-payment-review.md'), 'utf8'), priorReport);
+});
+
+// The result of a saved report over the files the review keeps, as runStandaloneReview returns it.
+function savedReview(repo: string, env: NodeJS.ProcessEnv, baseRef: string, exclude: readonly string[] = []) {
+  const scoped = writeDiffReviewScope(repo, baseRef, env, exclude, join(repo, '.straddle-wizard', 'reviews', 'diff', 'review-scope'));
+  assert.ok(scoped.ok, scoped.ok ? '' : scoped.reason);
+  return reviewErrorResult({ repo, baseRef, ci: false }, '', scoped.scope, join(repo, 'straddle-payment-review.md'));
+}
+
+test('the reviewed diff leaves out excluded and sensitive files and redacts secrets in old and new code, even below their label', () => {
+  const { repo, env } = gitRepo('reviewed-diff');
+  writeFileSync(join(repo, 'src', 'app.ts'), "export const app = 1;\nconst password =\n  'old-planted-value';\n");
+  const baseSha = gitCommitAll(repo, env, 'base');
+  writeFileSync(join(repo, 'src', 'app.ts'), "export const app = 2;\nconst password =\n  'new-planted-value';\nconst key = 'sk_live_planted1234567890';\n");
+  mkdirSync(join(repo, 'private'));
+  writeFileSync(join(repo, 'private', 'notes.ts'), 'export const planted = 1;\n');
+  writeFileSync(join(repo, '.env.local'), 'REGION=planted\n');
+  writeFileSync(join(repo, '.gitattributes'), '*.ts diff=trap\n');
+  gitCommitAll(repo, env, 'change');
+  for (const [key, value] of [
+    ['diff.trap.textconv', 'touch ran-textconv; cat'], ['diff.external', 'touch ran-external; cat'], ['diff.noprefix', 'true'], ['color.ui', 'always'],
+  ] as const) execFileSync('git', ['config', key, value], { cwd: repo, env });
+
+  const result = savedReview(repo, env, baseSha, ['private/**']);
+  const diff = readReviewedUnifiedDiff(result, env);
+  assert.ok(diff);
+  assert.equal(diff.note, undefined);
+  assert.match(diff.text, /^diff --git a\/src\/app\.ts b\/src\/app\.ts$/m);
+  for (const line of ['-export const app = 1;', '+export const app = 2;', ' const password =', '-  [redacted];', '+  [redacted];', "+const key = '[redacted]';"]) {
+    assert.ok(diff.text.split('\n').includes(line), `${line}\n${diff.text}`);
+  }
+  assert.doesNotMatch(diff.text, /planted|private|\.env|\x1b/);
+  assert.deepEqual(readdirSync(repo).filter((name) => name.startsWith('ran-')), []);
+  // Without a saved report there is no reviewed diff to show.
+  assert.equal(readReviewedUnifiedDiff({ ...result, reportPath: null }, env), null);
+});
+
+test('a reviewed diff too large for the terminal stops at a whole line and says how to see the rest', () => {
+  const { repo, env } = gitRepo('reviewed-diff-large');
+  const baseSha = gitCommitAll(repo, env, 'base');
+  writeFileSync(join(repo, 'src', 'big.ts'), Array.from({ length: 40_000 }, (_, i) => `row ${String(i).padStart(6, '0')}\n`).join(''));
+  const headSha = gitCommitAll(repo, env, 'change');
+  const diff = readReviewedUnifiedDiff(savedReview(repo, env, baseSha), env);
+  assert.ok(diff);
+  assert.ok(diff.text.length < 400 * 1024, String(diff.text.length));
+  assert.match(diff.text.trimEnd().split('\n').at(-1)!, /^\+row \d{6}$/);
+  assert.equal(diff.note, `This diff is shortened. Run \`git diff ${baseSha.slice(0, 12)} ${headSha.slice(0, 12)}\` to see all of it.`);
+});
+
+test('review keeps the terminal in the scrollback: it asks inline, clears its status line for the agent, then prints the redacted diff above the result', { ...tuiTestOptions(60_000), ...(posixOnly.skip ? posixOnly : {}) }, async () => {
+  const { repo, env: gitEnv } = gitRepo('review-scrollback');
+  const baseSha = gitCommitAll(repo, gitEnv, 'base');
+  writeFileSync(join(repo, 'src', 'app.ts'), "export const app = 2;\nconst password =\n  'planted-value';\n");
+  mkdirSync(join(repo, 'private'));
+  writeFileSync(join(repo, 'private', 'notes.ts'), 'export const planted = 1;\n');
+  const headSha = gitCommitAll(repo, gitEnv, 'change');
+  const head = diffHeadTreeHash(repo, ['private/**'], gitEnv);
+  assert.ok(head.ok);
+  const report = [
+    BEGIN, '# Straddle payment review', '', 'Status: findings', 'Plan hash: none', `Code hash: ${head.hash}`, '', '## Findings', '',
+    '| Severity | File:line | Impact | Fix |', '| --- | --- | --- | --- |',
+    '| Critical | src/app.ts:1 | A retry can debit twice | Send a stable `Idempotency-Key` |', END, handoff('findings'),
+  ].join('\n');
+
+  const bin = tempDir('review-scrollback-bin');
+  writeNodeAgentShim(bin, 'codex', `
+const cmd = process.argv.slice(2).join(' ');
+if (cmd === '--version') console.log('codex-cli 0.156.1');
+else if (cmd === 'login status') console.log('Logged in');
+else console.log('{"installed":[],"marketplaces":[]}');
+`);
+  writeNodeAgentShim(bin, 'claude', `
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), cmd = args.join(' ');
+if (cmd === '--version') { console.log('2.1.347 (Claude Code)'); process.exit(0); }
+if (cmd === 'auth status --json') { console.log('{"loggedIn":true}'); process.exit(0); }
+if (cmd.startsWith('plugin ')) { console.log('[]'); process.exit(0); }
+const settings = args[args.indexOf('--settings') + 1];
+const transcript = path.join(path.dirname(settings), 'transcript.jsonl');
+fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: ${JSON.stringify(report)} }] } }) + '\\n');
+require('node:child_process').execSync(JSON.parse(fs.readFileSync(settings, 'utf8')).hooks.SessionStart[0].hooks[0].command, {
+  input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's1', transcript_path: transcript }),
+});
+if (!args.includes('-p')) console.log('AGENT RUNNING');
+`);
+  const home = tempDir('review-scrollback-home');
+  const baseEnv = {
+    PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GIT_CONFIG_NOSYSTEM: '1',
+    TERM: 'xterm-256color', STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, STRADDLE_WIZARD_OFFLINE: '1',
+  };
+  // Answers `keys` once the agent question is drawn.
+  const run = async (columns: number, flags: string[], keys?: string, extraEnv: NodeJS.ProcessEnv = {}) => {
+    const terminal = `data:text/javascript,${encodeURIComponent(`
+      Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+      Object.assign(process.stdout, { isTTY: true, columns: ${columns}, rows: 40 });
+    `)}`;
+    const child = spawn(process.execPath, ['--import', terminal, CLI, 'review', '--base', baseSha, '--exclude', 'private/**', ...flags], {
+      cwd: repo, env: { ...baseEnv, ...extraEnv }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let answer = keys;
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      if (answer === undefined || !stripAnsi(stdout).includes('Cancel')) return;
+      child.stdin.write(answer);
+      answer = undefined;
+    });
+    const code = await new Promise<number | null>((done) => child.on('close', done));
+    assert.doesNotMatch(stdout, /\x1b\[\?1049h/, 'the report never opens the alternate screen');
+    assert.equal(answer, undefined, `never asked for an agent: ${stdout}${stderr}`);
+    return { code, stdout, stderr };
+  };
+
+  const cancelled = await run(100, [], '\x03');
+  assert.equal(cancelled.code, 130, cancelled.stderr);
+  assert.match(stripAnsi(cancelled.stdout), /cancelled +Straddle payment review/);
+  assert.doesNotMatch(cancelled.stdout, /AGENT RUNNING|Reviewed diff/);
+
+  // The first run asks and saves the answer; the wider one, without color, uses it.
+  for (const [columns, keys, extraEnv] of [[100, '\r', {}], [160, undefined, { NO_COLOR: '1' }]] as const) {
+    const { code, stdout, stderr } = await run(columns, [], keys, extraEnv);
+    assert.equal(code, 1, stdout + stderr);
+    const [before, after] = stdout.split('AGENT RUNNING') as [string, string];
+    assert.match(before, /Running/);
+    assert.ok(before.lastIndexOf('\x1b[?2004l') > before.lastIndexOf('\x1b[?2004h'), 'the agent gets a terminal that Wizard has let go');
+    const body = after.slice(after.indexOf('\x1b[?2004l') + '\x1b[?2004l'.length);
+    assert.doesNotMatch(body, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+    assert.equal(/\x1b\[[0-9;]*38;5;/.test(body), !('NO_COLOR' in extraEnv));
+    const text = stripAnsi(body);
+    assert.match(text, /findings \(blocking Critical\/High\) +Straddle payment review[^]*Reviewed diff[^]*Result[^]*Findings +Critical 1[^]*CRITICAL +src\/app\.ts:1/);
+    assert.match(text, /Fix +Send a stable Idempotency-Key/);
+    assert.match(text, /\[redacted\]/);
+    assert.doesNotMatch(text, /planted|private/);
+    // Old and new code share a line only in the side-by-side layout.
+    assert.equal(/app = 1;.*app = 2;/.test(text), columns === 160, text);
+  }
+
+  const expected = [
+    'Straddle payment review',
+    `  Base            ${baseSha} (${baseSha.slice(0, 12)})`,
+    `  Head            ${headSha.slice(0, 12)}`,
+    '  Client          Claude Code',
+    '  Files reviewed  1',
+    `  Report          ${join(repo, 'straddle-payment-review.md')}`,
+    '  Status          findings (blocking Critical/High)',
+    '  Findings        Critical 1, High 0, Medium 0, Low 0 (total 1)',
+    '    [CRITICAL] src/app.ts:1 - A retry can debit twice',
+    '      Fix: Send a stable `Idempotency-Key`',
+    '',
+  ].join('\n');
+  const ci = await run(160, ['--ci', '--client', 'claude']);
+  assert.deepEqual([ci.code, ci.stdout], [1, expected], ci.stderr);
+  const plain = await run(160, ['--plain']);
+  assert.equal(plain.code, 1, plain.stderr);
+  assert.doesNotMatch(plain.stdout, /Running/);
+  assert.ok(plain.stdout.endsWith(expected), plain.stdout);
+  const json = await run(160, ['--json', '--client', 'claude']);
+  assert.equal(json.code, 1, json.stderr);
+  assert.deepEqual([JSON.parse(json.stdout).status, JSON.parse(json.stdout).changedFiles], ['findings', [{ kind: 'modified', path: 'src/app.ts' }]]);
 });

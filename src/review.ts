@@ -16,7 +16,9 @@ import { redact } from './log.ts';
 import { REVIEW_SKILL } from './programs.ts';
 import { WIZARD_DIR } from './receipt.ts';
 import { prepareInteractive } from './terminal.ts';
-import { sanitize } from './tui.ts';
+import { sanitize, sanitizeOneLine } from './tui.ts';
+import type { ScrollbackDocument, ScrollbackSection } from './tui-scrollback.ts';
+import type { BadgeTone } from './tui-theme.ts';
 export const REVIEW_REPORT = 'straddle-payment-review.md';
 export const REVIEW_LINE = "Straddle Wizard review: print the report; don't write files.";
 export const REVIEW_SCOPE_LINE = 'Straddle Wizard review scope: ';
@@ -33,9 +35,9 @@ function gitBin(repo: string, safeEnv: NodeJS.ProcessEnv): string {
   return resolved;
 }
 // Raw Git: no fsmonitor, untracked cache, pager or hook runs (`update-ref` runs the reference-transaction hook otherwise).
-function gitRaw(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string | Buffer): Buffer {
+function gitRaw(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string | Buffer, maxBuffer = SUBPROCESS_MAX_BUFFER): Buffer {
   const safe = safeSubprocessEnv(env, { cwd: repo });
-  return execFileSync(gitBin(repo, safe), ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env: safe, input, stdio: 'pipe', maxBuffer: SUBPROCESS_MAX_BUFFER, timeout: GIT_TIMEOUT_MS });
+  return execFileSync(gitBin(repo, safe), ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env: safe, input, stdio: 'pipe', maxBuffer, timeout: GIT_TIMEOUT_MS });
 }
 function git(repo: string, args: string[], env: NodeJS.ProcessEnv = process.env): string {
   return gitRaw(repo, args, env).toString('utf8').trim();
@@ -940,6 +942,10 @@ export interface StandaloneReviewResult {
   reason?: string;
 }
 
+export type ReviewPreparation =
+  | { ok: true; client: ReviewClientName; bundle: Bundle }
+  | { ok: false; reason: string; exitCode?: number };
+
 export interface StandaloneReviewOptions {
   repo: string;
   baseRef: string;
@@ -949,7 +955,9 @@ export interface StandaloneReviewOptions {
   json: boolean;
   client?: ReviewClientName;
   bundle?: Bundle;
-  prepare?: (signal?: AbortSignal) => Promise<{ ok: true; client: ReviewClientName; bundle: Bundle } | { ok: false; reason: string; exitCode?: number }>;
+  prepare?: (signal?: AbortSignal) => Promise<ReviewPreparation>;
+  // Runs just before the agent starts, which takes over the terminal unless `ci` or `json` captures its output.
+  beforeLaunch?: () => void;
 }
 
 function emptyCounts(): FindingCounts {
@@ -1480,6 +1488,7 @@ async function runScopedReview(
     return cancelledReviewResult({ repo, baseRef, ci, client }, beforeLaunchSig, scope);
   }
 
+  opts.beforeLaunch?.();
   const startedAt = new Date().toISOString();
   const follower = client === 'codex' ? followCodex(env, repo, eventsFile, Date.now() - 1000, null) : null;
   const exit = await runReviewProcess(command, repo, env, ci || json, cancellation);
@@ -1604,32 +1613,126 @@ async function runScopedReview(
   };
 }
 
+const shortSha = (sha: string) => sha.slice(0, 12);
+
+function baseText({ baseRef, baseCommit, effectiveBaseCommit }: StandaloneReviewResult): string {
+  if (!effectiveBaseCommit) return baseRef;
+  return baseCommit && baseCommit !== effectiveBaseCommit
+    ? `${baseRef} (merge-base ${shortSha(effectiveBaseCommit)}, ref ${shortSha(baseCommit)})`
+    : `${baseRef} (${shortSha(effectiveBaseCommit)})`;
+}
+
+function statusText({ status, blocking }: StandaloneReviewResult): string {
+  if (status !== 'findings') return status;
+  return blocking ? 'findings (blocking Critical/High)' : 'findings (Medium/Low only)';
+}
+
+// What the review ran on and how it ended, as label and value.
+function reviewFacts(result: StandaloneReviewResult): Array<[string, string]> {
+  const { counts, status } = result;
+  const facts: Array<[string, string]> = [];
+  if (result.baseRef) facts.push(['Base', sanitize(baseText(result))]);
+  if (result.headCommit) facts.push(['Head', shortSha(result.headCommit)]);
+  if (result.client) facts.push(['Client', CLIENT_LABEL[result.client]]);
+  facts.push(['Files reviewed', String(result.filesReviewed)]);
+  if (result.reportPath) facts.push(['Report', sanitize(result.reportPath)]);
+  facts.push(['Status', statusText(result)]);
+  if (counts.total > 0 || status === 'clean' || status === 'findings') {
+    facts.push(['Findings', `Critical ${counts.critical}, High ${counts.high}, Medium ${counts.medium}, Low ${counts.low} (total ${counts.total})`]);
+  }
+  return facts;
+}
+
 export function formatReviewSummary(result: StandaloneReviewResult): string {
-  const lines: string[] = ['Straddle payment review'];
-  const shortSha = (sha: string | null) => (sha ? sha.slice(0, 12) : 'unknown');
-  if (result.baseRef) {
-    const baseDetail = result.effectiveBaseCommit
-      ? result.baseCommit && result.baseCommit !== result.effectiveBaseCommit
-        ? `${result.baseRef} (merge-base ${shortSha(result.effectiveBaseCommit)}, ref ${shortSha(result.baseCommit)})`
-        : `${result.baseRef} (${shortSha(result.effectiveBaseCommit)})`
-      : result.baseRef;
-    lines.push(`  Base            ${sanitize(baseDetail)}`);
-  }
-  if (result.headCommit) lines.push(`  Head            ${shortSha(result.headCommit)}`);
-  if (result.client) lines.push(`  Client          ${CLIENT_LABEL[result.client]}`);
-  lines.push(`  Files reviewed  ${result.filesReviewed}`);
-  if (result.reportPath) lines.push(`  Report          ${sanitize(result.reportPath)}`);
-  const statusDetail = result.status === 'findings'
-    ? (result.blocking ? 'findings (blocking Critical/High)' : 'findings (Medium/Low only)')
-    : result.status;
-  lines.push(`  Status          ${statusDetail}`);
-  if (result.counts.total > 0 || result.status === 'clean' || result.status === 'findings') {
-    lines.push(`  Findings        Critical ${result.counts.critical}, High ${result.counts.high}, Medium ${result.counts.medium}, Low ${result.counts.low} (total ${result.counts.total})`);
-  }
+  const lines = ['Straddle payment review', ...reviewFacts(result).map(([label, value]) => `  ${label.padEnd(16)}${value}`)];
   for (const finding of result.findings) {
     lines.push(`    [${finding.severity.toUpperCase()}] ${sanitize(finding.location)} - ${sanitize(finding.impact)}`);
     lines.push(`      Fix: ${sanitize(finding.fix)}`);
   }
   if (result.reason) lines.push(`  Detail          ${sanitize(result.reason)}`);
   return lines.join('\n');
+}
+
+const DIFF_MAX_FILES = 200;
+const DIFF_MAX_BYTES = 256 * 1024;
+const DIFF_MAX_LINES = 200;
+
+export interface ReviewedDiff { readonly text: string; readonly note?: string }
+
+// Redacts the old text and the new text each as a whole, because a label can sit on the line above its value.
+function redactDiff(diff: string): string {
+  const rows = diff.split('\n').map((raw) => {
+    const line = sanitizeOneLine(raw.replace(/\r$/, ''));
+    const mark = /^[ +-]/.test(line) ? 1 : 0;
+    return { mark: line.slice(0, mark), text: line.slice(mark) };
+  });
+  for (const otherSide of ['+', '-']) {
+    const side = rows.filter((row) => row.mark !== otherSide);
+    const safe = redact(side.map((row) => row.text).join('\n'), { prose: true }).split('\n');
+    for (const [i, row] of side.entries()) row.text = safe[i]!;
+  }
+  return rows.map(({ mark, text }) => mark + text).join('\n');
+}
+
+// Git's output, cut after the last whole line that fits `limit` bytes.
+function gitUpTo(repo: string, args: string[], env: NodeJS.ProcessEnv, limit: number): { text: string; cut: boolean } {
+  try {
+    return { text: gitRaw(repo, args, env, undefined, limit).toString('utf8'), cut: false };
+  } catch (error) {
+    const partial = field(error, 'stdout');
+    if (field(error, 'code') !== 'ENOBUFS' || !Buffer.isBuffer(partial)) throw error;
+    return { text: partial.subarray(0, partial.lastIndexOf('\n') + 1).toString('utf8'), cut: true };
+  }
+}
+
+// The diff behind a saved report. It names only the files the review kept, so --exclude and sensitive paths stay out.
+export function readReviewedUnifiedDiff(result: StandaloneReviewResult, env: NodeJS.ProcessEnv = process.env): ReviewedDiff | null {
+  const { repository, effectiveBaseCommit: base, headCommit: head, changedFiles, reportPath } = result;
+  if (!reportPath || !base || !head || !changedFiles.length) return null;
+  const paths = changedFiles.slice(0, DIFF_MAX_FILES).map((change) => change.path);
+  try {
+    const { text, cut } = gitUpTo(repository, [
+      '--literal-pathspecs', '-c', 'core.quotePath=false',
+      'diff-tree', '-p', '--relative', '--no-renames', '--no-textconv', '--no-ext-diff', base, head, '--', ...paths,
+    ], env, DIFF_MAX_BYTES);
+    const shortened = cut || paths.length < changedFiles.length;
+    return { text: redactDiff(text), note: shortened ? `This diff is shortened. Run \`git diff ${shortSha(base)} ${shortSha(head)}\` to see all of it.` : undefined };
+  } catch (error) {
+    return { text: '', note: `Couldn't read the reviewed diff: ${failure(error)}` };
+  }
+}
+
+const REVIEW_TONE: Record<StandaloneReviewResult['status'], BadgeTone> = {
+  clean: 'success', findings: 'warning', incomplete: 'danger', error: 'danger', cancelled: 'muted',
+};
+const SEVERITY_TONE: Record<FindingSeverity, BadgeTone> = { critical: 'danger', high: 'danger', medium: 'warning', low: 'muted' };
+
+function diffSections({ text, note }: ReviewedDiff): ScrollbackSection[] {
+  return [
+    { kind: 'diff', heading: 'Reviewed diff', unifiedDiff: text, maxLines: DIFF_MAX_LINES },
+    { kind: 'bullets', items: note ? [note] : [], tone: 'muted' },
+  ];
+}
+
+function findingSection({ severity, location, impact, fix }: ReviewFinding, index: number): ScrollbackSection {
+  return {
+    kind: 'key-values',
+    heading: index === 0 ? 'Findings' : undefined,
+    rows: [[severity.toUpperCase(), location, SEVERITY_TONE[severity]], ['Impact', impact], ['Fix', fix]],
+  };
+}
+
+// The diff comes first, so a long one never scrolls the result and its findings away from the prompt.
+export function reviewScrollbackDocument(result: StandaloneReviewResult, diff: ReviewedDiff | null): ScrollbackDocument {
+  const tone = result.status === 'findings' && result.blocking ? 'danger' : REVIEW_TONE[result.status];
+  const facts = reviewFacts(result).map(([label, value]) => (label === 'Status' ? [label, value, tone] as const : [label, value] as const));
+  return {
+    title: 'Straddle payment review',
+    status: { tone, label: statusText(result) },
+    sections: [
+      ...(diff ? diffSections(diff) : []),
+      { kind: 'key-values', heading: 'Result', rows: result.reason ? [...facts, ['Detail', result.reason]] : facts },
+      ...result.findings.map(findingSection),
+    ],
+  };
 }
