@@ -14,8 +14,8 @@ import {
   type Blocked,
 } from './agent-choice.ts';
 import {
-  actionableAuditFindings, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
-  type AuditFinding, type AuditRemediationDiff,
+  actionableAuditFindings, auditFindingsScrollbackDocument, compareAuditReports, formatSeverityLabel, parseAuditReport, parseFindingSelection,
+  type AuditFinding, type AuditRemediationDiff, type ParsedAuditReport,
 } from './audit.ts';
 import {
   PLUGIN_RELEASES, bundleLabel, cachedVersion, compareUrl, downloadRelease, editedCopy, editedDir, isOffline, listReleases, loadCachedRelease, loadLocalBundle, newerOutsideRange, pickRelease,
@@ -211,6 +211,13 @@ function row(io: Prompter, label: string, value: string): void {
   io.say(`  ${label.padEnd(18)}${sanitize(value)}`);
 }
 
+// Prints a styled report in a capable terminal, or the lines `plain` prints anywhere else.
+async function sayReport(io: Prompter, doc: ScrollbackDocument, plain: () => void): Promise<void> {
+  const styled = await renderScrollbackReport(doc, io.scrollback);
+  if (styled) io.say(styled.trimEnd());
+  else plain();
+}
+
 function answerText(answer: Answer, evidence: string[]): string {
   if (answer.source === 'developer') return `${answer.value} (you)`;
   return evidence.length ? `${answer.value} (detected: ${evidence.join(', ')})` : answer.value;
@@ -404,7 +411,7 @@ async function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['co
     : 'Choose Change detected context to fix language or framework, or Privacy and data to see what stays local.';
   const intro = welcomeIntro(program, existingMenu);
   const title = `Straddle Wizard ${WIZARD_VERSION}`;
-  const styled = await renderScrollbackReport({
+  await sayReport(io, {
     title,
     subtitle: intro,
     sections: [
@@ -412,24 +419,18 @@ async function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['co
       { kind: 'bullets', items: errors, tone: 'warning' },
       { kind: 'bullets', items: [privacy.join(' '), overview.permissions, adjust] },
     ],
-  }, io.scrollback);
-  if (styled) {
-    io.say(styled.trimEnd());
+  }, () => {
+    io.say(io.bold(title));
+    io.say(intro);
     io.say();
-    return;
-  }
-  io.say(io.bold(title));
-  io.say(intro);
-  io.say();
-  for (const [label, value] of rows) row(io, label, value);
-  if (errors.length) {
+    for (const [label, value] of rows) row(io, label, value);
+    if (errors.length) {
+      io.say();
+      for (const err of errors) io.say(`  ${sanitize(err)}`);
+    }
     io.say();
-    for (const err of errors) io.say(`  ${sanitize(err)}`);
-  }
-  io.say();
-  for (const line of privacy) io.say(`  ${line}`);
-  io.say(`  ${overview.permissions}`);
-  io.say(`  ${adjust}`);
+    for (const line of [...privacy, overview.permissions, adjust]) io.say(`  ${line}`);
+  });
   io.say();
 }
 
@@ -2127,9 +2128,7 @@ function printPlainRun(io: Prompter, { title, rows, now, observed, program, plai
 }
 
 async function printRun(io: Prompter, run: RunView): Promise<void> {
-  const styled = await renderScrollbackReport(runDocument(run), io.scrollback);
-  if (styled) io.say(styled.trimEnd());
-  else printPlainRun(io, run);
+  await sayReport(io, runDocument(run), () => printPlainRun(io, run));
   const note = eventNote(run.now);
   if (note) io.say(`  ${note}`);
 }
@@ -3242,27 +3241,53 @@ function formatAuditFindingLine(finding: AuditFinding): string {
   return `#${finding.number} [${formatSeverityLabel(finding.severity)}]${loc}${desc}`;
 }
 
-function printAuditRemediationSummary(
+async function printActionableFindings(io: Prompter, report: ParsedAuditReport, actionable: AuditFinding[]): Promise<void> {
+  const title = `Actionable Critical and High findings (${AUDIT_REPORT})`;
+  await sayReport(io, auditFindingsScrollbackDocument({ ...report, findings: actionable }, title), () => {
+    io.say(io.bold(title));
+    for (const f of actionable) io.say(`  ${formatAuditFindingLine(f)}`);
+  });
+  io.say();
+}
+
+function remediationNote({ reportChanged, selectedStillOpen }: AuditRemediationDiff): string | undefined {
+  if (!reportChanged) return `Note: ${AUDIT_REPORT} was not updated during remediation, so open findings remain listed as remaining.`;
+  if (selectedStillOpen.length) return `Selected findings still open: ${selectedStillOpen.map((f) => `#${f.number}`).join(', ')}.`;
+  return undefined;
+}
+
+async function printAuditRemediationSummary(
   io: Prompter,
   selectedNumbers: readonly number[],
   diff: AuditRemediationDiff,
   reviewOutcome: string,
-): void {
-  io.say(io.bold('Audit remediation summary'));
-  row(io, 'Selected', selectedNumbers.map((n) => `#${n}`).join(', '));
-  row(io, 'Resolved', diff.resolved.length ? `${diff.resolved.length}` : 'none');
-  for (const f of diff.resolved) io.say(`    ${formatAuditFindingLine(f)}`);
-  if (diff.previouslyResolved.length) {
-    row(io, 'Earlier resolved', `${diff.previouslyResolved.length}`);
-  }
-  row(io, 'Remaining', diff.remaining.length ? `${diff.remaining.length}` : 'none');
-  for (const f of diff.remaining) io.say(`    ${formatAuditFindingLine(f)}`);
-  if (!diff.reportChanged) {
-    io.say(`  Note: ${AUDIT_REPORT} was not updated during remediation, so open findings remain listed as remaining.`);
-  } else if (diff.selectedStillOpen.length) {
-    io.say(`  Selected findings still open: ${diff.selectedStillOpen.map((f) => `#${f.number}`).join(', ')}.`);
-  }
-  row(io, 'Payment review', sanitizeOneLine(reviewOutcome));
+): Promise<void> {
+  const { resolved, previouslyResolved, remaining, reportStatus } = diff;
+  const selected = ['Selected', selectedNumbers.map((n) => `#${n}`).join(', ')] as const;
+  const earlier = previouslyResolved.length ? [['Earlier resolved', `${previouslyResolved.length}`] as const] : [];
+  const review = ['Payment review', sanitizeOneLine(reviewOutcome)] as const;
+  const note = remediationNote(diff);
+  const doc = auditFindingsScrollbackDocument(
+    { status: reportStatus, hasFindingsSection: true, findings: [...resolved, ...remaining] }, 'Audit remediation summary',
+  );
+  await sayReport(io, {
+    ...doc,
+    sections: [
+      { kind: 'key-values', rows: [selected, ...earlier, review] },
+      ...doc.sections,
+      { kind: 'bullets', items: note ? [note] : [], tone: 'warning' },
+    ],
+  }, () => {
+    io.say(io.bold(doc.title));
+    row(io, ...selected);
+    row(io, 'Resolved', `${resolved.length || 'none'}`);
+    for (const f of resolved) io.say(`    ${formatAuditFindingLine(f)}`);
+    for (const [label, value] of earlier) row(io, label, value);
+    row(io, 'Remaining', `${remaining.length || 'none'}`);
+    for (const f of remaining) io.say(`    ${formatAuditFindingLine(f)}`);
+    if (note) io.say(`  ${note}`);
+    row(io, ...review);
+  });
   io.say();
 }
 
@@ -3299,9 +3324,7 @@ async function maybeOfferAuditRemediation(
     return;
   }
 
-  io.say(io.bold(`Actionable Critical and High findings (${AUDIT_REPORT})`));
-  for (const f of actionable) io.say(`  ${formatAuditFindingLine(f)}`);
-  io.say();
+  await printActionableFindings(io, beforeReport, actionable);
 
   const allLabel = actionable.map((f) => `#${f.number}`).join(', ');
   auditFollowUp = true;
@@ -3518,7 +3541,7 @@ async function maybeOfferAuditRemediation(
     reviewOutcome = `skipped (${baselineReason ?? 'unavailable'}; run \`${wizardCommandPrefix(opts)} review --base <pre-fix-commit>\` after committing)`;
   }
 
-  printAuditRemediationSummary(io, selectedNumbers, diff, reviewOutcome);
+  await printAuditRemediationSummary(io, selectedNumbers, diff, reviewOutcome);
 }
 
 function planIntegrationType(receipt: Receipt) {
@@ -6501,7 +6524,7 @@ async function runUpgradeFlow(
     bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
   });
 
-  io.say(await formatUpgradeReportScrollback(report, { output: io.output, env: opts.env, plain: io.display === 'lines' }));
+  io.say(await formatUpgradeReportScrollback(report, io.scrollback));
   io.say();
   if (journeyEnvironment(opts) === 'production') {
     io.say(`Run \`${wizardCmd('upgrade', opts)} --env sandbox\` to apply an SDK upgrade or add a feature.`);

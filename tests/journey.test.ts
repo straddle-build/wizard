@@ -2472,22 +2472,20 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     }
   });
 
-  // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR
-  // so the boxes carry no escape codes.
-  async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[]): Promise<string> {
+  // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR.
+  async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[], plain = false): Promise<string> {
     const release = await acquireRunner();
-    const saved = process.env.NO_COLOR;
-    process.env.NO_COLOR = '1';
+    const saved = process.env;
+    process.env = { ...saved, NO_COLOR: '1', CI: '', TERM: 'xterm-256color' };
     try {
       let text = '';
       const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, write: (chunk: string) => { text += chunk; return true; } });
       const answers = new PassThrough();
       answers.end(input.join('\n') + '\n');
-      await run({ ...opts, io: new Prompter(answers, output) });
+      await run({ ...opts, io: new Prompter(answers, output, plain) });
       return text;
     } finally {
-      if (saved === undefined) delete process.env.NO_COLOR;
-      else process.env.NO_COLOR = saved;
+      process.env = saved;
       release();
     }
   }
@@ -2643,6 +2641,22 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       assert.equal(await done, 130, plain.written());
       assert.ok(plain.modes.every(({ altScreen }) => !altScreen));
     }
+  });
+
+  test("a run's steps print as a table in a terminal and as the piped lines with --plain, without a step file's escape sequences", async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-setup.md': SETUP_FILE.replace('Status: complete', 'Status: complete \x1b]0;pwned\x07now') });
+    const options = { repo, env: CONFIGURED, bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false };
+    // Cancel at "Start fresh or resume?".
+    const steps = (out: string) => out.slice(out.indexOf('This repo already has'), out.indexOf('Start fresh or resume?'));
+    const styled = steps(await inTerminal((opts) => start('integration', opts), options, ['3']));
+    const plain = steps(await inTerminal((opts) => start('integration', opts), options, ['3'], true));
+    const piped = steps((await runWizard(['integration'], { cwd: repo, env: CONFIGURED, input: ['3'] })).stdout);
+
+    assert.match(plain, /\n +Setup +straddle-setup\.md: Status: complete now · no handoff reported · progress not observable\n/);
+    assert.equal(plain, piped);
+    if (canRunTuiTests()) assert.match(stripAnsi(styled), /\nSteps\n[^]*│ Step +│ File +│ Handoff +│ Progress +│\n[^]*│ ○ Setup +│ straddle-setup\.md/);
+    for (const out of [styled, plain, piped]) assert.doesNotMatch(out, /pwned|\x1b\]/);
   });
 
   test('in a terminal the end-of-session report renders the Audit report boxed; a pipe still prints none of it', async () => {
