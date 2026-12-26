@@ -32,7 +32,9 @@ import { handleQuickstartInterrupt, runQuickstart } from './quickstart.ts';
 import { sandboxEnv } from './sandbox.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
-import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
+import {
+  PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, playbookListScrollbackDocument, playbookScrollbackDocument, resolvePlaybook,
+} from './playbooks.ts';
 import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
 import { ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
@@ -41,7 +43,9 @@ import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSki
 import { generatePrSummary } from './summary.ts';
 import { discardPending, numberedLine, spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
-import { createInlinePrompter, shouldUseInlineTuiPrompt } from './tui-prompt.ts';
+import { isCIEnv } from './tui-app.ts';
+import { createInlinePrompter, shouldUseInlineTuiPrompt, type InlineSpinnerHandle } from './tui-prompt.ts';
+import { renderScrollbackReport, shouldUseTuiScrollback } from './tui-scrollback.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
@@ -290,15 +294,12 @@ if (positionals[0] === 'playbook') {
   if (name === undefined || positionals.length > 2) {
     failDiscovery(json, 'invalid_arguments', `Use \`${prefix} playbook list\` or \`${prefix} playbook <name>\`.`, PLAYBOOK_SLUGS);
   }
-  let output: string;
-  if (name === 'list') {
-    output = formatPlaybookList(json);
-  } else {
-    const guide = resolvePlaybook(name);
-    if (!guide) failDiscovery(json, 'unknown_playbook', `Unknown playbook. Run \`${prefix} playbook list\` to see the guides.`, PLAYBOOK_SLUGS);
-    output = formatPlaybook(guide, json);
-  }
-  await new Promise<void>((done) => process.stdout.write(`${output}\n`, () => done()));
+  const guide = resolvePlaybook(name);
+  if (name !== 'list' && !guide) failDiscovery(json, 'unknown_playbook', `Unknown playbook. Run \`${prefix} playbook list\` to see the guides.`, PLAYBOOK_SLUGS);
+  const report = json ? null
+    : await renderScrollbackReport(guide ? playbookScrollbackDocument(guide) : playbookListScrollbackDocument(), { env, plain: values.plain });
+  const output = report ?? `${guide ? formatPlaybook(guide, json) : formatPlaybookList(json)}\n`;
+  await new Promise<void>((done) => process.stdout.write(output, () => done()));
   process.exit(0);
 }
 
@@ -1079,11 +1080,11 @@ async function main(): Promise<number> {
     const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
     if (!envChoice.ok) fail(envChoice.message, 2);
     const explicitEnvironment = values.env !== undefined ? envChoice.environment : undefined;
-    return runDoctorCommand({ env, json: Boolean(values.json), ...(explicitEnvironment ? { environment: explicitEnvironment } : {}) });
+    return runDoctorCommand({ env, json: Boolean(values.json), plain: Boolean(values.plain), ...(explicitEnvironment ? { environment: explicitEnvironment } : {}) });
   }
   if (isMcpTutorial) {
     rejectUnsupportedOptions(`${prefix} mcp tutorial`, ['json', 'plain']);
-    return runMcpTutorial({ env, json: Boolean(values.json) });
+    return runMcpTutorial({ env, json: Boolean(values.json), plain: Boolean(values.plain) });
   }
   if (isStatus) rejectUnsupportedOptions(`${prefix} status`, ['dir', 'exclude', 'bundle', 'json', 'plain', 'env', 'no-input']);
   if (isSummary) rejectUnsupportedOptions(`${prefix} summary`, ['dir', 'exclude', 'json', 'plain', 'env', 'no-input']);

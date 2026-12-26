@@ -1,4 +1,5 @@
 import { wizardCommandTokens } from './command.ts';
+import type { ScrollbackDocument } from './tui-scrollback.ts';
 
 export const PLAYBOOKS_OVERVIEW_URL = 'https://docs.straddle.com/playbooks/overview';
 export const PLAYBOOK_SCHEMA_VERSION = 1;
@@ -175,6 +176,41 @@ export function formatPlaybook(guide: PlaybookGuide, json: boolean): string {
     '',
     `Source: ${guide.sourceUrl}`,
   ].join('\n');
+}
+
+export function playbookListScrollbackDocument(): ScrollbackDocument {
+  return {
+    title: 'Payment operations playbooks',
+    subtitle: GUIDE_ONLY,
+    sections: [
+      {
+        kind: 'table',
+        headers: ['Playbook', 'Answers', 'Evidence'],
+        rows: PLAYBOOKS.map(({ slug, answers, evidence }) => [slug, answers, evidence.filter(item => item !== SCOPE).join(' ')]),
+      },
+      {
+        kind: 'key-values',
+        rows: [
+          ['Evidence for all', SCOPE],
+          ['Open one', `${command.join(' ')} playbook <name>`],
+          ['Overview', PLAYBOOKS_OVERVIEW_URL],
+        ],
+      },
+    ],
+  };
+}
+
+export function playbookScrollbackDocument(guide: PlaybookGuide): ScrollbackDocument {
+  return {
+    title: guide.title,
+    subtitle: guide.answers,
+    sections: [
+      { kind: 'bullets', heading: 'Evidence for the investigation', items: guide.evidence },
+      { kind: 'bullets', heading: 'Time basis', items: [guide.timeBasis] },
+      { kind: 'bullets', heading: 'Caveats', items: guide.caveats, tone: 'warning' },
+      { kind: 'key-values', rows: [['Execution', guide.executionNote], ['Source', guide.sourceUrl]] },
+    ],
+  };
 }
 
 export function formatDiscoveryError(

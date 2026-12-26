@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { API_MCP_URL } from '../src/clients.ts';
 import {
   MCP_PROTOCOL_VERSION,
@@ -15,6 +18,8 @@ import {
   type McpTutorialResult,
 } from '../src/mcp-tutorial.ts';
 import { WIZARD_VERSION } from '../src/version.ts';
+import { CLI } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 interface CapturedRequest {
   method: string;
@@ -628,4 +633,70 @@ test('never reads .env or client credential stores and preserves repo and HOME b
     await server.close();
     rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test('the tutorial prints a styled result in a capable terminal and the same plain result as before with --plain, CI or a pipe', tuiTestOptions(10_000), async () => {
+  const secret = 'sk_test_scrollback_secret_424242';
+  const replies: Array<[number, object]> = [
+    [200, { protocolVersion: MCP_PROTOCOL_VERSION }], [202, {}], [200, { structuredContent: SANDBOX_CONTEXT }],
+  ];
+  const run = async (status: number, options: { plain?: boolean; isTTY?: boolean; env?: NodeJS.ProcessEnv } = {}) => {
+    let output = '';
+    let call = 0;
+    const code = await runMcpTutorial({
+      plain: options.plain,
+      env: { STRADDLE_API_KEY: secret, TERM: 'xterm-256color', ...options.env },
+      stdout: { isTTY: options.isTTY ?? true, columns: 100, write: (chunk: string | Uint8Array) => { output += String(chunk); return true; } },
+      fetch: async () => {
+        if (status !== 200) return new Response('remote body', { status });
+        const [replyStatus, result] = replies[call++]!;
+        return replyStatus === 202 ? new Response(null, { status: 202 })
+          : new Response(JSON.stringify({ jsonrpc: '2.0', id: call === 1 ? 1 : 2, result }), { headers: { 'Content-Type': 'application/json' } });
+      },
+    });
+    return { code, output };
+  };
+
+  for (const [status, exitCode, expected] of [
+    [200, 0, [/Verified +Straddle MCP tutorial/, /✓ Environment +sandbox \(verified\)/, /No repository files or client settings were modified\./]],
+    [401, 1, [/Key rejected +Straddle MCP tutorial/, /× Result +Hosted Straddle API MCP rejected the bearer credential/, /Next steps/, /straddle auth status --agent/]],
+  ] as const) {
+    const styled = await run(status);
+    assert.equal(styled.code, exitCode);
+    assert.match(styled.output, /\x1b\[[0-9;]*38;5;/);
+    assert.doesNotMatch(styled.output, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+    const text = stripAnsi(styled.output);
+    for (const pattern of [/https:\/\/mcp\.straddle\.com\/mcp/, ...expected]) assert.match(text, pattern);
+    assert.ok(!text.includes(secret) && !text.includes('Acme Sandbox Private Corp') && !text.includes('remote body'));
+
+    const piped = await run(status, { isTTY: false });
+    assert.match(piped.output, /^Straddle MCP tutorial \(read-only Sandbox check\)\n  Endpoint       https:\/\/mcp\.straddle\.com\/mcp\n  Auth mode      direct bearer \(STRADDLE_API_KEY\)\n/);
+    assert.doesNotMatch(piped.output, /\x1b/);
+    for (const options of [{ plain: true }, { env: { CI: '1' } }]) assert.deepEqual(await run(status, options), piped);
+  }
+});
+
+test('the live status line ends before the result prints, and never appears with --plain or --json', tuiTestOptions(20_000), async () => {
+  const terminal = `data:text/javascript,${encodeURIComponent(`
+    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
+    globalThis.fetch = () => new Promise(done => setTimeout(done, 600, new Response(null, { status: 401 })));
+  `)}`;
+  const run = async (...flags: string[]) => {
+    const child = spawn(process.execPath, ['--import', terminal, CLI, 'mcp', 'tutorial', ...flags], {
+      env: { PATH: process.env.PATH, HOME: tmpdir(), TERM: 'xterm-256color', STRADDLE_WIZARD_BUNDLE: '' }, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 1);
+    return output;
+  };
+  const live = await run();
+  const result = live.indexOf('Straddle MCP tutorial');
+  assert.match(live.slice(0, result), /Verifying/);
+  assert.doesNotMatch(live, /\x1b\[\?1049h/);
+  assert.doesNotMatch(live.slice(result), /Verifying|\x1b\[(?![0-9;]*m)/);
+  assert.match(stripAnsi(live.slice(result)), /requires authentication[^]*Next steps/);
+  for (const flag of ['--plain', '--json']) assert.doesNotMatch(await run(flag), /Verifying|\x1b/);
 });
