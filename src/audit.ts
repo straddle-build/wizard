@@ -3,6 +3,8 @@ import { wizardCommandPrefix } from './command.ts';
 import { outsideFence } from './events.ts';
 import { REVIEW_SKILL, isSkillId, type ProgramName, type SkillName } from './programs.ts';
 import { header, section, tableRows } from './markdown.ts';
+import type { ScrollbackDocument, ScrollbackSection } from './tui-scrollback.ts';
+import type { BadgeTone } from './tui-theme.ts';
 import { sanitize } from './tui.ts';
 
 export const DEFAULT_AUDIT_AREA = 'full';
@@ -234,6 +236,50 @@ export function parseAuditReport(reportText: string): ParsedAuditReport {
   }
 
   return { status, hasFindingsSection, findings };
+}
+
+const SEVERITY_TONE: Record<AuditSeverity, BadgeTone> = { critical: 'danger', high: 'danger', medium: 'warning', low: 'muted' };
+
+function severityRows(findings: readonly AuditFinding[]): (readonly [string, string, BadgeTone])[] {
+  return [...AUDIT_SEVERITIES, null].flatMap((severity) => {
+    const count = findings.filter((finding) => finding.severity === severity).length;
+    return count ? [[formatSeverityLabel(severity), String(count), severity ? SEVERITY_TONE[severity] : 'warning'] as const] : [];
+  });
+}
+
+function findingsTable(heading: string, findings: readonly AuditFinding[]): ScrollbackSection {
+  return {
+    kind: 'table',
+    heading: `${heading} (${findings.length})`,
+    headers: ['#', 'Severity', 'Location', 'Category', 'Finding'],
+    rows: findings.map(({ number, severity, fileLine, category, finding }) => [String(number), formatSeverityLabel(severity), fileLine, category, finding]),
+  };
+}
+
+// Only a report that says so, or whose findings are all resolved, is shown as clean.
+function auditBadge({ status, findings }: ParsedAuditReport, open: readonly AuditFinding[]): NonNullable<ScrollbackDocument['status']> {
+  if (open.length) {
+    const urgent = open.some(({ severity }) => severity === 'critical' || severity === 'high');
+    return { tone: urgent ? 'danger' : 'warning', label: `${open.length} open` };
+  }
+  const state = status?.toLowerCase();
+  if (state === 'clean') return { tone: 'success', label: state };
+  if (state === 'blocked') return { tone: 'danger', label: state };
+  return findings.length ? { tone: 'success', label: 'all resolved' } : { tone: 'warning', label: 'no findings listed' };
+}
+
+export function auditFindingsScrollbackDocument(parsed: ParsedAuditReport, title = 'Straddle audit findings'): ScrollbackDocument {
+  const open = parsed.findings.filter(({ status }) => status === 'open');
+  const resolved = parsed.findings.filter(({ status }) => status === 'resolved');
+  return {
+    title,
+    status: auditBadge(parsed, open),
+    sections: [
+      ...(open.length ? [{ kind: 'key-values', heading: 'Open by severity', rows: severityRows(open) } as const] : []),
+      findingsTable('Open findings', open),
+      findingsTable('Resolved findings', resolved),
+    ],
+  };
 }
 
 export function actionableAuditFindings(findings: readonly AuditFinding[]): AuditFinding[] {

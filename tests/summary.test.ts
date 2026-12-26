@@ -3,12 +3,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { appendEvents } from '../src/events.ts';
 import { redact } from '../src/log.ts';
 import { approvalHash } from '../src/progress.ts';
 import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
 import { PR_SUMMARY_FILE, buildPrSummary, generatePrSummary, writePrSummary } from '../src/summary.ts';
 import { bundleWithoutReview, fakeClients, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 function makePlan(opts?: { approved?: boolean; editAfterApproval?: boolean; extraDecision?: string }): { text: string; hash: string } {
   const base = [
@@ -768,6 +770,45 @@ test('wizard summary CLI prints redacted markdown, supports --dir/--exclude/--js
   assert.equal(symRun.code, 1);
   assert.match(symRun.stderr, /isn't a regular file/);
   assert.equal(readFileSync(target, 'utf8'), 'UNTOUCHED\n');
+});
+
+test('summary is styled in a capable terminal, while the file, --plain, --json and other terminals keep the Markdown', tuiTestOptions(20_000), async () => {
+  const repo = nextRepo();
+  const plan = makePlan();
+  const secret = ['sk', 'live', 'SCROLLBACK11223344'].join('_');
+  writeFiles(repo, {
+    'straddle-setup.md': '# Straddle Setup report\n\nStatus: complete\n',
+    'straddle-integration-plan.md': plan.text,
+    'straddle-integration-report.md': [
+      '# Straddle integration report', '', 'Status: complete', 'Plan: straddle-integration-plan.md', `Plan hash: ${plan.hash}`, '',
+      '## Changed files', '| File | Change, in one line | Plan row |', '| --- | --- | --- |', `| \`src/straddle.ts\` | client setup (${secret}) | 1 |`,
+    ].join('\n'),
+  });
+  const run = (args: string[] = [], env: Record<string, string> = {}) =>
+    runWizard(['summary', '--dir', repo, ...args], { cwd: repo, tty: true, env: { TERM: 'xterm-256color', ...env } });
+
+  const styled = await run();
+  assert.equal(styled.code, 0, styled.stderr);
+  const file = join(repo, PR_SUMMARY_FILE);
+  const markdown = readFileSync(file, 'utf8');
+  assert.match(markdown, /^# Straddle PR & Compliance Summary$/m);
+  assert.match(styled.stdout, /\x1b\[[0-9;]*m/);
+  assert.doesNotMatch(styled.stdout, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+  const text = stripAnsi(styled.stdout);
+  assert.match(text, /^Straddle PR & Compliance Summary$/m);
+  assert.match(text, /src\/straddle\.ts/);
+  assert.doesNotMatch(text, /^#|\*\*|SCROLLBACK11223344/m);
+
+  for (const [args, env] of [[['--plain'], {}], [[], { CI: '1' }], [[], { TERM: 'dumb' }]] as const) {
+    assert.equal((await run([...args], env)).stdout, markdown, JSON.stringify([args, env]));
+  }
+  assert.equal(JSON.parse((await run(['--json'])).stdout).markdown, markdown);
+  assert.equal(readFileSync(file, 'utf8'), markdown);
+
+  const blocked = await run(['--exclude', PR_SUMMARY_FILE]);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stderr, /--exclude/);
+  assert.equal(blocked.stdout, styled.stdout);
 });
 
 test('completed journey and finishWithoutGoLive write straddle-pr-summary.md and degrade gracefully when blocked', async () => {

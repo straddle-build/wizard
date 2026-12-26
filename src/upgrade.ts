@@ -10,7 +10,9 @@ import { discover, globPattern, isStraddleSdkVersion, openRegular, type RepoFact
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
 import { ADD_CONTRACT_FILES, CONTRACT_FILES, UPGRADE_REPORT } from './programs.ts';
-import { card, paint, sanitize, type Look } from './tui.ts';
+import { renderScrollbackReport, type ScrollbackDocument, type ScrollbackOptions, type ScrollbackSection } from './tui-scrollback.ts';
+import type { BadgeTone } from './tui-theme.ts';
+import { sanitize } from './tui.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { wizardCmd } from './command.ts';
 
@@ -1771,120 +1773,127 @@ function installedVersionSummary(sdk: UpgradeSdkReport): string {
   return sdk.declaredVersion ? `unknown (${cleanText(sdk.declaredVersion, 40)})` : 'unknown';
 }
 
-export function formatUpgradeReportText(report: UpgradeReport, options?: { look?: Look | null }): string {
-  const look = options?.look ?? null;
-  const sdk = report.sdk;
-  const statusText = SDK_STATUS_LABEL[sdk.status];
-  const pkgDisplay = sdk.packageName
-    ? `${cleanText(sdk.packageName, 120)}${sdk.legacyPackage && sdk.recommendedPackage ? ` (legacy -> ${cleanText(sdk.recommendedPackage, 120)})` : ''}`
-    : (sdk.recommendedPackage ? `none (recommended: ${cleanText(sdk.recommendedPackage, 120)})` : 'none');
-  const latestDisplay = sdk.latestVersion ? `${cleanText(sdk.latestVersion, 32)} [${report.sources.registry.source}]` : 'unavailable';
-  const capsDisplay = report.detectedCapabilities.length ? report.detectedCapabilities.join(', ') : 'none detected';
-  const notifDisplay = report.detectedNotifications.length ? report.detectedNotifications.join(', ') : 'none detected';
+function packageSummary({ packageName, legacyPackage, recommendedPackage }: UpgradeSdkReport): string {
+  const recommended = recommendedPackage && cleanText(recommendedPackage, 120);
+  if (!packageName) return recommended ? `none (recommended: ${recommended})` : 'none';
+  return `${cleanText(packageName, 120)}${legacyPackage && recommended ? ` (legacy -> ${recommended})` : ''}`;
+}
 
-  if (look) {
-    const statusStyle = sdk.status === 'up-to-date' ? 'green' : sdk.status === 'major-available' || sdk.legacyPackage ? 'red' : 'yellow';
-    const summaryRows: Array<string | readonly [string, string]> = [
-      ['Status', paint(look, statusStyle, statusText)],
-      ['SDK', pkgDisplay],
-      ['Installed', installedVersionSummary(sdk)],
-      ['Latest', latestDisplay],
-      ...(sdk.upgradeCommand && report.canApplyUpgrade ? [['Upgrade cmd', `\`${cleanText(sdk.upgradeCommand, 140)}\``] as const] : []),
-      ['Capabilities', capsDisplay],
-      ['Notifications', notifDisplay],
-      ...(report.directApi ? [['Direct API', 'Yes (HTTP API calls detected)'] as const] : []),
-    ];
+const UPGRADE_COMMAND = 'Upgrade command';
 
-    const blocks: string[] = [card(look, 'Straddle Upgrade Audit', summaryRows)];
-
-    const requiredRows: string[] = report.requiredChanges.length
-      ? report.requiredChanges.flatMap((item, idx) => {
-        const badge = paint(look, item.severity === 'required' ? 'red' : 'yellow', item.kind === 'breaking-change' ? 'BREAKING' : 'DEPRECATED');
-        const lines = [
-          `${idx + 1}. [${badge}] ${cleanText(item.title, 160)} (${item.source})`,
-          `   ${cleanText(item.summary, 280)}`,
-          `   Action: ${cleanText(item.action, 240)}`,
-        ];
-        if (item.examples?.length) {
-          for (const ex of item.examples.slice(0, 3)) lines.push(`   - ${cleanText(ex, 180)}`);
-          if (item.affectedCount && item.affectedCount > Math.min(3, item.examples.length)) {
-            lines.push(`   - … and ${item.affectedCount - Math.min(3, item.examples.length)} more changes`);
-          }
-        }
-        return lines;
-      })
-      : [paint(look, 'green', 'None detected for your current SDK version and Straddle footprint.')];
-    blocks.push(card(look, `Required Changes (${report.requiredChanges.length})`, requiredRows));
-
-    const optionalRows: string[] = report.optionalFeatures.length
-      ? report.optionalFeatures.map((item, idx) => {
-        const cmdSuffix = item.command ? ` [run: \`${cleanText(item.command)}\`]` : '';
-        return `${idx + 1}. **${cleanText(item.title, 140)}**${cmdSuffix} (${item.source}): ${cleanText(item.summary, 240)}`;
-      })
-      : ['No additional optional features flagged for this repository.'];
-    blocks.push(card(look, `Optional Newly Shipped & Un-adopted Features (${report.optionalFeatures.length})`, optionalRows));
-
-    const sourceRows: Array<string | readonly [string, string]> = [
-      ['Registry', formatSourceBadge(report.sources.registry)],
-      ['Releases', formatSourceBadge(report.sources.releases)],
-      ['Changelog', formatSourceBadge(report.sources.changelog)],
-      ...report.warnings.map((w) => paint(look, 'yellow', `Warning: ${cleanText(w, 260)}`)),
-    ];
-    blocks.push(card(look, 'Data Sources', sourceRows));
-    return blocks.join('\n\n');
-  }
-
-  const lines: string[] = [
-    'Straddle Upgrade Audit',
-    `Status: ${statusText}`,
-    `SDK: ${pkgDisplay}`,
-    `Installed: ${installedVersionSummary(sdk)}`,
-    `Latest: ${latestDisplay}`,
+function upgradeFacts(report: UpgradeReport): (readonly [string, string])[] {
+  const { sdk, detectedCapabilities, detectedNotifications } = report;
+  const facts: (readonly [string, string])[] = [
+    ['SDK', packageSummary(sdk)],
+    ['Installed', installedVersionSummary(sdk)],
+    ['Latest', sdk.latestVersion ? `${cleanText(sdk.latestVersion, 32)} [${report.sources.registry.source}]` : 'unavailable'],
   ];
-  if (sdk.upgradeCommand && report.canApplyUpgrade) lines.push(`Upgrade command: ${cleanText(sdk.upgradeCommand, 140)}`);
-  lines.push(`Detected capabilities: ${capsDisplay}`);
-  lines.push(`Detected notifications: ${notifDisplay}`);
-  if (report.directApi) lines.push('Direct API: detected (no SDK required for HTTP calls, official SDK recommended)');
+  if (sdk.upgradeCommand && report.canApplyUpgrade) facts.push([UPGRADE_COMMAND, cleanText(sdk.upgradeCommand, 140)]);
+  facts.push(
+    ['Detected capabilities', detectedCapabilities.join(', ') || 'none detected'],
+    ['Detected notifications', detectedNotifications.join(', ') || 'none detected'],
+  );
+  if (report.directApi) facts.push(['Direct API', 'detected (no SDK required for HTTP calls, official SDK recommended)']);
+  return facts;
+}
 
-  lines.push('', `Required changes (breaking changes & deprecations) [${report.requiredChanges.length}]:`);
-  if (!report.requiredChanges.length) {
-    lines.push('  None detected.');
-  } else {
-    for (const item of report.requiredChanges) {
-      const tag = item.kind === 'breaking-change' ? 'BREAKING' : 'DEPRECATED';
-      lines.push(`  - [${tag}] ${cleanText(item.title, 160)} (${item.source})`);
-      lines.push(`    ${cleanText(item.summary, 280)}`);
-      lines.push(`    Action: ${cleanText(item.action, 240)}`);
-      if (item.examples?.length) {
-        for (const ex of item.examples.slice(0, 3)) lines.push(`    * ${cleanText(ex, 180)}`);
-        if (item.affectedCount && item.affectedCount > Math.min(3, item.examples.length)) {
-          lines.push(`    * ... and ${item.affectedCount - Math.min(3, item.examples.length)} more changes`);
-        }
-      }
-    }
-  }
+const sourceFacts = ({ registry, releases, changelog }: UpgradeSourcesReport) => [
+  ['Registry', formatSourceBadge(registry)],
+  ['Releases', formatSourceBadge(releases)],
+  ['Changelog', formatSourceBadge(changelog)],
+] as const;
 
-  lines.push('', `Optional newly shipped & un-adopted features [${report.optionalFeatures.length}]:`);
-  if (!report.optionalFeatures.length) {
-    lines.push('  None.');
-  } else {
-    for (const item of report.optionalFeatures) {
-      const cmd = item.command ? ` [run: ${cleanText(item.command)}]` : '';
-      lines.push(`  - ${cleanText(item.title, 140)}${cmd} (${item.source})`);
-      lines.push(`    ${cleanText(item.summary, 260)}`);
-      lines.push(`    Why: ${cleanText(item.relevance, 200)}`);
-    }
-  }
+const GAP_TAG: Record<UpgradeGapItem['kind'], string> = { 'breaking-change': 'BREAKING', deprecation: 'DEPRECATED' };
+const MAX_SHOWN_EXAMPLES = 3;
 
-  lines.push('', 'Data sources:');
-  lines.push(`  Registry: ${formatSourceBadge(report.sources.registry)}`);
-  lines.push(`  Releases: ${formatSourceBadge(report.sources.releases)}`);
-  lines.push(`  Changelog: ${formatSourceBadge(report.sources.changelog)}`);
-  if (report.warnings.length) {
-    lines.push('', 'Warnings:');
-    for (const w of report.warnings) lines.push(`  - ${cleanText(w, 260)}`);
-  }
+function shownExamples({ examples = [], affectedCount = 0 }: UpgradeGapItem): string[] {
+  const shown = examples.slice(0, MAX_SHOWN_EXAMPLES).map((example) => cleanText(example, 180));
+  const hidden = affectedCount - shown.length;
+  return shown.length && hidden > 0 ? [...shown, `... and ${hidden} more changes`] : shown;
+}
+
+function requiredChangeLines(item: UpgradeGapItem): string[] {
+  return [
+    `  - [${GAP_TAG[item.kind]}] ${cleanText(item.title, 160)} (${item.source})`,
+    `    ${cleanText(item.summary, 280)}`,
+    `    Action: ${cleanText(item.action, 240)}`,
+    ...shownExamples(item).map((example) => `    * ${example}`),
+  ];
+}
+
+function optionalFeatureLines(item: UpgradeFeatureItem): string[] {
+  return [
+    `  - ${cleanText(item.title, 140)}${item.command ? ` [run: ${cleanText(item.command)}]` : ''} (${item.source})`,
+    `    ${cleanText(item.summary, 260)}`,
+    `    Why: ${cleanText(item.relevance, 200)}`,
+  ];
+}
+
+export function formatUpgradeReportText(report: UpgradeReport): string {
+  const { requiredChanges, optionalFeatures, warnings } = report;
+  const lines = [
+    'Straddle Upgrade Audit',
+    `Status: ${SDK_STATUS_LABEL[report.sdk.status]}`,
+    ...upgradeFacts(report).map(([label, value]) => `${label}: ${value}`),
+    '', `Required changes (breaking changes & deprecations) [${requiredChanges.length}]:`,
+    ...(requiredChanges.length ? requiredChanges.flatMap(requiredChangeLines) : ['  None detected.']),
+    '', `Optional newly shipped & un-adopted features [${optionalFeatures.length}]:`,
+    ...(optionalFeatures.length ? optionalFeatures.flatMap(optionalFeatureLines) : ['  None.']),
+    '', 'Data sources:',
+    ...sourceFacts(report.sources).map(([label, value]) => `  ${label}: ${value}`),
+  ];
+  if (warnings.length) lines.push('', 'Warnings:', ...warnings.map((warning) => `  - ${cleanText(warning, 260)}`));
   return lines.join('\n');
+}
+
+function upgradeTone({ status, legacyPackage }: UpgradeSdkReport): BadgeTone {
+  if (status === 'major-available' || legacyPackage) return 'danger';
+  return status === 'up-to-date' ? 'success' : 'warning';
+}
+
+type KeyValueRow = Extract<ScrollbackSection, { kind: 'key-values' }>['rows'][number];
+
+function requiredChangeRows(item: UpgradeGapItem): KeyValueRow[] {
+  return [
+    [GAP_TAG[item.kind], `${cleanText(item.title, 160)} (${item.source})`, item.severity === 'required' ? 'danger' : 'warning'],
+    ['Details', cleanText(item.summary, 280)],
+    ['Action', cleanText(item.action, 240)],
+    ...shownExamples(item).map((example, i): KeyValueRow => [i ? '' : 'Examples', example]),
+  ];
+}
+
+function optionalFeatureRows(item: UpgradeFeatureItem): KeyValueRow[] {
+  return [
+    ['Feature', `${cleanText(item.title, 140)} (${item.source})`, 'violet'],
+    ['Details', cleanText(item.summary, 260)],
+    ['Why', cleanText(item.relevance, 200)],
+    ...(item.command ? [['Run', `\`${cleanText(item.command)}\``] as const] : []),
+  ];
+}
+
+function itemSection(heading: string, rows: KeyValueRow[], none: string): ScrollbackSection {
+  return rows.length ? { kind: 'key-values', heading, rows } : { kind: 'bullets', heading, items: [none], tone: 'success' };
+}
+
+export function upgradeScrollbackDocument(report: UpgradeReport): ScrollbackDocument {
+  const { sdk, requiredChanges, optionalFeatures } = report;
+  return {
+    title: 'Straddle Upgrade Audit',
+    status: { tone: upgradeTone(sdk), label: SDK_STATUS_LABEL[sdk.status] },
+    sections: [
+      { kind: 'key-values', rows: upgradeFacts(report).map(([label, value]) => [label, label === UPGRADE_COMMAND ? `\`${value}\`` : value]) },
+      itemSection(`Required changes (${requiredChanges.length})`, requiredChanges.flatMap(requiredChangeRows), 'None detected.'),
+      itemSection(`Optional features (${optionalFeatures.length})`, optionalFeatures.flatMap(optionalFeatureRows), 'None.'),
+      { kind: 'key-values', heading: 'Data sources', rows: sourceFacts(report.sources) },
+      { kind: 'bullets', heading: 'Warnings', items: report.warnings.map((warning) => cleanText(warning, 260)), tone: 'warning' },
+    ],
+  };
+}
+
+// Styled where the terminal supports it, and formatUpgradeReportText anywhere else. Neither ends in a newline.
+export async function formatUpgradeReportScrollback(report: UpgradeReport, opts?: ScrollbackOptions): Promise<string> {
+  const styled = await renderScrollbackReport(upgradeScrollbackDocument(report), opts);
+  return styled?.trimEnd() ?? formatUpgradeReportText(report);
 }
 
 function mdCell(value: string, maxLen = 200): string {
