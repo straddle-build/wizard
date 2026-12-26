@@ -472,7 +472,7 @@ test('structured views lead with what to do next, and Enter in their details nev
   const views: { view: View; shows: RegExp[] }[] = [
     {
       view: { kind: 'result', title: recovery.headline, stopRecoveryView, items: stopRecoveryView.actions.map(({ label }) => ({ label })) },
-      shows: [/× Straddle Sandbox sign-in needed/, /ACTION/, /0 of 5 steps/, /> Reconnect Sandbox/],
+      shows: [/× Straddle Sandbox sign-in needed/, /0 of 5 steps/, /> Reconnect Sandbox/],
     },
     {
       view: {

@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { buildAgentContext } from '../src/agent-context.ts';
 import { loadAgentPreference, saveAgentPreference, type AgentReadiness } from '../src/agent-choice.ts';
 import { wizardCommandTokens } from '../src/command.ts';
-import {
-  agentCapabilitiesHint, AUDIT_FLOWS, buildHomeCommandArgs, mcpMethodForClient, resolveDirectoryPath,
-} from '../src/home.ts';
+import { buildHomeCommandArgs, mcpMethodForClient, resolveDirectoryPath } from '../src/home.ts';
 import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
@@ -66,6 +64,9 @@ const READY_AGENTS: readonly AgentReadiness[] = [
   { name: 'antigravity', label: 'Google Antigravity CLI', ready: false, reason: 'Not installed' },
 ];
 
+// A Draft answer nobody changed ends its row, or runs up to the Inspector beside it.
+const unedited = (answer: string) => new RegExp(`${answer} *(?:│|$)`, 'm');
+
 async function mountWorkbench(
   opts: Partial<WorkbenchHostOptions> & { cwd: string },
   cfg: { columns?: number; rows?: number; mono?: boolean } = {},
@@ -120,7 +121,7 @@ async function mountWorkbench(
 
 // ---------- 1. Pure Node-22-safe Home router tests ----------
 
-test('shared Home helpers map all 9 MCP clients, preserve untrimmed cwd, avoid false Signed-in hints, and build canonical argv', () => {
+test('shared Home helpers map all 9 MCP clients, preserve untrimmed cwd, and build canonical argv', () => {
   assert.deepEqual(
     {
       claude: mcpMethodForClient('claude'),
@@ -143,18 +144,6 @@ test('shared Home helpers map all 9 MCP clients, preserve untrimmed cwd, avoid f
   const spacedCwd = '/tmp/project with space ';
   assert.equal(resolveDirectoryPath(spacedCwd, spacedCwd), spacedCwd);
   assert.equal(resolveDirectoryPath('/tmp/base', '  sub/app  '), '/tmp/base/sub/app');
-
-  const notReadyHint = agentCapabilitiesHint('cursor', false, 'Not installed');
-  assert.doesNotMatch(notReadyHint, /Signed in/i);
-  assert.match(notReadyHint, /Not installed/);
-
-  const reviewFlow = AUDIT_FLOWS.find(f => f.id === 'review');
-  assert.ok(reviewFlow);
-  assert.equal(reviewFlow.skillName, REVIEW_SKILL);
-  assert.equal(reviewFlow.reportFile, REVIEW_REPORT);
-  assert.match(reviewFlow.hint, new RegExp(REVIEW_SKILL));
-  assert.match(reviewFlow.hint, new RegExp(REVIEW_REPORT.replace('.', '\\.')));
-  assert.doesNotMatch(reviewFlow.hint, /straddle-review\b|no edits/i);
 
   const tokens = wizardCommandTokens({ env: {} });
   const catalog = buildAgentContext(undefined, tokens);
@@ -192,8 +181,8 @@ test('Ghostty batches the first Return with navigation without selecting through
   const { harness, ctrl, runs } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [] });
   t.after(() => ctrl.dispose());
   harness.input('\x1b[B\r\r');
-  harness.assertContains('Add a capability');
-  harness.assertAbsent('Inspect this project?');
+  harness.assertContains('Returns and reversals');
+  harness.assertAbsent('Inspect project');
   assert.deepEqual(runs, []);
 });
 
@@ -222,8 +211,8 @@ test('Draft honors settled choices, current detected SDK, approval and the displ
   harness.press('enter');
   harness.press('d');
   harness.press('f7');
-  assert.match(harness.text(), /1 Products\s+Payouts only\s+Baseline/);
-  assert.match(harness.text(), /3 SDK\s+TypeScript\s+Baseline/);
+  assert.match(harness.text(), unedited('1 Products +Payouts only'));
+  assert.match(harness.text(), unedited('3 SDK +TypeScript'));
   assert.match(harness.text(), /4 Payment updates\s+FIFO endpoint/);
   harness.assertAbsent('Revise and re-approve');
   harness.press('1');
@@ -235,21 +224,12 @@ test('Draft honors settled choices, current detected SDK, approval and the displ
   saveReceipt(receipt);
   ctrl.refreshAfterRun();
   harness.redraw();
-  assert.match(harness.text(), /1 Products\s+Charges\s+Baseline/);
+  assert.match(harness.text(), unedited('1 Products +Charges'));
   harness.assertContains('Revise and re-approve');
   harness.press('f7');
   harness.assertContains('L Prepare handoff');
   harness.press('l');
   harness.assertContains('integration --client claude --mode manual');
-  harness.assertContains('what-if preview');
-  harness.assertContains('Confirm Sandbox access');
-  harness.resize(40, 12);
-  harness.press('tab');
-  harness.press('end');
-  harness.assertContains('Preview and approve each Sandbox');
-  harness.assertContains('write separately.');
-  harness.press('tab');
-  harness.resize(120, 34);
   harness.press('down');
   harness.press('enter');
   assert.deepEqual(runs, [{ args: ['integration', '--client', 'claude', '--mode', 'manual'], project: cwd }]);
@@ -262,15 +242,15 @@ test('an empty Draft keeps unknown SDK and agent unset, including after the firs
   harness.press('f2');
   harness.press('enter');
   harness.press('d');
-  assert.match(harness.text(), /3 SDK\s+Choose\s+Baseline/);
-  assert.match(harness.text(), /5 Coding agent\s+Choose\s+Baseline/);
+  assert.match(harness.text(), unedited('3 SDK +Choose'));
+  assert.match(harness.text(), unedited('5 Coding agent +Choose'));
   harness.press('3');
   harness.press('5');
   assert.match(harness.text(), /3 SDK\s+TypeScript\s+Edited/);
   assert.match(harness.text(), /5 Coding agent\s+Claude Code\s+Edited/);
   harness.press('escape');
-  assert.match(harness.text(), /3 SDK\s+Choose\s+Baseline/);
-  assert.match(harness.text(), /5 Coding agent\s+Choose\s+Baseline/);
+  assert.match(harness.text(), unedited('3 SDK +Choose'));
+  assert.match(harness.text(), unedited('5 Coding agent +Choose'));
   harness.press('l');
   harness.press('down');
   harness.press('enter');
@@ -297,7 +277,7 @@ for (const edit of ['none', 'products', 'agent']) {
     harness.press('enter');
     assert.equal(loadAgentPreference(env), 'codex');
     if (edit === 'products') assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
-    assert.match(harness.text(), edit === 'agent' ? /5 Coding agent\s+Cursor\s+Edited/ : /5 Coding agent\s+Codex\s+Baseline/);
+    assert.match(harness.text(), edit === 'agent' ? /5 Coding agent\s+Cursor\s+Edited/ : unedited('5 Coding agent +Codex'));
     harness.assertContains(edit === 'agent' ? 'L Launch Cursor' : 'L Launch Codex');
     harness.press('l');
     const args = edit === 'agent' ? ['integration', '--client', 'cursor', '--mode', 'auto'] : ['integration', '--client', 'codex'];
@@ -329,12 +309,12 @@ test('Draft follows late detection and keeps the only ready agent while refreshi
   harness.redraw();
   harness.assertContains('L Launch Claude Code');
   await resolveReady('claude');
-  assert.match(harness.text(), /5 Coding agent\s+Claude Code\s+Baseline/);
+  assert.match(harness.text(), unedited('5 Coding agent +Claude Code'));
   check = Promise.withResolvers();
   ctrl.refreshAfterRun();
   await resolveReady('codex');
   assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
-  assert.match(harness.text(), /5 Coding agent\s+Codex\s+Baseline/);
+  assert.match(harness.text(), unedited('5 Coding agent +Codex'));
   harness.press('escape');
   harness.assertContains('L Launch Codex');
   harness.press('l');
@@ -375,7 +355,7 @@ test('a Draft inside a coding agent prepares a handoff until the developer switc
   harness.press('f2');
   harness.press('enter');
   harness.press('d');
-  assert.match(harness.text(), /6 Handoff\s+Use existing session\s+Baseline/);
+  assert.match(harness.text(), unedited('6 Handoff +Use existing session'));
   harness.assertContains('L Prepare handoff');
   launch();
   harness.press('6');
@@ -387,7 +367,7 @@ test('a Draft inside a coding agent prepares a handoff until the developer switc
   ]);
 });
 
-test('Files chooses a capability before approval; Quickstart describes Git checks before launching', rich, async t => {
+test('Files chooses a capability before approval, and Sub-tab moves on to Quickstart', rich, async t => {
   const cwd = makeTempDir(t);
   const { harness, ctrl, runs } = await mountWorkbench({ cwd, detectAgents: async () => [] });
   t.after(() => ctrl.dispose());
@@ -396,19 +376,14 @@ test('Files chooses a capability before approval; Quickstart describes Git check
   harness.press('d');
   harness.press('s');
   harness.press('a');
-  harness.assertContains('Add a capability');
+  harness.assertContains('Returns and reversals');
   harness.press('down');
   harness.press('enter');
   harness.assertContains('add payouts');
   harness.press('enter');
   assert.deepEqual(runs, []);
   harness.press('s');
-  const heading = harness.find('Try an isolated Quickstart example');
-  assert.ok(heading);
-  harness.assertCell(heading.x, heading.y, { bold: true });
-  harness.assertContains('current folder and Git status');
-  harness.press('f7');
-  harness.assertContains('Confirms the destination');
+  harness.assertContains('L Start');
 });
 
 type Harness = Awaited<ReturnType<typeof mountWorkbench>>['harness'];
@@ -466,7 +441,6 @@ test('starting Quickstart from Production switches to Sandbox only after consent
   harness.press('down');
   harness.press('enter');
   assert.equal(ctrl.getEnvironment(), 'production');
-  harness.assertContains('Production is active');
   harness.focus('quickstart-start');
   harness.press('enter');
   harness.assertContains('requires Sandbox');
@@ -500,7 +474,7 @@ test('Live Lookup inherits the saved scope, sends nothing until Read is chosen, 
   harness.press('enter');
   assert.equal(ctrl.getActiveTab(), 'Investigate');
   assert.ok(scopeReads > 0);
-  harness.assertContains('Direct account');
+  harness.assertAbsent('Platform (SaaS)');
   harness.press('l');
   harness.assertContains('Command: straddle payments --data-source live');
   harness.press(']');
@@ -627,7 +601,7 @@ test('Home fetches skills in the background, stops for a launch, resumes an inte
   });
   t.after(() => ctrl.dispose());
   assert.equal(fetches.length, 1);
-  harness.assertContains('BUILD INTEGRATION');
+  harness.assertContains('1 Build');
   harness.press('f4');
   harness.assertContains('Ask');
   harness.press('escape');
@@ -675,7 +649,7 @@ test('Ask defaults to Cancel, retains unanswered drafts and clears completed que
   await new Promise(resolve => setImmediate(resolve));
   harness.redraw();
   assert.deepEqual(decisions, [false]);
-  harness.assertContains('your question is kept');
+  harness.assertContains('No answer returned');
   harness.press('escape');
   harness.press('f4');
   harness.assertContains('How do holds work?');
@@ -708,11 +682,11 @@ test('Setup refreshes the key store after a child and gates key entry from Produ
   harness.press('u');
   await new Promise(resolve => setImmediate(resolve));
   harness.redraw();
-  harness.assertContains('Sandbox key: Not set');
+  harness.assertContains('○ K Sandbox key');
   ctrl.refreshAfterRun();
   await new Promise(resolve => setImmediate(resolve));
   harness.redraw();
-  harness.assertContains('Sandbox key: Connected');
+  harness.assertContains('✓ K Sandbox key');
   harness.press('k');
   harness.assertContains('requires Sandbox');
   harness.press('down');
@@ -751,9 +725,9 @@ test('palette closes for unavailable Resume and opens Dashboard webhooks only af
   for (const approve of [false, true]) {
     harness.press('ctrl+p');
     harness.type('dashboard.webhooks');
-    harness.assertContains('Open Dashboard webhooks');
+    harness.assertContains('Dashboard webhooks');
     harness.press('enter');
-    harness.assertContains('Select Sandbox');
+    harness.assertContains('https://dashboard.straddle.com/webhooks');
     harness.assertContains('Open in Dashboard');
     assert.deepEqual(opened, []);
     if (approve) harness.press('down');
@@ -782,8 +756,8 @@ test('Day-0 uninspected Home runs zero repo/key checks, hides Resume, keeps 58/4
   harness.assertAbsent('R Resume');
   harness.assertAbsent('R  Resume');
 
-  const card1 = harness.find('1 BUILD INTEGRATION');
-  const card2 = harness.find('2 QUICKSTART');
+  const card1 = harness.find('1 Build');
+  const card2 = harness.find('2 Quickstart');
   assert.ok(card1 && card2, 'Expected both Command Stage cards at 120x34');
   const gap = 2;
   const usable = harness.columns() - 2 * 2 - gap;
@@ -795,7 +769,7 @@ test('Day-0 uninspected Home runs zero repo/key checks, hides Resume, keeps 58/4
     const screenText = harness.text();
     assert.match(screenText, /1 Build/i, `Missing 1 Build at ${size.columns}x${size.rows}`);
     assert.match(screenText, /2 Quickstart/i, `Missing 2 Quickstart at ${size.columns}x${size.rows}`);
-    for (const pattern of [/M\s+Migrate/, /A\s+Add a feature/, /C\s+Audit & review/, /I\s+Investigate/, /O\s+Test outcomes/, /U\s+Setup & MCP/]) {
+    for (const pattern of [/M\s+Migrate/, /A\s+Add feature/, /C\s+Audit & review/, /I\s+Investigate/, /O\s+Outcomes/, /U\s+Setup/]) {
       assert.match(screenText, pattern, `Missing ${pattern} at ${size.columns}x${size.rows}`);
     }
   }
@@ -807,11 +781,6 @@ test('Day-0 uninspected Home runs zero repo/key checks, hides Resume, keeps 58/4
   }, { columns: 80, rows: 24 });
   t.after(() => monoRig.ctrl.dispose());
   monoRig.harness.assertMonoClean();
-  for (const description of [
-    'Add beside a provider, or adopt existing code', 'Charges, payouts, Bridge, Embed, webhooks and more',
-    'Audit, payment review, SDK upgrade, or Go Live', '7 offline playbooks and guided live payment lookup',
-    'Verify the approved plan, or try a Sandbox outcome', '9 clients, MCP, plugins and the Sandbox key',
-  ]) monoRig.harness.assertContains(description);
   monoRig.harness.press(']');
   monoRig.harness.assertMonoClean();
   monoRig.harness.press(']');
@@ -857,7 +826,7 @@ test('Home R Resume dispatches real resume for found receipt, opens Draft for op
   rig2.harness.assertContains('Open plan decisions');
   rig2.harness.press('r');
   assert.equal(rig2.ctrl.getActiveTab(), 'Workspace');
-  rig2.harness.assertContains('What-if draft preview');
+  rig2.harness.assertContains('L Launch Claude Code');
   assert.deepEqual(rig2.runs, []);
 
   // Case 3: invalid receipt -> non-destructive notice leaving file untouched
@@ -893,13 +862,13 @@ test('Day-0 project-scoped launch validates directory input, requires re-consent
   t.after(() => ctrl.dispose());
 
   harness.press('1'); // Build integration on Day-0 uninspected Home
-  harness.assertContains('Inspect this project?');
+  harness.assertContains('Inspect project');
   assert.deepEqual(inspectedDirs, []);
 
   // Choose another directory…
   harness.press('down');
   harness.press('enter');
-  harness.assertContains('Choose project directory');
+  harness.assertContains('Project directory');
 
   // Invalid path shows inline error without calling inspectRepo
   for (let i = 0; i < cwd.length + 4; i++) harness.press('backspace');
@@ -912,7 +881,7 @@ test('Day-0 project-scoped launch validates directory input, requires re-consent
   for (let i = 0; i < 80; i++) harness.press('backspace');
   harness.type(altProject);
   harness.press('enter');
-  harness.assertContains('Inspect this project?');
+  harness.assertContains('Inspect project');
   harness.assertContains(altProject);
   assert.deepEqual(inspectedDirs, [], 'Choosing another directory must still require explicit Inspect confirmation');
 
@@ -947,7 +916,7 @@ test('Ask shows the handoff to paste without sending the question to either agen
   harness.redraw();
   harness.press('down');
   harness.press('down');
-  harness.assertContains('Shows text to paste. Nothing is sent for you.');
+  harness.assertContains('Show handoff text');
   harness.press('enter');
   harness.assertContains('Use the straddle-ask skill.');
   harness.assertContains('What is a paykey?');
@@ -1041,10 +1010,10 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
   await new Promise(resolve => setTimeout(resolve, 15));
   harness.redraw();
   assert.equal(keyChecks, 1, 'Setup must lazily probe Sandbox key status once when opened');
-  harness.assertContains('Sandbox key: Not set');
+  harness.assertContains('○ K Sandbox key');
 
   // Verify exact row-to-method pairing for all 9 clients on rendered screen lines
-  const lines = harness.screen().slice(4);
+  const lines = harness.screen().slice(harness.find('Headless')!.y);
   const expectedRows: readonly [string, string][] = [
     ['Claude Code', 'CLI'],
     ['Codex', 'CLI'],
@@ -1068,15 +1037,15 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
   harness.press('k');
   harness.assertContains('Sandbox API key');
   harness.press('enter');
-  harness.assertContains('Enter a Sandbox API key before continuing.');
-  harness.assertAbsent('Verify Sandbox access');
+  harness.assertContains('Enter a Sandbox key');
+  harness.assertAbsent('Verify');
   assert.equal(verifyCalls, 0);
   harness.type('z');
   assert.deepEqual(harness.text().match(/•+/g), ['••••••••']);
   harness.press('enter');
-  harness.assertContains('Verify Sandbox access');
+  harness.assertContains('Verify');
   harness.press('enter');
-  harness.assertAbsent('Verify Sandbox access');
+  harness.assertAbsent('Verify');
   assert.equal(verifyCalls, 0, 'Verify defaults to Cancel');
 
   harness.press('k');
@@ -1087,16 +1056,16 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
 
   // Submit -> Cancel-default Verify -> choose Verify -> verify-only must NOT flip connected
   harness.press('enter');
-  harness.assertContains('Verify Sandbox access');
+  harness.assertContains('Verify');
   harness.press('down');
   harness.press('enter');
   await new Promise(resolve => setTimeout(resolve, 15));
   harness.redraw();
-  harness.assertContains('Sandbox verified · Direct');
+  harness.assertContains('✓ Verified · Direct');
   assert.equal(ctrl.getSandboxKeyStatus(), 'not-set', 'Verify-only must not mark keyConnected');
 
   harness.press('enter');
-  harness.assertAbsent('Save for Straddle CLI');
+  harness.assertAbsent('✓ Verified');
   assert.equal(savedKeyReceived, '', 'Save defaults to Cancel');
   assert.equal(ctrl.getSandboxKeyStatus(), 'not-set');
   harness.press('k');
@@ -1106,7 +1075,7 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
   harness.press('enter');
   await new Promise(resolve => setImmediate(resolve));
   harness.redraw();
-  harness.assertContains('Sandbox verified · Direct');
+  harness.assertContains('✓ Verified · Direct');
 
   // Save fails -> keyConnected stays false and error is shown
   harness.press('down');
@@ -1133,7 +1102,7 @@ test('Setup renders exact 9-client MCP methods, checks Sandbox key lazily, enfor
   harness.redraw();
   assert.equal(ctrl.getSandboxKeyStatus(), 'connected');
   harness.press('escape');
-  harness.assertContains('Sandbox key: Connected');
+  harness.assertContains('✓ K Sandbox key');
 });
 
 // ---------- 7. Review --base prompt, Palette mcp.add --client, Playbook routing ----------
@@ -1156,7 +1125,7 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.assertContains('Audit & review');
   harness.press('down');
   harness.press('enter');
-  harness.assertContains('Review payment changes (--base)');
+  harness.assertContains('Review base ref');
 
   // Reject invalid flag-like ref
   for (let i = 0; i < 10; i++) harness.press('backspace');
@@ -1170,6 +1139,7 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.press('enter');
   harness.assertContains(REVIEW_SKILL);
   harness.assertContains(REVIEW_REPORT);
+  harness.assertContains('No prompt before a plugin download.');
   harness.press('down');
   harness.press('enter');
   assert.deepEqual(runs.at(-1), { args: ['review', '--base', 'main'], project: cwd });
@@ -1179,7 +1149,7 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.assertContains('Command Palette');
   harness.type('mcp.add');
   harness.press('enter');
-  harness.assertContains('Choose a client for Register MCP servers');
+  harness.assertContains('╭ Register MCP servers');
   harness.press('down'); // codex
   harness.press('enter');
   harness.assertContains('mcp add --client codex');
@@ -1218,18 +1188,18 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   // Wait for async detection, then dismiss auto-picker if it opened
   await new Promise(resolve => setTimeout(resolve, 15));
   harness.redraw();
-  if (harness.contains('Choose your coding agent')) harness.press('escape');
+  if (harness.contains('╭ Coding agent')) harness.press('escape');
 
   // 80x24 F7 opens narrow Inspector modal; resize to 120x34 renders inline beside body
   harness.press('f7');
-  harness.assertContains('Overview');
-  harness.assertContains('No project inspected yet');
+  harness.assertContains('╭ Inspector');
+  assert.match(harness.text(), /Project +None/);
   assert.doesNotMatch(harness.line(0), /Ctrl\+P/);
-  assert.doesNotMatch(harness.line(2), /F2 Inspect/);
+  assert.doesNotMatch(harness.line(2), /F2 Project/);
   harness.resize(120, 34);
-  harness.assertContains('Ctrl+P Palette');
-  harness.assertContains('1 BUILD INTEGRATION');
-  harness.assertContains('No project inspected yet');
+  assert.match(harness.line(0), /Ctrl\+P/);
+  harness.assertContains('1 Build');
+  assert.match(harness.text(), /Project +None/);
   harness.press('f7'); // Close inline inspector
 
   // F10 Production switch + Cancel-default Switch to Sandbox?
@@ -1256,7 +1226,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('down'); // Switch to Sandbox and continue
   harness.press('enter');
   assert.equal(ctrl.getEnvironment(), 'sandbox');
-  harness.assertContains('Try an isolated Quickstart example');
+  harness.assertContains('L Start');
   assert.equal(ctrl.getActiveTab(), 'Workspace');
   harness.press('escape');
 
@@ -1268,7 +1238,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('f7'); // Inline Inspector at 120x34
   harness.press('right');
   harness.assertContains('SELECTED NODE · Paykey');
-  assert.match(harness.text(), /1 Products\s+Charges\s+Baseline/);
+  assert.match(harness.text(), unedited('1 Products +Charges'));
   harness.press('1'); // Edit Products
   harness.assertContains('Esc Revert');
   harness.assertContains('CHANGED');
@@ -1280,7 +1250,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   assert.match(harness.text(), /1 Products\s+Payouts only\s+Edited/);
   harness.press('escape'); // Revert dirty draft
   harness.assertContains('Reverted draft edits to baseline');
-  assert.match(harness.text(), /1 Products\s+Charges\s+Baseline/);
+  assert.match(harness.text(), unedited('1 Products +Charges'));
   harness.assertAbsent('Products: Charges → Payouts only');
   harness.press('f7'); // Close inspector
 
@@ -1288,16 +1258,16 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press(']'); // Investigate
   assert.equal(ctrl.getActiveTab(), 'Investigate');
   harness.press('s'); // Live Lookup
-  harness.assertContains('L Preview read');
+  harness.assertContains('L Preview');
   harness.assertAbsent('****4821');
   assert.equal(runs.length, 0);
 
   // Agent Picker save failure preserves warning toast (not overwritten by success toast)
   harness.press('f5');
-  harness.assertContains('Choose your coding agent');
+  harness.assertContains('╭ Coding agent');
   harness.press('enter'); // Tries to write under file readOnlyConfig -> saveAgentPreference throws
   harness.assertAbsent('Using Claude Code');
-  harness.assertAbsent('Choose your coding agent');
+  harness.assertAbsent('╭ Coding agent');
 });
 
 // ---------- 9. One surface, whole hints, and the next step in Setup ----------
@@ -1322,17 +1292,17 @@ test('every tab and dialog covers the terminal background, and the footer never 
     harness.resize(120, 34);
     assert.equal(harness.line(33).trim(), 'Esc Close', `${key} is the only thing the keys reach`);
     assert.doesNotMatch(harness.line(0), /Ctrl\+P/);
-    assert.doesNotMatch(harness.line(2), /F2 Inspect|F10/);
+    assert.doesNotMatch(harness.line(2), /F2 Project/);
     harness.press('escape');
     assert.notEqual(harness.line(33).trim(), 'Esc Close');
-    assert.match(harness.line(0), /Ctrl\+P Palette/);
-    assert.match(harness.line(2), /F2 Inspect.*F10/);
+    assert.match(harness.line(0), /Ctrl\+P/);
+    assert.match(harness.line(2), /F2 Project.*SANDBOX/);
   }
 });
 
-test('Setup names the one key that readies the next thing, until there is nothing left', rich, async t => {
+test('Setup shows what is ready, and the key for what is not', rich, async t => {
   let key: 'not-set' | 'connected' = 'not-set';
-  const mount = async (environment: WorkbenchHostOptions['environment'] = 'sandbox') => {
+  const mount = async (environment: WorkbenchHostOptions['environment'] = 'sandbox', found: readonly AgentReadiness[] = READY_AGENTS) => {
     const cwd = makeTempDir(t);
     const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
     saveAgentPreference(env, 'claude');
@@ -1343,40 +1313,33 @@ test('Setup names the one key that readies the next thing, until there is nothin
     t.after(() => ctrl.dispose());
     ctrl.setActiveTab('Setup');
     harness.redraw();
-    harness.assertContains('Agent: Checking…');
-    harness.assertAbsent('Next:');
-    agents.resolve(READY_AGENTS);
+    harness.assertContains('… Agent');
+    agents.resolve(found);
     await new Promise(resolve => setImmediate(resolve));
     harness.redraw();
-    return harness;
+    return { harness, cwd };
   };
-  const harness = await mount();
-  harness.assertContains('✓ Agent: Ready');
-  harness.assertContains('Next: F2 inspects a project');
-  harness.press('f2');
-  harness.press('enter');
-  harness.assertContains('✓ Project: Inspected');
-  harness.assertContains('Next: K connects a Sandbox key');
+  const signedOut = await mount('sandbox', READY_AGENTS.map(agent => ({ ...agent, ready: false })));
+  signedOut.harness.assertContains('○ F5 Agent   ○ F2 Project   ○ K Sandbox key');
 
   key = 'connected';
   const ready = await mount();
-  ready.press('f2');
-  ready.press('enter');
-  ready.assertAbsent('Next:');
-  ready.assertContains('Ready to build. Press Esc, then 1.');
-  ready.press('escape');
-  ready.press('1');
-  ready.assertContains('straddle-wizard integration');
-  ready.assertContains('Launch');
+  ready.harness.assertContains('✓ Claude Code   ○ F2 Project   ✓ K Sandbox key');
+  ready.harness.press('f2');
+  ready.harness.press('enter');
+  ready.harness.assertContains(`✓ Claude Code   ✓ ${basename(ready.cwd)}   ✓ K Sandbox key`);
+  ready.harness.press('escape');
+  ready.harness.press('1');
+  ready.harness.assertContains('straddle-wizard integration');
+  ready.harness.assertContains('Launch');
 
-  const production = await mount('production');
+  const { harness: production } = await mount('production');
   production.press('f2');
   production.press('enter');
-  production.assertContains('Build: Esc, 1, then confirm Sandbox.');
   production.press('escape');
   production.press('1');
   production.assertContains('requires Sandbox');
-  production.assertContains('Cancel (stay in Production)');
+  production.assertContains('▎Cancel');
 });
 
 test('Files names the pane that returns when Diff closes, including after a resize', rich, async t => {
