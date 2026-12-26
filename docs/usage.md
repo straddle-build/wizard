@@ -91,6 +91,10 @@ Quickstart is separate from an integration:
 
 The example doesn't count as an integration plan, approval, or test. To add Straddle to your app, run `straddle-wizard integration` in your project.
 
+Quickstart runs only in Sandbox. If you're in Production, Wizard asks you to switch to Sandbox before you continue.
+
+In a full-screen terminal, one form asks for your idea, who receives the money, and where to write the example. Choose **Start Quickstart** on the form instead of answering a separate start prompt. Home opens the same form under **Workspace** > **Quickstart**. With `--plain`, or in a terminal without the full-screen workspace, Wizard asks the same questions one at a time.
+
 Wizard checks your skills, your agent, and your Sandbox credentials before it creates anything. If you cancel before **Start Quickstart**, nothing is created. Leave keys, payment IDs, and personal details out of your idea. Wizard asks again if it finds one.
 
 ### Choose where Quickstart writes
@@ -109,7 +113,7 @@ A new folder goes next to your project, named after your idea, such as `straddle
 
 **Choose another folder** takes a path to a new or empty folder. Wizard refuses a folder that has files, a link, a folder inside or around your project, a missing parent folder, and your home, temporary, or root folder.
 
-Wizard shows exactly where Quickstart will write before it starts. Choose **Change where it writes** to pick again.
+Wizard shows exactly where Quickstart will write before it starts. If Wizard asks the questions one at a time, choose **Change where it writes** to pick again.
 
 ### Keep or discard the example
 
@@ -412,11 +416,11 @@ Wizard checks the whole reply before showing excerpts from public docs or the se
 - **Claude Code:** Runs in a restricted Docs-only session (`--restricted`, `--tools ""`, `--strict-mcp-config`, `--no-session-persistence`, `--permission-mode dontAsk`, hooks disabled) in an empty temporary directory without `STRADDLE_*` variables. Wizard verifies the installed CLI supports the required flags and stops the session immediately if Claude reports any non-Docs tool, extra MCP server, skill, or non-`dontAsk` permission mode. Claude Code can search public Straddle docs, with no shell, file, or account access.
 - **Codex:** Runs `codex exec` in `--sandbox read-only` with `approval_policy="never"`, `web_search="disabled"`, `--disable apps`, `--disable hooks`, `-c features.plugins=false`, `--skip-git-repo-check`, `--ephemeral`, and `--json`, in a fresh empty temporary directory without `STRADDLE_*` variables. Wizard disables your configured MCP servers for that process only, enables public `https://mcp.straddle.com/docs`, and verifies the override with `codex mcp list --json`. Read-only prevents edits. Wizard gives Codex no Straddle credentials or API tools. Codex can still read local files, including saved Straddle CLI credentials.
 
-If you pass `--client` with Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI, Wizard exits with `2` without starting an agent. If you supplied a question, Wizard prints the **Open in your agent** message and related docs links. Review the message before you paste it; Wizard doesn't send it automatically, and your agent keeps its existing project, account, and tool permissions.
+If you pass `--client` with Cursor, OpenCode, Pi, OMP, or Google Antigravity CLI, Wizard exits with `2` without starting an agent. If your question passes the privacy check, Wizard prints the **Open in your agent** message and related docs links. Review the message before you paste it; Wizard doesn't send it automatically, and your agent keeps its existing project, account, and tool permissions.
 
-Keep credentials out of your question. Your shell can save a question you pass as an argument in its history, so enter a sensitive question at the prompt instead. The agent sends your question to its own provider, and that agent's history settings apply.
+Wizard refuses a question that holds a credential, a paykey, a payment ID, or a personal detail such as an email address. It exits with `2` before it starts an agent or downloads anything. Names such as `payment_type` look like IDs, so describe the field in words instead. To look up one payment, use [`straddle-wizard investigate`](#check-a-payment-with-a-live-read). The agent sends your question to its own provider, and that agent's history settings apply.
 
-Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If Claude Code or Codex is missing, signed out, lacks required flags, or can't answer, Wizard prints the agent-specific reason, your question with detected secrets removed, an explicit handoff message for your own agent, and links to relevant guides, then exits with `1` without falling back to another agent. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
+Wizard uses a verified cached plugin or the directory you select with `--bundle`. If it needs a download, it asks first. In scripts, pass the question and use `--yes` to approve a download. Missing questions in scripts and unsupported options exit with `2`. If Claude Code or Codex is missing, signed out, lacks required flags, or can't answer, Wizard prints the agent-specific reason, your question, an explicit handoff message for your own agent, and links to relevant guides, then exits with `1` without falling back to another agent. If the plugin lacks `straddle-ask`, run `straddle-wizard update` or choose a bundle that includes it.
 
 ## Browse payment playbooks offline
 
@@ -445,7 +449,9 @@ straddle-wizard investigate payments --payment-status failed --limit 5
 
 Choose the environment with `--env sandbox` or `--env production`. With no arguments, Wizard asks for the environment and selects Sandbox first. A command that names a target without `--env` follows `STRADDLE_ENVIRONMENT` and defaults to Sandbox. Wizard pins the CLI to that environment's host and rejects a key issued for the other environment (`sk_live_` in Sandbox, `sk_test_` in Production) before it shows the preview.
 
-The preview names the environment, the account scope, the exact CLI command, and the fields Wizard prints. **Cancel** is selected first. Choose **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
+In a full-screen terminal, a form asks for whatever the command leaves out. Home opens the same form under **Investigate** > **Live Lookup** and shows the result there. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
+
+The preview names the environment, the account scope, the exact CLI command, and the fields Wizard prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
 
 `investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
 
@@ -559,6 +565,8 @@ With an approved plan and a skills release that includes payment outcomes, `stra
 - **Verify required checks (recommended)** runs Test as usual.
 - **Try a payment outcome (optional experiment)** lets you pick an outcome, such as **The bank returns a payment after I ship**, or describe one in your own words.
 - **Cancel** changes nothing.
+
+Home shows the same choices, with every outcome in your skills release, under **Investigate** > **Outcomes**. What you start there runs without asking again.
 
 Before an experiment starts, Wizard shows what to expect, what the outcome needs, and what will change. Your agent previews each Sandbox write and asks before it sends it. When you describe your own outcome, your agent checks whether Sandbox can produce it. If it can't, your agent says so and stops instead of trying a different case. Signed sample webhook deliveries aren't live Sandbox transactions.
 

@@ -64,7 +64,8 @@ import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { LaunchChoice, Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
-import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
+import { planScopes, type OutcomeSubmitPayload } from './interactive-models.ts';
+import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, submittedIntent, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
 import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { matchingItems } from './workspace-screen.ts';
@@ -490,13 +491,17 @@ export async function prepareSandbox(
 
 // Named Workspace commands yield their terminal to the native pickers and editor. The integration
 // workspace has its own draft, and the Workspace prompter always formats its buffered text as plain.
-async function journeyTui({ workspace, io, env, yes, noInput }: JourneyOptions) {
+export function nativeStreams({ workspace, io, env, yes, noInput }: JourneyOptions) {
   if (yes || noInput || isCiEnv(env) || (workspace && !workspace.section)) return null;
   const streams = { input: io.input, output: io.output, env };
   if ((workspace ? resolveDisplayMode(streams) : io.display) !== 'tui') return null;
   workspace?.release();
-  const screens = await import('./journey-tui.ts');
-  return { ...screens, streams };
+  return streams;
+}
+
+async function journeyTui(opts: JourneyOptions) {
+  const streams = nativeStreams(opts);
+  return streams && { ...await import('./journey-tui.ts'), streams };
 }
 
 type NativeOutcome<T> = { readonly kind: 'select'; readonly value: T | null } | { readonly kind: 'shortcut'; readonly key: string };
@@ -5447,7 +5452,8 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
   return newRun(program, opts, loaded, true);
 }
 
-export async function runTestCommand(opts: JourneyOptions): Promise<number> {
+// `submitted` is an outcome or the required checks the developer already chose and started in the Workbench.
+export async function runTestCommand(opts: JourneyOptions, submitted?: OutcomeSubmitPayload): Promise<number> {
   const gated = await gateProduction(opts, programFor('test').skills, stepTitles(programFor('test').skills));
   if (typeof gated === 'number') return gated;
   opts = gated;
@@ -5456,24 +5462,43 @@ export async function runTestCommand(opts: JourneyOptions): Promise<number> {
   if (typeof target === 'number') return target;
   const scoped: JourneyOptions = { ...target, explicitDir: true };
   const plans = inspectApprovedPlans(scoped.repo, receiptExcludes(loadReceipt(scoped.repo), scoped.exclude));
-  if (plans.kind === 'none') return start('test', scoped);
+  if (plans.kind === 'none' && !submitted?.planFile) return start('test', scoped);
   const bundle = await journeyBundle(scoped, null, undefined, programFor('test').skills);
   if (typeof bundle === 'number') return bundle;
   const withBundle = { ...scoped, resolvedBundle: bundle };
   const catalog = loadOutcomeCatalog(bundle);
   if (catalog.kind === 'unavailable') {
+    if (submitted?.kind === 'experiment') {
+      opts.io.say(sanitizeOneLine(`${catalog.reason} The experiment didn't start.`));
+      return 1;
+    }
     opts.io.say(sanitizeOneLine(`${catalog.reason} Test runs required verification only.`));
     opts.io.say();
     return start('test', withBundle);
   }
   const { io } = opts;
-  let scope = plans.kind === 'one' ? plans.scope : null;
-  if (plans.kind === 'both') {
-    scope = await io.choose('Which approved plan should Test use?', plans.scopes.map((s) => ({ label: s.file, value: s })), 0, plans.scopes[0]);
-    io.say();
+  const scopes = planScopes(plans);
+  const streams = submitted ? null : nativeStreams(withBundle);
+  const payload = streams
+    ? await (await import('./outcomes-tui.ts')).runOutcomesPickerTui({ ...streams, environment: 'sandbox', plans, catalog })
+    : submitted;
+  if (streams && !payload) return cancelled(io);
+  let intent: ReturnType<typeof submittedIntent> | null;
+  if (payload) {
+    intent = submittedIntent(payload, scopes, catalog.entries);
+  } else {
+    let scope: typeof scopes[number] | null = scopes[0]!;
+    if (scopes.length > 1) {
+      scope = await io.choose('Which approved plan should Test use?', scopes.map((s) => ({ label: s.file, value: s })), 0, scope);
+      io.say();
+    }
+    intent = scope && await chooseTestIntent(io, scope, catalog.entries);
   }
-  const intent = scope ? await chooseTestIntent(io, scope, catalog.entries) : null;
   if (!intent) return cancelled(io);
+  if (intent.kind === 'stale') {
+    io.say(sanitizeOneLine(intent.reason));
+    return 1;
+  }
   if (intent.kind === 'experiment') return runExperiment(withBundle, bundle, intent);
   return start('test', plans.kind === 'both' ? { ...withBundle, testPlan: intent.scope?.file } : withBundle);
 }

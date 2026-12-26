@@ -10,14 +10,21 @@ import {
 } from './clients.ts';
 import { dashboardPaymentGuidance } from './dashboard.ts';
 import { field, parseJson, text } from './json.ts';
-import { redact } from './log.ts';
+import { looksPrivate, redact } from './log.ts';
 import { ASK_SKILL } from './programs.ts';
 import { sanitize } from './tui.ts';
 import { prepareCommand, resolveExecutable, safeSubprocessEnv, terminateProcessTree } from './exec-path.ts';
 import { wizardCommandPrefix } from './command.ts';
 
+export interface AskStatus {
+  readonly update: (message: string) => void;
+  readonly stop: () => void;
+}
+
 export interface AskOptions {
   question: string;
+  // What the developer typed, when `question` also carries the earlier public answers a follow-up refers to.
+  asked?: string;
   env: NodeJS.ProcessEnv;
   client?: ClientName;
   bundlePath?: string;
@@ -25,6 +32,8 @@ export interface AskOptions {
   signal?: AbortSignal;
   confirmDownload?: () => Promise<boolean>;
   chooseAlternative?: (reason: string, alternative: AskClientName) => Promise<boolean | null>;
+  // A live status line. Without it, progress goes to `write`.
+  status?: (message: string) => AskStatus;
   write: (chunk: string) => void;
 }
 
@@ -66,6 +75,14 @@ function safeText(raw: string, key: string | undefined): string {
   return redact(key ? clean.replaceAll(key, '[redacted]') : clean, { prose: true });
 }
 
+// Ask hands the question to a coding agent, so private text is refused instead of redacted and sent.
+export function askRefusal(question: string, env: NodeJS.ProcessEnv): string | null {
+  const text = sanitize(question);
+  const key = env.STRADDLE_API_KEY;
+  if (!looksPrivate(text) && !(key && text.includes(key))) return null;
+  return `Remove the credential, paykey, payment ID or personal detail before asking. Your question was not sent. To look up one payment, run \`${wizardCommandPrefix({ env })} investigate\`.`;
+}
+
 const ASK_PERMISSION_NOTICE: Record<AskClientName, string> = {
   claude: 'Claude Code runs in a restricted Docs-only session with no shell, file, or Straddle account access.',
   codex: `Codex runs in a read-only sandbox with public Docs MCP only. ${CODEX_ASK_PERMISSIONS}`,
@@ -88,10 +105,9 @@ export function askDocLinks(rawQuestion: string, key?: string): string[] {
   ];
 }
 
-export function askFallbackLines(rawQuestion: string, reason: string, key?: string, includeRedactionWarning = true): string[] {
+export function askFallbackLines(rawQuestion: string, reason: string, key?: string): string[] {
   const question = safeText(rawQuestion, key).trim();
   return [
-    ...(includeRedactionWarning && question.includes('[redacted]') ? ['I removed sensitive data. Rotate any credentials you pasted.'] : []),
     reason,
     'Your own agent keeps its project, account, and tool permissions. Review the message before sending it.',
     'Open in your agent (no automatic send):',
@@ -584,12 +600,16 @@ export async function runAsk(opts: AskOptions): Promise<number> {
   if (signal?.aborted) return 130;
   const question = safeText(opts.question, env.STRADDLE_API_KEY).trim();
   if (!question) return 2;
+  const refusal = askRefusal(opts.asked ?? opts.question, env);
+  if (refusal) {
+    write(`${refusal}\n`);
+    return 2;
+  }
   const fallback = (reason: string) => {
     if (signal?.aborted) return 130;
-    write(`${askFallbackLines(question, reason, env.STRADDLE_API_KEY, false).join('\n')}\n`);
+    write(`${askFallbackLines(question, reason, env.STRADDLE_API_KEY).join('\n')}\n`);
     return 1;
   };
-  if (question.includes('[redacted]')) write('I removed sensitive data. Rotate any credentials you pasted.\n');
   const requested = HEADLESS_ASK_CLIENTS.find(client => client === chosen);
   if (chosen && !requested) {
     if (signal?.aborted) return 130;
@@ -661,9 +681,13 @@ export async function runAsk(opts: AskOptions): Promise<number> {
       }
       // The last line can flag a conflict that invalidates every earlier quote.
       let reply = '';
+      let status: AskStatus | undefined;
       const emit = (chunk: string) => {
         if (signal?.aborted || reply.length > 64 * 1024) return;
-        if (!reply) write('Checking sources ...\n');
+        if (!reply) {
+          if (status) status.update('Checking sources…');
+          else write('Checking sources ...\n');
+        }
         reply += chunk;
       };
       const runAbort = new AbortController();
@@ -677,14 +701,16 @@ export async function runAsk(opts: AskOptions): Promise<number> {
           runAbort.abort();
         });
       let stderr = '';
-      write(`Asking ${label} ...\n`);
+      if (!opts.status) write(`Asking ${label} ...\n`);
       write(`${askPermissionNotice(client)}\n`);
+      status = opts.status?.(`Asking ${label}…`);
       let code: number | null;
       try {
         code = await invoke(bin, command.args, workDir, childEnv, 120_000, stream.write, runAbort.signal, chunk => {
           if (stderr.length < 16 * 1024) stderr += chunk;
         }, command.stdin);
       } finally {
+        status?.stop();
         signal?.removeEventListener('abort', forwardAbort);
       }
       if (signal?.aborted) return 130;

@@ -437,23 +437,22 @@ test('a plausible but unsupported answer is withheld, and integrate is not a rat
   assert.match(out, /guides\/payments\/overview/);
 });
 
-test('explicit or automatic selection skips signed-out Claude, never substitutes another agent when chosen, and removes secrets before launch', async t => {
+test('explicit or automatic selection skips signed-out Claude, never substitutes another agent when chosen, and removes bundle secrets before launch', async t => {
   const f = fixture(t);
   f.agent('claude', 'process.exit(90)', false);
   f.agent('codex', 'process.exit(91)', true);
   f.agent('cursor-agent', 'process.exit(92)');
-  assert.equal(await f.run(`${question} sk_test_private123 private-credential`, 'claude'), 1);
+  assert.equal(await f.run(question, 'claude'), 1);
   const out = f.chunks.join('');
   assert.match(out, /Claude Code is not signed in[\s\S]*sign in to Claude Code/i);
   assert.match(out, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
-  assert.doesNotMatch(out, /sk_test_|private-credential/);
   assert.throws(f.launch, /ENOENT/);
   f.chunks.length = 0;
   writeFiles(f.bundle, {
     'skills/straddle-best-practices/references/charges.md': '# Example\nAPI_KEY=sk_test_bundle123 private-credential\n',
   });
   f.agent('claude', `docs('guides/payments/statuses', 'Holds delay processing until release.'); answer('Holds delay processing until release.');`);
-  assert.equal(await f.run(`${question} sk_test_private123 private-credential`), 0);
+  assert.equal(await f.run(question), 0);
   const output = f.chunks.join('');
   assert.match(output, /Asking Claude Code/);
   assert.match(output, /restricted Docs-only session/);
@@ -517,7 +516,7 @@ test('stderr classifies rate limits and unknown flags without echoing raw stderr
   assert.match(flagOut, /does not support the required headless Ask isolation flags/);
   assert.doesNotMatch(flagOut, /secret-stderr-flag/);
 });
-test('ordinary words after Bearer and Basic stay in the question and answer, while pasted credentials never reach the agent', async t => {
+test('ordinary words after Bearer and Basic stay in the question and answer', async t => {
   const f = fixture(t);
   f.agent('claude', `guideAnswer('Send a Bearer token. The basic steps:');`);
   for (const q of ['How do I send a Bearer token?', 'How does Basic auth work?']) {
@@ -526,22 +525,129 @@ test('ordinary words after Bearer and Basic stay in the question and answer, whi
     const output = f.chunks.join('');
     assert.ok(f.launch().args.at(-1).includes(q), q);
     assert.match(output, /Send a Bearer token\. The basic steps: https:/);
-    assert.doesNotMatch(output, /redacted|Rotate/);
+    assert.doesNotMatch(output, /redacted/);
   }
-  for (const [label, value] of [
-    ['Bearer ', 'eyJhbGciOiJIUzI1NiJ9'], ['Basic ', 'dXNlcjpwYXNz'], ['DB_PASSWORD=', 'supersecret'], ['', 'sk_test_private123'], ['', 'private-credential'],
+});
+
+// Replaces both headless agents with scripts that record any start, including a version or sign-in probe.
+function recordStarts(f: ReturnType<typeof fixture>) {
+  const log = join(f.root, 'starts');
+  for (const name of ['claude', 'codex']) {
+    writeFileSync(join(f.env.PATH, name), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, '${name}\\n');\n`, { mode: 0o755 });
+  }
+  return () => existsSync(log) ? readFileSync(log, 'utf8') : '';
+}
+
+const PRIVATE_QUESTIONS = [
+  ['a Bearer token', 'eyJhbGciOiJIUzI1NiJ9', 'Why does Bearer eyJhbGciOiJIUzI1NiJ9 fail?'],
+  ['a Basic credential', 'dXNlcjpwYXNz', 'Why does Basic dXNlcjpwYXNz fail?'],
+  ['a named secret', 'supersecret', 'Why does DB_PASSWORD=supersecret fail?'],
+  ['an API key', 'sk_test_private123', 'Why does sk_test_private123 fail?'],
+  ['the configured key in any format', 'private-credential', 'Why does private-credential fail?'],
+  ['a prefixed paykey', 'paykey_01hxyz', 'Why did paykey_01hxyz fail?'],
+  ['a dotted paykey', '758c519d.02.2c16f91ab', 'Why did 758c519d.02.2c16f91ab fail?'],
+  ['a charge ID', 'chg_12345', 'Why is chg_12345 on hold?'],
+  ['a payment UUID', '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11', 'Why is 0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11 on hold?'],
+  ['an email address', 'jane@example.com', 'Why did jane@example.com fail identity?'],
+  ['a key split by terminal controls', 'sk_test_private123', 'Why does sk_te\x1b[31mst_private123 fail?'],
+] as const;
+
+test('private text is refused with exit code 2 before any agent starts or any release request, and is never echoed', async t => {
+  const f = fixture(t);
+  const starts = recordStarts(f);
+  const server = await askRelease(t);
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_OFFLINE: '0', STRADDLE_WIZARD_RELEASES: server.url };
+  for (const [label, value, privateQuestion] of PRIVATE_QUESTIONS) {
+    for (const client of [undefined, 'claude', 'cursor'] as const) {
+      f.chunks.length = 0;
+      const code = await runAsk({ question: privateQuestion, env, write: f.write, client, yes: true, confirmDownload: async () => assert.fail('no download prompt') });
+      const output = f.chunks.join('');
+      assert.equal(code, 2, label);
+      assert.match(output, /Remove the credential, paykey, payment ID or personal detail before asking\. Your question was not sent\..*`straddle-wizard investigate`/, label);
+      assert.ok(!output.includes(value), label);
+    }
+  }
+  assert.equal(starts(), '');
+  assert.deepEqual(server.requests, []);
+});
+
+test('wizard ask refuses private text typed as an argument or at the prompt, on every route', async t => {
+  const f = fixture(t);
+  const starts = recordStarts(f);
+  const server = await askRelease(t);
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_RELEASES: server.url };
+  const secret = 'Why did paykey_01hxyz reject sk_test_private123?';
+  for (const [args, input] of [
+    [['ask', secret, '--yes'], undefined],
+    [['ask', '--client', 'codex', secret, '--yes'], undefined],
+    [['ask', '--client', 'cursor', 'Why did pay_12345 fail?'], undefined],
+    [['ask', question, 'sk_test_private123', '--client', 'opencode'], undefined],
+    [['ask', secret, '--no-input'], undefined],
+    [['skill', 'straddle-ask', secret], undefined],
+    [['ask'], [secret]],
+    [['ask', '--plain'], [secret]],
   ] as const) {
-    f.chunks.length = 0;
-    assert.equal(await f.run(`Why does ${label}${value} fail?`), 0);
-    const output = f.chunks.join('');
-    assert.match(output, /^I removed sensitive data\. Rotate any credentials/, label + value);
-    assert.ok(!(output + JSON.stringify(f.launch())).includes(value), label + value);
+    const r = await runWizard([...args], { cwd: f.project, env, tty: Boolean(input), input: input && [...input] });
+    assert.equal(r.code, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /Remove the credential, paykey, payment ID or personal detail before asking/);
+    assert.doesNotMatch(r.stdout + r.stderr, /paykey_01hxyz|sk_test_private123|pay_12345|Open in your agent/);
   }
+  assert.equal(starts(), '');
+  assert.deepEqual(server.requests, []);
+  assert.deepEqual(readdirSync(f.tmp), []);
+});
+
+test('interactive wizard ask reads a question, saves the chosen agent, and prints its answer without escape codes', async t => {
+  const f = fixture(t);
+  f.agent('claude', `guideAnswer('Answer from Claude.');`);
+  f.agent('codex', `guideAnswer('Answer from Codex.');`);
+  const r = await runWizard(['ask', '--plain'], { cwd: f.project, env: f.env, tty: true, input: [question, '2'] });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /What would you like to know about Straddle\?[\s\S]*Choose an agent for Ask:[\s\S]*1\) Claude Code\n\s*2\) Codex\n[\s\S]*Asking Codex \.\.\.[\s\S]*Answer from Codex\./);
+  assert.doesNotMatch(r.stdout + r.stderr, /\x1b/);
+  assert.equal(JSON.parse(readFileSync(agentPreferencePath(f.env), 'utf8')).client, 'codex');
+});
+
+test('interactive wizard ask downloads skills only after yes, and Enter declines', async t => {
+  const f = fixture(t);
+  f.agent('claude', `guideAnswer('Verified answer from Docs.');`);
+  const server = await askRelease(t);
+  const env = { ...f.env, STRADDLE_WIZARD_BUNDLE: '', STRADDLE_WIZARD_OFFLINE: '0', STRADDLE_WIZARD_RELEASES: server.url };
+  const declined = await runWizard(['ask', question, '--plain'], { cwd: f.project, env, tty: true, input: [''] });
+  assert.equal(declined.code, 1, declined.stdout + declined.stderr);
+  assert.match(declined.stdout, /Download the Straddle skills\? \(y\/N\)[\s\S]*No verified plugin is available/);
+  assert.deepEqual(server.requests, []);
+  const approved = await runWizard(['ask', question, '--plain'], { cwd: f.project, env, tty: true, input: ['y'] });
+  assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+  assert.match(approved.stdout, /Verified answer from Docs\./);
+});
+
+test('a live status replaces the progress lines and ends before the answer or a failure prints', async t => {
+  const f = fixture(t);
+  const events: string[] = [];
+  const ask = () => runAsk({
+    question, env: f.env, write: chunk => { events.push(chunk); },
+    status(message) {
+      events.push(`start ${message}`);
+      return { update: next => { events.push(`update ${next}`); }, stop: () => { events.push('stop'); } };
+    },
+  });
+  f.agent('claude', `guideAnswer('Holds delay processing.');`);
+  assert.equal(await ask(), 0);
+  assert.deepEqual(events, [
+    `${askPermissionNotice('claude')}\n`, 'start Asking Claude Code…', 'update Checking sources…', 'stop',
+    'Holds delay processing. https://docs.straddle.com/guides/payments/statuses\n',
+  ]);
+  events.length = 0;
+  f.agent('claude', 'process.exit(7);');
+  assert.equal(await ask(), 1);
+  assert.deepEqual(events.slice(1, 3), ['start Asking Claude Code…', 'stop']);
+  assert.match(events[3]!, /Claude Code could not answer/);
 });
 
 test('no agent, no login, older skills and agent failures retain a safe question and relevant next steps', async t => {
   const f = fixture(t, false);
-  const q = 'Why did a webhook repeat? sk_live_private123 private-credential';
+  const q = 'Why did a webhook repeat?';
   const fallback = async (reason: RegExp) => {
     f.chunks.length = 0;
     assert.equal(await f.run(q), 1);
@@ -550,7 +656,7 @@ test('no agent, no login, older skills and agent failures retain a safe question
     assert.match(output, /Why did a webhook repeat\?/);
     assert.match(output, /https:\/\/docs\.straddle\.com\/webhooks\//);
     assert.match(output, /`straddle-wizard (install|doctor|update)`/);
-    assert.doesNotMatch(output, /sk_live_|private-credential|private123|never-print/);
+    assert.doesNotMatch(output, /private-credential|never-print/);
   };
   await fallback(/install/i);
   f.agent('claude', 'process.exit(90)', false);
@@ -717,10 +823,14 @@ test('Ask refuses non-headless agents and never falls back to another installed 
   f.agent('codex', 'process.exit(90)');
   for (const client of ['cursor', 'opencode', 'pi', 'omp', 'antigravity'] as const) {
     f.agent(client === 'cursor' ? 'cursor-agent' : client === 'antigravity' ? 'agy' : client, 'process.exit(91)');
-    const r = await runWizard(['ask', question, 'private-credential', '--client', client], { cwd: f.project, env: f.env });
+    const refused = await runWizard(['ask', question, 'private-credential', '--client', client], { cwd: f.project, env: f.env });
+    assert.equal(refused.code, 2, client);
+    assert.match(refused.stderr, /Your question was not sent/, client);
+    assert.doesNotMatch(refused.stdout + refused.stderr, /private-credential|Open in your agent|Use the straddle-ask skill/, client);
+    const r = await runWizard(['ask', question, '--client', client], { cwd: f.project, env: f.env });
     assert.equal(r.code, 2, client);
     assert.match(r.stderr, /does not support headless Ask.*--client claude or --client codex/, client);
-    assert.match(r.stderr, /Use the straddle-ask skill\.\nHow do payment holds work\?.*redacted[\s\S]*guides\/payments\/statuses/, client);
+    assert.match(r.stderr, /Use the straddle-ask skill\.\nHow do payment holds work\?[\s\S]*guides\/payments\/statuses/, client);
     assert.doesNotMatch(r.stderr, /private-credential/, client);
     assert.equal(r.stdout, '', client);
     f.chunks.length = 0;
@@ -737,7 +847,7 @@ test('Ask rejects project and workflow options without forwarding or echoing cre
   const f = fixture(t);
   for (const options of [
     ['--dir', '/missing'], ['--exclude', '*'], ['--mode', 'manual'], ['--base', 'HEAD'], ['--ci'], ['--fix'],
-    ['--dry-run'], ['--json'], ['--preview'], ['--client', 'opencode'], ['--client', 'vscode'], ['--client', 'copilot'],
+    ['--dry-run'], ['--json'], ['--preview'], ['--client', 'vscode'], ['--client', 'copilot'],
     ['--client', 'sk_live_private123'], ['--bad-sk_test_private123'], ['--bundle', ' '],
   ]) {
     const r = await runWizard(['ask', question, 'sk_test_private123', ...options], { cwd: f.project, env: f.env });
@@ -985,22 +1095,19 @@ test('signed-out, missing, or too-old Codex gives a Codex-specific reason and do
   }
 });
 
-test('Codex Ask redacts secrets and handles payment ID account handoffs safely', async t => {
+test('Codex Ask answers a payment question and hands off the account check', async t => {
   const f = fixture(t);
   f.agent('codex', `
 docs('guides/payments/statuses', 'Holds delay processing until release.');
 answer('Holds delay processing until release.');
 answer('account-check');
 `);
-  const code = await f.run('Why is chg_12345 on hold? sk_test_private123 private-credential', 'codex');
+  const code = await f.run('Why is my charge on hold?', 'codex');
   assert.equal(code, 0, f.chunks.join(''));
   const out = f.chunks.join('');
-  assert.match(out, /^I removed sensitive data\. Rotate any credentials/);
   assert.match(out, /Holds delay processing until release\. https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
   assert.match(out, /I haven’t read your account\. Run `straddle-wizard investigate` \(or `straddle payments --data-source live`\) for a masked live read, or open the charge or payout in the Straddle Dashboard: https:\/\/dashboard\.straddle\.com\/payments · Select the matching environment \(Sandbox or Production\) and the matching account in the Dashboard\. Filter or open the payment from the Payments list\./);
-  const launched = f.launch();
-  assert.ok(launched.stdin.includes('chg_12345'));
-  assert.doesNotMatch(out + JSON.stringify(launched), /sk_test_private123|private-credential/);
+  assert.doesNotMatch(out + JSON.stringify(f.launch()), /private-credential/);
 });
 
 test('Codex Ask works through a Windows Node .cmd shim with special shell characters', async t => {
@@ -1086,12 +1193,11 @@ test('CLI ask stops with blocked reason in non-interactive mode when saved agent
     f.agent('claude', 'process.exit(90)', true);
     f.agent('codex', 'process.exit(91)', false);
     saveAgentPreference(f.env, 'codex');
-    const r = await runWizard(['ask', question, 'sk_test_private123'], { cwd: f.project, env: f.env });
+    const r = await runWizard(['ask', question], { cwd: f.project, env: f.env });
     assert.equal(r.code, 1, r.stderr + r.stdout);
     assert.match(r.stdout, /Codex: Sign in with codex login/);
     assert.match(r.stdout, /No other agent was started/);
     assert.match(r.stdout, /https:\/\/docs\.straddle\.com\/guides\/payments\/statuses/);
-    assert.doesNotMatch(r.stdout, /sk_test_private123/);
     assert.throws(f.launch, /ENOENT/);
   }
   {

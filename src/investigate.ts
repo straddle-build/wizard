@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,7 +7,11 @@ import { dashboardApiKeysGuidance, dashboardPaymentGuidance, isAllowedDashboardU
 import { safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { redact } from './log.ts';
+import type { LiveLookupSubmitPayload } from './interactive-models.ts';
 import { bundledCliBinary } from './straddle-cli.ts';
+import type { Input, Output } from './terminal.ts';
+import { resolveDisplayMode } from './tui-app.ts';
+import { createInlinePrompter, type InlinePrompter } from './tui-prompt.ts';
 import { sanitize } from './tui.ts';
 import type { Action, View } from './workspace-screen.ts';
 
@@ -44,9 +48,36 @@ const missingCli = 'Reinstall @straddlecom/wizard with `--include=optional` (wit
 type Values = Partial<Record<keyof typeof investigationOptions, string>>;
 type Show = (view: View) => Promise<Action>;
 type EnvironmentName = keyof typeof environments;
+type IntegrationType = keyof typeof integrations;
 type Target = { kind: 'charge' | 'payout'; id: string } | { kind: 'payments'; limit: number; filters: string[] };
 type Scope = { integrationType: 'direct'; accountId?: never } | { integrationType: 'saas' | 'marketplace'; accountId: string };
-type InvestigationPlan = Readonly<Scope & { environment: EnvironmentName; loopback: boolean; target: Target; cliArgs: readonly string[]; previewLines: string[] }>;
+interface PlatformContext { readonly type?: IntegrationType; readonly current?: string }
+
+export type InvestigationPlan = Readonly<Scope & {
+  environment: EnvironmentName; loopback: boolean; target: Target; cliArgs: readonly string[]; previewLines: readonly string[];
+}>;
+
+export interface PlatformScopeSnapshot {
+  readonly integrationType?: IntegrationType;
+  readonly currentAccount?: string;
+  readonly error?: string;
+}
+
+export interface LiveLookupInput {
+  readonly environment: EnvironmentName;
+  readonly target:
+  | {
+    readonly kind: 'payments'; readonly limit?: number; readonly externalId?: string; readonly customerId?: string;
+    readonly paymentStatus?: string; readonly paymentType?: string;
+  }
+  | { readonly kind: 'charge' | 'payout'; readonly id: string };
+  readonly integrationType?: IntegrationType;
+  readonly accountId?: string;
+}
+
+export type PreparedInvestigation =
+  | { readonly ok: true; readonly plan: InvestigationPlan; readonly previewLines: readonly string[] }
+  | { readonly ok: false; readonly message: string };
 
 class InvalidInput extends Error { }
 
@@ -102,6 +133,11 @@ function environmentFor(values: Values, env: NodeJS.ProcessEnv, prefilled: boole
     : 'Use --env sandbox or --env production.');
 }
 
+function integrationFor(value: string | undefined): IntegrationType | undefined {
+  if (value === undefined || value === 'direct' || value === 'saas' || value === 'marketplace') return value;
+  throw new InvalidInput('Use --integration-type direct, saas or marketplace.');
+}
+
 async function pickEnvironment(show: Show): Promise<EnvironmentName | undefined> {
   const pick = await show({
     kind: 'menu', title: 'Which environment do you want to read?', index: 0,
@@ -143,7 +179,7 @@ function childEnvironment(name: EnvironmentName, env: NodeJS.ProcessEnv) {
   return child;
 }
 
-function platformContext(env: NodeJS.ProcessEnv) {
+function platformContext(env: NodeJS.ProcessEnv): PlatformContext {
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
   const file = env.STRADDLE_PLATFORM_CONFIG || (env.STRADDLE_CONFIG ? join(dirname(env.STRADDLE_CONFIG), 'platform.toml')
     : join(home, '.config', 'straddle', 'platform.toml'));
@@ -161,41 +197,57 @@ function platformContext(env: NodeJS.ProcessEnv) {
     if (!match || context.has(match[1]!)) throw new InvalidInput('Cannot determine account scope from platform.toml. Check `straddle setup`.');
     context.set(match[1]!, match[3]!);
   }
-  const type = context.get('integration_type');
-  if (type && !['account', 'saas', 'marketplace'].includes(type)) {
-    throw new InvalidInput('Unknown integration type in platform.toml. Check `straddle setup`.');
-  }
-  return { type: type === 'account' ? 'direct' : type, current: context.get('current_account') };
+  const saved = context.get('integration_type');
+  const type = saved === 'account' ? 'direct' : saved === 'saas' || saved === 'marketplace' ? saved : undefined;
+  if (saved && !type) throw new InvalidInput('Unknown integration type in platform.toml. Check `straddle setup`.');
+  return { type, current: context.get('current_account') };
 }
 
-async function chooseScope(show: Show, env: NodeJS.ProcessEnv, values: Values, label: string): Promise<Scope | undefined> {
-  const { type, current } = platformContext(env);
-  const requested = values['integration-type'];
-  if (requested && type && type !== requested) throw new InvalidInput('The integration type conflicts with platform.toml. Check `straddle setup`.');
-  let integrationType = requested ?? type;
-  if (!integrationType) {
-    const choices = values.account === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
-    const pick = await show({
-      kind: 'menu', title: `Which ${label} integration do you use?`, items: choices.map(key => ({
-        label: key === 'direct' ? 'Direct account' : `Platform (${integrations[key]})`,
-      }))
-    });
-    if (pick.kind !== 'choose') return;
-    integrationType = choices[pick.index];
+export function readPlatformScope(env: NodeJS.ProcessEnv): PlatformScopeSnapshot {
+  try {
+    const { type, current } = platformContext(env);
+    return { ...(type ? { integrationType: type } : {}), ...(current ? { currentAccount: current } : {}) };
+  } catch (error) {
+    if (error instanceof InvalidInput) return { error: error.message };
+    throw error;
   }
+}
+
+// The account scope, or the answer a read still needs before it can name one.
+function scopeFor(
+  { type, current }: PlatformContext, requested: IntegrationType | undefined, accountId: string | undefined,
+): Scope | { missing: 'integration-type' } | { missing: 'account'; integrationType: 'saas' | 'marketplace' } {
+  if (requested && type && type !== requested) throw new InvalidInput('The integration type conflicts with platform.toml. Check `straddle setup`.');
+  const integrationType = requested ?? type;
+  if (!integrationType) return { missing: 'integration-type' };
   if (integrationType === 'direct') {
-    if (values.account !== undefined) throw new InvalidInput('Direct accounts cannot use --account. Remove it to continue.');
+    if (accountId !== undefined) throw new InvalidInput('Direct accounts cannot use --account. Remove it to continue.');
     if (!type && current) throw new InvalidInput('The CLI has a saved acting account. Check `straddle setup` before a Direct read.');
     return { integrationType };
   }
-  if (integrationType !== 'saas' && integrationType !== 'marketplace') throw new InvalidInput('Check the integration type in platform.toml.');
-  let accountId = values.account;
-  if (accountId === undefined) {
-    const input = await show({ kind: 'input', title: `Enter the ${integrations[integrationType]} embedded account ID`, lines: ['This read requires an explicit --account.'] });
-    if (input.kind !== 'input') return;
-    accountId = account(input.value);
+  return accountId === undefined ? { missing: 'account', integrationType } : { integrationType, accountId: account(accountId) };
+}
+
+async function chooseScope(
+  show: Show, context: PlatformContext, scope: ReturnType<typeof scopeFor>, accountId: string | undefined, label: string,
+): Promise<Scope | undefined> {
+  while ('missing' in scope) {
+    if (scope.missing === 'integration-type') {
+      const choices = accountId === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
+      const pick = await show({
+        kind: 'menu', title: `Which ${label} integration do you use?`, items: choices.map(key => ({
+          label: key === 'direct' ? 'Direct account' : `Platform (${integrations[key]})`,
+        }))
+      });
+      if (pick.kind !== 'choose') return;
+      scope = scopeFor(context, choices[pick.index], accountId);
+    } else {
+      const input = await show({ kind: 'input', title: `Enter the ${integrations[scope.integrationType]} embedded account ID`, lines: ['This read requires an explicit --account.'] });
+      if (input.kind !== 'input') return;
+      scope = scopeFor(context, scope.integrationType, input.value);
+    }
   }
-  return { integrationType, accountId };
+  return scope;
 }
 
 function scopeLabel(scope: Scope) {
@@ -331,16 +383,85 @@ function retryNotice(stderr: string) {
   return retries ? [`The Straddle CLI retried this read ${retries} ${retries === 1 ? 'time' : 'times'} after HTTP 429 or 5xx.`] : [];
 }
 
+export function prepareInvestigation(input: LiveLookupInput, env: NodeJS.ProcessEnv): PreparedInvestigation {
+  try {
+    const { environment, target } = input;
+    const child = childEnvironment(environment, env);
+    const request = target.kind === 'payments'
+      ? targetFor(['payments'], {
+        limit: target.limit?.toString(), 'external-id': target.externalId, 'customer-id': target.customerId,
+        'payment-status': target.paymentStatus, 'payment-type': target.paymentType,
+      })
+      : targetFor([target.kind, target.id], {});
+    const scope = scopeFor(platformContext(child), input.integrationType, input.accountId);
+    if ('missing' in scope) {
+      throw new InvalidInput(scope.missing === 'account'
+        ? `Enter the ${integrations[scope.integrationType]} embedded account ID. This read requires an explicit --account.`
+        : 'Choose a Direct account, or a SaaS or Marketplace platform.');
+    }
+    const plan = planFor(environment, scope, request!, child);
+    return { ok: true, plan, previewLines: plan.previewLines };
+  } catch (error) {
+    if (error instanceof InvalidInput) return { ok: false, message: error.message };
+    throw error;
+  }
+}
+
+interface CliRun { readonly status: number | null; readonly problem: string; readonly stdout: string; readonly stderr: string }
+
+function runCli(path: string, args: readonly string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<CliRun> {
+  return new Promise(resolve => {
+    const child = execFile(path, [...args], { env, encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576, windowsHide: true, signal }, (error, stdout, stderr) => {
+      process.off('exit', stop);
+      const code = error?.code;
+      resolve({
+        status: error ? typeof code === 'number' ? code : null : 0,
+        problem: typeof code === 'string' ? code : error?.killed ? 'ETIMEDOUT' : '',
+        stdout, stderr,
+      });
+    });
+    const stop = () => { child.kill(); };
+    process.once('exit', stop);
+    child.stdin?.end();
+  });
+}
+
+// Runs one approved read. The child environment is pinned again here, so no caller can pass an unchecked key or host.
+export async function executeInvestigation(
+  plan: InvestigationPlan, env: NodeJS.ProcessEnv, cli = bundledCliBinary(), signal?: AbortSignal,
+): Promise<InvestigationResult> {
+  if (cli.kind === 'missing') return { code: 1, lines: [`The bundled Straddle CLI is missing. To fix it, ${cli.fix}.`] };
+  let child: NodeJS.ProcessEnv;
+  try {
+    child = childEnvironment(plan.environment, env);
+  } catch (error) {
+    if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
+    throw error;
+  }
+  const { status, problem, stdout, stderr } = await runCli(cli.path, plan.cliArgs, safeSubprocessEnv(child), signal);
+  const outcome: InvestigationResult = status === 0
+    ? formatResult(plan, stdout, stderr)
+    : { code: 1, lines: [failure(plan, status, `${problem}\n${stderr}\n${stdout}`)] };
+  return { ...outcome, lines: [...retryNotice(stderr), ...outcome.lines] };
+}
+
+interface LookupRequest {
+  readonly target?: Target;
+  readonly environment?: EnvironmentName;
+  readonly integrationType?: IntegrationType;
+}
+
+function requestFor(positionals: string[], values: Values, env: NodeJS.ProcessEnv): LookupRequest {
+  const target = targetFor(positionals, values);
+  if (values.account !== undefined) account(values.account);
+  return { target, integrationType: integrationFor(values['integration-type']), environment: environmentFor(values, env, target !== undefined) };
+}
+
 export async function runInvestigation({ env, show, cli, positionals = [], values = {} }: {
   env: NodeJS.ProcessEnv; show?: Show; cli?: ReturnType<typeof bundledCliBinary>; positionals?: string[]; values?: Values;
 }): Promise<InvestigationResult> {
   try {
-    const requested = targetFor(positionals, values);
-    if (values.account !== undefined) account(values.account);
-    if (values['integration-type'] !== undefined && !Object.hasOwn(integrations, values['integration-type'])) {
-      throw new InvalidInput('Use --integration-type direct, saas or marketplace.');
-    }
-    const preset = environmentFor(values, env, requested !== undefined);
+    const { target: requested, integrationType, environment: preset } = requestFor(positionals, values, env);
     if (!show) {
       const environment = preset ?? 'sandbox';
       const { label, origin } = environments[environment];
@@ -352,6 +473,8 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
       });
       throw new InvalidInput(`Payment reads require interactive approval in a terminal. For scripts, use STRADDLE_ENVIRONMENT=${environment} STRADDLE_BASE_URL=${origin} ${command} --data-source live --no-cache --no-input with ${label} credentials. Platforms must include --account <id>. Or view in Dashboard: ${dashboard.line}`);
     }
+    const context = platformContext(env);
+    const initialScope = scopeFor(context, integrationType, values.account);
     const cancelled = { code: 0, lines: [] };
     const environment = preset ?? await pickEnvironment(show);
     if (!environment) return cancelled;
@@ -359,29 +482,101 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
     const child = childEnvironment(environment, env);
     const target = requested ?? await pickTarget(show, label);
     if (!target) return cancelled;
-    const scope = await chooseScope(show, child, values, label);
+    const scope = await chooseScope(show, context, initialScope, values.account, label);
     if (!scope) return cancelled;
     const plan = planFor(environment, scope, target, child);
     const approval = await show({
-      kind: 'review', title: `Preview ${label} payment read`, lines: plan.previewLines, index: 0, detour: true,
+      kind: 'review', title: `Preview ${label} payment read`, lines: [...plan.previewLines], index: 0, detour: true,
       items: [{ label: 'Cancel' }, { label: `Read once in ${label}` }],
     });
     if (approval.kind !== 'choose' || approval.index !== 1) return cancelled;
-    cli ??= bundledCliBinary();
-    if (cli.kind === 'missing') return { code: 1, lines: [`The bundled Straddle CLI is missing. To fix it, ${cli.fix}.`] };
-    const result = spawnSync(cli.path, plan.cliArgs, {
-      env: safeSubprocessEnv(child), encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576,
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    // A process that never started has no output streams.
-    const stderr = result.stderr ?? '';
-    const outcome: InvestigationResult = result.status !== 0 || result.error
-      ? { code: 1, lines: [failure(plan, result.status, `${field(result.error, 'code')}\n${stderr}\n${result.stdout}`)] }
-      : formatResult(plan, result.stdout, stderr);
-    const lines = [...retryNotice(stderr), ...outcome.lines];
-    return outcome.dashboardUrl ? { code: outcome.code, lines, dashboardUrl: outcome.dashboardUrl } : { code: outcome.code, lines };
+    return await executeInvestigation(plan, env, cli);
   } catch (error) {
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;
+  }
+}
+
+// Asks the same questions one line at a time. The preview is a yes or no question that Enter answers with No.
+function inlineShow(prompts: InlinePrompter, say: (line: string) => void): Show {
+  return async view => {
+    if (view.kind === 'review') {
+      say(view.title);
+      for (const line of view.lines ?? []) say(line);
+      const approved = await prompts.confirm({ message: `${view.items![1]!.label}?`, defaultValue: false });
+      return approved ? { kind: 'choose', index: 1 } : { kind: 'back' };
+    }
+    for (const line of view.lines ?? []) say(line);
+    if (view.kind === 'input') {
+      const value = await prompts.text({ message: view.title });
+      return value === null ? { kind: 'back' } : { kind: 'input', value };
+    }
+    // The prompt matches a typed number against values before positions, so a value must not look like a number.
+    const items = view.items!.map(({ label, hint }) => ({ value: label, label: hint ? `${label} · ${hint}` : label }));
+    const value = await prompts.select({ message: view.title, items });
+    return value === null ? { kind: 'back' } : { kind: 'choose', index: items.findIndex(item => item.value === value) };
+  };
+}
+
+export interface InvestigationCommand {
+  readonly env: NodeJS.ProcessEnv;
+  readonly positionals: string[];
+  readonly values: Values;
+  readonly plain?: boolean;
+  readonly cli?: ReturnType<typeof bundledCliBinary>;
+  readonly input?: Input;
+  readonly output?: Output;
+}
+
+// `straddle-wizard investigate`. A full terminal shows the form only for what the command left out; a complete command
+// goes straight to its preview.
+export async function runInvestigationCommand(
+  { env, positionals, values, plain, cli, input = process.stdin, output = process.stdout }: InvestigationCommand,
+): Promise<InvestigationResult> {
+  if (!input.isTTY || !output.isTTY || !input.setRawMode) return runInvestigation({ env, positionals, values, cli });
+  const prompts = createInlinePrompter({ input, output, plain, env });
+  const say = (line: string) => { output.write(`${sanitize(line)}\n`); };
+  if (resolveDisplayMode({ input, output, plain, env }) !== 'tui') {
+    return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
+  }
+  let request: LookupRequest;
+  let scope: ReturnType<typeof scopeFor>;
+  try {
+    request = requestFor(positionals, values, env);
+    scope = scopeFor(platformContext(env), request.integrationType, values.account);
+  } catch (error) {
+    if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
+    throw error;
+  }
+  const { target, environment } = request;
+  if (target && !('missing' in scope)) {
+    return runInvestigation({ env, positionals, values, cli, show: inlineShow(prompts, say) });
+  }
+  // The form doesn't edit command-line filters. Keep them on both the preview and the approved read.
+  const prepare = (payload: LiveLookupSubmitPayload) => prepareInvestigation(payload.target.kind === 'payments' ? {
+    ...payload,
+    target: {
+      ...payload.target, externalId: values['external-id'], customerId: values['customer-id'],
+      paymentStatus: values['payment-status'], paymentType: values['payment-type'],
+    },
+  } : payload, env);
+  const { runLiveLookupTui } = await import('./investigate-tui.ts');
+  const payload = await runLiveLookupTui({
+    input, output, env, environment, scopeInfo: 'integrationType' in scope ? { integrationType: scope.integrationType } : {},
+    presetTarget: target?.kind === 'payments' ? { kind: 'payments', limit: target.limit } : target,
+    presetIntegrationType: request.integrationType, presetAccountId: values.account,
+    preview: chosen => {
+      const prepared = prepare(chosen);
+      return prepared.ok ? { ok: true, lines: prepared.previewLines } : prepared;
+    },
+  });
+  if (!payload) return { code: 0, lines: [] };
+  const prepared = prepare(payload);
+  if (!prepared.ok) return { code: 2, lines: [prepared.message] };
+  const reading = prompts.spinner({ message: `Reading ${environments[payload.environment].label}…` });
+  try {
+    return await executeInvestigation(prepared.plan, env, cli);
+  } finally {
+    reading.stop();
   }
 }

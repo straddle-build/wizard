@@ -170,14 +170,29 @@ test('a follow-up carries public FIFO context but another decision starts fresh'
   const input = ['How does it work?', 'How do I retry?', '', 'Which should I choose?', ''];
   const prompt = async () => input.shift() ?? null;
   const ask = (question: string) => inlineAnswer(question, { env, bundlePath: undefined, client: undefined }, t.signal, async () => false);
-  await askAboutChoice('notificationPath', 1, prompt, ask);
-  await askAboutChoice('sdk', undefined, prompt, ask);
+  await askAboutChoice('notificationPath', 1, env, prompt, ask);
+  await askAboutChoice('sdk', undefined, env, prompt, ask);
   const [initial, followUp, next] = questions();
   assert.match(initial!, /Payment updates: FIFO endpoint\nHow does it work\?/);
   assert.match(followUp!, /How does it work\?[\s\S]+An ordered batch[\s\S]+How do I retry\?/);
   assert.doesNotMatch(followUp!, /Asking Claude|private-key/);
   assert.match(next!, /SDK: TypeScript, Python, Ruby, C#, Go/);
   assert.doesNotMatch(next!, /FIFO|ordered batch|suggested/);
+});
+
+test('a follow-up keeps an answer that names a payment field, but private text in the follow-up itself is not sent', async t => {
+  const { agent, questions, env } = fixture(t);
+  agent(`docs('guides/payments', 'Set payment_date on each charge.'); answer('Set payment_date on each charge.');`);
+  const input = ['How does it work?', 'Can I change it later?', 'What about chg_12345?', ''];
+  const answers: (string | undefined)[] = [];
+  await askAboutChoice('products', 0, env, async (_placeholder, answer) => {
+    answers.push(answer);
+    return input.shift() ?? null;
+  }, (question, asked) => inlineAnswer(question, { env, bundlePath: undefined, client: undefined, asked }, t.signal, async () => false));
+  const sent = questions();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!, /Set payment_date on each charge[\s\S]+Can I change it later\?/);
+  assert.match(answers.at(-1)!, /Remove the credential, paykey, payment ID or personal detail before asking/);
 });
 
 test('aborting pending release lookup stops the request without starting an agent or writing fallback links', async t => {
@@ -736,7 +751,14 @@ test('a draft that chose Cursor offers supported Ask choices before sending anyt
   const updates = await ui.next('edit');
   ui.line('?2');
   await ui.next('input');
-  ui.line('Is private-key safe to send?');
+  for (const question of ['Is private-key safe to send?', 'Why did pay_12345 fail?']) {
+    ui.line(question);
+    const refusal = (await ui.next('input')).lines.join('\n');
+    assert.match(refusal, /Your question was not sent/);
+    assert.doesNotMatch(refusal, /private-key|pay_12345|Open in your agent/);
+    assert.equal(ui.launched(), false);
+  }
+  ui.line('How do FIFO retries work?');
   await ui.next('busy');
   const choice = await ui.next('menu');
   assert.match(choice.lines.join('\n'), /Cursor can't run Ask[\s\S]*not sent to another agent/);
@@ -748,7 +770,8 @@ test('a draft that chose Cursor offers supported Ask choices before sending anyt
   assert.match(body, /was not sent to another agent/);
   assert.match(body, /Open in your agent \(no automatic send\):[\s\S]*Use the straddle-ask skill\./);
   assert.match(body, /https:\/\/docs\.straddle\.com\/webhooks\/overview\/polling/);
-  assert.doesNotMatch(body, /private-key/);
+  assert.match(body, /How do FIFO retries work\?/);
+  assert.doesNotMatch(body, /private-key|pay_12345/);
   assert.equal(ui.launched(), false);
   ui.input.write('\x1b');
   const restored = await ui.next('edit');
@@ -770,6 +793,11 @@ test('a choice question warns when its default cannot be saved and uses the pick
   const { input, output, line, see } = streams(t);
   const done = new Prompter(input, output, true).askChoice('products', { env, client: undefined, bundlePath: undefined });
   await see('Ask about these options');
+  line('What about pay_12345?');
+  const refused = await see('Ask a follow-up');
+  assert.match(refused, /Your question was not sent/);
+  assert.doesNotMatch(refused, /Choose:|Open in your agent/);
+  assert.deepEqual(called(), []);
   line('How do charges work?');
   await see('Choose:');
   line('2');

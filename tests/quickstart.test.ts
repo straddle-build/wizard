@@ -14,6 +14,7 @@ import {
 } from '../src/quickstart.ts';
 import { Prompter } from '../src/ui.ts';
 import { ROOT, bundleWithoutReview, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { fullTerminal, tuiTestOptions } from './tui-frame.ts';
 
 const BANNED = /\b(destination|isolated|disposable|worktree)\b/i;
 const env = { ...process.env };
@@ -272,8 +273,8 @@ test('the prompt carries the idea once, verified Sandbox Dashboard guidance, and
   assert.doesNotMatch(prompt, BANNED);
   assert.doesNotMatch(prompt, /Production/i);
   assert.equal(quickstartPrompt({ idea: 'bakery', location: 'this folder' }).split('\n')[1], 'Straddle Wizard quickstart brief: {"idea":"bakery","location":"this folder"}');
-  for (const idea of ['use key sk_test_abc123', 'refund chg_123', 'STRADDLE_API_KEY=x', 'email jane@example.com']) assert.ok(looksPrivate(idea), idea);
-  assert.ok(!looksPrivate('a tutoring marketplace that pays tutors'));
+  for (const idea of ['use key sk_test_abc123', 'refund chg_123', 'STRADDLE_API_KEY=x', 'email jane@example.com', 'charge paykey_01hxyz', 'charge 758c519d.02.2c16f91ab']) assert.ok(looksPrivate(idea), idea);
+  for (const idea of ['a tutoring marketplace that pays tutors', 'How do paykeys work?', 'upgrade from 0.5.2 to 1.4.0']) assert.ok(!looksPrivate(idea), idea);
 });
 
 const KEY = 'sk_test_quickstart_secret_123';
@@ -491,6 +492,93 @@ test('choosing Discard and then keeping the example at the second confirmation r
   assert.ok(existsSync(join(cwd, 'server.js')));
 });
 
+// Runs Quickstart in this process with lines ready on a plain terminal, as the Workbench does after its form.
+async function runApproved(repo: string, home: string, destination: DestinationChoice, lines: string[]) {
+  const input = Object.assign(new PassThrough(), { isTTY: true });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 40 });
+  let text = '';
+  output.on('data', chunk => {
+    text += chunk;
+    if (/(?:Choose \[1\]: |> )$/.test(text) && lines.length) setImmediate(() => input.write(`${lines.shift()}\n`));
+  });
+  const { STRADDLE_WIZARD_BUNDLE: bundlePath, ...rest } = quickstartEnv(home);
+  const code = await runQuickstart({
+    repo, env: { ...process.env, ...rest }, io: new Prompter(input, output, true), bundlePath, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+  }, { idea: 'a bakery', whoGetsPaid: 'own-business', destination });
+  return { code, text };
+}
+
+test('a form started in the Workbench runs without asking for the idea, recipient, folder or start again', { timeout: 30000 }, async () => {
+  const { repo, home, parent } = project();
+  const before = snapshot(repo);
+  const path = join(parent, 'straddle-quickstart-a-bakery');
+  const { code, text } = await runApproved(repo, home, { mode: 'new-folder', path }, ['', '']);
+  assert.equal(code, 0, text);
+  assert.doesNotMatch(text, /What do you want to build|Who receives the money|Where should Quickstart write|Start Quickstart\?/);
+  assert.ok(text.includes(`Quickstart will create ${path} and write only there.`), text);
+  assert.match(text, /Straddle Wizard quickstart brief: \{"idea":"a bakery","location":"new folder","whoGetsPaid":"own-business"\}/);
+  assert.match(text, /When your agent finishes[\s\S]*Keep or discard the example\?[\s\S]*Kept\. Nothing was removed\./);
+  assert.ok(lstatSync(path).isDirectory());
+  assert.deepEqual(snapshot(repo), before);
+});
+
+test('a short terminal accepts arrow-key choices inline and cancels before creating the example', tuiTestOptions(15_000), async t => {
+  const { repo, home, parent } = project();
+  const terminal = fullTerminal(t);
+  terminal.output.rows = 10;
+  const { STRADDLE_WIZARD_BUNDLE: bundlePath, ...env } = quickstartEnv(home, { PATH: process.env.PATH! });
+  const done = runQuickstart({
+    repo, env, io: new Prompter(terminal.input, terminal.output), bundlePath, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+  });
+  await terminal.play([
+    [/What do you want to build/, 'a bakery\r'],
+    [/Who receives the money/, '\x1b[B\r'],
+    [/Where should Quickstart write/, '\x1b[B\r'],
+    [/Start Quickstart\?/, '\x1b[B\x1b[B\r'],
+  ]);
+  assert.equal(await done, 130, terminal.written());
+  assert.match(terminal.written(), /Quickstart will create the branch straddle-quickstart\/a-bakery/);
+  assert.deepEqual(readdirSync(parent), ['shop']);
+  assert.equal(terminal.modes.some(mode => mode.altScreen), false);
+  assert.equal(terminal.input.isRaw, false);
+});
+
+test('in a full terminal one form replaces the questions, and Discard deletes only after a second confirmation', tuiTestOptions(60_000), async t => {
+  for (const [second, discarded] of [['\r', false], ['\x1b[B\r', true]] as const) {
+    const { repo, home, parent } = project();
+    const before = snapshot(repo);
+    const terminal = fullTerminal(t);
+    const { STRADDLE_WIZARD_BUNDLE: bundlePath, ...env } = quickstartEnv(home, { PATH: process.env.PATH! });
+    const done = runQuickstart({
+      repo, env, io: new Prompter(terminal.input, terminal.output), bundlePath, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+    });
+    const example = join(parent, 'straddle-quickstart-a-bakery');
+    await terminal.play([
+      [/Try a Quickstart example[\s\S]*Start Quickstart/, 'a bakery\r\r\r'],
+      [/When your agent finishes[\s\S]*Choose \[1\]: $/, '\r'],
+      [/Your Quickstart example[\s\S]*Keep the example[\s\S]*Discard the example/, '\x1b[B\r'],
+      [/Delete these now\?[\s\S]*Keep the example[\s\S]*Delete them/, second],
+    ]);
+    assert.equal(await done, 0, terminal.written());
+    assert.equal(existsSync(example), !discarded);
+    assert.match(terminal.written(), discarded ? /Discarded\./ : /Kept\. Nothing was removed\./);
+    assert.match(terminal.written(), /brief: \{"idea":"a bakery","location":"new folder"\}/);
+    assert.doesNotMatch(terminal.written(), /What do you want to build\?|Start Quickstart\?/);
+    assert.deepEqual(snapshot(repo), before);
+    assert.equal(terminal.input.isRaw, false);
+  }
+});
+
+test('a folder that filled up after the form was started is refused, and its files stay', { timeout: 30000 }, async () => {
+  const { repo, home, parent } = project();
+  const path = join(parent, 'straddle-quickstart-a-bakery');
+  writeFiles(path, { 'notes.txt': 'mine' });
+  const { code, text } = await runApproved(repo, home, { mode: 'new-folder', path }, []);
+  assert.equal(code, 1, text);
+  assert.ok(text.includes(PATH_PROBLEM['exists-not-empty']), text);
+  assert.deepEqual(readdirSync(path), ['notes.txt']);
+});
+
 test('Quickstart without a key connects Sandbox in the terminal and keeps the idea and agent for the handoff', { timeout: 30000 }, async t => {
   const { repo, home } = project();
   const key = 'sk_test_quickstart_connect_456';
@@ -506,21 +594,21 @@ test('Quickstart without a key connects Sandbox in the terminal and keeps the id
     }
     consumed = text.length;
     if (value) input.write(value);
-    input.write('\r');
+    input.write(input.isRaw ? '\r' : '\n');
   };
   const done = runQuickstart({
     repo, env: { HOME: home, PATH: process.env.PATH }, io: new Prompter(input, output, true), bundlePath: bundleWithQuickstart(),
     client: 'claude', mode: 'manual', exclude: [], offerLog: false,
   });
   await answer('What do you want to build?', 'a tutoring marketplace');
-  await answer('Choose [1]:', '');
-  await answer('Choose [1]:', '');
+  await answer('Who receives the money', '');
+  await answer('Where should Quickstart write', '');
   await answer('0 Back:', '2');
   await answer('Key (hidden)', key);
   await answer('0 Back:', '1');
   await answer('0 Back:', '2');
   await answer('Choose [2]:', '1');
-  await answer('Choose [1]:', '');
+  await answer('Start Quickstart?', '');
   await answer('Choose [1]:', '2');
   assert.equal(await done, 0, stripAnsi(text));
   const out = stripAnsi(text);

@@ -5,8 +5,13 @@ import { test } from 'node:test';
 import type { Bundle } from '../src/bundle.ts';
 import { approvalHash, runningAppRows, stepRecord, testEvidenceIncompleteReason } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
-import { experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, requiredChecks, type ApprovedPlanScope } from '../src/test-scenarios.ts';
-import { bundleWithoutReview, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { PassThrough } from 'node:stream';
+import type { OutcomeSubmitPayload } from '../src/interactive-models.ts';
+import { runTestCommand } from '../src/journey.ts';
+import { experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, requiredChecks, type ApprovedPlanScope, type OutcomeEntry } from '../src/test-scenarios.ts';
+import { Prompter } from '../src/ui.ts';
+import { SKILLS_SOURCE, bundleWithoutReview, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { fullTerminal, tuiTestOptions } from './tui-frame.ts';
 
 const CATALOG = `# Payment outcome experiments
 
@@ -294,6 +299,126 @@ test('an own-words outcome that holds a key is refused and never echoed or sent 
   assert.ok(prompt, result.stdout);
   assert.match(prompt, /Selected outcome: "the refund bounces after payout"\./);
   assert.ok(!(result.stdout + result.stderr).includes(secret));
+});
+
+test('an own-words outcome is one line of at most 280 characters', async () => {
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['2', '4', 'x'.repeat(281), 'y'.repeat(280), '', ''], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_005', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_BUNDLE: bundle(true).path },
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Keep it to one line of 280 characters or fewer\./);
+  assert.ok(result.stdout.includes(`Selected outcome: ${JSON.stringify('y'.repeat(280))}.`), result.stdout);
+});
+
+test('every outcome in the published catalog can be chosen', async () => {
+  const catalog = loadOutcomeCatalog({ ...bundle(false), path: SKILLS_SOURCE });
+  assert.ok(catalog.kind === 'available');
+  assert.equal(catalog.entries.length, 6);
+  const repo = nextRepo();
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN });
+  const result = await runWizard(['test', '--plain', '--mode', 'manual'], {
+    cwd: repo, input: ['2', '6', '3'], tty: true,
+    env: { STRADDLE_API_KEY: 'sk_test_experiment_secret_006', STRADDLE_ENVIRONMENT: 'sandbox' },
+  });
+  for (const [index, { inYourWords }] of catalog.entries.entries()) assert.ok(result.stdout.includes(`  ${index + 1}) ${inYourWords}`), inYourWords);
+  assert.ok(result.stdout.includes(`Expect: ${catalog.entries[5]!.expect}`), result.stdout);
+});
+
+// Runs Test in this process with a choice the developer already started in the Workbench.
+async function runSubmitted(files: Record<string, string>, payload: OutcomeSubmitPayload, withOutcomes = true) {
+  const repo = nextRepo();
+  writeFiles(repo, files);
+  const input = Object.assign(new PassThrough(), { isTTY: true });
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 40 });
+  let text = '';
+  output.on('data', chunk => {
+    text += chunk;
+    if (/Choose \[1\]: $/.test(text)) setImmediate(() => input.write('\n'));
+  });
+  const env = { ...process.env, CI: '', HOME: tempDir('submitted-home'), STRADDLE_API_KEY: 'sk_test_experiment_secret_007', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_OFFLINE: '1' };
+  const code = await runTestCommand({
+    repo, explicitDir: true, env, io: new Prompter(input, output, true), bundlePath: bundle(withOutcomes).path, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+  }, payload);
+  return { repo, code, text };
+}
+
+const RETURNED: OutcomeEntry = {
+  id: 'return-after-shipment', inYourWords: 'The bank returns a payment after I ship', createWith: 'x', needs: 'x', changes: 'x', expect: 'x',
+};
+
+test('an outcome started in the Workbench runs without asking again and leaves the test evidence untouched', { timeout: 30000 }, async () => {
+  const evidenceText = evidence(checks('passed', 'passed'));
+  for (const [choice, selected] of [
+    [{ kind: 'catalog', entry: RETURNED }, 'return-after-shipment'],
+    [{ kind: 'own-words', text: 'the refund bounces after payout' }, '"the refund bounces after payout"'],
+  ] as const) {
+    const { repo, code, text } = await runSubmitted(
+      { 'straddle-integration-plan.md': PLAN, 'straddle-test-evidence.md': evidenceText },
+      { kind: 'experiment', planFile: 'straddle-integration-plan.md', choice },
+    );
+    assert.equal(code, 0, text);
+    assert.ok(text.includes(`Selected outcome: ${selected}.`), text);
+    assert.doesNotMatch(text, /What do you want to do\?|Which payment outcome|Start this outcome experiment\?|Which approved plan/);
+    assert.match(text, /Verified: straddle-test-evidence\.md and your saved Wizard receipt are unchanged\./);
+    assert.equal(readFileSync(join(repo, 'straddle-test-evidence.md'), 'utf8'), evidenceText);
+  }
+});
+
+test('in a full terminal straddle-wizard test picks an outcome from the table, and Escape cancels', tuiTestOptions(60_000), async t => {
+  const repo = nextRepo();
+  const evidenceText = evidence(checks('passed', 'passed'));
+  writeFiles(repo, { 'straddle-integration-plan.md': PLAN, 'straddle-test-evidence.md': evidenceText });
+  const env = { PATH: process.env.PATH, HOME: tempDir('picker-home'), STRADDLE_API_KEY: 'sk_test_experiment_secret_008', STRADDLE_ENVIRONMENT: 'sandbox', STRADDLE_WIZARD_OFFLINE: '1' };
+  const run = () => {
+    const terminal = fullTerminal(t);
+    const done = runTestCommand({
+      repo, explicitDir: true, env, io: new Prompter(terminal.input, terminal.output), bundlePath: bundle(true).path, client: undefined, mode: 'manual', exclude: [], offerLog: false,
+    });
+    return { terminal, done };
+  };
+  const chosen = run();
+  await chosen.terminal.play([
+    [/Sandbox outcomes[\s\S]*The bank returns a payment after I ship/, '\x1b[B\r'],
+    [/Try this outcome\?[\s\S]*Cancel[\s\S]*Start experiment/, '\x1b[B\r'],
+    [/When your agent finishes[\s\S]*Choose \[1\]: $/, '\r'],
+  ]);
+  assert.equal(await chosen.done, 0, chosen.terminal.written());
+  assert.match(chosen.terminal.written(), /Selected outcome: failed-before-funding\./);
+  assert.equal(readFileSync(join(repo, 'straddle-test-evidence.md'), 'utf8'), evidenceText);
+  const left = run();
+  await left.terminal.play([[/Sandbox outcomes[\s\S]*The bank returns a payment after I ship/, '\x1b']]);
+  assert.equal(await left.done, 130);
+  assert.match(left.terminal.written(), /Cancelled\. Nothing changed\./);
+});
+
+test('an outcome whose plan lost approval or left the catalog after it was started stops before the agent', { timeout: 30000 }, async () => {
+  const lost = await runSubmitted(
+    { 'straddle-integration-plan.md': DRAFT, 'straddle-migration-plan.md': PLAN },
+    { kind: 'experiment', planFile: 'straddle-integration-plan.md', choice: { kind: 'catalog', entry: RETURNED } },
+  );
+  assert.equal(lost.code, 1, lost.text);
+  assert.match(lost.text, /straddle-integration-plan\.md is no longer approved/);
+  const gone = await runSubmitted(
+    { 'straddle-integration-plan.md': PLAN },
+    { kind: 'experiment', planFile: 'straddle-integration-plan.md', choice: { kind: 'catalog', entry: { ...RETURNED, id: 'retired-outcome' } } },
+  );
+  assert.equal(gone.code, 1, gone.text);
+  assert.match(gone.text, /no longer include the outcome "The bank returns a payment after I ship"/);
+  assert.doesNotMatch(lost.text + gone.text, /Use the straddle-test skill/);
+});
+
+test('losing the last plan or the whole catalog never turns a submitted experiment into required Test', { timeout: 10_000 }, async () => {
+  const experiment = { kind: 'experiment', planFile: 'straddle-integration-plan.md', choice: { kind: 'catalog', entry: RETURNED } } as const;
+  const lost = await runSubmitted({ 'straddle-integration-plan.md': DRAFT }, experiment);
+  assert.equal(lost.code, 1, lost.text);
+  assert.match(lost.text, /straddle-integration-plan\.md is no longer approved/);
+  const older = await runSubmitted({ 'straddle-integration-plan.md': PLAN }, experiment, false);
+  assert.equal(older.code, 1, older.text);
+  assert.match(older.text, /doesn't include payment outcome experiments.*experiment didn't start/);
+  for (const { repo } of [lost, older]) assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
 });
 
 test('an older skills bundle says why Test offers required verification only', async () => {

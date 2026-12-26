@@ -44,7 +44,7 @@ interface HomeOptions {
   update?: (patch: PagePatch) => void;
   promptIfIdle?: (action: Action) => boolean;
   wait?: <T>(title: string, promise: Promise<T>) => Promise<T | null>;
-  ask: (question: string, client: AskClientName) => ReturnType<typeof inlineAnswer>;
+  ask: (question: string, client: AskClientName, asked: string) => ReturnType<typeof inlineAnswer>;
   run: (args: string[], project?: string) => Promise<void>;
   bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   openUrl?: (url: string) => boolean | void;
@@ -54,7 +54,7 @@ interface HomeOptions {
 // Fetches the skills behind Home. Home works without them and the next run reports why they are missing, so a failure
 // stays silent. A launch stops the fetch, so it never replaces the release under a session that just loaded it; Home
 // starts an interrupted fetch again on return.
-export function skillsBootstrap(bootstrap: HomeOptions['bootstrapSkills']) {
+export function skillsBootstrap(bootstrap: HomeOptions['bootstrapSkills'], onSettled?: () => void) {
   let abort = new AbortController();
   let settled = !bootstrap;
   return {
@@ -62,7 +62,11 @@ export function skillsBootstrap(bootstrap: HomeOptions['bootstrapSkills']) {
       if (settled) return;
       abort = new AbortController();
       const { signal } = abort;
-      const settle = () => { settled ||= !signal.aborted; };
+      const settle = () => {
+        if (settled || signal.aborted) return;
+        settled = true;
+        onSettled?.();
+      };
       bootstrap!(signal).then(settle, settle);
     },
     stop: () => abort.abort(),
@@ -456,7 +460,7 @@ async function conversation(opts: HomeOptions, question: string, askCtx: HomeAsk
         return question;
       }
     }
-    const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client);
+    const answer = await opts.ask(history ? `${history}\nFollow-up: ${question}` : question, client, question);
     if (!answer) return question;
     if (!answer.answered) {
       await show({ kind: 'info', title: 'Ask about public docs', lines: answer.text.split('\n') });

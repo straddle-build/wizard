@@ -4,17 +4,18 @@ import { Worker } from 'node:worker_threads';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, nestedAgentHint, resolveAgent, saveAgentPreference,
 } from './agent-choice.ts';
-import { askHandoffLines, askPermissionNotice } from './ask.ts';
+import { askHandoffLines, askPermissionNotice, type AskOptions } from './ask.ts';
 import {
   ASK_NOTICE, askAboutChoice, askableChoice, inlineAnswer, inlineNoAgentMessage, optionNames, resolveInlineAsk,
   type InlineOptions,
 } from './choice-ask.ts';
-import { bundleLabel, editedCopy, isOffline } from './bundle.ts';
+import { bundleLabel, editedCopy, isOffline, loadCachedRelease, loadLocalBundle } from './bundle.ts';
 import { CLIENT_LABEL, LOGIN_COMMAND, detectPickerAgents, type AskClientName, type ClientState, type Handoff, type PickerDetection } from './clients.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, initialDraftAnswers, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
+import { executeInvestigation, prepareInvestigation, readPlatformScope } from './investigate.ts';
 import {
   diagnoseSavedStop, isGuidedUpgrade, observedRun, pendingSkillsFor, prepareBundle, resume, retryStep, savedProgressItems, savedStatus, setupReadinessView, start,
   type JourneyOptions,
@@ -29,8 +30,10 @@ import { buildStopRecoveryView, formatStopRecoveryLines, type StopRecoveryAction
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { cliStore, modelMatches, sandboxEnv, verifySandbox, type SandboxSession } from './sandbox.ts';
 import { discardPending } from './terminal.ts';
+import { loadOutcomeCatalog } from './test-scenarios.ts';
 import { sanitize } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
+import type { WorkbenchTask } from './workbench/types.ts';
 import type { CheckMessage } from './workspace-check.ts';
 import { connectSandbox, connectionLabel, type Connection, type PendingSteps } from './workspace-sandbox.ts';
 import { clean, formatBody, type Action, type BodyLine, type DraftViewState, type Page, type PagePatch, type PageViews, type Screen, type View } from './workspace-screen.ts';
@@ -155,7 +158,7 @@ export class Workspace extends Prompter {
   }
 
   private async answer(
-    question: string, opts: InlineOptions, title: string,
+    question: string, opts: InlineOptions & Pick<AskOptions, 'asked'>, title: string,
     active?: { controller: AbortController; busy: () => void; streaming: () => boolean; setStreaming: (value: boolean) => void },
   ) {
     const controller = active?.controller ?? new AbortController();
@@ -208,15 +211,15 @@ export class Workspace extends Prompter {
     const title = `Return to: ${label}`;
     let chosen: AskClientName | undefined;
     let pickedDefault: AskClientName | undefined;
-    await askAboutChoice(field, index, async (placeholder, answer) => {
+    await askAboutChoice(field, index, opts.env, async (placeholder, answer) => {
       const input = await this.show(this.page({
         kind: 'input', title, placeholder, detour: true, notice: this.summary && 'Your draft hasn’t changed.',
         lines: [ASK_NOTICE, '', ...(answer?.split('\n') ?? about)],
       }));
       return input.kind === 'input' ? input.value : null;
-    }, async question => {
+    }, async (question, asked) => {
       if (chosen) {
-        const result = await this.answer(question, { ...opts, client: chosen }, title);
+        const result = await this.answer(question, { ...opts, client: chosen, asked }, title);
         chosen = result?.switchedTo ?? chosen;
         return result;
       }
@@ -276,7 +279,7 @@ export class Workspace extends Prompter {
       } else {
         return { text: inlineNoAgentMessage(question, opts, resolved.blocked), answered: false };
       }
-      const result = await this.answer(question, { ...opts, client: chosen }, title, {
+      const result = await this.answer(question, { ...opts, client: chosen, asked }, title, {
         controller,
         busy,
         streaming: () => isStreaming,
@@ -311,6 +314,7 @@ export class Workspace extends Prompter {
   async home(
     opts: Pick<JourneyOptions, 'repo' | 'env' | 'bundlePath'> & { environment?: WizardEnvironment },
     run: (args: string[], project?: string) => Promise<void>,
+    runTask?: (task: WorkbenchTask) => Promise<void>,
   ) {
     const bootstrapSkills = async (signal: AbortSignal) => {
       if (opts.bundlePath || isOffline(opts.env)) return;
@@ -326,7 +330,21 @@ export class Workspace extends Prompter {
         env: opts.env,
         environment: opts.environment ?? this.environment,
         run,
+        runTask,
         bootstrapSkills,
+        platformScope: () => readPlatformScope(opts.env),
+        loadOutcomeCatalog: () => {
+          const check = opts.bundlePath ? loadLocalBundle(opts.bundlePath) : loadCachedRelease(opts.env);
+          return check.ok ? loadOutcomeCatalog(check.bundle) : { kind: 'unavailable', reason: clean(check.reason) };
+        },
+        previewLiveLookup: payload => {
+          const prepared = prepareInvestigation(payload, opts.env);
+          return prepared.ok ? { ok: true, lines: prepared.previewLines } : prepared;
+        },
+        executeLiveLookup: async (payload, signal) => {
+          const prepared = prepareInvestigation(payload, opts.env);
+          return prepared.ok ? executeInvestigation(prepared.plan, opts.env, undefined, signal) : { code: 2, lines: [prepared.message] };
+        },
         ask: (question, client, signal, onUpdate, confirmDownload) => inlineAnswer(
           question, { env: opts.env, bundlePath: opts.bundlePath, client }, signal, confirmDownload, onUpdate,
         ),
@@ -357,7 +375,7 @@ export class Workspace extends Prompter {
       update: patch => this.update(patch),
       promptIfIdle: action => this.screen.promptIfIdle?.(action) ?? false,
       wait: (title, promise) => this.wait(title, promise),
-      ask: (question, client) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client }, 'Ask about public docs'),
+      ask: (question, client, asked) => this.answer(question, { env: opts.env, bundlePath: opts.bundlePath, client, asked }, 'Ask about public docs'),
     });
   }
 

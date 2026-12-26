@@ -1,13 +1,17 @@
 import type { Frame, Key, Rect } from 'tui';
 import type { AddCapability } from '../add.ts';
 import type { AgentReadiness } from '../agent-choice.ts';
-import type { AskClientName } from '../clients.ts';
+import type { AskClientName, ClientName } from '../clients.ts';
 import type { inlineAnswer } from '../choice-ask.ts';
 import type { DeliveryDecision } from '../delivery.ts';
 import type { RepoFacts, StraddleUsage } from '../discovery.ts';
+import type {
+  LiveLookupPreview, LiveLookupResult, LiveLookupScopeInfo, LiveLookupSubmitPayload, OutcomeSubmitPayload, QuickstartSubmitPayload,
+} from '../interactive-models.ts';
 import type { PlanDecisionLog } from '../plan-decisions.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { Receipt } from '../receipt.ts';
+import type { OutcomeCatalog } from '../test-scenarios.ts';
 import type { ShellFocusController, ShellToast } from '../tui-shell.ts';
 
 export type AddCapabilitySlug = AddCapability;
@@ -41,6 +45,13 @@ export interface WorkbenchRepoSnapshot {
   readonly capabilities: ReadonlySet<AddCapabilitySlug>;
 }
 
+// Work the developer filled in and started in a tab. It runs in this process, so what they typed never becomes a
+// command-line argument.
+export type WorkbenchTask = { readonly repo: string; readonly client?: ClientName } & (
+  | { readonly kind: 'quickstart'; readonly payload: QuickstartSubmitPayload }
+  | { readonly kind: 'test'; readonly payload: OutcomeSubmitPayload }
+);
+
 export interface WorkbenchHostOptions {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
@@ -53,6 +64,11 @@ export interface WorkbenchHostOptions {
     confirmDownload: () => Promise<boolean>,
   ) => ReturnType<typeof inlineAnswer>;
   readonly run: (args: string[], project?: string) => Promise<void>;
+  readonly runTask?: (task: WorkbenchTask) => Promise<void>;
+  readonly platformScope?: () => LiveLookupScopeInfo;
+  readonly loadOutcomeCatalog?: () => OutcomeCatalog;
+  readonly previewLiveLookup?: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
+  readonly executeLiveLookup?: (payload: LiveLookupSubmitPayload, signal: AbortSignal) => Promise<LiveLookupResult>;
   readonly bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   readonly openUrl?: (url: string) => boolean | void;
   readonly inspectRepo?: (repo: string) => WorkbenchRepoSnapshot;
