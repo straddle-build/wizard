@@ -7,6 +7,7 @@ import { CLIENT_LABEL, type AskClientName } from './clients.ts';
 import type { Choices } from './receipt.ts';
 import { getStreamLineReader, numberedLine, type Input, type Output, type StreamLineReader } from './terminal.ts';
 import { isCIEnv, resolveDisplayMode } from './tui-app.ts';
+import type { ScrollbackOptions } from './tui-scrollback.ts';
 import { markdown, sanitize, splash, type Look } from './tui.ts';
 import { connectSandbox, type ConnectSandboxOptions, type PendingSteps } from './workspace-sandbox.ts';
 import { Numbered, type Action } from './workspace-screen.ts';
@@ -65,6 +66,11 @@ export class Prompter {
 
   get look(): Look | null {
     return this.reportLook;
+  }
+
+  // How a styled report prints here. `--plain` and Workspace pages take plain lines.
+  get scrollback(): ScrollbackOptions {
+    return { output: this.#output, plain: this.#plain };
   }
 
   get pipedEof(): boolean {

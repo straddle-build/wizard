@@ -60,7 +60,8 @@ import { cliStore, environmentEnv, modelMatches, sandboxConflict, sandboxEnv, wo
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { resolveDisplayMode } from './tui-app.ts';
-import { card, paint, sanitize, sanitizeOneLine, table } from './tui.ts';
+import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
+import { sanitize, sanitizeOneLine } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { LaunchChoice, Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
@@ -207,7 +208,7 @@ function finish(receipt: Receipt, state: RunState, reason: string, options?: { k
 }
 
 function row(io: Prompter, label: string, value: string): void {
-  io.say(`  ${label.padEnd(18)}${value}`);
+  io.say(`  ${label.padEnd(18)}${sanitize(value)}`);
 }
 
 function answerText(answer: Answer, evidence: string[]): string {
@@ -345,15 +346,39 @@ function formatAddCapabilityRow(capability: AddCapability, usage: StraddleUsage 
     : `${spec.label} (${spec.slug})`;
 }
 
-function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName, existingMenu = false): void {
+function bankConnectionText({ bankLink, bankLinks }: RepoFacts): string | undefined {
+  if (!bankLink) return undefined;
+  if (bankLinks && bankLinks.length > 1) {
+    return `${bankLinks.map(bankConnectionLabel).join(' and ')} found: Plan will ask which connection to keep or whether to move to Straddle Bridge`;
+  }
+  return `${bankConnectionLabel(bankLink)} found: Plan will ask whether to keep ${bankLink.source === 'quiltt' ? 'Quiltt' : 'Plaid'} tokens or move to Straddle Bridge`;
+}
+
+function welcomeIntro(program: ProgramName, existingMenu: boolean): string {
+  if (existingMenu) return "This repo already has a Straddle integration. Here's what I found; pick what you want to do next or correct anything that's off.";
+  if (program === 'add') return "I'll add a Straddle capability to this repo's existing integration. Here's what I found; correct anything that's off.";
+  return "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
+}
+
+function welcomeProgramRows(facts: RepoFacts, context: Receipt['context'], program: ProgramName, next: string): [string, string][] {
   const skills = programSkills(program, facts.providers);
-  const existing = hasExistingStraddle(facts);
+  const migrates = program === 'integration' && skills.includes('straddle-migrate');
+  return [
+    ...(program === 'add' && context.addCapability ? [['Capability', formatAddCapabilityRow(context.addCapability, facts.straddleUsage)] as [string, string]] : []),
+    ['Program', `${stepTitles(skills)}${migrates ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : ''}`],
+    ['Purpose', programFor(program).purpose],
+    ['What happens next', next],
+  ];
+}
+
+async function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'], program: ProgramName, existingMenu = false): Promise<void> {
   const providersText = formatProviderEvidence(facts);
+  const bankConnection = bankConnectionText(facts);
   const overview = onboardingOverview({
     facts,
     context,
     program,
-    skills,
+    skills: programSkills(program, facts.providers),
     providersText,
     surface: 'plain',
   });
@@ -362,17 +387,10 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
     ['Language', answerText(context.language, facts.language.evidence)],
     ['Framework', answerText(context.framework, facts.framework.evidence)],
     ['Straddle SDK', formatStraddleSdk(facts.straddleSdk)],
-    ...existing ? [['Straddle usage', formatStraddleUsage(facts.straddleUsage)] as [string, string]] : [],
+    ...(hasExistingStraddle(facts) ? [['Straddle usage', formatStraddleUsage(facts.straddleUsage)] as [string, string]] : []),
     ['Provider code', providersText],
-    ...facts.bankLink ? [['Bank connection', facts.bankLinks && facts.bankLinks.length > 1
-      ? `${facts.bankLinks.map(bankConnectionLabel).join(' and ')} found: Plan will ask which connection to keep or whether to move to Straddle Bridge`
-      : `${bankConnectionLabel(facts.bankLink)} found: Plan will ask whether to keep ${facts.bankLink.source === 'quiltt' ? 'Quiltt' : 'Plaid'} tokens or move to Straddle Bridge`] as [string, string]] : [],
-    ...existingMenu ? [] : [
-      ...program === 'add' && context.addCapability ? [['Capability', formatAddCapabilityRow(context.addCapability, facts.straddleUsage)] as [string, string]] : [],
-      ['Program', stepTitles(skills) + (skills.includes('straddle-migrate') && program === 'integration' ? ` (Migrate, because you already use ${facts.providers.join(', ')})` : '')] as [string, string],
-      ['Purpose', programFor(program).purpose] as [string, string],
-      ['What happens next', overview.next] as [string, string],
-    ],
+    ...(bankConnection ? [['Bank connection', bankConnection] as [string, string]] : []),
+    ...(existingMenu ? [] : welcomeProgramRows(facts, context, program, overview.next)),
   ];
   const errors = facts.errors.map((err) => `Detection error: ${err}`);
   const privacy = [
@@ -384,34 +402,29 @@ function printWelcome(io: Prompter, facts: RepoFacts, context: Receipt['context'
   const adjust = io.isInteractive
     ? overview.adjustHint
     : 'Choose Change detected context to fix language or framework, or Privacy and data to see what stays local.';
-  const intro = existingMenu
-    ? "This repo already has a Straddle integration. Here's what I found; pick what you want to do next or correct anything that's off."
-    : program === 'add'
-      ? "I'll add a Straddle capability to this repo's existing integration. Here's what I found; correct anything that's off."
-      : "I'll set up Straddle in this repo with your coding agent. Here's what I found; correct anything that's off.";
-  const look = io.look;
-  if (look) {
-    io.say(intro);
-    // Values come from the repo (its path, manifests, detection errors), so they're sanitized like a report.
-    const values = rows.map(([label, value]) => [label, sanitize(value)] as const);
-    io.say(card(look, `Straddle Wizard ${WIZARD_VERSION}`, [
-      ...values,
-      ...errors.length ? ['', ...errors.map(sanitize)] : [],
-      '',
-      privacy.join(' '),
-      overview.permissions,
-      adjust,
-    ]));
+  const intro = welcomeIntro(program, existingMenu);
+  const title = `Straddle Wizard ${WIZARD_VERSION}`;
+  const styled = await renderScrollbackReport({
+    title,
+    subtitle: intro,
+    sections: [
+      { kind: 'key-values', rows },
+      { kind: 'bullets', items: errors, tone: 'warning' },
+      { kind: 'bullets', items: [privacy.join(' '), overview.permissions, adjust] },
+    ],
+  }, io.scrollback);
+  if (styled) {
+    io.say(styled.trimEnd());
     io.say();
     return;
   }
-  io.say(io.bold(`Straddle Wizard ${WIZARD_VERSION}`));
+  io.say(io.bold(title));
   io.say(intro);
   io.say();
   for (const [label, value] of rows) row(io, label, value);
   if (errors.length) {
     io.say();
-    for (const err of errors) io.say(`  ${err}`);
+    for (const err of errors) io.say(`  ${sanitize(err)}`);
   }
   io.say();
   for (const line of privacy) io.say(`  ${line}`);
@@ -2081,17 +2094,43 @@ function stepRows(items: readonly StepProgress[], observed: boolean, program?: P
   return stepCells(items, observed, program).map(([mark, title, ...rest]) => `${mark} ${title.padEnd(width)}${rest.join(' · ')}`);
 }
 
-// In a terminal the checklist is a table, its tick a status mark: green done, yellow under way, a dim dot not started.
-const MARK = { '✓': 'green', '▶': 'yellow', ' ': 'dim' } as const;
+interface RunView {
+  readonly title: string;
+  readonly rows: readonly (readonly [string, string])[];
+  readonly now: Progress;
+  readonly observed: boolean;
+  readonly program: ProgramName;
+  // Plain lines name the steps only in the end-of-session report.
+  readonly plainStepsHeading?: boolean;
+}
 
-function printSteps(io: Prompter, now: Progress, observed: boolean, program?: ProgramName): void {
-  const look = io.look;
-  if (look) {
-    // The File column quotes the step file's header, so it's sanitized like a report.
-    const rows = stepCells(now.items, observed, program).map(([mark, ...rest]) => [paint(look, MARK[mark], mark === ' ' ? '○' : mark), ...rest.map(sanitize)]);
-    io.say(table({ ...look, width: look.width - 2 }, ['', 'Step', 'File', 'Handoff', 'Progress'], rows).replace(/^/gm, '  '));
-  } else for (const line of stepRows(now.items, observed, program)) io.say(`  ${line}`);
-  const note = eventNote(now);
+function runDocument({ title, rows, now, observed, program }: RunView): ScrollbackDocument {
+  const steps = stepCells(now.items, observed, program).map(([mark, step, ...rest]) => [`${mark === ' ' ? '○' : mark} ${step}`, ...rest]);
+  return {
+    title,
+    sections: [
+      { kind: 'key-values', rows },
+      { kind: 'table', heading: 'Steps', headers: ['Step', 'File', 'Handoff', 'Progress'], rows: steps },
+    ],
+  };
+}
+
+function printPlainRun(io: Prompter, { title, rows, now, observed, program, plainStepsHeading }: RunView): void {
+  // The title can quote your agent's reason, and the steps quote their files' headers.
+  io.say(io.bold(sanitize(title)));
+  for (const [label, value] of rows) row(io, label, value);
+  if (plainStepsHeading) {
+    io.say();
+    io.say(io.bold('Steps'));
+  }
+  for (const line of stepRows(now.items, observed, program)) io.say(`  ${sanitize(line)}`);
+}
+
+async function printRun(io: Prompter, run: RunView): Promise<void> {
+  const styled = await renderScrollbackReport(runDocument(run), io.scrollback);
+  if (styled) io.say(styled.trimEnd());
+  else printPlainRun(io, run);
+  const note = eventNote(run.now);
   if (note) io.say(`  ${note}`);
 }
 
@@ -3617,12 +3656,12 @@ async function offerInteractiveStopRecovery(
   }
 }
 
-// A report as plain lines, sized for the native report dialog.
+// A report laid out for the native report dialog, which draws unstyled text.
 async function reportText(io: Prompter, report: (to: Prompter) => Promise<number>): Promise<string[]> {
   let text = '';
   const page = new Writable({ write(chunk, _encoding, done) { text += chunk; done(); } });
-  await report(new Prompter(io.input, Object.assign(page, { isTTY: true, columns: Math.min((io.output.columns ?? 80) - 7, 87) }), true));
-  return text.trimEnd().split('\n');
+  await report(new Prompter(io.input, Object.assign(page, { isTTY: true, columns: Math.min((io.output.columns ?? 80) - 7, 87) })));
+  return sanitize(text.trimEnd()).split('\n');
 }
 
 async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, now: Progress, ready: Ready, opts: JourneyOptions): Promise<number> {
@@ -4416,7 +4455,6 @@ async function printReport(
       ] as [string, string]]
       : []),
   ];
-  const look = io.look;
   const reportLook = io.reportLook;
   if ((reportOpts.leadRecovery ?? !io.isInteractive) && (receipt.state === 'blocked' || receipt.state === 'aborted')) {
     const { recovery } = diagnoseSavedStop(receipt, {
@@ -4445,15 +4483,8 @@ async function printReport(
     for (const line of formatStopRecoveryLines(effectiveRecovery, 'plain')) io.say(line);
     io.say();
   }
-  if (look) io.say(card(look, title, rows));
-  else {
-    io.say(io.bold(title));
-    for (const [label, value] of rows) row(io, label, value);
-  }
-  io.say();
-  io.say(io.bold('Steps'));
   const observed = observedRun(receipt);
-  printSteps(io, now, observed, receipt.program);
+  await printRun(io, { title, rows, now, observed, program: receipt.program, plainStepsHeading: true });
   io.say(`  ${observed ? HANDOFF_LEGEND : FILE_LEGEND}`);
   io.say();
   const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
@@ -5040,19 +5071,21 @@ async function resolveWorkspaceTarget(opts: JourneyOptions, commandArgs: readonl
   return { ...opts, repo: subRepo, exclude: scopeExcludes(opts.exclude, picked) };
 }
 
-function printSaved(io: Prompter, receipt: Receipt, now: Progress): void {
-  io.say(io.bold(`Saved run: ${receipt.program} program, ${receipt.state}: ${receipt.stateReason}`));
-  row(io, 'Updated', receipt.updatedAt);
-  row(io, 'Agent', receipt.client ? CLIENT_LABEL[receipt.client] : receipt.mode === 'manual' ? 'Your coding agent' : 'not chosen');
-  row(io, 'Mode', receipt.mode ? names[receipt.mode] : "not chosen yet; I'll ask");
-  row(io, 'Language', answerText(receipt.context.language, []));
-  row(io, 'Framework', answerText(receipt.context.framework, []));
+async function printSaved(io: Prompter, receipt: Receipt, now: Progress): Promise<void> {
+  const rows: [string, string][] = [
+    ['Updated', receipt.updatedAt],
+    ['Agent', receipt.client ? CLIENT_LABEL[receipt.client] : receipt.mode === 'manual' ? 'Your coding agent' : 'not chosen'],
+    ['Mode', receipt.mode ? names[receipt.mode] : "not chosen yet; I'll ask"],
+    ['Language', answerText(receipt.context.language, [])],
+    ['Framework', answerText(receipt.context.framework, [])],
+  ];
   if (receipt.program === 'add' && receipt.context.addCapability) {
-    row(io, 'Capability', `${ADD_CAPABILITY_SPECS[receipt.context.addCapability].label} (${receipt.context.addCapability})`);
+    rows.push(['Capability', `${ADD_CAPABILITY_SPECS[receipt.context.addCapability].label} (${receipt.context.addCapability})`]);
   }
-  row(io, 'Choices', choicesText(receipt));
-  if (receipt.exclude.length) row(io, 'Never opened', receipt.exclude.join(', '));
-  printSteps(io, now, observedRun(receipt), receipt.program);
+  rows.push(['Choices', choicesText(receipt)]);
+  if (receipt.exclude.length) rows.push(['Never opened', receipt.exclude.join(', ')]);
+  const title = `Saved run: ${receipt.program} program, ${receipt.state}: ${receipt.stateReason}`;
+  await printRun(io, { title, rows, now, observed: observedRun(receipt), program: receipt.program });
   io.say("  Sandbox write approvals from earlier sessions don't carry over. A recorded plan approval does, while the plan is unchanged.");
   io.say('  I recheck the skills, your agent and your files before we continue.');
   io.say();
@@ -5175,7 +5208,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, act
   );
   if (!retry && action.confirm) {
     if (!start && !initialRevision && (receipt.program !== 'add' || receipt.state === 'completed')) {
-      printSaved(io, receipt, now);
+      await printSaved(io, receipt, now);
       if (!now.items.some((p) => p.skipped)) {
         io.say(`Everything in the saved ${receipt.program} run is done and on file. There's nothing to resume.`);
         return 0;
@@ -5187,7 +5220,7 @@ async function resumeRun(io: Prompter, saved: Receipt, opts: JourneyOptions, act
     }
     const effectiveStart = () => resumeStart(now.items, start, currentRevision()?.skill ?? null);
     for (; ;) {
-      printSaved(io, previewReceipt(), now);
+      await printSaved(io, previewReceipt(), now);
       if (asksChoices && !usesConfigure) printPlainDelivery(io, currentDelivery(), !opts.workspace);
       const skippable = currentRevision() ? null : goLiveSkippable(now.items);
       const resumeStep = effectiveStart();
@@ -5424,7 +5457,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
         label = null;
       } else {
         const now = savedProgress(saved, withRunFacts(saved).context.providers!);
-        printSaved(io, saved, now);
+        await printSaved(io, saved, now);
         const at = nextStep(now.items);
         label = at ? `Resume the ${saved.program} run at ${skillRoute(at).title}`
           : saved.program === 'add' && saved.state !== 'completed' ? 'Finish the saved additive run and check payment review' : null;
@@ -5432,8 +5465,7 @@ export async function start(program: ProgramName, opts: JourneyOptions): Promise
       }
     } else {
       const now = currentProgress({ ...newReceipt({ repo, program, pid: process.pid }), exclude: opts.exclude }, programSkills(program, discover(repo, opts.exclude).providers).map((skill) => ({ skill, total: 0 })));
-      io.say(io.bold('This repo already has Straddle files from an earlier run'));
-      printSteps(io, now, false, program);
+      await printRun(io, { title: 'This repo already has Straddle files from an earlier run', rows: [], now, observed: false, program });
       io.say();
       const at = nextStep(now.items);
       label = at ? `Resume at ${skillRoute(at).title}` : null;
@@ -5771,7 +5803,7 @@ async function newRun(program: ProgramName, opts: JourneyOptions, loaded: Loaded
         printPlainDelivery(io, currentDelivery(), false);
       }
     } else {
-      printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
+      await printWelcome(io, facts, context, selectedProgram, hasExistingIntegration);
       if (showDeliveryReview) {
         if (detectedSdk) row(io, 'SDK', sdkDetectionText(detectedSdk, context));
         printPlainDelivery(io, currentDelivery(), true);
