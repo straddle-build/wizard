@@ -2472,22 +2472,20 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     }
   });
 
-  // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR
-  // so the boxes carry no escape codes.
-  async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[]): Promise<string> {
+  // The journey in this process on a fake 100-column terminal, through the Prompter it takes as an option, with NO_COLOR.
+  async function inTerminal(run: (opts: JourneyOptions) => Promise<number>, opts: Omit<JourneyOptions, 'io'>, input: string[], plain = false): Promise<string> {
     const release = await acquireRunner();
-    const saved = process.env.NO_COLOR;
-    process.env.NO_COLOR = '1';
+    const saved = process.env;
+    process.env = { ...saved, NO_COLOR: '1', CI: '', TERM: 'xterm-256color' };
     try {
       let text = '';
       const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, write: (chunk: string) => { text += chunk; return true; } });
       const answers = new PassThrough();
       answers.end(input.join('\n') + '\n');
-      await run({ ...opts, io: new Prompter(answers, output) });
+      await run({ ...opts, io: new Prompter(answers, output, plain) });
       return text;
     } finally {
-      if (saved === undefined) delete process.env.NO_COLOR;
-      else process.env.NO_COLOR = saved;
+      process.env = saved;
       release();
     }
   }
@@ -2540,33 +2538,46 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.equal(terminal.input.listenerCount('data'), 0);
   });
 
-  test('named CLI opens native pickers and revision, then restores structured recovery after the report', { skip: !canRunTuiTests() }, async t => {
+  async function runNamedCli(
+    t: TestContext, repo: string, args: string[], env: NodeJS.ProcessEnv, cues: readonly (readonly [RegExp, string])[],
+  ) {
     const release = await acquireRunner(t.signal);
-    const repo = nextRepo();
-    const claude = fakeClaude();
-    claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"plan interrupted"}' } });
-    const codex = fakeClients('✓ Logged in as dev@example.com');
     const terminal = fullTerminal(t);
     t.after(release);
     const tty = `
       Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
       Object.assign(process.stdout, { isTTY: true, columns: 120, rows: 40 });
     `;
-    const child = spawn(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(tty)}`, join(ROOT, 'src', 'cli.ts'), 'plan'], {
+    const child = spawn(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(tty)}`, join(ROOT, 'src', 'cli.ts'), ...args], {
       cwd: repo, timeout: 15_000,
       env: {
         HOME: tempDir('native-cli'), TERM: 'xterm-256color', NO_COLOR: '1', STRADDLE_WIZARD_OFFLINE: '1',
-        STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(), FAKE_CLAUDE_STATE: claude.state,
-        PATH: [claude.bin, codex.env.PATH, dirname(process.execPath)].join(':'),
+        STRADDLE_WIZARD_BUNDLE: bundleWithoutReview(), ...env,
       },
     });
     const closed = once(child, 'close');
     t.after(() => { if (child.exitCode === null) child.kill(); });
     terminal.input.pipe(child.stdin);
     child.stdout.pipe(terminal.output);
-    let errors = '';
-    child.stderr.on('data', chunk => { errors += chunk; });
-    await terminal.play([
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    await terminal.play(cues);
+    terminal.input.end();
+    const [code] = await closed;
+    return { code, stdout, stderr };
+  }
+
+  test('named CLI opens native pickers and revision, then restores structured recovery after the report', { skip: !canRunTuiTests() }, async t => {
+    const repo = nextRepo();
+    const claude = fakeClaude();
+    claude.sessions({ 'straddle-plan': { steps: ['01-decisions'], text: 'STRADDLE_ABORT {"skill":"straddle-plan","reason":"plan interrupted"}' } });
+    const codex = fakeClients('✓ Logged in as dev@example.com');
+    const { code, stdout, stderr } = await runNamedCli(t, repo, ['plan'], {
+      FAKE_CLAUDE_STATE: claude.state,
+      PATH: [claude.bin, codex.env.PATH, dirname(process.execPath)].join(':'),
+    }, [
       [/Review your project/, '\r'],
       [/What do you want to build\?/, '\r'],
       [/How does your business use Straddle\?/, '\r'],
@@ -2585,8 +2596,7 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       [/Change an answer[^]*Products/, '\x1b'],
       [/ACTION[^]*Retry Plan/, '\x1b'],
     ]);
-    const [code] = await closed;
-    assert.equal(code, 130, errors + terminal.written());
+    assert.equal(code, 130, stderr + stripAnsi(stdout));
     const saved = readReceipt(repo);
     assert.equal(saved.context.language.value, 'Python');
     assert.equal(saved.context.choices?.sdk, 'Python');
@@ -2645,14 +2655,78 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     }
   });
 
-  test('in a terminal the end-of-session report renders the Audit report boxed; a pipe still prints none of it', async () => {
+  test("a run's steps print as a table in a terminal and as the piped lines with --plain, without a step file's escape sequences", async () => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'straddle-setup.md': SETUP_FILE.replace('Status: complete', 'Status: complete \x1b]0;pwned\x07now') });
+    const options = { repo, env: CONFIGURED, bundlePath: SKILLS_SOURCE, client: undefined, mode: undefined, exclude: [], offerLog: false };
+    // Cancel at "Start fresh or resume?".
+    const steps = (out: string) => out.slice(out.indexOf('This repo already has'), out.indexOf('Start fresh or resume?'));
+    const styled = steps(await inTerminal((opts) => start('integration', opts), options, ['3']));
+    const plain = steps(await inTerminal((opts) => start('integration', opts), options, ['3'], true));
+    const piped = steps((await runWizard(['integration'], { cwd: repo, env: CONFIGURED, input: ['3'] })).stdout);
+
+    assert.match(plain, /\n +Setup +straddle-setup\.md: Status: complete now · no handoff reported · progress not observable\n/);
+    assert.equal(plain, piped);
+    if (canRunTuiTests()) assert.match(stripAnsi(styled), /\nSteps\n[^]*│ Step +│ File +│ Handoff +│ Progress +│\n[^]*│ ○ Setup +│ straddle-setup\.md/);
+    for (const out of [styled, plain, piped]) assert.doesNotMatch(out, /pwned|\x1b\]/);
+  });
+
+  test('direct plan prints a styled report and asks about the session log in scrollback', { skip: !canRunTuiTests() }, async t => {
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-plan': {
+        writes: [{ path: 'straddle-integration-plan.md', content: APPROVED_PLAN }],
+        text: handoff('straddle-plan', 'unknown\\u001b]0;unsafe\\u0007'),
+      },
+    });
+    const { code, stdout, stderr } = await runNamedCli(t, nextRepo(), ['plan', '--client', 'claude', '--mode', 'auto'], {
+      FAKE_CLAUDE_STATE: claude.state,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    }, [
+      [/Review your project/, '\r'],
+      [/What do you want to build\?/, '\r'],
+      [/How does your business use Straddle\?/, '\r'],
+      [/Start Claude Code here\?/, '\r'],
+      [/Open the session log\?/, 'n'],
+    ]);
+    assert.equal(code, 0, stderr + stripAnsi(stdout));
+    const report = stdout.slice(stdout.lastIndexOf('\x1b[?1049l'));
+    assert.match(report, /\x1b\[[\d;]+mStraddle Wizard report: plan program, completed/);
+    assert.match(stripAnsi(report), /Step +│ File +│ Handoff +│ Progress[^]*your agent reported unknown;[^]*Open the session log\? *\(Y\/n\)/);
+    assert.doesNotMatch(report, /unsafe|\x1b\]/);
+  });
+
+  test('direct audit prints severity and the full report in scrollback after the manual handoff', { skip: !canRunTuiTests() }, async t => {
+    const repo = nextRepo();
+    const fake = fakeClients('✓ Logged in as dev@example.com');
+    writeFiles(repo, {
+      'straddle-audit-report.md': [
+        '# Straddle audit', '', 'Status: findings', '', '## Symptom', 'Dropped response', '', '## Findings',
+        '| # | Severity | File:line | Category | Finding | Confidence | Evidence (SDK / contract) | Recovery |',
+        '| --- | --- | --- | --- | --- | --- | --- | --- |',
+        '| 1 | Medium | pay.ts:4 | sdk | Drift | high | SDK spec | Retry |',
+        '', '## Checked and dismissed', 'No mismatch', '', '## Recovery steps', '1. Update package.',
+      ].join('\n')
+    });
+    const { code, stdout, stderr } = await runNamedCli(t, repo, ['audit', '--client', 'cursor', '--mode', 'manual'], {
+      ...fake.env, STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE,
+    }, [[/Review your project/, '\r'], [/I’m back: read the files/, '\x1b[B\r']]);
+    assert.equal(code, 0, stderr + stripAnsi(stdout));
+    const report = stripAnsi(stdout.slice(stdout.lastIndexOf('\x1b[?1049l')));
+    assert.match(report, /1 open +Audit report \(straddle-audit-report\.md\)[^]*Open by severity\n +! Medium +1/);
+    assert.match(report, /Dropped response[^]*pay\.ts:4[^]*Drift[^]*high[^]*SDK spec[^]*Retry[^]*No mismatch[^]*Update package/);
+    assert.equal(report.match(/pay\.ts:4/g)?.length, 1);
+    assert.doesNotMatch(report, /Remediate findings/);
+  });
+
+  test('a plain terminal renders the Audit report boxed; a pipe still prints none of it', async () => {
     const fake = fakeClients('✓ Logged in as dev@example.com');
     const env = { ...CONFIGURED, ...fake.env, STRADDLE_WIZARD_RELEASES: 'http://127.0.0.1:9/releases' };
     const auditReport = '# Straddle audit report\n\nStatus: findings\n\n## Findings\n\n| Finding | File | Confidence |\n| --- | --- | --- |\n| Webhook signature not verified | src/webhooks.ts:12 | high |\n';
     const repo = nextRepo();
     writeFiles(repo, { 'straddle-audit-report.md': auditReport });
     // Continue, then "I'm back".
-    const screen = await inTerminal((opts) => start('audit', opts), { repo, env, bundlePath: SKILLS_SOURCE, client: 'cursor', mode: 'manual', exclude: [] }, ['1', '1']);
+    const screen = await inTerminal((opts) => start('audit', opts), { repo, env, bundlePath: SKILLS_SOURCE, client: 'cursor', mode: 'manual', exclude: [] }, ['1', '1'], true);
     const piped = nextRepo();
     writeFiles(piped, { 'straddle-audit-report.md': auditReport });
     const pipe = await runWizard(['audit', '--client', 'cursor', '--mode', 'manual'], { cwd: piped, env, input: ['1', '1'] });
@@ -2693,6 +2767,27 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.ok(!screen.includes('Go Live gaps'), screen);
     assert.match(pipe.stdout, /Go Live gaps \(straddle-go-live-report\.md\)\n  \| Gap \| Fix \|\n  \| --- \| --- \|\n  \| No Production webhook secret \| Set STRADDLE_WEBHOOK_SECRET in Production \|\n/);
     assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
+  });
+
+  test('Go Live gaps, fallback status and agent instructions print without terminal controls', async () => {
+    const status = 'Status: not ready (missing \x1b[31msecret\x1b[0m)';
+    for (const gaps of ['## Blocking gaps\n\n| Missing \x1b[32mkey\x1b[0m |', '']) {
+      const claude = fakeClaude();
+      claude.sessions({
+        'straddle-go-live': {
+          ...DEFAULT_SESSIONS['straddle-go-live'],
+          writes: [{ path: 'straddle-go-live-report.md', content: `# Go Live\n\n${status}\n\n${gaps}\n` }],
+          text: handoff('straddle-go-live', 'not_ready', ['- [ ] Check \x1b[35mkey\x1b[0m']),
+        },
+      });
+      const { stdout } = await runWizard(['go-live', '--client', 'claude', '--mode', 'auto'], {
+        cwd: nextRepo(), claude, env: CONFIGURED, input: ['1', '1'],
+      });
+      const expected = gaps ? '| Missing key |' : 'Status: not ready (missing secret)';
+      assert.ok(stdout.includes(`Go Live gaps (straddle-go-live-report.md)\n  ${expected}\n`), stdout);
+      assert.ok(stdout.includes('- [ ] Check key'), stdout);
+      assert.doesNotMatch(stdout, /\x1b/);
+    }
   });
 
   test('an old Go Live report does not replace the current agent sign-in action', async () => {
@@ -5847,6 +5942,19 @@ Recover R01/R09 returns with \`resubmitCharge\` and lift eligible R29 blocks via
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }
+
+  test('direct upgrade keeps the styled audit and Done choice out of the alternate screen', { skip: !canRunTuiTests() }, async t => {
+    const repo = nextRepo();
+    writeFiles(repo, { 'package.json': '{"dependencies":{"@straddlecom/straddle":"1.0.4"}}' });
+    const { code, stdout, stderr } = await runNamedCli(t, repo, ['upgrade'], {}, [
+      [/Done \(leave repository unchanged\)/, '\r'],
+    ]);
+    assert.equal(code, 0, stderr + stripAnsi(stdout));
+    assert.doesNotMatch(stdout, /\x1b\[\?1049h/);
+    assert.match(stdout, /\x1b\[[\d;]+mStraddle Upgrade Audit/);
+    assert.match(stripAnsi(stdout), /Up to date +Straddle Upgrade Audit[^]*Done\. No files were created or modified/);
+    assert.equal(existsSync(join(repo, '.straddle-wizard')), false);
+  });
 
   test('wizard upgrade --json, offline fallback, Done read-only exit, and non-Straddle repo guard', async () => {
     const repo = existingStraddleRepo();

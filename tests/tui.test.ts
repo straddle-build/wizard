@@ -2,10 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { card, cells, markdown, paint, splash, table } from '../src/tui.ts';
+import { cells, markdown, sanitize, sanitizeOneLine, type Look } from '../src/tui.ts';
 import { Prompter } from '../src/ui.ts';
 
 const plain = { width: 60, color: false };
+
+// A report's pipe table, drawn.
+function table(look: Look, headers: readonly string[], rows: readonly (readonly string[])[]): string {
+  return markdown(look, [headers, headers.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n'));
+}
+
+test('sanitize drops escape sequences and control characters and keeps lines; sanitizeOneLine joins them', () => {
+  const text = 'Status:\tdone\x1b]0;pwned\x07\x1b[2J\r\nnext\x00\x9b \rlast';
+  assert.equal(sanitize(text), 'Status:    done\nnext \nlast');
+  assert.equal(sanitizeOneLine(text), 'Status:    done next  last');
+});
 
 test('a table too wide for 60 columns wraps inside its cells, between words, with a rule between wrapped rows', () => {
   assert.equal(table(plain, ['Check', 'Result', 'Evidence'], [['API key', 'present (env var), not verified', '`straddle auth status`'], ['Docs MCP', 'search **passed**', '']]), [
@@ -27,19 +38,6 @@ test('color is applied after the width is measured: bold header, accent code, sa
     '├───────┼────────┤',
     '│ Setup │ \x1b[36mready\x1b[0m  │',
     '└───────┴────────┘',
-  ].join('\n'));
-});
-
-test('a card wraps labels and values in their columns and paragraphs across the body', () => {
-  assert.equal(card(plain, 'Straddle Wizard 0.1.0', [['Directory', '/Users/dev/northwind'], ['Language', 'TypeScript (detected: package.json, tsconfig.json)'], '', 'I never open .env files, keys or credential files, and I send nothing to Straddle.']), [
-    '┌─ Straddle Wizard 0.1.0 ──────────────────────────────────┐',
-    '│ Directory  /Users/dev/northwind                          │',
-    '│ Language   TypeScript (detected: package.json,           │',
-    '│            tsconfig.json)                                │',
-    '│                                                          │',
-    '│ I never open .env files, keys or credential files, and I │',
-    '│ send nothing to Straddle.                                │',
-    '└──────────────────────────────────────────────────────────┘',
   ].join('\n'));
 });
 
@@ -92,8 +90,8 @@ test('a Setup report written from the skill\'s template renders as headings, a b
 });
 
 // The integration report's "Sandbox writes run" table (skills straddle-integrate/steps/07-handoff.md) has ten columns:
-// even at four cells each it needs 71, so at 60 each row is a card of column: value lines.
-test('a table that cannot fit even at its narrowest stacks each row as a card', () => {
+// even at four cells each it needs 71, so at 60 each row is a box of column: value lines.
+test('a table that cannot fit even at its narrowest stacks each row in its own box', () => {
   const sandboxWrites = '| # | Operation | Tool | Acting account | External ID | Idempotency key | Result | ID | Created or reused | Approved at |\n|---|---|---|---|---|---|---|---|---|---|\n'
     + '| 1 | Create customer | SDK `customers.create` | acct_7f3a | cust-northwind-001 | northwind-r1-customer-001 | 201 | 0f9b1c2e-4d5a-4b6c-8d7e-9f0a1b2c3d4e | created | 2026-10-03T04:50Z |';
   assert.equal(markdown(plain, sandboxWrites), [
@@ -124,14 +122,12 @@ test('a report file\'s escape sequences and control characters are dropped, and 
 });
 
 // Wide (CJK, emoji) text in every column, at widths down to where even four cells per column can't fit.
-test('no line of a table or card is wider than the width, with wide text, at 20, 30 and 60 columns', () => {
+test('no line of a table is wider than the width, with wide text, at 20, 30 and 60 columns', () => {
   const headers = ['Step', '状態', 'Evidence', 'Notes'];
   const rows = [['Setup ✅', '完了しました', 'straddle-setup.md:Status', '日本語のメモ and a long-running sentence'], ['Test', '保留', '`straddle doctor`', '✨ none']];
   for (const width of [20, 30, 60]) {
     for (const color of [false, true]) {
-      const look = { width, color };
-      const drawn = [table(look, headers, rows), card(look, 'Straddle Wizard 報告', [['状態', '完了しました、次は計画です'], ['Directory', '/Users/dev/northwind-kit/very/long/path']])];
-      for (const line of drawn.join('\n').split('\n')) assert.ok(cells(line) <= width, `${width}${color ? ' color' : ''}: ${cells(line)} cells: ${line}`);
+      for (const line of table({ width, color }, headers, rows).split('\n')) assert.ok(cells(line) <= width, `${width}${color ? ' color' : ''}: ${cells(line)} cells: ${line}`);
     }
   }
 });
@@ -158,56 +154,29 @@ async function inTerminal(screen: { isTTY?: boolean; columns?: number }, env: Re
   }
 }
 
-test('the splash is plain art at 80 columns with NO_COLOR, one line under 80, and absent in a pipe', async () => {
-  const splashIn = (screen: { isTTY?: boolean; columns?: number }) => inTerminal(screen, { NO_COLOR: '1' }, (io) => io.splash());
-  assert.equal(await splashIn({ isTTY: true, columns: 80 }), [
-    '          *',
-    '    ✦    /\\    \\ | /',
-    '        /  \\  -- ✦ --  ▄▀▀▀  ▀█▀  █▀▀▄  ▄▀▀▄  █▀▀▄  █▀▀▄  █     █▀▀▀',
-    '       / ✦  \\  / | \\   ▀▀▀▄   █   █▄▄▀  █▄▄█  █  █  █  █  █     █▀▀',
-    '      /  .   \\   |     ▄▄▄▀   █   █ ▀▄  █  █  █▄▄▀  █▄▄▀  █▄▄▄  █▄▄▄',
-    '     /________\\  |',
-    '      ( o  o )   |     █   █  ▀█▀  ▀▀▀█  ▄▀▀▄  █▀▀▄  █▀▀▄',
-    '      (  __  )   |     █ █ █   █    ▄▀   █▄▄█  █▄▄▀  █  █',
-    '       \\~~~~/ ___/     ▀▄▀▄▀  ▄█▄  █▄▄▄  █  █  █ ▀▄  █▄▄▀',
-    '      /\\~~~~/\\   |',
-    '     /  \\~~/  \\  |     Straddle, set up by your coding agent',
-    '    /____\\/____\\ |',
-    '',
-    '',
-  ].join('\n'));
-  assert.equal(await splashIn({ isTTY: true, columns: 60 }), '✦ Straddle Wizard\n\n');
-  assert.equal(await splashIn({}), '');
+test('a terminal gets no color in CI, on a dumb terminal or with NO_COLOR; CI=false and CI=0 are not CI', async () => {
+  const drawn = (env: Record<string, string>) => inTerminal({ isTTY: true, columns: 100 }, env, (io) => {
+    io.say(io.bold('Steps'));
+    io.sayMarkdown('**Status**: done');
+  });
+  for (const env of [{ CI: 'true' }, { TERM: 'dumb' }, { NO_COLOR: '1' }]) {
+    assert.equal(await drawn(env), 'Steps\n  Status: done\n', JSON.stringify(env));
+  }
+  for (const ci of ['false', '0']) assert.match(await drawn({ CI: ci }), /\x1b\[1mStatus/, ci);
 });
 
-test('in CI or on a dumb terminal a TTY gets no splash and no color', async () => {
-  for (const env of [{ CI: 'true' }, { TERM: 'dumb' }]) {
-    assert.equal(await inTerminal({ isTTY: true, columns: 100 }, env, async (io) => {
-      await io.splash();
-      io.say(io.bold('Steps'));
-    }), 'Steps\n', JSON.stringify(env));
-  }
-  // CI=false and CI=0 aren't CI: the splash shows, in color.
-  for (const ci of ['false', '0']) {
-    assert.equal(await inTerminal({ isTTY: true, columns: 60 }, { CI: ci }, (io) => io.splash()), '\x1b[33m✦\x1b[0m \x1b[1;36mStraddle Wizard\x1b[0m\n\n', ci);
-  }
-});
-
-test('a terminal that reports 0 columns is drawn at 80', async () => {
-  let width = 0;
-  await inTerminal({ isTTY: true, columns: 0 }, {}, (io) => { width = io.look!.width; });
-  assert.equal(width, 80);
+test('a report fills a terminal up to 100 columns, or 80 when it reports no width; a pipe gets none', async () => {
+  const widest = async (screen: { isTTY?: boolean; columns?: number }) => {
+    const out = await inTerminal(screen, { NO_COLOR: '1' }, (io) => io.sayMarkdown('x'.repeat(500)));
+    return Math.max(...out.split('\n').map(cells));
+  };
+  assert.equal(await widest({ isTTY: true, columns: 0 }), 80);
+  assert.equal(await widest({ isTTY: true, columns: 200 }), 100);
+  assert.equal(await widest({ columns: 200 }), 0);
 });
 
 test('a markdown table with only delimiter rows does not crash and emits no table', () => {
   assert.equal(markdown(plain, '| --- | --- |\n|---|'), '');
-});
-
-test('the splash in color styles the wordmark as heading and subtitle as dim without nesting', () => {
-  const lines = splash({ width: 80, color: true });
-  assert.match(lines[2]!, /\x1b\[1;36m/);
-  assert.ok(lines[10]!.includes('\x1b[2mStraddle, set up by your coding agent\x1b[0m'));
-  assert.ok(!lines[10]!.includes('\x1b[1;36m\x1b[2m'));
 });
 
 test('emoji, emoji sequences and CJK take two cells, so a table row with each keeps its borders aligned', () => {
@@ -260,16 +229,7 @@ test('table headers keep bold styling after inline code resets without changing 
   for (const line of lines) assert.equal(cells(line), cells(lines[0]!));
 });
 
-test('nested styles resume across a newline without adding visible cells', () => {
-  const look = { width: 60, color: true };
-  const spans = paint(look, 'accent', 'one') + '\n' + paint(look, 'accent', 'two') + ' more';
-  const text = paint(look, 'heading', paint(look, 'dim', spans) + ' end');
-  assert.ok(text.includes('\x1b[0m\x1b[1;36m\x1b[2m\n'));
-  assert.ok(text.includes('\x1b[0m\x1b[1;36m\x1b[2m more\x1b[0m\x1b[1;36m end\x1b[0m'));
-  assert.deepEqual(text.split('\n').map(cells), [3, 12]);
-});
-
-test('narrow terminal widths stay within look.width across cards, tables, and indented markdown lists', () => {
+test('narrow terminal widths stay within look.width across tables and indented markdown lists', () => {
   const doc = [
     '# Heading',
     '        - 状態 deeply indented bullet item with words',
@@ -284,12 +244,7 @@ test('narrow terminal widths stay within look.width across cards, tables, and in
   for (let width = 1; width <= 12; width++) {
     for (const color of [false, true]) {
       const look = { width, color };
-      for (const out of [
-        card(look, 'Straddle Wizard', [['状態', '完了'], 'Plain paragraph line']),
-        table(look, ['Step', '状態'], [['Setup', '`完了`']]),
-        ...splash(look),
-        markdown(look, doc),
-      ]) {
+      for (const out of [table(look, ['Step', '状態'], [['Setup', '`完了`']]), table(look, ['Step', '状態', 'File'], []), markdown(look, doc)]) {
         for (const line of out.split('\n')) assert.ok(cells(line) <= width, `width=${width} color=${color}: ${cells(line)} cells: ${line}`);
       }
       const wide = markdown(look, '- 日本');

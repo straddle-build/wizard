@@ -10,6 +10,7 @@ import { offerLog, openFile, redact } from '../src/log.ts';
 import { newReceipt, saveReceipt } from '../src/receipt.ts';
 import { Prompter } from '../src/ui.ts';
 import { runWizard, tempDir, writeFiles } from './helpers.ts';
+import { fullTerminal, tuiTestOptions } from './tui-frame.ts';
 
 function saveSessions(repo: string, sessions: Array<{ client: 'claude' | 'codex' | 'cursor'; sessionId: string | null; startedAt?: string; endedAt?: string | null }>, opts?: { state?: 'running' | 'completed'; pid?: number }): void {
   const receipt = newReceipt({ repo, program: 'integrate', pid: opts?.pid ?? process.pid });
@@ -468,6 +469,29 @@ test('end-of-session question: Enter or y opens the log, n and end of input do n
   assert.deepEqual(await answer(repo, 'n'), { opened: [], output: 'Open the session log? [Y/n] \n' });
   assert.deepEqual(await answer(repo, null), { opened: [], output: 'Open the session log? [Y/n] ' });
   assert.deepEqual(await answer(tempDir('log-none'), 'y'), { opened: [], output: '' });
+});
+
+test('in a full terminal the question is a prompt below the report: Enter and y open the log, n and Ctrl+C do not', tuiTestOptions(20_000), async (t) => {
+  const repo = recorded('');
+  const html = join(repo, '.straddle-wizard', 'session-log.html');
+  const ask = async (keys: string, from = repo, plain = false) => {
+    const terminal = fullTerminal(t);
+    const opened: string[] = [];
+    const done = offerLog(new Prompter(terminal.input, terminal.output, plain), from, (path) => opened.push(path));
+    if (keys) await terminal.play([[/Open the session log\?/, keys]]);
+    await done;
+    assert.ok(terminal.modes.every((mode) => !mode.altScreen), 'the question never opens the alternate screen');
+    assert.equal(terminal.input.isRaw, false);
+    return { opened, output: terminal.written() };
+  };
+  for (const [keys, opens] of [['\r', true], ['y', true], ['n', false], ['\x03', false]] as const) {
+    const { opened, output } = await ask(keys);
+    assert.deepEqual(opened, opens ? [html] : [], JSON.stringify(keys));
+    assert.match(output, /Open the session log\? *\(Y\/n\)/);
+    assert.equal(output.includes(`Opened ${html}`), opens);
+  }
+  assert.deepEqual(await ask('', tempDir('log-none-tty')), { opened: [], output: '' });
+  assert.match((await ask('y\r', repo, true)).output, /^Open the session log\? \[Y\/n\] /);
 });
 
 test('redacts quoted Bearer/Basic credentials, paykeys, SSN/EIN/tax_id, and Windows home paths without corrupting normal prose or code', async () => {

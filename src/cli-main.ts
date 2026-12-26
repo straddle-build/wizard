@@ -48,7 +48,7 @@ import { discardPending, numberedLine, spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
 import { isCIEnv } from './tui-app.ts';
 import { createInlinePrompter, shouldUseInlineTuiPrompt, type InlineSpinnerHandle } from './tui-prompt.ts';
-import { renderScrollbackReport, shouldUseTuiScrollback } from './tui-scrollback.ts';
+import { renderScrollbackMarkdown, renderScrollbackReport, shouldUseTuiScrollback } from './tui-scrollback.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
@@ -409,6 +409,7 @@ if (askArgs) {
   const code = await runAsk({
     question, env, client, bundlePath: values.bundle, yes: values.yes, signal: controller.signal,
     write: chunk => process.stdout.write(chunk),
+    render: markdown => renderScrollbackMarkdown(markdown, { env, plain: values.plain }),
     status: prompts && shouldUseInlineTuiPrompt({ plain: values.plain, env }) ? message => prompts.spinner({ message }) : undefined,
     confirmDownload: prompts && (async () => {
       const aborted = new Promise<null>(done => controller.signal.addEventListener('abort', () => done(null), { once: true }));
@@ -815,11 +816,9 @@ async function journey(
   extra?: Pick<JourneyOptions, 'resolvedBundle' | 'commandArgs' | 'fix' | 'addCapability'>,
   onInterrupt: (io: Prompter, env: NodeJS.ProcessEnv) => void = handleInterrupt,
 ): Promise<number> {
-  // Options first, so a bad --client or --mode fails before the splash.
   const opts = journeyOptions(environment, workspace, extra);
   process.on('SIGINT', () => onInterrupt(lines, env));
   if (workspace && !workspace.section) return preview(opts, workspace);
-  if (!workspace) await lines.splash();
   return run(opts);
 }
 
@@ -832,7 +831,11 @@ async function log(): Promise<number> {
   return 0;
 }
 
-function summary(): number {
+async function summaryText(markdown: string): Promise<string> {
+  return await renderScrollbackMarkdown(markdown, { env, plain: values.plain }) ?? markdown;
+}
+
+async function summary(): Promise<number> {
   const result = generatePrSummary(repo, exclude, env);
   if (!result.ok) {
     if (values.json) {
@@ -847,16 +850,17 @@ function summary(): number {
       return 1;
     }
     process.stderr.write(`${result.write.reason}\n`);
-    process.stdout.write(result.summary.markdown);
+    process.stdout.write(await summaryText(result.summary.markdown));
     return 1;
   }
   if (values.json) {
     say(JSON.stringify({ ok: true, written: true, path: redact(sanitize(result.write.path)), ...result.summary }, null, 2));
     return 0;
   }
-  process.stdout.write(result.summary.markdown);
+  process.stdout.write(await summaryText(result.summary.markdown));
   return 0;
 }
+
 const NO_REVIEW_AGENT = 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
 const REVIEW_CANCELLED = { ok: false as const, reason: 'Payment review cancelled.', exitCode: 130 };
 type ReviewChoice = { ok: true; client: ReviewClientName } | Extract<ReviewPreparation, { ok: false }>;

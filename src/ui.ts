@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { styleText } from 'node:util';
 import { saveAgentPreference } from './agent-choice.ts';
 import { askHandoffLines, askPermissionNotice } from './ask.ts';
@@ -7,7 +6,8 @@ import { CLIENT_LABEL, type AskClientName } from './clients.ts';
 import type { Choices } from './receipt.ts';
 import { getStreamLineReader, numberedLine, type Input, type Output, type StreamLineReader } from './terminal.ts';
 import { isCIEnv, resolveDisplayMode } from './tui-app.ts';
-import { markdown, sanitize, splash, type Look } from './tui.ts';
+import type { ScrollbackOptions } from './tui-scrollback.ts';
+import { markdown, sanitize, type Look } from './tui.ts';
 import { connectSandbox, type ConnectSandboxOptions, type PendingSteps } from './workspace-sandbox.ts';
 import { Numbered, type Action } from './workspace-screen.ts';
 
@@ -56,15 +56,16 @@ export class Prompter {
     return this.#color ? styleText('dim', value) : value;
   }
 
-  // The boxed screens, sized to the terminal and capped at 100 columns (the CLI's default card width), or null for
-  // plain lines in a pipe. A terminal that reports no width (a pty without a window size says 0) gets 80.
+  // How a report file's Markdown is drawn: sized to the terminal and capped at 100 columns, or null for a pipe, which
+  // gets plain lines. A terminal that reports no width (a pty without a window size says 0) gets 80.
   get reportLook(): Look | null {
     const columns = this.#output.columns ?? 0;
     return this.#output.isTTY ? { width: Math.min(columns > 0 ? columns : 80, 100), color: this.#color } : null;
   }
 
-  get look(): Look | null {
-    return this.reportLook;
+  // How a styled report prints here. `--plain` and Workspace pages take plain lines.
+  get scrollback(): ScrollbackOptions {
+    return { output: this.#output, plain: this.#plain };
   }
 
   get pipedEof(): boolean {
@@ -73,17 +74,6 @@ export class Prompter {
 
   get isInteractive(): boolean {
     return Boolean(this.#input.isTTY && this.#output.isTTY);
-  }
-
-  // The start splash, drawn a line at a time over ~300 ms in a color terminal. A pipe, CI and a dumb terminal get none.
-  async splash(): Promise<void> {
-    const look = this.look;
-    if (!look || this.#plain || isCIEnv() || process.env.TERM === 'dumb') return;
-    for (const line of splash(look)) {
-      this.say(line);
-      if (look.color) await sleep(25);
-    }
-    this.say();
   }
 
   say(line = ''): void {

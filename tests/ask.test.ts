@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { agentPreferencePath, saveAgentPreference } from '../src/agent-choice.ts';
 import { askDocLinks, askPermissionNotice, loadAskInstructions, runAsk } from '../src/ask.ts';
 import {
@@ -12,6 +13,7 @@ import {
 } from '../src/clients.ts';
 import { resolveExecutable } from '../src/exec-path.ts';
 import { ASK_STREAM, CLI, CODEX_ASK_STREAM, releaseServer, runWizard, storedZip, tempDir, writeFiles } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 const question = 'How do payment holds work?';
 const FULL_CLAUDE_HELP = `${CLAUDE_ASK_REQUIRED_FLAGS.join(' ')} --append-system-prompt[-file]`;
 const FULL_CODEX_HELP = CODEX_ASK_REQUIRED_FLAGS.join(' ');
@@ -643,6 +645,61 @@ test('a live status replaces the progress lines and ends before the answer or a 
   assert.equal(await ask(), 1);
   assert.deepEqual(events.slice(1, 3), ['start Asking Claude Code…', 'stop']);
   assert.match(events[3]!, /Claude Code could not answer/);
+});
+
+test('a renderer gets the whole checked answer as redacted Markdown, and plain lines print when it declines', async t => {
+  const f = fixture(t);
+  const secret = 'sk_live_12345';
+  f.agent('claude', `
+guideAnswer('Holds delay **processing**.');
+guideAnswer('Set STRADDLE_API_KEY=${secret} on the server.');
+answer('add-webhooks');
+answer('This passage has no source at all.');`);
+  const rendered: string[] = [];
+  const ask = async (styled: string | null) => {
+    f.chunks.length = 0;
+    const render = async (markdown: string) => { rendered.push(markdown); return styled; };
+    assert.equal(await runAsk({ question, env: f.env, write: f.write, render }), 0, f.chunks.join(''));
+    return f.chunks.join('').split('Checking sources ...\n')[1];
+  };
+  const source = 'https://docs.straddle.com/guides/payments/statuses';
+  const handoff = 'I haven’t opened or changed your project. Run straddle-wizard add webhooks to prepare a plan for review.';
+  const withheld = 'I left out text I couldn’t match to a source.';
+  assert.equal(await ask('STYLED\n'), '\nSTYLED\n');
+  assert.equal(await ask(null), [
+    `Holds delay **processing**. ${source}`, `Set STRADDLE_API_KEY=[redacted] on the server. ${source}`, handoff, withheld, '',
+  ].join('\n'));
+  const markdown = [`Holds delay **processing**.  \n${source}`, `Set STRADDLE_API_KEY=[redacted] on the server.  \n${source}`, handoff, withheld].join('\n\n');
+  assert.deepEqual(rendered, [markdown, markdown]);
+
+  // Failures and refusals stay plain.
+  rendered.length = 0;
+  f.agent('claude', `answer('This passage has no source at all.');`);
+  const render = async (text: string) => { rendered.push(text); return 'STYLED'; };
+  assert.equal(await runAsk({ question, env: f.env, write: f.write, render }), 1);
+  assert.equal(await runAsk({ question: `Why does ${secret} fail?`, env: f.env, write: f.write, render }), 2);
+  assert.deepEqual(rendered, []);
+});
+
+test('wizard ask styles its answer in a capable terminal and prints the piped answer with --plain, in CI or on a dumb terminal', tuiTestOptions(30_000), async t => {
+  const f = fixture(t);
+  f.agent('claude', `guideAnswer('Holds **delay** \`processing\` until release.');`);
+  const ask = async (args: string[] = [], env: Record<string, string> = {}, tty = true) => {
+    const r = await runWizard(['ask', question, '--client', 'claude', ...args], { cwd: f.project, env: { ...f.env, TERM: 'xterm-256color', ...env }, tty });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    return r.stdout;
+  };
+  const styled = await ask();
+  assert.match(styled, /\x1b\[[0-9;]*m/);
+  assert.doesNotMatch(styled, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+  assert.match(stripAnsi(styled), /\n\nHolds delay processing until release\.\nhttps:\/\/docs\.straddle\.com\/guides\/payments\/statuses\n$/);
+
+  const piped = await ask([], {}, false);
+  assert.match(piped, /\nHolds \*\*delay\*\* `processing` until release\. https:\/\/docs\.straddle\.com\/guides\/payments\/statuses\n$/);
+  assert.doesNotMatch(piped, /\x1b/);
+  for (const [args, env] of [[['--plain'], {}], [[], { CI: '1' }], [[], { TERM: 'dumb' }]] as const) {
+    assert.equal(await ask([...args], env), piped, JSON.stringify([args, env]));
+  }
 });
 
 test('no agent, no login, older skills and agent failures retain a safe question and relevant next steps', async t => {

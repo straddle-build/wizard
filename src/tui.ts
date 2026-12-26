@@ -1,15 +1,15 @@
-// Terminal screens in the Straddle CLI's human-mode look (straddle-cli internal/cli/detail_card_render.go): hand-drawn
-// boxes, bold labels and headers. Color goes on after the plain width is measured, so a box is the same width with or
-// without it. Only a TTY gets these; a pipe gets the plain lines.
+// Text helpers that don't need the optional 'tui' package: making repo text safe to print, measuring and wrapping it,
+// and drawing the skills' Markdown reports with hand-drawn tables. Color goes on after the plain width is measured, so
+// a table is the same width with or without it.
 import stripAnsi from 'strip-ansi';
 
 export interface Look { width: number; color: boolean }
 
 // The CLI defines no brand color, so the Kit accent is cyan.
-const SGR = { bold: '1', dim: '2', accent: '36', heading: '1;36', green: '32', yellow: '33', red: '31' } as const;
-export type Style = keyof typeof SGR;
+const SGR = { bold: '1', dim: '2', accent: '36', heading: '1;36' } as const;
+type Style = keyof typeof SGR;
 
-export const paint = (look: Look, style: Style, s: string): string => {
+const paint = (look: Look, style: Style, s: string): string => {
   if (!look.color || !s) return s;
   const open = `\x1b[${SGR[style]}m`;
   const inner = s.replace(/\x1b\[0m(?=.)/gs, `\x1b[0m${open}`);
@@ -145,59 +145,42 @@ export function wrap(text: string, w: number, look: Look): string[] {
   return lines;
 }
 
-// A titled card, "┌─ Title ───┐" (a plain top rule without a title): [label, value] rows with a bold label column, both
-// wrapped, and a bare string as a full-width paragraph, '' a blank line. The label column takes at most 28 cells and
-// 40% of the body, so the value column always has room.
-export function card(look: Look, title: string, rows: readonly (string | readonly [string, string])[]): string {
-  const outer = Math.max(1, look.width);
-  const plain = { ...look, color: false };
-  if (outer < 7) {
-    const lines: string[] = [];
-    if (title) for (const l of wrap(title, outer, plain)) lines.push(paint(look, 'bold', l));
-    for (const r of rows) {
-      if (typeof r === 'string') for (const l of wrap(r, outer, look)) lines.push(l);
-      else {
-        if (r[0]) for (const l of wrap(r[0], outer, plain)) lines.push(paint(look, 'bold', l));
-        for (const l of wrap(r[1], outer, look)) lines.push(l);
-      }
-    }
-    return lines.join('\n');
-  }
-  const body = outer - 4;
-  const labelW = Math.min(28, Math.floor(body * 0.4), maxOf(rows.map((r) => typeof r === 'string' ? 0 : cells(r[0])), 0));
-  const valueW = body - labelW - 2;
-  const t = cut(title, outer - 5, outer)[0];
-  const lines = [t ? `┌─ ${paint(look, 'bold', t)} ${'─'.repeat(outer - 5 - cells(t))}┐` : `┌${'─'.repeat(outer - 2)}┐`];
-  for (const r of rows) {
-    if (typeof r === 'string') {
-      for (const l of wrap(r, body, look)) lines.push(`│ ${pad(l, body)} │`);
-      continue;
-    }
-    const labels = labelW >= 1 ? wrap(r[0], labelW, plain) : [];
-    const values = valueW >= 1 ? wrap(r[1], valueW, look) : [];
-    const fitsColumns = valueW >= 1 && (!r[0] || labelW >= 1)
-      && labels.every((l) => cells(l) <= labelW)
-      && values.every((l) => cells(l) <= valueW);
-    if (!fitsColumns) {
-      if (r[0]) for (const l of wrap(r[0], body, plain)) lines.push(`│ ${paint(look, 'bold', pad(l, body))} │`);
-      for (const l of wrap(r[1], body, look)) lines.push(`│ ${pad(l, body)} │`);
-      continue;
-    }
-    for (let k = 0; k < Math.max(labels.length, values.length); k++) {
-      lines.push(`│ ${paint(look, 'bold', pad(labels[k] ?? '', labelW))}  ${pad(values[k] ?? '', valueW)} │`);
-    }
-  }
-  lines.push(`└${'─'.repeat(outer - 2)}┘`);
-  return lines.join('\n');
+// Narrower than this, a box has no room for text between its borders, so its lines are drawn bare.
+const MIN_BOX_WIDTH = 7;
+const insideBox = (look: Look): number => look.width < MIN_BOX_WIDTH ? Math.max(1, look.width) : look.width - 4;
+
+function box(look: Look, lines: readonly string[]): string {
+  if (look.width < MIN_BOX_WIDTH) return lines.join('\n');
+  const rule = '─'.repeat(look.width - 2);
+  return [`┌${rule}┐`, ...lines.map((l) => `│ ${pad(l, insideBox(look))} │`), `└${rule}┘`].join('\n');
 }
 
-// A boxed table no wider than look.width: bold header, each cell wrapped in its column, a rule between rows when any
-// wraps. When the natural layout is too wide, a column gives up a cell at a time: first the one with the most room
-// above its longest word, so text breaks between words; then one with room above its longest cell word, so only a
-// header word splits, not an ID or file:line; then the widest. No column goes below its widest single glyph or 4 cells
-// (its natural width when narrower), as the CLI's layoutColumns floors at 4. When even that is too wide, each row
-// becomes its own card of column: value lines.
-export function table(look: Look, headers: readonly string[], rows: readonly (readonly string[])[]): string {
+// One row of a table too wide for its columns: a box with each value beside its bold column name, or below it where the
+// two don't fit. The names take at most 28 cells and 40% of the box, so the values always have room.
+function stackedRow(look: Look, headers: readonly string[], row: readonly string[]): string {
+  const plain = { ...look, color: false };
+  const width = insideBox(look);
+  const nameW = look.width < MIN_BOX_WIDTH ? 0 : Math.min(28, Math.floor(width * 0.4), maxOf(headers.map(cells), 0));
+  const valueW = width - nameW - 2;
+  const fit = (lines: readonly string[], w: number) => lines.every((l) => cells(l) <= w);
+  return box(look, headers.flatMap((header, i) => {
+    const names = wrap(header, nameW, plain);
+    const values = wrap(row[i] ?? '', valueW, look);
+    if (!fit(names, nameW) || !fit(values, valueW)) {
+      const name = header ? wrap(header, width, plain) : [];
+      return [...name.map((l) => paint(look, 'bold', l)), ...wrap(row[i] ?? '', width, look)];
+    }
+    return Array.from({ length: Math.max(names.length, values.length) },
+      (_, k) => `${paint(look, 'bold', pad(names[k] ?? '', nameW))}  ${values[k] ?? ''}`);
+  }));
+}
+
+// Column widths that fit look.width, or null when not even the narrowest do. When the natural layout is too wide, a
+// column gives up a cell at a time: first the one with the most room above its longest word, so text breaks between
+// words; then one with room above its longest cell word, so only a header word splits, not an ID or file:line; then the
+// widest. No column goes below its widest single glyph or 4 cells (its natural width when narrower), as the CLI's
+// layoutColumns floors at 4.
+function columnWidths(look: Look, headers: readonly string[], rows: readonly (readonly string[])[]): number[] | null {
   const longestWord = (texts: readonly string[]) => maxOf(texts.flatMap((s) => words(s, look).map((w) => w.w)), 1);
   const widestGlyph = (texts: readonly string[]) => maxOf(texts.map((s) => {
     const plain = stripAnsi(s);
@@ -224,11 +207,18 @@ export function table(look: Look, headers: readonly string[], rows: readonly (re
         continue shrink;
       }
     }
-    break;
+    return null;
   }
-  if (total > look.width) {
-    if (!rows.length) return card(look, '', [headers.join(' · ')]);
-    return rows.map((r) => card(look, '', headers.map((h, i) => [h, r[i] ?? ''] as const))).join('\n');
+  return colW;
+}
+
+// A boxed table no wider than look.width: bold header, each cell wrapped in its column, a rule between rows when any
+// wraps. A table too wide for its columns becomes one box per row.
+function table(look: Look, headers: readonly string[], rows: readonly (readonly string[])[]): string {
+  const colW = columnWidths(look, headers, rows);
+  if (!colW) {
+    if (!rows.length) return box(look, wrap(headers.join(' · '), insideBox(look), look));
+    return rows.map((r) => stackedRow(look, headers, r)).join('\n');
   }
   const rule = (l: string, m: string, r: string) => l + colW.map((w) => '─'.repeat(w + 2)).join(m) + r;
   const block = (row: readonly string[], style?: Style) => {
@@ -305,36 +295,4 @@ export function markdown(look: Look, text: string): string {
   }
   while (out.at(-1) === '') out.pop();
   return out.join('\n');
-}
-
-// ---------- Start splash ----------
-
-const FIGURE = [
-  '          *         ',
-  '    ✦    /\\    \\ | /',
-  '        /  \\  -- ✦ --',
-  '       / ✦  \\  / | \\',
-  '      /  .   \\   |  ',
-  '     /________\\  |  ',
-  '      ( o  o )   |  ',
-  '      (  __  )   |  ',
-  '       \\~~~~/ ___/  ',
-  '      /\\~~~~/\\   |  ',
-  '     /  \\~~/  \\  |  ',
-  '    /____\\/____\\ |  ',
-];
-
-const GLYPHS: Record<string, readonly [string, string, string]> = {
-  S: ['▄▀▀▀', '▀▀▀▄', '▄▄▄▀'], T: ['▀█▀', ' █ ', ' █ '], R: ['█▀▀▄', '█▄▄▀', '█ ▀▄'], A: ['▄▀▀▄', '█▄▄█', '█  █'],
-  D: ['█▀▀▄', '█  █', '█▄▄▀'], L: ['█   ', '█   ', '█▄▄▄'], E: ['█▀▀▀', '█▀▀ ', '█▄▄▄'], W: ['█   █', '█ █ █', '▀▄▀▄▀'],
-  I: ['▀█▀', ' █ ', '▄█▄'], Z: ['▀▀▀█', ' ▄▀ ', '█▄▄▄'],
-};
-const wordmark = (look: Look, word: string) => [0, 1, 2].map((row) => paint(look, 'heading', [...word].map((ch) => GLYPHS[ch]![row]).join('  ').trimEnd()));
-
-// Under 80 columns the splash uses just its name and star.
-export function splash(look: Look): string[] {
-  if (look.width < 80) return wrap('✦ Straddle Wizard', look.width, look)
-    .map((line) => line.replace(/✦|[^\s✦].*/g, (run) => paint(look, run === '✦' ? 'yellow' : 'heading', run)));
-  const right = ['', '', ...wordmark(look, 'STRADDLE'), '', ...wordmark(look, 'WIZARD'), '', paint(look, 'dim', 'Straddle, set up by your coding agent')];
-  return FIGURE.map((f, i) => (f.padEnd(21).replace(/[✦*.]+|[^\s✦*.]+/g, (run) => paint(look, /[✦*.]/.test(run) ? 'yellow' : 'accent', run)) + '  ' + (right[i] ?? '')).trimEnd());
 }

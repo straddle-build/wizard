@@ -524,7 +524,7 @@ straddle-wizard upgrade
 straddle-wizard upgrade --json
 ```
 
-`straddle-wizard upgrade --json` runs completely read-only with no startup splash, no repository file writes, and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
+`straddle-wizard upgrade --json` runs completely read-only with no repository file writes and no coding agent launch. It prints structured JSON separating required changes (breaking changes and deprecations) from optional newly shipped or un-adopted features, along with explicit source provenance (`live`, `cache`, `bundle`, or `bundled-fallback`).
 
 Interactive `straddle-wizard upgrade` (also available as **Upgrade SDK and check changelog** in the existing-integration menu) prints the gap report and offers up to three next actions:
 
@@ -611,7 +611,9 @@ For all other agents and existing sessions, Wizard checks the saved files when t
 
 The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
-`NO_COLOR` removes color. `CI` or `TERM=dumb` also suppresses the startup splash. Terminal cards wrap to the available width, up to 100 columns; wide report tables use one card per row.
+In the workspace, **View full report** opens a page. Direct commands such as `straddle-wizard upgrade`, `straddle-wizard audit`, and `straddle-wizard summary` print reports in your terminal's scrollback, where you can select and copy them.
+
+Wizard styles reports when standard output is a terminal at least 40 columns wide and 12 rows tall, Node.js is version 24 or later, and the optional `tui` package is installed. Redirecting input alone doesn't disable styling. With `--plain`, `CI=1`, `TERM=dumb`, piped output, or an unsupported terminal, facts and steps print as plain lines. `NO_COLOR` removes color.
 
 ### Recover from a stopped step
 
