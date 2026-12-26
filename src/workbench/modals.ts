@@ -68,14 +68,14 @@ export interface ModalRenderRuntime extends AskModalRuntime, SandboxKeyModalRunt
 
 const KEY_HELP: readonly Note[] = [
   { text: 'MOVE', tone: 'paper' },
-  { label: '[ ]', text: 'Switch tabs' },
+  { label: '[ or ]', text: 'Switch tabs' },
   { label: 'S', text: 'Switch views inside Workspace or Investigate' },
-  { label: 'Tab ↑↓', text: 'Move between controls, lists and tables' },
+  { label: 'Tab, ↑↓', text: 'Move between controls, and through lists' },
   { label: 'Esc', text: 'Close a dialog, revert Draft edits, or return Home' },
   { text: '' },
   { text: 'ANYWHERE', tone: 'paper' },
   { label: 'Ctrl+P', text: 'Command palette, also Ctrl+K' },
-  { label: 'F1 ?', text: 'Keyboard shortcuts' },
+  { label: 'F1 or ?', text: 'Keyboard shortcuts' },
   { label: 'F2', text: 'Choose and inspect a project' },
   { label: 'F4', text: 'Ask public docs' },
   { label: 'F5', text: 'Change coding agent' },

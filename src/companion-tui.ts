@@ -1,13 +1,10 @@
-import {
-  createKeymap, drawHelp, inset, Listbox, paint, runApp, text, widthOf, wrap,
-  type Frame, type Key, type KeyHelpEntry, type Rect, type StyleInput,
-} from 'tui';
+import { createKeymap, inset, Listbox, paint, runApp, text, widthOf, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
 import { renderFlow } from './companion-flow.ts';
 import type { CompanionDisclosureRequest, CompanionOption, CompanionViewSnapshot, CompanionWorkbenchHost } from './companion-view.ts';
 import { COMPANION_TITLE, disclosureCopy, Workbench, type CompanionTerminal, type DetailLine } from './companion-workbench.ts';
 import { heldReturnBase, isEnter, TUI_MIN_COLUMNS, TUI_MIN_ROWS } from './tui-app.ts';
 import {
-  createShellFocus, createShellOptions, StraddleButton, StraddleDialog, StraddleListbox, StraddleScrollArea,
+  createShellFocus, createShellOptions, dialogColumns, drawShellFooter, StraddleButton, StraddleDialog, StraddleListbox, StraddleScrollArea,
 } from './tui-shell.ts';
 import { createStraddleStyles, isMonoColor, PALETTE, type StraddleStyles } from './tui-theme.ts';
 import { cells } from './tui.ts';
@@ -98,9 +95,8 @@ export function createCompanionDisclosureController(request: CompanionDisclosure
     paint(frame, frame.rect, styles.base);
     scroll = undefined;
     if (tooSmall(frame.rect)) return drawTooSmall(frame, styles, 'Esc Decline');
-    // StraddleDialog keeps a column free on each side above 48 columns. Its border, its padding and the scrollbar take five more.
-    const { columns } = frame.rect;
-    const width = Math.min(78, columns <= 48 ? columns : columns - 2);
+    // The border, the padding and the scrollbar take five columns.
+    const width = dialogColumns(frame.rect.columns, 78);
     const lines = copy.flatMap(line => line ? wrap(line, width - 5) : ['']);
     StraddleDialog(frame, frame.rect, {
       id: 'companion-disclosure', title: COMPANION_TITLE, open: true, mono, width, height: lines.length + 5,
@@ -145,25 +141,8 @@ export async function runCompanionDisclosureTui(request: CompanionDisclosureRequ
 
 const OPTIONS = 'companion-options';
 const DECISIONS = 'companion-decisions';
-const KEY_LABELS: Record<string, string> = {
-  preview: '↑↓', select: 'Enter', compare: 'c', pane: 'Tab', scroll: 'PgUp/PgDn', refresh: 'r', exit: 'q',
-};
-const helpText = (entry: KeyHelpEntry) => `${entry.keys.join(' / ')} ${entry.description}`.trimEnd();
-
-// Keep Tab's destination visible by shortening the scrolling hint first.
-function fitHelp(entries: readonly KeyHelpEntry[], room: number): readonly KeyHelpEntry[] {
-  const fits = (hints: readonly KeyHelpEntry[]) => hints.reduce((sum, hint) => sum + widthOf(helpText(hint)) + 2, 0) <= room;
-  if (fits(entries)) return entries;
-  const essential = entries.filter(entry => entry.action !== 'refresh');
-  if (fits(essential)) return essential;
-  const bareScroll = essential.map(entry => entry.action === 'scroll' ? { ...entry, description: '' } : entry);
-  if (fits(bareScroll)) return bareScroll;
-  const shortScroll = bareScroll.map(entry => entry.action === 'scroll' ? { ...entry, keys: ['PgDn'] } : entry);
-  if (fits(shortScroll)) return shortScroll;
-  const barePane = shortScroll.map(entry => entry.action === 'pane' ? { ...entry, description: '' } : entry);
-  if (fits(barePane)) return barePane;
-  return barePane.map(entry => entry.action === 'preview' ? { ...entry, description: '' } : entry);
-}
+const KEY_LABELS: Record<string, string> = { preview: '↑↓', pane: 'Tab', scroll: 'PgDn' };
+const REFRESH_MIN_COLUMNS = 80;
 
 interface OptionRows {
   readonly id: string;
@@ -245,9 +224,9 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
   let active: { api: ScrollApi; rows: number } | undefined;
 
   const keymap = createKeymap([
-    { keys: ['up', 'down'], action: 'preview', description: 'Preview', when: () => !!model.focused },
     { keys: 'enter', action: 'select', description: 'Select', when: () => model.selectable },
-    { keys: 'c', action: 'compare', description: 'Compare', when: () => canCompare },
+    { keys: ['up', 'down'], action: 'preview', description: 'Preview', when: () => !!model.focused },
+    { keys: 'c', action: 'compare', when: () => canCompare },
     { keys: ['tab', 'shift+tab'], action: 'pane', description: 'Flow', when: () => !!model.focused && pane === 'decisions' },
     { keys: ['tab', 'shift+tab'], action: 'pane', description: 'Decisions', when: () => !!model.focused && decisionsOverflow },
     { keys: ['tab', 'shift+tab'], action: 'pane', description: 'Page', when: () => !!model.focused },
@@ -255,7 +234,7 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
     { keys: ['pageup', 'pagedown'], action: 'scroll', description: 'Scroll' },
     { keys: ['home', 'end'], action: 'scroll' },
     { keys: 'r', action: 'refresh', description: 'Refresh' },
-    { keys: 'q', action: 'exit', description: 'Exit' },
+    { keys: 'q', action: 'exit' },
   ]);
 
   function show(next: typeof pane) {
@@ -432,19 +411,15 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
   }
 
   function drawFooter(frame: Frame, footer: Rect) {
-    paint(frame, footer, styles.chrome);
-    const area = inset(footer, [0, marginOf(footer.columns)]);
-    const entries = keymap.help().map(entry => ({ ...entry, keys: [KEY_LABELS[entry.action]!] }));
-    const exitHint = entries.pop()!;
-    const exitColumns = widthOf(helpText(exitHint));
-    // Bindings for one action share its key, so only the first that applies is the hint.
-    const hints = entries.filter((entry, i) => entries.findIndex(item => item.action === entry.action) === i);
-    let x = area.x;
-    for (const hint of fitHelp(hints, area.columns - exitColumns)) {
-      drawHelp(frame, { ...area, x, columns: area.x + area.columns - x }, [hint], { style: styles.chromeMuted });
-      x += widthOf(helpText(hint)) + 2;
-    }
-    drawHelp(frame, { ...area, x: area.x + area.columns - exitColumns, columns: exitColumns }, [exitHint], { style: styles.chromeStrong });
+    // While there is a question to answer, a narrow footer needs its room for the keys that read it.
+    const crowded = footer.columns < REFRESH_MIN_COLUMNS && !!model.focused;
+    const hints = keymap.help().filter(({ action }) => !(crowded && action === 'refresh'));
+    drawShellFooter(frame, footer, {
+      mono, rightHint: 'Q Exit',
+      // Bindings for one action share its key, so only the first that applies is the hint.
+      entries: hints.filter((entry, i) => hints.findIndex(item => item.action === entry.action) === i)
+        .map(entry => ({ ...entry, keys: [KEY_LABELS[entry.action] ?? entry.keys[0]!] })),
+    });
   }
 
   function view(frame: Frame) {
@@ -455,7 +430,7 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
     paint(frame, frame.rect, styles.base);
     rendered = undefined;
     active = undefined;
-    if (tooSmall(frame.rect)) return drawTooSmall(frame, styles, 'q Exit');
+    if (tooSmall(frame.rect)) return drawTooSmall(frame, styles, 'Q Exit');
 
     const { columns, rows } = frame.rect;
     const { question, revision, connection } = model.snapshot;

@@ -299,14 +299,14 @@ test('FilesViewController renders non-ASCII tree, monorepo-scoped redacted diff,
   harness.assertAbsent('.env');
   harness.assertAbsent('feature.ts');
   harness.assertAbsent('link.ts');
-  harness.assertContains('✓ Charges');
-  harness.assertContains('+ Payouts');
+  assert.equal(controller.escapeLabel(), undefined);
 
   harness.press('a');
   assert.equal(pickerRequests, 1);
 
   harness.press('d');
   assert.equal(controller.isDiffMode(), true);
+  assert.equal(controller.escapeLabel(), 'Code');
   assert.deepEqual(diffChanges, [true]);
   harness.assertContains('STAGED_ONLY_CHARGE_EDIT');
   harness.assertContains('CAFE_NON_ASCII_DIFF');
@@ -404,7 +404,7 @@ test('narrow body (<72 cols, e.g. 96-col terminal with inline Inspector) toggles
   harness.press('enter');
   assert.equal(controller.isNarrowCodeView(), true);
   harness.assertContains('CLEAN_FILE_PREVIEW_TOKEN');
-  harness.assertContains('Esc files');
+  assert.equal(controller.escapeLabel(), 'Files');
 
   harness.press('escape');
   assert.equal(controller.isNarrowCodeView(), false);

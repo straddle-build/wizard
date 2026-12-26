@@ -536,7 +536,7 @@ test('Playbooks lists all seven guides and reads the selected one, in the viewer
     for (const { title } of PLAYBOOKS) h.assertContains(title);
     h.press('down');
     const shown = (inspectorOpen ? h.screen().map(line => line.split('│')[1] ?? '').join(' ') : prose(h)).replace(/\s+/g, ' ');
-    for (const part of [guide.answers, 'Guide only.', 'Time basis', 'Evidence', 'Caveats', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
+    for (const part of [guide.answers, 'Guide only.', 'TIME BASIS', 'EVIDENCE', 'CAVEATS', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
     h.assertAbsent('**');
     assertPainted(h);
   }

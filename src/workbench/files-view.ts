@@ -1,10 +1,12 @@
 import { basename, extname } from 'node:path';
-import { paint, split, text, truncate, widthOf, type Frame, type Rect, type StyleInput, type TreeItem } from 'tui';
+import { paint, split, text, truncate, type Frame, type Rect, type StyleInput, type TreeItem } from 'tui';
 import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from '../add.ts';
+import { drawInspectorNotes } from '../interactive-host.ts';
+import type { Note } from '../journey-tui.ts';
 import { isEnter } from '../tui-app.ts';
 import { canSplitDiff, prepareDiffLayout, type DiffLayout, type DiffRow } from '../tui-models.ts';
 import { drawCodeLines, drawDiffView } from '../tui-renderers.ts';
-import { flattenTree, StraddleButton, StraddleScrollArea, StraddleTree, treeFromPaths } from '../tui-shell.ts';
+import { flattenTree, hint, StraddleScrollArea, StraddleTree, treeFromPaths } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import {
@@ -17,8 +19,11 @@ export { inspectWorkbenchRepo };
 
 const FILES_TREE_ID = 'workbench-files-tree';
 const FILES_VIEWER_ID = 'workbench-files-viewer';
-const FILES_INSPECT_BTN_ID = 'workbench-files-inspect';
 const NARROW_SPLIT_MIN_COLUMNS = 72;
+
+const DIFF_KEYS = [hint('D', 'Code'), hint('X', 'Split or unified'), hint('?', 'Keys')];
+const CODE_KEYS = [hint('D', 'Diff'), hint('A', 'Add a capability'), hint('F7', 'Inspector'), hint('?', 'Keys')];
+const TREE_KEYS = [hint('enter', 'Open'), hint('D', 'Diff'), hint('A', 'Add'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')];
 
 function collectInitialExpanded(items: readonly TreeItem[], maxDepth: number): string[] {
   const out: string[] = [];
@@ -47,19 +52,10 @@ function computeDiffLayout(
     : initial;
 }
 
-function drawHeaderBar(frame: Frame, rect: Rect, left: string, right: string, mono: boolean): void {
+function drawHeaderBar(frame: Frame, rect: Rect, title: string, mono: boolean): void {
   const styles = createStraddleStyles(mono);
   if (!mono) paint(frame, rect, styles.panel);
-  const cleanRight = sanitizeOneLine(right);
-  const rightCols = Math.min(rect.columns, widthOf(cleanRight));
-  const leftCols = Math.max(0, rect.columns - rightCols - (rightCols > 0 ? 2 : 0));
-  if (leftCols > 0) {
-    const titleStyle: StyleInput = mono ? { bold: true } : { fg: PALETTE.paper, bg: PALETTE.card, bold: true };
-    text(frame, rect.x, rect.y, truncate(sanitizeOneLine(left), leftCols), titleStyle, rect);
-  }
-  if (rightCols > 0) {
-    text(frame, rect.x + rect.columns - rightCols, rect.y, truncate(cleanRight, rightCols), styles.panelMuted, rect);
-  }
+  text(frame, rect.x, rect.y, truncate(sanitizeOneLine(title), rect.columns), styles.badge('paper', PALETTE.card), rect);
 }
 
 function drawMessagePane(frame: Frame, rect: Rect, message: string, style: StyleInput, mono: boolean): void {
@@ -68,6 +64,23 @@ function drawMessagePane(frame: Frame, rect: Rect, message: string, style: Style
     const y = rect.y + (rect.rows > 1 ? 1 : 0);
     text(frame, rect.x + 1, y, truncate(sanitizeOneLine(message), rect.columns - 2), style, rect);
   }
+}
+
+function inspectorNotes(snapshot: WorkbenchRepoSnapshot | null, selected: string | undefined): Note[] {
+  if (!snapshot) return [{ text: 'No project inspected yet' }, { text: 'F2 inspects a folder.', tone: 'muted' }];
+  const { root, facts, files, excludedPaths, capabilities } = snapshot;
+  return [
+    { text: 'REPOSITORY', tone: 'paper' },
+    { text: `${basename(root)} · ${facts.language.value} / ${facts.framework.value}` },
+    { text: `${files.length} files · ${excludedPaths.size} protected`, tone: 'muted' },
+    { text: '' },
+    { text: 'CAPABILITIES (A to add)', tone: 'paper' },
+    ...ADD_CAPABILITIES.map((slug): Note => {
+      const detected = capabilities.has(slug);
+      return { text: `${detected ? '✓' : '+'} ${ADD_CAPABILITY_SPECS[slug].label}`, tone: detected ? 'success' : 'muted' };
+    }),
+    ...(selected ? [{ text: '' }, { text: 'SELECTED', tone: 'paper' as const }, { text: selected }] : []),
+  ];
 }
 
 export function createFilesViewController(): FilesViewController {
@@ -177,23 +190,16 @@ export function createFilesViewController(): FilesViewController {
     frame.redraw();
   };
 
-  const renderCodePane = (
-    frame: Frame,
-    rect: Rect,
-    snapshot: WorkbenchRepoSnapshot,
-    mono: boolean,
-    narrow: boolean,
-  ) => {
+  const renderCodePane = (frame: Frame, rect: Rect, snapshot: WorkbenchRepoSnapshot, mono: boolean) => {
     const styles = createStraddleStyles(mono);
     const [headRect, bodyRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }]);
     if (!selectedFile) {
-      drawHeaderBar(frame, headRect!, 'No file selected', 'D diff', mono);
+      drawHeaderBar(frame, headRect!, 'No file selected', mono);
       drawMessagePane(frame, bodyRect!, 'Select a file in the tree.', styles.muted, mono);
       return;
     }
     const cached = preview ??= readSafeFilePreview(snapshot, selectedFile);
-    const title = cached.kind === 'ok' ? `${selectedFile} · ${cached.lines.length}L` : selectedFile;
-    drawHeaderBar(frame, headRect!, title, narrow ? 'D diff · Esc files' : 'D diff · A add', mono);
+    drawHeaderBar(frame, headRect!, cached.kind === 'ok' ? `${selectedFile} · ${cached.lines.length} lines` : selectedFile, mono);
     if (cached.kind === 'message') {
       drawMessagePane(frame, bodyRect!, cached.text, styles.muted, mono);
       return;
@@ -209,24 +215,17 @@ export function createFilesViewController(): FilesViewController {
     applyFocus(frame, FILES_VIEWER_ID);
   };
 
-  const renderTreePane = (
-    frame: Frame,
-    rect: Rect,
-    snapshot: WorkbenchRepoSnapshot,
-    ctx: FilesViewContext,
-    narrow: boolean,
-  ) => {
-    const styles = createStraddleStyles(ctx.mono);
-    const capRows = rect.rows >= 9 ? 2 : rect.rows >= 5 ? 1 : 0;
-    const [headRect, treeRect, capRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }, { cells: capRows }]);
-    drawHeaderBar(frame, headRect!, `Files (${snapshot.files.length})`, narrow ? 'Enter code · D diff' : 'D diff', ctx.mono);
+  const renderTreePane = (frame: Frame, rect: Rect, snapshot: WorkbenchRepoSnapshot, ctx: FilesViewContext) => {
+    const [headRect, treeRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }]);
+    drawHeaderBar(frame, headRect!, `Files (${snapshot.files.length})`, ctx.mono);
 
     if (snapshot.files.length === 0) {
-      drawMessagePane(frame, treeRect!, 'No previewable files found.', styles.muted, ctx.mono);
+      drawMessagePane(frame, treeRect!, 'No previewable files found.', createStraddleStyles(ctx.mono).muted, ctx.mono);
     } else {
       StraddleTree(frame, treeRect!, {
         id: FILES_TREE_ID,
         items: treeItems,
+        autoFocus: true,
         expanded,
         value: selectedFile ?? '',
         highlighted,
@@ -239,77 +238,57 @@ export function createFilesViewController(): FilesViewController {
       });
       applyFocus(frame, FILES_TREE_ID);
     }
-
-    if (capRows > 0 && capRect) {
-      if (!ctx.mono) paint(frame, capRect, styles.panel);
-      const summary = ADD_CAPABILITIES
-        .map(slug => `${snapshot.capabilities.has(slug) ? '✓' : '+'} ${ADD_CAPABILITY_SPECS[slug].label}`)
-        .join('  ');
-      text(frame, capRect.x, capRect.y, truncate(summary, capRect.columns), styles.panelMuted, capRect);
-      if (capRows >= 2) {
-        const prompt = 'A Add a capability';
-        const promptStyle: StyleInput = ctx.mono ? { bold: true } : { fg: PALETTE.wizard, bg: PALETTE.card, bold: true };
-        text(frame, capRect.x, capRect.y + 1, truncate(prompt, capRect.columns), promptStyle, capRect);
-      }
-    }
   };
+
+  const renderDiffPane = (frame: Frame, rect: Rect, snapshot: WorkbenchRepoSnapshot, mono: boolean) => {
+    const styles = createStraddleStyles(mono);
+    const [headRect, paneRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }]);
+    const diff = activeDiff ??= readSafeGitDiff(snapshot, selectedFile);
+    if (diff.kind !== 'ready') {
+      drawHeaderBar(frame, headRect!, 'Diff', mono);
+      const tone = diff.kind === 'too-large' || diff.kind === 'error' ? styles.badge('warning') : styles.muted;
+      drawMessagePane(frame, paneRect!, diff.message, tone, mono);
+      return;
+    }
+    const layout = computeDiffLayout(diff.rows, paneRect!, splitMode, frame.rect.columns);
+    const modeLabel = layout.mode === 'split' ? 'Split' : 'Unified';
+    drawHeaderBar(frame, headRect!, `Diff · ${diff.target} · +${diff.added} -${diff.removed} · ${modeLabel}`, mono);
+    StraddleScrollArea(frame, paneRect!, {
+      id: FILES_VIEWER_ID,
+      total: Math.max(1, layout.totalRows),
+      offset: diffOffset,
+      onOffsetChange: next => { diffOffset = next; },
+      renderViewport: (viewRect, offset) => drawDiffView(frame, viewRect, layout, diff.ext, mono, splitMode, offset, frame.rect.columns),
+    });
+    applyFocus(frame, FILES_VIEWER_ID);
+  };
+
+  const isNarrowCodeView = () => !diffMode && narrowCodeOpen && lastBodyColumns < NARROW_SPLIT_MIN_COLUMNS;
 
   return {
     resetForSnapshot,
     isDiffMode: () => diffMode,
-    isNarrowCodeView: () => !diffMode && narrowCodeOpen && lastBodyColumns < NARROW_SPLIT_MIN_COLUMNS,
+    isNarrowCodeView,
+    footerEntries: () => diffMode ? DIFF_KEYS : isNarrowCodeView() ? CODE_KEYS : TREE_KEYS,
+    escapeLabel: () => diffMode ? 'Code' : isNarrowCodeView() ? 'Files' : undefined,
     selectedPath: () => selectedFile,
     inspectorTitle(snapshot) {
-      if (!snapshot) return 'Files Inspector';
-      return `Files · ${sanitizeOneLine(selectedFile ?? basename(snapshot.root))}`;
+      return `Inspector · ${snapshot ? sanitizeOneLine(basename(selectedFile ?? snapshot.root)) : 'Files'}`;
     },
     render(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 2) return;
       if (ctx.snapshot !== currentSnapshot) resetForSnapshot(ctx.snapshot);
       lastBodyColumns = rect.columns;
       if (rect.columns >= NARROW_SPLIT_MIN_COLUMNS) narrowCodeOpen = false;
-      const styles = createStraddleStyles(ctx.mono);
-
-      if (!currentSnapshot) {
-        drawMessagePane(frame, rect, 'No repository inspected yet.', styles.heading, ctx.mono);
-        if (rect.rows >= 4) {
-          StraddleButton(frame, { x: rect.x + 1, y: rect.y + 3, columns: Math.min(24, rect.columns - 2), rows: 1 }, {
-            id: FILES_INSPECT_BTN_ID,
-            label: 'Inspect repository',
-            primary: true,
-            mono: ctx.mono,
-            onPress: () => ctx.onRequestInspect(),
-          });
-        }
-        return;
-      }
+      if (!currentSnapshot) return;
 
       if (diffMode) {
-        const [headRect, paneRect] = split(rect, 'rows', [{ cells: 1 }, { grow: 1 }]);
-        const diff = activeDiff ??= readSafeGitDiff(currentSnapshot, selectedFile);
-        if (diff.kind !== 'ready') {
-          drawHeaderBar(frame, headRect!, 'Diff', 'Esc code', ctx.mono);
-          const tone = diff.kind === 'too-large' || diff.kind === 'error' ? styles.badge('warning') : styles.muted;
-          drawMessagePane(frame, paneRect!, diff.message, tone, ctx.mono);
-          return;
-        }
-        const layout = computeDiffLayout(diff.rows, paneRect!, splitMode, frame.rect.columns);
-        const modeLabel = layout.mode === 'split' ? 'Split' : 'Unified';
-        drawHeaderBar(frame, headRect!, `Diff · ${diff.target} · +${diff.added} -${diff.removed} · ${modeLabel}`, 'X split/unified · Esc code', ctx.mono);
-        StraddleScrollArea(frame, paneRect!, {
-          id: FILES_VIEWER_ID,
-          total: Math.max(1, layout.totalRows),
-          offset: diffOffset,
-          onOffsetChange: next => { diffOffset = next; },
-          renderViewport: (viewRect, offset) => drawDiffView(frame, viewRect, layout, diff.ext, ctx.mono, splitMode, offset, frame.rect.columns),
-        });
-        applyFocus(frame, FILES_VIEWER_ID);
+        renderDiffPane(frame, rect, currentSnapshot, ctx.mono);
         return;
       }
-
       if (rect.columns < NARROW_SPLIT_MIN_COLUMNS) {
-        if (narrowCodeOpen && selectedFile) renderCodePane(frame, rect, currentSnapshot, ctx.mono, true);
-        else renderTreePane(frame, rect, currentSnapshot, ctx, true);
+        if (narrowCodeOpen && selectedFile) renderCodePane(frame, rect, currentSnapshot, ctx.mono);
+        else renderTreePane(frame, rect, currentSnapshot, ctx);
         return;
       }
 
@@ -318,48 +297,12 @@ export function createFilesViewController(): FilesViewController {
         { cells: 1 },
         { grow: 1 },
       ]);
-      renderTreePane(frame, leftRect!, currentSnapshot, ctx, false);
-      for (let y = divRect!.y; y < divRect!.y + divRect!.rows; y++) {
-        text(frame, divRect!.x, y, '│', ctx.mono ? {} : { fg: PALETTE.hairline, bg: PALETTE.canvas }, divRect!);
-      }
-      renderCodePane(frame, rightRect!, currentSnapshot, ctx.mono, false);
+      renderTreePane(frame, leftRect!, currentSnapshot, ctx);
+      for (let y = divRect!.y; y < divRect!.y + divRect!.rows; y++) text(frame, divRect!.x, y, '│', frame.theme.border, divRect!);
+      renderCodePane(frame, rightRect!, currentSnapshot, ctx.mono);
     },
-    renderInspector(frame, rect, snapshot, mono) {
-      if (rect.columns < 8 || rect.rows < 1) return;
-      const bg = PALETTE.card;
-      if (!mono) paint(frame, rect, { fg: PALETTE.body, bg });
-      const head: StyleInput = mono ? { bold: true } : { fg: PALETTE.paper, bg, bold: true };
-      const body: StyleInput = mono ? {} : { fg: PALETTE.body, bg };
-      const label: StyleInput = mono ? { dim: true } : { fg: PALETTE.label, bg };
-      const ok: StyleInput = mono ? { bold: true } : { fg: PALETTE.success, bg, bold: true };
-
-      let row = 0;
-      const draw = (line: string, style: StyleInput) => {
-        if (row >= rect.rows) return;
-        text(frame, rect.x, rect.y + row, truncate(sanitizeOneLine(line), rect.columns), style, rect);
-        row += 1;
-      };
-      if (!snapshot) {
-        draw('No repository snapshot loaded.', label);
-        return;
-      }
-      draw('REPOSITORY', head);
-      draw(`${basename(snapshot.root)} · ${snapshot.facts.language.value} / ${snapshot.facts.framework.value}`, body);
-      draw(`${snapshot.files.length} files · ${snapshot.excludedPaths.size} protected`, label);
-      if (row < rect.rows) row += 1;
-
-      draw('CAPABILITIES (A to add)', head);
-      for (const slug of ADD_CAPABILITIES) {
-        if (row >= rect.rows) break;
-        const detected = snapshot.capabilities.has(slug);
-        draw(`${detected ? '✓' : '+'} ${ADD_CAPABILITY_SPECS[slug].label}`, detected ? ok : label);
-      }
-      if (selectedFile && row + 2 <= rect.rows) {
-        row += 1;
-        draw('SELECTED', head);
-        draw(selectedFile, body);
-      }
-    },
+    renderInspector: (frame, rect, snapshot, mono) =>
+      drawInspectorNotes(frame, rect, 'files', inspectorNotes(snapshot, selectedFile), createStraddleStyles(mono)),
     handleKey(key, frame, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt) return false;
       if (key.name === 'escape') {

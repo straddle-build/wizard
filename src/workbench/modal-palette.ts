@@ -1,7 +1,8 @@
-import { paint, text, truncate, type Frame, type Rect, type StyleInput } from 'tui';
+import { paint, text, truncate, widthOf, type Frame, type Key, type Rect } from 'tui';
+import { dialogWidth } from '../interactive-host.ts';
 import { PLAYBOOKS } from '../playbooks.ts';
 import { drawStraddleMatches, findMatch, StraddleDialog, StraddleInput } from '../tui-shell.ts';
-import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
+import { createStraddleStyles, isMonoFrame, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 
 export interface PaletteEntry {
@@ -73,76 +74,67 @@ function filteredEntries(entries: readonly PaletteEntry[], query: string): Palet
     .map(item => item.entry);
 }
 
+// Most commands are actions, so only the other kinds are named.
+const tagOf = ({ category }: PaletteEntry) => category === 'Action' ? '' : category;
+
+function drawPaletteRow(frame: Frame, rect: Rect, entry: PaletteEntry, active: boolean, query: string) {
+  const mono = isMonoFrame(frame);
+  const styles = createStraddleStyles(mono);
+  const style = active ? styles.rowSelected : styles.panel;
+  const bg = active ? PALETTE.chosen : PALETTE.card;
+  paint(frame, rect, style);
+  if (active) text(frame, rect.x, rect.y, '▎', style, rect);
+  const tag = rect.columns >= 52 ? tagOf(entry) : '';
+  if (tag) text(frame, rect.x + rect.columns - widthOf(tag) - 1, rect.y, tag, mono ? { ...styles.rowSelected, bold: false, inverse: active } : { fg: PALETTE.label, bg }, rect);
+  const label = truncate(entry.title, rect.columns - 2 - (tag ? widthOf(tag) + 1 : 0));
+  if (query) drawStraddleMatches(frame, rect.x + 1, rect.y, label, query, style, rect, mono ? { underline: true, bold: true } : { fg: PALETTE.wizard, bg, bold: true });
+  else text(frame, rect.x + 1, rect.y, label, style, rect);
+}
+
+// Draws the commands around the highlighted one, and what that one does below them.
+function drawPaletteList(frame: Frame, rect: Rect, matches: readonly PaletteEntry[], state: PaletteModalState) {
+  const { panelMuted } = createStraddleStyles(isMonoFrame(frame));
+  if (!matches.length) {
+    text(frame, rect.x, rect.y, truncate('No matching commands. Ctrl+U clears the search.', rect.columns), panelMuted, rect);
+    return;
+  }
+  const at = Math.max(0, matches.findIndex(({ id }) => id === state.highlightedId));
+  const rows = Math.max(1, rect.rows - 2);
+  const first = Math.max(0, Math.min(at - Math.floor(rows / 2), matches.length - rows));
+  matches.slice(first, first + rows).forEach((entry, i) =>
+    drawPaletteRow(frame, { ...rect, y: rect.y + i, rows: 1 }, entry, first + i === at, state.query.trim()));
+  if (rect.rows > 2) text(frame, rect.x, rect.y + rect.rows - 1, truncate(sanitizeOneLine(matches[at]!.hint), rect.columns), panelMuted, rect);
+}
+
 export function renderPaletteModal(frame: Frame, bounds: Rect, state: PaletteModalState, rt: PaletteModalRuntime): void {
-  const styles = createStraddleStyles(rt.mono);
   const matches = filteredEntries(rt.entries, state.query);
   if (!matches.some(m => m.id === state.highlightedId)) state.highlightedId = matches[0]?.id ?? '';
 
   const move = (delta: number) => {
     if (!matches.length) return;
-    const idx = Math.max(0, matches.findIndex(m => m.id === state.highlightedId));
-    state.highlightedId = matches[(idx + delta + matches.length) % matches.length]!.id;
+    const at = Math.max(0, matches.findIndex(m => m.id === state.highlightedId));
+    state.highlightedId = matches[(at + delta + matches.length) % matches.length]!.id;
+  };
+  const onKey = (key: Key) => {
+    if ((key.event !== 'press' && key.event !== 'repeat') || (key.name !== 'down' && key.name !== 'up')) return false;
+    move(key.name === 'down' ? 1 : -1);
+    return true;
   };
 
   StraddleDialog(frame, bounds, {
-    id: 'modal-palette',
-    title: 'Command Palette',
-    open: true,
-    width: Math.min(76, bounds.columns),
-    height: Math.min(18, bounds.rows),
-    mono: rt.mono,
+    id: 'modal-palette', title: 'Command Palette', open: true, width: dialogWidth(frame), height: 18, mono: rt.mono,
     onOpenChange: open => { if (!open) rt.onClose(); },
-    renderContent: inner => {
-      if (inner.rows < 2) return;
-      StraddleInput(frame, { x: inner.x, y: inner.y, columns: inner.columns, rows: 1 }, {
-        id: 'modal-palette-input',
-        label: 'Filter commands',
-        value: state.query,
-        placeholder: 'Type to search commands, playbooks, or settings…',
-        autoFocus: true,
-        mono: rt.mono,
+    renderContent(inner) {
+      StraddleInput(frame, { ...inner, rows: 1 }, {
+        id: 'modal-palette-input', label: 'Filter commands', value: state.query, placeholder: 'Search commands, playbooks and settings', autoFocus: true, mono: rt.mono,
         onValueChange: value => {
           state.query = sanitizeOneLine(value);
-          const next = filteredEntries(rt.entries, state.query);
-          state.highlightedId = next[0]?.id ?? '';
+          state.highlightedId = filteredEntries(rt.entries, state.query)[0]?.id ?? '';
         },
         onSubmit: () => { if (state.highlightedId) rt.onDispatch(state.highlightedId); },
-        onKey: key => {
-          if (key.event !== 'press' && key.event !== 'repeat') return false;
-          if (key.name === 'down') { move(1); return true; }
-          if (key.name === 'up') { move(-1); return true; }
-          return false;
-        },
+        onKey,
       });
-
-      const listY = inner.y + (inner.rows >= 5 ? 2 : 1);
-      const listRows = Math.max(1, inner.y + inner.rows - listY);
-      if (!matches.length) {
-        text(frame, inner.x, listY, truncate('No matching commands', inner.columns), styles.panelMuted, inner);
-        return;
-      }
-      const selectedIdx = Math.max(0, matches.findIndex(m => m.id === state.highlightedId));
-      const scrollStart = Math.max(0, Math.min(selectedIdx - Math.floor(listRows / 2), matches.length - listRows));
-      const visible = matches.slice(scrollStart, scrollStart + listRows);
-      const query = state.query.trim();
-      for (let i = 0; i < visible.length; i++) {
-        const entry = visible[i]!;
-        const active = entry.id === state.highlightedId;
-        const rowRect: Rect = { x: inner.x, y: listY + i, columns: inner.columns, rows: 1 };
-        const bg = active ? PALETTE.chosen : PALETTE.card;
-        const rowStyle: StyleInput = rt.mono
-          ? (active ? { inverse: true, bold: true } : {})
-          : active ? { fg: PALETTE.paper, bg, bold: true } : { fg: PALETTE.body, bg };
-        if (!rt.mono) paint(frame, rowRect, rowStyle);
-        const prefix = active ? '▸ ' : '  ';
-        const tag = inner.columns >= 52 ? ` [${entry.category}]` : '';
-        const label = truncate(`${prefix}${entry.title}${tag}`, inner.columns);
-        if (query) {
-          drawStraddleMatches(frame, rowRect.x, rowRect.y, label, query, rowStyle, rowRect, rt.mono ? { underline: true, bold: true } : { fg: PALETTE.wizard, bg, bold: true });
-        } else {
-          text(frame, rowRect.x, rowRect.y, label, rowStyle, rowRect);
-        }
-      }
+      drawPaletteList(frame, { ...inner, y: inner.y + 2, rows: inner.rows - 2 }, matches, state);
     },
   });
 }

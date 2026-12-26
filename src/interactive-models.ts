@@ -228,8 +228,8 @@ export function requiredChecksMarkdown(planFile: string, checks: readonly Requir
 export function playbookMarkdown(guide: PlaybookGuide): string {
   const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
   return [
-    `**${guide.answers}**`, guide.executionNote, `**Time basis** ${guide.timeBasis}`,
-    `**Evidence**\n${list(guide.evidence)}`, `**Caveats**\n${list(guide.caveats)}`,
-    `**Command** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
+    `**${guide.answers}**`, guide.executionNote, `**TIME BASIS** ${guide.timeBasis}`,
+    `**EVIDENCE**\n${list(guide.evidence)}`, `**CAVEATS**\n${list(guide.caveats)}`,
+    `**COMMAND** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
   ].join('\n\n');
 }

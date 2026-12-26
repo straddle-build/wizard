@@ -1,10 +1,10 @@
-import { text, truncate, wrap, type Frame, type Rect } from 'tui';
+import { text, truncate, type Frame, type Rect } from 'tui';
 import { resolveAgent, type AgentReadiness } from '../agent-choice.ts';
 import { askDocLinks, askHandoffLines, askPermissionNotice } from '../ask.ts';
-import { stripAskPreamble } from '../choice-ask.ts';
 import { CLIENT_LABEL, type AskClientName, type ClientName } from '../clients.ts';
+import { dialogWidth, drawButtons, drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
+import { drawNotes, layoutNotes, notesDialog, type DialogSpec } from '../journey-tui.ts';
 import { looksPrivate } from '../log.ts';
-import { StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleScrollArea } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import type { WorkbenchHostOptions } from './types.ts';
@@ -20,7 +20,7 @@ export type AskModalState = {
   agentName?: AskClientName;
   choices?: readonly AskClientName[];
   blockedReason?: string;
-  selectedChoice: number;
+  selectedIndex: number;
   lines: readonly string[];
 };
 
@@ -44,8 +44,8 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
   rt.setAskAbort(controller);
   state.phase = 'streaming';
   state.agentName = client;
-  state.statusText = `Asking ${CLIENT_LABEL[client]} · Checking sources ...`;
-  state.answerText = `${askPermissionNotice(client)}\nChecking sources ...`;
+  state.statusText = `Asking ${CLIENT_LABEL[client]} · Checking sources…`;
+  state.answerText = `${askPermissionNotice(client)}\nChecking sources…`;
   frame.redraw();
   const question = state.draft.trim();
   const confirmDownload = () => new Promise<boolean>(resolve => {
@@ -53,7 +53,7 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
     if (signal.aborted) { resolve(false); return; }
     const cancel = () => resolve(false);
     signal.addEventListener('abort', cancel, { once: true });
-    state.selectedChoice = 0;
+    state.selectedIndex = 0;
     state.confirmDownload = approved => {
       signal.removeEventListener('abort', cancel);
       state.confirmDownload = undefined;
@@ -79,7 +79,7 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
     if (result.answered) state.draft = '';
     state.answerText = result.answered ? result.text : `${askPermissionNotice(client)}\n\n${result.text}`;
     state.statusText = result.answered
-      ? `Answered by ${CLIENT_LABEL[result.switchedTo ?? client]} · Esc to close`
+      ? `Answered by ${CLIENT_LABEL[result.switchedTo ?? client]}`
       : 'No answer returned · your question is kept';
     frame.redraw();
   }, err => {
@@ -111,7 +111,7 @@ function submitAsk(frame: Frame, state: AskModalState, rt: AskModalRuntime) {
       state.phase = 'choose-agent';
       state.choices = resolved.options as AskClientName[];
       state.blockedReason = resolved.blocked ? `${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}` : undefined;
-      state.selectedChoice = 0;
+      state.selectedIndex = 0;
       frame.redraw();
       return;
     }
@@ -159,107 +159,71 @@ export function closeAskModal(state: AskModalState, rt: AskModalRuntime): void {
   rt.onClose();
 }
 
-export function renderAskModal(frame: Frame, bounds: Rect, state: AskModalState, rt: AskModalRuntime): void {
-  const styles = createStraddleStyles(rt.mono);
-  StraddleDialog(frame, bounds, {
-    id: 'modal-ask',
-    title: 'Ask Public Docs',
-    open: true,
-    width: Math.min(78, bounds.columns),
-    height: Math.min(20, bounds.rows),
-    mono: rt.mono,
-    onOpenChange: open => { if (!open) closeAskModal(state, rt); },
-    renderContent: inner => {
-      if (inner.rows < 2) return;
-      if (state.phase === 'input') {
-        StraddleInput(frame, { x: inner.x, y: inner.y, columns: inner.columns, rows: 1 }, {
-          id: 'modal-ask-input',
-          label: 'Question',
-          value: state.draft,
-          placeholder: 'Ask about public Straddle docs (no credentials or payment IDs)…',
-          autoFocus: true,
-          mono: rt.mono,
-          onValueChange: value => {
-            state.draft = sanitizeOneLine(value);
-            state.warning = looksPrivate(state.draft) ? PRIVATE_WARNING : undefined;
-          },
-          onSubmit: () => submitAsk(frame, state, rt),
-        });
-        const warnRow = inner.y + (inner.rows >= 4 ? 2 : 1);
-        if (state.warning && warnRow < inner.y + inner.rows) {
-          text(frame, inner.x, warnRow, truncate(state.warning, inner.columns), styles.badge('warning', PALETTE.card), inner);
-        } else if (warnRow < inner.y + inner.rows) {
-          text(frame, inner.x, warnRow, truncate(state.statusText || 'Public docs only · Enter to ask · Esc to close', inner.columns), styles.panelMuted, inner);
-        }
-        return;
-      }
+const TITLE = 'Ask Public Docs';
+const ANSWER_ROWS = 20;
 
-      if (state.confirmDownload) {
-        text(frame, inner.x, inner.y, truncate('Download the Straddle skills?', inner.columns), styles.heading, inner);
-        StraddleListbox(frame, { ...inner, y: inner.y + 1, rows: inner.rows - 1 }, {
-          id: 'modal-ask-download', label: 'Download skills', value: '', autoFocus: true,
-          items: [{ value: 'cancel', label: 'Cancel' }, { value: 'download', label: 'Download' }],
-          highlighted: state.selectedChoice ? 'download' : 'cancel',
-          onHighlight: value => { state.selectedChoice = value === 'download' ? 1 : 0; },
-          onValueChange: value => state.confirmDownload?.(value === 'download'),
-        });
-        return;
-      }
+// The full height while an answer arrives, so it never jumps. Then only what the answer needs.
+function answerDialog(frame: Frame, state: AskModalState, mono: boolean): DialogSpec {
+  const styles = createStraddleStyles(mono);
+  const width = dialogWidth(frame);
+  const done = state.phase === 'answer';
+  const lines = layoutNotes(state.answerText.split('\n').map(line => ({ text: line })), width - 4);
+  const again = () => Object.assign(state, { phase: 'input', draft: '', warning: undefined, statusText: '' });
+  return {
+    id: 'modal-ask', title: TITLE, width, height: done ? Math.min(ANSWER_ROWS, lines.length + 6) : ANSWER_ROWS, keys: () => false,
+    render(inner) {
+      text(frame, inner.x, inner.y, truncate(state.statusText, inner.columns), done ? styles.badge('paper', PALETTE.card) : styles.badge('wizard', PALETTE.card), inner);
+      drawNotes(frame, { ...inner, y: inner.y + 2, rows: Math.max(1, inner.rows - (done ? 4 : 2)) }, { id: 'modal-ask-scroll', lines, styles, bg: PALETTE.card, autoFocus: true });
+      if (!done) return;
+      drawButtons(frame, { ...inner, y: inner.y + inner.rows - 1, rows: 1 }, mono, [{ id: 'modal-ask-again', label: 'Ask another question', primary: true, onPress: again }]);
+    },
+  };
+}
 
-      if (state.phase === 'choose-agent') {
-        let y = inner.y;
-        if (state.blockedReason && y < inner.y + inner.rows - 2) {
-          text(frame, inner.x, y++, truncate(state.blockedReason, inner.columns), styles.badge('warning', PALETTE.card), inner);
-        }
-        const choices = state.choices ?? [];
-        const items = [
-          ...choices.map(c => ({ value: c, label: `${CLIENT_LABEL[c]} · ${askPermissionNotice(c)}` })),
-          { value: 'handoff', label: 'Open in your agent (copy handoff, no automatic send)' },
-        ];
-        StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-          id: 'modal-ask-agent-list',
-          label: 'Choose an agent for Ask',
-          items,
-          value: '',
-          highlighted: items[state.selectedChoice]?.value ?? items[0]!.value,
-          autoFocus: true,
-          onHighlight: value => { state.selectedChoice = Math.max(0, items.findIndex(i => i.value === value)); },
-          onValueChange: value => {
-            if (value === 'handoff') {
-              state.phase = 'handoff';
-              state.lines = askHandoffLines(state.draft.trim(), rt.opts.env.STRADDLE_API_KEY);
-              return;
-            }
-            startAskStream(frame, state, value as AskClientName, rt);
-          },
-        });
-        return;
-      }
-
-      if (state.phase === 'streaming' || state.phase === 'answer') {
-        text(frame, inner.x, inner.y, truncate(state.statusText, inner.columns), state.phase === 'streaming' ? styles.badge('wizard', PALETTE.card) : styles.heading, inner);
-        const bodyLines = state.answerText
-          .split('\n')
-          .flatMap(l => (l ? wrap(sanitizeOneLine(l), Math.max(10, inner.columns)) : ['']));
-        const viewY = inner.y + (inner.rows >= 4 ? 2 : 1);
-        const viewRows = Math.max(1, inner.y + inner.rows - viewY - (state.phase === 'answer' && inner.rows >= 5 ? 1 : 0));
-        StraddleScrollArea(frame, { x: inner.x, y: viewY, columns: inner.columns, rows: viewRows }, {
-          id: 'modal-ask-scroll',
-          label: 'Answer',
-          lines: bodyLines.length ? bodyLines : [stripAskPreamble(state.statusText)],
-          autoFocus: true,
-        });
-        if (state.phase === 'answer' && inner.rows >= 5) {
-          StraddleButton(frame, { x: inner.x, y: inner.y + inner.rows - 1, columns: Math.min(24, inner.columns), rows: 1 }, {
-            id: 'modal-ask-again', label: 'Ask another question', primary: true, mono: rt.mono,
-            onPress: () => { state.phase = 'input'; state.draft = ''; state.warning = undefined; },
-          });
-        }
-        return;
-      }
-
-      const wrapped = state.lines.flatMap(l => (l ? wrap(sanitizeOneLine(l), Math.max(10, inner.columns)) : ['']));
-      StraddleScrollArea(frame, inner, { id: 'modal-ask-handoff', label: 'Ask handoff', lines: wrapped, autoFocus: true });
+function askField(frame: Frame, state: AskModalState, rt: AskModalRuntime): DialogSpec {
+  return fieldDialog(frame, createStraddleStyles(rt.mono), {
+    id: 'modal-ask', title: TITLE, problem: state.warning, keys: 'Enter Ask   Esc Close',
+    note: state.statusText || 'Public docs only. Leave out credentials and payment IDs.',
+    field: {
+      label: 'Question', value: state.draft, placeholder: 'How do I retry a failed charge?',
+      onValueChange: value => {
+        state.draft = sanitizeOneLine(value);
+        state.warning = looksPrivate(state.draft) ? PRIVATE_WARNING : undefined;
+      },
+      onSubmit: () => submitAsk(frame, state, rt),
     },
   });
+}
+
+function chooseAskAgent(frame: Frame, bounds: Rect, state: AskModalState, rt: AskModalRuntime, onClose: () => void) {
+  const agents = state.choices ?? [];
+  const openHandoff = () => Object.assign(state, { phase: 'handoff', lines: askHandoffLines(state.draft.trim(), rt.opts.env.STRADDLE_API_KEY) });
+  drawChoiceModal(frame, bounds, { mono: rt.mono, onClose }, state, {
+    id: 'modal-ask', title: TITLE, body: state.blockedReason ? [{ text: state.blockedReason, tone: 'warning' }] : [],
+    options: [
+      ...agents.map(agent => ({ label: CLIENT_LABEL[agent], hint: askPermissionNotice(agent) })),
+      { label: 'Open in your agent', hint: 'Copies a handoff. Nothing is sent for you.' },
+    ],
+    pick(index) {
+      const agent = agents[index];
+      if (agent) startAskStream(frame, state, agent, rt);
+      else openHandoff();
+    },
+  });
+}
+
+export function renderAskModal(frame: Frame, bounds: Rect, state: AskModalState, rt: AskModalRuntime): void {
+  const onClose = () => closeAskModal(state, rt);
+  const host = { mono: rt.mono, onClose };
+  if (state.phase === 'input') drawModal(frame, bounds, askField(frame, state, rt), host);
+  else if (state.confirmDownload) {
+    drawChoiceModal(frame, bounds, host, state, {
+      id: 'modal-ask', title: 'Download the Straddle skills?', body: [],
+      options: [{ label: 'Cancel' }, { label: 'Download' }], pick: index => state.confirmDownload?.(index === 1),
+    });
+  } else if (state.phase === 'choose-agent') chooseAskAgent(frame, bounds, state, rt, onClose);
+  else if (state.phase === 'handoff') {
+    const notes = state.lines.map(line => ({ text: line }));
+    drawModal(frame, bounds, notesDialog(frame, { id: 'modal-ask', title: TITLE, notes, styles: createStraddleStyles(rt.mono), toggle: [], close: onClose }), host);
+  } else drawModal(frame, bounds, answerDialog(frame, state, rt.mono), host);
 }

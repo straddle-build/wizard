@@ -1,4 +1,4 @@
-import type { Frame, Key, Rect } from 'tui';
+import type { Frame, Key, KeyHelpEntry, Rect } from 'tui';
 import type { AddCapability } from '../add.ts';
 import type { AgentReadiness } from '../agent-choice.ts';
 import type { AskClientName, ClientName } from '../clients.ts';
@@ -92,6 +92,9 @@ export interface FilesViewController {
   resetForSnapshot(snapshot: WorkbenchRepoSnapshot | null): void;
   isDiffMode(): boolean;
   isNarrowCodeView(): boolean;
+  footerEntries(): readonly KeyHelpEntry[];
+  // Where Esc goes inside the view, when it does not leave it.
+  escapeLabel(): string | undefined;
   selectedPath(): string | undefined;
   inspectorTitle(snapshot: WorkbenchRepoSnapshot | null): string;
   render(frame: Frame, rect: Rect, ctx: FilesViewContext): void;

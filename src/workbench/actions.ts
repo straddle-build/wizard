@@ -10,7 +10,7 @@ import {
 } from '../home.ts';
 import { REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
 import { REVIEW_REPORT } from '../review.ts';
-import type { ShellTab, ShellToast } from '../tui-shell.ts';
+import { hint, type ShellToast } from '../tui-shell.ts';
 import type { HomeActionId } from './home-view.ts';
 import { findPlaybookId } from './modal-palette.ts';
 import type { ModalState } from './modals.ts';
@@ -66,39 +66,10 @@ export function agentBadgeFor(
   return resolved.blocked ? `Agent: ${CLIENT_LABEL[resolved.blocked.name]} (not ready)` : 'No agent ready';
 }
 
-export function footerEntriesFor(tab: ShellTab): KeyHelpEntry[] {
-  if (tab === 'Home') {
-    return [
-      { action: 'open', keys: ['enter'], description: 'Open' },
-      { action: 'ask', keys: ['F4'], description: 'Ask' },
-      { action: 'palette', keys: ['Ctrl+P'], description: 'Palette' },
-      { action: 'inspector', keys: ['F7'], description: 'Inspector' },
-      { action: 'keys', keys: ['?'], description: 'Keys' },
-    ];
-  }
-  if (tab === 'Workspace') {
-    return [
-      { action: 'subtab', keys: ['S'], description: 'Sub-tab' },
-      { action: 'project', keys: ['F2'], description: 'Project' },
-      { action: 'inspector', keys: ['F7'], description: 'Inspector' },
-      { action: 'keys', keys: ['?'], description: 'Keys' },
-    ];
-  }
-  if (tab === 'Investigate') {
-    return [
-      { action: 'subtab', keys: ['S'], description: 'Sub-tab' },
-      { action: 'ask', keys: ['F4'], description: 'Ask' },
-      { action: 'inspector', keys: ['F7'], description: 'Inspector' },
-      { action: 'keys', keys: ['?'], description: 'Keys' },
-    ];
-  }
-  return [
-    { action: 'mcp', keys: ['enter'], description: 'MCP' },
-    { action: 'key', keys: ['K'], description: 'Sandbox key' },
-    { action: 'agent', keys: ['F5'], description: 'Agent' },
-    { action: 'keys', keys: ['?'], description: 'Keys' },
-  ];
-}
+export const HOME_KEYS: readonly KeyHelpEntry[] = [hint('enter', 'Open'), hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')];
+export const SETUP_KEYS: readonly KeyHelpEntry[] = [
+  hint('enter', 'Register MCP'), hint('K', 'Sandbox key'), hint('F5', 'Agent'), hint('F7', 'Inspector'), hint('?', 'Keys'),
+];
 
 export function createActionRouter(deps: ActionRouterDeps) {
   const requestAction = (id: string, opts?: RequestActionOptions): void => {

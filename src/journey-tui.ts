@@ -157,6 +157,15 @@ function drawStatusTable(frame: Frame, rect: Rect, { id, columns, rows, tones, c
   });
 }
 
+// A full meter also gets a check, so the finish is certain without color.
+function drawProgress(frame: Frame, line: Rect, { value, label }: NonNullable<Panel['meter']>, styles: StraddleStyles) {
+  const done = value === 1;
+  const words = `${done ? '✓ ' : ''}${sanitizeOneLine(label)}`;
+  const bar = Math.max(4, Math.min(32, line.columns - widthOf(words) - 2));
+  drawStraddleMeter(frame, { ...line, columns: bar }, value, { mono: styles.mono });
+  text(frame, line.x + bar + 2, line.y, words, done ? styles.badge('success', PALETTE.canvas) : styles.muted, line);
+}
+
 // Shares the rows above the caller's controls. A lead that does not fit scrolls together with the notes, above the table.
 function drawPanel(frame: Frame, rect: Rect, panel: Panel, opts: JourneyPanelOptions = {}): Rect {
   const mono = opts.mono ?? isMonoFrame(frame);
@@ -182,14 +191,7 @@ function drawPanel(frame: Frame, rect: Rect, panel: Panel, opts: JourneyPanelOpt
   };
   const drawTable = (rows: number) => { if (table && rows > 1) drawStatusTable(frame, take(rows), table, styles); };
 
-  if (meter) {
-    const line = take(1);
-    const done = meter.value === 1;
-    const label = `${done ? '✓ ' : ''}${sanitizeOneLine(meter.label)}`;
-    const bar = Math.max(4, Math.min(32, rect.columns - widthOf(label) - 2));
-    drawStraddleMeter(frame, { ...line, columns: bar }, meter.value, { mono });
-    text(frame, line.x + bar + 2, line.y, label, done ? styles.badge('success', PALETTE.canvas) : styles.muted, line);
-  }
+  if (meter) drawProgress(frame, take(1), meter, styles);
   if (pinned) {
     if (lead.length) drawNoteLines(frame, take(lead.length), lead, styles, PALETTE.canvas);
     const left = free - lead.length;
@@ -541,14 +543,18 @@ export function createScreen(spec: ScreenSpec) {
     });
   }
 
-  function view(frame: Frame) {
-    if (heldReturn) {
-      if (frame.held(heldReturn)) frame.animate();
-      else {
-        heldReturn = undefined;
-        if (finished) queueMicrotask(finished);
-      }
+  function releaseHeldReturn(frame: Frame) {
+    if (!heldReturn) return;
+    if (frame.held(heldReturn)) {
+      frame.animate();
+      return;
     }
+    heldReturn = undefined;
+    if (finished) queueMicrotask(finished);
+  }
+
+  function view(frame: Frame) {
+    releaseHeldReturn(frame);
     scroller = undefined;
     paint(frame, frame.rect, styles.base);
     const { columns, rows } = frame.rect;
