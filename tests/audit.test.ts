@@ -777,7 +777,7 @@ Resolved findings (1)
 `);
   // A report without readable findings must not look clean.
   for (const [report, label] of [
-    ['Status: clean\n\n## Findings\n', 'clean'], ['Status: blocked\n', 'blocked'], ['Status: findings\n\n## Findings\n', 'no findings listed'], ['', 'no findings listed'],
+    ['Status: clean\n\n## Findings\n', 'Clean'], ['Status: blocked\n', 'Blocked'], ['Status: findings\n\n## Findings\n', 'No findings listed'], ['', 'No findings listed'],
   ] as const) assert.equal(await draw(report), ` ${label}  Straddle audit findings\n`);
 });
 

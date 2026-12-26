@@ -170,9 +170,14 @@ test('table cells wrap or stack when space runs out, and never lose text', rich,
   const wrapped = await at(80);
   const header = wrapped.find(line => line.includes('Impact'))!;
   const [impact, fix] = [header.indexOf('Impact'), header.indexOf('Fix')];
-  const firstRow = wrapped.slice(wrapped.indexOf(header) + 2, wrapped.findIndex((line, i) => i > wrapped.indexOf(header) + 1 && line.includes('├')));
+  // A blank row ends each one, with no box around them.
+  const firstRow = wrapped.slice(wrapped.indexOf(header) + 2, wrapped.findIndex((line, i) => i > wrapped.indexOf(header) + 1 && /^[ │]*$/.test(line)));
+  assert.doesNotMatch(wrapped.join('\n'), /[┌├└]/);
   assert.equal(textOf(firstRow, impact, fix - 2), finding[2]);
-  assert.equal(textOf(firstRow, fix, header.length - 1), finding[3]);
+  assert.equal(textOf(firstRow, fix), finding[3]);
+
+  // Four columns fit, but only a stacked row can keep Idempotency-Key whole.
+  assert.match((await at(52)).join('\n'), /^ +Fix +Send Idempotency-Key with every charge$/m);
 
   const stacked = await at(40);
   assert.deepEqual(stacked.slice(2, 5), ['  Severity  Critical', '  Location  src/pay.ts:12', '  Impact    A retry without an']);

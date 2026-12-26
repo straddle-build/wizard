@@ -1,6 +1,8 @@
 import { text, truncate, type Frame, type Rect } from 'tui';
 import { DASHBOARD_API_KEYS_URL, dashboardSelectionNote, openDashboardUrl } from '../dashboard.ts';
-import { SECRET_MASK, StraddleButton, StraddleDialog, StraddleInput, StraddleListbox } from '../tui-shell.ts';
+import { dialogWidth, drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
+import type { DialogSpec } from '../journey-tui.ts';
+import { SECRET_MASK } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import type { WorkbenchHostOptions } from './types.ts';
@@ -12,6 +14,7 @@ export type SandboxKeyModalState = {
   error?: string;
   access?: string;
   message?: string;
+  saved?: boolean;
   selectedIndex: number;
 };
 
@@ -23,172 +26,96 @@ export interface SandboxKeyModalRuntime {
   readonly onToast: (text: string, tone?: 'paper' | 'success' | 'warning' | 'danger') => void;
 }
 
-export function renderSandboxKeyModal(
-  frame: Frame,
-  bounds: Rect,
-  state: SandboxKeyModalState,
-  rt: SandboxKeyModalRuntime,
-): void {
-  const styles = createStraddleStyles(rt.mono);
-  const openDashboard = () => {
-    const ok = rt.opts.openUrl ? rt.opts.openUrl(DASHBOARD_API_KEYS_URL) : openDashboardUrl(DASHBOARD_API_KEYS_URL, rt.opts.env);
-    rt.onToast(ok === false ? `Open ${DASHBOARD_API_KEYS_URL} manually.` : `Opened ${DASHBOARD_API_KEYS_URL}.`, 'paper');
-  };
+const ID = 'modal-sandbox-key';
+const TITLE = 'Sandbox API key';
 
-  StraddleDialog(frame, bounds, {
-    id: 'modal-sandbox-key',
-    title: 'Sandbox API key',
-    open: true,
-    width: Math.min(70, bounds.columns),
-    height: Math.min(14, bounds.rows),
-    mono: rt.mono,
-    onOpenChange: open => { if (!open) rt.onClose(); },
-    renderContent: inner => {
-      if (inner.rows < 2) return;
-      if (state.phase === 'input') {
-        let y = inner.y;
-        if (inner.rows >= 5) {
-          text(frame, inner.x, y++, truncate(`Paste or type a Sandbox key · ${dashboardSelectionNote('sandbox')}`, inner.columns), styles.panelMuted, inner);
-        }
-        StraddleInput(frame, { x: inner.x, y, columns: inner.columns, rows: 1 }, {
-          id: 'modal-sandbox-key-input',
-          label: 'Sandbox API key',
-          secret: true,
-          value: state.keyValue,
-          placeholder: 'Paste or type Sandbox key (Enter to review, Ctrl+U clear)',
-          autoFocus: true,
-          mono: rt.mono,
-          onValueChange: value => { state.keyValue = value; state.error = undefined; },
-          onSubmit: value => {
-            const cleaned = value.trim();
-            if (!cleaned) { state.error = 'Enter a Sandbox API key before continuing.'; return; }
-            state.keyValue = cleaned;
-            state.error = undefined;
-            state.phase = 'confirm-verify';
-            state.selectedIndex = 0; // Cancel is ALWAYS index 0.
-          },
-          onKey: key => {
-            if (key.ctrl && key.base === 'u') { state.keyValue = ''; state.error = undefined; return true; }
-            return false;
-          },
-        });
-        y += 1;
-        if (state.error && y < inner.y + inner.rows) {
-          text(frame, inner.x, y++, truncate(state.error, inner.columns), styles.badge('warning', PALETTE.card), inner);
-        }
-        if (inner.rows >= 4) {
-          StraddleButton(frame, { x: inner.x, y: inner.y + inner.rows - 1, columns: Math.min(30, inner.columns), rows: 1 }, {
-            id: 'modal-sandbox-key-dashboard',
-            label: 'Open Dashboard API keys ↗',
-            mono: rt.mono,
-            onPress: openDashboard,
-          });
-        }
-        return;
-      }
+function finish(state: SandboxKeyModalState, message: string, saved = false) {
+  Object.assign(state, { phase: 'result', message, saved });
+}
 
-      if (state.phase === 'confirm-verify') {
-        let y = inner.y;
-        text(frame, inner.x, y++, truncate(`${SECRET_MASK}  Sandbox key`, inner.columns), styles.heading, inner);
-        if (y < inner.y + inner.rows - 2) {
-          text(frame, inner.x, y++, truncate('Read-only check against sandbox.straddle.com. Not saved yet.', inner.columns), styles.panelMuted, inner);
-        }
-        const items = [
-          { value: 'cancel', label: 'Cancel' },
-          { value: 'verify', label: 'Verify Sandbox access' },
-        ];
-        StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-          id: 'modal-sandbox-verify-choice',
-          label: 'Verify Sandbox access?',
-          items,
-          value: '',
-          highlighted: items[state.selectedIndex]?.value ?? 'cancel',
-          autoFocus: true,
-          onHighlight: value => { state.selectedIndex = value === 'verify' ? 1 : 0; },
-          onValueChange: value => {
-            if (value !== 'verify') { rt.onClose(); return; }
-            if (!rt.opts.verifySandboxKey) {
-              state.phase = 'result';
-              state.message = 'Sandbox verification is unavailable in this host.';
-              return;
-            }
-            state.phase = 'verifying';
-            frame.redraw();
-            void rt.opts.verifySandboxKey(state.keyValue).then(res => {
-              if (!res.ok) {
-                state.phase = 'result';
-                state.message = res.reason;
-              } else {
-                state.access = res.access;
-                state.phase = 'confirm-save';
-                state.selectedIndex = 0; // Cancel is ALWAYS index 0.
-              }
-              frame.redraw();
-            }, err => {
-              state.phase = 'result';
-              state.message = sanitizeOneLine(err instanceof Error ? err.message : String(err));
-              frame.redraw();
-            });
-          },
-        });
-        return;
-      }
+// Runs one step in the background, and shows why when it could not finish.
+function settle<T>(frame: Frame, state: SandboxKeyModalState, step: Promise<T>, then: (result: T) => void) {
+  void step.then(then, error => finish(state, sanitizeOneLine(error instanceof Error ? error.message : String(error)))).then(() => frame.redraw());
+}
 
-      if (state.phase === 'verifying') {
-        text(frame, inner.x, inner.y, truncate('Checking Sandbox access at sandbox.straddle.com…', inner.columns), styles.badge('wizard', PALETTE.card), inner);
-        return;
-      }
+function verify(frame: Frame, state: SandboxKeyModalState, { opts }: SandboxKeyModalRuntime) {
+  if (!opts.verifySandboxKey) return finish(state, 'Sandbox verification is unavailable in this host.');
+  state.phase = 'verifying';
+  frame.redraw();
+  settle(frame, state, opts.verifySandboxKey(state.keyValue), result => {
+    if (!result.ok) return finish(state, result.reason);
+    // Cancel is always the first option, and starts highlighted.
+    Object.assign(state, { phase: 'confirm-save', access: result.access, selectedIndex: 0 });
+  });
+}
 
-      if (state.phase === 'confirm-save') {
-        let y = inner.y;
-        text(frame, inner.x, y++, truncate(`Sandbox verified · ${state.access ?? 'Sandbox'}`, inner.columns), styles.badge('success', PALETTE.card), inner);
-        if (y < inner.y + inner.rows - 2) {
-          text(frame, inner.x, y++, truncate('Save this Sandbox key for the Straddle CLI? Production stays untouched.', inner.columns), styles.panelMuted, inner);
-        }
-        const items = [
-          { value: 'cancel', label: 'Cancel (do not save)' },
-          { value: 'save', label: 'Save for Straddle CLI' },
-        ];
-        StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-          id: 'modal-sandbox-save-choice',
-          label: 'Save Sandbox key?',
-          items,
-          value: '',
-          highlighted: items[state.selectedIndex]?.value ?? 'cancel',
-          autoFocus: true,
-          onHighlight: value => { state.selectedIndex = value === 'save' ? 1 : 0; },
-          onValueChange: value => {
-            if (value !== 'save') { rt.onClose(); return; }
-            if (!rt.opts.saveSandboxKey) {
-              state.phase = 'result';
-              state.message = 'Saving keys is unavailable in this host.';
-              return;
-            }
-            void rt.opts.saveSandboxKey(state.keyValue).then(res => {
-              state.phase = 'result';
-              if (res.ok) {
-                rt.onKeySaved();
-                state.message = 'Saved Sandbox key for the Straddle CLI.';
-              } else {
-                state.message = res.reason;
-              }
-              frame.redraw();
-            }, err => {
-              state.phase = 'result';
-              state.message = sanitizeOneLine(err instanceof Error ? err.message : String(err));
-              frame.redraw();
-            });
-          },
-        });
-        return;
-      }
+function save(frame: Frame, state: SandboxKeyModalState, { opts, onKeySaved }: SandboxKeyModalRuntime) {
+  if (!opts.saveSandboxKey) return finish(state, 'Saving keys is unavailable in this host.');
+  settle(frame, state, opts.saveSandboxKey(state.keyValue), result => {
+    if (!result.ok) return finish(state, result.reason);
+    onKeySaved();
+    finish(state, 'Saved for the Straddle CLI.', true);
+  });
+}
 
-      text(frame, inner.x, inner.y, truncate(state.message ?? 'Done.', inner.columns), styles.panel, inner);
-      if (inner.rows >= 3) {
-        StraddleButton(frame, { x: inner.x, y: inner.y + inner.rows - 1, columns: Math.min(16, inner.columns), rows: 1 }, {
-          id: 'modal-sandbox-result-close', label: 'Close', primary: true, autoFocus: true, mono: rt.mono, onPress: () => rt.onClose(),
-        });
-      }
+function keyField(frame: Frame, state: SandboxKeyModalState, { mono, opts, onToast }: SandboxKeyModalRuntime): DialogSpec {
+  return fieldDialog(frame, createStraddleStyles(mono), {
+    id: ID, title: TITLE, lead: dashboardSelectionNote('sandbox'), problem: state.error, keys: 'Enter Review   Ctrl+U Clear   Esc Close',
+    field: {
+      label: TITLE, secret: true, value: state.keyValue, placeholder: 'Paste or type a Sandbox key',
+      onValueChange: value => { state.keyValue = value; state.error = undefined; },
+      onSubmit: value => {
+        const cleaned = value.trim();
+        if (cleaned) Object.assign(state, { keyValue: cleaned, error: undefined, phase: 'confirm-verify', selectedIndex: 0 });
+        else state.error = 'Enter a Sandbox API key before continuing.';
+      },
+      onKey: key => {
+        if (!key.ctrl || key.base !== 'u') return false;
+        Object.assign(state, { keyValue: '', error: undefined });
+        return true;
+      },
+    },
+    button: {
+      label: 'Open Dashboard API keys ↗',
+      onPress() {
+        const ok = opts.openUrl ? opts.openUrl(DASHBOARD_API_KEYS_URL) : openDashboardUrl(DASHBOARD_API_KEYS_URL, opts.env);
+        onToast(ok === false ? `Open ${DASHBOARD_API_KEYS_URL} manually.` : `Opened ${DASHBOARD_API_KEYS_URL}.`, 'paper');
+      },
     },
   });
+}
+
+function verifyingDialog(frame: Frame, mono: boolean): DialogSpec {
+  return {
+    id: ID, title: TITLE, width: dialogWidth(frame), height: 5, keys: () => false,
+    render: inner => {
+      text(frame, inner.x, inner.y, truncate('Checking access at sandbox.straddle.com…', inner.columns), createStraddleStyles(mono).badge('wizard', PALETTE.card), inner);
+    },
+  };
+}
+
+export function renderSandboxKeyModal(frame: Frame, bounds: Rect, state: SandboxKeyModalState, rt: SandboxKeyModalRuntime): void {
+  switch (state.phase) {
+    case 'input': return drawModal(frame, bounds, keyField(frame, state, rt), rt);
+    case 'verifying': return drawModal(frame, bounds, verifyingDialog(frame, rt.mono), rt);
+    case 'confirm-verify': return drawChoiceModal(frame, bounds, rt, state, {
+      id: ID, title: TITLE,
+      body: [{ text: `${SECRET_MASK}  Sandbox key`, tone: 'paper' }, { text: 'Read-only check against sandbox.straddle.com. Not saved yet.', tone: 'muted' }],
+      options: [{ label: 'Cancel' }, { label: 'Verify Sandbox access' }],
+      pick: index => index === 1 ? verify(frame, state, rt) : rt.onClose(),
+    });
+    case 'confirm-save': return drawChoiceModal(frame, bounds, rt, state, {
+      id: ID, title: TITLE,
+      body: [
+        { text: `✓ Sandbox verified · ${state.access ?? 'Sandbox'}`, tone: 'success' },
+        { text: 'Save this Sandbox key for the Straddle CLI? Production stays untouched.', tone: 'muted' },
+      ],
+      options: [{ label: 'Cancel (do not save)' }, { label: 'Save for Straddle CLI' }],
+      pick: index => index === 1 ? save(frame, state, rt) : rt.onClose(),
+    });
+    case 'result': return drawChoiceModal(frame, bounds, rt, state, {
+      id: ID, title: TITLE, options: [{ label: 'Close' }], pick: rt.onClose,
+      body: [{ text: `${state.saved ? '✓' : '×'} ${state.message}`, tone: state.saved ? 'success' : 'danger' }],
+    });
+  }
 }

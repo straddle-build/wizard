@@ -279,7 +279,7 @@ test('every size keeps the question, choice, flow and exit visible and picks its
     for (const text of ['◆ Straddle Wizard · Companion', '● Connected · Claude Code', 'Plan: Draft', '2. Checkout', 'How should buyers pay?', '> 1. Hosted checkout', '┌─']) {
       h.assertContains(text, `${columns}×${rows} should show ${text}:\n${body}`);
     }
-    assert.match(h.line(rows - 1), /Enter Select.*q Exit$/);
+    assert.match(h.line(rows - 1), /Enter Select.*Q Exit$/);
     const divided = h.screen().some(line => line === '─'.repeat(columns));
     assert.equal(divided, columns < 104, `${columns}×${rows} stacked divider:\n${body}`);
     assert.equal(h.contains('Compare: ON (c)'), columns >= 144);
@@ -296,7 +296,7 @@ test('a terminal that is too small cannot preview or answer, only exit', rich, a
   const { h, s, exits } = await workbench(t);
   h.resize(36, 8);
   h.assertContains('Resize to 40×12');
-  h.assertContains('q Exit');
+  h.assertContains('Q Exit');
   for (const key of ['down', 'enter', 'c', 'tab']) h.press(key);
   assert.deepEqual(s.answers, []);
   h.resize(80, 24);
@@ -381,14 +381,14 @@ for (const [name, patch] of [
 
 test('narrow footers shorten the scrolling hints instead of dropping them', rich, async t => {
   const { h, s } = await workbench(t, session({ decisions: manyDecisions }), VIEWPORTS.tiny);
-  assert.match(h.line(11), /^ ↑↓  Enter Select  Tab  PgDn +q Exit$/);
+  assert.match(h.line(11), /^ Enter Select   ↑↓   Tab   PgDn +Q Exit$/);
   h.resize(60, 18);
-  assert.match(h.line(17), /^  ↑↓ Preview  Enter Select  Tab (?:Page|Decisions|Flow)  PgDn +q Exit$/);
+  assert.match(h.line(17), /^  Enter Select   ↑↓ Preview   Tab (?:Page|Decisions|Flow)   PgDn(?: Scroll)? +Q Exit$/);
   h.resize(80, 24);
-  assert.match(h.line(23), /↑↓ Preview  Enter Select  Tab Decisions  PgUp\/PgDn Scroll  r Refresh +q Exit$/);
+  assert.match(h.line(23), /Enter Select   ↑↓ Preview   Tab Decisions   PgDn Scroll   R Refresh +Q Exit$/);
   await s.send({ question: null });
   h.resize(40, 12);
-  assert.match(h.line(11), /^ PgUp\/PgDn Scroll  r Refresh +q Exit$/);
+  assert.match(h.line(11), /^ PgDn Scroll   R Refresh +Q Exit$/);
 });
 
 // ---------- Keyboard ----------

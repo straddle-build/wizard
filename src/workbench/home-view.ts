@@ -1,5 +1,7 @@
 import { Button, drawBox, inset, paint, text, truncate, type Frame, type Key, type Rect, type StyleInput } from 'tui';
 import type { SavedWorkSummary } from '../home.ts';
+import { drawInspectorNotes } from '../interactive-host.ts';
+import type { Note } from '../journey-tui.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { StraddleButton, StraddleListbox } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
@@ -18,16 +20,23 @@ export interface HomeViewContext {
   readonly onAction: (action: HomeActionId) => void;
 }
 
-interface LedgerRow { readonly id: HomeActionId; readonly key: string; readonly shortLabel: string; readonly wideLabel: string; readonly hint: string }
+interface LedgerRow { readonly id: HomeActionId; readonly key: string; readonly label: string; readonly hint: string }
 
+// Every hint fits beside its label at 80 columns.
 const BASE_LEDGER: readonly LedgerRow[] = [
-  { id: 'migrate', key: 'M', shortLabel: 'Migrate', wideLabel: 'Migrate or adopt', hint: 'Add Straddle alongside a provider or adopt existing code' },
-  { id: 'add', key: 'A', shortLabel: 'Add a feature', wideLabel: 'Add a feature', hint: 'Charges, payouts, Bridge, paykeys, Embed, webhooks, returns' },
-  { id: 'audit', key: 'C', shortLabel: 'Audit & review', wideLabel: 'Audit & review', hint: 'Audit, payment review, SDK upgrade, or Go Live' },
-  { id: 'investigate', key: 'I', shortLabel: 'Investigate', wideLabel: 'Investigate', hint: '7 offline playbooks and guided live payment lookup' },
-  { id: 'outcomes', key: 'O', shortLabel: 'Test outcomes', wideLabel: 'Test outcomes', hint: 'Verify approved plan or try optional Sandbox outcomes' },
-  { id: 'setup', key: 'U', shortLabel: 'Setup & MCP', wideLabel: 'Setup & MCP', hint: '9 clients, MCP config, plugin install, and Sandbox key' },
+  { id: 'migrate', key: 'M', label: 'Migrate or adopt', hint: 'Add beside a provider, or adopt existing code' },
+  { id: 'add', key: 'A', label: 'Add a feature', hint: 'Charges, payouts, Bridge, Embed, webhooks and more' },
+  { id: 'audit', key: 'C', label: 'Audit & review', hint: 'Audit, payment review, SDK upgrade, or Go Live' },
+  { id: 'investigate', key: 'I', label: 'Investigate', hint: '7 offline playbooks and guided live payment lookup' },
+  { id: 'outcomes', key: 'O', label: 'Test outcomes', hint: 'Verify the approved plan, or try a Sandbox outcome' },
+  { id: 'setup', key: 'U', label: 'Setup & MCP', hint: '9 clients, MCP, plugins and the Sandbox key' },
 ];
+const CARD_KEYS: Readonly<Record<string, HomeActionId>> = { 1: 'build', 2: 'quickstart', d: 'draft', k: 'sandbox-key' };
+const RESUME_NOTE: Record<Exclude<SavedWorkSummary['kind'], 'none'>, string> = {
+  receipt: '', 'open-plan': ' · opens Draft', invalid: ' · read-only notice',
+};
+const HINTS_MIN_COLUMNS = 70;
+const CARD_ROWS = 4;
 
 export interface HomeViewController {
   render(frame: Frame, rect: Rect, ctx: HomeViewContext): void;
@@ -36,55 +45,98 @@ export interface HomeViewController {
   focusTarget(): string;
 }
 
-function ledgerRowsFor(ctx: HomeViewContext): LedgerRow[] {
-  const rows: LedgerRow[] = [];
-  if (ctx.snapshot && ctx.savedWork.kind !== 'none') {
-    const resumeHint = ctx.savedWork.kind === 'receipt'
-      ? ctx.savedWork.label
-      : ctx.savedWork.kind === 'open-plan'
-        ? `${ctx.savedWork.label} · opens Draft`
-        : `${ctx.savedWork.label} · read-only notice`;
-    rows.push({ id: 'resume', key: 'R', shortLabel: 'Resume', wideLabel: 'Resume', hint: resumeHint });
-  }
-  rows.push(...BASE_LEDGER);
-  return rows;
+function ledgerRowsFor({ snapshot, savedWork }: HomeViewContext): readonly LedgerRow[] {
+  if (!snapshot || savedWork.kind === 'none') return BASE_LEDGER;
+  return [{ id: 'resume', key: 'R', label: 'Resume', hint: `${savedWork.label}${RESUME_NOTE[savedWork.kind]}` }, ...BASE_LEDGER];
 }
 
-function formatLedgerLabel(row: LedgerRow, columns: number): string {
-  const compact = columns < 54;
-  const lead = compact ? `${row.key} ${row.shortLabel}` : `${row.key}  ${row.wideLabel}`;
-  if (columns < 70) return truncate(lead, Math.max(1, columns - 2));
-  const padded = lead.padEnd(21);
-  return truncate(`${padded} ${row.hint}`, Math.max(1, columns - 2));
+function formatLedgerLabel({ key, label, hint }: LedgerRow, columns: number): string {
+  const line = columns < HINTS_MIN_COLUMNS ? `${key}  ${label}` : `${key}  ${label.padEnd(18)} ${hint}`;
+  return truncate(line, Math.max(1, columns - 2));
 }
 
-interface StageCardOptions {
-  readonly id: string; readonly title: string; readonly subtitle: string; readonly cta: string;
-  readonly primary: boolean; readonly mono: boolean; readonly onPress: () => void;
+interface StageCard {
+  readonly id: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly onPress: () => void;
 }
 
-function drawStageCard(frame: Frame, rect: Rect, opts: StageCardOptions) {
-  const styles = createStraddleStyles(opts.mono);
-  Button.Root(frame, { id: opts.id, label: opts.title, onPress: opts.onPress }, root => {
-    Button.Content(root, rect, part => {
-      const focused = part.focused;
+function drawStageCard(frame: Frame, rect: Rect, { id, title, detail, onPress }: StageCard, mono: boolean) {
+  const styles = createStraddleStyles(mono);
+  Button.Root(frame, { id, label: title, onPress }, root => {
+    Button.Content(root, rect, ({ focused }) => {
       const bg = focused ? PALETTE.chosen : PALETTE.card;
-      if (!opts.mono) paint(frame, rect, { bg });
-      const inner = drawBox(frame.cells, rect, {
+      if (!mono) paint(frame, rect, { bg });
+      const inner = inset(drawBox(frame.cells, rect, {
         border: focused ? 'heavy' : 'rounded',
         style: frame.styles.style(focused ? styles.cardFocusBorder : styles.cardBorder),
-      });
-      const content = inset(inner, [0, inner.columns >= 20 ? 1 : 0]);
-      const titleStyle: StyleInput = opts.mono ? (focused ? { inverse: true, bold: true } : { bold: true }) : { fg: PALETTE.paper, bg, bold: true };
-      const subStyle: StyleInput = opts.mono ? { dim: true } : { fg: PALETTE.muted, bg };
-      const ctaStyle: StyleInput = opts.mono
-        ? (focused ? { inverse: true, bold: true } : { bold: opts.primary })
-        : focused ? styles.focusPill : opts.primary ? { fg: PALETTE.wizard, bg, bold: true } : { fg: PALETTE.label, bg };
-      text(frame, content.x, content.y, truncate(opts.title, content.columns), titleStyle, content);
-      if (content.rows >= 2) text(frame, content.x, content.y + 1, truncate(opts.subtitle, content.columns), subStyle, content);
-      if (content.rows >= 3) text(frame, content.x, content.y + 2, truncate(opts.cta, content.columns), ctaStyle, content);
+      }), [0, 1]);
+      const titleStyle: StyleInput = mono ? { inverse: focused, bold: true } : { fg: PALETTE.paper, bg, bold: true };
+      text(frame, inner.x, inner.y, truncate(title, inner.columns), titleStyle, inner);
+      text(frame, inner.x, inner.y + 1, truncate(detail, inner.columns), mono ? { dim: true } : { fg: PALETTE.muted, bg }, inner);
     });
   });
+}
+
+// A Workbench too short for cards gets one row of buttons, so all of its operations stay in sight.
+function drawStageButtons(frame: Frame, rects: readonly [Rect, Rect], cards: readonly [StageCard, StageCard], mono: boolean) {
+  cards.forEach(({ id, title, onPress }, i) => StraddleButton(frame, { ...rects[i]!, rows: 1 }, { id, label: title, primary: i === 0, mono, onPress }));
+}
+
+function buildDetail({ environment, snapshot }: HomeViewContext): string {
+  if (environment === 'production') return 'Sandbox only · asks before switching';
+  if (!snapshot) return 'Plan, build and test in this project';
+  return `${sanitizeOneLine(snapshot.facts.language.value)} · ${sanitizeOneLine(snapshot.facts.framework.value)}`;
+}
+
+// Draws the title and the two ways to start, and returns the room left for the operations.
+function drawStage(frame: Frame, area: Rect, operations: number, ctx: HomeViewContext): Rect {
+  const cards: readonly [StageCard, StageCard] = [
+    { id: 'home-card-build', title: '1 BUILD INTEGRATION', detail: buildDetail(ctx), onPress: () => ctx.onAction('build') },
+    { id: 'home-card-quickstart', title: '2 QUICKSTART', detail: 'Example app in Sandbox', onPress: () => ctx.onAction('quickstart') },
+  ];
+  const gap = area.columns >= 50 ? 2 : 1;
+  const columns = Math.floor((area.columns - gap) * 0.58);
+  const rects = (y: number, rows: number): [Rect, Rect] => [
+    { x: area.x, y, columns, rows }, { x: area.x + columns + gap, y, columns: area.columns - gap - columns, rows },
+  ];
+  const below = (y: number): Rect => ({ ...area, y, rows: Math.max(1, area.y + area.rows - y) });
+
+  if (area.rows <= 14) {
+    const titleRows = area.rows >= 12 ? 2 : 0;
+    if (titleRows) text(frame, area.x, area.y, 'STRADDLE WIZARD', createStraddleStyles(ctx.mono).heading, area);
+    drawStageButtons(frame, rects(area.y + titleRows, 1), cards, ctx.mono);
+    return below(area.y + titleRows + (area.rows >= 11 ? 2 : 1));
+  }
+
+  const heroGap = area.rows >= 24 ? 1 : 0;
+  const heroRows = Math.min(12, area.rows - CARD_ROWS - operations - 2 - heroGap);
+  drawNoirHero(frame, { ...area, rows: heroRows }, { bg: PALETTE.canvas, mono: ctx.mono });
+  const y = area.y + heroRows + heroGap;
+  rects(y, CARD_ROWS).forEach((rect, i) => drawStageCard(frame, rect, cards[i]!, ctx.mono));
+  return below(y + CARD_ROWS + 1);
+}
+
+function inspectorNotes({ snapshot, savedWork, agentSummary, environment }: HomeViewContext): Note[] {
+  const { language, framework, straddleSdk } = snapshot?.facts ?? {};
+  const production = environment === 'production';
+  return [
+    { text: 'PROJECT', tone: 'paper' },
+    ...(snapshot ? [
+      { text: snapshot.root }, { text: `${language!.value} · ${framework!.value}`, tone: 'muted' as const },
+      { text: `SDK: ${straddleSdk?.package ?? 'none declared'}`, tone: 'muted' as const },
+    ] : [
+      { text: 'No project inspected yet' }, { text: 'F2 inspects a folder. Home never scans files on its own.', tone: 'muted' as const },
+    ]),
+    { text: '' },
+    { text: 'CODING AGENT', tone: 'paper' }, { text: agentSummary.replace(/^Agent: /, '') }, { text: 'F5 changes it.', tone: 'muted' },
+    { text: '' },
+    { text: 'ENVIRONMENT', tone: 'paper' },
+    { text: production ? 'PRODUCTION · live account, read-only' : 'SANDBOX · test data', tone: production ? 'warning' : 'body' },
+    { text: 'F10 switches it for this session.', tone: 'muted' },
+    ...(snapshot && savedWork.kind !== 'none' ? [{ text: '' }, { text: 'SAVED WORK', tone: 'paper' as const }, { text: savedWork.label }] : []),
+  ];
 }
 
 export function createHomeViewController(): HomeViewController {
@@ -95,154 +147,26 @@ export function createHomeViewController(): HomeViewController {
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
-      const styles = createStraddleStyles(ctx.mono);
-      const padX = rect.columns >= 60 ? 2 : 1;
-      const inner = inset(rect, [0, padX]);
+      const area = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
       const rows = ledgerRowsFor(ctx);
       if (!rows.some(row => row.id === highlighted)) highlighted = rows[0]!.id;
-
-      const gap = inner.columns >= 50 ? 2 : 1;
-      const card1W = Math.floor((inner.columns - gap) * 0.58);
-      const card2W = Math.max(10, inner.columns - gap - card1W);
-      const card1X = inner.x;
-      const card2X = inner.x + card1W + gap;
-
-      // Below or at 14 body rows (40x12 = 8 rows, 60x18 = 14 rows), use a single compact button row so all 6 operational rows fit.
-      if (rect.rows <= 14) {
-        let y = inner.y;
-        if (rect.rows >= 12) {
-          text(frame, inner.x, y, truncate('STRADDLE WIZARD', inner.columns), styles.heading, inner);
-          y += 2;
-        }
-        const buildLabel = card1W >= 24 ? '1 BUILD INTEGRATION' : '1 Build integration';
-        const qsLabel = card2W >= 16 ? '2 QUICKSTART' : '2 Quickstart';
-        StraddleButton(frame, { x: card1X, y, columns: card1W, rows: 1 }, { id: 'home-card-build', label: buildLabel, primary: true, mono: ctx.mono, onPress: () => ctx.onAction('build') });
-        StraddleButton(frame, { x: card2X, y, columns: card2W, rows: 1 }, { id: 'home-card-quickstart', label: qsLabel, mono: ctx.mono, onPress: () => ctx.onAction('quickstart') });
-        y += rect.rows >= 11 ? 2 : 1;
-        const listRows = Math.max(1, inner.y + inner.rows - y);
-        const items = rows.map(row => ({ value: row.id, label: formatLedgerLabel(row, inner.columns) }));
-        StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: listRows }, {
-          id: 'home-ledger',
-          label: 'Operations',
-          items,
-          value: '',
-          highlighted,
-          autoFocus: true,
-          onHighlight: value => { highlighted = value as HomeActionId; },
-          onValueChange: value => ctx.onAction(value as HomeActionId),
-        });
-        return;
-      }
-
-      const ledgerBudget = rows.length + 1;
-      const cardRows = rect.rows >= 26 ? 5 : 4;
-      const spacerCount = rect.rows >= 24 ? 2 : 1;
-      const heroRows = Math.min(12, Math.max(0, rect.rows - cardRows - ledgerBudget - spacerCount));
-      let y = inner.y;
-
-      if (heroRows >= 3) {
-        drawNoirHero(frame, { x: inner.x, y, columns: inner.columns, rows: heroRows }, {
-          bg: PALETTE.canvas,
-          mono: ctx.mono,
-        });
-        y += heroRows + (rect.rows >= 24 ? 1 : 0);
-      }
-
-      const projectNote = ctx.snapshot
-        ? `Inspected: ${sanitizeOneLine(ctx.snapshot.facts.language.value)} · ${sanitizeOneLine(ctx.snapshot.facts.framework.value)}`
-        : 'Plan, build, test, and go-live in this project';
-      drawStageCard(frame, { x: card1X, y, columns: card1W, rows: cardRows }, {
-        id: 'home-card-build',
-        title: '1 BUILD INTEGRATION',
-        subtitle: projectNote,
-        cta: ctx.environment === 'production' ? 'Sandbox only · asks before switching' : 'Enter / 1 · Inspects after consent',
-        primary: true,
-        mono: ctx.mono,
-        onPress: () => ctx.onAction('build'),
-      });
-      drawStageCard(frame, { x: card2X, y, columns: card2W, rows: cardRows }, {
-        id: 'home-card-quickstart',
-        title: '2 QUICKSTART',
-        subtitle: 'Isolated Sandbox example app',
-        cta: 'No repo scan · separate folder',
-        primary: false,
-        mono: ctx.mono,
-        onPress: () => ctx.onAction('quickstart'),
-      });
-      y += cardRows + 1;
-
-      if (y < inner.y + inner.rows) {
-        text(frame, inner.x, y, 'OPERATIONS', styles.label, inner);
-        y += 1;
-      }
-      const listRows = Math.max(1, inner.y + inner.rows - y);
-      const items = rows.map(row => ({ value: row.id, label: formatLedgerLabel(row, inner.columns) }));
-      StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: listRows }, {
-        id: 'home-ledger',
-        label: 'Operations',
-        items,
-        value: '',
-        highlighted,
-        autoFocus: true,
+      const list = drawStage(frame, area, rows.length, ctx);
+      StraddleListbox(frame, list, {
+        id: 'home-ledger', label: 'Operations', value: '', highlighted, autoFocus: true,
+        items: rows.map(row => ({ value: row.id, label: formatLedgerLabel(row, area.columns) })),
         onHighlight: value => { highlighted = value as HomeActionId; },
         onValueChange: value => ctx.onAction(value as HomeActionId),
       });
     },
 
-    renderInspector(frame, rect, ctx) {
-      if (rect.columns < 8 || rect.rows < 1) return;
-      const styles = createStraddleStyles(ctx.mono);
-      const lines: { text: string; style: StyleInput }[] = [
-        { text: 'PROJECT', style: styles.heading },
-        ...(ctx.snapshot
-          ? [
-            { text: ctx.snapshot.root, style: styles.panel },
-            { text: `${ctx.snapshot.facts.language.value} · ${ctx.snapshot.facts.framework.value}`, style: styles.panelMuted },
-            { text: ctx.snapshot.facts.straddleSdk ? `SDK: ${ctx.snapshot.facts.straddleSdk.package}` : 'SDK: none declared', style: styles.panelMuted },
-          ]
-          : [
-            { text: 'No project inspected yet', style: styles.panel },
-            { text: 'Day-0 Home never scans files automatically.', style: styles.panelMuted },
-            { text: 'Press F2 to inspect a directory.', style: styles.panelMuted },
-          ]),
-        { text: '', style: styles.panel },
-        { text: 'CODING AGENT', style: styles.heading },
-        { text: ctx.agentSummary, style: styles.panel },
-        { text: 'Press F5 to switch coding agent.', style: styles.panelMuted },
-        { text: '', style: styles.panel },
-        { text: 'ENVIRONMENT', style: styles.heading },
-        { text: ctx.environment === 'production' ? 'PRODUCTION · live account, read-only' : 'SANDBOX · test data', style: ctx.environment === 'production' ? styles.badge('warning', PALETTE.card) : styles.panel },
-        { text: 'Press F10 to switch for this session.', style: styles.panelMuted },
-      ];
-      if (ctx.snapshot && ctx.savedWork.kind !== 'none') {
-        lines.push(
-          { text: '', style: styles.panel },
-          { text: 'SAVED WORK', style: styles.heading },
-          { text: ctx.savedWork.label, style: styles.panel },
-        );
-      }
-      for (let i = 0; i < Math.min(rect.rows, lines.length); i++) {
-        const entry = lines[i]!;
-        if (!entry.text) continue;
-        text(frame, rect.x, rect.y + i, truncate(sanitizeOneLine(entry.text), rect.columns), entry.style, rect);
-      }
-    },
+    renderInspector: (frame, rect, ctx) => drawInspectorNotes(frame, rect, 'home', inspectorNotes(ctx), createStraddleStyles(ctx.mono)),
 
     handleKey(key, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char') return false;
-      const ch = key.text.toLowerCase();
-      if (ch === '1') { ctx.onAction('build'); return true; }
-      if (ch === '2') { ctx.onAction('quickstart'); return true; }
-      if (ch === 'r' && ctx.snapshot && ctx.savedWork.kind !== 'none') { ctx.onAction('resume'); return true; }
-      if (ch === 'm') { ctx.onAction('migrate'); return true; }
-      if (ch === 'a') { ctx.onAction('add'); return true; }
-      if (ch === 'c') { ctx.onAction('audit'); return true; }
-      if (ch === 'i') { ctx.onAction('investigate'); return true; }
-      if (ch === 'o') { ctx.onAction('outcomes'); return true; }
-      if (ch === 'u') { ctx.onAction('setup'); return true; }
-      if (ch === 'd') { ctx.onAction('draft'); return true; }
-      if (ch === 'k') { ctx.onAction('sandbox-key'); return true; }
-      return false;
+      const pressed = key.text.toLowerCase();
+      const action = CARD_KEYS[pressed] ?? ledgerRowsFor(ctx).find(row => row.key.toLowerCase() === pressed)?.id;
+      if (action) ctx.onAction(action);
+      return action !== undefined;
     },
   };
 }

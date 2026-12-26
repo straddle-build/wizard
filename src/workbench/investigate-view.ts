@@ -1,4 +1,4 @@
-import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
+import { inset, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
 import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
 import {
@@ -10,8 +10,7 @@ import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts
 import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
-import { StraddleMarkdown, StraddleTable, StraddleTabs, type ShellToast } from '../tui-shell.ts';
-import { createStraddleStyles } from '../tui-theme.ts';
+import { hint, StraddleMarkdown, StraddleTable, StraddleTabs, type ShellToast } from '../tui-shell.ts';
 import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface InvestigateViewContext {
@@ -42,6 +41,7 @@ export interface InvestigateViewController {
   focusTarget(): string;
   // The keys of the open sub-tab, for the footer.
   footerEntries(): readonly KeyHelpEntry[];
+  inspectorTitle(): string;
   render(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
   dialogOpen(): boolean;
@@ -56,14 +56,17 @@ const SUB_TABS: readonly { readonly value: InvestigateSubTab; readonly label: st
   { value: 'outcomes', label: 'Outcomes' },
 ];
 
-const entry = (key: string, description: string): KeyHelpEntry => ({ action: description, keys: [key], description });
 const FOOTERS = {
-  playbooks: [entry('S', 'Sub-tab'), entry('F4', 'Ask'), entry('F7', 'Inspector'), entry('?', 'Keys')],
-  live: [entry('enter', 'Next'), entry('L', 'Preview'), entry('S', 'Sub-tab'), entry('F10', 'Environment'), entry('?', 'Keys')],
-  liveTyping: [entry('enter', 'Preview'), entry('Tab', 'Next field'), entry('F10', 'Environment'), entry('F1', 'Keys')],
-  liveResult: [entry('N', 'New lookup'), entry('S', 'Sub-tab'), entry('F7', 'Inspector'), entry('?', 'Keys')],
-  outcomes: [entry('enter', 'Try'), entry('R', 'Required'), entry('W', 'Own words'), entry('S', 'Sub-tab'), entry('F7', 'Inspector')],
+  playbooks: [hint('S', 'Sub-tab'), hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')],
+  live: [hint('enter', 'Next'), hint('L', 'Preview'), hint('S', 'Sub-tab'), hint('F10', 'Environment'), hint('?', 'Keys')],
+  liveTyping: [hint('enter', 'Preview'), hint('Tab', 'Next field'), hint('F10', 'Environment'), hint('F1', 'Keys')],
+  liveResult: [hint('N', 'New lookup'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')],
+  outcomes: [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')],
 };
+
+// The guide below the table leads with the question, so the table asks it only where the words have room.
+const TITLE_COLUMNS = 41;
+const QUESTION_MIN_COLUMNS = 60;
 
 export function createInvestigateViewController(): InvestigateViewController {
   let sub: InvestigateSubTab = 'playbooks';
@@ -72,7 +75,7 @@ export function createInvestigateViewController(): InvestigateViewController {
   const outcomes = createOutcomesView();
 
   const liveContext = (ctx: InvestigateViewContext): LiveLookupViewContext => ({
-    mono: ctx.mono, heading: 'Guided live payment lookup', environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
+    mono: ctx.mono, environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
     onSubmit: ctx.onLaunchLiveLookup,
     openDashboard(url) {
       const opened = launchDashboardUrl({ env: ctx.env ?? process.env, openUrl: ctx.openUrl }, url);
@@ -106,6 +109,7 @@ export function createInvestigateViewController(): InvestigateViewController {
     focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks-table' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
     footerEntries: () => sub !== 'live' ? FOOTERS[sub] : live.typing() ? FOOTERS.liveTyping
       : live.focusTarget() === 'lookup-result' ? FOOTERS.liveResult : FOOTERS.live,
+    inspectorTitle: () => `Inspector · ${sub === 'playbooks' ? currentGuide().title : sub === 'live' ? 'Live Lookup' : 'Outcomes'}`,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
@@ -126,19 +130,13 @@ export function createInvestigateViewController(): InvestigateViewController {
 
       const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
       const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 1, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-      const wide = bodyRect.columns >= 64;
+      const wide = bodyRect.columns >= TITLE_COLUMNS + QUESTION_MIN_COLUMNS;
+      const columns: TableColumn[] = wide ? [{ label: 'Playbook', width: TITLE_COLUMNS }, { label: 'Question answered' }] : [{ label: 'Playbook' }];
       StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
         id: 'investigate-playbooks-table',
         label: 'Offline payment playbooks',
-        style: createStraddleStyles(ctx.mono).base,
-        columns: [
-          { label: 'Playbook', ...(wide ? { width: 41 } : {}) },
-          ...(wide ? [{ label: 'Question answered' }] : []),
-        ],
-        rows: PLAYBOOKS.map(guide => ({
-          value: guide.id,
-          cells: [guide.title, ...(wide ? [guide.answers] : [])],
-        })),
+        columns,
+        rows: PLAYBOOKS.map(({ id, title, answers }) => ({ value: id, cells: wide ? [title, answers] : [title] })),
         value: '',
         highlighted: selectedPlaybookId,
         autoFocus: true,
@@ -157,7 +155,7 @@ export function createInvestigateViewController(): InvestigateViewController {
     renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
       if (sub === 'outcomes') { outcomes.renderInspector?.(frame, rect, outcomesContext(ctx)); return; }
-      const source = sub === 'playbooks' ? `## ${currentGuide().title}\n\n${playbookMarkdown(currentGuide())}` : [
+      const source = sub === 'playbooks' ? playbookMarkdown(currentGuide()) : [
         '## One read, once',
         'Nothing is read until you confirm the exact `straddle` command. Cancel is selected first.',
         '', '## What you see',

@@ -2518,7 +2518,7 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       [/Start Claude Code here\?/, '\r'],
       [/Setup stopped[^]*the CLI needs an update/, 'v'],
       [/Run report[^]*Straddle Wizard report: setup program, aborted/, '\x1b'],
-      [/─/, 't'],
+      [/Retry Setup/, 't'],
       [/Start Claude Code here\?/, '\r'],
     ]);
     assert.equal(await run, 0, terminal.written());
@@ -2667,7 +2667,7 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
 
     assert.match(plain, /\n +Setup +straddle-setup\.md: Status: complete now · no handoff reported · progress not observable\n/);
     assert.equal(plain, piped);
-    if (canRunTuiTests()) assert.match(stripAnsi(styled), /\nSteps\n[^]*│ Step +│ File +│ Handoff +│ Progress +│\n[^]*│ ○ Setup +│ straddle-setup\.md/);
+    if (canRunTuiTests()) assert.match(stripAnsi(styled), /\nSteps\n +Step +│ File +│ Handoff +│ Progress\n[^]*\n +○ Setup +│ straddle-setup\.md/);
     for (const out of [styled, plain, piped]) assert.doesNotMatch(out, /pwned|\x1b\]/);
   });
 

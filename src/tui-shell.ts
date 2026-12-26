@@ -1,6 +1,6 @@
 import {
   Button, CheckboxGroup, Dialog, Form, Input, Listbox, RadioGroup, ScrollArea, Select, Switch, Table, Tabs, Tree,
-  align, center, createFilter, createMarkdown, drawHelp, drawLines, drawMatches, drawMeter, findMatch,
+  align, center, createFilter, createMarkdown, drawLines, drawMatches, drawMeter, findMatch,
   flattenTree, inset, paint, runApp, split, text, treeFromPaths, truncate, widthOf,
   type AppOptions, type ButtonProps, type CheckboxGroupProps, type DialogProps, type FormField,
   type FormProps, type Frame, type InputProps, type Key, type KeyHelpEntry, type Keymap, type Line,
@@ -11,7 +11,9 @@ import {
 import type { WizardEnvironment } from './programs.ts';
 import { heldReturnBase, isEnter, TUI_MIN_COLUMNS, TUI_MIN_ROWS } from './tui-app.ts';
 import { INSPECTOR_INLINE_MIN_COLUMNS, SECRET_MASK, SHELL_TABS, type ShellTab } from './tui-models.ts';
-import { createStraddleStyles, createStraddleTheme, isMonoColor, isMonoFrame, PALETTE, type BadgeTone } from './tui-theme.ts';
+import {
+  createStraddleStyles, createStraddleTheme, isMonoColor, isMonoFrame, PALETTE, type BadgeTone, type StraddleStyles,
+} from './tui-theme.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
 
 export {
@@ -163,6 +165,7 @@ export interface ShellLayoutOptions {
   readonly brand?: string;
   readonly topRightHint?: string;
   readonly contextLeft?: string;
+  readonly contextHint?: string;
   readonly contextRight?: string;
   readonly environment?: WizardEnvironment;
   readonly mono?: boolean;
@@ -178,6 +181,47 @@ export interface ShellLayoutOptions {
   readonly globalKeysFirst?: (key: Key) => boolean;
   readonly renderBody: (bodyRect: Rect) => void;
   readonly renderDialog?: (screenRect: Rect) => void;
+}
+
+// ---------- Surfaces ----------
+
+// What a control sits on: the canvas, or the card inside a dialog or an inspector. Rows are filled with it, so the
+// terminal's own background never shows through a list.
+const surfaces = new WeakMap<Frame, StyleInput>();
+const surfaceOf = (frame: Frame): StyleInput => surfaces.get(frame) ?? createStraddleStyles(isMonoFrame(frame)).base;
+
+function drawOnCard(frame: Frame, draw: () => void) {
+  const under = surfaceOf(frame);
+  surfaces.set(frame, createStraddleStyles(isMonoFrame(frame)).panel);
+  draw();
+  surfaces.set(frame, under);
+}
+
+// The row the keys act on keeps a bar, so it can be found without color and while a button has the focus.
+function drawRowBar(frame: Frame, clip: Rect, x: number, y: number, id: string) {
+  if (y < clip.y || y >= clip.y + clip.rows) return;
+  const mono = isMonoFrame(frame);
+  const focused = frame.focused.startsWith(`${id}/`);
+  if (focused && x === clip.x) text(frame, x, y, '▎', createStraddleStyles(mono).rowSelected);
+  else text(frame, x, y, '▎', { ...surfaceOf(frame), ...(mono ? { dim: !focused } : { fg: focused ? PALETTE.paper : PALETTE.label }) });
+}
+
+// Dialogs keep a column free on each side, except on the narrowest terminals.
+export const dialogColumns = (columns: number, most: number) => Math.min(most, columns <= 48 ? columns : columns - 2);
+
+// The inspector beside a body, and the room it leaves: the body keeps the same margin on both sides.
+export function splitInspector(frame: Frame, rect: Rect, title: string): { readonly main: Rect; readonly inner: Rect } {
+  const styles = createStraddleStyles(isMonoFrame(frame));
+  const columns = Math.max(30, Math.min(48, Math.floor(frame.rect.columns * 0.34)));
+  const pane = { ...rect, x: frame.rect.columns - columns, columns };
+  paint(frame, pane, styles.panel);
+  for (let y = rect.y; y < rect.y + rect.rows; y++) text(frame, pane.x - 1, y, '│', frame.theme.border);
+  const inner = inset(pane, [0, 1]);
+  text(frame, inner.x, inner.y, truncate(sanitizeOneLine(title), inner.columns), styles.badge('paper', PALETTE.card), inner);
+  return {
+    main: { ...rect, columns: pane.x - rect.x - Math.max(1, rect.x) },
+    inner: { ...inner, y: inner.y + 2, rows: Math.max(0, inner.rows - 2) },
+  };
 }
 
 function drawAlignedRight(frame: Frame, rect: Rect, row: number, value: string, style: StyleInput) {
@@ -219,7 +263,7 @@ export function drawShellTopBar(
     text(frame, top.x + 4, top.y, brandName, styles.chromeStrong, top);
   }
 
-  const right = rect.columns >= 72 ? sanitizeOneLine(options.rightHint ?? 'Ctrl+P') : '';
+  const right = rect.columns >= 72 ? sanitizeOneLine(options.rightHint ?? 'Ctrl+P Palette') : '';
   const tabStart = showBrand ? top.x + widthOf(brandName) + 8 : top.x + (rect.columns >= 44 ? 1 : 0);
   const tabEnd = right ? top.x + top.columns - widthOf(right) - 3 : top.x + top.columns;
   const tabArea: Rect = { x: tabStart, y: top.y, columns: Math.max(12, tabEnd - tabStart), rows: 1 };
@@ -265,12 +309,20 @@ export function drawShellTopBar(
   }
 }
 
+// Drops whole parts from the end before it cuts into a word.
+export function fitParts(value: string, room: number, separator = ' · '): string {
+  const parts = sanitizeOneLine(value).split(separator);
+  while (parts.length > 1 && widthOf(parts.join(separator)) > room) parts.pop();
+  return truncate(parts.join(separator), Math.max(0, room));
+}
+
 export function drawShellContextStrip(
   frame: Frame,
   rect: Rect,
   options: {
     readonly left?: string;
     readonly right?: string;
+    readonly dialogOpen?: boolean;
     readonly environment?: WizardEnvironment;
     readonly mono?: boolean;
   },
@@ -282,30 +334,36 @@ export function drawShellContextStrip(
   const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
   const env = options.environment ?? 'sandbox';
   const cue = styles.environmentCue(env, PALETTE.card);
-  const envText = inner.columns >= 80 ? `F10 ${cue.label}` : cue.shortLabel;
+  const prefix = options.dialogOpen ? '' : 'F10 ';
+  const envText = inner.columns >= 80 ? prefix + cue.label : cue.shortLabel;
   const envWidth = Math.min(inner.columns, widthOf(envText));
 
-  // Reserve the environment cue's width first so long contextRight never truncates Production warnings.
+  // The environment comes first, then the project, and what is on the right gets the room that is left.
+  const envX = inner.x + inner.columns - envWidth;
+  const left = fitParts(options.left ?? '', inner.columns - envWidth - 2);
+  text(frame, inner.x, inner.y, left, styles.panel, inner);
   const sep = '  ·  ';
-  const sepW = widthOf(sep);
-  const cleanRight = options.right ? sanitizeOneLine(options.right) : '';
-  const rightMetaMax = inner.columns >= 72 ? Math.max(0, Math.floor(inner.columns * 0.45) - envWidth - sepW) : 0;
-  const rightMeta = cleanRight && rightMetaMax >= 6 ? truncate(cleanRight, rightMetaMax) : '';
-  const rightTotalW = rightMeta ? widthOf(rightMeta) + sepW + envWidth : envWidth;
-
-  const leftMax = Math.max(0, inner.columns - rightTotalW - 2);
-  if (options.left && leftMax > 0) {
-    text(frame, inner.x, inner.y, truncate(sanitizeOneLine(options.left), leftMax), styles.panel, inner);
-  }
-
-  const envX = inner.x + Math.max(0, inner.columns - envWidth);
-  if (rightMeta) {
-    const metaX = envX - sepW - widthOf(rightMeta);
-    if (metaX >= inner.x) {
-      text(frame, metaX, inner.y, `${rightMeta}${sep}`, styles.panelMuted, inner);
-    }
-  }
+  const right = inner.columns >= 72 ? fitParts(options.right ?? '', envX - inner.x - widthOf(left) - widthOf(sep) - 2) : '';
+  if (right) text(frame, envX - widthOf(right + sep), inner.y, right + sep, styles.panelMuted, inner);
   text(frame, envX, inner.y, truncate(envText, inner.columns), cue.style, inner);
+}
+
+// ---------- Footer ----------
+
+export const hint = (key: string, description: string): KeyHelpEntry => ({ action: description, keys: [key], description });
+
+function hintKey(key = ''): string {
+  if (key === 'enter') return 'Enter';
+  return /^(?:.|f\d+)$/u.test(key) ? key.toUpperCase() : key;
+}
+
+// Shortens the last hints to their keys, then drops them, so the hints that show are never cut off.
+function fitHints(entries: readonly KeyHelpEntry[], room: number): readonly (readonly [key: string, description: string])[] {
+  const hints = entries.map(({ keys, description }): [string, string] => [sanitizeOneLine(hintKey(keys[0])), sanitizeOneLine(description)]);
+  const width = () => hints.reduce((sum, [key, description]) => sum + widthOf(key) + (description ? widthOf(description) + 1 : 0) + 3, -3);
+  for (let i = hints.length - 1; i > 0 && width() > room; i--) hints[i]![1] = '';
+  while (hints.length > 1 && width() > room) hints.pop();
+  return hints;
 }
 
 export function drawShellFooter(
@@ -339,26 +397,52 @@ export function drawShellFooter(
     return;
   }
 
-  const rawEntries = options.entries ?? (options.keymap ? options.keymap.help(options.scope) : []);
-  const entries: KeyHelpEntry[] = rawEntries.map(entry => ({
-    ...entry,
-    keys: entry.keys.map(k => sanitizeOneLine(k)),
-    description: sanitizeOneLine(entry.description),
-  }));
-  const first = entries[0];
-  let offset = 0;
-  if (first && leftBudget > 0) {
-    const keyLabel = first.keys[0] === 'enter' ? 'Enter' : (first.keys[0] ?? '').toUpperCase();
-    const lead = truncate(`${keyLabel} ${first.description}`, leftBudget);
-    text(frame, inner.x, inner.y, lead, styles.chromeMuted, inner);
-    offset = widthOf(lead) + 3;
+  const room = { ...inner, columns: leftBudget };
+  let x = inner.x;
+  for (const [key, description] of fitHints(options.entries ?? options.keymap?.help(options.scope) ?? [], leftBudget)) {
+    x = text(frame, x, inner.y, key, styles.chrome, room) + 1;
+    if (description) x = text(frame, x, inner.y, truncate(description, room.x + room.columns - x), styles.chromeMuted, room) + 1;
+    x += 2;
   }
+}
 
-  const helpCols = Math.max(0, leftBudget - offset);
-  if (helpCols > 6 && entries.length > 1) {
-    const helpRect: Rect = { x: inner.x + offset, y: inner.y, columns: helpCols, rows: 1 };
-    drawHelp(frame, helpRect, entries.slice(1), { separator: '   ', style: styles.chromeMuted });
+function drawTooSmall(frame: Frame, rt: ShellRuntime | undefined, styles: StraddleStyles) {
+  if (rt && !rt.tooSmall) {
+    rt.tooSmall = true;
+    rt.savedFocusBeforeTiny = frame.focused || undefined;
   }
+  const box = align(frame.rect, { width: 22, height: 2, horizontal: 'center', vertical: 'center' });
+  text(frame, box.x, box.y, 'Resize to 40×12+', styles.heading, frame.rect);
+  text(frame, box.x, box.y + 1, 'Esc / Ctrl+C exit', styles.muted, frame.rect);
+}
+
+// Keeps the top bar and the Sandbox or Production cue visible above the narrow Inspector.
+function drawInspectorDialog(frame: Frame, main: Rect, { title = 'Inspector', render, onClose }: ShellInspectorOptions, mono: boolean) {
+  const bounds = main.rows >= 6 ? main : frame.rect;
+  paint(frame, bounds, createStraddleStyles(mono).base);
+  StraddleDialog(frame, bounds, {
+    id: 'shell-inspector-dialog', title, open: true, width: 72, height: 18, mono,
+    keys(key) {
+      if (key.event !== 'press' || key.name !== 'f7') return false;
+      onClose();
+      return true;
+    },
+    onOpenChange: open => { if (!open) onClose(); },
+    renderContent: render,
+  });
+}
+
+// The body, with the inspector beside it when there is room. Returns whether the inspector still needs a dialog.
+function drawShellBody(frame: Frame, main: Rect, { inspector, dialogOpen, renderBody }: ShellLayoutOptions): boolean {
+  if (!inspector?.open || main.columns < INSPECTOR_INLINE_MIN_COLUMNS) {
+    renderBody(main);
+    // Never mounted under an open dialog, whose focus it would take on a resize.
+    return Boolean(inspector?.open && !dialogOpen);
+  }
+  const { main: body, inner } = splitInspector(frame, main, inspector.title ?? 'Inspector');
+  renderBody(body);
+  drawOnCard(frame, () => inspector.render(inner));
+  return false;
 }
 
 export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): void {
@@ -369,13 +453,7 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
   if (!mono) paint(frame, frame.rect, styles.base);
 
   if (frame.rect.columns < TUI_MIN_COLUMNS || frame.rect.rows < TUI_MIN_ROWS) {
-    if (rt && !rt.tooSmall) {
-      rt.tooSmall = true;
-      rt.savedFocusBeforeTiny = frame.focused || undefined;
-    }
-    const box = align(frame.rect, { width: 22, height: 2, horizontal: 'center', vertical: 'center' });
-    text(frame, box.x, box.y, 'Resize to 40×12+', styles.heading, frame.rect);
-    text(frame, box.x, box.y + 1, 'Esc / Ctrl+C exit', styles.muted, frame.rect);
+    drawTooSmall(frame, rt, styles);
     return;
   }
 
@@ -392,70 +470,32 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     { cells: 1 },
   ]);
 
-  const inspector = options.inspector;
-  const inlineInspector = Boolean(inspector?.open && mainRect!.columns >= INSPECTOR_INLINE_MIN_COLUMNS);
-  // Never mount narrow Inspector modal underneath an active app Dialog (prevents focus theft on resize).
-  const narrowInspectorModal = Boolean(
-    inspector?.open &&
-    !options.dialogOpen &&
-    mainRect!.columns < INSPECTOR_INLINE_MIN_COLUMNS,
-  );
-
-  let bodyRect = mainRect!;
-  let inspectorInner: Rect | undefined;
-
-  if (inlineInspector && inspector) {
-    const inspectorWidth = Math.max(30, Math.min(48, Math.floor(mainRect!.columns * 0.34)));
-    const [left, divider, right] = split(mainRect!, 'columns', [
-      { grow: 1 },
-      { cells: 1 },
-      { cells: inspectorWidth },
-    ]);
-    bodyRect = left!;
-    if (!mono) paint(frame, right!, styles.panel);
-    for (let y = divider!.y; y < divider!.y + divider!.rows; y++) {
-      text(frame, divider!.x, y, '│', mono ? {} : { fg: PALETTE.hairline, bg: PALETTE.canvas }, divider!);
-    }
-    const headerTitle = sanitizeOneLine(inspector.title ?? 'Inspector');
-    if (right!.rows >= 2) {
-      text(frame, right!.x + 1, right!.y, truncate(headerTitle, Math.max(0, right!.columns - 2)), mono ? { bold: true } : { fg: PALETTE.paper, bg: PALETTE.card, bold: true }, right!);
-      inspectorInner = { x: right!.x + 1, y: right!.y + 1, columns: Math.max(0, right!.columns - 2), rows: Math.max(0, right!.rows - 1) };
-    } else {
-      inspectorInner = right!;
-    }
-  }
-
   // Rule 1: Render screen body BEFORE top Tabs so primary body controls own initial focus.
-  options.renderBody(bodyRect);
-  if (inlineInspector && inspectorInner && inspector) {
-    inspector.render(inspectorInner);
-  }
+  const inspectorInDialog = drawShellBody(frame, mainRect!, options);
+  const dialogOpen = Boolean(options.dialogOpen || inspectorInDialog);
 
   drawShellTopBar(frame, topRect!, {
     activeTab: options.activeTab,
     tabs: options.tabs,
     onTabChange: options.onTabChange,
     brand: options.brand,
-    rightHint: options.topRightHint,
+    rightHint: dialogOpen ? '' : options.topRightHint,
     mono,
   });
 
   drawShellContextStrip(frame, ctxRect!, {
-    left: options.contextLeft,
+    left: !dialogOpen && options.contextHint ? `${options.contextLeft} · ${options.contextHint}` : options.contextLeft,
     right: options.contextRight,
+    dialogOpen,
     environment: options.environment,
     mono,
   });
 
-  drawShellFooter(frame, footRect!, {
-    keymap: options.keymap,
-    scope: options.scope,
-    entries: options.footerEntries,
-    rightHint: options.rightHint,
-    rightHintTone: options.rightHintTone,
-    toast: options.toast,
-    mono,
-  });
+  // An open dialog takes every key, so the footer offers only the one that closes it.
+  const hints = dialogOpen ? { entries: [], rightHint: 'Esc Close' } : {
+    keymap: options.keymap, scope: options.scope, entries: options.footerEntries, rightHint: options.rightHint, rightHintTone: options.rightHintTone,
+  };
+  drawShellFooter(frame, footRect!, { ...hints, toast: options.toast, mono });
 
   if (options.globalKeysFirst) {
     // Non-modal base layer lets Ctrl+P / global F-keys fire ahead of Listbox/Table Emacs Ctrl+P while still yielding to open Dialogs.
@@ -467,34 +507,8 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     });
   }
 
-  const anyDialogOpen = Boolean(options.dialogOpen || narrowInspectorModal);
-  options.focus?.syncDialog(frame, anyDialogOpen);
-
-  if (narrowInspectorModal && inspector) {
-    // Keep the top bar and Sandbox/Production context strip visible above the narrow Inspector modal.
-    const modalBounds = mainRect!.rows >= 6 ? mainRect! : frame.rect;
-    paint(frame, modalBounds, styles.base);
-    StraddleDialog(frame, modalBounds, {
-      id: 'shell-inspector-dialog',
-      title: inspector.title ?? 'Inspector',
-      open: true,
-      width: modalBounds.columns <= 48 ? modalBounds.columns : Math.min(72, modalBounds.columns - 2),
-      height: Math.min(18, modalBounds.rows),
-      mono,
-      keys: key => {
-        if (key.event === 'press' && key.name === 'f7') {
-          inspector.onClose();
-          return true;
-        }
-        return false;
-      },
-      onOpenChange: open => {
-        if (!open) inspector.onClose();
-      },
-      renderContent: inner => inspector.render(inner),
-    });
-  }
-
+  options.focus?.syncDialog(frame, dialogOpen);
+  if (inspectorInDialog) drawInspectorDialog(frame, mainRect!, options.inspector!, mono);
   options.renderDialog?.(frame.rect);
 
   if (rt?.restoreAfterTiny) {
@@ -626,11 +640,11 @@ export function StraddleDialog(frame: Frame, bounds: Rect, options: StraddleDial
   const mono = options.mono ?? isMonoFrame(frame);
   const styles = createStraddleStyles(mono);
   const rt = shellRuntimes.get(frame);
-  const maxWidth = bounds.columns <= 48 ? Math.max(16, bounds.columns) : Math.max(16, bounds.columns - 2);
-  const maxHeight = Math.max(5, bounds.rows);
-  const width = Math.max(16, Math.min(options.width ?? 60, maxWidth));
-  const height = Math.max(5, Math.min(options.height ?? 14, maxHeight));
+  const width = Math.max(16, dialogColumns(bounds.columns, options.width ?? 60));
+  const height = Math.max(5, Math.min(options.height ?? 14, bounds.rows));
   const rect = center(bounds, width, height);
+  // Clears the rows it covers from edge to edge, so nothing behind it shows as half a word.
+  paint(frame, { ...bounds, y: rect.y, rows: rect.rows }, styles.base);
 
   Dialog.Root(frame, {
     id: options.id,
@@ -654,7 +668,7 @@ export function StraddleDialog(frame: Frame, bounds: Rect, options: StraddleDial
     Dialog.Content(root, rect, content => {
       const inner = content.rect;
       if (!mono) paint(frame, inner, styles.panel);
-      options.renderContent(inset(inner, [0, inner.columns >= 24 ? 1 : 0]));
+      drawOnCard(frame, () => options.renderContent(inset(inner, [0, inner.columns >= 24 ? 1 : 0])));
     });
   });
 }
@@ -667,6 +681,7 @@ export function StraddleTable(
 ): void {
   const safeProps: TableProps = {
     typeahead: false,
+    style: surfaceOf(frame),
     ...props,
     columns: props.columns?.map(c => ({ ...c, label: sanitizeOneLine(c.label) })),
     rows: sanitizeTableRows(props.rows),
@@ -685,6 +700,7 @@ export function StraddleTable(
       });
     }
     Table.Content(root, rect, body);
+    if (!body) drawRowBar(frame, { ...rect, y: rect.y + 1, rows: rect.rows - 1 }, rect.x - 1, rect.y + 1 + Math.max(0, root.api.index()) - root.state.offset, root.core.id);
   });
 }
 
@@ -707,6 +723,7 @@ export function StraddleTree(
 ): void {
   const safeProps: TreeProps = {
     typeahead: false,
+    style: surfaceOf(frame),
     ...props,
     items: sanitizeTreeItems(props.items),
     onValueChange: props.onValueChange
@@ -718,6 +735,7 @@ export function StraddleTree(
   };
   Tree.Root(frame, safeProps, root => {
     Tree.Content(root, rect, body);
+    if (!body) drawRowBar(frame, rect, rect.x - 1, rect.y + root.api.values().indexOf(root.api.current()) - root.state.offset, root.core.id);
   });
 }
 
@@ -729,6 +747,7 @@ export function StraddleListbox(
 ): void {
   const safeProps: ListboxProps = {
     typeahead: false,
+    style: surfaceOf(frame),
     ...props,
     items: sanitizeItems(props.items),
     onValueChange: props.onValueChange
@@ -746,12 +765,43 @@ export function StraddleListbox(
       });
     }
     Listbox.Content(root, rect, body);
+    if (body) return;
+    const current = root.api.current();
+    drawRowBar(frame, rect, rect.x, rect.y + root.api.items().findIndex(item => item.value === current) - root.state.offset, root.core.id);
   });
 }
 
 export interface StraddleInputOptions extends InputProps {
   readonly secret?: boolean;
   readonly mono?: boolean;
+}
+
+const sanitizeSecretValue = (raw: string) => raw.replace(/[\r\n\t\s]+/g, '');
+const fieldColors = (focused: boolean) => ({ fg: PALETTE.paper, bg: focused ? PALETTE.chosen : PALETTE.elevated });
+
+// A fill marks where to type. An empty field leaves the text color out, so the placeholder keeps its quiet one.
+function plainFieldLook(frame: Frame, rect: Rect, { id, value }: InputProps): Pick<InputProps, 'style' | 'theme'> {
+  const { fg, bg } = fieldColors(frame.focused === `${id}/field`);
+  paint(frame, rect, { fg, bg });
+  return { style: value === '' ? { bg } : { fg, bg }, theme: { muted: { fg: PALETTE.label, bg }, destructive: { fg: PALETTE.danger, bg, bold: true } } };
+}
+
+type FieldPart = Parameters<NonNullable<Parameters<typeof Input.Field>[2]>>[0];
+
+function drawSecretField(frame: Frame, rect: Rect, field: FieldPart, placeholder: string, mono: boolean) {
+  const raw = field.state.value.get();
+  const cleaned = sanitizeSecretValue(raw);
+  if (cleaned !== raw) field.state.value.set(cleaned, 'imperative', null);
+  // Pin internal caret at the end every frame so clicks, Home, or prefilled controlled values never insert mid-key.
+  field.state.cursor = cleaned.length;
+
+  const { focused } = field;
+  const colors = fieldColors(focused);
+  const style: StyleInput = mono ? { inverse: focused } : colors;
+  paint(frame, rect, style);
+  if (cleaned) text(frame, rect.x, rect.y, truncate(SECRET_MASK, rect.columns), style, rect);
+  else text(frame, rect.x, rect.y, placeholder, mono ? { dim: true } : { fg: PALETTE.label, bg: colors.bg }, rect);
+  if (focused) frame.cursor = { x: rect.x + (cleaned ? Math.min(SECRET_MASK.length, Math.max(0, rect.columns - 1)) : 0), y: rect.y };
 }
 
 // Secret inputs stay out of agent metadata ('hidden'), pin the internal caret at the end so hidden edits never
@@ -761,16 +811,15 @@ export function StraddleInput(frame: Frame, rect: Rect, options: StraddleInputOp
   const mono = monoOpt ?? isMonoFrame(frame);
   const fieldRect: Rect = { x: rect.x, y: rect.y, columns: rect.columns, rows: Math.min(1, Math.max(0, rect.rows)) };
 
-  const safePlaceholder = inputProps.placeholder !== undefined ? sanitizeOneLine(inputProps.placeholder) : undefined;
+  const placeholder = truncate(sanitizeOneLine(inputProps.placeholder ?? ''), fieldRect.columns);
   const safeError = inputProps.error !== undefined ? sanitizeOneLine(inputProps.error) : undefined;
   const safeDescription = inputProps.description !== undefined ? sanitizeOneLine(inputProps.description) : undefined;
 
-  const sanitizeSecretValue = (raw: string) => raw.replace(/[\r\n\t\s]+/g, '');
-
   let liveValue = inputProps.value ?? '';
   Input.Root(frame, {
+    ...(secret || mono ? {} : plainFieldLook(frame, fieldRect, inputProps)),
     ...inputProps,
-    placeholder: safePlaceholder,
+    placeholder,
     error: safeError,
     description: safeDescription,
     agent: secret ? 'hidden' : inputProps.agent,
@@ -797,33 +846,7 @@ export function StraddleInput(frame: Frame, rect: Rect, options: StraddleInputOp
       return false;
     },
   }, root => {
-    if (secret) {
-      Input.Field(root, fieldRect, field => {
-        const raw = field.state.value.get();
-        const cleaned = sanitizeSecretValue(raw);
-        if (cleaned !== raw) field.state.value.set(cleaned, 'imperative', null);
-        // Pin internal caret at the end every frame so clicks, Home, or prefilled controlled values never insert mid-key.
-        field.state.cursor = cleaned.length;
-
-        const focused = field.focused;
-        const bgStyle = mono
-          ? (focused ? { inverse: true } : {})
-          : { fg: PALETTE.paper, bg: focused ? PALETTE.chosen : PALETTE.card };
-        if (!mono) paint(frame, fieldRect, bgStyle);
-        const shown = cleaned.length > 0 ? SECRET_MASK : (safePlaceholder ?? '');
-        const style = cleaned.length > 0
-          ? bgStyle
-          : (mono ? { dim: true } : { fg: PALETTE.label, bg: focused ? PALETTE.chosen : PALETTE.card });
-        text(frame, fieldRect.x, fieldRect.y, truncate(shown, fieldRect.columns), style, fieldRect);
-        if (focused) {
-          const cursorOffset = cleaned.length > 0 ? Math.min(SECRET_MASK.length, Math.max(0, fieldRect.columns - 1)) : 0;
-          frame.cursor = { x: fieldRect.x + cursorOffset, y: fieldRect.y };
-        }
-      });
-    } else {
-      Input.Field(root, fieldRect);
-    }
-
+    Input.Field(root, fieldRect, secret ? field => drawSecretField(frame, fieldRect, field, placeholder, mono) : undefined);
     if ((safeError || safeDescription) && rect.rows >= 2) {
       Input.Message(root, { x: rect.x, y: rect.y + 1, columns: rect.columns, rows: 1 });
     }
@@ -881,7 +904,7 @@ export interface StraddleScrollAreaOptions extends ScrollAreaProps {
 export function StraddleScrollArea(frame: Frame, rect: Rect, options: StraddleScrollAreaOptions): void {
   const { renderViewport, lines, ...scrollProps } = options;
   const safeLines = lines?.map(line => sanitizeOneLine(line));
-  ScrollArea.Root(frame, { ...scrollProps, lines: safeLines }, root => {
+  ScrollArea.Root(frame, { style: surfaceOf(frame), ...scrollProps, lines: safeLines }, root => {
     if (renderViewport) {
       ScrollArea.Viewport(root, rect, viewport => {
         renderViewport(viewport.rect, root.api.offset(), root.api);
@@ -922,7 +945,7 @@ export function StraddleSelect(frame: Frame, rect: Rect, props: SelectProps, bod
 
 export function StraddleRadioGroup(frame: Frame, rect: Rect, props: RadioGroupProps, body?: Parameters<typeof RadioGroup.Content>[2]): void {
   RadioGroup.Root(frame, {
-    typeahead: false, ...props, items: sanitizeItems(props.items),
+    typeahead: false, style: surfaceOf(frame), ...props, items: sanitizeItems(props.items),
     onValueChange: props.onValueChange ? (value, details) => { if (!consumeHeldEnter(frame, details.key)) props.onValueChange?.(value, details); } : undefined,
   }, root => {
     registerEnterAction(frame, root.core.id, key => { root.api.select(root.api.current(), key); });
@@ -932,7 +955,7 @@ export function StraddleRadioGroup(frame: Frame, rect: Rect, props: RadioGroupPr
 
 export function StraddleCheckboxGroup(frame: Frame, rect: Rect, props: CheckboxGroupProps, body?: Parameters<typeof CheckboxGroup.Content>[2]): void {
   CheckboxGroup.Root(frame, {
-    typeahead: false, ...props, items: sanitizeItems(props.items),
+    typeahead: false, style: surfaceOf(frame), ...props, items: sanitizeItems(props.items),
     onSubmit: props.onSubmit ? (values, key) => { if (!consumeHeldEnter(frame, key)) props.onSubmit?.(values, key); } : undefined,
   }, root => {
     registerEnterAction(frame, root.core.id, key => {
@@ -1014,7 +1037,7 @@ export function drawStraddleMeter(frame: Frame, rect: Rect, value: number, optio
   const mono = options?.mono ?? isMonoFrame(frame);
   const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
   drawMeter(frame, rect, clamped, {
-    style: options?.style ?? (mono ? { bold: true } : { fg: PALETTE.wizard, bg: PALETTE.canvas }),
+    style: options?.style ?? (mono ? { bold: true } : { fg: clamped === 1 ? PALETTE.success : PALETTE.wizard, bg: PALETTE.canvas }),
     track: options?.track ?? (mono ? { dim: true } : { fg: PALETTE.hairline, bg: PALETTE.canvas }),
   });
 }

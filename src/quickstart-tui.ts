@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { text, widthOf, wrap, type Frame, type Rect } from 'tui';
 import {
-  createApproval, createViewScreen, drawButtons, drawFields, drawWrapped, focusIn, keepEnd, lengthOfMax, problemField, productionField, valueColumns,
+  createApproval, createViewScreen, drawButtons, drawFields, drawInspectorNotes, drawWrapped, focusIn, keepEnd, lengthOfMax, problemField, productionField,
+  valueColumns,
   type Field, type InteractiveView, type TuiStreamOptions,
 } from './interactive-host.ts';
 import {
@@ -172,10 +173,10 @@ const recipientField = (frame: Frame, styles: StraddleStyles, form: QuickstartFo
   },
 });
 
-const targetField = (frame: Frame, styles: StraddleStyles, form: QuickstartForm, targets: readonly QuickstartTarget[], shown: QuickstartTargetId): Field => ({
+const targetField = (frame: Frame, form: QuickstartForm, targets: readonly QuickstartTarget[], shown: QuickstartTargetId): Field => ({
   label: 'Target', rows: targets.length, min: 1, yields: 3,
   draw: area => StraddleRadioGroup(frame, area, {
-    id: TARGET, label: 'Target', value: shown, highlighted: shown, style: styles.base,
+    id: TARGET, label: 'Target', value: shown, highlighted: shown,
     items: targets.map(({ id, label }) => ({ value: id, label })),
     onValueChange: (value, { key }) => {
       form.targetId = value as QuickstartTargetId;
@@ -239,7 +240,7 @@ function destinationFields(
   const typed = !target.destination;
   const badFolder = folderProblem(form, check);
   const problem = badFolder ?? (form.moved ? 'The target changed while this form was open. Check it, then start again.' : undefined);
-  const fields = [targetField(frame, styles, form, places.targets, target.id)];
+  const fields = [targetField(frame, form, places.targets, target.id)];
   if (typed) fields.push(folderField(frame, styles, form, ctx, badFolder));
   if (problem) return [...fields, ...problemField(frame, columns, problem, styles)];
   return [...fields, detailField(frame, columns, styles, {
@@ -295,10 +296,7 @@ export function createQuickstartView(): InteractiveView<QuickstartViewContext> {
       ], styles);
     },
 
-    renderInspector(frame, rect, ctx) {
-      const lines = layoutNotes(inspectorNotes(form, ctx), rect.columns);
-      drawNotes(frame, rect, { id: 'quickstart-inspector', lines, styles: createStraddleStyles(ctx.mono), bg: PALETTE.card });
-    },
+    renderInspector: (frame, rect, ctx) => drawInspectorNotes(frame, rect, 'quickstart', inspectorNotes(form, ctx), createStraddleStyles(ctx.mono)),
   };
 }
 

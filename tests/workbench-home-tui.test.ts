@@ -807,6 +807,11 @@ test('Day-0 uninspected Home runs zero repo/key checks, hides Resume, keeps 58/4
   }, { columns: 80, rows: 24 });
   t.after(() => monoRig.ctrl.dispose());
   monoRig.harness.assertMonoClean();
+  for (const description of [
+    'Add beside a provider, or adopt existing code', 'Charges, payouts, Bridge, Embed, webhooks and more',
+    'Audit, payment review, SDK upgrade, or Go Live', '7 offline playbooks and guided live payment lookup',
+    'Verify the approved plan, or try a Sandbox outcome', '9 clients, MCP, plugins and the Sandbox key',
+  ]) monoRig.harness.assertContains(description);
   monoRig.harness.press(']');
   monoRig.harness.assertMonoClean();
   monoRig.harness.press(']');
@@ -927,6 +932,26 @@ test('Day-0 project-scoped launch validates directory input, requires re-consent
 });
 
 // ---------- 5. Keys (? and F1), Ask (F4) private blocking + wipe on Esc + streaming abort preserving safe draft ----------
+
+test('Ask shows the handoff to paste without sending the question to either agent', rich, async t => {
+  const agents = Promise.withResolvers<readonly AgentReadiness[]>();
+  const { harness, ctrl } = await mountWorkbench({
+    cwd: makeTempDir(t), detectAgents: () => agents.promise, ask: async () => assert.fail('a handoff must not start an agent'),
+  });
+  t.after(() => ctrl.dispose());
+  harness.press('f4');
+  harness.type('What is a paykey?');
+  harness.press('enter');
+  agents.resolve(READY_AGENTS);
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.press('down');
+  harness.press('down');
+  harness.assertContains('Shows text to paste. Nothing is sent for you.');
+  harness.press('enter');
+  harness.assertContains('Use the straddle-ask skill.');
+  harness.assertContains('What is a paykey?');
+});
 
 test('both ? and F1 open Keys, F4 blocks private input and wipes it on Esc while preserving safe interrupted drafts', rich, async t => {
   const cwd = makeTempDir(t);
@@ -1199,7 +1224,10 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('f7');
   harness.assertContains('Overview');
   harness.assertContains('No project inspected yet');
+  assert.doesNotMatch(harness.line(0), /Ctrl\+P/);
+  assert.doesNotMatch(harness.line(2), /F2 Inspect/);
   harness.resize(120, 34);
+  harness.assertContains('Ctrl+P Palette');
   harness.assertContains('1 BUILD INTEGRATION');
   harness.assertContains('No project inspected yet');
   harness.press('f7'); // Close inline inspector
@@ -1260,7 +1288,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press(']'); // Investigate
   assert.equal(ctrl.getActiveTab(), 'Investigate');
   harness.press('s'); // Live Lookup
-  harness.assertContains('Guided live payment lookup');
+  harness.assertContains('L Preview read');
   harness.assertAbsent('****4821');
   assert.equal(runs.length, 0);
 
@@ -1270,4 +1298,124 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press('enter'); // Tries to write under file readOnlyConfig -> saveAgentPreference throws
   harness.assertAbsent('Using Claude Code');
   harness.assertAbsent('Choose your coding agent');
+});
+
+// ---------- 9. One surface, whole hints, and the next step in Setup ----------
+
+test('every tab and dialog covers the terminal background, and the footer never cuts a hint', rich, async t => {
+  const { harness } = await mountWorkbench({ cwd: makeTempDir(t), inspectRepo: dir => makeSnapshot(dir) }, VIEWPORTS.standard);
+  const check = (place: string) => harness.resizeSweep(
+    [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium],
+    ({ columns, rows }) => {
+      const at = `${place} at ${columns}×${rows}\n${harness.text()}`;
+      for (let y = 0; y < rows; y++) assert.ok(harness.rowCells(y).every(({ bg }) => bg !== 'default'), `row ${y}, ${at}`);
+      assert.doesNotMatch(harness.line(rows - 1), /…/, at);
+    },
+  );
+  for (const tab of ['Home', 'Workspace', 'Investigate', 'Setup']) {
+    check(tab);
+    harness.press(']');
+  }
+  for (const key of ['ctrl+p', 'f1', 'f2', 'f4', 'f5', 'f10']) {
+    harness.press(key);
+    check(key);
+    harness.resize(120, 34);
+    assert.equal(harness.line(33).trim(), 'Esc Close', `${key} is the only thing the keys reach`);
+    assert.doesNotMatch(harness.line(0), /Ctrl\+P/);
+    assert.doesNotMatch(harness.line(2), /F2 Inspect|F10/);
+    harness.press('escape');
+    assert.notEqual(harness.line(33).trim(), 'Esc Close');
+    assert.match(harness.line(0), /Ctrl\+P Palette/);
+    assert.match(harness.line(2), /F2 Inspect.*F10/);
+  }
+});
+
+test('Setup names the one key that readies the next thing, until there is nothing left', rich, async t => {
+  let key: 'not-set' | 'connected' = 'not-set';
+  const mount = async (environment: WorkbenchHostOptions['environment'] = 'sandbox') => {
+    const cwd = makeTempDir(t);
+    const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+    saveAgentPreference(env, 'claude');
+    const agents = Promise.withResolvers<readonly AgentReadiness[]>();
+    const { harness, ctrl } = await mountWorkbench({
+      cwd, env, environment, detectAgents: () => agents.promise, inspectRepo: dir => makeSnapshot(dir), checkSandboxKeyStatus: async () => key,
+    }, VIEWPORTS.standard);
+    t.after(() => ctrl.dispose());
+    ctrl.setActiveTab('Setup');
+    harness.redraw();
+    harness.assertContains('Agent: Checking…');
+    harness.assertAbsent('Next:');
+    agents.resolve(READY_AGENTS);
+    await new Promise(resolve => setImmediate(resolve));
+    harness.redraw();
+    return harness;
+  };
+  const harness = await mount();
+  harness.assertContains('✓ Agent: Ready');
+  harness.assertContains('Next: F2 inspects a project');
+  harness.press('f2');
+  harness.press('enter');
+  harness.assertContains('✓ Project: Inspected');
+  harness.assertContains('Next: K connects a Sandbox key');
+
+  key = 'connected';
+  const ready = await mount();
+  ready.press('f2');
+  ready.press('enter');
+  ready.assertAbsent('Next:');
+  ready.assertContains('Ready to build. Press Esc, then 1.');
+  ready.press('escape');
+  ready.press('1');
+  ready.assertContains('straddle-wizard integration');
+  ready.assertContains('Launch');
+
+  const production = await mount('production');
+  production.press('f2');
+  production.press('enter');
+  production.assertContains('Build: Esc, 1, then confirm Sandbox.');
+  production.press('escape');
+  production.press('1');
+  production.assertContains('requires Sandbox');
+  production.assertContains('Cancel (stay in Production)');
+});
+
+test('Files names the pane that returns when Diff closes, including after a resize', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { 'src/payments.ts': 'export const payment = 1;' });
+  const { harness, ctrl } = await mountWorkbench({
+    cwd, detectAgents: async () => [READY_AGENTS[0]!], inspectRepo: dir => makeSnapshot(dir),
+  }, VIEWPORTS.compact);
+  t.after(() => ctrl.dispose());
+  for (const key of ['f2', 'enter', ']', 's', 'd']) harness.press(key);
+  assert.match(harness.line(17), /D Close diff.*Esc Files/);
+  harness.press('escape');
+  harness.assertContains('package.json');
+  harness.assertAbsent('export const payment');
+  harness.press('enter');
+  harness.press('d');
+  harness.assertContains('Esc Code');
+  harness.press('d');
+  harness.assertContains('export const payment');
+  harness.press('d');
+  harness.resize(120, 34);
+  harness.assertContains('Esc Code');
+  harness.resize(60, 18);
+  harness.assertContains('Esc Files');
+  harness.press('escape');
+  harness.assertContains('package.json');
+});
+
+test('arrow keys reach the file tree on arrival, and a bar marks the highlighted file without color', rich, async t => {
+  const cwd = makeTempDir(t);
+  const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+  saveAgentPreference(env, 'claude');
+  const { harness, ctrl } = await mountWorkbench({ cwd, env, inspectRepo: dir => makeSnapshot(dir) }, { ...VIEWPORTS.standard, mono: true });
+  for (const key of ['f2', 'enter']) harness.press(key);
+  ctrl.setActiveTab('Workspace');
+  harness.redraw();
+  harness.press('s');
+  assert.match(harness.text(), /▎ +payments\.ts/);
+  harness.press('down');
+  assert.match(harness.text(), /▎ +package\.json/);
+  assert.doesNotMatch(harness.text(), /▎ +payments\.ts/);
 });

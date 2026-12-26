@@ -201,8 +201,8 @@ test('correcting an earlier decision invalidates both Enter and a previously sen
   savePlan(draft);
   const id = open();
   const pane = terminal(t, repo, env, 'companion', '--run', id);
-  const initial = await pane.see('q Exit');
-  const rich = initial.includes('Enter Select');
+  const initial = await pane.see('Exit');
+  const rich = initial.includes('◆');
   if (!rich) await pane.see('> ');
   savePlan(draft.replace('TypeScript', 'Ruby'));
   await pane.see('Ruby');

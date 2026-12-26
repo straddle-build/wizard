@@ -6,7 +6,7 @@ import {
 import { canSplitDiff, parseUnifiedDiff, prepareDiffLayout, type DiffLayout, type DiffRow } from './tui-models.ts';
 import { drawDiffView } from './tui-renderers.ts';
 import type { ScrollbackDocument, ScrollbackSection, ScrollbackTarget } from './tui-scrollback.ts';
-import { createStraddleStyles, createStraddleTheme, PALETTE, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
+import { createStraddleStyles, createStraddleTheme, PALETTE, TONE_MARKS, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
 
 const MIN_COLUMNS = 40;
@@ -140,14 +140,10 @@ function literal(text: string, inTable = false): string {
 
 // ---------- Sections ----------
 
-const MARKS: Record<BadgeTone, string> = {
-  success: '✓', warning: '!', danger: '×', muted: '○', paper: '•', wizard: '•', violet: '•',
-};
-
 function markLine(page: Page, tone: BadgeTone): Line {
   const neutral = tone === 'paper' || tone === 'muted';
   const style = page.look.badge(tone, neutral ? PALETTE.canvas : 'default');
-  return [{ text: MARKS[tone], style: page.styles.style(style) }];
+  return [{ text: TONE_MARKS[tone], style: page.styles.style(style) }];
 }
 
 type KeyValueRows = Extract<ScrollbackSection, { kind: 'key-values' }>['rows'];
@@ -172,15 +168,24 @@ function stackedRows(page: Page, headers: readonly string[], rows: readonly (rea
   });
 }
 
+const longestWord = (cells: readonly string[]) => Math.max(...cells.flatMap(cell => sanitizeOneLine(cell).split(' ')).map(word => widthOf(word)));
+
+// Whether every column can hold its longest word, so no path, slug or word is cut in two.
+function holdsWords(headers: readonly string[], rows: readonly (readonly string[])[], columns: number): boolean {
+  const needed = headers.reduce((sum, header, i) => sum + longestWord([header, ...rows.map(row => row[i] ?? '')]) + 3, 0);
+  return needed <= columns && columns >= headers.length * MIN_TABLE_CELL_COLUMNS;
+}
+
 function tableLines(page: Page, headers: readonly string[], rows: readonly (readonly string[])[], columns: number): Line[] {
   if (!rows.length) return [];
-  if (columns < headers.length * MIN_TABLE_CELL_COLUMNS) return stackedRows(page, headers, rows, columns);
+  if (!holdsWords(headers, rows, columns)) return stackedRows(page, headers, rows, columns);
   const sourceRow = (cells: readonly string[]) => `| ${cells.map(cell => literal(cell, true)).join(' | ')} |`;
-  const source = [sourceRow(headers), `|${' --- |'.repeat(headers.length)}`, ...rows.map(sourceRow)].join('\n');
-  const open = page.openTable(source, columns);
-  // Once a cell wraps, only rules between the rows show where each one ends.
+  const table = (body: readonly (readonly string[])[]) =>
+    page.openTable([sourceRow(headers), `|${' --- |'.repeat(headers.length)}`, ...body.map(sourceRow)].join('\n'), columns);
+  const open = table(rows);
+  // Once a cell wraps, a blank row between the others shows where each one ends.
   const wrapped = open.length > rows.length + 2;
-  return wrapped ? page.markdown(source, columns) : open;
+  return wrapped ? table(rows.flatMap((row, i) => i ? [headers.map(() => ''), row] : [row])) : open;
 }
 
 function bulletLines(page: Page, items: readonly string[], tone: BadgeTone | undefined, columns: number): Line[] {
@@ -295,7 +300,8 @@ function sectionLines(page: Page, section: ScrollbackSection, columns: number): 
 
 function statusPill(page: Page, { tone, label }: NonNullable<ScrollbackDocument['status']>): Line {
   const style = page.mono ? page.look.focusPill : { fg: PALETTE.canvas, bg: page.look.badge(tone).fg };
-  return [{ text: ` ${sanitizeOneLine(label)} `, style: page.styles.style(style) }];
+  const words = sanitizeOneLine(label);
+  return [{ text: ` ${words.charAt(0).toUpperCase()}${words.slice(1)} `, style: page.styles.style(style) }];
 }
 
 function titleLines(page: Page, { title, subtitle = '', status }: ScrollbackDocument): Line[] {

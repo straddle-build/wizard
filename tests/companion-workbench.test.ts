@@ -541,7 +541,7 @@ test('approved view without a question uses the full panel in small terminals, s
   const { app, screen, resize } = await terminal(t, s);
   const small = resize(40, 12);
   assert.match(small, /Approved b301617d/);
-  assert.match(small, /PgUp\/PgDn Scroll  r Refresh +q Exit/);
+  assert.match(small, /PgDn Scroll   R Refresh +Q Exit/);
   assert.doesNotMatch(small, /Tab (?:Page|Decisions|Flow)/);
   assert.doesNotMatch(small, /Ready for Integrate or Test/);
   app.press('pagedown');

@@ -5,7 +5,7 @@ import {
   type AgentReadiness,
 } from '../agent-choice.ts';
 import { buildAgentContext } from '../agent-context.ts';
-import { CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
+import { CLIENT_LABEL, MCP_CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
 import { wizardCommandTokens } from '../command.ts';
 import { savedWorkSummary, skillsBootstrap, type SavedWorkSummary } from '../home.ts';
 import type {
@@ -20,7 +20,7 @@ import {
 } from '../tui-shell.ts';
 import { isMonoColor } from '../tui-theme.ts';
 import { clean } from '../workspace-screen.ts';
-import { agentBadgeFor, createActionRouter, footerEntriesFor } from './actions.ts';
+import { agentBadgeFor, createActionRouter, HOME_KEYS, SETUP_KEYS } from './actions.ts';
 import { createFilesViewController, inspectWorkbenchRepo } from './files-view.ts';
 import { createHomeViewController } from './home-view.ts';
 import { createInvestigateViewController } from './investigate-view.ts';
@@ -213,7 +213,7 @@ export function createWorkbenchController(
   });
 
   const openAskModal = () => {
-    openModal({ kind: 'ask', phase: 'input', draft: askDraft, statusText: '', answerText: '', selectedChoice: 0, lines: [] });
+    openModal({ kind: 'ask', phase: 'input', draft: askDraft, statusText: '', answerText: '', selectedIndex: 0, lines: [] });
   };
 
   const leaveFor = (start: () => void) => {
@@ -312,12 +312,21 @@ export function createWorkbenchController(
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       setupCtx: {
-        env: opts.env, snapshot, readiness, sandboxKeyStatus, mono,
+        env: opts.env, snapshot, readiness, sandboxKeyStatus, environment, mono,
         onClientAction: (action: SetupClientAction, client: McpClientName) => requestAction(action, { clientOverride: client }),
         onOpenSandboxKey: openSandboxKeyModal,
         onDoctor: () => requestAction('doctor'),
       },
     };
+  };
+
+  const tabChrome = () => {
+    switch (activeTab) {
+      case 'Home': return { footerEntries: HOME_KEYS, inspectorTitle: 'Inspector · Overview', rightHint: 'Esc Exit' };
+      case 'Setup': return { footerEntries: SETUP_KEYS, inspectorTitle: `Inspector · ${MCP_CLIENT_LABEL[setupView.selectedClient()]}`, rightHint: 'Esc Home' };
+      case 'Investigate': return { footerEntries: investigateView.footerEntries(), inspectorTitle: investigateView.inspectorTitle(), rightHint: 'Esc Home' };
+      case 'Workspace': return { inspectorTitle: workspaceView.inspectorTitle(snapshot) };
+    }
   };
 
   startDetection();
@@ -363,20 +372,17 @@ export function createWorkbenchController(
       const { badge, homeCtx, wsCtx, invCtx, setupCtx } = buildContexts(frame);
       const contextLeft = snapshot
         ? `${clean(basename(snapshot.root))} · ${snapshot.facts.language.value} · ${snapshot.facts.framework.value}`
-        : 'No project selected · F2 Inspect';
-      const dirtyDraft = activeTab === 'Workspace' && workspaceView.isDirtyDraft();
+        : 'No project selected';
       const diffActive = activeTab === 'Workspace' && workspaceView.isDiffMode();
-      const inspectorTitle = activeTab === 'Workspace' ? workspaceView.inspectorTitle(snapshot)
-        : activeTab === 'Investigate' ? 'Investigate'
-          : activeTab === 'Setup' ? 'Client Setup' : 'Overview';
+      const dirtyDraft = activeTab === 'Workspace' && workspaceView.isDirtyDraft();
+      const chrome = tabChrome();
 
       renderShellLayout(frame, {
-        activeTab, onTabChange: setActiveTab, contextLeft, contextRight: badge, environment, mono,
-        footerEntries: (activeTab === 'Investigate' ? investigateView.footerEntries()
-          : activeTab === 'Workspace' ? workspaceView.footerEntries() : undefined) ?? footerEntriesFor(activeTab),
-        rightHint: dirtyDraft ? 'Esc Revert' : activeTab === 'Home' ? 'Esc Exit' : 'Esc Home',
-        rightHintTone: dirtyDraft ? 'warning' : undefined,
-        toast, dialogOpen: dialogOpen(), focus,
+        activeTab, onTabChange: setActiveTab, contextLeft, contextHint: snapshot ? undefined : 'F2 Inspect', contextRight: badge, environment, mono,
+        // Files knows which pane fits only after the shell has laid out the body.
+        get footerEntries() { return chrome.footerEntries ?? workspaceView.footerEntries(); },
+        get rightHint() { return chrome.rightHint ?? `Esc ${dirtyDraft ? 'Revert' : workspaceView.escapeLabel() ?? 'Home'}`; },
+        rightHintTone: dirtyDraft ? 'warning' : undefined, toast, dialogOpen: dialogOpen(), focus,
         globalKeysFirst: key => {
           if (dialogOpen() || key.event !== 'press') return false;
           if (key.ctrl && (key.base === 'p' || key.base === 'k')) {
@@ -388,7 +394,7 @@ export function createWorkbenchController(
           return false;
         },
         inspector: diffActive ? undefined : {
-          open: inspectorOpen, title: inspectorTitle,
+          open: inspectorOpen, title: chrome.inspectorTitle,
           onClose: () => { inspectorOpen = false; focus.restore(currentFocusTarget()); frame.redraw(); },
           render: rect => {
             if (activeTab === 'Home') homeView.renderInspector(frame, rect, homeCtx);
