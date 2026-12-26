@@ -730,6 +730,17 @@ test('parseAuditReport normalizes Severity values and never misclassifies Confid
   assert.deepEqual(actionableAuditFindings(parsedLegacy.findings), []);
 });
 
+test('a blocked audit keeps its danger badge and the count of open findings', () => {
+  const parsed = parseAuditReport([
+    'Status: blocked', '', '## Findings',
+    '| # | Severity | Finding | Status |',
+    '| --- | --- | --- | --- |',
+    '| 1 | Medium | SDK drift | open |',
+    '| 2 | High | Missing key | resolved |',
+  ].join('\n'));
+  assert.deepEqual(auditFindingsScrollbackDocument(parsed).status, { tone: 'danger', label: 'blocked, 1 open' });
+});
+
 test('audit findings print as severity counts, then open and resolved tables', tuiTestOptions(5000), async () => {
   const draw = async (text: string, title?: string) => {
     const out = await renderScrollbackReport(auditFindingsScrollbackDocument(parseAuditReport(text), title), { output: { isTTY: true, columns: 120, rows: 40 }, env: {} });

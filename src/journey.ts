@@ -60,7 +60,8 @@ import { cliStore, environmentEnv, modelMatches, sandboxConflict, sandboxEnv, wo
 import { PR_SUMMARY_FILE, generatePrSummary } from './summary.ts';
 import { spawnInteractive } from './terminal.ts';
 import { resolveDisplayMode } from './tui-app.ts';
-import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
+import { createInlinePrompter, type InlinePrompter } from './tui-prompt.ts';
+import { renderScrollbackReport, shouldUseTuiScrollback, type ScrollbackDocument } from './tui-scrollback.ts';
 import { sanitize, sanitizeOneLine } from './tui.ts';
 import { Prompter, type InteractiveShortcut, type Option } from './ui.ts';
 import type { LaunchChoice, Workspace } from './preview.ts';
@@ -511,6 +512,13 @@ export function nativeStreams({ workspace, io, env, yes, noInput }: JourneyOptio
   if ((workspace ? resolveDisplayMode(streams) : io.display) !== 'tui') return null;
   workspace?.release();
   return streams;
+}
+
+// Named commands can write to scrollback between screens. The integration workspace keeps its report on a page.
+function commandReport(opts: JourneyOptions) {
+  const streams = nativeStreams(opts);
+  const io = streams && opts.workspace ? new Prompter(streams.input, streams.output) : opts.io;
+  return { io, streams };
 }
 
 async function journeyTui(opts: JourneyOptions) {
@@ -3695,7 +3703,8 @@ async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, 
       const recovered = await offerInteractiveStopRecovery(io, receipt, opts, { now: latest, bundle: ready.bundle });
       if (recovered !== null) return recovered;
     }
-    const code = await printReport(io, receipt, latest, ready.bundle, opts.env, {
+    const reportIo = steps.some(step => step.skill === 'straddle-audit') ? commandReport(opts).io : io;
+    const code = await printReport(reportIo, receipt, latest, ready.bundle, opts.env, {
       leadRecovery: !opts.workspace && !io.isInteractive,
       environment: journeyEnvironment(opts),
       sandbox: opts.sandbox,
@@ -3705,7 +3714,7 @@ async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, 
       if (opts.workspace && !opts.workspace.section) opts.workspace.logAvailable = true;
       else {
         opts.workspace?.release();
-        await offerLog(io, receipt.repo);
+        await offerLog(reportIo, receipt.repo);
       }
     }
     return code;
@@ -4449,67 +4458,52 @@ function recordedSandboxIds(receipt: Receipt): { ids: string[]; leftOut: number;
   };
 }
 
-async function printReport(
-  io: Prompter,
-  receipt: Receipt,
-  now: Progress,
-  bundle: Bundle | null,
-  env: NodeJS.ProcessEnv,
-  reportOpts: { readonly leadRecovery?: boolean; readonly environment?: 'sandbox' | 'production'; readonly sandbox?: SandboxSession } = {},
-): Promise<number> {
-  const prefix = wizardCommandPrefix({ env });
+function reportRows(receipt: Receipt, bundle: Bundle | null, env: NodeJS.ProcessEnv, prefix: string): [string, string][] {
   const prSummary = receipt.state === 'completed' ? generatePrSummary(receipt.repo, receipt.exclude, env) : null;
-  const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
-  const rows: [string, string][] = [
-    ['Reason', receipt.stateReason],
-    ...receipt.program === 'add' && receipt.context.addCapability ? [['Capability', `${ADD_CAPABILITY_SPECS[receipt.context.addCapability].label} (${receipt.context.addCapability})`] as [string, string]] : [],
-    ['Repository', sanitizeOneLine(receipt.repo)],
-    ...receipt.mode === 'manual' ? [['Agent', `${receipt.client ? CLIENT_LABEL[receipt.client] : 'Your coding agent'}, ${names.manual}`] as [string, string]]
-      : receipt.client ? [['Agent', `${CLIENT_LABEL[receipt.client]}, plugin ${receipt.pluginLoad === 'session' ? 'loaded for this session only' : receipt.pluginLoad ?? 'not ready'}`] as [string, string]] : [],
-    ...bundle ? [['Skill bundle', bundleLabel(bundle)] as [string, string]] : [],
-    ['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`],
-    ...readObservedEvents(eventsPath(receipt.repo)).events.length ? [['Session log', `${prefix} log`] as [string, string]] : [],
-    ...(prSummary?.ok
-      ? [[
-        'PR summary',
-        prSummary.write.ok
-          ? `${PR_SUMMARY_FILE} (run \`${prefix} summary\` to regenerate)`
-          : `not written (${prSummary.write.reason}); run \`${prefix} summary\` to print`,
-      ] as [string, string]]
-      : []),
-  ];
-  const reportLook = io.reportLook;
-  if ((reportOpts.leadRecovery ?? !io.isInteractive) && (receipt.state === 'blocked' || receipt.state === 'aborted')) {
-    const { recovery } = diagnoseSavedStop(receipt, {
-      items: now.items,
-      env,
-      sandbox: reportOpts.sandbox,
-      environment: reportOpts.environment,
-    });
-    const suppressGoLiveGapText = Boolean(
-      reportLook && recovery.step === 'straddle-go-live' && recovery.kind === 'step-blocked'
-      && receipt.sessions.some((s) => s.skills.includes('straddle-go-live'))
-      && readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude).kind === 'read',
-    );
-    const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
-    const effectiveRecovery: StopRecovery = {
-      ...recovery,
-      ...(suppressGoLiveGapText ? {
-        summary: 'Go Live reported blocking gaps in straddle-go-live-report.md.',
-        action: 'Resolve the blocking items in straddle-go-live-report.md below, then re-run Go Live.',
-        recheckItems: ['Go Live readiness review (straddle-go-live-report.md)'],
-      } : {}),
-      ...(!asksWrites && recovery.kind !== 'complete' ? {
-        permissionNote: 'Retrying resumes from this step without repeating the interview. It does not approve a plan or grant permission to edit files.',
-      } : {}),
-    };
-    for (const line of formatStopRecoveryLines(effectiveRecovery, 'plain')) io.say(line);
-    io.say();
+  const rows: [string, string][] = [['Reason', receipt.stateReason]];
+  const capability = receipt.context.addCapability;
+  if (receipt.program === 'add' && capability) rows.push(['Capability', `${ADD_CAPABILITY_SPECS[capability].label} (${capability})`]);
+  rows.push(['Repository', sanitizeOneLine(receipt.repo)]);
+  if (receipt.mode === 'manual') {
+    rows.push(['Agent', `${receipt.client ? CLIENT_LABEL[receipt.client] : 'Your coding agent'}, ${names.manual}`]);
+  } else if (receipt.client) {
+    const plugin = receipt.pluginLoad === 'session' ? 'loaded for this session only' : receipt.pluginLoad ?? 'not ready';
+    rows.push(['Agent', `${CLIENT_LABEL[receipt.client]}, plugin ${plugin}`]);
   }
-  const observed = observedRun(receipt);
-  await printRun(io, { title, rows, now, observed, program: receipt.program, plainStepsHeading: true });
-  io.say(`  ${observed ? HANDOFF_LEGEND : FILE_LEGEND}`);
+  if (bundle) rows.push(['Skill bundle', bundleLabel(bundle)]);
+  rows.push(['Run record', `${WIZARD_DIR}/receipt.json and ${WIZARD_DIR}/events.jsonl`]);
+  if (readObservedEvents(eventsPath(receipt.repo)).events.length) rows.push(['Session log', `${prefix} log`]);
+  if (prSummary?.ok) {
+    rows.push(['PR summary', prSummary.write.ok
+      ? `${PR_SUMMARY_FILE} (run \`${prefix} summary\` to regenerate)`
+      : `not written (${prSummary.write.reason}); run \`${prefix} summary\` to print`]);
+  }
+  return rows;
+}
+
+function printReportRecovery(io: Prompter, receipt: Receipt, now: Progress, recovery: StopRecovery) {
+  const suppressGoLiveGapText = Boolean(
+    io.reportLook && recovery.step === 'straddle-go-live' && recovery.kind === 'step-blocked'
+    && receipt.sessions.some((s) => s.skills.includes('straddle-go-live'))
+    && readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude).kind === 'read',
+  );
+  const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
+  const effectiveRecovery: StopRecovery = {
+    ...recovery,
+    ...(suppressGoLiveGapText ? {
+      summary: 'Go Live reported blocking gaps in straddle-go-live-report.md.',
+      action: 'Resolve the blocking items in straddle-go-live-report.md below, then re-run Go Live.',
+      recheckItems: ['Go Live readiness review (straddle-go-live-report.md)'],
+    } : {}),
+    ...(!asksWrites && recovery.kind !== 'complete' ? {
+      permissionNote: 'Retrying resumes from this step without repeating the interview. It does not approve a plan or grant permission to edit files.',
+    } : {}),
+  };
+  for (const line of formatStopRecoveryLines(effectiveRecovery, 'plain')) io.say(line);
   io.say();
+}
+
+function printRunChanges(io: Prompter, receipt: Receipt) {
   const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
   io.say(io.bold('Changed files (I compared them before and after each session)'));
   for (const file of changed.length ? changed : ['none']) io.say(`  ${file}`);
@@ -4529,25 +4523,28 @@ async function printReport(
   io.say(io.bold('Checks'));
   io.say('  I ran no test and sent no Straddle request beyond any Sandbox access check you approved. The checks your agent reports running are its own.');
   io.say();
+}
+
+function printVerification(io: Prompter, receipt: Receipt, now: Progress, bundle: Bundle | null) {
   const printed = receipt.sessions.findLast((s) => s.checklist.length);
-  // Else the skill's own checklist, for the last step this run's sessions covered that the files say finished, or
-  // that has no file to say so (Audit, Get started): never a step that hasn't run.
-  const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && receipt.sessions.some((s) => s.skills.includes(p.skill)))?.skill;
-  if (printed) {
-    io.say(io.bold('Verify before merging (as your agent last printed it)'));
-    if (reportLook) io.sayMarkdown(printed.checklist.join('\n'));
-    else for (const item of printed.checklist) io.say(`  ${item}`);
-    io.say();
-  } else if (bundle && ran) {
-    const items = checklistFromBundle(bundle, ran);
-    if (items.length) {
-      io.say(io.bold(`Verify before merging (from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"})`));
-      if (reportLook) io.sayMarkdown(items.join('\n'));
-      else for (const item of items) io.say(`  ${item}`);
-      io.say();
-    }
+  let items = printed?.checklist;
+  let source = 'as your agent last printed it';
+  if (!items) {
+    if (!bundle) return;
+    // Use the last finished step this run covered, or one with no file to say so (Audit, Get started).
+    const ran = now.items.findLast((p) => (p.finished || p.record === null) && !p.skipped && receipt.sessions.some((s) => s.skills.includes(p.skill)))?.skill;
+    if (!ran) return;
+    items = checklistFromBundle(bundle, ran);
+    if (!items.length) return;
+    source = `from the ${ran} ${bundle.skills[ran]?.version ?? ''} skill; ${receipt.mode === 'manual' ? "I can't see what your agent printed" : "your agent didn't print it"}`;
   }
-  printInStraddle(io, receipt, env);
+  io.say(io.bold(`Verify before merging (${source})`));
+  if (io.reportLook) io.sayMarkdown(items.join('\n'));
+  else for (const item of items) io.say(`  ${item}`);
+  io.say();
+}
+
+function printRunEvidence(io: Prompter, receipt: Receipt, now: Progress) {
   const evidence = (receipt.program === 'add' ? [...ADD_CONTRACT_FILES, REVIEW_REPORT] : [...CONTRACT_FILES, REVIEW_REPORT]).filter((f) => existsSync(join(receipt.repo, f)));
   if (evidence.length) {
     io.say(io.bold('Evidence'));
@@ -4562,69 +4559,121 @@ async function printReport(
     for (const { flow, verdict } of appRows) io.say(`  Running app: ${flow} — ${verdict}`);
     io.say();
   }
-  // In a terminal, each report the steps this run covered wrote (a plan has its own screen), rendered from its Markdown.
-  // A pipe keeps the plain lines above.
-  const shown = new Set<string>();
-  if (reportLook) {
-    for (const skill of new Set(receipt.sessions.flatMap((s) => s.skills))) {
-      const file = skillReportFor(skill, receipt.program);
-      const report = file ? readRepoFile(receipt.repo, file, receipt.exclude) : null;
-      if (!file || report?.kind !== 'read') continue;
-      shown.add(file);
-      io.say(io.bold(`${skillRoute(skill).title} report (${file})`));
-      io.sayMarkdown(report.text);
-      io.say();
-    }
-    if (receipt.sessions.some((s) => s.role === 'review' || s.skills.includes('straddle-go-live'))) {
-      const reviewReport = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
-      if (reviewReport.kind === 'read') {
-        shown.add(REVIEW_REPORT);
-        io.say(io.bold(`Payment review report (${REVIEW_REPORT})`));
-        io.sayMarkdown(reviewReport.text);
-        io.say();
-      }
-    }
+}
+
+async function printSkillReport(io: Prompter, name: string, file: string, text: string) {
+  const title = `${name} report (${file})`;
+  const plain = () => {
+    io.say(io.bold(title));
+    io.sayMarkdown(text);
+  };
+  if (file === AUDIT_REPORT && shouldUseTuiScrollback(io.scrollback)) {
+    await sayReport(io, auditFindingsScrollbackDocument(text, title), plain);
+  } else {
+    plain();
   }
-  const next = nextStep(now.items);
-  const goLive = next === 'straddle-go-live' && !shown.has('straddle-go-live-report.md') ? readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude) : null;
-  if (goLive?.kind === 'read') {
+  io.say();
+}
+
+async function printSkillReports(io: Prompter, receipt: Receipt) {
+  if (!io.reportLook) return false;
+  let showedGoLive = false;
+  for (const skill of new Set(receipt.sessions.flatMap((s) => s.skills))) {
+    const file = skillReportFor(skill, receipt.program);
+    if (!file) continue;
+    const report = readRepoFile(receipt.repo, file, receipt.exclude);
+    if (report.kind !== 'read') continue;
+    if (file === 'straddle-go-live-report.md') showedGoLive = true;
+    await printSkillReport(io, skillRoute(skill).title, file, report.text);
+  }
+  if (receipt.sessions.some((s) => s.role === 'review' || s.skills.includes('straddle-go-live'))) {
+    const reviewReport = readRepoFile(receipt.repo, REVIEW_REPORT, receipt.exclude);
+    if (reviewReport.kind === 'read') await printSkillReport(io, 'Payment review', REVIEW_REPORT, reviewReport.text);
+  }
+  return showedGoLive;
+}
+
+function printGoLiveGaps(io: Prompter, receipt: Receipt) {
+  const goLive = readRepoFile(receipt.repo, 'straddle-go-live-report.md', receipt.exclude);
+  if (goLive.kind === 'read') {
     io.say(io.bold('Go Live gaps (straddle-go-live-report.md)'));
     const gaps = section(goLive.text, 'Blocking gaps').filter((l) => l.trim().startsWith('|'));
     for (const line of gaps.length ? gaps : [`Status: ${header(goLive.text, 'Status') ?? 'not recorded'}`]) io.say(`  ${line.trim()}`);
     io.say();
   }
-  // A file that says done while the agent's latest report for it doesn't agree, as when the client refused the rewrite.
+}
+
+function printCompletedNext(io: Prompter, receipt: Receipt, now: Progress, prefix: string) {
+  // A file can say done while the agent's latest handoff disagrees, as when the client refused the rewrite.
   const contradicted = now.items.filter((p) => p.finished && !p.done && !p.skipped && p.reported);
+  for (const p of contradicted) {
+    const file = skillRecordFor(p.skill, receipt.program)!.file;
+    io.say(`${file} says done, but your agent reported ${p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status'}; check that ${file} was rewritten.`);
+  }
+  if (contradicted.length) return;
+  if (receipt.program !== 'integration') io.say('Next: review the changed files and the checklist before you merge.');
+  else if (now.items.some((p) => p.skipped)) io.say(`That's the program, finished without Go Live: your integration is built and tested in Sandbox. Review the changed files and the checklist before you merge, and run \`${prefix} go-live\` when you want the Production readiness review.`);
+  else io.say("That's the whole program: your integration is built, tested in Sandbox, and reviewed for Go Live. Review the changed files and the checklist before you merge.");
+}
+
+async function printResumeNext(io: Prompter, receipt: Receipt, now: Progress, next: SkillName | null, env: NodeJS.ProcessEnv, prefix: string) {
+  const where = next ? ` at ${skillRoute(next).title}` : '';
+  const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
+  const reopen = receipt.mode === 'manual' ? `I'll read the files and tell you what to paste${where}` : `I'll reopen the session${where}`;
+  const nextLine = receipt.state === 'ready'
+    ? `Next: run \`${prefix} resume\` and ${reopen}.`
+    : `Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} resume\` and ${reopen}.${asksWrites ? " Approvals from before don't count there, so every Sandbox write is asked again." : ''}`;
+  const skippable = goLiveSkippable(now.items);
+  if (skippable) {
+    io.say("Test is done, and Go Live is the only step left. If you're not going to Production now, you can finish here.");
+    active.settled = EXIT_CODE[receipt.state];
+    const finishHere = await io.choose('Next', [{ label: `Resume at Go Live later (run \`${prefix} resume\`)`, value: false }, { label: FINISH_HERE, value: true }], 0);
+    io.say();
+    if (finishHere) return finishWithoutGoLive(io, receipt, skippable, env);
+  }
+  io.say(nextLine);
+  return EXIT_CODE[receipt.state];
+}
+
+async function printReport(
+  io: Prompter,
+  receipt: Receipt,
+  now: Progress,
+  bundle: Bundle | null,
+  env: NodeJS.ProcessEnv,
+  reportOpts: { readonly leadRecovery?: boolean; readonly environment?: 'sandbox' | 'production'; readonly sandbox?: SandboxSession } = {},
+): Promise<number> {
+  const prefix = wizardCommandPrefix({ env });
+  const title = `Straddle Wizard report: ${receipt.program} program, ${receipt.state}`;
+  const rows = reportRows(receipt, bundle, env, prefix);
+  const stopped = receipt.state === 'blocked' || receipt.state === 'aborted';
+  if ((reportOpts.leadRecovery ?? !io.isInteractive) && stopped) {
+    const { recovery } = diagnoseSavedStop(receipt, {
+      items: now.items, env, sandbox: reportOpts.sandbox, environment: reportOpts.environment,
+    });
+    printReportRecovery(io, receipt, now, recovery);
+  }
+  const observed = observedRun(receipt);
+  await printRun(io, { title, rows, now, observed, program: receipt.program, plainStepsHeading: true });
+  io.say(`  ${observed ? HANDOFF_LEGEND : FILE_LEGEND}`);
+  io.say();
+  printRunChanges(io, receipt);
+  printVerification(io, receipt, now, bundle);
+  printInStraddle(io, receipt, env);
+  printRunEvidence(io, receipt, now);
+  const next = nextStep(now.items);
+  const showedGoLive = await printSkillReports(io, receipt);
+  if (next === 'straddle-go-live' && !showedGoLive) printGoLiveGaps(io, receipt);
   if (receipt.state === 'completed') {
-    for (const p of contradicted) {
-      const file = skillRecordFor(p.skill, receipt.program)!.file;
-      io.say(`${file} says done, but your agent reported ${p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status'}; check that ${file} was rewritten.`);
-    }
-    if (!contradicted.length) io.say(receipt.program !== 'integration' ? 'Next: review the changed files and the checklist before you merge.'
-      : now.items.some((p) => p.skipped) ? `That's the program, finished without Go Live: your integration is built and tested in Sandbox. Review the changed files and the checklist before you merge, and run \`${prefix} go-live\` when you want the Production readiness review.`
-        : "That's the whole program: your integration is built, tested in Sandbox, and reviewed for Go Live. Review the changed files and the checklist before you merge.");
+    printCompletedNext(io, receipt, now, prefix);
   } else if (auditFollowUp) {
     io.say(`Next: ${retryAudit(env)}`);
   } else if (receipt.program === 'add' && next === null) {
     io.say(`Next: your additive changes stay in place. Commit them and run \`${prefix} review --base <ref>\` to run the payment review.`);
-  } else if (reportOpts.sandbox?.kind === 'plan' && (receipt.state === 'blocked' || receipt.state === 'aborted')) {
+  } else if (reportOpts.sandbox?.kind === 'plan' && stopped) {
     io.say(`Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} plan\` to retry Plan without credentials.`);
   } else {
-    const where = next ? ` at ${skillRoute(next).title}` : '';
-    const asksWrites = now.items.some((p) => !p.finished && skillRoute(p.skill).sendsStraddleRequests);
-    const reopen = receipt.mode === 'manual' ? `I'll read the files and tell you what to paste${where}` : `I'll reopen the session${where}`;
-    const nextLine = receipt.state === 'ready'
-      ? `Next: run \`${prefix} resume\` and ${reopen}.`
-      : `Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} resume\` and ${reopen}.${asksWrites ? " Approvals from before don't count there, so every Sandbox write is asked again." : ''}`;
-    const skippable = goLiveSkippable(now.items);
-    if (skippable) {
-      io.say("Test is done, and Go Live is the only step left. If you're not going to Production now, you can finish here.");
-      active.settled = EXIT_CODE[receipt.state];
-      const finishHere = await io.choose('Next', [{ label: `Resume at Go Live later (run \`${prefix} resume\`)`, value: false }, { label: FINISH_HERE, value: true }], 0);
-      io.say();
-      if (finishHere) return finishWithoutGoLive(io, receipt, skippable, env);
-    }
-    io.say(nextLine);
+    return printResumeNext(io, receipt, now, next, env, prefix);
   }
   return EXIT_CODE[receipt.state];
 }
@@ -6504,39 +6553,13 @@ async function applyGuidedUpgrade(
   return code;
 }
 
-async function runUpgradeFlow(
-  opts: JourneyOptions,
-  pre: { facts: RepoFacts; exclude: string[]; context?: Receipt['context']; loaded: LoadedReceipt },
-): Promise<number> {
-  const { io, repo } = opts;
-  const addCommand = wizardCmd('add', opts);
-  const { facts, exclude } = pre;
-  const localBundleCheck = opts.resolvedBundle
-    ? { ok: true as const, bundle: opts.resolvedBundle }
-    : findBundle({ override: opts.bundlePath, env: opts.env });
-  const report = await runUpgradeAudit({
-    repo,
-    exclude,
-    env: opts.env,
-    bundlePath: opts.bundlePath,
-    facts: !facts.straddleSdk && pre.context?.language.source === 'developer'
-      ? { ...facts, language: { value: pre.context.language.value, evidence: [] } } : facts,
-    bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
-  });
-
-  io.say(await formatUpgradeReportScrollback(report, io.scrollback));
-  io.say();
-  if (journeyEnvironment(opts) === 'production') {
-    io.say(`Run \`${wizardCmd('upgrade', opts)} --env sandbox\` to apply an SDK upgrade or add a feature.`);
-    return 0;
-  }
-
-  const missingFeatureItems: Array<{ capability: AddCapability; title: string; relevance: string }> = [];
+function upgradeActions(report: UpgradeReport, addCommand: string) {
+  const missingFeatureItems: Array<{ capability: AddCapability; relevance: string }> = [];
   const seenCaps = new Set<AddCapability>();
   for (const item of report.optionalFeatures) {
     if (item.addCapability !== null && !seenCaps.has(item.addCapability)) {
       seenCaps.add(item.addCapability);
-      missingFeatureItems.push({ capability: item.addCapability, title: item.title, relevance: item.relevance });
+      missingFeatureItems.push({ capability: item.addCapability, relevance: item.relevance });
     }
   }
 
@@ -6567,46 +6590,84 @@ async function runUpgradeFlow(
     hint: 'Exit without creating or modifying any files',
   });
 
+  return { actions, missingFeatureItems };
+}
+
+async function upgradeChoice<T extends string>(io: Prompter, prompts: InlinePrompter | null, message: string, items: readonly Option<T>[]) {
+  if (!prompts) return io.choose(message, items, 0);
+  const selected = await prompts.select({
+    message,
+    items: items.map(({ value, label, hint }) => ({ value, label: hint ? `${label}  ${hint}` : label })),
+  });
+  return items.find(item => item.value === selected)?.value ?? null;
+}
+
+async function chooseUpgradeStep(io: Prompter, prompts: InlinePrompter | null, report: UpgradeReport, addCommand: string) {
+  const { actions, missingFeatureItems } = upgradeActions(report, addCommand);
   for (; ;) {
-    const action = await io.choose<UpgradeAction>('What would you like to do next?', actions, 0);
+    const action = await upgradeChoice(io, prompts, 'What would you like to do next?', actions);
     io.say();
-    if (action === 'done') {
-      io.say('Done. No files were created or modified.');
-      return 0;
-    }
-    if (!action) {
-      io.say("Cancelled. I haven't saved or changed anything.");
-      return 130;
-    }
-    if (action === 'add-feature') {
-      const picked = await io.choose<AddCapability | 'back'>(
-        `Which missing feature do you want to add with \`${addCommand}\`?`,
-        [
-          ...missingFeatureItems.map((item) => ({
-            label: `${ADD_CAPABILITY_SPECS[item.capability].label} (${item.capability})`,
-            value: item.capability as AddCapability | 'back',
-            hint: sanitizeOneLine(item.relevance),
-          })),
-          { label: 'Back', value: 'back' as const },
-        ],
-        0,
-      );
-      io.say();
-      if (picked === 'back') continue;
-      if (!picked) {
-        io.say("Cancelled. I haven't saved or changed anything.");
-        return 130;
-      }
-      return start('add', {
-        ...opts,
-        explicitDir: true,
-        exclude,
-        addCapability: picked,
-        commandArgs: ['add', picked],
-      });
-    }
-    return applyGuidedUpgrade(opts, facts, exclude, report, pre.loaded, pre.context);
+    if (action !== 'add-feature') return action;
+    const picked = await upgradeChoice<AddCapability | 'back'>(
+      io, prompts, `Which missing feature do you want to add with \`${addCommand}\`?`,
+      [
+        ...missingFeatureItems.map(({ capability, relevance }) => ({
+          label: `${ADD_CAPABILITY_SPECS[capability].label} (${capability})`,
+          value: capability,
+          hint: sanitizeOneLine(relevance),
+        })),
+        { label: 'Back', value: 'back' },
+      ],
+    );
+    io.say();
+    if (picked !== 'back') return picked;
   }
+}
+
+async function runUpgradeFlow(
+  opts: JourneyOptions,
+  pre: { facts: RepoFacts; exclude: string[]; context?: Receipt['context']; loaded: LoadedReceipt },
+): Promise<number> {
+  const { facts, exclude } = pre;
+  const localBundleCheck = opts.resolvedBundle
+    ? { ok: true as const, bundle: opts.resolvedBundle }
+    : findBundle({ override: opts.bundlePath, env: opts.env });
+  const report = await runUpgradeAudit({
+    repo: opts.repo,
+    exclude,
+    env: opts.env,
+    bundlePath: opts.bundlePath,
+    facts: !facts.straddleSdk && pre.context?.language.source === 'developer'
+      ? { ...facts, language: { value: pre.context.language.value, evidence: [] } } : facts,
+    bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
+  });
+
+  const { io, streams } = commandReport(opts);
+  io.say(await formatUpgradeReportScrollback(report, io.scrollback));
+  io.say();
+  if (journeyEnvironment(opts) === 'production') {
+    io.say(`Run \`${wizardCmd('upgrade', opts)} --env sandbox\` to apply an SDK upgrade or add a feature.`);
+    return 0;
+  }
+
+  const prompts = streams && createInlinePrompter(streams);
+  const action = await chooseUpgradeStep(io, prompts, report, wizardCmd('add', opts));
+  if (action === 'done') {
+    io.say('Done. No files were created or modified.');
+    return 0;
+  }
+  if (!action) {
+    io.say("Cancelled. I haven't saved or changed anything.");
+    return 130;
+  }
+  if (action === 'apply') return applyGuidedUpgrade(opts, facts, exclude, report, pre.loaded, pre.context);
+  return start('add', {
+    ...opts,
+    explicitDir: true,
+    exclude,
+    addCapability: action,
+    commandArgs: ['add', action],
+  });
 }
 
 export async function upgrade(opts: JourneyOptions): Promise<number> {

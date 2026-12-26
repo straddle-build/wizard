@@ -258,28 +258,29 @@ function findingsTable(heading: string, findings: readonly AuditFinding[]): Scro
 
 // Only a report that says so, or whose findings are all resolved, is shown as clean.
 function auditBadge({ status, findings }: ParsedAuditReport, open: readonly AuditFinding[]): NonNullable<ScrollbackDocument['status']> {
+  const state = status?.toLowerCase();
+  if (state === 'blocked') return { tone: 'danger', label: open.length ? `blocked, ${open.length} open` : state };
   if (open.length) {
     const urgent = open.some(({ severity }) => severity === 'critical' || severity === 'high');
     return { tone: urgent ? 'danger' : 'warning', label: `${open.length} open` };
   }
-  const state = status?.toLowerCase();
   if (state === 'clean') return { tone: 'success', label: state };
-  if (state === 'blocked') return { tone: 'danger', label: state };
   return findings.length ? { tone: 'success', label: 'all resolved' } : { tone: 'warning', label: 'no findings listed' };
 }
 
-export function auditFindingsScrollbackDocument(parsed: ParsedAuditReport, title = 'Straddle audit findings'): ScrollbackDocument {
+// The full report keeps the skill's prose, evidence and recovery columns. Remediation shows only the selected rows.
+export function auditFindingsScrollbackDocument(report: string | ParsedAuditReport, title = 'Straddle audit findings'): ScrollbackDocument {
+  const parsed = typeof report === 'string' ? parseAuditReport(report) : report;
   const open = parsed.findings.filter(({ status }) => status === 'open');
-  const resolved = parsed.findings.filter(({ status }) => status === 'resolved');
-  return {
-    title,
-    status: auditBadge(parsed, open),
-    sections: [
-      ...(open.length ? [{ kind: 'key-values', heading: 'Open by severity', rows: severityRows(open) } as const] : []),
-      findingsTable('Open findings', open),
-      findingsTable('Resolved findings', resolved),
-    ],
-  };
+  const sections: ScrollbackSection[] = [];
+  if (open.length) sections.push({ kind: 'key-values', heading: 'Open by severity', rows: severityRows(open) });
+  if (typeof report === 'string') {
+    sections.push({ kind: 'markdown', source: report });
+  } else {
+    sections.push(findingsTable('Open findings', open));
+    sections.push(findingsTable('Resolved findings', parsed.findings.filter(({ status }) => status === 'resolved')));
+  }
+  return { title, status: auditBadge(parsed, open), sections };
 }
 
 export function actionableAuditFindings(findings: readonly AuditFinding[]): AuditFinding[] {

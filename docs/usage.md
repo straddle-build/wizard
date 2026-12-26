@@ -611,9 +611,9 @@ For all other agents and existing sessions, Wizard checks the saved files when t
 
 The end-of-session report shows step evidence and the verification checklist. When Wizard launches the agent, it also compares file hashes to identify changes and reports when that comparison is incomplete. In a terminal, Wizard renders the reports produced by the run. Piped output stays plain, and `--json` keeps machine-readable output.
 
-Reports print in your terminal's scrollback, so you can scroll, select, and copy them. In a terminal that meets the workspace requirements (Node.js 24 or later, the optional `tui` package, and at least 40 columns by 12 rows), they print as styled text with tables. Otherwise, and with `--plain`, `CI`, `TERM=dumb`, or piped output, facts and steps print as plain lines. `NO_COLOR` removes color.
+In the workspace, **View full report** opens a page. Direct commands such as `straddle-wizard upgrade`, `straddle-wizard audit`, and `straddle-wizard summary` print reports in your terminal's scrollback, where you can select and copy them.
 
-Tables in rendered report files wrap to the available width, up to 100 columns. A table that is still too wide shows each row in its own box.
+Wizard styles reports when standard output is a terminal at least 40 columns wide and 12 rows tall, Node.js is version 24 or later, and the optional `tui` package is installed. Redirecting input alone doesn't disable styling. With `--plain`, `CI=1`, `TERM=dumb`, piped output, or an unsupported terminal, facts and steps print as plain lines. `NO_COLOR` removes color.
 
 ### Recover from a stopped step
 
