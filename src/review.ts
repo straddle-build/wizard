@@ -1673,7 +1673,8 @@ function patchHeader(path: string): string {
 }
 
 // Git can repeat a key fragment of any length after the hunk's second `@@`, even outside the key's own hunk.
-const KEY_BODY = /(?<=-----BEGIN [A-Z ]*PRIVATE KEY-----).+|^(@@ [-+,\d ]+ @@ )?[^\S\n]*["'`]?([A-Za-z0-9+/]+)={0,2}(?:\\n)?["'`]?[^\S\n]*[,;+]?$/gm;
+const KEY_ROW = /^(@@ [-+,\d ]+ @@ )?[^\S\n]*["'`]?([A-Za-z0-9+/]+)={0,2}(?:\\n)?["'`]?[^\S\n]*[,;+]?$/;
+const INLINE_KEY = /(?<=-----BEGIN [A-Z ]*PRIVATE KEY-----)(?!["'`][ \t]*(?:[),;\]}]|$)).+/gm;
 
 // A PEM body can end in just four characters. If the hunk starts inside a key, the END line still tells us
 // which rows belong to it. Never let an unfinished key mask another hunk or file.
@@ -1682,27 +1683,18 @@ function redactKeyBodies(side: readonly { mark: string; text: string }[]): strin
   let start = 0;
   let inKey = false;
   for (const [i, { mark, text }] of side.entries()) {
-    if (!mark) {
-      start = i + 1;
-      inKey = false;
+    const row = KEY_ROW.exec(text);
+    if (row?.[1]) lines[i] = `${row[1]}[redacted]`;
+    // Shared context rows may already be masked from the other side of the diff.
+    if (mark && (row || text === '[redacted]')) {
+      if (inKey || (row?.[2]?.length ?? 0) >= 40) lines[i] = '[redacted]';
       continue;
     }
-    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) {
-      start = i + 1;
-      inKey = true;
-    }
-    if (/-----END [A-Z ]*PRIVATE KEY-----/.test(text)) {
-      if (!inKey) lines.fill('[redacted]', start, i);
-      inKey = false;
-      start = i + 1;
-    } else if (inKey && i >= start) {
-      lines[i] = '[redacted]';
-    }
+    if (mark && /-----END [A-Z ]*PRIVATE KEY-----/.test(text)) lines.fill('[redacted]', start, i);
+    start = i + 1;
+    inKey = Boolean(mark) && /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text);
   }
-  return lines.join('\n').replace(KEY_BODY, (line, header, body) => {
-    if (body && !header && body.length < 40) return line;
-    return `${header ?? ''}[redacted]`;
-  });
+  return lines.join('\n').replace(INLINE_KEY, '[redacted]');
 }
 
 // Literal pathspecs still match children when a file becomes a directory. Filter raw Git headers before

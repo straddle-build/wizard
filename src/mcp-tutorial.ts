@@ -5,7 +5,7 @@ import { parseJson, text } from './json.ts';
 import type { Output } from './terminal.ts';
 import type { DisplayStreamOutput } from './tui-app.ts';
 import { createInlinePrompter, shouldUseInlineTuiPrompt } from './tui-prompt.ts';
-import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
+import { renderScrollbackReport, shouldUseTuiScrollback, type ScrollbackDocument } from './tui-scrollback.ts';
 import type { BadgeTone } from './tui-theme.ts';
 import { WIZARD_VERSION } from './version.ts';
 
@@ -704,9 +704,9 @@ export function mcpTutorialScrollbackDocument(result: McpTutorialResult): Scroll
 
 // The status line ends without a message: the report that follows it says how the check went.
 async function executeWithStatus(options: McpTutorialOptions, output: NonNullable<McpTutorialOptions['stdout']>): Promise<McpTutorialResult> {
-  const { env, plain } = options;
-  const status = !options.json && shouldUseInlineTuiPrompt({ output, env, plain })
-    ? createInlinePrompter({ output: output as Output, env }).spinner({ message: 'Verifying read-only Sandbox MCP…' })
+  const display = { output, env: options.env, plain: options.plain };
+  const status = !options.json && shouldUseTuiScrollback(display) && shouldUseInlineTuiPrompt(display)
+    ? createInlinePrompter({ output: output as Output, env: options.env }).spinner({ message: 'Verifying read-only Sandbox MCP…' })
     : undefined;
   try {
     return await executeMcpTutorial(options);

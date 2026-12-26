@@ -1,4 +1,4 @@
-import { resolveDisplayMode, TUI_MIN_COLUMNS, type DisplayStreamOutput } from './tui-app.ts';
+import { resolveDisplayMode, TUI_MIN_COLUMNS, TUI_MIN_ROWS, type DisplayStreamOutput } from './tui-app.ts';
 import type { BadgeTone } from './tui-theme.ts';
 
 // Styled reports for one-shot commands. They print into scrollback, so they can be scrolled, selected and copied like
@@ -39,7 +39,11 @@ const DEFAULT_COLUMNS = 100;
 
 export function shouldUseTuiScrollback(opts: ScrollbackOptions = {}): boolean {
   if (opts.columns && opts.columns < TUI_MIN_COLUMNS) return false;
-  return resolveDisplayMode({ ...opts, input: NO_KEYS_NEEDED, allowUnknownSize: true }) === 'tui';
+  const { isTTY, columns, rows } = opts.output ?? process.stdout;
+  return resolveDisplayMode({
+    ...opts, input: NO_KEYS_NEEDED,
+    output: { isTTY, columns: columns || DEFAULT_COLUMNS, rows: rows || TUI_MIN_ROWS },
+  }) === 'tui';
 }
 
 type Renderer = typeof import('./tui-scrollback-render.ts');

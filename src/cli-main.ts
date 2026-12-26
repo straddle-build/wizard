@@ -882,7 +882,8 @@ function reviewOptionProblem(base: string | undefined): string | null {
 // The status line and the agent question. Only one thing can own the terminal, so the status line ends before a
 // question, any other output and the agent itself.
 function reviewTerminal() {
-  const live = !values.json && !noInput && shouldUseInlineTuiPrompt({ plain: values.plain, env });
+  const display = { plain: values.plain, env };
+  const live = !values.json && !noInput && shouldUseTuiScrollback(display) && shouldUseInlineTuiPrompt(display);
   const prompts = live ? createInlinePrompter({ env }) : undefined;
   let status: InlineSpinnerHandle | undefined;
   const clear = () => {

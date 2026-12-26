@@ -1751,6 +1751,26 @@ test('Git quotes, pathspec magic and spaces in reviewed paths stay literal', pos
   assert.match(diff.text, /^\+literal dashes$/m);
 });
 
+test('the reviewed diff keeps code that checks PEM markers without exposing adjacent key rows', () => {
+  const { repo, env } = gitRepo('reviewed-diff-markers');
+  const base = gitCommitAll(repo, env, 'base');
+  const begin = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const end = '-----END ' + 'PRIVATE KEY-----';
+  const checks = [
+    'const pem = readKey();',
+    `if (!pem.endsWith('${end}')) throw new Error('missing footer');`,
+    `if (pem.startsWith('${begin}')) {`,
+    '  verify(pem);',
+    '}',
+  ];
+  writeFileSync(join(repo, 'src', 'app.ts'), [...checks, `const signer = \`${begin}`, 'YQ==', `${end}\`;`, ''].join('\n'));
+  gitCommitAll(repo, env, 'check markers');
+  const diff = readReviewedUnifiedDiff(savedReview(repo, env, base), env);
+  assert.ok(diff);
+  for (const line of checks) assert.ok(diff.text.includes(`+${line}\n`), diff.text);
+  assert.doesNotMatch(diff.text, /YQ==/);
+});
+
 test('the reviewed diff hides short PEM rows even when only the end of the key is in the hunk', () => {
   const { repo, env } = gitRepo('reviewed-diff-key-tail');
   const key = (tail: string) => [

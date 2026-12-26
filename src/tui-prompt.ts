@@ -77,7 +77,7 @@ export interface InlinePrompter {
 
 // Single runtime gate shared with resolveDisplayMode (zero top-level runtime imports of 'tui').
 export function shouldUseInlineTuiPrompt(options: DisplayModeInput = {}): boolean {
-  return resolveDisplayMode({ ...options, allowUnknownSize: true }) === 'tui';
+  return resolveDisplayMode({ ...options, ignoreViewport: true }) === 'tui';
 }
 
 function matchPromptItem(items: readonly InlinePromptItem[], raw: string): InlinePromptItem | undefined {
@@ -117,7 +117,7 @@ export function createInlinePrompter(options: InlinePrompterOptions = {}): Inlin
 
   // Plain, CI, and TERM=dumb modes must emit zero ANSI control sequences (including numberedLine's bracketed-paste escapes).
   const readFallbackLine = async (promptText: string): Promise<string | null> => {
-    const fallbackMode = resolveDisplayMode({ input, output, plain, env, hasTui: false });
+    const fallbackMode = resolveDisplayMode({ input, output, plain, env, hasTui: false, ignoreViewport: true });
     if (fallbackMode !== 'lines' && input.isTTY && input.setRawMode) {
       return numberedLine(input, output, promptText, true);
     }
