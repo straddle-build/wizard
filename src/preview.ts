@@ -483,6 +483,13 @@ export class Workspace extends Prompter {
     return picked === null ? null : options[picked]?.value ?? null;
   }
 
+  // The launch page's structured view, and the briefing that waits under Configuration details. Rendered Markdown has no
+  // place in the view, so such a page keeps its body.
+  private launchView(view: LiveStatusViewModel | undefined, { lines, blocks }: Pick<Page, 'lines' | 'blocks'>) {
+    if (!view || blocks) return { briefing: [] };
+    return { liveStatusView: { ...view, readinessSummary: [], notes: [] }, briefing: [...lines, ''] };
+  }
+
   async launch(
     label: string,
     steps: string,
@@ -495,11 +502,8 @@ export class Workspace extends Prompter {
     },
   ): Promise<LaunchChoice> {
     const body = this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]);
-    // The page's own lines already carry the readiness summary. Rendered Markdown has no place in the view, so such a
-    // page keeps its body.
-    const liveStatusView = options?.view && !body.blocks
-      ? { ...options.view, readinessSummary: [], notes: body.lines.filter(Boolean) } : undefined;
-    const details = options?.details ?? this.readinessDetails ?? [];
+    const { liveStatusView, briefing } = this.launchView(options?.view, body);
+    const details = [...briefing, ...options?.details ?? this.readinessDetails ?? []];
     const items: Array<{ label: string; hint?: string; value: 'start' | 'stop' | 'details' | 'edit' }> = [
       { label: 'Start', value: 'start' },
       { label: 'Stop and resume later', value: 'stop' },
