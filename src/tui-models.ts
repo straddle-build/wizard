@@ -21,153 +21,65 @@ export type ChainNodeState = 'detected' | 'proposed' | 'neutral' | 'planned';
 
 export interface ChainNode {
   readonly id: 'account' | 'customer' | 'paykey' | 'charge' | 'payout' | 'funding' | 'webhook';
-  readonly step: string;
   readonly title: string;
   readonly sub: string;
   readonly state: ChainNodeState;
   readonly stateNote: string;
   readonly api: string;
-  readonly states: string;
   readonly events: string;
-  readonly keyRule: string;
-  readonly linksBy: string;
 }
 
 export type TopologyUsage = Pick<StraddleUsage, 'files' | 'capabilities' | 'notifications'>;
+
+const nodeState = (detected: boolean, otherwise: ChainNodeState = 'planned'): Pick<ChainNode, 'state' | 'stateNote'> => {
+  const state = detected ? 'detected' : otherwise;
+  return { state, stateNote: state };
+};
+
+function fundingSub(charges: boolean, payouts: boolean): string {
+  if (charges && payouts) return 'ACH settle';
+  return payouts ? 'withdrawal' : 'deposit';
+}
 
 export function buildChain(
   model: IntegrationModel,
   products: ProductSelection,
   usage?: TopologyUsage | null,
 ): ChainNode[] {
-  const normalizedModel = model === 'SaaS' || model === 'saas'
-    ? 'saas'
-    : model === 'marketplace'
-      ? 'marketplace'
-      : 'direct';
-  const hasCharge = products === 'charges' || products === 'charges and payouts' || products === 'not decided';
-  const hasPayout = products === 'payouts' || products === 'charges and payouts';
-  const detCap = (c: StraddleCapability) => Boolean(usage?.capabilities.includes(c));
-  const detWebhook = Boolean(usage?.notifications.includes('webhook'));
-  const hasAny = Boolean(usage && usage.files.length > 0);
-  const nodes: ChainNode[] = [];
+  const payouts = products === 'payouts' || products === 'charges and payouts';
+  const charges = products !== 'payouts';
+  const detected = (...capabilities: StraddleCapability[]) => capabilities.some(capability => usage?.capabilities.includes(capability));
+  const scanned = Boolean(usage?.files.length);
+  const platform = { SaaS: 'SaaS', saas: 'SaaS', marketplace: 'Platform', direct: '', 'not decided': '' }[model];
+  const topics = ['customer', 'paykey', ...(charges ? ['charge'] : []), ...(payouts ? ['payout'] : [])];
 
-  if (normalizedModel !== 'direct') {
-    const det = detCap('embed');
-    nodes.push({
-      id: 'account',
-      step: '0',
-      title: 'Account',
-      sub: normalizedModel === 'saas' ? 'SaaS' : 'Platform',
-      state: det ? 'detected' : 'planned',
-      stateNote: det ? 'detected' : 'planned',
-      api: 'Straddle-Account-Id',
-      states: 'onboarding → active',
-      events: 'account.event.v1',
-      keyRule: normalizedModel === 'saas'
-        ? 'Header on customer, Bridge, paykey, charge, payout'
-        : 'Omit on customer/Bridge/paykey; require on charge & payout',
-      linksBy: 'Straddle-Account-Id',
-    });
-  }
-
-  nodes.push(
+  return [
+    ...(platform ? [{ id: 'account' as const, title: 'Account', sub: platform, ...nodeState(detected('embed')), api: 'Straddle-Account-Id', events: 'account.event.v1' }] : []),
     {
-      id: 'customer',
-      step: '1',
-      title: 'Customer',
-      sub: 'KYC',
-      state: hasAny ? 'neutral' : 'planned',
-      stateNote: hasAny ? 'not scanned' : 'planned',
-      api: 'createCustomer',
-      states: 'pending · review · verified · rejected',
-      events: 'customer.created.v1 · customer.event.v1',
-      keyRule: 'Unique email per buyer; review holds payments on_hold',
-      linksBy: 'external_id',
+      id: 'customer', title: 'Customer', sub: 'KYC', state: scanned ? 'neutral' : 'planned', stateNote: scanned ? 'not scanned' : 'planned',
+      api: 'createCustomer', events: 'customer.created.v1 · customer.event.v1',
     },
     {
-      id: 'paykey',
-      step: '2',
-      title: 'Paykey',
-      sub: 'Bridge',
-      state: detCap('paykeys') || detCap('bridge') ? 'detected' : 'planned',
-      stateNote: detCap('paykeys') || detCap('bridge') ? 'detected' : 'planned',
-      api: 'createBridgeToken / createPlaidPaykey',
-      states: 'pending · active · review · blocked',
-      events: 'paykey.created.v1 · paykey.event.v1',
-      keyRule: 'Full paykey token (≠ id); encrypt; R29 blocks the paykey',
-      linksBy: 'customer_id → paykey',
+      id: 'paykey', title: 'Paykey', sub: 'Bridge', ...nodeState(detected('paykeys', 'bridge')),
+      api: 'createBridgeToken / createPlaidPaykey', events: 'paykey.created.v1 · paykey.event.v1',
     },
-  );
-
-  if (hasCharge) {
-    const det = detCap('charges');
-    nodes.push({
-      id: 'charge',
-      step: hasPayout ? '3a' : '3',
-      title: 'Charge',
-      sub: products === 'not decided' ? 'ACH (TBD)' : 'ACH pull',
-      state: det ? 'detected' : 'planned',
-      stateNote: det ? 'detected' : 'planned',
-      api: 'createCharge (+ Idempotency-Key)',
-      states: 'created → pending → paid | failed · reversed',
-      events: 'charge.created.v1 · charge.event.v1',
-      keyRule: 'US Eastern payment_date; consent_type required; fulfill on paid',
-      linksBy: 'paykey + external_id',
-    });
-  }
-
-  if (hasPayout) {
-    const det = detCap('payouts');
-    const st: ChainNodeState = det ? 'detected' : hasAny ? 'proposed' : 'planned';
-    nodes.push({
-      id: 'payout',
-      step: hasCharge ? '3b' : '3',
-      title: 'Payout',
-      sub: 'ACH push',
-      state: st,
-      stateNote: st,
-      api: 'createPayout (+ Idempotency-Key)',
-      states: 'created → pending → paid | failed',
-      events: 'payout.created.v1 · payout.event.v1',
-      keyRule: 'Branches from Paykey independently; no consent_type',
-      linksBy: 'recipient paykey',
-    });
-  }
-
-  nodes.push(
+    ...(charges ? [{
+      id: 'charge' as const, title: 'Charge', sub: products === 'not decided' ? 'ACH (TBD)' : 'ACH pull', ...nodeState(detected('charges')),
+      api: 'createCharge (+ Idempotency-Key)', events: 'charge.created.v1 · charge.event.v1',
+    }] : []),
+    ...(payouts ? [{
+      id: 'payout' as const, title: 'Payout', sub: 'ACH push', ...nodeState(detected('payouts'), scanned ? 'proposed' : 'planned'),
+      api: 'createPayout (+ Idempotency-Key)', events: 'payout.created.v1 · payout.event.v1',
+    }] : []),
     {
-      id: 'funding',
-      step: '4',
-      title: 'Funding',
-      sub: hasCharge && hasPayout ? 'ACH settle' : hasPayout ? 'withdrawal' : 'deposit',
-      state: hasAny ? 'neutral' : 'planned',
-      stateNote: 'settlement rail',
-      api: 'funding_ids · funding_events',
-      states: hasCharge && hasPayout
-        ? 'deposit · payout_withdrawal · payout_return'
-        : hasPayout ? 'payout_withdrawal · payout_return' : 'settled batch deposit',
-      events: 'funding_event.created.v1',
-      keyRule: 'Bank settlement rail; independent of webhook delivery',
-      linksBy: 'funding_ids[]',
+      id: 'funding', title: 'Funding', sub: fundingSub(charges, payouts), state: scanned ? 'neutral' : 'planned', stateNote: 'settlement rail',
+      api: 'funding_ids · funding_events', events: 'funding_event.created.v1',
     },
     {
-      id: 'webhook',
-      step: 'async',
-      title: 'Webhooks',
-      sub: 'POST · 2xx',
-      state: detWebhook ? 'detected' : 'planned',
-      stateNote: detWebhook ? 'detected' : 'planned',
-      api: 'straddle.webhooks.unwrap(rawBody)',
-      states: '2xx <= 15s · Svix retry · independent of Funding',
-      events: hasCharge && hasPayout
-        ? 'customer · paykey · charge · payout (.event.v1)'
-        : hasPayout ? 'customer · paykey · payout (.event.v1)' : 'customer · paykey · charge (.event.v1)',
-      keyRule: 'express.raw() before unwrap; dedupe by event_id',
-      linksBy: 'data.external_id',
+      id: 'webhook', title: 'Webhooks', sub: 'POST · 2xx', ...nodeState(Boolean(usage?.notifications.includes('webhook'))),
+      api: 'straddle.webhooks.unwrap(rawBody)', events: `${topics.join(' · ')} (.event.v1)`,
     },
-  );
-  return nodes;
+  ];
 }
 
 // =========================================================================

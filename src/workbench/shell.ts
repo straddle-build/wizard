@@ -20,7 +20,7 @@ import {
 } from '../tui-shell.ts';
 import { isMonoColor } from '../tui-theme.ts';
 import { clean } from '../workspace-screen.ts';
-import { agentBadgeFor, createActionRouter, HOME_KEYS, SETUP_KEYS } from './actions.ts';
+import { agentBadgeFor, createActionRouter, HOME_KEYS } from './actions.ts';
 import { createFilesViewController, inspectWorkbenchRepo } from './files-view.ts';
 import { createHomeViewController } from './home-view.ts';
 import { createInvestigateViewController } from './investigate-view.ts';
@@ -292,9 +292,7 @@ export function createWorkbenchController(
         onRequestInspect: (targetTab?: WorkspaceSubTab) => openModal({
           kind: 'inspect', path: snapshot?.root ?? opts.cwd, editingPath: false, pathInput: snapshot?.root ?? opts.cwd, selectedIndex: 0, pendingTab: targetTab,
         }),
-        onLaunchIntegration: (payload: DraftLaunchPayload) => requestAction('integration', {
-          clientOverride: payload.clientOverride, modeOverride: payload.modeOverride, draftPreview: true,
-        }),
+        onLaunchIntegration: (payload: DraftLaunchPayload) => requestAction('integration', payload),
         onLaunchQuickstart: launchQuickstart,
         onOpenPrivacy: () => openModal({ kind: 'privacy' }),
         onRequestAddCapability: () => handleHomeAction('add'),
@@ -312,7 +310,7 @@ export function createWorkbenchController(
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       setupCtx: {
-        env: opts.env, snapshot, readiness, sandboxKeyStatus, environment, mono,
+        snapshot, readiness, activeAgent: currentActiveAgent(), sandboxKeyStatus, mono,
         onClientAction: (action: SetupClientAction, client: McpClientName) => requestAction(action, { clientOverride: client }),
         onOpenSandboxKey: openSandboxKeyModal,
         onDoctor: () => requestAction('doctor'),
@@ -322,8 +320,8 @@ export function createWorkbenchController(
 
   const tabChrome = () => {
     switch (activeTab) {
-      case 'Home': return { footerEntries: HOME_KEYS, inspectorTitle: 'Inspector · Overview', rightHint: 'Esc Exit' };
-      case 'Setup': return { footerEntries: SETUP_KEYS, inspectorTitle: `Inspector · ${MCP_CLIENT_LABEL[setupView.selectedClient()]}`, rightHint: 'Esc Home' };
+      case 'Home': return { footerEntries: HOME_KEYS, inspectorTitle: 'Inspector', rightHint: 'Esc Exit' };
+      case 'Setup': return { footerEntries: setupView.footerEntries(), inspectorTitle: `Inspector · ${MCP_CLIENT_LABEL[setupView.selectedClient()]}`, rightHint: 'Esc Home' };
       case 'Investigate': return { footerEntries: investigateView.footerEntries(), inspectorTitle: investigateView.inspectorTitle(), rightHint: 'Esc Home' };
       case 'Workspace': return { inspectorTitle: workspaceView.inspectorTitle(snapshot) };
     }
@@ -372,13 +370,13 @@ export function createWorkbenchController(
       const { badge, homeCtx, wsCtx, invCtx, setupCtx } = buildContexts(frame);
       const contextLeft = snapshot
         ? `${clean(basename(snapshot.root))} · ${snapshot.facts.language.value} · ${snapshot.facts.framework.value}`
-        : 'No project selected';
+        : undefined;
       const diffActive = activeTab === 'Workspace' && workspaceView.isDiffMode();
       const dirtyDraft = activeTab === 'Workspace' && workspaceView.isDirtyDraft();
       const chrome = tabChrome();
 
       renderShellLayout(frame, {
-        activeTab, onTabChange: setActiveTab, contextLeft, contextHint: snapshot ? undefined : 'F2 Inspect', contextRight: badge, environment, mono,
+        activeTab, onTabChange: setActiveTab, contextLeft, contextHint: snapshot ? undefined : 'F2 Project', contextRight: badge, environment, mono,
         // Files knows which pane fits only after the shell has laid out the body.
         get footerEntries() { return chrome.footerEntries ?? workspaceView.footerEntries(); },
         get rightHint() { return chrome.rightHint ?? `Esc ${dirtyDraft ? 'Revert' : workspaceView.escapeLabel() ?? 'Home'}`; },

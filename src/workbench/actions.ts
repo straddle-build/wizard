@@ -3,7 +3,7 @@ import { ADD_CAPABILITIES, ADD_CAPABILITY_SPECS } from '../add.ts';
 import { resolveAgent, type AgentReadiness } from '../agent-choice.ts';
 import type { buildAgentContext } from '../agent-context.ts';
 import { CLIENT_LABEL, REVIEW_CLIENTS, type ClientName, type McpClientName } from '../clients.ts';
-import { DASHBOARD_WEBHOOKS_URL, dashboardWebhooksGuidance } from '../dashboard.ts';
+import { DASHBOARD_WEBHOOKS_URL } from '../dashboard.ts';
 import {
   AUDIT_FLOWS, buildHomeCommandArgs, clientsByAction, isProductionAllowedHomeId, launchDashboardUrl, MIGRATE_FLOWS,
   type SavedWorkSummary,
@@ -12,7 +12,7 @@ import { REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
 import { REVIEW_REPORT } from '../review.ts';
 import { hint, type ShellToast } from '../tui-shell.ts';
 import type { HomeActionId } from './home-view.ts';
-import { findPlaybookId } from './modal-palette.ts';
+import { actionTitle, findPlaybookId } from './modal-palette.ts';
 import type { ModalState } from './modals.ts';
 import type { InvestigateSubTab, WorkbenchLaunchRequest, WorkbenchRepoSnapshot } from './types.ts';
 
@@ -49,7 +49,6 @@ export interface RequestActionOptions {
   readonly clientOverride?: McpClientName | null;
   readonly modeOverride?: 'auto' | 'manual';
   readonly baseRef?: string;
-  readonly draftPreview?: boolean;
 }
 
 export function agentBadgeFor(
@@ -58,146 +57,118 @@ export function agentBadgeFor(
   readiness: readonly AgentReadiness[] | null,
 ): string {
   const resolved = resolveAgent({ task: 'handoff', launcher, saved, readiness });
-  if (resolved.kind === 'pending') return saved ? `Agent: ${CLIENT_LABEL[saved]} (checking…)` : 'Checking agents…';
-  if (resolved.kind === 'active') return `Agent: ${CLIENT_LABEL[resolved.name]}`;
+  if (resolved.kind === 'pending') return saved ? `${CLIENT_LABEL[saved]} (checking…)` : 'Checking agents…';
+  if (resolved.kind === 'active') return CLIENT_LABEL[resolved.name];
   if (resolved.kind === 'choose') {
-    return resolved.blocked ? `Agent: ${CLIENT_LABEL[resolved.blocked.name]} (not ready)` : 'Choose an agent';
+    return resolved.blocked ? `${CLIENT_LABEL[resolved.blocked.name]} (not ready)` : 'Choose an agent';
   }
-  return resolved.blocked ? `Agent: ${CLIENT_LABEL[resolved.blocked.name]} (not ready)` : 'No agent ready';
+  return resolved.blocked ? `${CLIENT_LABEL[resolved.blocked.name]} (not ready)` : 'No agent ready';
 }
 
 export const HOME_KEYS: readonly KeyHelpEntry[] = [hint('enter', 'Open'), hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')];
-export const SETUP_KEYS: readonly KeyHelpEntry[] = [
-  hint('enter', 'Register MCP'), hint('K', 'Sandbox key'), hint('F5', 'Agent'), hint('F7', 'Inspector'), hint('?', 'Keys'),
-];
+
+// A command says in its approval what it starts on its own. That is the one part to know before approving it here.
+const unpromptedStep = (approval = ''): string | undefined => /[^.]*\bprompt\b[^.]*\./.exec(approval)?.[0].trim();
 
 export function createActionRouter(deps: ActionRouterDeps) {
-  const requestAction = (id: string, opts?: RequestActionOptions): void => {
-    const environment = deps.getEnvironment();
+  const openWebhooks = () => deps.openModal({
+    kind: 'picker', title: 'Dashboard webhooks', subtitle: DASHBOARD_WEBHOOKS_URL,
+    items: [{ id: 'back', label: 'Cancel' }, { id: 'open', label: 'Open in Dashboard' }],
+    selectedIndex: 0,
+    onPick(choice) {
+      deps.closeModal();
+      if (choice !== 'open') return;
+      const opened = launchDashboardUrl(deps, DASHBOARD_WEBHOOKS_URL);
+      deps.showToast(opened ? 'Opened Dashboard webhooks.' : `Open ${DASHBOARD_WEBHOOKS_URL} manually.`, opened ? 'success' : 'warning');
+    },
+  });
+
+  const launchResume = (dir: string) => {
+    const { saved, sessionOnly, launcherChanged } = deps.getAgentState();
+    const built = buildHomeCommandArgs({
+      id: 'resume', catalog: deps.catalog, tokens: deps.tokens, environment: deps.getEnvironment(), env: deps.env,
+      saved, sessionOnly, launcherChanged,
+    });
+    if (built.ok) deps.openInspectOrLaunch({ id: 'resume', title: 'Resume saved work', args: built.args, projectScoped: true, dir, approveLabel: 'Resume' });
+  };
+
+  const resume = () => {
     const snapshot = deps.getSnapshot();
     const savedWork = deps.getSavedWork();
+    if (!snapshot || savedWork.kind === 'none') {
+      deps.closeModal();
+      deps.showToast(snapshot ? 'No saved work in the inspected project.' : 'Inspect a project first (F2).');
+      return;
+    }
+    if (savedWork.kind === 'open-plan') { deps.closeModal(); deps.openDraft(); return; }
+    if (savedWork.kind === 'invalid') {
+      deps.openModal({ kind: 'notice', title: 'Saved receipt is unreadable', lines: ['.straddle-wizard/receipt.json', 'Wizard left the file unchanged.'] });
+      return;
+    }
+    if (savedWork.productionAllowed) launchResume(snapshot.root);
+    else deps.requireSandbox('Resume saved work', () => launchResume(snapshot.root));
+  };
 
-    if (id === 'workbench.environment') { deps.openModal({ kind: 'env', selectedIndex: environment === 'production' ? 1 : 0 }); return; }
-    if (id === 'workbench.agent') { deps.openModal({ kind: 'agent', autoPrompt: false, selectedIndex: 0 }); return; }
-    if (id === 'workbench.project') {
-      const target = snapshot?.root ?? '';
+  const openLive = () => { deps.closeModal(); deps.openInvestigateTab('live'); };
+  const direct: Readonly<Record<string, () => void>> = {
+    'workbench.environment': () => deps.openModal({ kind: 'env', selectedIndex: deps.getEnvironment() === 'production' ? 1 : 0 }),
+    'workbench.agent': () => deps.openModal({ kind: 'agent', autoPrompt: false, selectedIndex: 0 }),
+    'workbench.project'() {
+      const target = deps.getSnapshot()?.root ?? '';
       deps.openModal({ kind: 'inspect', path: target, editingPath: false, pathInput: target, selectedIndex: 0 });
-      return;
-    }
-    if (id === 'workbench.sandbox-key') { deps.openSandboxKeyModal(); return; }
-    if (id === 'dashboard.webhooks') {
-      deps.openModal({
-        kind: 'picker', title: 'Dashboard webhooks', subtitle: dashboardWebhooksGuidance(environment),
-        items: [{ id: 'back', label: 'Back' }, { id: 'open', label: 'Open in Dashboard' }],
-        selectedIndex: 0,
-        onPick: choice => {
-          deps.closeModal();
-          if (choice !== 'open') return;
-          const opened = launchDashboardUrl(deps, DASHBOARD_WEBHOOKS_URL);
-          deps.showToast(opened ? 'Opened Dashboard webhooks.' : `Open ${DASHBOARD_WEBHOOKS_URL} manually.`, opened ? 'success' : 'warning');
-        },
-      });
-      return;
-    }
-    if (id === 'workbench.privacy') { deps.openModal({ kind: 'privacy' }); return; }
-    if (id === 'workbench.keys') { deps.openModal({ kind: 'keys' }); return; }
+    },
+    'workbench.sandbox-key': deps.openSandboxKeyModal,
+    'workbench.privacy': () => deps.openModal({ kind: 'privacy' }),
+    'workbench.keys': () => deps.openModal({ kind: 'keys' }),
+    'dashboard.webhooks': openWebhooks,
+    ask: deps.openAskModal,
+    investigate: openLive,
+    'investigate.live': openLive,
+    quickstart() { deps.closeModal(); deps.requireSandbox('Quickstart', deps.openQuickstart); },
+    resume,
+  };
 
+  const launch = (id: string, title: string, approval: string | undefined, opts?: RequestActionOptions) => {
+    if (id === 'review' && !opts?.baseRef) {
+      deps.openModal({ kind: 'review-base', baseRef: 'HEAD^', dir: deps.getSnapshot()?.root });
+      return;
+    }
+    const pickClient = (clients: readonly McpClientName[], selectedIndex = 0) => deps.openModal({
+      kind: 'client-pick', title, clients, selectedIndex, onPick: client => requestAction(id, { ...opts, clientOverride: client }),
+    });
+    const requiredClients = clientsByAction[id];
+    if (requiredClients && !opts?.clientOverride) {
+      pickClient(requiredClients, Math.max(0, requiredClients.indexOf(deps.getSelectedSetupClient())));
+      return;
+    }
+    const { saved, sessionOnly, launcherChanged } = deps.getAgentState();
+    const built = buildHomeCommandArgs({
+      id, catalog: deps.catalog, tokens: deps.tokens, environment: deps.getEnvironment(), env: deps.env,
+      saved, sessionOnly, launcherChanged,
+      baseRef: opts?.baseRef, clientOverride: opts?.clientOverride, modeOverride: opts?.modeOverride,
+    });
+    if (!built.ok) {
+      if (built.reason === 'needs-review-client') pickClient(REVIEW_CLIENTS);
+      return;
+    }
+    deps.openInspectOrLaunch({
+      id, title, args: built.args, projectScoped: built.scoped,
+      dir: built.scoped ? deps.getSnapshot()?.root : undefined,
+      ...(id === 'review' ? { skillName: REVIEW_SKILL, report: REVIEW_REPORT } : {}),
+      unprompted: unpromptedStep(approval),
+    });
+  };
+
+  const requestAction = (id: string, opts?: RequestActionOptions): void => {
+    if (Object.hasOwn(direct, id)) { direct[id]!(); return; }
     const playbookId = findPlaybookId(id);
     if (playbookId) { deps.closeModal(); deps.openPlaybook(playbookId); return; }
-    if (id === 'ask') { deps.openAskModal(); return; }
-    if (id === 'investigate' || id === 'investigate.live') { deps.closeModal(); deps.openInvestigateTab('live'); return; }
-    if (id === 'quickstart') { deps.closeModal(); deps.requireSandbox('Quickstart', deps.openQuickstart); return; }
-    if (id === 'resume') {
-      if (!snapshot || savedWork.kind === 'none') {
-        deps.closeModal();
-        deps.showToast(snapshot ? 'No saved work in the inspected project.' : 'Inspect a project first (F2).');
-        return;
-      }
-      if (savedWork.kind === 'open-plan') { deps.closeModal(); deps.openDraft(); return; }
-      if (savedWork.kind === 'invalid') {
-        deps.openModal({
-          kind: 'notice',
-          title: 'Saved receipt is unreadable',
-          lines: ['Wizard left the file unchanged.', 'Back up the project and .straddle-wizard together before checking receipt.json.'],
-        });
-        return;
-      }
-      const runResume = () => {
-        const { saved, sessionOnly, launcherChanged } = deps.getAgentState();
-        const built = buildHomeCommandArgs({
-          id: 'resume', catalog: deps.catalog, tokens: deps.tokens, environment: deps.getEnvironment(), env: deps.env,
-          saved, sessionOnly, launcherChanged,
-        });
-        if (!built.ok) return;
-        deps.openInspectOrLaunch({
-          id: 'resume', title: 'Resume saved work', args: built.args, projectScoped: true, dir: snapshot.root,
-          gateLines: ['Checks current contract files and continues from the first unfinished step.'],
-          approveLabel: 'Resume',
-        });
-      };
-      if (environment === 'production' && !savedWork.productionAllowed) deps.requireSandbox('Resume saved work', runResume);
-      else runResume();
-      return;
-    }
-
     const command = deps.catalog.actions.find(action => action.id === id);
     if (!command) { deps.showToast(`Unknown action: ${id}`, 'warning'); return; }
-
-    const runWithEnv = () => {
-      if (id === 'review' && !opts?.baseRef) {
-        deps.openModal({ kind: 'review-base', baseRef: 'HEAD^', dir: deps.getSnapshot()?.root });
-        return;
-      }
-      const requiredClients = clientsByAction[id];
-      if (requiredClients && !opts?.clientOverride) {
-        const defaultIdx = Math.max(0, requiredClients.indexOf(deps.getSelectedSetupClient()));
-        deps.openModal({
-          kind: 'client-pick',
-          title: `Choose a client for ${command.title}`,
-          clients: requiredClients,
-          selectedIndex: defaultIdx,
-          onPick: client => requestAction(id, { ...opts, clientOverride: client }),
-        });
-        return;
-      }
-      const { saved, sessionOnly, launcherChanged } = deps.getAgentState();
-      const built = buildHomeCommandArgs({
-        id, catalog: deps.catalog, tokens: deps.tokens, environment: deps.getEnvironment(), env: deps.env,
-        saved, sessionOnly, launcherChanged,
-        baseRef: opts?.baseRef, clientOverride: opts?.clientOverride, modeOverride: opts?.modeOverride,
-      });
-      if (!built.ok) {
-        if (built.reason === 'needs-review-client') {
-          deps.openModal({
-            kind: 'client-pick',
-            title: 'Choose Claude Code or Codex for payment review',
-            clients: REVIEW_CLIENTS,
-            selectedIndex: 0,
-            onPick: client => requestAction(id, { ...opts, clientOverride: client }),
-          });
-        }
-        return;
-      }
-      const gateLines: string[] = [command.summary];
-      if (id === 'review') {
-        gateLines.push(`Runs read-only ${REVIEW_SKILL} against ${opts?.baseRef || 'HEAD^'} and writes ${REVIEW_REPORT}.`);
-      } else if (opts?.draftPreview) {
-        gateLines.push('Draft table choices are a what-if preview. Wizard forwards supported --client and --mode flags.');
-      }
-      if (command.approval && command.approval !== 'none') gateLines.push(command.approval);
-      deps.openInspectOrLaunch({
-        id, title: command.title, args: built.args, projectScoped: built.scoped,
-        dir: built.scoped ? deps.getSnapshot()?.root : undefined,
-        skillName: id === 'review' ? REVIEW_SKILL : undefined,
-        gateLines,
-      });
-    };
-
-    if (environment === 'production' && !isProductionAllowedHomeId(id)) {
-      deps.requireSandbox(command.title, runWithEnv);
-      return;
-    }
-    runWithEnv();
+    const title = actionTitle(command.title);
+    const run = () => launch(id, title, command.approval, opts);
+    if (isProductionAllowedHomeId(id)) run();
+    else deps.requireSandbox(title, run);
   };
 
   const handleHomeAction = (action: HomeActionId): void => {
@@ -207,22 +178,20 @@ export function createActionRouter(deps: ActionRouterDeps) {
       case 'resume': requestAction('resume'); return;
       case 'migrate':
         deps.openModal({
-          kind: 'picker', title: 'Migrate or adopt',
-          items: MIGRATE_FLOWS.map(f => ({ id: f.id, label: f.label, hint: f.hint })),
+          kind: 'picker', title: 'Migrate', items: MIGRATE_FLOWS,
           selectedIndex: 0, onPick: id => requestAction(id),
         });
         return;
       case 'add':
         deps.openModal({
-          kind: 'picker', title: 'Add a capability',
-          items: ADD_CAPABILITIES.map(slug => ({ id: `add.${slug}`, label: ADD_CAPABILITY_SPECS[slug].label, hint: ADD_CAPABILITY_SPECS[slug].summary })),
+          kind: 'picker', title: 'Add feature',
+          items: ADD_CAPABILITIES.map(slug => ({ id: `add.${slug}`, label: ADD_CAPABILITY_SPECS[slug].label })),
           selectedIndex: 0, onPick: id => requestAction(id),
         });
         return;
       case 'audit':
         deps.openModal({
-          kind: 'picker', title: 'Audit & review', subtitle: 'Read-only in Sandbox or Production',
-          items: AUDIT_FLOWS.map(f => ({ id: f.id, label: f.label, hint: f.hint })),
+          kind: 'picker', title: 'Audit & review', items: AUDIT_FLOWS,
           selectedIndex: 0, onPick: id => requestAction(id),
         });
         return;

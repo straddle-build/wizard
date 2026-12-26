@@ -1,25 +1,24 @@
-import { inset, text, widthOf, type Frame, type Key, type Rect, type TableColumn } from 'tui';
+import { basename } from 'node:path';
+import { inset, text, widthOf, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
 import { supportsTask, type AgentReadiness } from '../agent-choice.ts';
 import {
-  COMPANION_CAPABILITY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, PLUGIN_LOAD_MODE,
-  clientSetupCatalog, isClientName, type McpClientName,
+  CLIENT_LABEL, COMPANION_CAPABILITY, MCP_CLIENT_LABEL, MCP_CLIENT_NAMES, PLUGIN_INSTALL_CLIENTS, PLUGIN_LOAD_MODE,
+  isClientName, type ClientName, type McpClientName,
 } from '../clients.ts';
 import { mcpMethodForClient } from '../home.ts';
-import { drawButtons, drawInspectorNotes } from '../interactive-host.ts';
-import type { Note } from '../journey-tui.ts';
-import type { WizardEnvironment } from '../programs.ts';
-import { StraddleTable } from '../tui-shell.ts';
-import { createStraddleStyles, PALETTE, TONE_MARKS } from '../tui-theme.ts';
+import { hint, StraddleTable } from '../tui-shell.ts';
+import { createStraddleStyles, PALETTE, TONE_MARKS, type BadgeTone } from '../tui-theme.ts';
+import { sanitizeOneLine } from '../tui.ts';
+import { drawFacts, type Fact } from './facts.ts';
 import type { WorkbenchRepoSnapshot } from './types.ts';
 
 export type SandboxKeyStatus = 'not-checked' | 'checking' | 'connected' | 'not-set' | 'unknown';
 export type SetupClientAction = 'mcp.add' | 'mcp.remove' | 'install' | 'remove';
 
 export interface SetupViewContext {
-  readonly env: NodeJS.ProcessEnv;
-  readonly environment: WizardEnvironment;
   readonly snapshot: WorkbenchRepoSnapshot | null;
   readonly readiness: readonly AgentReadiness[] | null;
+  readonly activeAgent: ClientName | null;
   readonly sandboxKeyStatus: SandboxKeyStatus;
   readonly mono: boolean;
   readonly onClientAction: (action: SetupClientAction, client: McpClientName) => void;
@@ -30,6 +29,7 @@ export interface SetupViewContext {
 export interface SetupViewController {
   selectedClient(): McpClientName;
   focusTarget(): string;
+  footerEntries(): readonly KeyHelpEntry[];
   render(frame: Frame, rect: Rect, ctx: SetupViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: SetupViewContext): void;
   handleKey(key: Key, ctx: SetupViewContext): boolean;
@@ -62,40 +62,36 @@ function readinessTag(id: McpClientName, readiness: readonly AgentReadiness[] | 
   return entry.ready ? 'Ready' : (entry.reason ?? 'Needs setup');
 }
 
-// ---------- What is ready, and the one key that readies the next thing ----------
+// ---------- What is ready, and the key that readies what is not ----------
 
-interface SetupCheck {
-  readonly label: string;
-  readonly status: string;
-  readonly done: boolean;
-  // Left out while the answer is on its way, so the next step never flickers.
-  readonly next?: string;
-}
+type CheckState = 'done' | 'open' | 'pending';
+interface SetupCheck { readonly state: CheckState; readonly label: string; readonly short: string }
 
-function setupChecks({ readiness, snapshot, sandboxKeyStatus }: SetupViewContext): readonly SetupCheck[] {
-  const agent = Boolean(readiness?.some(entry => entry.ready));
-  const pending = sandboxKeyStatus === 'checking' || sandboxKeyStatus === 'not-checked';
-  return [
-    { label: 'Agent', status: readiness === null ? 'Checking…' : agent ? 'Ready' : 'None ready', done: agent, ...(readiness ? { next: 'F5 chooses a coding agent' } : {}) },
-    { label: 'Project', status: snapshot ? 'Inspected' : 'Not inspected', done: snapshot !== null, next: 'F2 inspects a project' },
-    { label: 'Sandbox key', status: KEY_STATUS[sandboxKeyStatus], done: sandboxKeyStatus === 'connected', ...(pending ? {} : { next: 'K connects a Sandbox key' }) },
-  ];
+const CHECK_MARKS: Record<CheckState, string> = { done: TONE_MARKS.success, open: TONE_MARKS.muted, pending: '…' };
+const CHECK_TONES: Record<CheckState, BadgeTone> = { done: 'success', open: 'paper', pending: 'muted' };
+const KEY_STATES: Record<SandboxKeyStatus, CheckState> = {
+  connected: 'done', 'not-set': 'open', unknown: 'open', checking: 'pending', 'not-checked': 'pending',
+};
+
+function agentCheck({ readiness, activeAgent }: SetupViewContext): SetupCheck {
+  if (readiness === null) return { state: 'pending', label: 'Agent', short: 'Agent' };
+  const ready = activeAgent !== null && readiness.some(entry => entry.name === activeAgent && entry.ready);
+  return ready ? { state: 'done', label: CLIENT_LABEL[activeAgent], short: 'Agent' } : { state: 'open', label: 'F5 Agent', short: 'F5 Agent' };
 }
 
 function drawReadiness(frame: Frame, rect: Rect, ctx: SetupViewContext) {
-  const checks = setupChecks(ctx);
   const styles = createStraddleStyles(ctx.mono);
-  const full = checks.map(({ label, status, done }) => `${done ? TONE_MARKS.success : TONE_MARKS.muted} ${label}: ${status}`);
-  const fits = full.reduce((sum, value) => sum + widthOf(value) + 3, -3) <= rect.columns;
-  let x = rect.x;
-  checks.forEach(({ label, done }, i) => {
-    const mark = done ? TONE_MARKS.success : TONE_MARKS.muted;
-    x = text(frame, x, rect.y, fits ? full[i]! : `${mark} ${label}`, styles.badge(done ? 'success' : 'paper', PALETTE.canvas), rect) + 3;
-  });
-  const step = checks.find(({ done }) => !done);
-  if (step && !step.next) return;
-  const ready = ctx.environment === 'production' ? 'Build: Esc, 1, then confirm Sandbox.' : 'Ready to build. Press Esc, then 1.';
-  text(frame, rect.x, rect.y + 1, step ? `Next: ${step.next}` : ready, styles.muted, rect);
+  const { snapshot, sandboxKeyStatus } = ctx;
+  const checks: readonly SetupCheck[] = [
+    agentCheck(ctx),
+    snapshot ? { state: 'done', label: sanitizeOneLine(basename(snapshot.root)), short: 'Project' } : { state: 'open', label: 'F2 Project', short: 'F2 Project' },
+    { state: KEY_STATES[sandboxKeyStatus], label: 'K Sandbox key', short: 'K Key' },
+  ];
+  const fits = checks.reduce((sum, { label }) => sum + widthOf(label) + 5, -3) <= rect.columns;
+  let { x } = rect;
+  for (const { state, label, short } of checks) {
+    x = text(frame, x, rect.y, `${CHECK_MARKS[state]} ${fits ? label : short}`, styles.badge(CHECK_TONES[state], PALETTE.canvas), rect) + (fits ? 3 : 2);
+  }
 }
 
 // ---------- Clients ----------
@@ -114,46 +110,35 @@ const CLIENT_COLUMNS: readonly ClientColumn[] = [
   { column: { label: 'Plugin', width: 8 }, minColumns: 72, cell: pluginCell },
 ];
 
-function clientNotes(id: McpClientName, ctx: SetupViewContext): Note[] {
-  const entry = clientSetupCatalog(ctx.env).find(item => item.id === id);
-  const section = (title: string, lines: readonly (string | undefined)[]): Note[] =>
-    [{ text: '' }, { text: title, tone: 'paper' }, ...lines.flatMap(line => line ? [{ text: line }] : [])];
-  return [
-    { label: 'Status', text: readinessTag(id, ctx.readiness) },
-    { label: 'MCP method', text: mcpMethodForClient(id) },
-    { label: 'Companion', text: companionCell(id) },
-    { label: 'Headless', text: headlessCell(id) },
-    { label: 'Plugin', text: pluginCell(id) },
-    ...section('SANDBOX KEY', [KEY_STATUS[ctx.sandboxKeyStatus], 'K enters, verifies or saves a Sandbox key.']),
-    ...(isClientName(id) ? section('COMPANION', [COMPANION_CAPABILITY[id].wake]) : []),
-    ...(entry ? section('NOTES', [entry.summary, entry.installSteps[0]]) : []),
-  ];
-}
+const clientFacts = (id: McpClientName, { readiness, sandboxKeyStatus }: SetupViewContext): readonly Fact[] => [
+  { label: 'Status', value: readinessTag(id, readiness) },
+  { label: 'MCP', value: mcpMethodForClient(id) },
+  { label: 'Companion', value: companionCell(id) },
+  { label: 'Headless', value: headlessCell(id) },
+  { label: 'Plugin', value: pluginCell(id) },
+  { label: 'Sandbox key', value: KEY_STATUS[sandboxKeyStatus] },
+];
 
 export function createSetupViewController(): SetupViewController {
   let selected: McpClientName = 'claude';
 
-  const buttonsFor = (ctx: SetupViewContext) => [
-    { id: 'setup-btn-mcp', label: 'M Register MCP', primary: true, onPress: () => ctx.onClientAction('mcp.add', selected) },
-    { id: 'setup-btn-key', label: 'K Sandbox key', onPress: ctx.onOpenSandboxKey },
-    ...(canInstall(selected) ? [{ id: 'setup-btn-plugin', label: 'I Install plugin', onPress: () => ctx.onClientAction('install', selected) }] : []),
-    { id: 'setup-btn-doctor', label: 'D Doctor', onPress: ctx.onDoctor },
-  ];
-
   return {
     selectedClient: () => selected,
     focusTarget: () => 'setup-clients-table',
+    footerEntries: () => [
+      hint('enter', 'Register MCP'), hint('K', 'Sandbox key'), ...(canInstall(selected) ? [hint('I', 'Plugin')] : []),
+      hint('D', 'Doctor'), hint('F7', 'Inspector'), hint('?', 'Keys'),
+    ],
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
       const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
       const pad = inner.rows >= 14 ? 1 : 0;
-      drawReadiness(frame, { ...inner, y: inner.y + pad, rows: 2 }, ctx);
+      drawReadiness(frame, { ...inner, y: inner.y + pad, rows: 1 }, ctx);
 
-      const top = inner.y + 2 + pad * 2;
-      const buttonRows = inner.rows >= 10 ? 2 : 0;
+      const top = inner.y + 1 + pad * 2;
       const columns = CLIENT_COLUMNS.filter(({ minColumns }) => inner.columns >= minColumns);
-      const room = Math.max(3, inner.y + inner.rows - top - buttonRows);
+      const room = Math.max(3, inner.y + inner.rows - top);
       StraddleTable(frame, { ...inner, y: top, rows: Math.min(room, MCP_CLIENT_NAMES.length + 1) }, {
         id: 'setup-clients-table', label: 'Coding clients and MCP support', value: '', highlighted: selected, autoFocus: true,
         columns: columns.map(({ column }) => column),
@@ -164,10 +149,9 @@ export function createSetupViewController(): SetupViewController {
           ctx.onClientAction('mcp.add', selected);
         },
       });
-      if (buttonRows) drawButtons(frame, { ...inner, y: inner.y + inner.rows - 1, rows: 1 }, ctx.mono, buttonsFor(ctx));
     },
 
-    renderInspector: (frame, rect, ctx) => drawInspectorNotes(frame, rect, 'setup', clientNotes(selected, ctx), createStraddleStyles(ctx.mono)),
+    renderInspector: (frame, rect, ctx) => drawFacts(frame, rect, 'setup', clientFacts(selected, ctx), ctx.mono),
 
     handleKey(key, ctx) {
       if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char') return false;

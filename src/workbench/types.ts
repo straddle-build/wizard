@@ -26,7 +26,9 @@ export interface WorkbenchLaunchRequest {
   readonly projectScoped: boolean;
   readonly dir?: string;
   readonly skillName?: string;
-  readonly gateLines: readonly string[];
+  readonly report?: string;
+  // What starts without another prompt once this is approved.
+  readonly unprompted?: string;
   readonly approveLabel?: string;
 }
 

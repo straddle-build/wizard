@@ -1,10 +1,11 @@
 import { text, truncate, type Frame, type Rect } from 'tui';
 import { resolveAgent, type AgentReadiness } from '../agent-choice.ts';
-import { askDocLinks, askHandoffLines, askPermissionNotice } from '../ask.ts';
+import { askHandoffLines, askPermissionNotice } from '../ask.ts';
 import { CLIENT_LABEL, type AskClientName, type ClientName } from '../clients.ts';
 import { dialogWidth, drawButtons, drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
 import { drawNotes, layoutNotes, notesDialog, type DialogSpec } from '../journey-tui.ts';
 import { looksPrivate } from '../log.ts';
+import { ASK_SKILL } from '../programs.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import type { WorkbenchHostOptions } from './types.ts';
@@ -39,13 +40,19 @@ export interface AskModalRuntime {
 
 const PRIVATE_WARNING = 'Remove the credential or payment ID before asking.';
 
+// Only what to paste, without the notes the command prints around it.
+function handoffText(question: string, key?: string): readonly string[] {
+  const lines = askHandoffLines(question, key);
+  return lines.slice(lines.indexOf(`Use the ${ASK_SKILL} skill.`));
+}
+
 function startAskStream(frame: Frame, state: AskModalState, client: AskClientName, rt: AskModalRuntime) {
   const controller = new AbortController();
   rt.setAskAbort(controller);
   state.phase = 'streaming';
   state.agentName = client;
   state.statusText = `Asking ${CLIENT_LABEL[client]} · Checking sources…`;
-  state.answerText = `${askPermissionNotice(client)}\nChecking sources…`;
+  state.answerText = askPermissionNotice(client);
   frame.redraw();
   const question = state.draft.trim();
   const confirmDownload = () => new Promise<boolean>(resolve => {
@@ -71,16 +78,16 @@ function startAskStream(frame: Frame, state: AskModalState, client: AskClientNam
     if (controller.signal.aborted) return;
     if (!result) {
       state.phase = 'input';
-      state.statusText = 'Cancelled. Your question is kept.';
+      state.statusText = 'Cancelled';
       frame.redraw();
       return;
     }
     state.phase = 'answer';
     if (result.answered) state.draft = '';
-    state.answerText = result.answered ? result.text : `${askPermissionNotice(client)}\n\n${result.text}`;
+    state.answerText = result.text;
     state.statusText = result.answered
       ? `Answered by ${CLIENT_LABEL[result.switchedTo ?? client]}`
-      : 'No answer returned · your question is kept';
+      : 'No answer returned';
     frame.redraw();
   }, err => {
     if (rt.getAskAbort() === controller) rt.setAskAbort(null);
@@ -117,17 +124,10 @@ function submitAsk(frame: Frame, state: AskModalState, rt: AskModalRuntime) {
     }
     if (resolved.kind === 'none') {
       state.phase = 'handoff';
-      state.blockedReason = resolved.blocked
-        ? `${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}`
-        : 'No coding agent is signed in for Ask.';
       state.lines = [
-        state.blockedReason,
-        'Your question was not sent to another agent.',
+        resolved.blocked ? `${CLIENT_LABEL[resolved.blocked.name]}: ${resolved.blocked.reason}` : 'No coding agent is signed in for Ask.',
         '',
-        'Relevant documentation:',
-        ...askDocLinks(question, rt.opts.env.STRADDLE_API_KEY),
-        '',
-        ...askHandoffLines(question, rt.opts.env.STRADDLE_API_KEY, resolved.blocked?.name),
+        ...handoffText(question, rt.opts.env.STRADDLE_API_KEY),
       ];
       frame.redraw();
     }
@@ -138,7 +138,7 @@ function submitAsk(frame: Frame, state: AskModalState, rt: AskModalRuntime) {
     rt.setAskAbort(controller);
     state.phase = 'streaming';
     state.statusText = 'Checking coding agents…';
-    state.answerText = 'Waiting for agent sign-in status…';
+    state.answerText = '';
     void rt.waitForReadiness().then(result => {
       if (rt.getAskAbort() === controller) rt.setAskAbort(null);
       if (controller.signal.aborted) return;
@@ -183,7 +183,7 @@ function answerDialog(frame: Frame, state: AskModalState, mono: boolean): Dialog
 function askField(frame: Frame, state: AskModalState, rt: AskModalRuntime): DialogSpec {
   return fieldDialog(frame, createStraddleStyles(rt.mono), {
     id: 'modal-ask', title: TITLE, problem: state.warning, keys: 'Enter Ask   Esc Close',
-    note: state.statusText || 'Public docs only. Leave out credentials and payment IDs.',
+    note: state.statusText,
     field: {
       label: 'Question', value: state.draft, placeholder: 'How do I retry a failed charge?',
       onValueChange: value => {
@@ -197,13 +197,10 @@ function askField(frame: Frame, state: AskModalState, rt: AskModalRuntime): Dial
 
 function chooseAskAgent(frame: Frame, bounds: Rect, state: AskModalState, rt: AskModalRuntime, onClose: () => void) {
   const agents = state.choices ?? [];
-  const openHandoff = () => Object.assign(state, { phase: 'handoff', lines: askHandoffLines(state.draft.trim(), rt.opts.env.STRADDLE_API_KEY) });
+  const openHandoff = () => Object.assign(state, { phase: 'handoff', lines: handoffText(state.draft.trim(), rt.opts.env.STRADDLE_API_KEY) });
   drawChoiceModal(frame, bounds, { mono: rt.mono, onClose }, state, {
     id: 'modal-ask', title: TITLE, body: state.blockedReason ? [{ text: state.blockedReason, tone: 'warning' }] : [],
-    options: [
-      ...agents.map(agent => ({ label: CLIENT_LABEL[agent], hint: askPermissionNotice(agent) })),
-      { label: 'Open in your agent', hint: 'Shows text to paste. Nothing is sent for you.' },
-    ],
+    options: [...agents.map(agent => ({ label: CLIENT_LABEL[agent] })), { label: 'Show handoff text' }],
     pick(index) {
       const agent = agents[index];
       if (agent) startAskStream(frame, state, agent, rt);
@@ -224,6 +221,6 @@ export function renderAskModal(frame: Frame, bounds: Rect, state: AskModalState,
   } else if (state.phase === 'choose-agent') chooseAskAgent(frame, bounds, state, rt, onClose);
   else if (state.phase === 'handoff') {
     const notes = state.lines.map(line => ({ text: line }));
-    drawModal(frame, bounds, notesDialog(frame, { id: 'modal-ask', title: TITLE, notes, styles: createStraddleStyles(rt.mono), toggle: [], close: onClose }), host);
+    drawModal(frame, bounds, notesDialog(frame, { id: 'modal-ask', title: 'Handoff text', notes, styles: createStraddleStyles(rt.mono), toggle: [], close: onClose }), host);
   } else drawModal(frame, bounds, answerDialog(frame, state, rt.mono), host);
 }

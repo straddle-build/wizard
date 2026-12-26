@@ -1,4 +1,4 @@
-import { paint, text, truncate, widthOf, type Frame, type Key, type Rect } from 'tui';
+import { paint, text, truncate, type Frame, type Key, type Rect } from 'tui';
 import { dialogWidth } from '../interactive-host.ts';
 import { PLAYBOOKS } from '../playbooks.ts';
 import { drawStraddleMatches, findMatch, StraddleDialog, StraddleInput } from '../tui-shell.ts';
@@ -8,8 +8,8 @@ import { sanitizeOneLine } from '../tui.ts';
 export interface PaletteEntry {
   readonly id: string;
   readonly title: string;
-  readonly hint: string;
-  readonly category: string;
+  // Searched, never shown.
+  readonly keywords: string;
 }
 
 export type PaletteModalState = {
@@ -27,31 +27,26 @@ export interface PaletteModalRuntime {
 
 const PALETTE_EXCLUDED = new Set(['home', 'which', 'skill.run', 'audit.area', 'playbook.list']);
 
+// A catalog title can go on after a comma. Here the name alone is enough.
+export const actionTitle = (title: string): string => title.split(',')[0]!;
+
 export function buildPaletteEntries(
   catalogActions: readonly { readonly id: string; readonly title: string; readonly summary: string }[],
 ): PaletteEntry[] {
-  const entries: PaletteEntry[] = [
-    { id: 'workbench.environment', title: 'Switch environment (Sandbox / Production)', hint: 'Session-only toggle', category: 'Session' },
-    { id: 'workbench.agent', title: 'Change coding agent', hint: 'Select Claude Code, Codex, or another agent', category: 'Session' },
-    { id: 'workbench.project', title: 'Select or inspect project directory', hint: 'Choose folder and confirm inspection', category: 'Session' },
-    { id: 'workbench.sandbox-key', title: 'Sandbox API key', hint: 'Enter, verify, or save a Sandbox key', category: 'Setup' },
-    { id: 'dashboard.webhooks', title: 'Open Dashboard webhooks', hint: 'Webhook setup, signing secrets, polling and replay', category: 'Setup' },
-    { id: 'workbench.privacy', title: 'Privacy and data', hint: 'See what Wizard reads and keeps local', category: 'Info' },
-    { id: 'workbench.keys', title: 'Keyboard shortcuts', hint: 'Show all Workbench keys', category: 'Info' },
+  return [
+    { id: 'workbench.environment', title: 'Environment', keywords: 'switch sandbox production' },
+    { id: 'workbench.agent', title: 'Coding agent', keywords: 'change select claude code codex' },
+    { id: 'workbench.project', title: 'Project', keywords: 'select inspect choose directory folder' },
+    { id: 'workbench.sandbox-key', title: 'Sandbox API key', keywords: 'enter verify save' },
+    { id: 'dashboard.webhooks', title: 'Dashboard webhooks', keywords: 'open signing secrets polling replay' },
+    { id: 'workbench.privacy', title: 'Privacy and data', keywords: 'reads local' },
+    { id: 'workbench.keys', title: 'Keyboard shortcuts', keywords: 'keys help' },
+    ...catalogActions.filter(({ id }) => !PALETTE_EXCLUDED.has(id)).map(({ id, title, summary }) => ({ id, title: actionTitle(title), keywords: `${title} ${summary}` })),
   ];
-  for (const action of catalogActions) {
-    if (PALETTE_EXCLUDED.has(action.id)) continue;
-    const category = action.id.startsWith('playbook.') ? 'Playbook'
-      : action.id.startsWith('add.') ? 'Add'
-        : action.id.startsWith('mcp.') || ['install', 'update', 'remove', 'doctor'].includes(action.id) ? 'Setup'
-          : 'Action';
-    entries.push({ id: action.id, title: action.title, hint: action.summary, category });
-  }
-  return entries;
 }
 
 function rankEntry(entry: PaletteEntry, tokens: readonly string[], fullQuery: string): number | null {
-  const haystack = `${entry.title} ${entry.id} ${entry.hint}`;
+  const haystack = `${entry.title} ${entry.id} ${entry.keywords}`;
   for (const tok of tokens) {
     if (findMatch(haystack, tok) < 0) return null;
   }
@@ -74,36 +69,28 @@ function filteredEntries(entries: readonly PaletteEntry[], query: string): Palet
     .map(item => item.entry);
 }
 
-// Most commands are actions, so only the other kinds are named.
-const tagOf = ({ category }: PaletteEntry) => category === 'Action' ? '' : category;
-
 function drawPaletteRow(frame: Frame, rect: Rect, entry: PaletteEntry, active: boolean, query: string) {
   const mono = isMonoFrame(frame);
   const styles = createStraddleStyles(mono);
   const style = active ? styles.rowSelected : styles.panel;
-  const bg = active ? PALETTE.chosen : PALETTE.card;
   paint(frame, rect, style);
   if (active) text(frame, rect.x, rect.y, '▎', style, rect);
-  const tag = rect.columns >= 52 ? tagOf(entry) : '';
-  if (tag) text(frame, rect.x + rect.columns - widthOf(tag) - 1, rect.y, tag, mono ? { ...styles.rowSelected, bold: false, inverse: active } : { fg: PALETTE.label, bg }, rect);
-  const label = truncate(entry.title, rect.columns - 2 - (tag ? widthOf(tag) + 1 : 0));
-  if (query) drawStraddleMatches(frame, rect.x + 1, rect.y, label, query, style, rect, mono ? { underline: true, bold: true } : { fg: PALETTE.wizard, bg, bold: true });
+  const label = truncate(entry.title, rect.columns - 2);
+  const match = mono ? { underline: true, bold: true } : { fg: PALETTE.wizard, bg: active ? PALETTE.chosen : PALETTE.card, bold: true };
+  if (query) drawStraddleMatches(frame, rect.x + 1, rect.y, label, query, style, rect, match);
   else text(frame, rect.x + 1, rect.y, label, style, rect);
 }
 
-// Draws the commands around the highlighted one, and what that one does below them.
+// Draws the commands around the highlighted one.
 function drawPaletteList(frame: Frame, rect: Rect, matches: readonly PaletteEntry[], state: PaletteModalState) {
-  const { panelMuted } = createStraddleStyles(isMonoFrame(frame));
   if (!matches.length) {
-    text(frame, rect.x, rect.y, truncate('No matching commands. Ctrl+U clears.', rect.columns), panelMuted, rect);
+    text(frame, rect.x, rect.y, 'No matches', createStraddleStyles(isMonoFrame(frame)).panelMuted, rect);
     return;
   }
   const at = Math.max(0, matches.findIndex(({ id }) => id === state.highlightedId));
-  const rows = Math.max(1, rect.rows - 2);
-  const first = Math.max(0, Math.min(at - Math.floor(rows / 2), matches.length - rows));
-  matches.slice(first, first + rows).forEach((entry, i) =>
+  const first = Math.max(0, Math.min(at - Math.floor(rect.rows / 2), matches.length - rect.rows));
+  matches.slice(first, first + rect.rows).forEach((entry, i) =>
     drawPaletteRow(frame, { ...rect, y: rect.y + i, rows: 1 }, entry, first + i === at, state.query.trim()));
-  if (rect.rows > 2) text(frame, rect.x, rect.y + rect.rows - 1, truncate(sanitizeOneLine(matches[at]!.hint), rect.columns), panelMuted, rect);
 }
 
 export function renderPaletteModal(frame: Frame, bounds: Rect, state: PaletteModalState, rt: PaletteModalRuntime): void {
@@ -126,7 +113,7 @@ export function renderPaletteModal(frame: Frame, bounds: Rect, state: PaletteMod
     onOpenChange: open => { if (!open) rt.onClose(); },
     renderContent(inner) {
       StraddleInput(frame, { ...inner, rows: 1 }, {
-        id: 'modal-palette-input', label: 'Filter commands', value: state.query, placeholder: 'Search commands, playbooks and settings', autoFocus: true, mono: rt.mono,
+        id: 'modal-palette-input', label: 'Filter commands', value: state.query, placeholder: 'Search', autoFocus: true, mono: rt.mono,
         onValueChange: value => {
           state.query = sanitizeOneLine(value);
           state.highlightedId = filteredEntries(rt.entries, state.query)[0]?.id ?? '';

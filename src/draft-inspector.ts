@@ -43,6 +43,52 @@ export function draftInspectorTitle(draftView: DraftViewState, selectedNode?: Ch
   return 'Draft Inspector';
 }
 
+interface InspectorRow { readonly text: string; readonly style: StyleInput }
+
+interface InspectorSection extends InspectorRow {
+  readonly rows: readonly InspectorRow[];
+  // The rows the sections above leave free for it.
+  readonly reserve?: number;
+}
+
+// Draws the title and the rows that fit, and returns how many it used. One row alone joins its title where space is short.
+function drawInspectorSection(frame: Frame, rect: Rect, { text: title, style, rows }: InspectorSection, tight: boolean, more: StyleInput): number {
+  const draw = (row: number, value: string, tone: StyleInput, indent = 0) =>
+    text(frame, rect.x + indent, rect.y + row, truncate(value, rect.columns - indent), tone, rect);
+  const beside = widthOf(title) + 1;
+  draw(0, title, style);
+  if (rect.rows < 2 || (tight && rows.length === 1 && beside + widthOf(rows[0]!.text) <= rect.columns)) {
+    if (beside < rect.columns) draw(0, rows[0]!.text, rows[0]!.style, beside);
+    return 1;
+  }
+  const shown = rows.length < rect.rows ? rows.length : rect.rows - 2;
+  rows.slice(0, shown).forEach((row, i) => draw(i + 1, row.text, row.style));
+  if (shown === rows.length) return 1 + shown;
+  draw(1 + shown, `+${rows.length - shown} more`, more);
+  return 2 + shown;
+}
+
+function inspectorSections({ impact, planLog, dirty }: DraftViewState, columns: number, mono: boolean, bg: Color, node?: ChainNode): readonly InspectorSection[] {
+  const heading: StyleInput = mono ? { bold: true } : { fg: PALETTE.paper, bg, bold: true };
+  const body: StyleInput = mono ? {} : { fg: PALETTE.body, bg };
+  const warn: StyleInput = mono ? { bold: true } : { fg: PALETTE.warning, bg, bold: true };
+  const accent: StyleInput = mono ? { bold: true } : { fg: PALETTE.wizard, bg, bold: true };
+  const row = (value: string, style: StyleInput): InspectorRow => ({ text: sanitizeOneLine(value), style });
+  const { changed, needsDecision, eventsSummary } = impact;
+  const sections: readonly InspectorSection[] = [
+    { ...row('CHANGED', accent), rows: changed.map(({ label, from, to }) => row(`${label}: ${from} → ${to}`, body)) },
+    {
+      ...row('FOLLOW-UP', warn), reserve: 1 + Math.min(2, needsDecision.length),
+      rows: needsDecision.map(({ field, label }) => row(field === 'plan' ? `Revise and re-approve: ${label}` : label, warn)),
+    },
+    { ...row('EVENTS', heading), reserve: 1, rows: wrap(sanitizeOneLine(eventsSummary), columns).map(line => row(line, body)) },
+    { ...row(`SELECTED NODE · ${node?.title}`, heading), rows: node ? [row(`${node.stateNote} · ${node.api}`, body)] : [] },
+    { ...row('PLAN DECISIONS', heading), rows: planLog.rows.map(entry => row(formatPlanRow(entry), planRowTone(entry.kind, bg, mono))) },
+  ];
+  const filled = sections.filter(({ rows }) => rows.length);
+  return filled.some(({ text: title }) => title !== 'EVENTS') ? filled : [{ ...row('STATUS', heading), rows: [row(dirty ? 'Edited' : 'No changes', body)] }, ...filled];
+}
+
 export function renderDraftInspector(
   frame: Frame,
   rect: Rect,
@@ -54,111 +100,16 @@ export function renderDraftInspector(
   const bg: Color = opts?.bg ?? PALETTE.card;
   if (!mono) paint(frame, rect, { fg: PALETTE.body, bg });
 
-  const headingStyle: StyleInput = mono ? { bold: true } : { fg: PALETTE.paper, bg, bold: true };
-  const labelStyle: StyleInput = mono ? { dim: true } : { fg: PALETTE.label, bg };
-  const bodyStyle: StyleInput = mono ? {} : { fg: PALETTE.body, bg };
-  const warnStyle: StyleInput = mono ? { bold: true } : { fg: PALETTE.warning, bg, bold: true };
-  const accentStyle: StyleInput = mono ? { bold: true } : { fg: PALETTE.wizard, bg, bold: true };
-
-  let row = 0;
-  const remaining = () => rect.rows - row;
-  const drawRow = (value: string, style: StyleInput) => {
-    if (row >= rect.rows) return;
-    text(frame, rect.x, rect.y + row, truncate(sanitizeOneLine(value), rect.columns), style, rect);
-    row += 1;
-  };
-  const drawSpacer = (neededAfter: number) => {
-    if (row > 0 && remaining() > neededAfter + 1) row += 1;
-  };
-
-  const { impact, planLog } = draftView;
-  const selectedNode = opts?.selectedNode;
-  const tight = rect.rows <= 13;
-  const hasChanged = impact.changed.length > 0;
-  const hasFollowUp = impact.needsDecision.length > 0;
-  const hasNode = Boolean(selectedNode);
-  const hasPlan = planLog.rows.length > 0;
-
-  const eventsSummary = sanitizeOneLine(impact.eventsSummary);
-  const followUpReserve = hasFollowUp ? 1 + Math.min(2, impact.needsDecision.length) : 0;
-  const eventsReserve = 1;
-
-  if (hasChanged && remaining() >= 2) {
-    drawRow('CHANGED', accentStyle);
-    const maxItems = Math.max(1, remaining() - followUpReserve - eventsReserve);
-    const overflow = impact.changed.length > maxItems;
-    const visibleCount = overflow ? Math.max(1, maxItems - 1) : impact.changed.length;
-    for (const change of impact.changed.slice(0, visibleCount)) {
-      drawRow(`${change.label}: ${change.from} → ${change.to}`, bodyStyle);
-    }
-    if (overflow) {
-      drawRow(`+${impact.changed.length - visibleCount} more changed`, labelStyle);
-    }
-  } else if (!hasChanged && !hasFollowUp && !hasNode && !hasPlan && remaining() >= 2) {
-    drawRow('STATUS', headingStyle);
-    drawRow(draftView.dirty ? 'Draft edited' : 'Draft matches baseline', labelStyle);
-  }
-
-  // FOLLOW-UP stays independent of CHANGED so stale SDKs or plan conflicts still surface without an edit.
-  if (hasFollowUp && remaining() >= 2) {
-    if (!tight) drawSpacer(Math.min(3, 1 + impact.needsDecision.length) + eventsReserve);
-    drawRow('FOLLOW-UP', warnStyle);
-    const canWrap = !tight && remaining() >= impact.needsDecision.length * 2 + eventsReserve + (hasPlan ? 3 : 0);
-    const maxFollowUps = Math.max(1, remaining() - eventsReserve);
-    const overflow = impact.needsDecision.length > maxFollowUps;
-    const visible = overflow ? Math.max(1, maxFollowUps - 1) : impact.needsDecision.length;
-    for (const item of impact.needsDecision.slice(0, visible)) {
-      const lineText = item.field === 'plan'
-        ? `Revise and re-approve: ${sanitizeOneLine(item.label)}`
-        : `${sanitizeOneLine(item.label)}: ${sanitizeOneLine(item.reason)}`;
-      if (canWrap) {
-        for (const wrapped of wrap(lineText, rect.columns).slice(0, 2)) {
-          if (remaining() <= eventsReserve) break;
-          drawRow(wrapped, warnStyle);
-        }
-      } else {
-        drawRow(lineText, warnStyle);
-      }
-    }
-    if (overflow) drawRow(`+${impact.needsDecision.length - visible} more follow-up`, labelStyle);
-  }
-
-  if (eventsSummary && remaining() >= 1) {
-    if (tight || remaining() <= 2) {
-      const prefix = 'EVENTS ';
-      const value = truncate(eventsSummary, Math.max(0, rect.columns - widthOf(prefix)));
-      text(frame, rect.x, rect.y + row, prefix, headingStyle, rect);
-      text(frame, rect.x + widthOf(prefix), rect.y + row, value, bodyStyle, rect);
-      row += 1;
-    } else {
-      drawSpacer(2);
-      drawRow('EVENTS', headingStyle);
-      for (const wrapped of wrap(eventsSummary, rect.columns).slice(0, 2)) {
-        if (remaining() <= 0) break;
-        drawRow(wrapped, bodyStyle);
-      }
-    }
-  }
-
-  if (selectedNode && remaining() >= 2) {
-    if (!tight) drawSpacer(3);
-    drawRow(`SELECTED NODE · ${sanitizeOneLine(selectedNode.title)}`, headingStyle);
-    drawRow(`${sanitizeOneLine(selectedNode.stateNote)} · ${sanitizeOneLine(selectedNode.api)}`, bodyStyle);
-    if (remaining() >= 1) drawRow(sanitizeOneLine(selectedNode.keyRule), labelStyle);
-  }
-
-  // Reserve ✓ strictly for developer-confirmed 'answer' rows; recommendations/assumptions stay neutral '·'.
-  if (hasPlan && remaining() >= 2) {
-    if (!tight) drawSpacer(Math.min(4, 1 + planLog.rows.length));
-    drawRow('PLAN DECISIONS', headingStyle);
-    const maxPlan = remaining();
-    const overflow = planLog.rows.length > maxPlan;
-    const visible = overflow ? Math.max(1, maxPlan - 1) : planLog.rows.length;
-    for (const planRow of planLog.rows.slice(0, visible)) {
-      drawRow(formatPlanRow(planRow), planRowTone(planRow.kind, bg, mono));
-    }
-    if (overflow) drawRow(`+${planLog.rows.length - visible} more decisions`, labelStyle);
-  }
+  const more: StyleInput = mono ? { dim: true } : { fg: PALETTE.label, bg };
+  const sections = inspectorSections(draftView, rect.columns, mono, bg, opts?.selectedNode);
+  const tight = sections.reduce((sum, { rows }) => sum + rows.length + 2, -1) > rect.rows;
+  let used = 0;
+  sections.forEach((section, i) => {
+    const below = sections.slice(i + 1).reduce((sum, { reserve = 0 }) => sum + reserve, 0);
+    const room = rect.rows - used - below;
+    const gap = used && !tight && room > 2 ? 1 : 0;
+    if (room > gap) used += gap + drawInspectorSection(frame, { ...rect, y: rect.y + used + gap, rows: room - gap }, section, tight, more);
+  });
 }
 
 export function drawDraftInspectorPane(
