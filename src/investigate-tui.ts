@@ -16,8 +16,6 @@ import { sanitizeOneLine } from './tui.ts';
 
 export interface LiveLookupViewContext {
   readonly mono: boolean;
-  // For a host whose title does not already say what this is.
-  readonly heading?: string;
   // Left out when nothing has settled it yet, so the form asks.
   readonly environment?: WizardEnvironment;
   readonly scope?: LiveLookupScopeInfo;
@@ -185,11 +183,11 @@ interface ChoiceField<T extends string> {
 }
 
 const choiceField = <T extends string>(
-  frame: Frame, styles: StraddleStyles, form: LookupForm, { id, label, value, items, yields, gapAfter = true, choose, next }: ChoiceField<T>,
+  frame: Frame, form: LookupForm, { id, label, value, items, yields, gapAfter = true, choose, next }: ChoiceField<T>,
 ): Field => ({
   label, rows: items.length, min: 1, yields, gapAfter,
   draw: area => StraddleRadioGroup(frame, area, {
-    id, label, value, highlighted: value, items, style: styles.base, autoFocus: id === LOOKUP_TARGET,
+    id, label, value, highlighted: value, items, autoFocus: id === LOOKUP_TARGET,
     onValueChange: (chosen, { key }) => {
       choose(chosen as T);
       form.problem = undefined;
@@ -227,14 +225,9 @@ const fixedField = (frame: Frame, styles: StraddleStyles, label: string, value: 
   draw: area => { text(frame, area.x, area.y, truncate(sanitizeOneLine(value), area.columns), styles.base, area); },
 });
 
-function headingFields(frame: Frame, styles: StraddleStyles, heading: string | undefined): Field[] {
-  if (!heading) return [];
-  return [{ rows: 1, min: 0, gapAfter: true, draw: area => { text(frame, area.x, area.y, truncate(heading, area.columns), styles.heading, area); } }];
-}
-
-function environmentFields(frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
+function environmentFields(frame: Frame, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
   if (ctx.environment) return [];
-  return [choiceField(frame, styles, form, {
+  return [choiceField(frame, form, {
     id: LOOKUP_ENV, label: 'Environment', value: form.environment, items: ENVIRONMENTS, yields: 3,
     choose: value => { form.environment = value; },
     next: () => frame.focus(LOOKUP_TARGET),
@@ -251,7 +244,7 @@ function lookupTargetFields(frame: Frame, styles: StraddleStyles, form: LookupFo
   const { target, scope } = ctx;
   if (target) return [fixedField(frame, styles, 'Read', target.kind === 'payments' ? `Recent ${target.limit} payments` : `${target.kind} ${target.id}`)];
   const { kind } = form;
-  const choice = (next: () => void) => choiceField(frame, styles, form, {
+  const choice = (next: () => void) => choiceField(frame, form, {
     id: LOOKUP_TARGET, label: 'Read', value: kind, items: LOOKUP_TARGETS, yields: 4, gapAfter: kind === 'payments',
     choose: value => { form.kind = value; }, next,
   });
@@ -271,7 +264,7 @@ function lookupScopeFields(frame: Frame, styles: StraddleStyles, form: LookupFor
   if (integrationType) {
     fields.push(fixedField(frame, styles, 'Scope', LOOKUP_SCOPES.find(({ value }) => value === integrationType)!.label));
   } else if (!error) {
-    fields.push(choiceField(frame, styles, form, {
+    fields.push(choiceField(frame, form, {
       id: LOOKUP_SCOPE, label: 'Scope', value: scopeOf(form, ctx), items: scopesFor(ctx), yields: 2,
       choose: value => { form.picked = value; },
       next: () => afterScope(frame, form, ctx),
@@ -292,8 +285,7 @@ function drawLookupForm(frame: Frame, rect: Rect, styles: StraddleStyles, form: 
     previewRead(form, ctx);
   }
   drawFields(frame, rect, [
-    ...headingFields(frame, styles, ctx.heading),
-    ...environmentFields(frame, styles, form, ctx),
+    ...environmentFields(frame, form, ctx),
     ...lookupTargetFields(frame, styles, form, ctx),
     ...lookupScopeFields(frame, styles, form, ctx),
     ...problemField(frame, rect.columns, form.problem ?? ctx.scope?.error, styles),

@@ -1,14 +1,15 @@
 import { statSync } from 'node:fs';
-import { text, truncate, wrap, type Frame, type Rect } from 'tui';
+import type { Frame, Rect } from 'tui';
 import type { AgentReadiness } from '../agent-choice.ts';
 import { CLIENT_LABEL, CLIENT_NAMES, MCP_CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
 import { wizardCommandPrefix } from '../command.ts';
 import { agentCapabilitiesHint, resolveDirectoryPath } from '../home.ts';
+import { drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
+import { letter, notesDialog, type Note } from '../journey-tui.ts';
 import { PRODUCTION_WARNING_COPY, REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
 import { REVIEW_REPORT } from '../review.ts';
 import { privacyLines } from '../revision.ts';
-import { StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleScrollArea } from '../tui-shell.ts';
-import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
+import { createStraddleStyles } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
 import { renderAskModal, type AskModalRuntime, type AskModalState } from './modal-ask.ts';
 import { renderPaletteModal, type PaletteEntry, type PaletteModalState } from './modal-palette.ts';
@@ -41,11 +42,13 @@ export type ModalState =
   | { readonly kind: 'agent'; readonly autoPrompt: boolean; selectedIndex: number }
   | { readonly kind: 'env'; selectedIndex: number }
   | { readonly kind: 'sandbox-switch'; readonly taskLabel: string; selectedIndex: number; readonly onConfirm: () => void }
-  | { readonly kind: 'picker'; readonly title: string; readonly subtitle: string; readonly items: readonly PickerItem[]; selectedIndex: number; readonly onPick: (id: string) => void }
+  | { readonly kind: 'picker'; readonly title: string; readonly subtitle?: string; readonly items: readonly PickerItem[]; selectedIndex: number; readonly onPick: (id: string) => void }
   | { readonly kind: 'review-base'; baseRef: string; error?: string; readonly dir?: string }
   | { readonly kind: 'client-pick'; readonly title: string; readonly clients: readonly McpClientName[]; selectedIndex: number; readonly onPick: (client: McpClientName) => void }
   | { readonly kind: 'launch'; readonly request: WorkbenchLaunchRequest; selectedIndex: number }
   | { readonly kind: 'notice'; readonly title: string; readonly lines: readonly string[] };
+
+type ModalOf<K extends ModalState['kind']> = Extract<ModalState, { kind: K }>;
 
 export interface ModalRenderRuntime extends AskModalRuntime, SandboxKeyModalRuntime {
   readonly entries: readonly PaletteEntry[];
@@ -63,374 +66,192 @@ export interface ModalRenderRuntime extends AskModalRuntime, SandboxKeyModalRunt
   readonly onApproveLaunch: (request: WorkbenchLaunchRequest) => void;
 }
 
-const KEY_HELP_LINES: readonly string[] = [
-  'Navigation',
-  '  [ / ]          Switch top tabs (Home, Workspace, Investigate, Setup)',
-  '  S              Cycle sub-tabs inside Workspace or Investigate',
-  '  Tab / Arrows   Move focus and navigate lists or tables',
-  '  Esc            Close modal, revert dirty Draft, or return Home',
-  '',
-  'Global Shortcuts',
-  '  Ctrl+P / K     Command palette (fuzzy action search)',
-  '  F1 / ?         Keyboard shortcuts',
-  '  F2             Select or inspect project directory',
-  '  F4             Ask Public Docs',
-  '  F5             Change coding agent',
-  '  F7             Toggle Inspector pane / narrow Inspector modal',
-  '  F10            Switch environment (Sandbox / Production)',
-  '  P              Privacy and data',
-  '  Ctrl+C         Exit Straddle Wizard cleanly',
+const KEY_HELP: readonly Note[] = [
+  { text: 'MOVE', tone: 'paper' },
+  { label: '[ ]', text: 'Switch tabs' },
+  { label: 'S', text: 'Switch views inside Workspace or Investigate' },
+  { label: 'Tab ↑↓', text: 'Move between controls, lists and tables' },
+  { label: 'Esc', text: 'Close a dialog, revert Draft edits, or return Home' },
+  { text: '' },
+  { text: 'ANYWHERE', tone: 'paper' },
+  { label: 'Ctrl+P', text: 'Command palette, also Ctrl+K' },
+  { label: 'F1 ?', text: 'Keyboard shortcuts' },
+  { label: 'F2', text: 'Choose and inspect a project' },
+  { label: 'F4', text: 'Ask public docs' },
+  { label: 'F5', text: 'Change coding agent' },
+  { label: 'F7', text: 'Inspector' },
+  { label: 'F10', text: 'Switch between Sandbox and Production' },
+  { label: 'P', text: 'Privacy and data' },
+  { label: 'Ctrl+C', text: 'Exit Wizard' },
 ];
 
-function renderLinesDialog(frame: Frame, bounds: Rect, id: string, title: string, lines: readonly string[], mono: boolean, onClose: () => void) {
-  StraddleDialog(frame, bounds, {
-    id, title, open: true,
-    width: Math.min(76, bounds.columns),
-    height: Math.min(20, bounds.rows),
-    mono,
-    onOpenChange: open => { if (!open) onClose(); },
-    renderContent: inner => {
-      const wrapped = lines.flatMap(l => (l ? wrap(sanitizeOneLine(l), Math.max(10, inner.columns)) : ['']));
-      const scrollRows = Math.max(1, inner.rows - (inner.rows >= 4 ? 2 : 0));
-      StraddleScrollArea(frame, { ...inner, rows: scrollRows }, { id: `${id}-scroll`, label: title, lines: wrapped, autoFocus: true });
-      if (inner.rows >= 4) {
-        StraddleButton(frame, { x: inner.x, y: inner.y + inner.rows - 1, columns: Math.min(14, inner.columns), rows: 1 }, {
-          id: `${id}-close`, label: 'Close', primary: true, mono, onPress: onClose,
-        });
-      }
-    },
-  });
+function drawNotesModal(frame: Frame, bounds: Rect, rt: ModalRenderRuntime, id: string, title: string, notes: readonly Note[], toggle: readonly string[] = []) {
+  const styles = createStraddleStyles(rt.mono);
+  drawModal(frame, bounds, notesDialog(frame, { id, title, notes, styles, toggle, close: rt.onClose }), rt);
 }
 
-function renderInspectModal(frame: Frame, bounds: Rect, state: Extract<ModalState, { kind: 'inspect' }>, rt: ModalRenderRuntime) {
-  const styles = createStraddleStyles(rt.mono);
-  StraddleDialog(frame, bounds, {
-    id: 'modal-inspect',
-    title: state.editingPath ? 'Choose project directory' : 'Inspect this project?',
-    open: true,
-    width: Math.min(74, bounds.columns),
-    height: Math.min(14, bounds.rows),
-    mono: rt.mono,
-    onOpenChange: open => { if (!open) rt.onClose(); },
-    renderContent: inner => {
-      if (inner.rows < 2) return;
-      if (state.editingPath) {
-        let y = inner.y;
-        if (inner.rows >= 4) text(frame, inner.x, y++, truncate(`Current: ${rt.cwd}`, inner.columns), styles.panelMuted, inner);
-        StraddleInput(frame, { x: inner.x, y: y++, columns: inner.columns, rows: 1 }, {
-          id: 'modal-inspect-path',
-          label: 'Project directory',
-          value: state.pathInput,
-          placeholder: 'Enter path to a project directory…',
-          autoFocus: true,
-          mono: rt.mono,
-          onValueChange: value => { state.pathInput = value; state.error = undefined; },
-          onSubmit: value => {
-            const candidate = resolveDirectoryPath(rt.cwd, value);
-            let isDir = false;
-            try { isDir = Boolean(statSync(candidate, { throwIfNoEntry: false })?.isDirectory()); } catch { isDir = false; }
-            if (!isDir) {
-              state.error = `Not an accessible directory: ${sanitizeOneLine(candidate)}`;
-              return;
-            }
-            state.path = candidate;
-            state.pathInput = candidate;
-            state.editingPath = false;
-            state.error = undefined;
-            state.selectedIndex = 0;
-            if (state.pendingLaunch) state.pendingLaunch = { ...state.pendingLaunch, dir: candidate };
-          },
-        });
-        if (state.error && y < inner.y + inner.rows) {
-          text(frame, inner.x, y, truncate(state.error, inner.columns), styles.badge('warning', PALETTE.card), inner);
+const plainNotes = (lines: readonly string[]) => lines.map((line): Note => ({ text: line }));
+
+function isDirectory(path: string): boolean {
+  try {
+    return Boolean(statSync(path, { throwIfNoEntry: false })?.isDirectory());
+  } catch {
+    return false;
+  }
+}
+
+const notDirectory = (path: string) => `Not an accessible directory: ${sanitizeOneLine(path)}`;
+
+function renderDirectoryModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'>, rt: ModalRenderRuntime) {
+  drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
+    id: 'modal-inspect', title: 'Choose project directory', lead: `Current: ${rt.cwd}`, problem: state.error, keys: 'Enter Continue   Esc Cancel',
+    field: {
+      label: 'Project directory', value: state.pathInput, placeholder: 'Path to a project directory',
+      onValueChange: value => { state.pathInput = value; state.error = undefined; },
+      onSubmit: value => {
+        const candidate = resolveDirectoryPath(rt.cwd, value);
+        if (!isDirectory(candidate)) {
+          state.error = notDirectory(candidate);
+          return;
         }
-        return;
-      }
-
-      let y = inner.y;
-      text(frame, inner.x, y++, truncate(state.path, inner.columns), styles.heading, inner);
-      if (state.error && y < inner.y + inner.rows - 2) {
-        text(frame, inner.x, y++, truncate(state.error, inner.columns), styles.badge('warning', PALETTE.card), inner);
-      } else if (y < inner.y + inner.rows - 3) {
-        text(frame, inner.x, y++, truncate('Reads manifests and non-sensitive source files locally. No edits.', inner.columns), styles.panelMuted, inner);
-      }
-      const items = [
-        { value: 'inspect', label: 'Inspect this directory' },
-        { value: 'change', label: 'Choose another directory…' },
-        ...(rt.snapshot ? [{ value: 'clear', label: 'Clear selected project' }] : []),
-        { value: 'cancel', label: 'Cancel' },
-      ];
-      StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-        id: 'modal-inspect-list',
-        label: 'Inspect options',
-        items,
-        value: '',
-        highlighted: items[state.selectedIndex]?.value ?? 'inspect',
-        autoFocus: true,
-        onHighlight: value => { state.selectedIndex = Math.max(0, items.findIndex(i => i.value === value)); },
-        onValueChange: value => {
-          if (value === 'cancel') { rt.onClose(); return; }
-          if (value === 'clear') { rt.onClearProject(); return; }
-          if (value === 'change') { state.editingPath = true; state.pathInput = state.path; state.error = undefined; return; }
-          let isDir = false;
-          try { isDir = Boolean(statSync(state.path, { throwIfNoEntry: false })?.isDirectory()); } catch { isDir = false; }
-          if (!isDir) { state.error = `Not an accessible directory: ${sanitizeOneLine(state.path)}`; return; }
-          const launch = state.pendingLaunch ? { ...state.pendingLaunch, dir: state.path } : undefined;
-          rt.onInspectDirectory(state.path, state.pendingTab, launch);
-        },
-      });
+        Object.assign(state, { path: candidate, pathInput: candidate, editingPath: false, error: undefined, selectedIndex: 0 });
+        if (state.pendingLaunch) state.pendingLaunch = { ...state.pendingLaunch, dir: candidate };
+      },
     },
-  });
+  }), rt);
 }
 
-function renderAgentModal(frame: Frame, bounds: Rect, state: Extract<ModalState, { kind: 'agent' }>, rt: ModalRenderRuntime) {
-  const styles = createStraddleStyles(rt.mono);
-  const byName = new Map<ClientName, AgentReadiness>((rt.readiness ?? []).map(r => [r.name, r]));
-  const ordered = state.autoPrompt ? CLIENT_NAMES.filter(name => byName.get(name)?.ready) : CLIENT_NAMES;
-  const items = ordered.map(name => {
-    const entry = byName.get(name);
-    const ready = Boolean(entry?.ready);
-    const status = rt.readiness === null ? 'Checking…' : ready ? (name === rt.activeAgent ? 'Active' : 'Ready') : 'Not ready';
-    const hint = agentCapabilitiesHint(name, ready, entry?.reason);
-    return { value: name, label: `${CLIENT_LABEL[name]} [${status}] · ${hint}` };
-  });
-
-  StraddleDialog(frame, bounds, {
-    id: 'modal-agent',
-    title: 'Choose your coding agent',
-    open: true,
-    width: Math.min(78, bounds.columns),
-    height: Math.min(16, bounds.rows),
-    mono: rt.mono,
-    onOpenChange: open => {
-      if (!open) {
-        if (state.autoPrompt) rt.onDismissAgentAutoPrompt();
-        rt.onClose();
-      }
-    },
-    renderContent: inner => {
-      let y = inner.y;
-      if (inner.rows >= 6) {
-        text(frame, inner.x, y++, truncate('Wizard remembers your choice for Ask, Plan, Integrate, Test, and Review where supported.', inner.columns), styles.panelMuted, inner);
-      }
-      StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-        id: 'modal-agent-list',
-        label: 'Coding agents',
-        items,
-        value: '',
-        highlighted: items[state.selectedIndex]?.value ?? items[0]!.value,
-        autoFocus: true,
-        onHighlight: value => { state.selectedIndex = Math.max(0, items.findIndex(i => i.value === value)); },
-        onValueChange: value => rt.onSelectAgent(value as ClientName),
-      });
-    },
-  });
-}
-
-function renderLaunchModal(frame: Frame, bounds: Rect, state: Extract<ModalState, { kind: 'launch' }>, rt: ModalRenderRuntime) {
-  const styles = createStraddleStyles(rt.mono);
-  const req = state.request;
-  const cmdLine = `${wizardCommandPrefix({ env: rt.opts.env })} ${req.args.join(' ')}`;
-  const items = [
-    { value: 'cancel', label: 'Cancel' },
-    { value: 'approve', label: req.approveLabel ?? 'Launch' },
+function renderInspectModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'>, rt: ModalRenderRuntime) {
+  const inspect = () => {
+    if (!isDirectory(state.path)) {
+      state.error = notDirectory(state.path);
+      return;
+    }
+    rt.onInspectDirectory(state.path, state.pendingTab, state.pendingLaunch && { ...state.pendingLaunch, dir: state.path });
+  };
+  const change = () => Object.assign(state, { editingPath: true, pathInput: state.path, error: undefined });
+  const options = [
+    { label: 'Inspect this directory', run: inspect },
+    { label: 'Choose another directory…', run: change },
+    ...(rt.snapshot ? [{ label: 'Clear selected project', run: rt.onClearProject }] : []),
+    { label: 'Cancel', run: rt.onClose },
   ];
-  StraddleDialog(frame, bounds, {
-    id: 'modal-launch',
-    title: req.title,
-    open: true,
-    width: Math.min(78, bounds.columns),
-    height: Math.min(18, bounds.rows),
-    mono: rt.mono,
-    onOpenChange: open => { if (!open) rt.onClose(); },
-    renderContent: inner => {
-      const lines = [
-        `Command: ${cmdLine}`,
-        ...(req.dir ? [`Project: ${req.dir}`] : []),
-        ...(req.skillName ? [`Skill: ${req.skillName}`] : []),
-        ...req.gateLines,
-      ].flatMap(line => wrap(sanitizeOneLine(line), inner.columns - 1));
-      const infoRows = inner.rows - 3;
-      const listY = inner.y + Math.min(lines.length, infoRows) + 1;
-      StraddleListbox(frame, { x: inner.x, y: listY, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - listY) }, {
-        id: 'modal-launch-choice',
-        label: 'Confirm launch',
-        items,
-        value: '',
-        highlighted: items[state.selectedIndex]?.value ?? 'cancel',
-        autoFocus: true,
-        onHighlight: value => { state.selectedIndex = value === 'approve' ? 1 : 0; },
-        onValueChange: value => {
-          if (value === 'approve') rt.onApproveLaunch(req);
-          else rt.onClose();
-        },
-      });
-      if (lines.length > infoRows) {
-        StraddleScrollArea(frame, { ...inner, rows: infoRows }, {
-          id: 'modal-launch-details', label: 'Launch details', lines,
-        });
-      } else {
-        lines.forEach((line, i) => text(frame, inner.x, inner.y + i, line, i === 0 ? styles.heading : styles.panelMuted, inner));
-      }
-    },
+  drawChoiceModal(frame, bounds, rt, state, {
+    id: 'modal-inspect', title: 'Inspect this project?', options, pick: index => options[index]!.run(),
+    body: [
+      { text: state.path, tone: 'paper' },
+      state.error ? { text: `× ${state.error}`, tone: 'danger' }
+        : { text: 'Reads manifests and non-sensitive source files locally. No edits.', tone: 'muted' },
+    ],
   });
+}
+
+function agentStatus(name: ClientName, entry: AgentReadiness | undefined, rt: ModalRenderRuntime): string {
+  if (rt.readiness === null) return 'Checking…';
+  if (!entry?.ready) return 'Not ready';
+  return name === rt.activeAgent ? 'Active' : 'Ready';
+}
+
+const AGENT_COLUMNS = Math.max(...CLIENT_NAMES.map(name => CLIENT_LABEL[name].length)) + 2;
+
+function renderAgentModal(frame: Frame, bounds: Rect, state: ModalOf<'agent'>, rt: ModalRenderRuntime) {
+  const byName = new Map(rt.readiness?.map(entry => [entry.name, entry]));
+  const names = state.autoPrompt ? CLIENT_NAMES.filter(name => byName.get(name)?.ready) : CLIENT_NAMES;
+  const onClose = () => {
+    if (state.autoPrompt) rt.onDismissAgentAutoPrompt();
+    rt.onClose();
+  };
+  drawChoiceModal(frame, bounds, { mono: rt.mono, onClose }, state, {
+    id: 'modal-agent', title: 'Choose your coding agent', body: [{ text: 'Wizard remembers your choice.', tone: 'muted' }],
+    options: names.map(name => {
+      const entry = byName.get(name);
+      return {
+        label: `${CLIENT_LABEL[name].padEnd(AGENT_COLUMNS)}${agentStatus(name, entry, rt)}`,
+        hint: agentCapabilitiesHint(name, Boolean(entry?.ready), entry?.reason),
+      };
+    }),
+    pick: index => rt.onSelectAgent(names[index]!),
+  });
+}
+
+function renderLaunchModal(frame: Frame, bounds: Rect, state: ModalOf<'launch'>, rt: ModalRenderRuntime) {
+  const { request } = state;
+  drawChoiceModal(frame, bounds, rt, state, {
+    id: 'modal-launch', title: request.title,
+    body: [
+      { label: 'COMMAND', text: `${wizardCommandPrefix({ env: rt.opts.env })} ${request.args.join(' ')}`, tone: 'paper' },
+      ...(request.dir ? [{ label: 'PROJECT', text: request.dir }] : []),
+      ...(request.skillName ? [{ label: 'SKILL', text: request.skillName }] : []),
+      { text: '' }, ...plainNotes(request.gateLines),
+    ],
+    options: [{ label: 'Cancel' }, { label: request.approveLabel ?? 'Launch' }],
+    pick: index => index === 1 ? rt.onApproveLaunch(request) : rt.onClose(),
+  });
+}
+
+const PRODUCTION_NOTE: readonly Note[] = [{ text: PRODUCTION_WARNING_COPY, tone: 'warning' }];
+
+function renderEnvironmentModal(frame: Frame, bounds: Rect, state: ModalOf<'env'>, rt: ModalRenderRuntime) {
+  const active = (environment: WizardEnvironment) => rt.environment === environment ? ' (active)' : '';
+  drawChoiceModal(frame, bounds, rt, state, {
+    id: 'modal-env', title: 'Switch environment (this session only)', body: PRODUCTION_NOTE,
+    options: [
+      { label: `Sandbox${active('sandbox')}`, hint: 'Test data, full build and test flows' },
+      { label: `Production${active('production')}`, hint: 'Live account, read-only' },
+    ],
+    pick: index => rt.onSelectEnvironment(index === 1 ? 'production' : 'sandbox'),
+  });
+}
+
+function renderReviewBaseModal(frame: Frame, bounds: Rect, state: ModalOf<'review-base'>, rt: ModalRenderRuntime) {
+  drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
+    id: 'modal-review-base', title: 'Review payment changes (--base)', problem: state.error, keys: 'Enter Continue   Esc Cancel',
+    lead: `Runs ${REVIEW_SKILL} against HEAD and writes ${REVIEW_REPORT}.`,
+    field: {
+      label: 'Git base ref', value: state.baseRef, placeholder: 'HEAD^',
+      onValueChange: value => { state.baseRef = sanitizeOneLine(value); state.error = undefined; },
+      onSubmit: value => {
+        const raw = value.trim();
+        if (raw.startsWith('-') || /\s/.test(raw)) state.error = 'Git base ref cannot start with "-" or contain spaces.';
+        else rt.onSubmitReviewBase(raw || 'HEAD^', state.dir);
+      },
+    },
+  }), rt);
 }
 
 export function renderWorkbenchModal(frame: Frame, bounds: Rect, state: ModalState, rt: ModalRenderRuntime): void {
-  if (state.kind === 'none') return;
-  const styles = createStraddleStyles(rt.mono);
-
   switch (state.kind) {
+    case 'none': return;
     case 'palette':
-      renderPaletteModal(frame, bounds, state, {
-        entries: rt.entries, mono: rt.mono, onClose: rt.onClose, onDispatch: rt.onPaletteDispatch,
+      renderPaletteModal(frame, bounds, state, { entries: rt.entries, mono: rt.mono, onClose: rt.onClose, onDispatch: rt.onPaletteDispatch });
+      return;
+    case 'ask': return renderAskModal(frame, bounds, state, rt);
+    case 'sandbox-key': return renderSandboxKeyModal(frame, bounds, state, rt);
+    case 'keys': return drawNotesModal(frame, bounds, rt, 'modal-keys', 'Keyboard Shortcuts', KEY_HELP, ['f1', '?']);
+    case 'privacy': return drawNotesModal(frame, bounds, rt, 'modal-privacy', 'Privacy and data', plainNotes(privacyLines(rt.snapshot?.facts)), letter('p'));
+    case 'notice': return drawNotesModal(frame, bounds, rt, 'modal-notice', state.title, plainNotes(state.lines));
+    case 'inspect': return (state.editingPath ? renderDirectoryModal : renderInspectModal)(frame, bounds, state, rt);
+    case 'agent': return renderAgentModal(frame, bounds, state, rt);
+    case 'launch': return renderLaunchModal(frame, bounds, state, rt);
+    case 'env': return renderEnvironmentModal(frame, bounds, state, rt);
+    case 'review-base': return renderReviewBaseModal(frame, bounds, state, rt);
+    case 'sandbox-switch':
+      drawChoiceModal(frame, bounds, rt, state, {
+        id: 'modal-sandbox-switch', title: `${state.taskLabel} requires Sandbox`, body: PRODUCTION_NOTE,
+        options: [{ label: 'Cancel (stay in Production)' }, { label: 'Switch to Sandbox and continue' }],
+        pick: index => index === 1 ? state.onConfirm() : rt.onClose(),
       });
       return;
-    case 'ask':
-      renderAskModal(frame, bounds, state, rt);
-      return;
-    case 'sandbox-key':
-      renderSandboxKeyModal(frame, bounds, state, rt);
-      return;
-    case 'keys':
-      renderLinesDialog(frame, bounds, 'modal-keys', 'Keyboard Shortcuts', KEY_HELP_LINES, rt.mono, rt.onClose);
-      return;
-    case 'privacy':
-      renderLinesDialog(frame, bounds, 'modal-privacy', 'Privacy and Data', privacyLines(rt.snapshot?.facts), rt.mono, rt.onClose);
-      return;
-    case 'notice':
-      renderLinesDialog(frame, bounds, 'modal-notice', state.title, state.lines, rt.mono, rt.onClose);
-      return;
-    case 'inspect':
-      renderInspectModal(frame, bounds, state, rt);
-      return;
-    case 'agent':
-      renderAgentModal(frame, bounds, state, rt);
-      return;
-    case 'launch':
-      renderLaunchModal(frame, bounds, state, rt);
-      return;
-    case 'env': {
-      const items = [
-        { value: 'sandbox', label: `Sandbox${rt.environment === 'sandbox' ? ' [Active]' : ''} · Test data, full build & test flows` },
-        { value: 'production', label: `Production${rt.environment === 'production' ? ' [Active]' : ''} · Live account, read-only` },
-      ];
-      StraddleDialog(frame, bounds, {
-        id: 'modal-env', title: 'Switch environment (this session only)', open: true,
-        width: Math.min(76, bounds.columns), height: Math.min(13, bounds.rows), mono: rt.mono,
-        onOpenChange: open => { if (!open) rt.onClose(); },
-        renderContent: inner => {
-          let y = inner.y;
-          for (const w of wrap(PRODUCTION_WARNING_COPY, inner.columns)) {
-            if (y >= inner.y + inner.rows - 3) break;
-            text(frame, inner.x, y++, w, styles.badge('warning', PALETTE.card), inner);
-          }
-          StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-            id: 'modal-env-list', label: 'Environment', items, value: '',
-            highlighted: items[state.selectedIndex]?.value ?? 'sandbox', autoFocus: true,
-            onHighlight: value => { state.selectedIndex = value === 'production' ? 1 : 0; },
-            onValueChange: value => rt.onSelectEnvironment(value as WizardEnvironment),
-          });
-        },
+    case 'picker':
+      drawChoiceModal(frame, bounds, rt, state, {
+        id: 'modal-picker', title: state.title, body: state.subtitle ? [{ text: state.subtitle, tone: 'muted' }] : [],
+        options: state.items, pick: index => state.onPick(state.items[index]!.id),
       });
       return;
-    }
-    case 'sandbox-switch': {
-      const items = [
-        { value: 'cancel', label: 'Cancel (stay in Production)' },
-        { value: 'switch', label: 'Switch to Sandbox and continue' },
-      ];
-      StraddleDialog(frame, bounds, {
-        id: 'modal-sandbox-switch', title: `${state.taskLabel} requires Sandbox`, open: true,
-        width: Math.min(76, bounds.columns), height: Math.min(13, bounds.rows), mono: rt.mono,
-        onOpenChange: open => { if (!open) rt.onClose(); },
-        renderContent: inner => {
-          let y = inner.y;
-          for (const w of wrap(PRODUCTION_WARNING_COPY, inner.columns)) {
-            if (y >= inner.y + inner.rows - 3) break;
-            text(frame, inner.x, y++, w, styles.badge('warning', PALETTE.card), inner);
-          }
-          StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-            id: 'modal-sandbox-switch-list', label: 'Switch to Sandbox?', items, value: '',
-            highlighted: items[state.selectedIndex]?.value ?? 'cancel', autoFocus: true,
-            onHighlight: value => { state.selectedIndex = value === 'switch' ? 1 : 0; },
-            onValueChange: value => { if (value === 'switch') state.onConfirm(); else rt.onClose(); },
-          });
-        },
+    case 'client-pick':
+      drawChoiceModal(frame, bounds, rt, state, {
+        id: 'modal-client-pick', title: state.title, body: [],
+        options: state.clients.map(client => ({ label: MCP_CLIENT_LABEL[client] })), pick: index => state.onPick(state.clients[index]!),
       });
-      return;
-    }
-    case 'picker': {
-      const items = state.items.map(item => ({
-        value: item.id,
-        label: item.hint ? `${item.label} · ${item.hint}` : item.label,
-      }));
-      StraddleDialog(frame, bounds, {
-        id: 'modal-picker', title: state.title, open: true,
-        width: Math.min(76, bounds.columns), height: Math.min(16, bounds.rows), mono: rt.mono,
-        onOpenChange: open => { if (!open) rt.onClose(); },
-        renderContent: inner => {
-          let y = inner.y;
-          if (state.subtitle && inner.rows >= 5) {
-            for (const line of wrap(state.subtitle, inner.columns).slice(0, inner.rows - 2)) {
-              text(frame, inner.x, y++, line, styles.panelMuted, inner);
-            }
-          }
-          StraddleListbox(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(2, inner.y + inner.rows - y) }, {
-            id: 'modal-picker-list', label: state.title, items, value: '',
-            highlighted: items[state.selectedIndex]?.value ?? items[0]!.value, autoFocus: true,
-            onHighlight: value => { state.selectedIndex = Math.max(0, items.findIndex(i => i.value === value)); },
-            onValueChange: value => state.onPick(value),
-          });
-        },
-      });
-      return;
-    }
-    case 'review-base': {
-      StraddleDialog(frame, bounds, {
-        id: 'modal-review-base', title: 'Review payment changes (--base)', open: true,
-        width: Math.min(72, bounds.columns), height: Math.min(12, bounds.rows), mono: rt.mono,
-        onOpenChange: open => { if (!open) rt.onClose(); },
-        renderContent: inner => {
-          let y = inner.y;
-          if (inner.rows >= 5) {
-            text(frame, inner.x, y++, truncate(`Runs ${REVIEW_SKILL} against HEAD and writes ${REVIEW_REPORT}.`, inner.columns), styles.panelMuted, inner);
-          }
-          StraddleInput(frame, { x: inner.x, y: y++, columns: inner.columns, rows: 1 }, {
-            id: 'modal-review-base-input', label: 'Git base ref', value: state.baseRef, placeholder: 'HEAD^',
-            autoFocus: true, mono: rt.mono,
-            onValueChange: value => { state.baseRef = sanitizeOneLine(value); state.error = undefined; },
-            onSubmit: value => {
-              const raw = value.trim();
-              if (raw && (raw.startsWith('-') || /\s/.test(raw))) {
-                state.error = 'Git base ref cannot start with "-" or contain spaces.';
-                return;
-              }
-              rt.onSubmitReviewBase(raw || 'HEAD^', state.dir);
-            },
-          });
-          if (state.error && y < inner.y + inner.rows) {
-            text(frame, inner.x, y, truncate(state.error, inner.columns), styles.badge('warning', PALETTE.card), inner);
-          }
-        },
-      });
-      return;
-    }
-    case 'client-pick': {
-      const items = state.clients.map(c => ({ value: c, label: MCP_CLIENT_LABEL[c] }));
-      StraddleDialog(frame, bounds, {
-        id: 'modal-client-pick', title: state.title, open: true,
-        width: Math.min(58, bounds.columns), height: Math.min(15, bounds.rows), mono: rt.mono,
-        onOpenChange: open => { if (!open) rt.onClose(); },
-        renderContent: inner => {
-          StraddleListbox(frame, inner, {
-            id: 'modal-client-pick-list', label: state.title, items, value: '',
-            highlighted: items[state.selectedIndex]?.value ?? items[0]!.value, autoFocus: true,
-            onHighlight: value => { state.selectedIndex = Math.max(0, items.findIndex(i => i.value === value)); },
-            onValueChange: value => state.onPick(value as McpClientName),
-          });
-        },
-      });
-    }
   }
 }

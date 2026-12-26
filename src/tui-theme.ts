@@ -47,6 +47,11 @@ export const DOT_MATRIX_PRODUCTS: readonly DotMatrixProduct[] = [
 
 export type BadgeTone = 'paper' | 'wizard' | 'violet' | 'success' | 'warning' | 'danger' | 'muted';
 
+// One mark for one meaning on every screen and in every report, so a state never rests on its color.
+export const TONE_MARKS: Record<BadgeTone, string> = {
+  success: '✓', warning: '!', danger: '×', muted: '○', paper: '•', wizard: '•', violet: '•',
+};
+
 export interface StraddleThemeOptions {
   readonly mono?: boolean;
 }

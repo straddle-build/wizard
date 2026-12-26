@@ -236,14 +236,14 @@ export function createActionRouter(deps: ActionRouterDeps) {
       case 'resume': requestAction('resume'); return;
       case 'migrate':
         deps.openModal({
-          kind: 'picker', title: 'Migrate or adopt', subtitle: 'Choose how to integrate Straddle into this codebase',
+          kind: 'picker', title: 'Migrate or adopt',
           items: MIGRATE_FLOWS.map(f => ({ id: f.id, label: f.label, hint: f.hint })),
           selectedIndex: 0, onPick: id => requestAction(id),
         });
         return;
       case 'add':
         deps.openModal({
-          kind: 'picker', title: 'Add a capability', subtitle: 'Choose one Straddle capability to add',
+          kind: 'picker', title: 'Add a capability',
           items: ADD_CAPABILITIES.map(slug => ({ id: `add.${slug}`, label: ADD_CAPABILITY_SPECS[slug].label, hint: ADD_CAPABILITY_SPECS[slug].summary })),
           selectedIndex: 0, onPick: id => requestAction(id),
         });

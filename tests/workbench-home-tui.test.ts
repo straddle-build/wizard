@@ -1260,7 +1260,7 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.press(']'); // Investigate
   assert.equal(ctrl.getActiveTab(), 'Investigate');
   harness.press('s'); // Live Lookup
-  harness.assertContains('Guided live payment lookup');
+  harness.assertContains('L Preview read');
   harness.assertAbsent('****4821');
   assert.equal(runs.length, 0);
 

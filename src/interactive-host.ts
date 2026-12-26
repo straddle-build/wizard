@@ -1,10 +1,13 @@
-import { inset, paint, text, truncate, widthOf, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
+import { text, truncate, widthOf, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
 import { MAX_ONE_LINE } from './interactive-models.ts';
 import { createScreen, drawNotes, layoutNotes, letter, type DialogSpec, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import type { Input, Output } from './terminal.ts';
 import { isEnter } from './tui-app.ts';
-import { INSPECTOR_INLINE_MIN_COLUMNS, StraddleButton, StraddleDialog, StraddleListbox, StraddleMarkdown } from './tui-shell.ts';
+import {
+  dialogColumns, INSPECTOR_INLINE_MIN_COLUMNS, splitInspector, StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleMarkdown,
+  type StraddleInputOptions,
+} from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
 
@@ -33,11 +36,20 @@ export function pressViewKey<C>(view: InteractiveView<C>, key: Key, ctx: C): boo
   return action !== undefined;
 }
 
+interface ModalHost {
+  readonly mono: boolean;
+  readonly onClose?: () => void;
+}
+
+export function drawModal(frame: Frame, bounds: Rect, { id, title, width, height, keys, render }: DialogSpec, { mono, onClose }: ModalHost): void {
+  StraddleDialog(frame, bounds, {
+    id, title, open: true, mono, width, height, keys, renderContent: render, onOpenChange: open => { if (!open) onClose?.(); },
+  });
+}
+
 export function drawViewDialog<C>(frame: Frame, bounds: Rect, view: InteractiveView<C>, ctx: C, mono: boolean): void {
   const spec = view.dialog?.(frame, ctx);
-  if (!spec) return;
-  const { id, title, width, height, keys, render } = spec;
-  StraddleDialog(frame, bounds, { id, title, open: true, mono, width, height, keys, renderContent: render });
+  if (spec) drawModal(frame, bounds, spec, { mono });
 }
 
 // ---------- Fields: a label column, and rows that give way when the terminal is short ----------
@@ -163,7 +175,7 @@ export function drawButtons(
 // ---------- Dialogs ----------
 
 const DIALOG_COLUMNS = 84;
-export const dialogWidth = ({ rect: { columns } }: Frame) => Math.min(DIALOG_COLUMNS, columns <= 48 ? columns : columns - 2);
+export const dialogWidth = ({ rect: { columns } }: Frame) => dialogColumns(columns, DIALOG_COLUMNS);
 
 export const closeOnEscape = (close: () => void) => (key: Key): boolean => {
   if (key.name !== 'escape') return false;
@@ -171,19 +183,72 @@ export const closeOnEscape = (close: () => void) => (key: Key): boolean => {
   return true;
 };
 
-// ---------- Approval: what will happen, and a choice that starts on the safe answer ----------
+// ---------- One field to type in, sized to what it says ----------
 
-interface Approval {
+interface FieldDialog {
+  readonly id: string;
+  readonly title: string;
+  readonly lead?: string;
+  readonly field: Omit<StraddleInputOptions, 'id' | 'autoFocus' | 'mono'>;
+  readonly problem?: string;
+  // Said while nothing is wrong.
+  readonly note?: string;
+  readonly keys: string;
+  readonly button?: { readonly label: string; readonly onPress: () => void };
+}
+
+export function fieldDialog(frame: Frame, styles: StraddleStyles, { id, title, lead = '', field, problem, note = '', keys, button }: FieldDialog): DialogSpec {
+  const width = dialogWidth(frame);
+  const wrapped = (value: string) => value ? wrap(sanitizeOneLine(value), width - 4) : [];
+  const about = wrapped(lead);
+  const status = wrapped(problem ? `× ${problem}` : note);
+  // A row stays free for a problem, so naming one never moves the field.
+  const statusRows = Math.max(1, status.length);
+  return {
+    id, title, width, height: about.length + statusRows + (button ? 6 : 4), keys: () => false,
+    render(inner) {
+      const row = (at: number) => ({ ...inner, y: inner.y + at, rows: 1 });
+      const top = Math.max(0, Math.min(about.length, inner.rows - statusRows - 2));
+      about.slice(0, top).forEach((line, i) => text(frame, inner.x, inner.y + i, line, styles.panelMuted, inner));
+      StraddleInput(frame, row(top), { ...field, id: `${id}-input`, autoFocus: true, mono: styles.mono });
+      const tone = problem ? styles.badge('danger', PALETTE.card) : styles.panelMuted;
+      status.forEach((line, i) => text(frame, inner.x, inner.y + top + 1 + i, line, tone, inner));
+      if (button && inner.rows >= top + statusRows + 4) drawButtons(frame, row(inner.rows - 3), styles.mono, [{ id: `${id}-button`, ...button }]);
+      text(frame, inner.x, inner.y + inner.rows - 1, truncate(keys, inner.columns), styles.panelMuted, inner);
+    },
+  };
+}
+
+// ---------- A choice: what it means, the options, and what the highlighted one does ----------
+
+export interface ChoiceOption {
+  readonly label: string;
+  readonly hint?: string;
+}
+
+interface ChoiceDialog {
   readonly id: string;
   readonly title: string;
   readonly body: readonly Note[] | string;
-  // The first option is the safe one and starts highlighted.
-  readonly options: readonly string[];
-  readonly onPick: (index: number) => void;
+  readonly options: readonly ChoiceOption[];
+  readonly index: number;
+  readonly highlight: (index: number) => void;
+  readonly pick: (index: number) => void;
+  readonly close: () => void;
+}
+
+// Hints share a column when every one of them fits beside its label. Otherwise the highlighted one shows below, in full.
+function optionRows(options: readonly ChoiceOption[], columns: number): { readonly labels: readonly string[]; readonly hintRows: number } {
+  const hintAt = Math.max(...options.map(({ label }) => widthOf(label))) + 2;
+  const beside = options.every(({ hint = '' }) => hintAt + widthOf(hint) <= columns - 2);
+  return {
+    labels: options.map(({ label, hint = '' }) => beside && hint ? `${label}${' '.repeat(hintAt - widthOf(label))}${hint}` : label),
+    hintRows: beside ? 0 : Math.max(...options.map(({ hint = '' }) => hint ? wrap(hint, columns).length : 0)),
+  };
 }
 
 // Draws as much of the body as fits, and returns the rows all of it needs.
-function drawApprovalBody(frame: Frame, area: Rect, { id, title, body }: Approval, styles: StraddleStyles): number {
+function drawChoiceBody(frame: Frame, area: Rect, { id, title, body }: ChoiceDialog, styles: StraddleStyles): number {
   const bodyId = `${id}-body`;
   if (typeof body === 'string') return StraddleMarkdown(frame, area, { id: bodyId, label: title, source: body, surface: 'card', mono: styles.mono });
   const lines = layoutNotes(body, area.columns);
@@ -191,27 +256,46 @@ function drawApprovalBody(frame: Frame, area: Rect, { id, title, body }: Approva
   return lines.length;
 }
 
-function approvalDialog(
-  frame: Frame, styles: StraddleStyles, approval: Approval, choice: { readonly index: number; readonly highlight: (index: number) => void; readonly close: () => void },
-): DialogSpec {
-  const { id, title, options, onPick } = approval;
-  const width = dialogWidth(frame);
+export function choiceDialog(frame: Frame, styles: StraddleStyles, choice: ChoiceDialog): DialogSpec {
+  const { id, title, options, index, highlight, pick, close } = choice;
   // The border and padding take four columns and two rows.
-  const needed = drawApprovalBody(frame, { x: 0, y: 0, columns: width - 4, rows: 0 }, approval, styles);
+  const width = dialogWidth(frame);
+  const needed = choice.body.length ? drawChoiceBody(frame, { x: 0, y: 0, columns: width - 4, rows: 0 }, choice, styles) : 0;
+  const { labels, hintRows } = optionRows(options, width - 4);
+  const above = needed ? needed + 1 : 0;
   return {
-    id, title, width, height: needed + options.length + 3, keys: closeOnEscape(choice.close),
+    id, title, width, height: above + options.length + (hintRows ? hintRows + 1 : 0) + 2, keys: closeOnEscape(close),
     render(inner) {
-      const bodyRows = Math.max(0, Math.min(needed, inner.rows - options.length - 1));
-      StraddleListbox(frame, { ...inner, y: inner.y + bodyRows + 1, rows: inner.rows - bodyRows - 1 }, {
-        id: `${id}-choice`, label: title, value: '', highlighted: String(choice.index), autoFocus: true, style: styles.panel,
-        items: options.map((label, i) => ({ value: String(i), label })),
-        onHighlight: value => choice.highlight(Number(value)),
-        onValueChange: value => onPick(Number(value)),
+      const top = Math.min(above, Math.max(0, inner.rows - options.length));
+      const list = { ...inner, y: inner.y + top, rows: Math.min(options.length, inner.rows - top) };
+      StraddleListbox(frame, list, {
+        id: `${id}-choice`, label: title, value: '', highlighted: String(index), autoFocus: true, wheelAsArrows: true,
+        items: labels.map((label, i) => ({ value: String(i), label })),
+        onHighlight: value => highlight(Number(value)),
+        onValueChange: value => pick(Number(value)),
       });
-      if (bodyRows > 0) drawApprovalBody(frame, { ...inner, rows: bodyRows }, approval, styles);
-      if (needed > bodyRows) text(frame, inner.x, inner.y + bodyRows, truncate('Tab, then ↑↓ to read it all', inner.columns), styles.panelMuted, inner);
+      if (top > 1) drawChoiceBody(frame, { ...inner, rows: top - 1 }, choice, styles);
+      if (top && needed > top - 1) text(frame, inner.x, list.y - 1, truncate('Tab, then ↑↓ to read it all', inner.columns), styles.panelMuted, inner);
+      const below = inner.rows - top - list.rows - 1;
+      if (below >= hintRows) drawWrapped(frame, { ...inner, y: list.y + list.rows + 1, rows: hintRows }, hintRows ? options[index]?.hint ?? '' : '', styles.panelMuted);
     },
   };
+}
+
+// `state` keeps the highlighted option between frames.
+export function drawChoiceModal(
+  frame: Frame, bounds: Rect, host: Required<ModalHost>, state: { selectedIndex: number }, choice: Omit<ChoiceDialog, 'index' | 'highlight' | 'close'>,
+): void {
+  drawModal(frame, bounds, choiceDialog(frame, createStraddleStyles(host.mono), {
+    ...choice, index: state.selectedIndex, highlight: index => { state.selectedIndex = index; }, close: host.onClose,
+  }), host);
+}
+
+// ---------- Approval: a choice whose first option is the safe one, and starts highlighted ----------
+
+interface Approval extends Pick<ChoiceDialog, 'id' | 'title' | 'body'> {
+  readonly options: readonly string[];
+  readonly onPick: (index: number) => void;
 }
 
 export type ApprovalPrompt = ReturnType<typeof createApproval>;
@@ -228,8 +312,17 @@ export function createApproval() {
       asked = next;
       index = 0;
     },
-    dialog: (frame: Frame, mono: boolean) => asked && approvalDialog(frame, createStraddleStyles(mono), asked, { index, highlight, close }),
+    dialog: (frame: Frame, mono: boolean) => asked && choiceDialog(frame, createStraddleStyles(mono), {
+      ...asked, options: asked.options.map(label => ({ label })), index, highlight, pick: asked.onPick, close,
+    }),
   };
+}
+
+// ---------- Inspector ----------
+
+// Wraps every line, and scrolls what is left over.
+export function drawInspectorNotes(frame: Frame, rect: Rect, id: string, notes: readonly Note[], styles: StraddleStyles) {
+  drawNotes(frame, rect, { id: `${id}-inspector`, lines: layoutNotes(notes, rect.columns), styles, bg: PALETTE.card });
 }
 
 // ---------- Full-screen commands ----------
@@ -254,14 +347,10 @@ interface HostedView<C> {
   readonly cancel: () => void;
 }
 
-function drawBesideInspector<C>(frame: Frame, rect: Rect, view: InteractiveView<C>, ctx: C, styles: StraddleStyles) {
-  const columns = Math.max(30, Math.min(48, Math.floor(frame.rect.columns * 0.34)));
-  const pane = { ...rect, x: frame.rect.columns - columns, columns };
-  paint(frame, pane, styles.panel);
-  const inner = inset(pane, [0, 1]);
-  text(frame, inner.x, inner.y, 'Inspector', styles.badge('paper', PALETTE.card), inner);
-  view.render(frame, { ...rect, columns: rect.columns - columns }, ctx);
-  view.renderInspector!(frame, { ...inner, y: inner.y + 2, rows: inner.rows - 2 }, ctx);
+function drawBesideInspector<C>(frame: Frame, rect: Rect, view: InteractiveView<C>, ctx: C) {
+  const { main, inner } = splitInspector(frame, rect, 'Inspector');
+  view.render(frame, main, ctx);
+  view.renderInspector!(frame, inner, ctx);
 }
 
 const inspectorDialog = (frame: Frame, close: () => void, render: (inner: Rect) => void): DialogSpec => ({
@@ -299,7 +388,7 @@ export function createViewScreen<C>({ view, title, environment, mono, enter, key
     escape: () => ({ label: 'Cancel', run: stop }),
     body(frame, rect) {
       inline = view.renderInspector !== undefined && frame.rect.columns >= INSPECTOR_INLINE_MIN_COLUMNS;
-      if (inline) drawBesideInspector(frame, rect, view, ctx(), screen.styles);
+      if (inline) drawBesideInspector(frame, rect, view, ctx());
       else view.render(frame, rect, ctx());
       if (!view.dialogOpen()) return;
       screen.open(() => {

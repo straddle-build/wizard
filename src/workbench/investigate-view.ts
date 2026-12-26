@@ -72,7 +72,7 @@ export function createInvestigateViewController(): InvestigateViewController {
   const outcomes = createOutcomesView();
 
   const liveContext = (ctx: InvestigateViewContext): LiveLookupViewContext => ({
-    mono: ctx.mono, heading: 'Guided live payment lookup', environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
+    mono: ctx.mono, environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
     onSubmit: ctx.onLaunchLiveLookup,
     openDashboard(url) {
       const opened = launchDashboardUrl({ env: ctx.env ?? process.env, openUrl: ctx.openUrl }, url);

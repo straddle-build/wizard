@@ -1,6 +1,6 @@
 import {
   createKeymap, inset, Listbox, matchesShortcut, paint, runApp, scrollIntoView, Table, text, truncate, widthOf, wrap,
-  type Color, type Frame, type Key, type KeyBinding, type KeyHelpEntry, type Rect, type TableColumn, type TableRow,
+  type Color, type Frame, type Key, type KeyBinding, type Rect, type TableColumn, type TableRow,
 } from 'tui';
 import { CLIENT_LABEL } from './clients.ts';
 import type {
@@ -13,10 +13,12 @@ import type { RevisionImpact } from './revision.ts';
 import { discardPending, type Input, type Output } from './terminal.ts';
 import { heldReturnBase, isEnter, TUI_MIN_COLUMNS, TUI_MIN_ROWS } from './tui-app.ts';
 import {
-  createShellFocus, createShellOptions, drawShellFooter, drawStraddleMeter, INSPECTOR_INLINE_MIN_COLUMNS, StraddleButton,
-  StraddleDialog, StraddleInput, StraddleListbox, StraddleRadioGroup, StraddleScrollArea, StraddleTable, type ShellToast,
+  createShellFocus, createShellOptions, dialogColumns, drawShellFooter, drawStraddleMeter, INSPECTOR_INLINE_MIN_COLUMNS, splitInspector,
+  StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleRadioGroup, StraddleScrollArea, StraddleTable, type ShellToast,
 } from './tui-shell.ts';
-import { createStraddleStyles, isMonoColor, isMonoFrame, PALETTE, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
+import {
+  createStraddleStyles, isMonoColor, isMonoFrame, PALETTE, TONE_MARKS, type BadgeTone, type StraddleStyles,
+} from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
 
 export interface JourneyTuiStreamOptions {
@@ -66,7 +68,9 @@ export function layoutNotes(notes: readonly Note[], columns: number, aligned = n
     const label = note.bullet ? '·' : note.label ? sanitizeOneLine(note.label) : '';
     const values = (typeof note.text === 'string' ? [note.text] : note.text).map(sanitizeOneLine);
     const indent = note.bullet ? 2 : label ? Math.min(labelColumn, Math.floor(room / 2)) : 0;
-    const paragraphs = indent || !label ? values : [`${label} ${values.join(' · ')}`];
+    // Capitals already set a label apart from the words it leads.
+    const lead = label === label.toUpperCase() ? label : `${label}:`;
+    const paragraphs = indent || !label ? values : [`${lead} ${values.join(' · ')}`];
     return paragraphs
       .flatMap(value => value ? wrap(value, room - indent) : [''])
       .map((line, i): NoteLine => ({ label: i ? '' : label, indent, text: line, tone: note.tone ?? 'body' }));
@@ -180,10 +184,11 @@ function drawPanel(frame: Frame, rect: Rect, panel: Panel, opts: JourneyPanelOpt
 
   if (meter) {
     const line = take(1);
-    const label = sanitizeOneLine(meter.label);
+    const done = meter.value === 1;
+    const label = `${done ? '✓ ' : ''}${sanitizeOneLine(meter.label)}`;
     const bar = Math.max(4, Math.min(32, rect.columns - widthOf(label) - 2));
     drawStraddleMeter(frame, { ...line, columns: bar }, meter.value, { mono });
-    text(frame, line.x + bar + 2, line.y, label, styles.muted, line);
+    text(frame, line.x + bar + 2, line.y, label, done ? styles.badge('success', PALETTE.canvas) : styles.muted, line);
   }
   if (pinned) {
     if (lead.length) drawNoteLines(frame, take(lead.length), lead, styles, PALETTE.canvas);
@@ -296,20 +301,24 @@ export function drawStopRecoveryPanel(
   opts: JourneyPanelOptions & { readonly scrollId?: string } = {},
 ): Rect {
   const signIn = [model.signInTarget, model.signInReason].filter(value => value !== undefined);
+  const complete = model.kind === 'complete';
+  const files: Note[] = model.changedFiles.length ? [{ label: 'FILES', text: model.changedFiles }] : [];
   return drawPanel(frame, rect, {
     lead: [
-      { text: `${model.tone === 'success' ? '✓' : '×'} ${model.headline}`, tone: model.tone },
+      { text: `${TONE_MARKS[model.tone]} ${model.headline}`, tone: model.tone },
       { label: 'ACTION', text: model.action, tone: 'paper' },
     ],
     ...(model.totalSteps ? {
       meter: { value: model.completedSteps / model.totalSteps, label: `${model.completedSteps} of ${model.totalSteps} steps` },
     } : {}),
     rest: [
-      ...(model.summary && model.summary !== model.headline ? [{ label: 'WHY', text: model.summary }] : []),
+      // A finished run asks for a review of these files, so they follow the ask.
+      ...(complete ? files : []),
+      ...(model.summary && model.summary !== model.headline ? [{ label: complete ? 'RESULT' : 'WHY', text: model.summary }] : []),
       ...(signIn.length ? [{ label: 'SIGN IN', text: signIn }] : []),
       ...(model.recheckItems.length ? [{ label: 'RECHECK', text: model.recheckItems }] : []),
       ...(model.keptAnswers.length ? [{ label: 'KEPT', text: model.keptAnswers.join(' · ') }] : []),
-      ...(model.changedFiles.length ? [{ label: 'FILES', text: model.changedFiles }] : []),
+      ...(complete ? [] : files),
       { label: 'APPROVALS', text: model.permissionNote },
       ...(model.stepSummary ? [{ label: 'STEPS', text: model.stepSummary }] : []),
       { label: 'TERMINAL', text: model.plainContinueHint },
@@ -401,18 +410,39 @@ interface ScreenSpec {
   readonly body: (frame: Frame, rect: Rect) => void;
 }
 
-// Shortens the last hints to their keys, then drops them, so the hints that show are never cut off.
-function fitHints(entries: readonly KeyHelpEntry[], room: number): readonly KeyHelpEntry[] {
-  const hints = [...entries];
-  const width = () => hints.reduce((sum, { keys, description }) => sum + widthOf(`${keys[0]} ${description}`) + 3, -3);
-  for (let i = hints.length - 1; i > 0 && width() > room; i--) hints[i] = { ...hints[i]!, description: '' };
-  while (hints.length > 1 && width() > room) hints.pop();
-  return hints;
-}
-
 export const letter = (key: string) => [key.toLowerCase(), `shift+${key.toLowerCase()}`];
 const NOTES_DIALOG_COLUMNS = 92;
 const TITLE_ROWS = 2;
+
+interface NotesDialog {
+  readonly id: string;
+  readonly title: string;
+  readonly notes: readonly Note[];
+  readonly styles: StraddleStyles;
+  // The keys that opened it close it again, as Enter and Esc do.
+  readonly toggle: readonly string[];
+  readonly close: () => void;
+}
+
+export function notesDialog(frame: Frame, { id, title, notes, styles, toggle, close }: NotesDialog): DialogSpec {
+  const width = dialogColumns(frame.rect.columns, NOTES_DIALOG_COLUMNS);
+  // The border and padding take four columns.
+  const lines = layoutNotes(notes, width - 4);
+  return {
+    id, title, width, height: lines.length + 4,
+    keys(key) {
+      if (key.event !== 'press' || !(isEnter(key) || toggle.some(shortcut => matchesShortcut(key, shortcut)))) return false;
+      close();
+      return true;
+    },
+    render(inner) {
+      const rows = Math.max(1, inner.rows - 2);
+      drawNotes(frame, { ...inner, rows }, { id: `${id}-text`, lines, styles, bg: PALETTE.card, autoFocus: true });
+      const keys = lines.length > rows ? '↑↓ PgDn Scroll   Esc Close' : 'Esc Close';
+      text(frame, inner.x, inner.y + inner.rows - 1, truncate(keys, inner.columns), styles.panelMuted, inner);
+    },
+  };
+}
 
 export function createScreen(spec: ScreenSpec) {
   const mono = spec.mono ?? isMonoColor();
@@ -464,25 +494,7 @@ export function createScreen(spec: ScreenSpec) {
   }
 
   function openNotes(title: string, notes: () => readonly Note[], toggle: string, wanted?: OpenDialog['wanted']) {
-    open(frame => {
-      const width = Math.min(NOTES_DIALOG_COLUMNS, frame.rect.columns <= 48 ? frame.rect.columns : frame.rect.columns - 2);
-      // The border and padding take four columns.
-      const lines = layoutNotes(notes(), width - 4);
-      drawDialog(frame, {
-        id: 'journey-notes', title, width, height: lines.length + 4,
-        keys(key) {
-          if (key.event !== 'press' || !(isEnter(key) || matchesShortcut(key, toggle) || matchesShortcut(key, `shift+${toggle}`))) return false;
-          close();
-          return true;
-        },
-        render(inner) {
-          const rows = Math.max(1, inner.rows - 2);
-          drawNotes(frame, { ...inner, rows }, { id: 'journey-notes-text', lines, styles, bg: PALETTE.card, autoFocus: true });
-          const hint = lines.length > rows ? '↑↓ PgDn Scroll   Esc Close' : 'Esc Close';
-          text(frame, inner.x, inner.y + inner.rows - 1, truncate(hint, inner.columns), styles.panelMuted, inner);
-        },
-      });
-    }, wanted);
+    open(frame => drawDialog(frame, notesDialog(frame, { id: 'journey-notes', title, notes: notes(), styles, toggle: letter(toggle), close })), wanted);
   }
 
   function route(key: Key): boolean {
@@ -520,17 +532,12 @@ export function createScreen(spec: ScreenSpec) {
     return fits ? '' : title;
   }
 
-  function drawFooter(frame: Frame, rect: Rect, margin: number) {
-    const { label, tone } = spec.escape();
-    const exit = `Esc ${label}`;
-    const hints = keymap.help().map(entry => ({
-      ...entry, keys: [
-        entry.action === 'scroll' ? 'PgDn' : entry.action === 'select' ? 'enter' : entry.keys[0]!.toUpperCase(),
-      ]
-    }));
+  function drawFooter(frame: Frame, rect: Rect) {
+    // An open dialog takes every key, so the footer offers only the one that closes it.
+    const { label, tone } = dialog ? { label: 'Close' } : spec.escape();
     drawShellFooter(frame, rect, {
-      mono, toast: spec.toast?.(), rightHint: exit, ...(tone ? { rightHintTone: tone } : {}),
-      entries: fitHints(hints, rect.columns - margin * 2 - widthOf(exit) - 2),
+      mono, toast: spec.toast?.(), rightHint: `Esc ${label}`, ...(tone ? { rightHintTone: tone } : {}),
+      entries: dialog ? [] : keymap.help().map(entry => entry.action === 'scroll' ? { ...entry, keys: ['PgDn'] } : entry),
     });
   }
 
@@ -565,7 +572,7 @@ export function createScreen(spec: ScreenSpec) {
     heading.forEach((line, i) => text(frame, body.x, body.y + i, line, styles.heading, body));
     const below = heading.length ? heading.length + pad : 0;
     spec.body(frame, { ...body, y: body.y + below, rows: body.rows - below });
-    drawFooter(frame, { x: 0, y: rows - 1, columns, rows: 1 }, margin);
+    drawFooter(frame, { x: 0, y: rows - 1, columns, rows: 1 });
 
     // Shortcuts and paging act before the focused list sees the key. An open dialog sits above this layer.
     frame.layers.push({
@@ -785,10 +792,6 @@ interface StopRecoveryOptions {
   readonly onSelect?: (action: StopRecoveryActionId) => void;
 }
 
-const RECOVERY_HINTS: Record<Exclude<StopRecoveryActionId, 'stop'>, string> = {
-  reconnect: 'Reconnect', retry: 'Retry', report: 'Report', log: 'Log', edit: 'Edit',
-};
-
 function stopRecoveryScreen(model: StopRecoveryViewModel, opts: StopRecoveryOptions) {
   const { actions } = model;
   const { reportLines = [] } = opts;
@@ -801,8 +804,8 @@ function stopRecoveryScreen(model: StopRecoveryViewModel, opts: StopRecoveryOpti
   const screen = createScreen({
     mono: opts.mono, home: 'journey-actions', cancel: stop,
     header: () => ({ title: model.kind === 'complete' ? 'Run complete' : model.step ? `${model.stepTitle} stopped` : 'Run stopped' }),
-    bindings: [SELECT, ...actions.flatMap(({ id, key }) =>
-      id === 'stop' ? [] : [{ keys: letter(key), action: id, description: RECOVERY_HINTS[id] }])],
+    // The list prints each key beside its action, so the footer does not say them again.
+    bindings: [SELECT, ...actions.flatMap(({ id, key }) => id === 'stop' ? [] : [{ keys: letter(key), action: id }])],
     onAction: action => choose(action as StopRecoveryActionId),
     escape: () => ({ label: model.kind === 'complete' ? 'Exit' : 'Stop', run: stop }),
     body(frame, rect) {
@@ -888,7 +891,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
       screen.close();
     };
     screen.open(frame => {
-      const width = Math.min(76, frame.rect.columns - (frame.rect.columns <= 48 ? 0 : 2));
+      const width = dialogColumns(frame.rect.columns, 76);
       const hint = layoutNotes(paragraphs([options.find(option => option.value === pending)?.hint ?? '']), width - 4);
       // Room for the longest hint, so moving through the options never resizes the dialog.
       const hintRows = options.reduce((rows, option) => Math.max(rows, option.hint ? layoutNotes(paragraphs([option.hint]), width - 4).length : 0), 0);
@@ -902,7 +905,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
         render(inner) {
           const listed = Math.min(options.length, Math.max(1, inner.rows - 1 - Math.min(hintRows, 2)));
           StraddleRadioGroup(frame, { ...inner, rows: listed }, {
-            id: FIELD_OPTIONS, label: row.label, value: pending, autoFocus: true, style: screen.styles.panel,
+            id: FIELD_OPTIONS, label: row.label, value: pending, autoFocus: true,
             items: options.map(({ value, label, tag }) => ({ value, label: tag ? `${label} (${tag})` : label })),
             onValueChange(value, { key }) {
               pending = value;
@@ -924,7 +927,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     let language = editor.language;
     let framework = known(editor.framework) ? editor.framework : '';
     screen.open(frame => {
-      const { panel, panelMuted, badge } = screen.styles;
+      const { panelMuted, badge } = screen.styles;
       const label = badge('paper', PALETTE.card);
       screen.drawDialog(frame, {
         id: 'journey-context', title: 'Language and framework', width: 60, height: languages.length + 7,
@@ -943,7 +946,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
           const at = (row: number) => ({ ...inner, y: inner.y + row, rows: 1 });
           text(frame, inner.x, inner.y, 'Language', label, inner);
           StraddleRadioGroup(frame, { ...at(1), rows: listed }, {
-            id: LANGUAGES, label: 'Language', value: language, autoFocus: true, style: panel,
+            id: LANGUAGES, label: 'Language', value: language, autoFocus: true,
             items: languages.map(value => ({ value, label: value })), onValueChange: value => { language = value; },
           });
           text(frame, inner.x, inner.y + listed + 1, 'Framework', label, inner);
@@ -970,6 +973,33 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
   // Below this width the inspector is a dialog. Above it, a pane beside the table.
   const isNarrow = ({ columns }: Rect) => columns < INSPECTOR_INLINE_MIN_COLUMNS;
   let narrow = false;
+
+  function drawImpact(frame: Frame, rect: Rect): Rect {
+    const { main, inner } = splitInspector(frame, rect, `Inspector · ${impactCount(model().impact)}`);
+    drawNotes(frame, inner, {
+      id: 'journey-inspector', lines: layoutNotes(impactNotes(model()), inner.columns), styles: screen.styles, bg: PALETTE.card, onScroll: screen.onScroll,
+    });
+    return main;
+  }
+
+  function drawAnswers(frame: Frame, rect: Rect) {
+    const { rows } = model();
+    const stateColumn = rect.columns >= 56 ? 6 : 1;
+    const labelColumn = widest(rows.map(row => row.label), Math.floor(rect.columns * 0.45));
+    if (!rows.some(row => row.key === highlighted)) highlighted = rows[0]?.key;
+    StraddleTable(frame, rect, {
+      id: REVISION_TABLE, label: 'Answers', value: '', highlighted, autoFocus: true, wheelAsArrows: true,
+      columns: [
+        GLYPH, { label: 'Answer', width: labelColumn },
+        { label: 'Value', width: Math.max(1, rect.columns - labelColumn - stateColumn - 4) }, { label: '', width: stateColumn },
+      ],
+      rows: rows.map(row => ({
+        value: row.key, cells: [String(row.index), row.label, row.valueLabel, row.changed ? (stateColumn > 1 ? 'Edited' : '•') : ''],
+      })),
+      onHighlight: value => { highlighted = value as RevisionFieldKey; },
+      onValueChange: value => edit(value as RevisionFieldKey),
+    });
+  }
   const digits = Array.from({ length: 9 }, (_, i): KeyBinding => (
     { keys: String(i + 1), action: `edit:${i + 1}`, when: () => model().rows.some(row => row.index === i + 1) }));
   const screen = createScreen({
@@ -982,7 +1012,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     header: model,
     bindings: [
       { keys: 'enter', action: 'select', description: 'Edit' },
-      { keys: letter('d'), action: 'done', description: 'Done' },
+      { keys: letter('d'), action: 'done' },
       { keys: 'f7', action: 'inspector', description: 'Inspector', when: () => narrow },
       { keys: letter('p'), action: 'privacy', description: 'Privacy', when: () => Boolean(model().privacyLines?.length) },
       ...digits,
@@ -997,37 +1027,9 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
     body(frame, rect) {
       const { rows, impact } = model();
       narrow = isNarrow(frame.rect);
-      let main = rect;
-      if (!narrow) {
-        const width = Math.max(30, Math.min(48, Math.floor(frame.rect.columns * 0.34)));
-        const pane = { x: frame.rect.columns - width, y: rect.y, columns: width, rows: rect.rows };
-        main = { ...rect, columns: rect.columns - width };
-        paint(frame, pane, screen.styles.panel);
-        const inner = inset(pane, [0, 1]);
-        text(frame, inner.x, inner.y, truncate(`Inspector · ${impactCount(impact)}`, inner.columns), screen.styles.badge('paper', PALETTE.card), inner);
-        const notes = { ...inner, y: inner.y + 2, rows: inner.rows - 2 };
-        drawNotes(frame, notes, {
-          id: 'journey-inspector', lines: layoutNotes(impactNotes(model()), notes.columns), styles: screen.styles, bg: PALETTE.card, onScroll: screen.onScroll,
-        });
-      }
-
-      const stateColumn = main.columns >= 56 ? 6 : 1;
-      const labelColumn = widest(rows.map(row => row.label), Math.floor(main.columns * 0.45));
+      const main = narrow ? rect : drawImpact(frame, rect);
       const table = { ...main, rows: Math.min(rows.length + 1, main.rows - 2) };
-      if (!rows.some(row => row.key === highlighted)) highlighted = rows[0]?.key;
-      StraddleTable(frame, table, {
-        id: REVISION_TABLE, label: 'Answers', value: '', highlighted, autoFocus: true, wheelAsArrows: true, style: screen.styles.base,
-        columns: [
-          GLYPH, { label: 'Answer', width: labelColumn },
-          { label: 'Value', width: Math.max(1, main.columns - labelColumn - stateColumn - 4) }, { label: '', width: stateColumn },
-        ],
-        rows: rows.map(row => ({
-          value: row.key, cells: [String(row.index), row.label, row.valueLabel, row.changed ? (stateColumn > 1 ? 'Edited' : '•') : ''],
-        })),
-        onHighlight: value => { highlighted = value as RevisionFieldKey; },
-        onValueChange: value => edit(value as RevisionFieldKey),
-      });
-
+      drawAnswers(frame, table);
       const bottom = main.y + main.rows;
       let y = table.y + table.rows;
       if (bottom - y >= 4) y += 1;
