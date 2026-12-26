@@ -7,8 +7,9 @@ import {
 import { mcpMethodForClient } from '../home.ts';
 import { drawButtons, drawInspectorNotes } from '../interactive-host.ts';
 import type { Note } from '../journey-tui.ts';
+import type { WizardEnvironment } from '../programs.ts';
 import { StraddleTable } from '../tui-shell.ts';
-import { createStraddleStyles, PALETTE, TONE_MARKS, type StraddleStyles } from '../tui-theme.ts';
+import { createStraddleStyles, PALETTE, TONE_MARKS } from '../tui-theme.ts';
 import type { WorkbenchRepoSnapshot } from './types.ts';
 
 export type SandboxKeyStatus = 'not-checked' | 'checking' | 'connected' | 'not-set' | 'unknown';
@@ -16,6 +17,7 @@ export type SetupClientAction = 'mcp.add' | 'mcp.remove' | 'install' | 'remove';
 
 export interface SetupViewContext {
   readonly env: NodeJS.ProcessEnv;
+  readonly environment: WizardEnvironment;
   readonly snapshot: WorkbenchRepoSnapshot | null;
   readonly readiness: readonly AgentReadiness[] | null;
   readonly sandboxKeyStatus: SandboxKeyStatus;
@@ -80,7 +82,9 @@ function setupChecks({ readiness, snapshot, sandboxKeyStatus }: SetupViewContext
   ];
 }
 
-function drawReadiness(frame: Frame, rect: Rect, checks: readonly SetupCheck[], styles: StraddleStyles) {
+function drawReadiness(frame: Frame, rect: Rect, ctx: SetupViewContext) {
+  const checks = setupChecks(ctx);
+  const styles = createStraddleStyles(ctx.mono);
   const full = checks.map(({ label, status, done }) => `${done ? TONE_MARKS.success : TONE_MARKS.muted} ${label}: ${status}`);
   const fits = full.reduce((sum, value) => sum + widthOf(value) + 3, -3) <= rect.columns;
   let x = rect.x;
@@ -88,9 +92,10 @@ function drawReadiness(frame: Frame, rect: Rect, checks: readonly SetupCheck[], 
     const mark = done ? TONE_MARKS.success : TONE_MARKS.muted;
     x = text(frame, x, rect.y, fits ? full[i]! : `${mark} ${label}`, styles.badge(done ? 'success' : 'paper', PALETTE.canvas), rect) + 3;
   });
-  const step = checks.find(({ done, next }) => !done && next)?.next;
-  if (step) text(frame, rect.x, rect.y + 1, `Next: ${step}`, styles.muted, rect);
-  else if (checks.every(({ done }) => done)) text(frame, rect.x, rect.y + 1, 'Ready to build. Press Esc, then 1.', styles.muted, rect);
+  const step = checks.find(({ done }) => !done);
+  if (step && !step.next) return;
+  const ready = ctx.environment === 'production' ? 'Build: Esc, 1, then confirm Sandbox.' : 'Ready to build. Press Esc, then 1.';
+  text(frame, rect.x, rect.y + 1, step ? `Next: ${step.next}` : ready, styles.muted, rect);
 }
 
 // ---------- Clients ----------
@@ -143,7 +148,7 @@ export function createSetupViewController(): SetupViewController {
       if (rect.columns < 16 || rect.rows < 4) return;
       const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
       const pad = inner.rows >= 14 ? 1 : 0;
-      drawReadiness(frame, { ...inner, y: inner.y + pad, rows: 2 }, setupChecks(ctx), createStraddleStyles(ctx.mono));
+      drawReadiness(frame, { ...inner, y: inner.y + pad, rows: 2 }, ctx);
 
       const top = inner.y + 2 + pad * 2;
       const buttonRows = inner.rows >= 10 ? 2 : 0;

@@ -202,7 +202,7 @@ function chooseAskAgent(frame: Frame, bounds: Rect, state: AskModalState, rt: As
     id: 'modal-ask', title: TITLE, body: state.blockedReason ? [{ text: state.blockedReason, tone: 'warning' }] : [],
     options: [
       ...agents.map(agent => ({ label: CLIENT_LABEL[agent], hint: askPermissionNotice(agent) })),
-      { label: 'Open in your agent', hint: 'Copies a handoff. Nothing is sent for you.' },
+      { label: 'Open in your agent', hint: 'Shows text to paste. Nothing is sent for you.' },
     ],
     pick(index) {
       const agent = agents[index];

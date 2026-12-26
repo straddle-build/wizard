@@ -176,6 +176,9 @@ test('table cells wrap or stack when space runs out, and never lose text', rich,
   assert.equal(textOf(firstRow, impact, fix - 2), finding[2]);
   assert.equal(textOf(firstRow, fix), finding[3]);
 
+  // Four columns fit, but only a stacked row can keep Idempotency-Key whole.
+  assert.match((await at(52)).join('\n'), /^ +Fix +Send Idempotency-Key with every charge$/m);
+
   const stacked = await at(40);
   assert.deepEqual(stacked.slice(2, 5), ['  Severity  Critical', '  Location  src/pay.ts:12', '  Impact    A retry without an']);
   assert.ok(textOf(stacked, 12).includes(`${finding[2]} ${finding[3]} Low`));

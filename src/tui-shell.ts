@@ -165,6 +165,7 @@ export interface ShellLayoutOptions {
   readonly brand?: string;
   readonly topRightHint?: string;
   readonly contextLeft?: string;
+  readonly contextHint?: string;
   readonly contextRight?: string;
   readonly environment?: WizardEnvironment;
   readonly mono?: boolean;
@@ -218,7 +219,7 @@ export function splitInspector(frame: Frame, rect: Rect, title: string): { reado
   const inner = inset(pane, [0, 1]);
   text(frame, inner.x, inner.y, truncate(sanitizeOneLine(title), inner.columns), styles.badge('paper', PALETTE.card), inner);
   return {
-    main: { ...rect, columns: pane.x - 1 - rect.x * 2 },
+    main: { ...rect, columns: pane.x - rect.x - Math.max(1, rect.x) },
     inner: { ...inner, y: inner.y + 2, rows: Math.max(0, inner.rows - 2) },
   };
 }
@@ -321,6 +322,7 @@ export function drawShellContextStrip(
   options: {
     readonly left?: string;
     readonly right?: string;
+    readonly dialogOpen?: boolean;
     readonly environment?: WizardEnvironment;
     readonly mono?: boolean;
   },
@@ -332,7 +334,8 @@ export function drawShellContextStrip(
   const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
   const env = options.environment ?? 'sandbox';
   const cue = styles.environmentCue(env, PALETTE.card);
-  const envText = inner.columns >= 80 ? `F10 ${cue.label}` : cue.shortLabel;
+  const prefix = options.dialogOpen ? '' : 'F10 ';
+  const envText = inner.columns >= 80 ? prefix + cue.label : cue.shortLabel;
   const envWidth = Math.min(inner.columns, widthOf(envText));
 
   // The environment comes first, then the project, and what is on the right gets the room that is left.
@@ -476,13 +479,14 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
     tabs: options.tabs,
     onTabChange: options.onTabChange,
     brand: options.brand,
-    rightHint: options.topRightHint,
+    rightHint: dialogOpen ? '' : options.topRightHint,
     mono,
   });
 
   drawShellContextStrip(frame, ctxRect!, {
-    left: options.contextLeft,
+    left: !dialogOpen && options.contextHint ? `${options.contextLeft} · ${options.contextHint}` : options.contextLeft,
     right: options.contextRight,
+    dialogOpen,
     environment: options.environment,
     mono,
   });

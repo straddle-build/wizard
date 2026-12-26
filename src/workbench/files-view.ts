@@ -21,7 +21,7 @@ const FILES_TREE_ID = 'workbench-files-tree';
 const FILES_VIEWER_ID = 'workbench-files-viewer';
 const NARROW_SPLIT_MIN_COLUMNS = 72;
 
-const DIFF_KEYS = [hint('D', 'Code'), hint('X', 'Split or unified'), hint('?', 'Keys')];
+const DIFF_KEYS = [hint('D', 'Close diff'), hint('X', 'Split or unified'), hint('?', 'Keys')];
 const CODE_KEYS = [hint('D', 'Diff'), hint('A', 'Add a capability'), hint('F7', 'Inspector'), hint('?', 'Keys')];
 const TREE_KEYS = [hint('enter', 'Open'), hint('D', 'Diff'), hint('A', 'Add'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')];
 
@@ -263,14 +263,17 @@ export function createFilesViewController(): FilesViewController {
     applyFocus(frame, FILES_VIEWER_ID);
   };
 
-  const isNarrowCodeView = () => !diffMode && narrowCodeOpen && lastBodyColumns < NARROW_SPLIT_MIN_COLUMNS;
+  const isNarrowCodeView = () => !diffMode && narrowCodeOpen;
 
   return {
     resetForSnapshot,
     isDiffMode: () => diffMode,
     isNarrowCodeView,
     footerEntries: () => diffMode ? DIFF_KEYS : isNarrowCodeView() ? CODE_KEYS : TREE_KEYS,
-    escapeLabel: () => diffMode ? 'Code' : isNarrowCodeView() ? 'Files' : undefined,
+    escapeLabel() {
+      if (!diffMode) return narrowCodeOpen ? 'Files' : undefined;
+      return lastBodyColumns < NARROW_SPLIT_MIN_COLUMNS && !narrowCodeOpen ? 'Files' : 'Code';
+    },
     selectedPath: () => selectedFile,
     inspectorTitle(snapshot) {
       return `Inspector · ${snapshot ? sanitizeOneLine(basename(selectedFile ?? snapshot.root)) : 'Files'}`;
@@ -279,7 +282,7 @@ export function createFilesViewController(): FilesViewController {
       if (rect.columns < 8 || rect.rows < 2) return;
       if (ctx.snapshot !== currentSnapshot) resetForSnapshot(ctx.snapshot);
       lastBodyColumns = rect.columns;
-      if (rect.columns >= NARROW_SPLIT_MIN_COLUMNS) narrowCodeOpen = false;
+      if (rect.columns >= NARROW_SPLIT_MIN_COLUMNS || !selectedFile) narrowCodeOpen = false;
       if (!currentSnapshot) return;
 
       if (diffMode) {
@@ -287,7 +290,7 @@ export function createFilesViewController(): FilesViewController {
         return;
       }
       if (rect.columns < NARROW_SPLIT_MIN_COLUMNS) {
-        if (narrowCodeOpen && selectedFile) renderCodePane(frame, rect, currentSnapshot, ctx.mono);
+        if (narrowCodeOpen) renderCodePane(frame, rect, currentSnapshot, ctx.mono);
         else renderTreePane(frame, rect, currentSnapshot, ctx);
         return;
       }

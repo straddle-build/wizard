@@ -312,7 +312,7 @@ export function createWorkbenchController(
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       setupCtx: {
-        env: opts.env, snapshot, readiness, sandboxKeyStatus, mono,
+        env: opts.env, snapshot, readiness, sandboxKeyStatus, environment, mono,
         onClientAction: (action: SetupClientAction, client: McpClientName) => requestAction(action, { clientOverride: client }),
         onOpenSandboxKey: openSandboxKeyModal,
         onDoctor: () => requestAction('doctor'),
@@ -325,10 +325,7 @@ export function createWorkbenchController(
       case 'Home': return { footerEntries: HOME_KEYS, inspectorTitle: 'Inspector · Overview', rightHint: 'Esc Exit' };
       case 'Setup': return { footerEntries: SETUP_KEYS, inspectorTitle: `Inspector · ${MCP_CLIENT_LABEL[setupView.selectedClient()]}`, rightHint: 'Esc Home' };
       case 'Investigate': return { footerEntries: investigateView.footerEntries(), inspectorTitle: investigateView.inspectorTitle(), rightHint: 'Esc Home' };
-      case 'Workspace': return {
-        footerEntries: workspaceView.footerEntries(), inspectorTitle: workspaceView.inspectorTitle(snapshot),
-        ...(workspaceView.isDirtyDraft() ? { rightHint: 'Esc Revert', rightHintTone: 'warning' as const } : { rightHint: `Esc ${workspaceView.escapeLabel() ?? 'Home'}` }),
-      };
+      case 'Workspace': return { inspectorTitle: workspaceView.inspectorTitle(snapshot) };
     }
   };
 
@@ -375,13 +372,17 @@ export function createWorkbenchController(
       const { badge, homeCtx, wsCtx, invCtx, setupCtx } = buildContexts(frame);
       const contextLeft = snapshot
         ? `${clean(basename(snapshot.root))} · ${snapshot.facts.language.value} · ${snapshot.facts.framework.value}`
-        : 'No project selected · F2 Inspect';
+        : 'No project selected';
       const diffActive = activeTab === 'Workspace' && workspaceView.isDiffMode();
-      const { inspectorTitle, ...hints } = tabChrome();
+      const dirtyDraft = activeTab === 'Workspace' && workspaceView.isDirtyDraft();
+      const chrome = tabChrome();
 
       renderShellLayout(frame, {
-        activeTab, onTabChange: setActiveTab, contextLeft, contextRight: badge, environment, mono,
-        ...hints, toast, dialogOpen: dialogOpen(), focus,
+        activeTab, onTabChange: setActiveTab, contextLeft, contextHint: snapshot ? undefined : 'F2 Inspect', contextRight: badge, environment, mono,
+        // Files knows which pane fits only after the shell has laid out the body.
+        get footerEntries() { return chrome.footerEntries ?? workspaceView.footerEntries(); },
+        get rightHint() { return chrome.rightHint ?? `Esc ${dirtyDraft ? 'Revert' : workspaceView.escapeLabel() ?? 'Home'}`; },
+        rightHintTone: dirtyDraft ? 'warning' : undefined, toast, dialogOpen: dialogOpen(), focus,
         globalKeysFirst: key => {
           if (dialogOpen() || key.event !== 'press') return false;
           if (key.ctrl && (key.base === 'p' || key.base === 'k')) {
@@ -393,7 +394,7 @@ export function createWorkbenchController(
           return false;
         },
         inspector: diffActive ? undefined : {
-          open: inspectorOpen, title: inspectorTitle,
+          open: inspectorOpen, title: chrome.inspectorTitle,
           onClose: () => { inspectorOpen = false; focus.restore(currentFocusTarget()); frame.redraw(); },
           render: rect => {
             if (activeTab === 'Home') homeView.renderInspector(frame, rect, homeCtx);
