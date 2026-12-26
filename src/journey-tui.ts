@@ -921,7 +921,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
           const left = inner.rows - 1 - listed;
           const gap = left > hint.length ? 1 : 0;
           drawNoteLines(frame, { ...inner, y: inner.y + listed + gap, rows: Math.max(0, left - gap) }, hint, screen.styles, PALETTE.card);
-          text(frame, inner.x, inner.y + inner.rows - 1, truncate('↑↓ Choose   Enter Apply   Esc Cancel', inner.columns), screen.styles.panelMuted, inner);
+          text(frame, inner.x, inner.y + inner.rows - 1, truncate('↑↓ Choose   Enter Apply   Esc Close', inner.columns), screen.styles.panelMuted, inner);
         },
       });
     });
@@ -960,7 +960,7 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
             id: FRAMEWORK, label: 'Framework', value: framework, placeholder: `Leave blank to keep ${editor.framework}`, mono: screen.mono,
             onValueChange: value => { framework = sanitizeOneLine(value); },
           });
-          text(frame, inner.x, inner.y + inner.rows - 1, truncate('Tab Next   Enter Apply   Esc Cancel', inner.columns), panelMuted, inner);
+          text(frame, inner.x, inner.y + inner.rows - 1, truncate('Tab Next   Enter Apply   Esc Close', inner.columns), panelMuted, inner);
         },
       });
     });

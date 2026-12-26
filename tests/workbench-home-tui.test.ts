@@ -1332,3 +1332,18 @@ test('Setup names the one key that readies the next thing, until there is nothin
   ready.assertContains('straddle-wizard integration');
   ready.assertContains('Launch');
 });
+
+test('arrow keys reach the file tree on arrival, and a bar marks the highlighted file without color', rich, async t => {
+  const cwd = makeTempDir(t);
+  const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+  saveAgentPreference(env, 'claude');
+  const { harness, ctrl } = await mountWorkbench({ cwd, env, inspectRepo: dir => makeSnapshot(dir) }, { ...VIEWPORTS.standard, mono: true });
+  for (const key of ['f2', 'enter']) harness.press(key);
+  ctrl.setActiveTab('Workspace');
+  harness.redraw();
+  harness.press('s');
+  assert.match(harness.text(), /▎ +payments\.ts/);
+  harness.press('down');
+  assert.match(harness.text(), /▎ +package\.json/);
+  assert.doesNotMatch(harness.text(), /▎ +payments\.ts/);
+});

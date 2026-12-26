@@ -157,7 +157,7 @@ function ownWordsDialog(frame: Frame, state: OutcomesState, ctx: OutcomesViewCon
       const top = 2 + status.length;
       const rows = inner.rows - top - 2;
       if (rows > 0) body({ ...inner, y: inner.y + top, rows });
-      text(frame, inner.x, inner.y + inner.rows - 1, truncate('Enter Start experiment   Esc Cancel', inner.columns), styles.panelMuted, inner);
+      text(frame, inner.x, inner.y + inner.rows - 1, truncate('Enter Start experiment   Esc Close', inner.columns), styles.panelMuted, inner);
     },
   };
 }

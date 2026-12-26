@@ -104,7 +104,7 @@ const notDirectory = (path: string) => `Not an accessible directory: ${sanitizeO
 
 function renderDirectoryModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'>, rt: ModalRenderRuntime) {
   drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
-    id: 'modal-inspect', title: 'Choose project directory', lead: `Current: ${rt.cwd}`, problem: state.error, keys: 'Enter Continue   Esc Cancel',
+    id: 'modal-inspect', title: 'Choose project directory', lead: `Current: ${rt.cwd}`, problem: state.error, keys: 'Enter Continue   Esc Close',
     field: {
       label: 'Project directory', value: state.pathInput, placeholder: 'Path to a project directory',
       onValueChange: value => { state.pathInput = value; state.error = undefined; },
@@ -205,7 +205,7 @@ function renderEnvironmentModal(frame: Frame, bounds: Rect, state: ModalOf<'env'
 
 function renderReviewBaseModal(frame: Frame, bounds: Rect, state: ModalOf<'review-base'>, rt: ModalRenderRuntime) {
   drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
-    id: 'modal-review-base', title: 'Review payment changes (--base)', problem: state.error, keys: 'Enter Continue   Esc Cancel',
+    id: 'modal-review-base', title: 'Review payment changes (--base)', problem: state.error, keys: 'Enter Continue   Esc Close',
     lead: `Runs ${REVIEW_SKILL} against HEAD and writes ${REVIEW_REPORT}.`,
     field: {
       label: 'Git base ref', value: state.baseRef, placeholder: 'HEAD^',

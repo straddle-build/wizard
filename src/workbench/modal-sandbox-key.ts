@@ -60,7 +60,7 @@ function save(frame: Frame, state: SandboxKeyModalState, { opts, onKeySaved }: S
 
 function keyField(frame: Frame, state: SandboxKeyModalState, { mono, opts, onToast }: SandboxKeyModalRuntime): DialogSpec {
   return fieldDialog(frame, createStraddleStyles(mono), {
-    id: ID, title: TITLE, lead: dashboardSelectionNote('sandbox'), problem: state.error, keys: 'Enter Review   Ctrl+U Clear   Esc Cancel',
+    id: ID, title: TITLE, lead: dashboardSelectionNote('sandbox'), problem: state.error, keys: 'Enter Review   Ctrl+U Clear   Esc Close',
     field: {
       label: TITLE, secret: true, value: state.keyValue, placeholder: 'Paste or type a Sandbox key',
       onValueChange: value => { state.keyValue = value; state.error = undefined; },
