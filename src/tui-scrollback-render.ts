@@ -1,9 +1,9 @@
 import { extname } from 'node:path';
 import {
-  clear, colorDepthOf, createCells, createMarkdown, createRenderer, createStyles, rowText, widthOf, wrap, write,
+  clear, colorDepthOf, createCells, createMarkdown, createRenderer, createStyles, rowText, widthOf, wrap, wrapTextRows, write,
   type Cells, type Color, type ColorDepth, type Frame, type Line, type StyleInput, type Styles,
 } from 'tui';
-import { parseUnifiedDiff, prepareDiffLayout, type DiffLayout } from './tui-models.ts';
+import { canSplitDiff, parseUnifiedDiff, prepareDiffLayout, type DiffLayout, type DiffRow } from './tui-models.ts';
 import { drawDiffView } from './tui-renderers.ts';
 import type { ScrollbackDocument, ScrollbackSection, ScrollbackTarget } from './tui-scrollback.ts';
 import { createStraddleStyles, createStraddleTheme, PALETTE, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
@@ -229,8 +229,37 @@ function fileHeader(layout: DiffLayout, row: number): string | undefined {
 // "a/pay.ts b/pay.ts" starts a file. These follow it.
 const FILE_DETAIL = /^(?:Binary files |rename (?:from|to) |(?:old|new|new file|deleted file) mode )/;
 
+// Scrollback can't pan. Account for drawDiffView's number and sign gutters, then wrap only code that
+// doesn't even fit in unified mode. Each continuation keeps its source line number and counts toward maxLines.
+function scrollbackDiffLayout(rows: DiffRow[], columns: number): DiffLayout {
+  const unified = prepareDiffLayout(rows, columns, false, columns);
+  const half = Math.floor((columns - 3) / 2) - unified.numberWidth - 3;
+  const full = columns - unified.numberWidth * 2 - 4;
+  let split = canSplitDiff(columns, columns);
+  let wrapped: DiffRow[] | undefined;
+  for (const [i, row] of rows.entries()) {
+    if (row.kind === 'file' || row.kind === 'hunk') {
+      wrapped?.push(row);
+      continue;
+    }
+    const width = widthOf(row.text);
+    if (width > half) split = false;
+    if (width <= full) {
+      wrapped?.push(row);
+      continue;
+    }
+    wrapped ??= rows.slice(0, i);
+    for (const { start, end } of wrapTextRows(row.text, full)) {
+      // wrapTextRows keeps the breaking space past the edge. Don't let it displace the last code cell.
+      wrapped.push({ ...row, text: row.text.slice(start, end).trimEnd() });
+    }
+  }
+  if (wrapped) return { ...unified, unifiedRows: wrapped, totalRows: wrapped.length };
+  return split ? prepareDiffLayout(rows, columns, true, columns) : unified;
+}
+
 function diffLines(page: Page, unifiedDiff: string, maxLines = Infinity): Line[] {
-  const layout = prepareDiffLayout(parseUnifiedDiff(unifiedDiff).rows, page.terminalColumns, true, page.terminalColumns);
+  const layout = scrollbackDiffLayout(parseUnifiedDiff(unifiedDiff).rows, page.terminalColumns);
   const drawRow = diffRowDrawer(page, layout);
   const shown = Math.min(layout.totalRows, maxLines);
   const out: Line[] = [];

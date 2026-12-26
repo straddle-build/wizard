@@ -24,7 +24,7 @@ export interface DisplayModeInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly nodeMajor?: number;
   readonly hasTui?: boolean;
-  readonly ignoreViewport?: boolean;
+  readonly allowUnknownSize?: boolean;
 }
 
 export function isCIEnv(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -50,10 +50,10 @@ export function resolveDisplayMode(options: DisplayModeInput = {}): DisplayMode 
   if (options.plain || !input.isTTY || !output.isTTY || !input.setRawMode || isCIEnv(env) || env.TERM === 'dumb') {
     return 'lines';
   }
-  if (
-    (!options.ignoreViewport && ((output.columns ?? 0) < TUI_MIN_COLUMNS || (output.rows ?? 0) < TUI_MIN_ROWS)) ||
-    nodeMajor < TUI_MIN_NODE_MAJOR
-  ) {
+  // Inline output can use a default for an unreported dimension, but never for a known small viewport.
+  const columns = output.columns || (options.allowUnknownSize ? TUI_MIN_COLUMNS : 0);
+  const rows = output.rows || (options.allowUnknownSize ? TUI_MIN_ROWS : 0);
+  if (columns < TUI_MIN_COLUMNS || rows < TUI_MIN_ROWS || nodeMajor < TUI_MIN_NODE_MAJOR) {
     return 'numbered';
   }
   const available = options.hasTui ?? hasTuiPackage();

@@ -677,12 +677,12 @@ test('the tutorial prints a styled result in a capable terminal and the same pla
 });
 
 test('the live status line ends before the result prints, and never appears with --plain or --json', tuiTestOptions(20_000), async () => {
-  const terminal = `data:text/javascript,${encodeURIComponent(`
-    Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
-    Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });
-    globalThis.fetch = () => new Promise(done => setTimeout(done, 600, new Response(null, { status: 401 })));
-  `)}`;
-  const run = async (...flags: string[]) => {
+  const run = async (columns: number, ...flags: string[]) => {
+    const terminal = `data:text/javascript,${encodeURIComponent(`
+      Object.assign(process.stdin, { isTTY: true, setRawMode(raw) { this.isRaw = raw; return this; } });
+      Object.assign(process.stdout, { isTTY: true, columns: ${columns}, rows: 30 });
+      globalThis.fetch = () => new Promise(done => setTimeout(done, 600, new Response(null, { status: 401 })));
+    `)}`;
     const child = spawn(process.execPath, ['--import', terminal, CLI, 'mcp', 'tutorial', ...flags], {
       env: { PATH: process.env.PATH, HOME: tmpdir(), TERM: 'xterm-256color', STRADDLE_WIZARD_BUNDLE: '' }, stdio: ['pipe', 'pipe', 'inherit'],
     });
@@ -692,11 +692,14 @@ test('the live status line ends before the result prints, and never appears with
     assert.equal(code, 1);
     return output;
   };
-  const live = await run();
+  const live = await run(100);
   const result = live.indexOf('Straddle MCP tutorial');
   assert.match(live.slice(0, result), /Verifying/);
   assert.doesNotMatch(live, /\x1b\[\?1049h/);
   assert.doesNotMatch(live.slice(result), /Verifying|\x1b\[(?![0-9;]*m)/);
   assert.match(stripAnsi(live.slice(result)), /requires authentication[^]*Next steps/);
-  for (const flag of ['--plain', '--json']) assert.doesNotMatch(await run(flag), /Verifying|\x1b/);
+  const plain = await run(100, '--plain');
+  assert.doesNotMatch(plain, /Verifying|\x1b/);
+  assert.doesNotMatch(await run(100, '--json'), /Verifying|\x1b/);
+  assert.equal(await run(39), plain);
 });

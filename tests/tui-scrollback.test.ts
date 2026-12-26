@@ -74,7 +74,13 @@ test('scrollback styling needs a capable terminal on stdout, and nothing from st
   const capable: ScrollbackOptions = { output: { isTTY: true, columns: 80 }, env: { TERM: 'xterm-256color' }, nodeMajor: 24, hasTui: true };
   const cases: [string, ScrollbackOptions, boolean][] = [
     ['terminal', {}, true],
-    ['tiny terminal', { output: { isTTY: true, columns: 20, rows: 4 } }, true],
+    ['tiny terminal', { output: { isTTY: true, columns: 20, rows: 4 } }, false],
+    ['narrow terminal', { output: { isTTY: true, columns: 39, rows: 12 } }, false],
+    ['short terminal', { output: { isTTY: true, columns: 40, rows: 11 } }, false],
+    ['minimum size', { output: { isTTY: true, columns: 40, rows: 12 } }, true],
+    ['unknown size', { output: { isTTY: true, columns: 0, rows: 0 } }, true],
+    ['unknown width, short terminal', { output: { isTTY: true, rows: 11 } }, false],
+    ['narrow target', { columns: 30 }, false],
     ['NO_COLOR', { env: { NO_COLOR: '1' } }, true],
     ['CI=0', { env: { CI: '0' } }, true],
     ['--plain', { plain: true }, false],
@@ -95,13 +101,28 @@ test('a closed gate resolves every renderer to null, so the caller prints its pl
   assert.equal(await renderScrollbackDiff(DIFF, plain), null);
 });
 
+const withoutTui = `import { registerHooks } from 'node:module';
+  registerHooks({ resolve(name, context, next) {
+    if (name === 'tui' || name.startsWith('tui/')) throw Object.assign(new Error(name), { code: 'ERR_MODULE_NOT_FOUND' });
+    return next(name, context);
+  } });`;
+
+test('playbook list on a TTY prints the piped report on Node 22 or without tui', () => {
+  const tty = `Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 });`;
+  const run = (setup: string) => execFileSync(process.execPath, [
+    '--experimental-strip-types', '--import', `data:text/javascript,${encodeURIComponent(setup)}`, 'src/cli.ts', 'playbook', 'list',
+  ], { cwd: ROOT, env: { PATH: process.env.PATH, TERM: 'xterm-256color' }, encoding: 'utf8', timeout: 5000 });
+  const piped = run('');
+  assert.match(piped, /^Payment operations playbooks\n/);
+  assert.match(piped, /reconcile-payments/);
+  assert.doesNotMatch(piped, /\x1b/);
+  if (Number.parseInt(process.versions.node, 10) < 24) assert.equal(run(tty), piped);
+  assert.equal(run(withoutTui + tty), piped);
+});
+
 // CI runs this on Node 22 as well. nodeMajor and hasTui open the gate, so the second pass reaches the failing import.
 test('without the optional tui package, importing works and every renderer resolves to null', () => {
-  const script = `import { registerHooks } from 'node:module';
-    registerHooks({ resolve(name, context, next) {
-      if (name === 'tui' || name.startsWith('tui/')) throw Object.assign(new Error(name), { code: 'ERR_MODULE_NOT_FOUND' });
-      return next(name, context);
-    } });
+  const script = `${withoutTui}
     const { renderScrollbackDiff, renderScrollbackMarkdown, renderScrollbackReport } = await import('./src/tui-scrollback.ts');
     const base = { output: { isTTY: true, columns: 100 }, env: {} };
     const results = [];
@@ -181,6 +202,36 @@ test('a diff is unified below 140 columns and side by side from there', rich, as
   // A report caps its own width, but its diff still gets the whole terminal.
   const report = linesOf(await draw(renderScrollbackReport({ title: 'Review', sections: [{ kind: 'diff', unifiedDiff: DIFF }] }, terminal(200))));
   assert.ok(report.some(line => line.indexOf('│') > 90));
+});
+
+test('a wide diff switches to unified before a change loses its last cells', rich, async () => {
+  const before = 'x'.repeat(60);
+  const after = '界'.repeat(30);
+  const at = async (columns: number, suffix: string) => stripAnsi(await draw(renderScrollbackDiff(
+    `@@ -10100 +10100 @@\n-${before}${suffix}\n+${after}${suffix}\n`, terminal(columns),
+  )));
+  assert.match(await at(140, ''), /│/);
+  for (const columns of [139, 140, 144]) {
+    const text = await at(columns, 'changed');
+    assert.doesNotMatch(text, /│/);
+    assert.ok(text.includes(`${before}changed`));
+    assert.ok(text.includes(`${after}changed`));
+  }
+  assert.match(await at(200, 'changed'), /│/);
+});
+
+test('a change wider than unified scrollback keeps its tail within the row budget', rich, async () => {
+  const diff = `@@ -0,0 +1 @@\n+${'x'.repeat(155)}tail\n`;
+  const text = linesOf(await draw(renderScrollbackDiff(diff, terminal(140))));
+  assert.ok(text.every(line => cells(line) <= 140));
+  assert.match(text.join('\n'), /tail/);
+  const capped = await draw(renderScrollbackDiff(diff, { ...terminal(140), maxLines: 2 }));
+  assert.match(stripAnsi(capped), /1 more diff line not shown/);
+  assert.doesNotMatch(capped, /tail/);
+  const word = `${'x'.repeat(28)}界`;
+  const wrapped = await draw(renderScrollbackDiff(`@@ -0,0 +1 @@\n+${word} next\n`, terminal(40)));
+  assert.ok(stripAnsi(wrapped).includes(`${word}\n`));
+  assert.match(stripAnsi(wrapped), /\+ next\n/);
 });
 
 test('each file in a diff starts a block and is highlighted in its own language', rich, async () => {

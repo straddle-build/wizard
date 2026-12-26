@@ -1659,21 +1659,68 @@ const DIFF_MAX_LINES = 200;
 
 export interface ReviewedDiff { readonly text: string; readonly note?: string }
 
-// The rest of a private key's first line, or a line that is only base64. A hunk can show the middle of a key without
-// its BEGIN line, and Git repeats an earlier line after the hunk's second `@@`.
-const KEY_BODY = /(?<=-----BEGIN [A-Z ]*PRIVATE KEY-----).+|(?<=^(?:@@ [-+,\d ]+ @@ )?)[^\S\n]*["'`]?[A-Za-z0-9+/]{40,}={0,2}(?:\\n)?["'`]?[^\S\n]*[,;+]?$/gm;
+// With --no-renames, both names in the header must be the same reviewed path. Git uses C quoting even with
+// core.quotePath=false for controls, quotes and backslashes. Spaces alone don't cause quoting.
+function patchHeader(path: string): string {
+  if (!/[\x00-\x1f"\\\x7f]/.test(path)) return `diff --git a/${path} b/${path}`;
+  const escaped = path.replace(/[\x00-\x1f"\\\x7f]/g, char => {
+    const code = char.charCodeAt(0);
+    if (char === '"' || char === '\\') return `\\${char}`;
+    if (code >= 7 && code <= 13) return `\\${'abtnvfr'[code - 7]}`;
+    return `\\${code.toString(8).padStart(3, '0')}`;
+  });
+  return `diff --git "a/${escaped}" "b/${escaped}"`;
+}
 
-// Redacts the old text and the new text each as a whole, because a label can sit on the line above its value.
-function redactDiff(diff: string): string {
-  const rows = diff.split('\n').map((raw) => {
+// Git can repeat a key fragment of any length after the hunk's second `@@`, even outside the key's own hunk.
+const KEY_BODY = /(?<=-----BEGIN [A-Z ]*PRIVATE KEY-----).+|^(@@ [-+,\d ]+ @@ )?[^\S\n]*["'`]?([A-Za-z0-9+/]+)={0,2}(?:\\n)?["'`]?[^\S\n]*[,;+]?$/gm;
+
+// A PEM body can end in just four characters. If the hunk starts inside a key, the END line still tells us
+// which rows belong to it. Never let an unfinished key mask another hunk or file.
+function redactKeyBodies(side: readonly { mark: string; text: string }[]): string {
+  const lines = side.map(row => row.text);
+  let start = 0;
+  let inKey = false;
+  for (const [i, { mark, text }] of side.entries()) {
+    if (!mark) {
+      start = i + 1;
+      inKey = false;
+      continue;
+    }
+    if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) {
+      start = i + 1;
+      inKey = true;
+    }
+    if (/-----END [A-Z ]*PRIVATE KEY-----/.test(text)) {
+      if (!inKey) lines.fill('[redacted]', start, i);
+      inKey = false;
+      start = i + 1;
+    } else if (inKey && i >= start) {
+      lines[i] = '[redacted]';
+    }
+  }
+  return lines.join('\n').replace(KEY_BODY, (line, header, body) => {
+    if (body && !header && body.length < 40) return line;
+    return `${header ?? ''}[redacted]`;
+  });
+}
+
+// Literal pathspecs still match children when a file becomes a directory. Filter raw Git headers before
+// sanitizing. Redact each side as a whole, because a label can sit on the line above its value.
+function redactDiff(diff: string, paths: readonly string[]): string {
+  const headers = new Set(paths.map(patchHeader));
+  let keep = false;
+  const rows = diff.split('\n').filter(line => {
+    if (line.startsWith('diff --git ')) keep = headers.has(line);
+    return keep;
+  }).map((raw) => {
     const line = sanitizeOneLine(raw.replace(/\r$/, ''));
     const mark = /^[ +-]/.test(line) ? 1 : 0;
     return { mark: line.slice(0, mark), text: line.slice(mark) };
   });
   for (const otherSide of ['+', '-']) {
     const side = rows.filter((row) => row.mark !== otherSide);
-    const text = side.map((row) => row.text).join('\n').replace(KEY_BODY, '[redacted]');
-    const safe = redact(text, { prose: true }).split('\n');
+    const safe = redact(redactKeyBodies(side), { prose: true }).split('\n');
     for (const [i, row] of side.entries()) row.text = safe[i]!;
   }
   return rows.map(({ mark, text }) => mark + text).join('\n');
@@ -1686,7 +1733,8 @@ function gitUpTo(repo: string, args: string[], env: NodeJS.ProcessEnv, limit: nu
   } catch (error) {
     const partial = field(error, 'stdout');
     if (field(error, 'code') !== 'ENOBUFS' || !Buffer.isBuffer(partial)) throw error;
-    return { text: partial.subarray(0, partial.lastIndexOf('\n') + 1).toString('utf8'), cut: true };
+    const end = partial.lastIndexOf('\n', limit - 1) + 1;
+    return { text: partial.subarray(0, end).toString('utf8'), cut: true };
   }
 }
 
@@ -1698,10 +1746,11 @@ export function readReviewedUnifiedDiff(result: StandaloneReviewResult, env: Nod
   try {
     const { text, cut } = gitUpTo(repository, [
       '--literal-pathspecs', '-c', 'core.quotePath=false',
-      'diff-tree', '-p', '--relative', '--no-renames', '--no-textconv', '--no-ext-diff', base, head, '--', ...paths,
+      'diff-tree', '-p', '--relative', '--src-prefix=a/', '--dst-prefix=b/', '--no-color',
+      '--no-renames', '--no-textconv', '--no-ext-diff', base, head, '--', ...paths,
     ], env, DIFF_MAX_BYTES);
     const shortened = cut || paths.length < changedFiles.length;
-    return { text: redactDiff(text), note: shortened ? `This diff is shortened. Run \`git diff ${shortSha(base)} ${shortSha(head)}\` to see all of it.` : undefined };
+    return { text: redactDiff(text, paths), note: shortened ? `This diff is shortened. Run \`git diff ${shortSha(base)} ${shortSha(head)}\` to see all of it.` : undefined };
   } catch (error) {
     return { text: '', note: `Couldn't read the reviewed diff: ${failure(error)}` };
   }

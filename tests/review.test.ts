@@ -1712,6 +1712,65 @@ test('the reviewed diff leaves out excluded and sensitive files and redacts secr
   assert.equal(readReviewedUnifiedDiff({ ...result, reportPath: null }, env), null);
 });
 
+test('a reviewed file becoming a directory never includes unreviewed children, in either direction', () => {
+  const { repo, env } = gitRepo('reviewed-diff-paths');
+  const config = join(repo, 'config');
+  writeFileSync(config, 'old config\n');
+  const base = gitCommitAll(repo, env, 'file');
+  rmSync(config);
+  mkdirSync(config);
+  writeFileSync(join(config, 'secret.env'), 'sensitive contents\n');
+  writeFileSync(join(config, 'private.ts'), 'excluded contents\n');
+  writeFileSync(join(config, 'public notes.ts'), 'public contents\n');
+  const directory = gitCommitAll(repo, env, 'directory');
+
+  const check = (ref: string) => {
+    const diff = readReviewedUnifiedDiff(savedReview(repo, env, ref, ['config/private.ts']), env);
+    assert.ok(diff);
+    assert.match(diff.text, /^[+-]old config$/m);
+    assert.match(diff.text, /^[+-]public contents$/m);
+    assert.doesNotMatch(diff.text, /secret\.env|private\.ts|sensitive contents|excluded contents/);
+  };
+  check(base);
+  execFileSync('git', ['restore', `--source=${base}`, '--staged', '--worktree', '--', 'config'], { cwd: repo, env });
+  gitCommitAll(repo, env, 'file again');
+  check(directory);
+});
+
+test('Git quotes, pathspec magic and spaces in reviewed paths stay literal', posixOnly, () => {
+  const { repo, env } = gitRepo('reviewed-diff-quoted');
+  const base = gitCommitAll(repo, env, 'base');
+  writeFileSync(join(repo, 'src', 'a\t"b\\c.ts'), 'quoted filename\n');
+  writeFileSync(join(repo, ':(exclude)src'), 'literal magic\n');
+  writeFileSync(join(repo, '--'), 'literal dashes\n');
+  gitCommitAll(repo, env, 'change');
+  const diff = readReviewedUnifiedDiff(savedReview(repo, env, base), env);
+  assert.ok(diff);
+  assert.match(diff.text, /^\+quoted filename$/m);
+  assert.match(diff.text, /^\+literal magic$/m);
+  assert.match(diff.text, /^\+literal dashes$/m);
+});
+
+test('the reviewed diff hides short PEM rows even when only the end of the key is in the hunk', () => {
+  const { repo, env } = gitRepo('reviewed-diff-key-tail');
+  const key = (tail: string) => [
+    'const signer = `' + '-----BEGIN ' + 'PRIVATE KEY-----',
+    ...Array(7).fill('ShortRow1234'), tail,
+    '-----END ' + 'PRIVATE KEY-----`;', 'export const after = 42;', '',
+  ].join('\n');
+  const file = join(repo, 'src', 'app.ts');
+  writeFileSync(file, key('OLDabc1234=='));
+  const base = gitCommitAll(repo, env, 'base');
+  writeFileSync(file, key('NEWdef5678=='));
+  writeFileSync(join(repo, 'src', 'added.ts'), key('ADDghi9012=='));
+  gitCommitAll(repo, env, 'change');
+  const diff = readReviewedUnifiedDiff(savedReview(repo, env, base), env);
+  assert.ok(diff);
+  assert.doesNotMatch(diff.text, /ShortRow1234|OLDabc|NEWdef|ADDghi/);
+  assert.match(diff.text, /^-\[redacted\]\n\+\[redacted\]$/m);
+  assert.match(diff.text, /^\+export const after = 42;$/m);
+});
+
 test('the reviewed diff hides a private key pasted into source, on one line, over many, or changed in the middle', () => {
   const { repo, env } = gitRepo('reviewed-diff-key');
   const pem = () => generateKeyPairSync('rsa', {
@@ -1743,7 +1802,7 @@ test('a reviewed diff too large for the terminal stops at a whole line and says 
   const headSha = gitCommitAll(repo, env, 'change');
   const diff = readReviewedUnifiedDiff(savedReview(repo, env, baseSha), env);
   assert.ok(diff);
-  assert.ok(diff.text.length < 400 * 1024, String(diff.text.length));
+  assert.ok(Buffer.byteLength(diff.text) <= 256 * 1024, String(Buffer.byteLength(diff.text)));
   assert.match(diff.text.trimEnd().split('\n').at(-1)!, /^\+row \d{6}$/);
   assert.equal(diff.note, `This diff is shortened. Run \`git diff ${baseSha.slice(0, 12)} ${headSha.slice(0, 12)}\` to see all of it.`);
 });
