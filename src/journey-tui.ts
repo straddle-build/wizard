@@ -68,8 +68,8 @@ export function layoutNotes(notes: readonly Note[], columns: number, aligned = n
     const label = note.bullet ? '·' : note.label ? sanitizeOneLine(note.label) : '';
     const values = (typeof note.text === 'string' ? [note.text] : note.text).map(sanitizeOneLine);
     const indent = note.bullet ? 2 : label ? Math.min(labelColumn, Math.floor(room / 2)) : 0;
-    // Capitals already set a label apart from the words it leads.
-    const lead = label === label.toUpperCase() ? label : `${label}:`;
+    // A word in capitals already stands apart from the text it leads. A key such as S or F2 does not.
+    const lead = /^[A-Z ]{2,}$/.test(label) ? label : `${label}:`;
     const paragraphs = indent || !label ? values : [`${lead} ${values.join(' · ')}`];
     return paragraphs
       .flatMap(value => value ? wrap(value, room - indent) : [''])
