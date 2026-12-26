@@ -4540,7 +4540,7 @@ function printVerification(io: Prompter, receipt: Receipt, now: Progress, bundle
   }
   io.say(io.bold(`Verify before merging (${source})`));
   if (io.reportLook) io.sayMarkdown(items.join('\n'));
-  else for (const item of items) io.say(`  ${item}`);
+  else for (const item of items) io.say(`  ${sanitizeOneLine(item)}`);
   io.say();
 }
 
@@ -4598,7 +4598,7 @@ function printGoLiveGaps(io: Prompter, receipt: Receipt) {
   if (goLive.kind === 'read') {
     io.say(io.bold('Go Live gaps (straddle-go-live-report.md)'));
     const gaps = section(goLive.text, 'Blocking gaps').filter((l) => l.trim().startsWith('|'));
-    for (const line of gaps.length ? gaps : [`Status: ${header(goLive.text, 'Status') ?? 'not recorded'}`]) io.say(`  ${line.trim()}`);
+    for (const line of gaps.length ? gaps : [`Status: ${header(goLive.text, 'Status') ?? 'not recorded'}`]) io.say(`  ${sanitizeOneLine(line.trim())}`);
     io.say();
   }
 }
@@ -4623,7 +4623,7 @@ async function printResumeNext(io: Prompter, receipt: Receipt, now: Progress, ne
   const reopen = receipt.mode === 'manual' ? `I'll read the files and tell you what to paste${where}` : `I'll reopen the session${where}`;
   const nextLine = receipt.state === 'ready'
     ? `Next: run \`${prefix} resume\` and ${reopen}.`
-    : `Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} resume\` and ${reopen}.${asksWrites ? " Approvals from before don't count there, so every Sandbox write is asked again." : ''}`;
+    : `Next: fix what stopped the run (${sanitizeOneLine(receipt.stateReason)}), then run \`${prefix} resume\` and ${reopen}.${asksWrites ? " Approvals from before don't count there, so every Sandbox write is asked again." : ''}`;
   const skippable = goLiveSkippable(now.items);
   if (skippable) {
     io.say("Test is done, and Go Live is the only step left. If you're not going to Production now, you can finish here.");
@@ -4672,7 +4672,7 @@ async function printReport(
   } else if (receipt.program === 'add' && next === null) {
     io.say(`Next: your additive changes stay in place. Commit them and run \`${prefix} review --base <ref>\` to run the payment review.`);
   } else if (reportOpts.sandbox?.kind === 'plan' && stopped) {
-    io.say(`Next: fix what stopped the run (${receipt.stateReason}), then run \`${prefix} plan\` to retry Plan without credentials.`);
+    io.say(`Next: fix what stopped the run (${sanitizeOneLine(receipt.stateReason)}), then run \`${prefix} plan\` to retry Plan without credentials.`);
   } else {
     return printResumeNext(io, receipt, now, next, env, prefix);
   }

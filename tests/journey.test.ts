@@ -2769,6 +2769,27 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     assert.ok(!pipe.stdout.includes('Go Live report ('), pipe.stdout);
   });
 
+  test('Go Live gaps, fallback status and agent instructions print without terminal controls', async () => {
+    const status = 'Status: not ready (missing \x1b[31msecret\x1b[0m)';
+    for (const gaps of ['## Blocking gaps\n\n| Missing \x1b[32mkey\x1b[0m |', '']) {
+      const claude = fakeClaude();
+      claude.sessions({
+        'straddle-go-live': {
+          ...DEFAULT_SESSIONS['straddle-go-live'],
+          writes: [{ path: 'straddle-go-live-report.md', content: `# Go Live\n\n${status}\n\n${gaps}\n` }],
+          text: handoff('straddle-go-live', 'not_ready', ['- [ ] Check \x1b[35mkey\x1b[0m']),
+        },
+      });
+      const { stdout } = await runWizard(['go-live', '--client', 'claude', '--mode', 'auto'], {
+        cwd: nextRepo(), claude, env: CONFIGURED, input: ['1', '1'],
+      });
+      const expected = gaps ? '| Missing key |' : 'Status: not ready (missing secret)';
+      assert.ok(stdout.includes(`Go Live gaps (straddle-go-live-report.md)\n  ${expected}\n`), stdout);
+      assert.ok(stdout.includes('- [ ] Check key'), stdout);
+      assert.doesNotMatch(stdout, /\x1b/);
+    }
+  });
+
   test('an old Go Live report does not replace the current agent sign-in action', async () => {
     const repo = nextRepo();
     writeFiles(repo, { 'straddle-go-live-report.md': '# Go Live\n\nStatus: not ready (missing webhook secret)\n' });
