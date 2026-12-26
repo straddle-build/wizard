@@ -595,7 +595,7 @@ test('in a full terminal the form asks only for the missing scope, keeps the com
       values: { account: 'tenantA', 'payment-status': 'failed', limit: '5' },
     });
     await terminal.play([
-      [/Recent 5 payments[\s\S]*Platform \(SaaS\)[\s\S]*Preview read/, 'l'],
+      [/Recent 5 payments[\s\S]*Platform \(SaaS\)[\s\S]*L Preview/, 'l'],
       [/Preview Sandbox payment read[\s\S]*--payment-status failed[\s\S]*Cancel[\s\S]*Read once in Sandbox/, approve ? '\x1b[B\r' : '\r'],
     ]);
     const result = await done;

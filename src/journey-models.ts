@@ -15,7 +15,6 @@ export type RowTone = 'success' | 'warning' | 'danger' | 'paper' | 'muted' | 'wi
 export interface JourneyActionOption<T extends string = string> {
   readonly value: T;
   readonly label: string;
-  readonly hint?: string;
   readonly primary?: boolean;
 }
 
@@ -44,7 +43,6 @@ export interface ReadinessRow {
 
 export interface ReadinessViewModel<T extends string = string> {
   readonly title: string;
-  readonly subtitle?: string;
   readonly environment: WizardEnvironment;
   readonly completed: number;
   readonly total: number;
@@ -52,14 +50,12 @@ export interface ReadinessViewModel<T extends string = string> {
   readonly meterLabel: string;
   readonly rows: readonly ReadinessRow[];
   readonly notices: readonly string[];
-  readonly separateApprovalsNote?: string;
   readonly actions: readonly JourneyActionOption<T>[];
   readonly defaultIndex: number;
 }
 
 export interface BuildReadinessViewOptions<T extends string = string> {
   readonly title: string;
-  readonly subtitle?: string;
   readonly environment: WizardEnvironment;
   readonly completed?: readonly string[];
   readonly current?: string;
@@ -69,7 +65,6 @@ export interface BuildReadinessViewOptions<T extends string = string> {
   readonly snapshot?: ReadinessSnapshot;
   readonly failureReason?: string;
   readonly notices?: readonly string[];
-  readonly separateApprovalsNote?: string;
   readonly actions?: readonly JourneyActionOption<T>[];
   readonly defaultIndex?: number;
 }
@@ -172,7 +167,6 @@ export function buildReadinessViewModel<T extends string = string>(
   const actions = opts.actions ?? [];
   return {
     title: oneLine(opts.title),
-    ...(opts.subtitle ? { subtitle: oneLine(opts.subtitle) } : {}),
     environment: opts.environment,
     completed,
     total,
@@ -180,7 +174,6 @@ export function buildReadinessViewModel<T extends string = string>(
     meterLabel: total ? `${completed} of ${total} checks` : 'No checks to run',
     rows: [...checks, ...snapshot, ...details],
     notices: cleanLines(opts.notices),
-    ...(opts.separateApprovalsNote ? { separateApprovalsNote: oneLine(opts.separateApprovalsNote) } : {}),
     actions,
     defaultIndex: defaultActionIndex(actions, opts.defaultIndex),
   };
@@ -203,9 +196,7 @@ export interface LiveStepRow {
 
 export interface LiveStatusViewModel<T extends string = string> {
   readonly title: string;
-  readonly subtitle?: string;
   readonly environment: WizardEnvironment;
-  readonly agentLabel?: string;
   readonly currentAction: string;
   readonly waitingForUser: boolean | 'unknown';
   readonly waitingDetail: string;
@@ -217,7 +208,6 @@ export interface LiveStatusViewModel<T extends string = string> {
   readonly readinessSummary: readonly (readonly [string, string])[];
   readonly notes: readonly string[];
   readonly eventNote?: string;
-  readonly legend: string;
   readonly actions: readonly JourneyActionOption<T>[];
   readonly defaultIndex: number;
   readonly shortcuts: readonly { readonly key: string; readonly label: string }[];
@@ -225,9 +215,7 @@ export interface LiveStatusViewModel<T extends string = string> {
 
 export interface BuildLiveStatusViewOptions<T extends string = string> {
   readonly title: string;
-  readonly subtitle?: string;
   readonly environment: WizardEnvironment;
-  readonly agentLabel?: string;
   readonly items: readonly StepProgress[];
   readonly observed: boolean;
   readonly program?: ProgramName;
@@ -272,9 +260,7 @@ export function buildLiveStatusViewModel<T extends string = string>(
   const eventNote = opts.eventNote ? cleanUntrusted(opts.eventNote) : '';
   return {
     title: oneLine(opts.title),
-    ...(opts.subtitle ? { subtitle: oneLine(opts.subtitle) } : {}),
     environment: opts.environment,
-    ...(opts.agentLabel ? { agentLabel: oneLine(opts.agentLabel) } : {}),
     currentAction: cleanUntrusted(opts.currentAction)
       || (active >= 0 ? oneLine(skillRoute(items[active]!.skill).title) : allFinished ? 'All steps complete' : 'Idle'),
     waitingForUser: opts.waitingForUser,
@@ -287,7 +273,6 @@ export function buildLiveStatusViewModel<T extends string = string>(
     readinessSummary: (opts.readinessSummary ?? []).map(([label, value]) => [oneLine(label), oneLine(value)] as const),
     notes: cleanLines(opts.notes),
     ...(eventNote ? { eventNote } : {}),
-    legend: observed ? HANDOFF_LEGEND : FILE_LEGEND,
     actions,
     defaultIndex: defaultActionIndex(actions, opts.defaultIndex),
     shortcuts: opts.shortcuts ?? [],
@@ -308,7 +293,6 @@ export type RevisionFieldKey =
 export interface RevisionFieldOption {
   readonly value: string;
   readonly label: string;
-  readonly hint?: string;
   readonly tag?: string;
 }
 
@@ -345,18 +329,15 @@ export interface PickerOption<T = string> {
   readonly value: T;
   readonly label: string;
   readonly tag?: string;
-  readonly hint?: string;
   readonly detail?: string;
 }
 
 export interface JourneyPickerViewModel<T = string> {
   readonly title: string;
-  readonly subtitle?: string;
   readonly environment: WizardEnvironment;
   readonly options: readonly PickerOption<T>[];
   readonly defaultIndex: number;
   readonly nestedAgent?: ClientName | null;
-  readonly notice?: string;
   readonly shortcuts?: readonly { readonly key: string; readonly label: string }[];
   readonly privacyLines?: readonly string[];
 }

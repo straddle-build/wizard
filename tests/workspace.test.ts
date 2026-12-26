@@ -1906,7 +1906,7 @@ test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and ret
     (page) => {
       assert.equal(page.kind, 'info');
       assert.equal(page.title, 'Run report');
-      assert.match(page.lines.join('\n'), /Detailed Setup report body/);
+      assert.match(page.lines.join('\n'), /Action to unblock:[^]*Checks to re-run:[^]*Detailed Setup report body/);
       return { kind: 'back' };
     },
     (page) => {

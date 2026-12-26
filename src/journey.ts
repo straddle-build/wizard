@@ -1690,12 +1690,12 @@ function selectPlanOnly(opts: JourneyOptions, receipt: Receipt | null, session: 
 }
 
 // The checks a setup plan will run, for the native readiness screens. Until they run (`completed`), it also shows what is
-// already known and which approvals stay separate.
+// already known.
 export function setupReadinessView<T extends string = never>(
   plan: UpfrontSetupPlan,
-  view: Omit<BuildReadinessViewOptions<T>, 'environment' | 'planActions' | 'detailRows' | 'separateApprovalsNote'>,
+  view: Omit<BuildReadinessViewOptions<T>, 'environment' | 'planActions' | 'detailRows'>,
 ): ReadinessViewModel<T> {
-  const { environment, actions: planActions, separateApprovalsNote } = plan;
+  const { environment, actions: planActions } = plan;
   if (view.completed) return buildReadinessViewModel({ ...view, environment, planActions });
   const detailRows: [string, string][] = [];
   const notices = [...view.notices ?? []];
@@ -1704,7 +1704,7 @@ export function setupReadinessView<T extends string = never>(
     if (colon > 0) detailRows.push([line.slice(0, colon), line.slice(colon + 2)]);
     else notices.push(line);
   }
-  return buildReadinessViewModel({ ...view, environment, planActions, detailRows, notices, separateApprovalsNote });
+  return buildReadinessViewModel({ ...view, environment, planActions, detailRows, notices });
 }
 
 // Asks a readiness question on the native screen, on a Workspace page that shows the same view, or as a plain prompt.
@@ -1841,13 +1841,11 @@ async function journeyBundle(opts: JourneyOptions, receipt: Receipt | null, sign
     for (const line of plan.offlineSummary) opts.io.say(`  ${sanitize(line)}`);
     opts.io.say('  Will run:');
     for (const line of plan.actionSummary) opts.io.say(`    • ${sanitize(line)}`);
-    const cancelNote = 'Cancel sends zero network requests for this setup. Downloading skills only skips Sandbox checks.';
-    opts.io.say(`  ${cancelNote}`);
+    opts.io.say('  Cancel sends zero network requests for this setup. Downloading skills only skips Sandbox checks.');
     opts.io.say(`  ${plan.separateApprovalsNote}`);
     const title = 'Run setup checks?';
     const go = await askReadiness<SetupChoice | 'cancel'>(opts, title, setupReadinessView(plan, {
       title,
-      notices: [cancelNote],
       actions: [
         { label: 'Download skills and run Sandbox checks', value: 'all' },
         { label: 'Download skills only', value: 'download' },
@@ -3645,7 +3643,8 @@ async function offerInteractiveStopRecovery(
   });
   const options = view.actions.map(({ id, label }) => ({ label, value: id }));
   const report = (to: Prompter) => printReport(to, receipt, progressSnapshot, context.bundle ?? null, opts.env, {
-    leadRecovery: false,
+    // The Workspace stop page names only the cause. The native dialog leads with the fix itself, and plain output printed it above.
+    leadRecovery: Boolean(opts.workspace),
     environment,
     sandbox: opts.sandbox,
   });
@@ -3901,7 +3900,7 @@ async function runSession(io: Prompter, receipt: Receipt, steps: Steps, start: S
       { label: `Stop here (resume later with \`${prefix} resume\`)`, value: 'stop' },
     ];
     const launchView = buildLiveStatusViewModel<LaunchChoice>({
-      ...status, title: `Start ${label} here?`, environment: journeyEnvironment(opts), agentLabel: label,
+      ...status, title: `Start ${label} here?`, environment: journeyEnvironment(opts),
       observed: observedRun(receipt), program: receipt.program, actions: launchOptions,
       notes: briefing, eventNote: eventNote(currentProgress(receipt, steps)), readinessSummary: ready.readinessSummary,
     });
@@ -4913,13 +4912,11 @@ async function ensureUpfrontReadiness(
       for (const line of plan.offlineSummary) io.say(`  ${sanitize(line)}`);
       io.say('  Will run:');
       for (const line of plan.actionSummary) io.say(`    • ${sanitize(line)}`);
-      const declineNote = 'Declining sends zero network requests for these Sandbox checks.';
-      io.say(`  ${declineNote}`);
+      io.say('  Declining sends zero network requests for these Sandbox checks.');
       io.say(`  ${plan.separateApprovalsNote}`);
       const title = 'Check Sandbox access before starting?';
       const picked = await askReadiness<'run' | 'plan' | 'skip' | 'cancel'>(opts, title, setupReadinessView(plan, {
         title,
-        notices: [declineNote],
         actions: [
           { label: 'Run Sandbox checks', value: 'run' },
           ...(plan.planOnlyAvailable ? [{ label: 'Plan without credentials', value: 'plan' as const }] : []),

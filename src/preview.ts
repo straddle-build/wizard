@@ -483,6 +483,13 @@ export class Workspace extends Prompter {
     return picked === null ? null : options[picked]?.value ?? null;
   }
 
+  // The launch page's structured view, and the briefing that waits under Configuration details. Rendered Markdown has no
+  // place in the view, so such a page keeps its body.
+  private launchView(view: LiveStatusViewModel | undefined, { lines, blocks }: Pick<Page, 'lines' | 'blocks'>) {
+    if (!view || blocks) return { briefing: [] };
+    return { liveStatusView: { ...view, readinessSummary: [], notes: [] }, briefing: [...lines, ''] };
+  }
+
   async launch(
     label: string,
     steps: string,
@@ -495,11 +502,8 @@ export class Workspace extends Prompter {
     },
   ): Promise<LaunchChoice> {
     const body = this.body([`${previous ? 'Reopen the session' : 'Open a session'} for ${steps}.`, '', ...this.takeBlocks()]);
-    // The page's own lines already carry the readiness summary. Rendered Markdown has no place in the view, so such a
-    // page keeps its body.
-    const liveStatusView = options?.view && !body.blocks
-      ? { ...options.view, readinessSummary: [], notes: body.lines.filter(Boolean) } : undefined;
-    const details = options?.details ?? this.readinessDetails ?? [];
+    const { liveStatusView, briefing } = this.launchView(options?.view, body);
+    const details = [...briefing, ...options?.details ?? this.readinessDetails ?? []];
     const items: Array<{ label: string; hint?: string; value: 'start' | 'stop' | 'details' | 'edit' }> = [
       { label: 'Start', value: 'start' },
       { label: 'Stop and resume later', value: 'stop' },
@@ -1026,11 +1030,10 @@ export class Workspace extends Prompter {
             ...(!hasDownload ? [{ label: 'Continue without checking', value: 'skip' as const }] : []),
             { label: 'Back to draft', value: 'back' },
           ];
-          const declineNote = 'Declining sends zero network requests for this setup and keeps your draft.';
           const consent = await this.show(this.page({
             kind: 'menu',
             title: promptTitle,
-            readinessView: setupReadinessView(setupPlan, { title: promptTitle, notices: [declineNote] }),
+            readinessView: setupReadinessView(setupPlan, { title: promptTitle }),
             statusLines: formatRunStatus({
               completed: ['Local tools and cache checked'],
               current: promptTitle.replace(/\?$/, ''),
@@ -1043,7 +1046,7 @@ export class Workspace extends Prompter {
               ...setupPlan.offlineSummary.map(clean),
               'Will run:',
               ...setupPlan.actionSummary.map((line) => `  • ${clean(line)}`),
-              declineNote,
+              'Declining sends zero network requests for this setup and keeps your draft.',
               setupPlan.separateApprovalsNote,
             ],
             items: choiceItems.map(({ label: itemLabel }) => ({ label: itemLabel })),
@@ -1264,6 +1267,8 @@ export class Workspace extends Prompter {
           canEditAnswers: saved.program === 'integration', stopLabel: 'Exit to terminal',
         });
         menuItems.push(...stopRecoveryView.actions.map(({ id, label }) => ({ label, value: id })));
+        // The stop screen names only the cause, so how to fix it leads the report.
+        report.unshift(...lines, '');
       } else {
         const program = guidedUpgrade ? 'Guided SDK upgrade' : saved.program === 'integration' ? 'Integration' : clean(saved.program);
         title = `${program} · ${saved.state}`;

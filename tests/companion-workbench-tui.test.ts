@@ -203,11 +203,9 @@ test('agent previews, revisions, approval and tampering update the frame without
 
   await s.send({ plan: { ...s.snapshot.plan, state: 'approved', label: 'Approved', approvalHash: APPROVAL_HASH } });
   h.assertContains('Plan: Approved b301617d');
-  h.assertContains('Ready for Integrate or Test');
   await s.send({ plan: { ...s.snapshot.plan, state: 'modified-after-approval', label: 'Modified after approval' } });
   h.assertContains('Plan: Modified after approval');
   h.assertAbsent('b301617d');
-  h.assertAbsent('Ready for Integrate or Test');
   assert.deepEqual(s.answers, []);
 });
 

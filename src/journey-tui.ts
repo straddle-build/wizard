@@ -42,7 +42,7 @@ const pressed = (key: Key) => key.event === 'press' && key.alone;
 // ---------- Notes: labelled text that wraps and scrolls ----------
 
 const READING_COLUMNS = 104;
-const LABEL_COLUMN_MIN = 64;
+export const LABEL_COLUMN_MIN = 64;
 
 export interface Note {
   readonly label?: string;
@@ -233,7 +233,7 @@ export function drawReadinessPanel(
   const fits = (row: typeof rows[number]) => widthOf(inline(row)) <= room && widthOf(row.label) <= label;
   return drawPanel(frame, rect, {
     ...(model.total ? { meter: { value: model.meterValue, label: model.meterLabel } } : {}),
-    lead: model.subtitle ? [{ text: model.subtitle }] : [],
+    lead: [],
     table: {
       id, columns, tones: rows.map(row => row.tone),
       rows: rows.map(row => ({ value: row.id, cells: [row.glyph, row.label, fits(row) ? inline(row) : row.status] })),
@@ -245,11 +245,13 @@ export function drawReadinessPanel(
         label: row.label, text: row.detail ?? row.status, tone: row.tone === 'danger' || row.tone === 'warning' ? row.tone : 'body',
       })),
       ...model.notices.map((notice): Note => ({ text: notice, tone: 'warning' })),
-      ...(model.separateApprovalsNote ? [{ text: model.separateApprovalsNote, tone: 'muted' } as const] : []),
     ],
     restId: `${id}-notes`,
   }, opts);
 }
+
+// What a step row says when nobody reported a handoff, or its progress can't be seen.
+const isKnown = (value: string) => !/^(?:no handoff reported|progress not observable)$/.test(value);
 
 export function drawLiveStatusPanel(
   frame: Frame, rect: Rect, model: LiveStatusViewModel,
@@ -257,42 +259,45 @@ export function drawLiveStatusPanel(
 ): Rect {
   const { steps } = model;
   const id = opts.tableId ?? 'journey-steps';
-  const wide = rect.columns >= 116;
-  const medium = rect.columns >= 88;
+  // A column that would say the same nothing on every row is left out.
+  const showProgress = rect.columns >= 116 && steps.some(step => isKnown(step.progress));
+  const showHandoff = rect.columns >= 88 && steps.some(step => isKnown(step.handoff));
   const title = widest(steps.map(step => step.title), Math.floor(rect.columns * 0.35));
   const handoff = widest(['Handoff', ...steps.map(step => step.handoff)], 30);
   const columns = columnsFor(rect.columns, [
     { label: 'Step', width: title },
-    ...(medium ? [{ label: 'Handoff', width: handoff }] : []),
-    ...(wide ? [{ label: 'Progress', width: widest(steps.map(step => step.progress), 28) }] : []),
+    ...(showHandoff ? [{ label: 'Handoff', width: handoff }] : []),
+    ...(showProgress ? [{ label: 'Progress', width: widest(steps.map(step => step.progress), 28) }] : []),
   ], 'File');
-  const cut = (step: typeof steps[number]) => !wide || widthOf(step.fileStatus) > columns.at(-1)!.width! || widthOf(step.handoff) > handoff;
-  const waiting = model.waitingForUser === 'unknown' ? model.waitingDetail
-    : `${model.waitingForUser ? 'Yes' : 'No'}${model.waitingDetail ? `: ${model.waitingDetail}` : ''}`;
+  // What the table left out or cut off for one step.
+  const unshown = (step: typeof steps[number]) => [
+    ...(widthOf(step.fileStatus) > columns.at(-1)!.width! ? [step.fileStatus] : []),
+    ...(isKnown(step.handoff) && (!showHandoff || widthOf(step.handoff) > handoff) ? [step.handoff] : []),
+    ...(isKnown(step.progress) && !showProgress ? [step.progress] : []),
+  ];
   return drawPanel(frame, rect, {
     ...(model.total ? { meter: { value: model.meterValue, label: `${model.completed} of ${model.total} steps` } } : {}),
     lead: [
-      ...(model.subtitle ? [{ text: model.subtitle }] : []),
       { label: 'NOW', text: model.currentAction, tone: 'paper' },
-      { label: 'WAITING ON YOU', text: waiting, tone: model.waitingForUser === true ? 'warning' : 'body' },
-      ...(model.agentLabel && medium ? [{ label: 'AGENT', text: model.agentLabel }] : []),
+      ...(model.waitingForUser ? [{
+        label: 'WAITING ON YOU', text: model.waitingDetail || 'Yes', tone: model.waitingForUser === true ? 'warning' : 'body',
+      } as const] : []),
     ],
     table: {
       id, columns, tones: steps.map(step => step.tone),
       rows: steps.map(step => ({
         value: step.skill,
-        cells: [step.mark, step.title, ...(medium ? [step.handoff] : []), ...(wide ? [step.progress] : []), step.fileStatus],
+        cells: [step.mark, step.title, ...(showHandoff ? [step.handoff] : []), ...(showProgress ? [step.progress] : []), step.fileStatus],
       })),
       current: model.activeStep,
     },
     rest: [
-      ...steps.filter(step => (step.mark === '▶' || step.tone === 'danger') && cut(step)).map((step): Note => ({
-        label: step.title, text: [step.fileStatus, step.handoff, step.progress], tone: step.tone === 'danger' ? 'danger' : 'body',
+      ...steps.filter(step => (step.mark === '▶' || step.tone === 'danger') && unshown(step).length).map((step): Note => ({
+        label: step.title, text: unshown(step), tone: step.tone === 'danger' ? 'danger' : 'body',
       })),
       ...(model.eventNote ? [{ text: model.eventNote, tone: 'warning' } as const] : []),
       ...paragraphs(model.notes),
       ...model.readinessSummary.map(([label, value]): Note => ({ label, text: value })),
-      { text: model.legend, tone: 'muted' },
     ],
     restId: `${id}-notes`,
   }, opts);
@@ -302,28 +307,15 @@ export function drawStopRecoveryPanel(
   frame: Frame, rect: Rect, model: StopRecoveryViewModel,
   opts: JourneyPanelOptions & { readonly scrollId?: string } = {},
 ): Rect {
-  const signIn = [model.signInTarget, model.signInReason].filter(value => value !== undefined);
-  const complete = model.kind === 'complete';
-  const files: Note[] = model.changedFiles.length ? [{ label: 'FILES', text: model.changedFiles }] : [];
+  const { kind, tone, headline, summary, signInTarget, changedFiles, completedSteps, totalSteps } = model;
+  const why = kind === 'complete' || summary === headline ? '' : summary;
   return drawPanel(frame, rect, {
-    lead: [
-      { text: `${TONE_MARKS[model.tone]} ${model.headline}`, tone: model.tone },
-      { label: 'ACTION', text: model.action, tone: 'paper' },
-    ],
-    ...(model.totalSteps ? {
-      meter: { value: model.completedSteps / model.totalSteps, label: `${model.completedSteps} of ${model.totalSteps} steps` },
-    } : {}),
+    ...(totalSteps ? { meter: { value: completedSteps / totalSteps, label: `${completedSteps} of ${totalSteps} steps` } } : {}),
+    lead: [{ text: `${TONE_MARKS[tone]} ${headline}`, tone }],
     rest: [
-      // A finished run asks for a review of these files, so they follow the ask.
-      ...(complete ? files : []),
-      ...(model.summary && model.summary !== model.headline ? [{ label: complete ? 'RESULT' : 'WHY', text: model.summary }] : []),
-      ...(signIn.length ? [{ label: 'SIGN IN', text: signIn }] : []),
-      ...(model.recheckItems.length ? [{ label: 'RECHECK', text: model.recheckItems }] : []),
-      ...(model.keptAnswers.length ? [{ label: 'KEPT', text: model.keptAnswers.join(' · ') }] : []),
-      ...(complete ? [] : files),
-      { label: 'APPROVALS', text: model.permissionNote },
-      ...(model.stepSummary ? [{ label: 'STEPS', text: model.stepSummary }] : []),
-      { label: 'TERMINAL', text: model.plainContinueHint },
+      ...(why ? [{ label: 'WHY', text: why }] : []),
+      ...(signInTarget ? [{ label: 'SIGN IN', text: signInTarget }] : []),
+      ...(changedFiles.length ? [{ label: 'FILES', text: changedFiles }] : []),
     ],
     restId: opts.scrollId ?? 'journey-recovery',
   }, opts);
@@ -333,7 +325,6 @@ export function drawStopRecoveryPanel(
 
 interface Choice {
   readonly label: string;
-  readonly hint?: string;
   readonly key?: string;
 }
 
@@ -346,14 +337,15 @@ interface ChoicesOptions {
   readonly onSelect: (index: number) => void;
 }
 
-const HINT_MIN = 12;
+// Plain output names the resume command beside Stop. Here it is already in the scrollback the screen closes to.
+const withoutResume = (label: string) => label.replace(/ \(resume later with .*\)$/, '');
+
 export const choiceRows = (count: number, rows: number) => Math.min(count, Math.max(3, Math.floor(rows / 3)));
 
 export function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styles, onHighlight, onSelect }: ChoicesOptions) {
   if (!choices.length || rect.rows < 1) return;
   const first = Math.max(0, Math.min(index, choices.length - 1) - rect.rows + 1);
   const last = Math.min(choices.length, first + rect.rows);
-  const hintAt = choices.reduce((width, { label }) => Math.max(width, widthOf(sanitizeOneLine(label))), 0) + 2;
   StraddleListbox(frame, rect, {
     id, items: choices.map(({ label }, i) => ({ value: String(i), label })), value: '', highlighted: String(index),
     autoFocus: true, wheelAsArrows: true, style: styles.base,
@@ -361,7 +353,7 @@ export function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styl
     onValueChange: value => onSelect(Number(value)),
   }, list => {
     for (let i = first; i < last; i++) {
-      const { label, hint, key = '' } = choices[i]!;
+      const { label, key = '' } = choices[i]!;
       const chosen = i === index;
       Listbox.Item(list, { ...rect, y: rect.y + i - first, rows: 1 }, ({ rect: line }) => {
         const style = chosen ? styles.rowSelected : styles.base;
@@ -373,11 +365,7 @@ export function drawChoices(frame: Frame, rect: Rect, { id, choices, index, styl
         if (more) text(frame, end + 1, line.y, more, quiet, line);
         if (key) text(frame, end - widthOf(key), line.y, key, quiet, line);
         const room = end - line.x - 2 - (key ? widthOf(key) + 1 : 0);
-        const shown = truncate(sanitizeOneLine(label), room);
-        text(frame, line.x + 2, line.y, shown, style, line);
-        // Hints line up unless one long label would push them all out.
-        const at = hintAt <= room / 2 ? hintAt : widthOf(shown) + 2;
-        if (hint && room - at >= HINT_MIN) text(frame, line.x + 2 + at, line.y, truncate(sanitizeOneLine(hint), room - at), quiet, line);
+        text(frame, line.x + 2, line.y, truncate(sanitizeOneLine(label), room), style, line);
       }, { value: String(i), label });
     }
   });
@@ -742,7 +730,10 @@ function shortcutBindings(shortcuts: readonly { readonly key: string; readonly l
 
 function liveStatusScreen<T extends string>(model: LiveStatusViewModel<T>, opts: LiveStatusOptions<T>) {
   const { actions } = model;
-  const { detailsLines = [], privacyLines = [] } = opts;
+  const { privacyLines = [] } = opts;
+  const detailsLines = [...model.readinessSummary.map(([label, value]) => `${label}: ${value}`), ...model.notes, ...opts.detailsLines ?? []];
+  const status: LiveStatusViewModel<T> = { ...model, readinessSummary: [], notes: [] };
+  const choices = actions.map(({ label }) => ({ label: withoutResume(label) }));
   let index = model.defaultIndex;
   const own: KeyBinding[] = [
     ...(detailsLines.length ? [{ keys: letter('d'), action: 'details', description: 'Details' }] : []),
@@ -760,11 +751,11 @@ function liveStatusScreen<T extends string>(model: LiveStatusViewModel<T>, opts:
     },
     escape: () => ({ label: 'Stop', run: cancel }),
     body(frame, rect) {
-      const below = drawLiveStatusPanel(frame, rect, model, {
+      const below = drawLiveStatusPanel(frame, rect, status, {
         mono: screen.mono, reserveBottom: choiceRows(actions.length, rect.rows), onScroll: screen.onScroll,
       });
       drawChoices(frame, below, {
-        id: 'journey-actions', choices: actions, index, styles: screen.styles,
+        id: 'journey-actions', choices, index, styles: screen.styles,
         onHighlight: next => { index = next; },
         onSelect: next => screen.finish(() => opts.onSelect?.(actions[next]!.value)),
       });
@@ -798,28 +789,37 @@ interface StopRecoveryOptions {
   readonly onSelect?: (action: StopRecoveryActionId) => void;
 }
 
+// The screen names the cause, so how to fix it leads the report.
+const fixNotes = ({ kind, action, recheckItems }: StopRecoveryViewModel): Note[] => kind === 'complete' ? [] : [
+  { label: 'FIX', text: action, tone: 'paper' },
+  ...(recheckItems.length ? [{ label: 'RECHECK', text: recheckItems }] : []),
+  { text: '' },
+];
+
 function stopRecoveryScreen(model: StopRecoveryViewModel, opts: StopRecoveryOptions) {
   const { actions } = model;
   const { reportLines = [] } = opts;
+  const complete = model.kind === 'complete';
+  const choices = actions.map(({ id, key, label }) => ({ key, label: complete && id === 'stop' ? 'Exit' : withoutResume(label) }));
   let index = Math.max(0, actions.findIndex(action => action.primary));
   const choose = (id: StopRecoveryActionId) => {
-    if (id === 'report' && reportLines.length) screen.openNotes('Run report', () => paragraphs(reportLines), 'v');
+    if (id === 'report' && reportLines.length) screen.openNotes('Run report', () => [...fixNotes(model), ...paragraphs(reportLines)], 'v');
     else screen.finish(() => opts.onSelect?.(id));
   };
   const stop = () => choose('stop');
   const screen = createScreen({
     mono: opts.mono, home: 'journey-actions', cancel: stop,
-    header: () => ({ title: model.kind === 'complete' ? 'Run complete' : model.step ? `${model.stepTitle} stopped` : 'Run stopped' }),
+    header: () => ({ title: complete ? 'Run complete' : model.step ? `${model.stepTitle} stopped` : 'Run stopped' }),
     // The list prints each key beside its action, so the footer does not say them again.
     bindings: [SELECT, ...actions.flatMap(({ id, key }) => id === 'stop' ? [] : [{ keys: letter(key), action: id }])],
     onAction: action => choose(action as StopRecoveryActionId),
-    escape: () => ({ label: model.kind === 'complete' ? 'Exit' : 'Stop', run: stop }),
+    escape: () => ({ label: complete ? 'Exit' : 'Stop', run: stop }),
     body(frame, rect) {
       const below = drawStopRecoveryPanel(frame, rect, model, {
         mono: screen.mono, reserveBottom: choiceRows(actions.length, rect.rows), onScroll: screen.onScroll,
       });
       drawChoices(frame, below, {
-        id: 'journey-actions', choices: actions, index, styles: screen.styles,
+        id: 'journey-actions', choices, index, styles: screen.styles,
         onHighlight: next => { index = next; },
         onSelect: next => choose(actions[next]!.id),
       });
@@ -876,7 +876,6 @@ function impactNotes({ impact, planLog }: RevisionViewModel): Note[] {
     ...block('FOLLOW-UP', 'warning', impact.needsDecision.map(({ label, reason }) => ({ text: `${label}: ${reason}` }))),
     ...block('SCOPE', 'paper', paragraphs(impact.scopeLines)),
     ...block('EVENTS', 'paper', paragraphs([impact.eventsSummary])),
-    ...block('KEPT', 'paper', impact.kept.map(({ label, value }) => ({ text: `${label}: ${value}`, tone: 'muted' }))),
     ...block('PLAN DECISIONS', 'paper', (planLog?.rows ?? []).map(row => ({
       text: `${row.kind === 'answer' ? '✓' : row.kind === 'open' ? '○' : '·'} ${row.topic}: ${row.answer || 'open'}`, tone: 'muted',
     }))),
@@ -897,20 +896,15 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
       screen.close();
     };
     screen.open(frame => {
-      const width = dialogColumns(frame.rect.columns, 76);
-      const hint = layoutNotes(paragraphs([options.find(option => option.value === pending)?.hint ?? '']), width - 4);
-      // Room for the longest hint, so moving through the options never resizes the dialog.
-      const hintRows = options.reduce((rows, option) => Math.max(rows, option.hint ? layoutNotes(paragraphs([option.hint]), width - 4).length : 0), 0);
       screen.drawDialog(frame, {
-        id: 'journey-field', title: row.label, width, height: options.length + (hintRows ? hintRows + 1 : 0) + 4,
+        id: 'journey-field', title: row.label, width: dialogColumns(frame.rect.columns, 76), height: options.length + 4,
         keys(key) {
           if (!isEnter(key)) return false;
           apply();
           return true;
         },
         render(inner) {
-          const listed = Math.min(options.length, Math.max(1, inner.rows - 1 - Math.min(hintRows, 2)));
-          StraddleRadioGroup(frame, { ...inner, rows: listed }, {
+          StraddleRadioGroup(frame, { ...inner, rows: Math.min(options.length, Math.max(1, inner.rows - 1)) }, {
             id: FIELD_OPTIONS, label: row.label, value: pending, autoFocus: true,
             items: options.map(({ value, label, tag }) => ({ value, label: tag ? `${label} (${tag})` : label })),
             onValueChange(value, { key }) {
@@ -918,9 +912,6 @@ function answerRevisionScreen(opts: AnswerRevisionOptions) {
               if (key?.mouse) apply();
             },
           });
-          const left = inner.rows - 1 - listed;
-          const gap = left > hint.length ? 1 : 0;
-          drawNoteLines(frame, { ...inner, y: inner.y + listed + gap, rows: Math.max(0, left - gap) }, hint, screen.styles, PALETTE.card);
           text(frame, inner.x, inner.y + inner.rows - 1, truncate('↑↓ Choose   Enter Apply   Esc Close', inner.columns), screen.styles.panelMuted, inner);
         },
       });
@@ -1081,8 +1072,6 @@ interface PickerOptions<T> {
 function pickerScreen<T>(model: JourneyPickerViewModel<T>, opts: PickerOptions<T>) {
   const { options, privacyLines = [], nestedAgent } = model;
   let index = Math.max(0, Math.min(model.defaultIndex, options.length - 1));
-  const notice = model.notice ?? (nestedAgent
-    ? `Wizard is running inside ${CLIENT_LABEL[nestedAgent]}. Hand off to this session to avoid starting a second agent inside it.` : undefined);
   const own: KeyBinding[] = privacyLines.length ? [{ keys: letter('p'), action: 'privacy', description: 'Privacy' }] : [];
   const cancel = () => screen.finish(() => opts.onSelect?.(null));
   const screen = createScreen({
@@ -1095,22 +1084,17 @@ function pickerScreen<T>(model: JourneyPickerViewModel<T>, opts: PickerOptions<T
     },
     escape: () => ({ label: 'Cancel', run: cancel }),
     body(frame, rect) {
-      const inlineHints = rect.columns >= 72;
-      const option = options[index];
-      const detail = option?.detail ?? (inlineHints ? undefined : option?.hint);
+      const detail = options[index]?.detail;
       const detailLines = detail ? layoutNotes([{ text: detail, tone: 'muted' }], rect.columns) : [];
       const detailRows = Math.min(detailLines.length, Math.max(2, Math.floor(rect.rows / 4)));
       const below = drawPanel(frame, rect, {
-        lead: [
-          ...(model.subtitle ? [{ text: model.subtitle }] : []),
-          ...(notice ? [{ text: notice, tone: 'warning' } as const] : []),
-        ],
+        lead: nestedAgent ? [{ text: `Wizard is running inside ${CLIENT_LABEL[nestedAgent]}.`, tone: 'warning' }] : [],
         rest: [], restId: 'journey-picker-notes',
       }, { mono: screen.mono, reserveBottom: choiceRows(options.length, rect.rows) + detailRows, onScroll: screen.onScroll });
       const list = { ...below, rows: Math.min(options.length, below.rows - detailRows) };
       drawChoices(frame, list, {
         id: 'journey-picker', index, styles: screen.styles,
-        choices: options.map(({ label, tag, hint }) => ({ label: tag ? `${label} (${tag})` : label, ...(inlineHints && hint ? { hint } : {}) })),
+        choices: options.map(({ label, tag }) => ({ label: tag ? `${label} (${tag})` : label })),
         onHighlight: next => { index = next; },
         onSelect: next => screen.finish(() => opts.onSelect?.(options[next]!.value)),
       });

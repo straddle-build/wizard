@@ -118,7 +118,7 @@ async function quickstart(t: TestContext, size: ViewportSize = VIEWPORTS.medium)
   const answers: (QuickstartSubmitPayload | null)[] = [];
   const h = await createFrameHarness({
     ...createQuickstartScreen({
-      start: inspectStart(repo, env), home, environment: 'sandbox', activeAgentLabel: 'Claude Code', introLines: ['Builds a small example app.', 'Writes only where you choose.'],
+      start: inspectStart(repo, env), home, environment: 'sandbox', activeAgentLabel: 'Claude Code',
     }, env, false, answer => answers.push(answer)),
     ...size,
   });
@@ -126,14 +126,16 @@ async function quickstart(t: TestContext, size: ViewportSize = VIEWPORTS.medium)
 }
 
 test('Quickstart shows the folder it will create while you type, then starts exactly that', rich, async t => {
-  const { h, answers, parent } = await quickstart(t, VIEWPORTS.standard);
+  const { h, answers, parent, repo } = await quickstart(t, VIEWPORTS.standard);
   h.type(IDEA);
   h.advance(200);
   const path = join(parent, 'straddle-quickstart-a-tutoring-marketplace-that-pays');
-  assert.ok(prose(h).replaceAll(' ', '').includes(`Creates${path}`), h.text());
-  h.assertContains('39/280');
+  assert.match(h.text(), /→ …?\S*straddle-quickstart-a-tutoring-marketplace-that-pays$/m);
   h.assertContains('W Let your agent ask');
-  h.assertContains('with Claude Code');
+  h.press('f7');
+  const inspector = h.text().replace(/[│\s]/g, '');
+  for (const fact of [`WRITES${path}`, `UNCHANGED${repo}`, 'AGENTClaudeCode']) assert.ok(inspector.includes(fact), h.text());
+  h.press('escape');
   for (let i = 0; i < 3; i++) {
     assert.deepEqual(answers, []);
     h.press('enter');
@@ -164,7 +166,9 @@ test('Quickstart takes a recipient, a new branch or a typed folder, and says wha
 
   const branch = await quickstart(t);
   branch.h.type('Pay tutors');
-  for (const key of ['enter', 'down', 'l']) branch.h.press(key);
+  for (const key of ['enter', 'down']) branch.h.press(key);
+  branch.h.assertContains('Branch straddle-quickstart/pay-tutors · ');
+  branch.h.press('l');
   assert.deepEqual(branch.answers.map(answer => answer?.destination), [
     { mode: 'new-branch', branchDir: join(branch.parent, 'shop-quickstart-pay-tutors'), branch: 'straddle-quickstart/pay-tutors' },
   ]);
@@ -206,7 +210,7 @@ test('Quickstart keeps an empty, long or private idea in the form', rich, async 
   };
   refuses(/× Describe your app/);
   h.paste('ab '.repeat(100));
-  refuses(/× Keep it to one line of 280 characters or fewer[^]*299\/280|× Keep it to one line of 280 characters or fewer/);
+  refuses(/× Keep it to one line of 280 characters or fewer/);
   h.type(`Shop ${SECRET}`);
   refuses(/× Remove the credential, payment ID or personal detail/);
   h.press('escape');
@@ -228,13 +232,12 @@ test('Quickstart stops when the folder it showed is taken before it starts', ric
 const DELETES: DiscardCheck = {
   ok: true, plan: { lines: ['Delete these 2 items inside /work/example:', '  package.json', '  src', 'The folder itself stays.'] } as unknown as Extract<DiscardCheck, { ok: true }>['plan'],
 };
-const STAYS = 'Your Sandbox workspace stays in Straddle.';
 
 async function discardScreen(check: DiscardCheck = DELETES, size: ViewportSize = VIEWPORTS.standard) {
   const { createQuickstartDiscardScreen } = await import('../src/quickstart-tui.ts');
   const answers: string[] = [];
   const h = await createFrameHarness({
-    ...createQuickstartDiscardScreen({ workspacePath: '/work/example', reportStatus: 'complete', reportApp: 'npm start', planDiscard: () => check, sandboxStays: STAYS }, false, answer => answers.push(answer)),
+    ...createQuickstartDiscardScreen({ workspacePath: '/work/example', reportStatus: 'complete', reportApp: 'npm start', planDiscard: () => check }, false, answer => answers.push(answer)),
     ...size,
   });
   return { h, answers };
@@ -248,15 +251,15 @@ test('Discard keeps the example unless both questions are answered, and names ev
     for (const key of keys) {
       assert.deepEqual(answers, []);
       h.press(key);
-      if (h.contains('Delete them')) for (const line of ['package.json', 'src', STAYS]) h.assertContains(line);
+      if (h.contains('Delete them')) for (const line of ['package.json', 'src', 'The folder itself stays.']) h.assertContains(line);
     }
     assert.deepEqual(answers, [answer], keys.join(' '));
   }
   const { h, answers } = await discardScreen({ ok: false, reason: 'The branch has new commits.', kept: ['Nothing was removed.'] });
   h.press('down');
   h.press('enter');
+  h.assertContains('Nothing was removed');
   h.assertContains('The branch has new commits.');
-  h.assertContains('Nothing was removed.');
   h.assertAbsent('Delete them');
   h.press('enter');
   assert.deepEqual(answers, ['keep']);
@@ -265,7 +268,7 @@ test('Discard keeps the example unless both questions are answered, and names ev
 test('the Discard command answers from a real terminal and leaves it in line mode', rich, async t => {
   const { runQuickstartDiscardTui } = await import('../src/quickstart-tui.ts');
   const { input, output, play, modes } = fullTerminal(t);
-  const run = runQuickstartDiscardTui({ input, output, workspacePath: '/work/example', planDiscard: () => DELETES, sandboxStays: STAYS });
+  const run = runQuickstartDiscardTui({ input, output, workspacePath: '/work/example', planDiscard: () => DELETES });
   await play([[/Keep the example/, '\x1b[B\r'], [/Delete these now/, '\x1b[B\r']]);
   assert.equal(await run, 'discard');
   assert.deepEqual([modes.at(-1)?.raw, modes.at(-1)?.altScreen], [false, false]);
@@ -290,8 +293,7 @@ async function lookup(
 
 test('Live Lookup asks only what setup has not settled, and reads nothing until Cancel is left behind', rich, async () => {
   const { h, answers } = await lookup();
-  h.assertContains('Direct account');
-  for (const settled of ['Environment', 'Platform (SaaS)', 'Account ID']) h.assertAbsent(settled);
+  for (const settled of ['Environment', 'Direct account', 'Platform (SaaS)', 'Account ID']) h.assertAbsent(settled);
   h.press('l');
   h.assertContains(COMMAND);
   h.press('enter');
@@ -338,6 +340,17 @@ test('Live Lookup asks for the environment and scope when nothing sets them, and
   assert.deepEqual(settled.answers, [null]);
 });
 
+test('the read preview keeps the command and an unusual target, and leaves out what the title already says', rich, async () => {
+  const { h } = await lookup({
+    preview: () => ({ ok: true, lines: ['Environment: Sandbox', 'Loopback target: http://127.0.0.1:4010', COMMAND, 'Fields: id, type, status'] }),
+  });
+  h.press('l');
+  h.assertContains(COMMAND);
+  h.assertContains('Loopback target: http://127.0.0.1:4010');
+  h.assertContains('Masked, read-only');
+  for (const repeated of ['Environment: Sandbox', 'Fields:']) h.assertAbsent(repeated);
+});
+
 test('Live Lookup shows a broken setup or a refused read instead of a preview', rich, async () => {
   const broken = await lookup({ scopeInfo: { error: 'Cannot read platform.toml.' } });
   broken.h.assertContains('× Cannot read platform.toml.');
@@ -373,7 +386,7 @@ test('Outcomes lists all six catalog rows at every size and explains the one sel
     for (const { inYourWords } of entries) h.assertContains(inYourWords.slice(0, 30));
     h.press('down');
     if (size.columns < 96) h.press('f7');
-    for (const part of ['NEEDS', 'WHAT CHANGES', 'EXPECT', 'straddle-test-experiments.md', 'never replaces straddle-test-evidence.md']) {
+    for (const part of ['RECIPE', 'NEEDS', 'CHANGES', 'EXPECT', 'straddle-test-experiments.md']) {
       for (let i = 0; i < 20 && !prose(h).includes(part); i++) h.press('down');
       assert.ok(prose(h).includes(part), `${part} at ${size.columns}x${size.rows}\n${h.text()}`);
     }
@@ -382,7 +395,7 @@ test('Outcomes lists all six catalog rows at every size and explains the one sel
 
 test('Outcomes starts a row or the required checks only after the second answer', rich, async () => {
   const { h, answers, entries } = await outcomes();
-  h.assertContains('1 required check');
+  h.assertContains(`${INTEGRATION_PLAN} · 1 check`);
   h.press('down');
   h.press('enter');
   h.assertContains('Start experiment');
@@ -396,7 +409,7 @@ test('Outcomes starts a row or the required checks only after the second answer'
 
   const required = await outcomes();
   required.h.press('r');
-  assert.match(prose(required.h), /Paid charge: create with charge paid\. Must observe paid\. Proves fulfillment\./);
+  required.h.assertContains('Paid charge: charge paid → paid');
   required.h.press('down');
   required.h.press('enter');
   assert.deepEqual(required.answers, [{ kind: 'required', planFile: INTEGRATION_PLAN }]);
@@ -425,7 +438,7 @@ test('an outcome in your own words is checked before it starts, against the plan
 
 test('without an approved plan, Outcomes says so and starts nothing', rich, async () => {
   const { h, answers } = await outcomes({ kind: 'none' });
-  h.assertContains('No approved plan yet.');
+  h.assertContains('No approved plan');
   for (const key of ['enter', 'r', 'w']) h.press(key);
   for (const started of ['Start experiment', 'Run the required checks?', 'Describe another outcome']) h.assertAbsent(started);
   assert.deepEqual(answers, []);
@@ -515,17 +528,18 @@ test('Outcomes in the tab leaves Production first, and offers the guided Test be
     environment: 'production', approvedPlans: ONE, outcomeCatalog: catalog(), onRequireSandbox: label => { asked.push(label); },
   });
   for (const key of ['s', 's', 'enter']) production.h.press(key);
-  production.h.assertContains('Production is active.');
   production.h.assertAbsent('Start experiment');
   assert.equal(asked.length, 1);
 
   const early = await investigateTab({ approvedPlans: ONE });
-  for (const key of ['s', 's', 'l']) early.h.press(key);
+  for (const key of ['s', 's']) early.h.press(key);
+  early.h.assertContains('Skills required');
+  early.h.press('l');
   assert.deepEqual(early.launched, [{ kind: 'required', planFile: INTEGRATION_PLAN }]);
 
   const uninspected = await investigateTab({ outcomeCatalog: catalog() });
   for (const key of ['s', 's', 'enter']) uninspected.h.press(key);
-  uninspected.h.assertContains('Inspect a project to find its approved plan.');
+  uninspected.h.assertContains('No project');
   assert.deepEqual(uninspected.toasts, ['Inspect a project first (F2)']);
 });
 
@@ -536,7 +550,7 @@ test('Playbooks lists all seven guides and reads the selected one, in the viewer
     for (const { title } of PLAYBOOKS) h.assertContains(title);
     h.press('down');
     const shown = (inspectorOpen ? h.screen().map(line => line.split('│')[1] ?? '').join(' ') : prose(h)).replace(/\s+/g, ' ');
-    for (const part of [guide.answers, 'Guide only.', 'TIME BASIS', 'EVIDENCE', 'CAVEATS', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
+    for (const part of [guide.answers, 'TIME BASIS', 'EVIDENCE', 'CAVEATS', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
     h.assertAbsent('**');
     assertPainted(h);
   }
@@ -620,19 +634,19 @@ test('every view fits from 40x12 to 120x34, in color and without it', rich, asyn
   const { home, repo, env } = gitProject(t);
   const start = inspectStart(repo, env);
   const ignore = () => { };
-  await sweep(mono => createQuickstartScreen({ start, home, environment: 'sandbox', introLines: [] }, env, mono, ignore),
+  await sweep(mono => createQuickstartScreen({ start, home, environment: 'sandbox' }, env, mono, ignore),
     h => { h.type(`Shop ${SECRET}`); },
-    h => { for (const part of ['Idea', '× Remove the credential', 'Recipient', 'Target', 'L Start Quickstart']) h.assertContains(part); });
+    h => { for (const part of ['Idea', '× Remove the credential', 'Recipient', 'Target', 'L Start']) h.assertContains(part); });
   await sweep(mono => createLiveLookupScreen({ scopeInfo: {}, preview: showCommand }, mono, ignore),
     h => { for (const key of ['down', 'tab', 'tab', 'down']) h.press(key); },
-    h => { for (const part of ['Environment', 'Charge ID', 'Platform (SaaS)', 'Account ID', 'L Preview read']) h.assertContains(part); });
+    h => { for (const part of ['Environment', 'Charge ID', 'Platform (SaaS)', 'Account ID', 'L Preview']) h.assertContains(part); });
   await sweep(mono => createLiveLookupScreen({ environment: 'sandbox', scopeInfo: { integrationType: 'direct' }, preview: showCommand }, mono, ignore),
     h => { h.press('l'); }, h => { for (const part of ['Command: straddle', 'Cancel', 'Read once in Sandbox']) h.assertContains(part); });
   await sweep(mono => createOutcomesScreen({ environment: 'sandbox', plans: BOTH, catalog: catalog() }, mono, ignore),
-    ignore, h => { for (const part of ['In your words', 'A bank connection is held', 'L Try this outcome']) h.assertContains(part); });
+    ignore, h => { for (const part of ['My customer pays', 'A bank connection is held', 'Enter Try']) h.assertContains(part); });
   await sweep(mono => createOutcomesScreen({ environment: 'sandbox', plans: ONE, catalog: catalog() }, mono, ignore),
-    h => { h.press('w'); }, h => { for (const part of ['0/280', 'NEEDS', 'Enter Start experiment']) h.assertContains(part); });
-  await sweep(mono => createQuickstartDiscardScreen({ workspacePath: '/work/example', planDiscard: () => DELETES, sandboxStays: STAYS }, mono, ignore),
+    h => { h.press('w'); }, h => { for (const part of ['straddle-test-experiments.md', 'Enter Start experiment']) h.assertContains(part); });
+  await sweep(mono => createQuickstartDiscardScreen({ workspacePath: '/work/example', planDiscard: () => DELETES }, mono, ignore),
     h => { for (const key of ['down', 'enter']) h.press(key); }, h => { for (const part of ['package.json', 'Keep the example', 'Delete them']) h.assertContains(part); });
 });
 
