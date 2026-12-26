@@ -34,6 +34,8 @@ export interface AskOptions {
   chooseAlternative?: (reason: string, alternative: AskClientName) => Promise<boolean | null>;
   // A live status line. Without it, progress goes to `write`.
   status?: (message: string) => AskStatus;
+  // Styles the checked answer, given as Markdown. Without it, or when it resolves to null, `write` gets plain lines.
+  render?: (markdown: string) => Promise<string | null>;
   write: (chunk: string) => void;
 }
 
@@ -308,7 +310,7 @@ function replyEntries(reply: string): string[] {
   return entries;
 }
 
-function citedLine(line: string, passages: readonly Passage[]): { citation: string } | { handoff: keyof typeof handoffs } | null {
+function citedLine(line: string, passages: readonly Passage[]): { quote: string; source: string } | { handoff: keyof typeof handoffs } | null {
   const match = /^\[\[([\s\S]+?)\]\](: .*)?$/.exec(line);
   if (!match) return null;
   const quote = normalizeQuote(match[1]!);
@@ -329,7 +331,37 @@ function citedLine(line: string, passages: readonly Passage[]): { citation: stri
     if (source && source !== passage.source) return null;
     source = passage.source;
   }
-  return source ? { citation: quote + ' ' + source } : null;
+  return source ? { quote, source } : null;
+}
+
+interface AnswerPart { readonly plain: string; readonly markdown: string }
+
+// Splits a reply into passages found in a source and handoffs. Anything else is withheld.
+function checkReply(reply: string, passages: readonly Passage[], clean: (raw: string) => string, prefix: string) {
+  const parts: AnswerPart[] = [];
+  let answered = false;
+  let withheld = false;
+  for (const entry of replyEntries(reply)) {
+    const match = citedLine(entry, passages);
+    if (!match) {
+      withheld = true;
+    } else if ('handoff' in match) {
+      const text = handoffs[match.handoff].replace('straddle-wizard', prefix);
+      parts.push({ plain: text, markdown: text });
+    } else {
+      // Two trailing spaces put the source on its own line.
+      parts.push({ plain: clean(`${match.quote} ${match.source}`), markdown: clean(`${match.quote}  \n${match.source}`) });
+      answered = true;
+    }
+  }
+  return { parts, answered, withheld };
+}
+
+async function writeAnswer({ write, render }: AskOptions, parts: readonly AnswerPart[], withheld: boolean): Promise<void> {
+  const note = withheld ? ['I left out text I couldn’t match to a source.'] : [];
+  const styled = parts.length ? await render?.([...parts.map(part => part.markdown), ...note].join('\n\n')) : null;
+  if (styled) write(`\n${styled}`);
+  else for (const line of [...parts.map(part => part.plain), ...note]) write(`${line}\n`);
 }
 
 async function withTemp<T>(run: (dir: string) => Promise<T>): Promise<T> {
@@ -728,23 +760,10 @@ export async function runAsk(opts: AskOptions): Promise<number> {
         write(`${handoffs['conflicting-sources']}\n`);
         return 1;
       }
-      let answered = false;
-      let handedOff = false;
-      let withheld = false;
-      for (const entry of replyEntries(reply)) {
-        const match = citedLine(entry, passages);
-        if (!match) { withheld = true; continue; }
-        if ('citation' in match) {
-          answered = true;
-          write(safeText(match.citation, env.STRADDLE_API_KEY) + '\n');
-        } else {
-          handedOff = true;
-          write(handoffs[match.handoff].replace('straddle-wizard', prefix) + '\n');
-        }
-      }
-      if (withheld) write('I left out text I couldn’t match to a source.\n');
+      const { parts, answered, withheld } = checkReply(reply, passages, raw => safeText(raw, env.STRADDLE_API_KEY), prefix);
+      await writeAnswer(opts, parts, withheld);
       if (answered) return 0;
-      if (handedOff) return 1;
+      if (parts.length) return 1;
       return fallback(withheld ? 'I could not verify the answer against the available sources.' : failure);
     });
   } catch {

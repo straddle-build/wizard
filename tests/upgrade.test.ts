@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import {
   UPGRADE_ADD_CAPABILITIES,
   UPGRADE_REPORT_FILE,
@@ -11,6 +12,7 @@ import {
   classifySdkStatus,
   extractConstraintSemver,
   filterReleasesBetween,
+  formatUpgradeReportScrollback,
   formatUpgradeReportText,
   parseChangelogMarkdown,
   parseRegistryLatestVersion,
@@ -22,7 +24,9 @@ import {
   writeUpgradeReport,
 } from '../src/upgrade.ts';
 import type { RepoFacts } from '../src/discovery.ts';
+import type { ScrollbackOptions } from '../src/tui-scrollback.ts';
 import { SKILLS_SOURCE, tempDir, writeFiles } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 const CLEANUP: string[] = [];
 after(() => {
@@ -862,7 +866,7 @@ describe('upgrade recommendations from local evidence', () => {
 });
 
 describe('formatters, atomic report writer, prompt builder, and security boundaries', () => {
-  it('formats plain text, TTY cards, Markdown, and guided upgrade prompts cleanly', async () => {
+  it('formats plain text, Markdown, and guided upgrade prompts cleanly', async () => {
     const repo = makeTemp('format-repo');
     const cacheHome = makeTemp('format-cache');
     writeFiles(repo, {
@@ -883,11 +887,6 @@ describe('formatters, atomic report writer, prompt builder, and security boundar
     assert.match(plain, /Data sources:/);
     assert.match(plain, /bundle/);
     assert.doesNotMatch(plain, /\x1b\[/);
-
-    const tty = formatUpgradeReportText(report, { look: { width: 90, color: true } });
-    assert.match(tty, /┌─/);
-    assert.match(tty, /Straddle Upgrade Audit/);
-    assert.match(tty, /Data Sources/);
 
     const md = renderUpgradeReportMarkdown(report);
     assert.match(md, /^# Straddle Upgrade Audit Report/m);
@@ -914,6 +913,38 @@ describe('formatters, atomic report writer, prompt builder, and security boundar
     const promptWithoutReview = buildUpgradePrompt(report, false);
     assert.match(promptWithoutReview, /STRADDLE_HANDOFF/);
     assert.doesNotMatch(promptWithoutReview, /straddle-payment-review/);
+  });
+
+  it('prints a styled report in a capable terminal, and the plain report anywhere else', tuiTestOptions(10_000), async () => {
+    const repo = makeTemp('scrollback-repo');
+    writeFiles(repo, {
+      'package.json': JSON.stringify({ dependencies: { '@straddlecom/straddle': '1.0.4' } }),
+      'src/billing.ts': 'import Straddle from "@straddlecom/straddle"; setInterval(() => client.charges.get(id), 5000);',
+    });
+    const report = await runUpgradeAudit({ repo, env: { XDG_CACHE_HOME: makeTemp('scrollback-cache') }, offline: true, bundle: null });
+    assert.ok(report.requiredChanges.length && report.optionalFeatures.length && report.warnings.length);
+    const terminal = { output: { isTTY: true, columns: 140, rows: 40 }, env: { TERM: 'xterm-256color' } };
+
+    const styled = await formatUpgradeReportScrollback(report, terminal);
+    assert.match(styled, /\x1b\[[0-9;]*38;5;/);
+    assert.doesNotMatch(styled, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+    const text = stripAnsi(styled);
+    assert.doesNotMatch(text, /[┌│└]|\n$/);
+    assert.match(text, /DEPRECATED +\S/);
+    assert.match(text, /Registry +bundled-fallback/);
+    const flat = text.replace(/\s+/g, ' ');
+    const shown = (value: string) => assert.ok(flat.includes(value.replaceAll('`', '').replace(/\s+/g, ' ')), `${value}\n${text}`);
+    for (const change of report.requiredChanges) for (const value of [change.title, change.summary, change.action]) shown(value);
+    for (const feature of report.optionalFeatures) for (const value of [feature.title, feature.summary, feature.relevance]) shown(value);
+    shown('Run straddle-wizard add webhooks');
+    for (const warning of report.warnings) shown(warning);
+
+    const plain = formatUpgradeReportText(report);
+    const elsewhere: ScrollbackOptions[] = [
+      { plain: true }, { nodeMajor: 22 }, { hasTui: false }, { output: { isTTY: false } }, { output: { isTTY: true, columns: 39, rows: 40 } },
+      { env: { ...terminal.env, CI: '1' } }, { env: { TERM: 'dumb' } },
+    ];
+    for (const options of elsewhere) assert.equal(await formatUpgradeReportScrollback(report, { ...terminal, ...options }), plain, JSON.stringify(options));
   });
 
   it('rejects symlinked or excluded report targets and sanitizes hostile ANSI & secrets', async () => {
@@ -968,7 +999,8 @@ Updated charges with \x1b]52;c;evil\x07Authorization: Bearer ${fakeJwt}
         const plain = formatUpgradeReportText(report);
         const md = renderUpgradeReportMarkdown(report);
         const prompt = buildUpgradePrompt(report, true);
-        for (const out of [plain, md, prompt]) {
+        const styled = await formatUpgradeReportScrollback(report, { output: { isTTY: true, columns: 100, rows: 40 }, env: {} });
+        for (const out of [plain, md, prompt, styled.replace(/\x1b\[[0-9;]*m/g, '')]) {
           assert.doesNotMatch(out, /\x1b/);
           assert.doesNotMatch(out, /\x07/);
           assert.doesNotMatch(out, /supersecret123456/);

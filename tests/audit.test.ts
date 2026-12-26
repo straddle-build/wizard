@@ -3,14 +3,17 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import {
-  DEFAULT_AUDIT_AREA, DEFAULT_AUDIT_SKILL, actionableAuditFindings, bundleAuditAreas, compareAuditReports,
+  DEFAULT_AUDIT_AREA, DEFAULT_AUDIT_SKILL, actionableAuditFindings, auditFindingsScrollbackDocument, bundleAuditAreas, compareAuditReports,
   formatAuditError, parseAuditReport, parseFindingSelection, resolveAuditTarget,
 } from '../src/audit.ts';
 import { RUNTIME_PATHS, isAuditArea, loadLocalBundle, unpackRelease } from '../src/bundle.ts';
 import { REVIEW_SKILL, skillRoute } from '../src/programs.ts';
 import { WIZARD_DIR, newReceipt, saveReceipt } from '../src/receipt.ts';
+import { renderScrollbackReport } from '../src/tui-scrollback.ts';
 import { SKILLS_SOURCE, fakeClaude, fakeClients, nextRepo, readReceipt, releaseServer, runWizard, sha256, storedZip, tempDir } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 function copyBundle(source = SKILLS_SOURCE): string {
   const dir = tempDir('audit-bundle');
   cpSync(source, dir, { recursive: true, filter: (src) => !src.includes('/.git') && !src.includes('/node_modules') });
@@ -725,6 +728,46 @@ test('parseAuditReport normalizes Severity values and never misclassifies Confid
   assert.equal(parsedLegacy.findings.length, 2);
   assert.deepEqual(parsedLegacy.findings.map((f) => f.severity), [null, null]);
   assert.deepEqual(actionableAuditFindings(parsedLegacy.findings), []);
+});
+
+test('audit findings print as severity counts, then open and resolved tables', tuiTestOptions(5000), async () => {
+  const draw = async (text: string, title?: string) => {
+    const out = await renderScrollbackReport(auditFindingsScrollbackDocument(parseAuditReport(text), title), { output: { isTTY: true, columns: 120, rows: 40 }, env: {} });
+    assert.ok(out !== null);
+    assert.doesNotMatch(out, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+    return stripAnsi(out);
+  };
+  assert.equal(await draw([
+    'Status: findings', '', '## Findings',
+    '| # | Severity | File:line | Category | Finding | Status |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| 1 | Critical | app/__init__.py:12 | webhooks | No `signature` check | open |',
+    '| 2 | High | src/pay.ts:44 | idempotency | Missing key | resolved |',
+    '| 3 | Low | src/util.ts:3 | config | Minor drift | open |',
+    '| 4 | | src/sdk.ts:8 | sdk | Old helper | open |',
+  ].join('\n'), 'Findings (straddle-audit-report.md)'), ` 3 open  Findings (straddle-audit-report.md)
+
+Open by severity
+  × Critical     1
+  ○ Low          1
+  ! Unspecified  1
+
+Open findings (3)
+  # │ Severity    │ Location           │ Category │ Finding
+  ──┼─────────────┼────────────────────┼──────────┼───────────────────
+  1 │ Critical    │ app/__init__.py:12 │ webhooks │ No signature check
+  3 │ Low         │ src/util.ts:3      │ config   │ Minor drift
+  4 │ Unspecified │ src/sdk.ts:8       │ sdk      │ Old helper
+
+Resolved findings (1)
+  # │ Severity │ Location      │ Category    │ Finding
+  ──┼──────────┼───────────────┼─────────────┼────────────
+  2 │ High     │ src/pay.ts:44 │ idempotency │ Missing key
+`);
+  // A report without readable findings must not look clean.
+  for (const [report, label] of [
+    ['Status: clean\n\n## Findings\n', 'clean'], ['Status: blocked\n', 'blocked'], ['Status: findings\n\n## Findings\n', 'no findings listed'], ['', 'no findings listed'],
+  ] as const) assert.equal(await draw(report), ` ${label}  Straddle audit findings\n`);
 });
 
 test('parseFindingSelection validates explicit finding numbers, "all", duplicates, and invalid inputs', () => {

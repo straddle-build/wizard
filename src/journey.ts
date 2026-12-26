@@ -67,7 +67,7 @@ import type { LaunchChoice, Workspace } from './preview.ts';
 import { bundledCli, cliSummary, sessionEnv } from './straddle-cli.ts';
 import { planScopes, type OutcomeSubmitPayload } from './interactive-models.ts';
 import { EXPERIMENTS_FILE, REQUIRED_RUNNING_APP_GUIDANCE, chooseTestIntent, experimentPrompt, inspectApprovedPlans, loadOutcomeCatalog, submittedIntent, type ApprovedPlanFile, type TestIntent } from './test-scenarios.ts';
-import { buildUpgradePrompt, formatUpgradeReportText, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
+import { buildUpgradePrompt, formatUpgradeReportScrollback, installedSdkVersion, runUpgradeAudit, writeUpgradeReport, type UpgradeReport } from './upgrade.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { matchingItems } from './workspace-screen.ts';
 
@@ -6501,7 +6501,7 @@ async function runUpgradeFlow(
     bundle: localBundleCheck.ok ? localBundleCheck.bundle : null,
   });
 
-  io.say(formatUpgradeReportText(report, { look: io.look }));
+  io.say(await formatUpgradeReportScrollback(report, { output: io.output, env: opts.env, plain: io.display === 'lines' }));
   io.say();
   if (journeyEnvironment(opts) === 'production') {
     io.say(`Run \`${wizardCmd('upgrade', opts)} --env sandbox\` to apply an SDK upgrade or add a feature.`);

@@ -14,6 +14,7 @@ import { field, parseJson, text } from './json.ts';
 import { CONTRACT_FILES } from './programs.ts';
 import { SESSION_ID, WIZARD_DIR, loadReceipt, type LoadedReceipt } from './receipt.ts';
 import { REVIEW_REPORT } from './review.ts';
+import { createInlinePrompter } from './tui-prompt.ts';
 import { markdown, tableCells } from './tui.ts';
 import type { Prompter } from './ui.ts';
 
@@ -1140,12 +1141,20 @@ export function openFile(path: string): void {
   spawn(bin, args, { stdio: 'ignore', detached: true, env, windowsHide: true }).on('error', () => { }).unref();
 }
 
+async function confirmOpen(io: Prompter): Promise<boolean> {
+  const message = 'Open the session log?';
+  if (io.display === 'tui') {
+    return await createInlinePrompter({ input: io.input, output: io.output }).confirm({ message, defaultValue: true }) ?? false;
+  }
+  const answer = await io.ask(`${message} [Y/n] `);
+  return answer !== null && ['', 'y', 'yes'].includes(answer.toLowerCase());
+}
+
 // End of a session in a terminal: offers the log when the session recorded anything. Only the event count decides;
 // the transcripts are read once the developer says yes.
 export async function offerLog(io: Prompter, repo: string, open: (path: string) => void = openFile): Promise<void> {
   if (!readObservedEvents(join(repo, WIZARD_DIR, 'events.jsonl')).events.length) return;
-  const answer = await io.ask('Open the session log? [Y/n] ');
-  if (answer === null || !['', 'y', 'yes'].includes(answer.toLowerCase())) return;
+  if (!await confirmOpen(io)) return;
   const path = await writeLog(repo);
   if (!path) return;
   open(path);
