@@ -11,7 +11,7 @@ import { dashboardApiKeysGuidance, dashboardHandoffGuidance, dashboardWebhooksGu
 import { resolveExecutable, safeSubprocessEnv } from './exec-path.ts';
 import { readRepoFile } from './discovery.ts';
 import { checkQuickstartFolder, QUICKSTART_RECIPIENTS, quickstartTargets, validateQuickstartIdea, type QuickstartSubmitPayload } from './interactive-models.ts';
-import { agentRunning, gateProduction, nativeStreams, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotResult } from './journey.ts';
+import { agentRunning, gateProduction, nativeStreams, oneShotExitCode, prepareBundle, prepareOneShot, requireSandbox, runOneShot, type JourneyOptions, type OneShotAgent, type OneShotResult } from './journey.ts';
 import { redact } from './log.ts';
 import { header } from './markdown.ts';
 import { QUICKSTART_SKILL } from './programs.ts';
@@ -496,12 +496,16 @@ async function chooseLocation(prompts: InlinePrompter, start: StartingPoint, slu
   }
 }
 
-async function quickstartBundle(opts: JourneyOptions): Promise<Bundle | number> {
-  if (opts.resolvedBundle) return opts.resolvedBundle;
-  const check = await prepareBundle(opts.io, { override: opts.bundlePath, env: opts.env });
-  if (!check) return cancelled(opts.io);
-  if (check.ok) return check.bundle;
-  opts.io.say(`I can't use the Straddle skills: ${sanitize(check.reason)}`);
+async function quickstartBundle(opts: JourneyOptions, prefix: string): Promise<Bundle | number> {
+  const { io, env, bundlePath, resolvedBundle } = opts;
+  const check = resolvedBundle ? { ok: true as const, bundle: resolvedBundle } : await prepareBundle(io, { override: bundlePath, env });
+  if (!check) return cancelled(io);
+  if (!check.ok) {
+    io.say(`I can't use the Straddle skills: ${sanitize(check.reason)}`);
+    return 1;
+  }
+  if (Object.hasOwn(check.bundle.skills, QUICKSTART_SKILL)) return check.bundle;
+  io.say(sanitize(`The ${bundleLabel(check.bundle)} doesn't include Quickstart. Run \`${prefix} update\`, then try again. Nothing was created.`));
   return 1;
 }
 
@@ -528,7 +532,7 @@ async function confirmDiscard(
   };
   const streams = nativeStreams(opts);
   if (streams) {
-    const { runQuickstartDiscardTui } = await import('./interactive-tui.ts');
+    const { runQuickstartDiscardTui } = await import('./quickstart-tui.ts');
     let shown: DiscardCheck | undefined;
     const answer = await runQuickstartDiscardTui({
       ...streams, workspacePath: workspace.path, reportStatus: report.status, reportApp: report.app, sandboxStays: SANDBOX_STAYS,
@@ -620,71 +624,65 @@ async function askBrief(prompts: InlinePrompter, start: StartingPoint, home: str
   }
 }
 
-// `approved` is a form the developer already filled in and started, so its questions and the start prompt don't repeat.
-export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartSubmitPayload): Promise<number> {
-  created = null;
-  const gated = await gateProduction(opts, [QUICKSTART_SKILL], 'Quickstart');
-  if (typeof gated === 'number') return gated;
-  opts = gated;
+interface ResolvedBrief {
+  readonly brief: QuickstartSubmitPayload;
+  // Asked one question at a time, so the start is still to be confirmed.
+  readonly prompts?: InlinePrompter;
+}
+
+// The brief from the full-screen form when `streams` can show one, otherwise from inline questions.
+async function resolveQuickstartBrief(
+  opts: JourneyOptions, streams: ReturnType<typeof nativeStreams>, start: StartingPoint, home: string, prefix: string,
+): Promise<ResolvedBrief | null> {
+  if (!streams) {
+    const prompts = inlinePrompts(opts);
+    const brief = await askBrief(prompts, start, home, opts);
+    return brief && { brief, prompts };
+  }
+  // Checking the skills can ask a question, which takes the terminal back.
+  opts.workspace?.release();
+  const { runQuickstartFormTui } = await import('./quickstart-tui.ts');
+  const client = opts.client ?? launchingAgent(opts.env) ?? loadAgentPreference(opts.env);
+  const brief = await runQuickstartFormTui({
+    ...streams, start, home, environment: 'sandbox', introLines: introLines(prefix), activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
+  });
+  return brief && { brief };
+}
+
+const quickstartSandbox = (opts: JourneyOptions, prefix: string) => requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+
+// The agent and the Sandbox login the example runs with, or the exit code when one of them stops here.
+async function prepareRun(
+  opts: JourneyOptions, bundle: Bundle, prefix: string, preflight: JourneyOptions | undefined,
+): Promise<{ readonly agent: OneShotAgent; readonly ready: JourneyOptions } | number> {
   const { io } = opts;
-  const prefix = wizardCommandPrefix(opts);
-  const home = opts.env.HOME || homedir();
-  let preflightReady: JourneyOptions | undefined;
-  if (opts.noInput) {
-    const ready = await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
-    if (typeof ready === 'number') return ready;
-    preflightReady = ready;
-  }
-  const streams = approved ? null : nativeStreams(opts);
-  if (!approved && !streams) {
-    io.say(io.bold('Try a Quickstart example'));
-    for (const line of introLines(prefix)) io.say(`  ${line}`);
-    io.say();
-  }
-  const bundle = await quickstartBundle(opts);
-  if (typeof bundle === 'number') return bundle;
-  if (!Object.hasOwn(bundle.skills, QUICKSTART_SKILL)) {
-    io.say(sanitize(`The ${bundleLabel(bundle)} doesn't include Quickstart. Run \`${prefix} update\`, then try again. Nothing was created.`));
-    return 1;
-  }
-  const start = inspectStart(opts.repo, opts.env);
-  let brief: QuickstartSubmitPayload | null;
-  let prompts: InlinePrompter | undefined;
-  if (approved) {
-    brief = approved;
-  } else if (streams) {
-    // Checking the skills can ask a question, which takes the terminal back.
-    opts.workspace?.release();
-    const { runQuickstartFormTui } = await import('./interactive-tui.ts');
-    const client = opts.client ?? launchingAgent(opts.env) ?? loadAgentPreference(opts.env);
-    brief = await runQuickstartFormTui({
-      ...streams, start, home, environment: 'sandbox', introLines: introLines(prefix), activeAgentLabel: client ? CLIENT_LABEL[client] : undefined,
-    });
-  } else {
-    prompts = inlinePrompts(opts);
-    brief = await askBrief(prompts, start, home, opts);
-  }
-  if (!brief) return cancelled(io);
-  const { idea, whoGetsPaid } = brief;
-  let choice = brief.destination;
   const agent = await prepareOneShot(opts, bundle, QUICKSTART_SKILL);
   if (agent === 130) return cancelled(io);
   if (typeof agent === 'number') {
     io.say('Nothing was created.');
     return agent;
   }
-  const ready = preflightReady ?? await requireSandbox(opts, QUICKSTART_SKILL, 'Quickstart', `${prefix} quickstart`);
+  const ready = preflight ?? await quickstartSandbox(opts, prefix);
   if (ready === 130) return cancelled(io);
   if (typeof ready === 'number') return ready;
   if ((ready.sandbox?.kind === 'saved' || ready.sandbox?.kind === 'connected') && straddleConfiguration(ready.env).errors.length) {
     io.say(`Your Sandbox key is saved for the Straddle CLI only. Set STRADDLE_API_KEY and STRADDLE_ENVIRONMENT=sandbox in your terminal before starting the example server so it can send Sandbox requests, or copy a Sandbox key from Dashboard API keys: ${dashboardApiKeysGuidance('sandbox')}`);
     io.say();
   }
+  return { agent, ready };
+}
+
+// Says what Quickstart will write. After inline questions, the developer starts it or picks another place.
+async function confirmDestination(
+  opts: JourneyOptions, { brief, prompts }: ResolvedBrief, start: StartingPoint, home: string,
+): Promise<DestinationChoice | null> {
+  const { io } = opts;
+  let choice = brief.destination;
   for (; ;) {
     for (const line of confirmLines(choice, start)) io.say(sanitizeOneLine(line));
     if (opts.yes || !prompts) {
       io.say();
-      break;
+      return choice;
     }
     const next = await prompts.select({
       message: 'Start Quickstart?',
@@ -695,21 +693,58 @@ export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartS
       ],
     });
     io.say();
-    if (next === 'start') break;
-    if (next !== 'change') return cancelled(io);
-    const changed = await chooseLocation(prompts, start, slugFor(idea), home, opts);
-    if (!changed) return cancelled(io);
+    if (next === 'start') return choice;
+    if (next !== 'change') return null;
+    const changed = await chooseLocation(prompts, start, slugFor(brief.idea), home, opts);
+    if (!changed) return null;
     choice = changed;
   }
-  let workspace: AcquiredWorkspace;
+}
+
+// Null when the place is no longer free, after saying why.
+function openWorkspace(io: Prompter, choice: DestinationChoice, start: StartingPoint, env: NodeJS.ProcessEnv, home: string): AcquiredWorkspace | null {
   try {
-    workspace = acquireWorkspace(choice, start, ready.env, home);
+    return acquireWorkspace(choice, start, env, home);
   } catch (error) {
     if (!(error instanceof QuickstartError)) throw error;
     io.say(sanitize(error.message));
-    return 1;
+    return null;
   }
-  const result = await runOneShot(ready, agent, bundle, workspace.path, quickstartPrompt({ idea, location: LOCATION[choice.mode], ...(whoGetsPaid ? { whoGetsPaid } : {}) }));
+}
+
+function sayIntro(io: Prompter, prefix: string) {
+  io.say(io.bold('Try a Quickstart example'));
+  for (const line of introLines(prefix)) io.say(`  ${line}`);
+  io.say();
+}
+
+// `approved` is a form the developer already filled in and started, so its questions and the start prompt don't repeat.
+export async function runQuickstart(opts: JourneyOptions, approved?: QuickstartSubmitPayload): Promise<number> {
+  created = null;
+  const gated = await gateProduction(opts, [QUICKSTART_SKILL], 'Quickstart');
+  if (typeof gated === 'number') return gated;
+  opts = gated;
+  const { io } = opts;
+  const prefix = wizardCommandPrefix(opts);
+  const home = opts.env.HOME || homedir();
+  const preflight = opts.noInput ? await quickstartSandbox(opts, prefix) : undefined;
+  if (typeof preflight === 'number') return preflight;
+  const streams = approved ? null : nativeStreams(opts);
+  if (!approved && !streams) sayIntro(io, prefix);
+  const bundle = await quickstartBundle(opts, prefix);
+  if (typeof bundle === 'number') return bundle;
+  const start = inspectStart(opts.repo, opts.env);
+  const resolved = approved ? { brief: approved } : await resolveQuickstartBrief(opts, streams, start, home, prefix);
+  if (!resolved) return cancelled(io);
+  const run = await prepareRun(opts, bundle, prefix, preflight);
+  if (typeof run === 'number') return run;
+  const { agent, ready } = run;
+  const choice = await confirmDestination(opts, resolved, start, home);
+  if (!choice) return cancelled(io);
+  const workspace = openWorkspace(io, choice, start, ready.env, home);
+  if (!workspace) return 1;
+  const { idea, whoGetsPaid } = resolved.brief;
+  const result = await runOneShot(ready, agent, bundle, workspace.path, quickstartPrompt({ idea, location: LOCATION[choice.mode], whoGetsPaid }));
   if (result.kind === 'failed') io.say(sanitize(`I couldn't start the agent: ${result.error}`));
   return finishQuickstart(ready, workspace, result, prefix, home);
 }

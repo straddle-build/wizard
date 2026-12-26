@@ -1,12 +1,12 @@
 import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
+import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
 import {
   playbookMarkdown,
   type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload, type OutcomeSubmitPayload,
 } from '../interactive-models.ts';
-import {
-  createLiveLookupView, createOutcomesView, drawViewDialog, pressViewKey, type LiveLookupViewContext, type OutcomesViewContext,
-} from '../interactive-tui.ts';
+import { createLiveLookupView, type LiveLookupViewContext } from '../investigate-tui.ts';
+import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts';
 import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';

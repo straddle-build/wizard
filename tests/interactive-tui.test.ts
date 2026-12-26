@@ -8,9 +8,9 @@ import {
   playbookMarkdown, validateOwnWordsOutcome, validateQuickstartIdea,
   type LiveLookupPreview, type LiveLookupResult, type LiveLookupSubmitPayload, type OutcomeSubmitPayload, type QuickstartSubmitPayload,
 } from '../src/interactive-models.ts';
-import type { QuickstartViewContext } from '../src/interactive-tui.ts';
 import { PLAYBOOKS } from '../src/playbooks.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN } from '../src/programs.ts';
+import type { QuickstartViewContext } from '../src/quickstart-tui.ts';
 import { inspectStart, type DiscardCheck } from '../src/quickstart.ts';
 import { loadOutcomeCatalog, type ApprovedPlans, type OutcomeCatalog } from '../src/test-scenarios.ts';
 import { isEnter } from '../src/tui-app.ts';
@@ -113,7 +113,7 @@ test('ideas and outcomes are one line of 280 characters with nothing private in 
 // ---------- Quickstart ----------
 
 async function quickstart(t: TestContext, size: ViewportSize = VIEWPORTS.medium) {
-  const { createQuickstartScreen } = await import('../src/interactive-tui.ts');
+  const { createQuickstartScreen } = await import('../src/quickstart-tui.ts');
   const { home, parent, repo, env } = gitProject(t);
   const answers: (QuickstartSubmitPayload | null)[] = [];
   const h = await createFrameHarness({
@@ -231,7 +231,7 @@ const DELETES: DiscardCheck = {
 const STAYS = 'Your Sandbox workspace stays in Straddle.';
 
 async function discardScreen(check: DiscardCheck = DELETES, size: ViewportSize = VIEWPORTS.standard) {
-  const { createQuickstartDiscardScreen } = await import('../src/interactive-tui.ts');
+  const { createQuickstartDiscardScreen } = await import('../src/quickstart-tui.ts');
   const answers: string[] = [];
   const h = await createFrameHarness({
     ...createQuickstartDiscardScreen({ workspacePath: '/work/example', reportStatus: 'complete', reportApp: 'npm start', planDiscard: () => check, sandboxStays: STAYS }, false, answer => answers.push(answer)),
@@ -263,7 +263,7 @@ test('Discard keeps the example unless both questions are answered, and names ev
 });
 
 test('the Discard command answers from a real terminal and leaves it in line mode', rich, async t => {
-  const { runQuickstartDiscardTui } = await import('../src/interactive-tui.ts');
+  const { runQuickstartDiscardTui } = await import('../src/quickstart-tui.ts');
   const { input, output, play, modes } = fullTerminal(t);
   const run = runQuickstartDiscardTui({ input, output, workspacePath: '/work/example', planDiscard: () => DELETES, sandboxStays: STAYS });
   await play([[/Keep the example/, '\x1b[B\r'], [/Delete these now/, '\x1b[B\r']]);
@@ -277,9 +277,9 @@ const COMMAND = 'Command: straddle payments --data-source live --json';
 const showCommand = (): LiveLookupPreview => ({ ok: true, lines: ['Environment: Sandbox', COMMAND, 'Terminal only (masked live read)'] });
 
 async function lookup(
-  opts: Partial<Parameters<typeof import('../src/interactive-tui.ts')['createLiveLookupScreen']>[0]> = {}, size: ViewportSize = VIEWPORTS.standard,
+  opts: Partial<Parameters<typeof import('../src/investigate-tui.ts')['createLiveLookupScreen']>[0]> = {}, size: ViewportSize = VIEWPORTS.standard,
 ) {
-  const { createLiveLookupScreen } = await import('../src/interactive-tui.ts');
+  const { createLiveLookupScreen } = await import('../src/investigate-tui.ts');
   const answers: (LiveLookupSubmitPayload | null)[] = [];
   const h = await createFrameHarness({
     ...createLiveLookupScreen({ environment: 'sandbox', scopeInfo: { integrationType: 'direct' }, preview: showCommand, ...opts }, false, answer => answers.push(answer)),
@@ -359,7 +359,7 @@ const ONE: ApprovedPlans = { kind: 'one', scope: INTEGRATION };
 const BOTH: ApprovedPlans = { kind: 'both', scopes: [INTEGRATION, { file: MIGRATION_PLAN, hash: 'b2', text: '# Migration' }] };
 
 async function outcomes(plans: ApprovedPlans = ONE, size: ViewportSize = VIEWPORTS.standard, from: OutcomeCatalog = catalog()) {
-  const { createOutcomesScreen } = await import('../src/interactive-tui.ts');
+  const { createOutcomesScreen } = await import('../src/outcomes-tui.ts');
   assert.ok(from.kind === 'available');
   const answers: (OutcomeSubmitPayload | null)[] = [];
   const h = await createFrameHarness({ ...createOutcomesScreen({ environment: 'sandbox', plans, catalog: from }, false, answer => answers.push(answer)), ...size });
@@ -614,7 +614,9 @@ test('holding Ghostty Return moves one step and never confirms a dialog', rich, 
 });
 
 test('every view fits from 40x12 to 120x34, in color and without it', rich, async t => {
-  const { createLiveLookupScreen, createOutcomesScreen, createQuickstartDiscardScreen, createQuickstartScreen } = await import('../src/interactive-tui.ts');
+  const { createLiveLookupScreen } = await import('../src/investigate-tui.ts');
+  const { createOutcomesScreen } = await import('../src/outcomes-tui.ts');
+  const { createQuickstartDiscardScreen, createQuickstartScreen } = await import('../src/quickstart-tui.ts');
   const { home, repo, env } = gitProject(t);
   const start = inspectStart(repo, env);
   const ignore = () => { };
@@ -635,7 +637,8 @@ test('every view fits from 40x12 to 120x34, in color and without it', rich, asyn
 });
 
 test('a Quickstart folder that cannot be read is reported, not thrown', rich, async t => {
-  const { createViewScreen, createQuickstartView } = await import('../src/interactive-tui.ts');
+  const { createViewScreen } = await import('../src/interactive-host.ts');
+  const { createQuickstartView } = await import('../src/quickstart-tui.ts');
   const root = tempDir(t);
   const answers: unknown[] = [];
   const h = await createFrameHarness({

@@ -5480,7 +5480,7 @@ export async function runTestCommand(opts: JourneyOptions, submitted?: OutcomeSu
   const scopes = planScopes(plans);
   const streams = submitted ? null : nativeStreams(withBundle);
   const payload = streams
-    ? await (await import('./interactive-tui.ts')).runOutcomesPickerTui({ ...streams, environment: 'sandbox', plans, catalog })
+    ? await (await import('./outcomes-tui.ts')).runOutcomesPickerTui({ ...streams, environment: 'sandbox', plans, catalog })
     : submitted;
   if (streams && !payload) return cancelled(io);
   let intent: ReturnType<typeof submittedIntent> | null;

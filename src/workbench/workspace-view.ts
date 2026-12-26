@@ -5,9 +5,10 @@ import {
   fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
+import { pressViewKey } from '../interactive-host.ts';
 import type { QuickstartSubmitPayload } from '../interactive-models.ts';
-import { createQuickstartView, pressViewKey, type QuickstartViewContext } from '../interactive-tui.ts';
 import type { WizardEnvironment } from '../programs.ts';
+import { createQuickstartView, type QuickstartViewContext } from '../quickstart-tui.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
 import { computeRevisionImpact } from '../revision.ts';
 import { buildChain, drawObjectChain, type ChainNode } from '../tui-renderers.ts';

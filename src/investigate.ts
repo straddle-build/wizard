@@ -560,7 +560,7 @@ export async function runInvestigationCommand(
       paymentStatus: values['payment-status'], paymentType: values['payment-type'],
     },
   } : payload, env);
-  const { runLiveLookupTui } = await import('./interactive-tui.ts');
+  const { runLiveLookupTui } = await import('./investigate-tui.ts');
   const payload = await runLiveLookupTui({
     input, output, env, environment, scopeInfo: 'integrationType' in scope ? { integrationType: scope.integrationType } : {},
     presetTarget: target?.kind === 'payments' ? { kind: 'payments', limit: target.limit } : target,
