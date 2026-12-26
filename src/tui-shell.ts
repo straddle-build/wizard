@@ -308,11 +308,11 @@ export function drawShellTopBar(
   }
 }
 
-// Drops whole ` · ` parts from the end before it cuts into a word.
-function fitParts(value: string, room: number): string {
-  const parts = sanitizeOneLine(value).split(' · ');
-  while (parts.length > 1 && widthOf(parts.join(' · ')) > room) parts.pop();
-  return truncate(parts.join(' · '), Math.max(0, room));
+// Drops whole parts from the end before it cuts into a word.
+export function fitParts(value: string, room: number, separator = ' · '): string {
+  const parts = sanitizeOneLine(value).split(separator);
+  while (parts.length > 1 && widthOf(parts.join(separator)) > room) parts.pop();
+  return truncate(parts.join(separator), Math.max(0, room));
 }
 
 export function drawShellContextStrip(
@@ -731,6 +731,7 @@ export function StraddleTree(
   };
   Tree.Root(frame, safeProps, root => {
     Tree.Content(root, rect, body);
+    if (!body) drawRowBar(frame, rect, rect.x - 1, rect.y + root.api.values().indexOf(root.api.current()) - root.state.offset, root.core.id);
   });
 }
 

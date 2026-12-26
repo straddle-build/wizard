@@ -6,7 +6,7 @@ import { heldReturnBase, isEnter, TUI_MIN_COLUMNS, TUI_MIN_ROWS } from './tui-ap
 import {
   createShellFocus, createShellOptions, dialogColumns, drawShellFooter, StraddleButton, StraddleDialog, StraddleListbox, StraddleScrollArea,
 } from './tui-shell.ts';
-import { createStraddleStyles, isMonoColor, PALETTE, type StraddleStyles } from './tui-theme.ts';
+import { createStraddleStyles, isMonoColor, PALETTE, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
 import { cells } from './tui.ts';
 
 const RAIL_COLUMNS = 104;
@@ -143,6 +143,9 @@ const OPTIONS = 'companion-options';
 const DECISIONS = 'companion-decisions';
 const KEY_LABELS: Record<string, string> = { preview: '↑↓', pane: 'Tab', scroll: 'PgDn' };
 const REFRESH_MIN_COLUMNS = 80;
+const CONNECTION: Record<string, readonly [mark: string, tone: BadgeTone]> = {
+  connected: ['●', 'success'], disconnected: ['×', 'danger'], waiting: ['○', 'muted'],
+};
 
 interface OptionRows {
   readonly id: string;
@@ -422,6 +425,57 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
     });
   }
 
+  // Returns the rows it takes: the plan gets one of its own when it does not fit beside the connection.
+  function drawHeader(frame: Frame): number {
+    const { columns } = frame.rect;
+    const margin = marginOf(columns);
+    const [mark, tone] = CONNECTION[model.snapshot.connection] ?? CONNECTION.waiting!;
+    const status = `${mark} ${model.connection}`;
+    const plan = model.planStatus;
+    const inline = widthOf(status) + 3 + widthOf(plan) <= columns - margin * 2;
+    const header = { x: 0, y: 0, columns, rows: inline ? 2 : 3 };
+    paint(frame, header, styles.chrome);
+    text(frame, margin, 0, '◆', styles.badge('wizard', PALETTE.well), header);
+    text(frame, margin + 2, 0, COMPANION_TITLE, styles.chromeStrong, header);
+    if (canCompare) {
+      const cue = `Compare: ${compare ? 'ON' : 'OFF'} (c)`;
+      text(frame, columns - margin - widthOf(cue), 0, cue, compare ? styles.chromeStrong : styles.chromeMuted, header);
+    }
+    text(frame, margin, 1, status, styles.badge(tone, PALETTE.well), header);
+    text(frame, inline ? margin + widthOf(status) + 3 : margin, inline ? 1 : 2, plan, styles.chrome, header);
+    return header.rows;
+  }
+
+  // The option beside the previewed one: the recommended one, unless that is the one being previewed.
+  function comparedOption(): CompanionOption | undefined {
+    const { question } = model.snapshot;
+    const others = canCompare && compare ? question!.options.filter(item => item !== model.focused) : [];
+    return others.find(item => item.id === question?.recommendedOptionId) ?? others[0];
+  }
+
+  // The question beside its flow when there is room for both, and above it otherwise.
+  function drawBody(frame: Frame, body: Rect, unshownNotices: readonly string[]) {
+    const { columns } = body;
+    const margin = marginOf(columns);
+    const inner = columns - margin * 2;
+    const option = model.focused;
+    const rail = !!option && columns >= RAIL_COLUMNS;
+    const railColumns = rail ? Math.floor(columns / 3) : columns;
+    const content = sideContent(railColumns - margin * 2, unshownNotices);
+    if (!option) drawSide(frame, body, content);
+    else if (rail) {
+      drawSide(frame, { ...body, columns: railColumns }, content);
+      for (let row = 0; row < body.rows; row++) text(frame, railColumns, body.y + row, '│', divider);
+      drawFlow(frame, { ...body, x: railColumns + 1 + margin, columns: inner - railColumns - 1 }, option, comparedOption());
+    } else {
+      const needed = content.question.length + content.optionRows + content.details.length;
+      const top = Math.min(needed, Math.ceil(body.rows / 2));
+      drawSide(frame, { ...body, rows: top }, content);
+      text(frame, 0, body.y + top, '─'.repeat(columns), divider);
+      drawFlow(frame, { x: margin, y: body.y + top + 1, columns: inner, rows: body.rows - top - 1 }, option, comparedOption());
+    }
+  }
+
   function view(frame: Frame) {
     if (heldReturn) {
       if (frame.held(heldReturn)) frame.animate();
@@ -435,50 +489,18 @@ export function createCompanionWorkbenchController(host: CompanionWorkbenchHost,
     const { columns, rows } = frame.rect;
     const { question, revision, connection } = model.snapshot;
     const option = model.focused;
-    const band = (y: number, height: number): Rect => ({ x: 0, y, columns, rows: height });
     const margin = marginOf(columns);
-    const inner = columns - margin * 2;
     canCompare = columns >= COMPARE_COLUMNS && (question?.options.length ?? 0) > 1;
-    const others = canCompare && compare ? question!.options.filter(item => item !== option) : [];
-    const other = others.find(item => item.id === question?.recommendedOptionId) ?? others[0];
 
-    const status = `${connection === 'connected' ? '●' : connection === 'disconnected' ? '×' : '○'} ${model.connection}`;
-    const plan = model.planStatus;
-    const inline = widthOf(status) + 3 + widthOf(plan) <= inner;
-    const header = band(0, inline ? 2 : 3);
-    paint(frame, header, styles.chrome);
-    text(frame, margin, 0, '◆', styles.badge('wizard', PALETTE.well), header);
-    text(frame, margin + 2, 0, COMPANION_TITLE, styles.chromeStrong, header);
-    if (canCompare) {
-      const cue = `Compare: ${compare ? 'ON' : 'OFF'} (c)`;
-      text(frame, columns - margin - widthOf(cue), 0, cue, compare ? styles.chromeStrong : styles.chromeMuted, header);
-    }
-    const tone = connection === 'connected' ? 'success' : connection === 'disconnected' ? 'danger' : 'muted';
-    text(frame, margin, 1, status, styles.badge(tone, PALETTE.well), header);
-    text(frame, inline ? margin + widthOf(status) + 3 : margin, inline ? 1 : 2, plan, styles.chrome, header);
+    const headerRows = drawHeader(frame);
+    const notices = model.notice ? wrap(model.notice, columns - margin * 2) : [];
+    const noticeRows = Math.min(notices.length, Math.max(1, rows - headerRows - 1 - FLOW_MIN_ROWS));
+    const noticeStyle = styles.badge(connection === 'disconnected' ? 'danger' : 'warning', PALETTE.canvas);
+    notices.slice(0, noticeRows).forEach((line, i) => text(frame, margin, headerRows + i, line, noticeStyle));
 
-    const notices = model.notice ? wrap(model.notice, inner) : [];
-    const noticeRows = Math.min(notices.length, Math.max(1, rows - header.rows - 1 - FLOW_MIN_ROWS));
-    notices.slice(0, noticeRows).forEach((line, i) =>
-      text(frame, margin, header.rows + i, line, styles.badge(connection === 'disconnected' ? 'danger' : 'warning', PALETTE.canvas)));
-
-    const body = band(header.rows + noticeRows, rows - header.rows - noticeRows - 1);
-    const rail = !!option && columns >= RAIL_COLUMNS;
-    const railColumns = rail ? Math.floor(columns / 3) : columns;
-    const content = sideContent(railColumns - margin * 2, notices.slice(noticeRows));
-    if (!option) drawSide(frame, body, content);
-    else if (rail) {
-      drawSide(frame, { ...body, columns: railColumns }, content);
-      for (let row = 0; row < body.rows; row++) text(frame, railColumns, body.y + row, '│', divider);
-      drawFlow(frame, { ...body, x: railColumns + 1 + margin, columns: inner - railColumns - 1 }, option, other);
-    } else {
-      const needed = content.question.length + content.optionRows + content.details.length;
-      const top = Math.min(needed, Math.ceil(body.rows / 2));
-      drawSide(frame, { ...body, rows: top }, content);
-      text(frame, 0, body.y + top, '─'.repeat(columns), divider);
-      drawFlow(frame, { x: margin, y: body.y + top + 1, columns: inner, rows: body.rows - top - 1 }, option, other);
-    }
-    drawFooter(frame, band(rows - 1, 1));
+    const top = headerRows + noticeRows;
+    drawBody(frame, { x: 0, y: top, columns, rows: rows - top - 1 }, notices.slice(noticeRows));
+    drawFooter(frame, { x: 0, y: rows - 1, columns, rows: 1 });
 
     // The list and the panes have keys of their own; Companion decides what every key does before they see it.
     frame.layers.push({

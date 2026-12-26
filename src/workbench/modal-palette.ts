@@ -95,7 +95,7 @@ function drawPaletteRow(frame: Frame, rect: Rect, entry: PaletteEntry, active: b
 function drawPaletteList(frame: Frame, rect: Rect, matches: readonly PaletteEntry[], state: PaletteModalState) {
   const { panelMuted } = createStraddleStyles(isMonoFrame(frame));
   if (!matches.length) {
-    text(frame, rect.x, rect.y, truncate('No matching commands. Ctrl+U clears the search.', rect.columns), panelMuted, rect);
+    text(frame, rect.x, rect.y, truncate('No matching commands. Ctrl+U clears.', rect.columns), panelMuted, rect);
     return;
   }
   const at = Math.max(0, matches.findIndex(({ id }) => id === state.highlightedId));

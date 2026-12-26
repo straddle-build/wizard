@@ -1271,3 +1271,64 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   harness.assertAbsent('Using Claude Code');
   harness.assertAbsent('Choose your coding agent');
 });
+
+// ---------- 9. One surface, whole hints, and the next step in Setup ----------
+
+test('every tab and dialog covers the terminal background, and the footer never cuts a hint', rich, async t => {
+  const { harness } = await mountWorkbench({ cwd: makeTempDir(t), inspectRepo: dir => makeSnapshot(dir) }, VIEWPORTS.standard);
+  const check = (place: string) => harness.resizeSweep(
+    [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium],
+    ({ columns, rows }) => {
+      const at = `${place} at ${columns}×${rows}\n${harness.text()}`;
+      for (let y = 0; y < rows; y++) assert.ok(harness.rowCells(y).every(({ bg }) => bg !== 'default'), `row ${y}, ${at}`);
+      assert.doesNotMatch(harness.line(rows - 1), /…/, at);
+    },
+  );
+  for (const tab of ['Home', 'Workspace', 'Investigate', 'Setup']) {
+    check(tab);
+    harness.press(']');
+  }
+  for (const key of ['ctrl+p', 'f1', 'f2', 'f4', 'f5', 'f10']) {
+    harness.press(key);
+    check(key);
+    harness.resize(120, 34);
+    assert.equal(harness.line(33).trim(), 'Esc Close', `${key} is the only thing the keys reach`);
+    harness.press('escape');
+    assert.notEqual(harness.line(33).trim(), 'Esc Close');
+  }
+});
+
+test('Setup names the one key that readies the next thing, until there is nothing left', rich, async t => {
+  let key: 'not-set' | 'connected' = 'not-set';
+  const mount = async () => {
+    const cwd = makeTempDir(t);
+    const env = { HOME: cwd, XDG_CONFIG_HOME: join(cwd, '.config') };
+    saveAgentPreference(env, 'claude');
+    const { harness, ctrl } = await mountWorkbench({
+      cwd, env, inspectRepo: dir => makeSnapshot(dir), checkSandboxKeyStatus: async () => key,
+    }, VIEWPORTS.standard);
+    ctrl.setActiveTab('Setup');
+    harness.redraw();
+    await new Promise(resolve => setImmediate(resolve));
+    harness.redraw();
+    return harness;
+  };
+  const harness = await mount();
+  harness.assertContains('✓ Agent: Ready');
+  harness.assertContains('Next: F2 inspects a project');
+  harness.press('f2');
+  harness.press('enter');
+  harness.assertContains('✓ Project: Inspected');
+  harness.assertContains('Next: K connects a Sandbox key');
+
+  key = 'connected';
+  const ready = await mount();
+  ready.press('f2');
+  ready.press('enter');
+  ready.assertAbsent('Next:');
+  ready.assertContains('Ready to build. Press Esc, then 1.');
+  ready.press('escape');
+  ready.press('1');
+  ready.assertContains('straddle-wizard integration');
+  ready.assertContains('Launch');
+});

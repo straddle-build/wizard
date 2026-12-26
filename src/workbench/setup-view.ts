@@ -104,8 +104,8 @@ interface ClientColumn {
 const CLIENT_COLUMNS: readonly ClientColumn[] = [
   { column: { label: 'Client', width: 24 }, minColumns: 0, cell: id => MCP_CLIENT_LABEL[id] },
   { column: { label: 'MCP', width: 8 }, minColumns: 0, cell: mcpMethodForClient },
-  { column: { label: 'Companion', width: 9 }, minColumns: 52, cell: companionCell },
-  { column: { label: 'Headless', width: 12 }, minColumns: 64, cell: headlessCell },
+  { column: { label: 'Companion', width: 10 }, minColumns: 52, cell: companionCell },
+  { column: { label: 'Headless', width: 13 }, minColumns: 64, cell: headlessCell },
   { column: { label: 'Plugin', width: 8 }, minColumns: 72, cell: pluginCell },
 ];
 
@@ -115,7 +115,7 @@ function clientNotes(id: McpClientName, ctx: SetupViewContext): Note[] {
     [{ text: '' }, { text: title, tone: 'paper' }, ...lines.flatMap(line => line ? [{ text: line }] : [])];
   return [
     { label: 'Status', text: readinessTag(id, ctx.readiness) },
-    { label: 'MCP', text: mcpMethodForClient(id) },
+    { label: 'MCP method', text: mcpMethodForClient(id) },
     { label: 'Companion', text: companionCell(id) },
     { label: 'Headless', text: headlessCell(id) },
     { label: 'Plugin', text: pluginCell(id) },

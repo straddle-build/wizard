@@ -5,7 +5,7 @@ import type { WizardEnvironment } from './programs.ts';
 import type { Input, Output } from './terminal.ts';
 import { isEnter } from './tui-app.ts';
 import {
-  dialogColumns, INSPECTOR_INLINE_MIN_COLUMNS, splitInspector, StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleMarkdown,
+  dialogColumns, fitParts, INSPECTOR_INLINE_MIN_COLUMNS, splitInspector, StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleMarkdown,
   type StraddleInputOptions,
 } from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
@@ -214,7 +214,7 @@ export function fieldDialog(frame: Frame, styles: StraddleStyles, { id, title, l
       const tone = problem ? styles.badge('danger', PALETTE.card) : styles.panelMuted;
       status.forEach((line, i) => text(frame, inner.x, inner.y + top + 1 + i, line, tone, inner));
       if (button && inner.rows >= top + statusRows + 4) drawButtons(frame, row(inner.rows - 3), styles.mono, [{ id: `${id}-button`, ...button }]);
-      text(frame, inner.x, inner.y + inner.rows - 1, truncate(keys, inner.columns), styles.panelMuted, inner);
+      text(frame, inner.x, inner.y + inner.rows - 1, fitParts(keys, inner.columns, '   '), styles.panelMuted, inner);
     },
   };
 }
