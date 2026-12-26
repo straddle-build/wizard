@@ -543,18 +543,18 @@ test('approved view without a question uses the full panel in small terminals, s
   assert.match(small, /Approved b301617d/);
   assert.match(small, /PgDn Scroll   R Refresh +Q Exit/);
   assert.doesNotMatch(small, /Tab (?:Page|Decisions|Flow)/);
-  assert.doesNotMatch(small, /Ready for Integrate or Test/);
+  assert.doesNotMatch(small, /unchanged\./);
   app.press('pagedown');
-  assert.match(screen(), /Ready for Integrate or Test/);
+  assert.match(screen(), /unchanged\./);
   app.press('home');
   assert.match(screen(), /Waiting for a question/);
-  assert.doesNotMatch(screen(), /Ready for Integrate or Test/);
+  assert.doesNotMatch(screen(), /unchanged\./);
   app.press('tab');
-  assert.match(screen(), /Ready for Integrate or Test/);
+  assert.match(screen(), /unchanged\./);
 
   const medium = resize(60, 18);
   assert.match(medium, /Approved b301617d/);
-  assert.match(medium, /Ready for Integrate or Test/);
+  assert.match(medium, /unchanged\./);
 
   const wide = resize(112, 44);
   assert.match(wide, /Visual: \/work\/shop\/straddle-plan-visual\.html/);
@@ -569,7 +569,7 @@ test('approved view without a question uses the full panel in small terminals, s
   const tampered = resize(40, 12);
   assert.match(tampered, /Modified after approval/);
   assert.doesNotMatch(tampered, /b301617d/);
-  assert.doesNotMatch(tampered, /Ready for Integrate or Test/);
+  assert.doesNotMatch(tampered, /unchanged\./);
 });
 
 test('numbered mode moves preview focus to the selected option when choosing a different number', { timeout: 3000 }, async t => {

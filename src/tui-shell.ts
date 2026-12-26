@@ -263,7 +263,7 @@ export function drawShellTopBar(
     text(frame, top.x + 4, top.y, brandName, styles.chromeStrong, top);
   }
 
-  const right = rect.columns >= 72 ? sanitizeOneLine(options.rightHint ?? 'Ctrl+P Palette') : '';
+  const right = rect.columns >= 72 ? sanitizeOneLine(options.rightHint ?? 'Ctrl+P') : '';
   const tabStart = showBrand ? top.x + widthOf(brandName) + 8 : top.x + (rect.columns >= 44 ? 1 : 0);
   const tabEnd = right ? top.x + top.columns - widthOf(right) - 3 : top.x + top.columns;
   const tabArea: Rect = { x: tabStart, y: top.y, columns: Math.max(12, tabEnd - tabStart), rows: 1 };
@@ -322,7 +322,6 @@ export function drawShellContextStrip(
   options: {
     readonly left?: string;
     readonly right?: string;
-    readonly dialogOpen?: boolean;
     readonly environment?: WizardEnvironment;
     readonly mono?: boolean;
   },
@@ -334,15 +333,14 @@ export function drawShellContextStrip(
   const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
   const env = options.environment ?? 'sandbox';
   const cue = styles.environmentCue(env, PALETTE.card);
-  const prefix = options.dialogOpen ? '' : 'F10 ';
-  const envText = inner.columns >= 80 ? prefix + cue.label : cue.shortLabel;
+  const envText = inner.columns >= 80 ? cue.label : cue.shortLabel;
   const envWidth = Math.min(inner.columns, widthOf(envText));
 
   // The environment comes first, then the project, and what is on the right gets the room that is left.
   const envX = inner.x + inner.columns - envWidth;
   const left = fitParts(options.left ?? '', inner.columns - envWidth - 2);
   text(frame, inner.x, inner.y, left, styles.panel, inner);
-  const sep = '  ·  ';
+  const sep = ' · ';
   const right = inner.columns >= 72 ? fitParts(options.right ?? '', envX - inner.x - widthOf(left) - widthOf(sep) - 2) : '';
   if (right) text(frame, envX - widthOf(right + sep), inner.y, right + sep, styles.panelMuted, inner);
   text(frame, envX, inner.y, truncate(envText, inner.columns), cue.style, inner);
@@ -484,9 +482,8 @@ export function renderShellLayout(frame: Frame, options: ShellLayoutOptions): vo
   });
 
   drawShellContextStrip(frame, ctxRect!, {
-    left: !dialogOpen && options.contextHint ? `${options.contextLeft} · ${options.contextHint}` : options.contextLeft,
+    left: [options.contextLeft, dialogOpen ? '' : options.contextHint].filter(Boolean).join(' · '),
     right: options.contextRight,
-    dialogOpen,
     environment: options.environment,
     mono,
   });

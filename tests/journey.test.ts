@@ -444,6 +444,7 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
     const claude = fakeClaude();
     claude.sessions(REVIEWED);
     const env = { ...savedLogin(), PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'), FAKE_CLAUDE_STATE: claude.state };
+    let briefed = false;
     const workspace = new Workspace({
       release() { },
       show(page, send) {
@@ -462,9 +463,14 @@ describe('journey', { concurrency: Math.min(8, availableParallelism()) }, () => 
         if (page.title === 'Start Claude Code here?' && page.lines[0]?.includes('Go Live')) {
           assert.match(page.statusLines!.join('\n'), /Now: Ready to start Go Live in Claude Code\nWaiting on you: Yes/);
           assert.deepEqual(page.liveStatusView?.steps.slice(-2).map(({ mark, title }) => `${mark} ${title}`), ['✓ Test', '▶ Go Live']);
-          assert.ok(page.liveStatusView?.notes.some(line => line.includes('Starting isn’t approval of anything')));
+          assert.deepEqual(page.liveStatusView?.notes, []);
           assert.doesNotMatch(page.lines.join('\n'), /Running read-only payment review|Waiting on you: No/);
-          return send({ kind: 'choose', index: 1 });
+          return send({ kind: 'choose', index: briefed ? 1 : page.items.findIndex(item => item.label === 'Configuration details') });
+        }
+        if (page.title === 'Configuration details') {
+          briefed = page.lines.some(line => line.includes('Starting isn’t approval of anything'));
+          assert.ok(briefed, page.lines.join('\n'));
+          return send({ kind: 'back' });
         }
         send({ kind: 'choose', index: 0 });
       },
@@ -2591,10 +2597,10 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
       [/How do you want to run the setup\?/, '\r'],
       [/Start Claude Code here\?/, '\r'],
       [/View full report[^]*Open session log/, 'v'],
-      [/Run report[^]*Straddle Wizard report/, '\x1b'],
-      [/ACTION[^]*Edit saved answers/, 'e'],
+      [/Run report[^]*Action to unblock:[^]*Checks to re-run:[^]*Straddle Wizard report/, '\x1b'],
+      [/WHY[^]*Retry Plan[^]*Esc Stop/, 'e'],
       [/Change an answer[^]*Products/, '\x1b'],
-      [/ACTION[^]*Retry Plan/, '\x1b'],
+      [/WHY[^]*Retry Plan/, '\x1b'],
     ]);
     assert.equal(code, 130, stderr + stripAnsi(stdout));
     const saved = readReceipt(repo);

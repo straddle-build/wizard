@@ -1,18 +1,18 @@
-import { inset, text, widthOf, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
+import { inset, text, truncate, widthOf, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
 import { CLIENT_LABEL, CLIENT_NAMES, type ClientName } from '../clients.ts';
 import { draftInspectorTitle, renderDraftInspector } from '../draft-inspector.ts';
 import {
   fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
-import { drawButtons, drawInspectorNotes, drawWrapped, pressViewKey } from '../interactive-host.ts';
+import { drawButtons, drawInspectorFacts, pressViewKey } from '../interactive-host.ts';
 import type { QuickstartSubmitPayload } from '../interactive-models.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { createQuickstartView, type QuickstartViewContext } from '../quickstart-tui.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
 import { computeRevisionImpact } from '../revision.ts';
 import { buildChain, drawObjectChain, type ChainNode } from '../tui-renderers.ts';
-import { hint, StraddleButton, StraddleTable, StraddleTabs, type ShellFocusController, type ShellToast } from '../tui-shell.ts';
+import { hint, StraddleButton, StraddleListbox, StraddleTabs, type ShellFocusController, type ShellToast } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import type { DraftViewState } from '../workspace-screen.ts';
 import type { FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
@@ -70,22 +70,19 @@ const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
 const QUICKSTART_KEYS = [hint('enter', 'Next'), hint('L', 'Start'), hint('W', 'Recipient'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')];
 const QUICKSTART_TYPING_KEYS = [hint('enter', 'Next'), hint('Tab', 'Next field'), hint('F7', 'Inspector'), hint('F1', 'Keys')];
 const DRAFT_KEYS = [hint('enter', 'Change'), hint('←→', 'Node'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')];
-const UNINSPECTED_KEYS = [hint('enter', 'Inspect'), hint('S', 'Sub-tab'), hint('?', 'Keys')];
+const UNINSPECTED_KEYS = [hint('S', 'Sub-tab'), hint('?', 'Keys')];
 
 const INSPECT = 'workspace-inspect-btn';
-const DRAFT_MIN_ROWS = 9;
+const INSPECT_LABEL = 'F2 Inspect project';
+const EDITED = 'Edited';
+// The answers, a gap and the launch button.
+const DRAFT_MIN_ROWS = fields.length + 2;
 
 function topologyRows(rows: number, nodes: readonly ChainNode[]): number {
   const most = rows - DRAFT_MIN_ROWS;
   if (most >= 10) return Math.min(most, nodes.some(n => n.id === 'payout') && nodes.some(n => n.id === 'charge') ? 14 : 10);
   if (most >= 5) return Math.min(most, 7);
   return rows >= 11 ? 3 : 0;
-}
-
-function draftNote(dirty: boolean, columns: number): string {
-  const note = `What-if draft preview${dirty ? ', edited' : ''}`;
-  const full = `${note}. Launch uses only the coding agent and handoff.`;
-  return widthOf(full) <= columns ? full : note;
 }
 
 function draftClient(saved: Receipt | null, activeAgent: ClientName | null): AgentChoice | undefined {
@@ -115,6 +112,14 @@ function fieldOptions(field: Field): readonly Answers[Field][] {
   }
 }
 
+function draftLaunchLabel({ answers: { client, mode }, dirty }: IntegrationDraft, columns: number): string {
+  const scope = ' · agent + handoff only';
+  if (mode === 'manual') return dirty ? `L Prepare${scope}` : 'L Prepare handoff';
+  const launch = `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`;
+  if (!dirty) return launch;
+  return widthOf(launch + scope) + 4 <= columns ? launch + scope : `L Launch${scope}`;
+}
+
 export function createWorkspaceViewController(filesView: FilesViewController, launcher: ClientName | null): WorkspaceViewController {
   let sub: WorkspaceSubTab = 'draft';
   let snapshotRoot: string | null = null;
@@ -124,8 +129,8 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   let selectedNodeIndex = 0;
   const quickstart = createQuickstartView();
 
-  const quickstartContext = ({ snapshot, cwd = process.cwd(), env = process.env, environment, activeAgent, mono, onLaunchQuickstart }: WorkspaceViewContext): QuickstartViewContext => ({
-    dir: snapshot?.root ?? cwd, env, environment, mono, agentLabel: activeAgent ? CLIENT_LABEL[activeAgent] : undefined, onStart: onLaunchQuickstart,
+  const quickstartContext = ({ snapshot, cwd = process.cwd(), env = process.env, environment, mono, onLaunchQuickstart }: WorkspaceViewContext): QuickstartViewContext => ({
+    dir: snapshot?.root ?? cwd, env, environment, mono, onStart: onLaunchQuickstart,
   });
 
   const buildDraftView = (snapshot: WorkbenchRepoSnapshot): { draftView: DraftViewState; nodes: ChainNode[]; selectedNode: ChainNode | undefined } | null => {
@@ -226,38 +231,33 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   };
 
   const drawInspectPrompt = (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => {
-    const styles = createStraddleStyles(ctx.mono);
-    const goal = sub === 'files' ? 'Inspect a project to browse its files' : 'Inspect a project to draft its integration';
-    text(frame, rect.x, rect.y, goal, styles.heading, rect);
-    drawWrapped(frame, { ...rect, y: rect.y + 1, rows: 2 }, 'Wizard asks before it reads manifests or source files.', styles.muted);
-    StraddleButton(frame, { ...rect, y: rect.y + Math.min(rect.rows - 1, 4), columns: Math.min(24, rect.columns), rows: 1 }, {
-      id: INSPECT, label: 'F2 Inspect a project', primary: true, autoFocus: true, mono: ctx.mono, onPress: () => ctx.onRequestInspect(sub),
+    const columns = Math.min(widthOf(INSPECT_LABEL) + 4, rect.columns);
+    const button = { x: rect.x + Math.floor((rect.columns - columns) / 2), y: rect.y + Math.floor((rect.rows - 1) / 2), columns, rows: 1 };
+    StraddleButton(frame, button, {
+      id: INSPECT, label: INSPECT_LABEL, primary: true, autoFocus: true, mono: ctx.mono, onPress: () => ctx.onRequestInspect(sub),
     });
   };
 
   const drawAnswers = (frame: Frame, rect: Rect, ctx: WorkspaceViewContext, { facts }: WorkbenchRepoSnapshot, current: IntegrationDraft) => {
     const baseline = current.initialSnapshot(facts.language.value, facts.framework.value).answers;
-    const wide = rect.columns >= 64;
-    const label = rect.columns >= 60 ? 22 : Math.max(12, Math.floor(rect.columns * 0.45));
-    const columns: TableColumn[] = [
-      { label: 'Field', width: label }, { label: 'Value', width: Math.max(10, rect.columns - label - (wide ? 14 : 4)) },
-      ...(wide ? [{ label: 'State', width: 10 }] : []),
-    ];
-    StraddleTable(frame, rect, {
-      id: 'workspace-draft-table', label: 'Integration draft preview', columns, value: '', highlighted: highlightedField, autoFocus: true,
-      rows: fields.map((field, index) => {
+    const label = rect.columns >= 60 ? 22 : 19;
+    const room = rect.columns - label - 2;
+    const editedAt = Math.min(30, room - EDITED.length);
+    StraddleListbox(frame, rect, {
+      id: 'workspace-draft-answers', label: 'Integration draft', value: '', highlighted: highlightedField, autoFocus: true,
+      items: fields.map((field, index) => {
         const answer = current.answers[field];
-        const state = answer === baseline[field] ? 'Baseline' : 'Edited';
-        return { value: field, cells: [`${index + 1} ${labels[field]}`, answer ? names[answer] : 'Choose', ...(wide ? [state] : [])] };
+        const name = answer ? names[answer] : 'Choose';
+        const value = answer === baseline[field] ? truncate(name, room) : `${truncate(name, editedAt - 1).padEnd(editedAt)}${EDITED}`;
+        return { value: field, label: `${index + 1} ${labels[field]}`.padEnd(label) + value };
       }),
-      onHighlight: value => { highlightedField = value as Field; },
-      onValueChange: value => { highlightedField = value as Field; cycleField(highlightedField, ctx.activeAgent); },
+      onHighlight: next => { highlightedField = next as Field; },
+      onValueChange: next => { highlightedField = next as Field; cycleField(highlightedField, ctx.activeAgent); },
     });
   };
 
   const drawDraft = (frame: Frame, rect: Rect, ctx: WorkspaceViewContext, snapshot: WorkbenchRepoSnapshot, current: IntegrationDraft) => {
-    const { draftView, nodes, selectedNode } = buildDraftView(snapshot)!;
-    const styles = createStraddleStyles(ctx.mono);
+    const { nodes, selectedNode } = buildDraftView(snapshot)!;
     const bottom = rect.y + rect.rows;
     const chain = topologyRows(rect.rows, nodes);
     let { y } = rect;
@@ -265,20 +265,13 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       drawObjectChain(frame, { ...rect, rows: chain }, nodes, selectedNode?.id, ctx.mono);
       y += chain + (rect.rows - chain > DRAFT_MIN_ROWS ? 1 : 0);
     }
-    text(frame, rect.x, y, draftNote(draftView.dirty, rect.columns), draftView.dirty ? styles.badge('warning', PALETTE.canvas) : styles.label, rect);
-    y += 1;
 
-    const buttons = bottom - y >= 5;
-    drawAnswers(frame, { ...rect, y, rows: Math.max(3, bottom - y - (buttons ? 2 : 0)) }, ctx, snapshot, current);
-    if (!buttons) return;
-    const { client, mode } = current.answers;
-    drawButtons(frame, { ...rect, y: bottom - 1, rows: 1 }, ctx.mono, [
-      {
-        id: 'workspace-draft-launch', primary: true, onPress: () => launchIntegration(ctx),
-        label: mode === 'manual' ? 'L Prepare handoff' : `L Launch ${client && client !== 'existing' ? CLIENT_LABEL[client] : 'Agent'}`,
-      },
-      { id: 'workspace-draft-privacy', label: 'P Privacy', onPress: ctx.onOpenPrivacy },
-    ]);
+    const answers = Math.max(1, Math.min(fields.length, bottom - y - 1));
+    drawAnswers(frame, { ...rect, y, rows: answers }, ctx, snapshot, current);
+    drawButtons(frame, { ...rect, y: Math.min(bottom - 1, y + answers + 1), rows: 1 }, ctx.mono, [{
+      id: 'workspace-draft-launch', primary: true, onPress: () => launchIntegration(ctx),
+      label: draftLaunchLabel(current, rect.columns),
+    }]);
   };
 
   return {
@@ -299,7 +292,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     focusTarget() {
       if (sub === 'quickstart') return quickstart.focusTarget();
       if (!draft) return INSPECT;
-      return sub === 'draft' ? 'workspace-draft-table' : 'workbench-files-tree';
+      return sub === 'draft' ? 'workspace-draft-answers' : 'workbench-files-tree';
     },
     footerEntries() {
       if (sub === 'quickstart') return quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS;
@@ -316,6 +309,9 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       StraddleTabs(frame, { x: inner.x, y, columns: inner.columns, rows: 1 }, {
         id: 'workspace-sub-tabs', items: SUB_TABS, value: sub, onValueChange: value => { sub = value as WorkspaceSubTab; },
       });
+      if (sub === 'draft' && draft?.dirty) {
+        text(frame, inner.x + inner.columns - EDITED.length, y, EDITED, createStraddleStyles(ctx.mono).badge('warning', PALETTE.canvas), inner);
+      }
       y += inner.rows >= 10 ? 2 : 1;
       const bodyRect: Rect = { x: inner.x, y, columns: inner.columns, rows: Math.max(1, inner.y + inner.rows - y) };
 
@@ -336,7 +332,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       if (sub === 'quickstart') { quickstart.renderInspector?.(frame, rect, quickstartContext(ctx)); return; }
       const built = ctx.snapshot ? buildDraftView(ctx.snapshot) : null;
       if (!built) {
-        drawInspectorNotes(frame, rect, 'draft', [{ text: 'No project inspected yet' }, { text: 'F2 inspects a folder.', tone: 'muted' }], createStraddleStyles(ctx.mono));
+        drawInspectorFacts(frame, rect, 'draft', [{ label: 'Project', text: 'None' }], ctx.mono);
         return;
       }
       renderDraftInspector(frame, rect, built.draftView, { mono: ctx.mono, selectedNode: built.selectedNode });

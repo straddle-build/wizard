@@ -1771,8 +1771,8 @@ function findingSection({ severity, location, impact, fix }: ReviewFinding, inde
 // The diff comes first, so a long one never scrolls the result and its findings away from the prompt.
 export function reviewScrollbackDocument(result: StandaloneReviewResult, diff: ReviewedDiff | null): ScrollbackDocument {
   const tone = result.status === 'findings' && result.blocking ? 'danger' : REVIEW_TONE[result.status];
-  // The title already carries the status.
-  const facts = reviewFacts(result).filter(([label]) => label !== 'Status');
+  // The title already carries the status, and every finding is listed below with its severity.
+  const facts = reviewFacts(result).filter(([label]) => label !== 'Status' && label !== 'Findings');
   return {
     title: 'Straddle payment review',
     status: { tone, label: statusText(result) },

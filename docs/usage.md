@@ -29,7 +29,7 @@ Type a question and press Enter. With Claude Code or Codex resolved, Wizard send
 
 Press Ctrl+K or choose **Find an action** to search locally. Search for `environment`, `sandbox`, or `production` to switch the session environment. Review the command, requirements, and approvals before choosing. Pressing Enter in the question field always asks your question, even when a command matches.
 
-Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment and account to select and what to do in Webhooks. Wizard opens a browser only when you choose **Open in Dashboard**. When you return to Home, your draft is intact.
+Try `webhook` to compare adding webhooks to your project, asking about public docs, or opening [Dashboard webhooks](https://dashboard.straddle.com/webhooks) to set up endpoints and copy signing secrets. **Open Dashboard webhooks** shows which environment to select. Choose **Open in Dashboard**, then select that environment and the matching account. When you return to Home, your draft is intact.
 
 Press Down or Enter with an empty question to browse tasks:
 
@@ -93,9 +93,9 @@ The example doesn't count as an integration plan, approval, or test. To add Stra
 
 Quickstart runs only in Sandbox. If you're in Production, Wizard asks you to switch to Sandbox before you continue.
 
-In a full-screen terminal, one form asks for your idea, who receives the money, and where to write the example. Choose **Start Quickstart** on the form instead of answering a separate start prompt. Home opens the same form under **Workspace** > **Quickstart**. With `--plain`, or in a terminal without the full-screen workspace, Wizard asks the same questions one at a time.
+In a full-screen terminal, one form asks for your idea, who receives the money, and where to write the example. Choose **Start** on the form instead of answering a separate start prompt. Home opens the same form under **Workspace** > **Quickstart**. With `--plain`, or in a terminal without the full-screen workspace, Wizard asks the same questions one at a time.
 
-Wizard checks your skills, your agent, and your Sandbox credentials before it creates anything. If you cancel before **Start Quickstart**, nothing is created. Leave keys, payment IDs, and personal details out of your idea. Wizard asks again if it finds one.
+Wizard checks your skills, your agent, and your Sandbox credentials before it creates anything. If you cancel before you start Quickstart, nothing is created. Leave keys, payment IDs, and personal details out of your idea. Wizard asks again if it finds one.
 
 ### Choose where Quickstart writes
 
@@ -451,7 +451,7 @@ Choose the environment with `--env sandbox` or `--env production`. With no argum
 
 In a full-screen terminal, a form asks for whatever the command leaves out. Home opens the same form under **Investigate** > **Live Lookup** and shows the result there. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
 
-The preview names the environment, the account scope, the exact CLI command, and the fields Wizard prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
+The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the account scope and the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
 
 `investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
 
@@ -617,7 +617,7 @@ Wizard styles reports when standard output is a terminal at least 40 columns wid
 
 ### Recover from a stopped step
 
-When a step stops, Wizard tells you what to fix and which checks to run again. Choose **View full report** to see the evidence.
+When a step stops, Wizard shows what stopped it. In the full-screen workspace, choose **View full report** to see what to fix and which checks to run again. With `--plain`, Wizard prints the fix and checks above the menu.
 
 - **Missing capability (no permitted route):** If a step blocks because neither CLI nor MCP can perform a required action, Wizard names the missing capability, explains how to restore it, and offers retrying that step without prompting you to sign in to an unused service.
 - **Denied access (`403` or declined approval):** Wizard stops without routing around a denial or relaxing an approval. Check account permissions and selection, or approve the required step when ready, then retry.

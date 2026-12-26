@@ -1838,7 +1838,17 @@ for (const [sandbox, shellKey] of [
         assert.match(page.lines.join('\n'), /Check Sandbox account permissions/);
         const labels = page.items.map(item => item.label);
         assert.ok(labels.includes('Reconnect Sandbox and retry Setup'));
-        return { kind: 'choose', index: labels.indexOf('Retry Setup') };
+        const index = labels.indexOf('View full report');
+        assert.notEqual(index, -1, 'the recovery report must open even with no buffered output');
+        return { kind: 'choose', index };
+      },
+      page => {
+        assert.equal(page.title, 'Run report');
+        assert.match(page.lines.join('\n'), /Check Sandbox account permissions[^]*Checks to re-run:/);
+        return { kind: 'back' };
+      },
+      page => {
+        return { kind: 'choose', index: page.items.findIndex(item => item.label === 'Retry Setup') };
       },
     ]);
     workspace.project(repo);
@@ -1906,7 +1916,7 @@ test('Workspace.result on expired 401 Setup leads with Reconnect Sandbox and ret
     (page) => {
       assert.equal(page.kind, 'info');
       assert.equal(page.title, 'Run report');
-      assert.match(page.lines.join('\n'), /Detailed Setup report body/);
+      assert.match(page.lines.join('\n'), /Action to unblock:[^]*Checks to re-run:[^]*Detailed Setup report body/);
       return { kind: 'back' };
     },
     (page) => {

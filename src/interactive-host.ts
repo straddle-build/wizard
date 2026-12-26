@@ -1,5 +1,4 @@
 import { text, truncate, widthOf, wrap, type Frame, type Key, type Rect, type StyleInput } from 'tui';
-import { MAX_ONE_LINE } from './interactive-models.ts';
 import { createScreen, drawNotes, layoutNotes, letter, type DialogSpec, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import type { Input, Output } from './terminal.ts';
@@ -116,9 +115,7 @@ export function drawFields(frame: Frame, rect: Rect, fields: readonly Field[], s
 
 export const focusIn = (frame: Frame | undefined, ids: readonly string[]) => ids.some(id => frame?.focused.startsWith(`${id}/`));
 
-export const valueColumns = (columns: number) => columns - (columns >= LABELS_MIN_COLUMNS ? LABEL_COLUMNS : 0);
-
-export const lengthOfMax = (value: string) => `${value.replace(/\s+/g, ' ').trim().length}/${MAX_ONE_LINE}`;
+const valueColumns = (columns: number) => columns - (columns >= LABELS_MIN_COLUMNS ? LABEL_COLUMNS : 0);
 
 export function drawWrapped(frame: Frame, rect: Rect, value: string, style: StyleInput) {
   const lines = wrap(sanitizeOneLine(value), rect.columns);
@@ -144,17 +141,6 @@ export function problemField(frame: Frame, columns: number, problem: string | un
   return [{
     label: '', rows: wrap(line, valueColumns(columns)).length, min: 1, yields: 9, gapAfter: true,
     draw: area => drawWrapped(frame, area, line, styles.badge('danger', PALETTE.canvas)),
-  }];
-}
-
-export function productionField(frame: Frame, environment: WizardEnvironment, styles: StraddleStyles): Field[] {
-  if (environment !== 'production') return [];
-  return [{
-    label: '', rows: 1, gapAfter: true,
-    draw(area) {
-      const full = 'Production is active. Starting asks to switch to Sandbox first.';
-      text(frame, area.x, area.y, widthOf(full) <= area.columns ? full : 'Asks to switch to Sandbox first.', styles.badge('warning', PALETTE.canvas), area);
-    },
   }];
 }
 
@@ -275,7 +261,7 @@ export function choiceDialog(frame: Frame, styles: StraddleStyles, choice: Choic
         onValueChange: value => pick(Number(value)),
       });
       if (top > 1) drawChoiceBody(frame, { ...inner, rows: top - 1 }, choice, styles);
-      if (top && needed > top - 1) text(frame, inner.x, list.y - 1, truncate('Tab, then ↑↓ to read it all', inner.columns), styles.panelMuted, inner);
+      if (top && needed > top - 1) text(frame, inner.x, list.y - 1, truncate('Tab ↑↓ Scroll', inner.columns), styles.panelMuted, inner);
       const below = inner.rows - top - list.rows - 1;
       if (below >= hintRows) drawWrapped(frame, { ...inner, y: list.y + list.rows + 1, rows: hintRows }, hintRows ? options[index]?.hint ?? '' : '', styles.panelMuted);
     },
@@ -320,9 +306,16 @@ export function createApproval() {
 
 // ---------- Inspector ----------
 
-// Wraps every line, and scrolls what is left over.
-export function drawInspectorNotes(frame: Frame, rect: Rect, id: string, notes: readonly Note[], styles: StraddleStyles) {
-  drawNotes(frame, rect, { id: `${id}-inspector`, lines: layoutNotes(notes, rect.columns), styles, bg: PALETTE.card });
+export interface Fact {
+  readonly label: string;
+  readonly text: string;
+  readonly tone?: Note['tone'];
+}
+
+export function drawInspectorFacts(frame: Frame, rect: Rect, id: string, facts: readonly Fact[], mono: boolean, more?: readonly Note[]) {
+  const lines = layoutNotes(facts, rect.columns);
+  if (more) lines.push(...layoutNotes(more, rect.columns));
+  drawNotes(frame, rect, { id: `${id}-inspector`, lines, styles: createStraddleStyles(mono), bg: PALETTE.card });
 }
 
 // ---------- Full-screen commands ----------

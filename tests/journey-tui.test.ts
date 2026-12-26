@@ -71,14 +71,14 @@ function ghostty(t: TestContext) {
 const DOWNLOAD = { id: 'download-skills', summary: 'Download the newest Straddle skills release', target: 'GitHub releases (straddle-build/skills)' };
 const CLI = { id: 'check-cli-sandbox', summary: 'Run read-only Straddle CLI Sandbox checks', target: 'https://sandbox.straddle.com' };
 const MCP = { id: 'check-managed-mcp', summary: 'Check managed API MCP with straddle mcp stdio', target: 'https://mcp.straddle.com/mcp' };
-const APPROVALS = 'Separate approvals still apply before editing project files or writing to Sandbox.';
+const UNCONFIRMED = 'The CLI cannot confirm a saved Sandbox key.';
 
 type ConsentChoice = 'all' | 'download';
 const readiness = (patch: Partial<BuildReadinessViewOptions<ConsentChoice>> = {}) => buildReadinessViewModel<ConsentChoice>({
   title: 'Run setup checks?', environment: 'sandbox', planActions: [DOWNLOAD, CLI, MCP], ...patch,
 });
 const consent = () => readiness({
-  notices: ['Cancel sends zero network requests.'], separateApprovalsNote: APPROVALS,
+  notices: [UNCONFIRMED],
   actions: [{ value: 'all', label: 'Download skills and run Sandbox checks', primary: true }, { value: 'download', label: 'Download skills only' }],
 });
 
@@ -90,7 +90,7 @@ const steps = (finished: number, overrides: Partial<Record<SkillName, Partial<St
 
 type LaunchChoice = 'start' | 'stop';
 const launch = (items = steps(1, { 'straddle-plan': { entered: 2 } })) => buildLiveStatusViewModel<LaunchChoice>({
-  title: 'Start Plan', environment: 'sandbox', agentLabel: 'Claude Code', items, observed: true, start: 'straddle-plan',
+  title: 'Start Plan', environment: 'sandbox', items, observed: true, start: 'straddle-plan',
   currentAction: 'Ready to start Plan in Claude Code', waitingForUser: true, waitingDetail: 'choose Start to hand over the terminal',
   notes: ['Starting does not approve anything.'], shortcuts: [{ key: 'e', label: 'Change an answer' }],
   actions: [{ value: 'start', label: 'Start', primary: true }, { value: 'stop', label: 'Stop here' }],
@@ -246,13 +246,15 @@ test('a short live table scrolls to the resumed step, not the first step with op
   assert.match(h.text(), /▶ Go Live/);
 });
 
-test('only a problem reading progress is drawn as a warning, not the notes about the session', rich, async () => {
-  const model = { ...launch(), eventNote: 'Skipped 2 unreadable lines.' };
+test('a problem reading progress is a warning on the screen, and the notes about the session wait under Details', rich, async () => {
+  const model = { ...launch(), eventNote: 'Skipped 2 unreadable lines.', readinessSummary: [['Environment', 'Sandbox · saved login']] as const };
   const { h } = await launchScreen(VIEWPORTS.wide, false, model);
   const warning = h.find('Skipped 2')!;
   h.assertCell(warning.x, warning.y, { fg: PALETTE.warning });
-  const note = h.find('Starting does not')!;
-  h.assertCell(note.x, note.y, { fg: PALETTE.body });
+  const later = ['Starting does not approve anything.', 'Environment: Sandbox · saved login'];
+  for (const text of later) h.assertAbsent(text);
+  h.press('d');
+  for (const text of later) h.assertContains(text);
 });
 
 test('live status redacts secrets and control characters from agent and file text', () => {
@@ -276,7 +278,7 @@ async function readinessScreen(model = consent(), size?: ViewportSize, mono = fa
   return { h: await draw(controller, size, mono), answers, controller };
 }
 
-test('the consent screen spells out every check, where it goes, and what still needs approval at every size', rich, async () => {
+test('the consent screen spells out every check, where it goes, and any warning at every size', rich, async () => {
   for (const size of EVERY_SIZE) {
     const { h } = await readinessScreen(consent(), size);
     h.assertContains('0 of 3 checks');
@@ -286,8 +288,7 @@ test('the consent screen spells out every check, where it goes, and what still n
     for (const { summary, target } of [DOWNLOAD, CLI, MCP]) {
       for (const word of `${summary} ${target}`.split(' ')) assert.ok(seen.includes(word), `${size.columns}×${size.rows} should show ${word}`);
     }
-    assert.match(seen, /Cancel sends zero/);
-    assert.match(seen, /writing to Sandbox\./);
+    for (const word of UNCONFIRMED.split(' ')) assert.ok(seen.includes(word), `${size.columns}×${size.rows} should show ${word}`);
   }
 });
 
@@ -350,16 +351,28 @@ async function launchScreen(size?: ViewportSize, mono = false, model = launch())
 }
 
 test('live status keeps the current step, meter, Start and Stop on screen at every size', rich, async () => {
-  const { h } = await launchScreen();
+  const reported = { skill: 'straddle-setup', kind: 'handoff', status: 'complete' } as unknown as StepProgress['reported'];
+  const { h } = await launchScreen(undefined, false, launch(steps(1, { 'straddle-setup': { reported }, 'straddle-plan': { entered: 2 } })));
   h.resizeSweep(EVERY_SIZE, ({ columns, rows }) => {
     assert.match(h.text(), /█+.*1 of 5 steps/);
-    assert.match(prose(h), /NOW Ready to start Plan in Claude Code WAITING ON YOU Yes: choose Start to hand over the terminal/);
+    assert.match(prose(h), /NOW Ready to start Plan in Claude Code WAITING ON YOU choose Start to hand over the terminal/);
     assert.match(h.text(), /▶ Plan/);
     assert.match(h.text(), /▎ Start\b/);
     assert.match(h.line(rows - 1), /Enter Select.*Esc Stop$/);
-    assert.equal(h.contains('2 of 6 step files opened'), columns >= 60);
+    assert.equal(prose(h).includes('2 of 6 step files opened'), columns >= 60);
     assert.equal(/Step +Handoff/.test(h.text()), columns >= 95);
   });
+});
+
+test('live status leaves out a column that has nothing to say, and Stop leaves the resume command to plain output', rich, async () => {
+  const model = buildLiveStatusViewModel({
+    title: 'Start Plan', environment: 'sandbox', observed: false, items: steps(1), currentAction: 'Ready', waitingForUser: false, waitingDetail: 'none',
+    actions: [{ value: 'start', label: 'Start' }, { value: 'stop', label: 'Stop here (resume later with `straddle wizard resume`)' }],
+  });
+  const { h } = await launchScreen(VIEWPORTS.wide, false, model);
+  assert.match(h.text(), /Step +File/);
+  assert.match(h.text(), / Stop here$/m);
+  for (const text of ['Handoff', 'Progress', 'not observable', 'WAITING ON YOU']) h.assertAbsent(text);
 });
 
 for (const [keys, outcome] of [
@@ -411,57 +424,63 @@ async function stopScreen(model: StopRecoveryViewModel, size?: ViewportSize, mon
 const planChanged = steps(1, { 'straddle-plan': { record: { done: false, detail: 'the plan changed after you approved it' } } });
 const accountMismatch = { kind: 'account-conflict', detail: 'Verified account access (Embed) differs from Direct.', retryable: true } as const;
 const liveKey = straddleConfiguration({ STRADDLE_API_KEY: 'sk_live_fixture_key', STRADDLE_ENVIRONMENT: 'sandbox' });
-const STOPS: Record<string, { readonly view: () => StopRecoveryViewModel; readonly headline: RegExp; readonly action: RegExp; readonly first: string }> = {
+const STOPS: Record<string, { readonly view: () => StopRecoveryViewModel; readonly headline: RegExp; readonly fix?: RegExp; readonly first: string }> = {
   'expired auth (401)': {
-    view: expiredAuth, headline: /connection expired or unauthorized/, action: /Sign in to Straddle Sandbox again/, first: 'Reconnect Sandbox and retry Setup',
+    view: expiredAuth, headline: /connection expired or unauthorized/, fix: /Sign in to Straddle Sandbox again/, first: 'Reconnect Sandbox and retry Setup',
   },
   'denied access (403)': {
     view: () => stopView({ setupReportText: setupReport('failed (403 forbidden)') }),
-    headline: /rejected \(HTTP 403\)/, action: /Check Sandbox account permissions/, first: 'Reconnect Sandbox and retry Setup',
+    headline: /rejected \(HTTP 403\)/, fix: /Check Sandbox account permissions/, first: 'Reconnect Sandbox and retry Setup',
   },
   'missing capability': {
     view: () => stopView({ setupReportText: 'Status: blocked (no permitted route (Straddle CLI))\nSetup result: blocked' }),
-    headline: /No permitted route for Setup/, action: /install the Straddle CLI/, first: 'Retry Setup',
+    headline: /No permitted route for Setup/, fix: /install the Straddle CLI/, first: 'Retry Setup',
   },
   'mismatched account': {
-    view: () => stopView({ conflict: accountMismatch }), headline: /account conflict/i, action: /straddle auth login/, first: 'Reconnect Sandbox and retry Setup',
+    view: () => stopView({ conflict: accountMismatch }), headline: /account conflict/i, fix: /straddle auth login/, first: 'Reconnect Sandbox and retry Setup',
   },
   'unsafe environment': {
-    view: () => stopView({ items: steps(2), config: liveKey }), headline: /Live API key/i, action: /Unset/, first: 'View full report',
+    view: () => stopView({ items: steps(2), config: liveKey }), headline: /Live API key/i, fix: /Unset/, first: 'View full report',
   },
   'plan approval': {
     view: () => stopView({ receipt: receipt({ stateReason: 'plan modified' }), items: planChanged }),
-    headline: /changed after approval/i, action: /plan/i, first: 'Retry Plan',
+    headline: /changed after approval/i, fix: /Review the plan/, first: 'Retry Plan',
   },
   complete: {
     view: () => stopView({ receipt: receipt({ state: 'completed', stateReason: 'done' }), items: steps(5) }),
-    headline: /All steps complete/, action: /Review the changed files/, first: 'View full report',
+    headline: /All steps complete/, first: 'View full report',
   },
 };
 
-for (const [name, { view, headline, action, first }] of Object.entries(STOPS)) {
-  test(`${name} leads with what happened and what to do, and keeps the rest in reach`, rich, async () => {
-    const model = view();
-    for (const size of [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium]) {
-      const { h, picked } = await stopScreen(model, size);
-      const opening = prose(h);
-      assert.match(opening, headline);
-      assert.match(opening, action);
-      assert.ok(opening.search(headline) < opening.indexOf('ACTION'), h.text());
+for (const [name, { view, headline, fix, first }] of Object.entries(STOPS)) {
+  for (const size of [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium]) {
+    test(`${name} at ${size.columns}×${size.rows} shows what happened and what to press, and the report leads with the fix`, rich, async () => {
+      const model = view();
+      const { h, picked } = await stopScreen(model, size, false, ['Report line']);
+      const shows = (seen: string, text: string) => {
+        for (const word of text.split(' ')) assert.ok(seen.includes(word), `${size.columns}×${size.rows} should show ${word} of ${text}`);
+      };
+      assert.match(prose(h), headline);
       assert.ok(h.contains(`▎ ${first.slice(0, 24)}`), h.text());
-      assert.match(h.line(size.rows - 1), model.kind === 'complete' ? /Esc Exit$/ : /Esc Stop$/);
+      assert.match(h.line(size.rows - 1), fix ? /Esc Stop$/ : /Esc Exit$/);
+      if (size.rows >= 24) assert.match(h.text(), fix ? /Stop here +Esc$/m : /Exit +Esc$/m);
 
       const seen = readAll(h);
-      for (const text of [
-        model.permissionNote, model.plainContinueHint, ...model.recheckItems, ...model.keptAnswers,
-        ...[model.signInTarget, model.signInReason].filter(value => value !== undefined),
-      ]) {
-        for (const word of text.split(' ')) assert.ok(seen.includes(word), `${size.columns}×${size.rows} should show ${word} of ${text}`);
-      }
+      if (fix) shows(seen, model.summary);
+      if (model.signInTarget) shows(seen, model.signInTarget);
       assert.equal(/SIGN IN/.test(seen), model.signInTarget !== undefined);
+      assert.doesNotMatch(seen, /ACTION|RESULT|KEPT|APPROVALS|STEPS|TERMINAL|RECHECK/);
+
+      h.press('v');
+      const report = readAll(h);
+      assert.match(report, /Report line/);
+      if (fix) {
+        assert.match(report.slice(0, report.indexOf('Report line')), fix);
+        for (const item of model.recheckItems) shows(report, item);
+      } else assert.doesNotMatch(report, /FIX/);
       assert.deepEqual(picked, []);
-    }
-  });
+    });
+  }
 }
 
 test('a stop offers Reconnect and Retry only when they can work', rich, async () => {
@@ -569,7 +588,7 @@ function draft() {
   const calls: string[] = [];
   const field = (key: Exclude<RevisionFieldKey, 'context'>, index: number, label: string, values?: readonly string[]) => ({
     key, index, label, valueLabel: String(current.answers[key]), currentValue: current.answers[key], changed: current.answers[key] !== START.answers[key],
-    ...(values ? { options: values.map(value => ({ value, label: `Use ${value}`, hint: `Hint for ${value}` })) } : {}),
+    ...(values ? { options: values.map(value => ({ value, label: `Use ${value}` })) } : {}),
   });
   const getModel = (): RevisionViewModel => ({
     title: 'Change answers', environment: 'sandbox', dirty: current !== START, privacyLines: ['Nothing leaves this machine.'],
@@ -619,9 +638,7 @@ test('choosing an answer updates the table and the inspector beside it', rich, a
   h.assertContains('Esc Done');
   h.press('enter');
   h.assertContains('Use charges and payouts');
-  h.assertContains('Hint for charges');
   h.press('down');
-  h.assertContains('Hint for payouts');
   h.press('down');
   h.press('enter');
   assert.deepEqual(calls, ['products=charges and payouts']);
@@ -781,8 +798,8 @@ type HandoffMode = 'auto' | 'manual';
 const modes: JourneyPickerViewModel<HandoffMode | null> = {
   title: 'How do you want to run the setup?', environment: 'sandbox', nestedAgent: 'claude', defaultIndex: 1,
   options: [
-    { value: 'auto', label: 'Launch agent', hint: 'Start Claude Code in this terminal' },
-    { value: 'manual', label: 'Use existing session', hint: 'Copy the handoff into your own conversation' },
+    { value: 'auto', label: 'Launch agent' },
+    { value: 'manual', label: 'Use existing session' },
     { value: null, label: 'Cancel' },
   ],
   shortcuts: [{ key: 'b', label: 'Back to draft' }], privacyLines: ['Nothing leaves this machine.'],
@@ -804,7 +821,6 @@ test('a nested run explains itself and starts on handing off to the current sess
     const { h, outcomes } = await picker(modes, size);
     assert.match(prose(h), /How do you want to run the setup\?/);
     assert.match(prose(h), /Wizard is running inside Claude Code\./);
-    assert.match(prose(h), /Copy the handoff into your own conversation/);
     assert.match(h.text(), /▎ Use existing session/);
     h.press('enter');
     assert.deepEqual(outcomes, ['manual']);

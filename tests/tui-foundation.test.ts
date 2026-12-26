@@ -200,7 +200,6 @@ test('buildChain accepts Choices integration types including SaaS and avoids ove
   const undecided = buildChain('not decided', 'not decided', null);
   assert.equal(undecided.find(n => n.id === 'account'), undefined);
   assert.equal(undecided.find(n => n.id === 'charge')?.sub, 'ACH (TBD)');
-  assert.match(saasNodes.find(n => n.id === 'paykey')?.keyRule ?? '', /R29 blocks the paykey/);
 });
 
 test('tokenizeCode handles all 7 syntaxes with language-scoped rules and strips terminal escapes', () => {

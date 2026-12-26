@@ -1,5 +1,5 @@
 import { text, truncate, type Frame, type Rect } from 'tui';
-import { DASHBOARD_API_KEYS_URL, dashboardSelectionNote, openDashboardUrl } from '../dashboard.ts';
+import { DASHBOARD_API_KEYS_URL, openDashboardUrl } from '../dashboard.ts';
 import { dialogWidth, drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
 import type { DialogSpec } from '../journey-tui.ts';
 import { SECRET_MASK } from '../tui-shell.ts';
@@ -54,20 +54,20 @@ function save(frame: Frame, state: SandboxKeyModalState, { opts, onKeySaved }: S
   settle(frame, state, opts.saveSandboxKey(state.keyValue), result => {
     if (!result.ok) return finish(state, result.reason);
     onKeySaved();
-    finish(state, 'Saved for the Straddle CLI.', true);
+    finish(state, 'Saved', true);
   });
 }
 
 function keyField(frame: Frame, state: SandboxKeyModalState, { mono, opts, onToast }: SandboxKeyModalRuntime): DialogSpec {
   return fieldDialog(frame, createStraddleStyles(mono), {
-    id: ID, title: TITLE, lead: dashboardSelectionNote('sandbox'), problem: state.error, keys: 'Enter Review   Ctrl+U Clear   Esc Close',
+    id: ID, title: TITLE, problem: state.error, keys: 'Enter Continue   Ctrl+U Clear   Esc Close',
     field: {
       label: TITLE, secret: true, value: state.keyValue, placeholder: 'Paste or type a Sandbox key',
       onValueChange: value => { state.keyValue = value; state.error = undefined; },
       onSubmit: value => {
         const cleaned = value.trim();
         if (cleaned) Object.assign(state, { keyValue: cleaned, error: undefined, phase: 'confirm-verify', selectedIndex: 0 });
-        else state.error = 'Enter a Sandbox API key before continuing.';
+        else state.error = 'Enter a Sandbox key';
       },
       onKey: key => {
         if (!key.ctrl || key.base !== 'u') return false;
@@ -89,7 +89,7 @@ function verifyingDialog(frame: Frame, mono: boolean): DialogSpec {
   return {
     id: ID, title: TITLE, width: dialogWidth(frame), height: 5, keys: () => false,
     render: inner => {
-      text(frame, inner.x, inner.y, truncate('Checking access at sandbox.straddle.com…', inner.columns), createStraddleStyles(mono).badge('wizard', PALETTE.card), inner);
+      text(frame, inner.x, inner.y, truncate('Verifying…', inner.columns), createStraddleStyles(mono).badge('wizard', PALETTE.card), inner);
     },
   };
 }
@@ -100,17 +100,14 @@ export function renderSandboxKeyModal(frame: Frame, bounds: Rect, state: Sandbox
     case 'verifying': return drawModal(frame, bounds, verifyingDialog(frame, rt.mono), rt);
     case 'confirm-verify': return drawChoiceModal(frame, bounds, rt, state, {
       id: ID, title: TITLE,
-      body: [{ text: `${SECRET_MASK}  Sandbox key`, tone: 'paper' }, { text: 'Read-only check against sandbox.straddle.com. Not saved yet.', tone: 'muted' }],
-      options: [{ label: 'Cancel' }, { label: 'Verify Sandbox access' }],
+      body: [{ text: `${SECRET_MASK}  Sandbox key`, tone: 'paper' }],
+      options: [{ label: 'Cancel' }, { label: 'Verify' }],
       pick: index => index === 1 ? verify(frame, state, rt) : rt.onClose(),
     });
     case 'confirm-save': return drawChoiceModal(frame, bounds, rt, state, {
       id: ID, title: TITLE,
-      body: [
-        { text: `✓ Sandbox verified · ${state.access ?? 'Sandbox'}`, tone: 'success' },
-        { text: 'Save this Sandbox key for the Straddle CLI? Production stays untouched.', tone: 'muted' },
-      ],
-      options: [{ label: 'Cancel (do not save)' }, { label: 'Save for Straddle CLI' }],
+      body: [{ text: `✓ Verified · ${state.access ?? 'Sandbox'}`, tone: 'success' }],
+      options: [{ label: 'Cancel' }, { label: 'Save for Straddle CLI' }],
       pick: index => index === 1 ? save(frame, state, rt) : rt.onClose(),
     });
     case 'result': return drawChoiceModal(frame, bounds, rt, state, {

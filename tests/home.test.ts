@@ -159,21 +159,21 @@ test('opening Home allows only neutral version and sign-in probes and never read
   for (const args of [[], ['--plain'], ['--preview']]) {
     const workbench = richHome && !args.includes('--plain');
     const steps: [RegExp, string][] = workbench
-      ? [[/Agent: Claude Code/, '\x1b']]
+      ? [[/Claude Code/, '\x1b']]
       : [
         [/SANDBOX[\s\S]*(?:Ctrl\+K|0 Exit:)/, 'webhook'],
         [/webhook/i, '\x1b'],
         [/(?:Try "How|0 Exit:)/, '\x1b'],
       ];
     const text = await interactive(cwd, args, steps, { isolated: bin, env: { PATH: bin, TMPDIR: cwd, STRADDLE_API_KEY: 'sk_test_secret_12345' } });
-    assert.match(text, /No\s*project\s*selected/);
     if (workbench) {
-      assert.match(text, /1 BUILD INTEGRATION[\s\S]*2 QUICKSTART/);
+      assert.match(text, /F2\s*Project[\s\S]*1\s*Build[\s\S]*2\s*Quickstart/);
       assert.match(text, /HOME_PROBE:claude:--version/);
       assert.match(text, /HOME_PROBE:claude:auth status --json/);
       assert.match(text, /HOME_PROBE:codex:--version/);
       assert.match(text, /HOME_PROBE:codex:login status/);
     } else {
+      assert.match(text, /No\s*project\s*selected/);
       assert.match(text, /Build an integration[\s\S]*Manage an integration[\s\S]*Investigate payments[\s\S]*Developer tools/);
     }
     assert.doesNotMatch(text, /sk_test_|broken|poisoned|Review your project|connected/i);
@@ -216,10 +216,10 @@ else { ${ASK_STREAM} guideAnswer('Partial answer from Docs.'); setTimeout(() => 
     const tui = rich && !args.length;
     const steps: [RegExp, string][] = tui
       ? [
-        [/Agent: Claude Code/, '\x1bOS'],
+        [/Claude Code/, '\x1bOS'],
         [/Ask Public Docs/, 'What is FIFO?\r'],
         [/Checking sources/, key],
-        [/1 BUILD INTEGRATION/, '\x1b'],
+        [/Esc Exit/, '\x1b'],
       ]
       : [
         [/0 Exit:/, 'What is FIFO?'], [/FIFO\?/, '\r'],
@@ -751,17 +751,17 @@ test('Home shows one-time picker when both Codex and Claude Code are ready, save
   writeFakeAgent(bin, 'codex', { loggedIn: true });
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const first = await interactive(cwd, [], [
-    [/Choose your coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b[B\r'],
-    [/Agent: Codex/, '\x1b'],
+    [/Coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b[B\r'],
+    [/Using Codex/, '\x1b'],
   ], { homeDir, env });
-  assert.match(first, /Choose your coding agent/);
+  assert.match(first, /Coding agent/);
   assert.equal(loadAgentPreference(env), 'codex');
 
   const second = await interactive(cwd, [], [
-    [/Agent: Codex/, '\x1b'],
+    [/Codex/, '\x1b'],
   ], { homeDir, env });
-  assert.doesNotMatch(second, /Choose your coding agent/);
-  assert.match(second, /Agent: Codex/);
+  assert.doesNotMatch(second, /Coding agent/);
+  assert.match(second, /Codex/);
 });
 
 test('Esc during the one-time Home picker saves nothing and does not reopen the picker', { skip: !richHome }, async t => {
@@ -772,8 +772,8 @@ test('Esc during the one-time Home picker saves nothing and does not reopen the 
   writeFakeAgent(bin, 'codex', { loggedIn: true });
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
-    [/Choose your coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b'],
-    [/1 BUILD INTEGRATION/, '\x1b'],
+    [/Coding agent[\s\S]*Claude Code[\s\S]*Codex/, '\x1b'],
+    [/Esc Exit/, '\x1b'],
   ], { homeDir, env });
   assert.equal(loadAgentPreference(env), null);
   assert.match(output, /Choose an agent/);
@@ -789,15 +789,15 @@ test('Home runs Quickstart with the saved Sandbox login after a Production switc
     env: { HOME: homeDir }, input: 'sk_test_saved_env_fixture',
   }).status, 0);
   const text = await interactive(cwd, [], [
-    [/2 QUICKSTART/, '2'],
+    [/2\s*Quickstart/, '2'],
     [/Quickstart requires Sandbox/, '\x1b[B\r'],
-    [/isolated Quickstart example/, 'a bakery\r'],
+    [/Idea[\s\S]*L Start/, 'a bakery\r'],
     [/L Start.*W Recipient/, 'l'],
     [/Use an existing agent/, '\r'],
     [/When your agent finishes/, '\x1b[B\r'],
     [/Press Enter to return to Home/, '\r'],
-    [/isolated Quickstart example/, '\x1b'],
-    [/2 QUICKSTART/, '\x1b'],
+    [/Idea[\s\S]*L Start/, '\x1b'],
+    [/2\s*Quickstart/, '\x1b'],
   ], {
     columns: 120, homeDir,
     env: { STRADDLE_WIZARD_BUNDLE: SKILLS_SOURCE, STRADDLE_ENVIRONMENT: 'production', STRADDLE_API_KEY: 'sk_live_home_fixture' },
@@ -815,9 +815,9 @@ test('one ready agent selects automatically on Home without a picker and without
   writeFakeAgent(bin, 'codex', { loggedIn: true });
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
-    [/Agent: Codex/, '\x1b'],
+    [/Codex/, '\x1b'],
   ], { homeDir, env });
-  assert.doesNotMatch(output, /Choose your coding agent/);
+  assert.doesNotMatch(output, /Coding agent/);
   assert.equal(loadAgentPreference(env), null);
 });
 
@@ -829,12 +829,12 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   writeFakeAgent(bin, 'codex', { loggedIn: true, delayMs: 10_000, pidFile });
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
-    [/Checking agents…[\s\S]*1 BUILD INTEGRATION/, 'i'],
+    [/Checking agents…[\s\S]*1\s*Build/, 'i'],
     [/Playbooks \(7\)/, async () => {
       while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
       return '\x1b';
     }],
-    [/1 BUILD INTEGRATION/, '\x1b'],
+    [/2\s*Quickstart/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
   assert.match(output, /Playbooks \(7\)/);
@@ -853,16 +853,16 @@ test('Change agent on Home keeps an existing draft and updates the saved prefere
 
   if (richHome) {
     const tuiOut = await interactive(cwd, [], [
-      [/Agent: Codex/, '\x1bOS'],
+      [/Codex/, '\x1bOS'],
       [/Ask Public Docs/, 'How do payment holds work?'],
       [/How do payment holds work\?/, '\x1b'],
-      [/1 BUILD INTEGRATION/, '\x1b[15~'],
-      [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
-      [/Agent: Claude Code/, '\x1bOS'],
+      [/Esc Exit/, '\x1b[15~'],
+      [/Coding agent[\s\S]*Claude Code/, '\r'],
+      [/Using Claude Code/, '\x1bOS'],
       [/How do payment holds work\?/, '\x1b'],
-      [/1 BUILD INTEGRATION/, '\x1b'],
+      [/Esc Exit/, '\x1b'],
     ], { homeDir, env });
-    assert.match(tuiOut, /Agent: Claude Code/);
+    assert.match(tuiOut, /Using Claude Code/);
     assert.equal(loadAgentPreference(env), 'claude');
   }
 
@@ -914,15 +914,15 @@ test('Home sends questions straight to the saved Codex agent with Codex permissi
   saveAgentPreference(env, 'codex');
 
   const output = await interactive(cwd, [], [
-    [/Agent: Codex/, '\x1bOS'],
+    [/Codex/, '\x1bOS'],
     [/Ask Public Docs/, 'How do payment holds work?\r'],
     [/Codex answered payment holds\./, '\x1b'],
-    [/1 BUILD INTEGRATION/, '\x1b[15~'],
-    [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
-    [/Agent: Claude Code/, '\x1bOS'],
+    [/Esc Exit/, '\x1b[15~'],
+    [/Coding agent[\s\S]*Claude Code/, '\r'],
+    [/Using Claude Code/, '\x1bOS'],
     [/Ask Public Docs/, 'How do payment holds work?\r'],
     [/Claude answered payment holds\./, '\x1b'],
-    [/1 BUILD INTEGRATION/, '\x1b'],
+    [/Esc Exit/, '\x1b'],
   ], { homeDir, env });
   const matchesWrapped = (text: string, phrase: string) =>
     new RegExp(phrase.split(' ').map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*')).test(text);
@@ -1048,15 +1048,15 @@ test('cancelling a streaming answer and changing the agent on Home keeps the dra
   saveAgentPreference(env, 'codex');
 
   const output = await interactive(cwd, [], [
-    [/Agent: Codex/, '\x1bOS'],
+    [/Codex/, '\x1bOS'],
     [/Ask Public Docs/, 'How do holds work?\r'],
     [/Checking sources/, '\x1b'],
-    [/1 BUILD INTEGRATION/, '\x1b[15~'],
-    [/Choose your coding agent[\s\S]*Claude Code/, '\r'],
-    [/Agent: Claude Code/, '\x1bOS'],
+    [/Esc Exit/, '\x1b[15~'],
+    [/Coding agent[\s\S]*Claude Code/, '\r'],
+    [/Using Claude Code/, '\x1bOS'],
     [/How do holds work\?/, '\r'],
     [/Fresh Claude answer\./, '\x1b'],
-    [/1 BUILD INTEGRATION/, '\x1b'],
+    [/Esc Exit/, '\x1b'],
   ], { homeDir, env });
   assert.doesNotMatch(output, /Partial Codex answer/);
   assert.match(output, /Fresh Claude answer\./);

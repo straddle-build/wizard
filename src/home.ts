@@ -24,12 +24,11 @@ import { looksPrivate } from './log.ts';
 import { readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
 import { formatPlaybook, PLAYBOOKS } from './playbooks.ts';
 import {
-  ASK_SKILL, PRODUCTION_WARNING_COPY, REVIEW_SKILL, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId,
+  ASK_SKILL, PRODUCTION_WARNING_COPY, isProductionAllowedProgram, isProductionAllowedSkill, isSkillId,
   programSkills, type WizardEnvironment,
 } from './programs.ts';
 import { nextStep, progress } from './progress.ts';
 import { WIZARD_DIR, loadReceipt, type Receipt } from './receipt.ts';
-import { REVIEW_REPORT } from './review.ts';
 import type { Option } from './ui.ts';
 import { findActions, isWhichQuery } from './which.ts';
 import type { ClientMcpMethod } from './workbench/types.ts';
@@ -97,26 +96,17 @@ export function mcpMethodForClient(id: McpClientName): ClientMcpMethod {
   return id === 'cursor' ? 'manual' : 'none';
 }
 
-export interface HomeFlowItem {
-  readonly id: string;
-  readonly label: string;
-  readonly hint: string;
-  readonly skillName?: string;
-  readonly reportFile?: string;
-  readonly productionAllowed: boolean;
-}
+export const MIGRATE_FLOWS = [
+  { id: 'migrate', label: 'Migrate from another provider' },
+  { id: 'adopt', label: 'Adopt an existing Straddle integration' },
+] as const;
 
-export const MIGRATE_FLOWS: readonly HomeFlowItem[] = [
-  { id: 'migrate', label: 'Migrate from another provider', hint: 'Add Straddle alongside your current payment provider without removing it first', skillName: 'straddle-migrate', productionAllowed: false },
-  { id: 'adopt', label: 'Adopt an existing Straddle integration', hint: 'Document existing Straddle code into a reviewable baseline plan', skillName: 'straddle-plan', productionAllowed: false },
-];
-
-export const AUDIT_FLOWS: readonly HomeFlowItem[] = [
-  { id: 'audit', label: 'Audit an integration', hint: 'Review existing Straddle integration code and report findings with file:line', skillName: 'straddle-audit', productionAllowed: true },
-  { id: 'review', label: 'Review payment changes', hint: `Run ${REVIEW_SKILL} against a Git base ref and write ${REVIEW_REPORT}`, skillName: REVIEW_SKILL, reportFile: REVIEW_REPORT, productionAllowed: true },
-  { id: 'upgrade', label: 'Upgrade the Straddle SDK', hint: 'Check SDK and changelog gaps, then choose whether to upgrade or add a capability', skillName: 'straddle-upgrade', productionAllowed: true },
-  { id: 'go-live', label: 'Check production readiness', hint: 'Review Go Live evidence before production launch', skillName: 'straddle-go-live', productionAllowed: true },
-];
+export const AUDIT_FLOWS = [
+  { id: 'audit', label: 'Audit an integration' },
+  { id: 'review', label: 'Review payment changes' },
+  { id: 'upgrade', label: 'Upgrade the Straddle SDK' },
+  { id: 'go-live', label: 'Check production readiness' },
+] as const;
 
 function environmentItem(environment: WizardEnvironment) {
   return {
@@ -310,13 +300,12 @@ function savedWork(project: string, prefix: string, env: NodeJS.ProcessEnv) {
   return [{ value: 'resume', label: summary.label, hint: `Check current files with ${prefix} resume` }];
 }
 
-export function agentCapabilitiesHint(name: ClientName, ready = true, reason?: string | null): string {
+function agentCapabilitiesHint(name: ClientName): string {
   const tasks: string[] = [];
   if (supportsTask(name, 'ask')) tasks.push('Ask');
   tasks.push('Plan', 'Integrate', 'Test');
   if (supportsTask(name, 'review')) tasks.push('Review');
   const summary = tasks.join(', ');
-  if (!ready) return reason ? `${summary} · ${reason}` : `${summary} · Not ready`;
   return supportsTask(name, 'ask')
     ? `${summary} · Signed in`
     : `${summary} · Signed in (Ask uses a handoff message)`;

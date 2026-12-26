@@ -1,6 +1,6 @@
-import { inset, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
+import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
-import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
+import { drawInspectorFacts, drawViewDialog, pressViewKey, type Fact } from '../interactive-host.ts';
 import {
   playbookMarkdown,
   type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload, type OutcomeSubmitPayload,
@@ -10,7 +10,7 @@ import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts
 import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
-import { hint, StraddleMarkdown, StraddleTable, StraddleTabs, type ShellToast } from '../tui-shell.ts';
+import { hint, StraddleListbox, StraddleMarkdown, StraddleTabs, type ShellToast } from '../tui-shell.ts';
 import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
 
 export interface InvestigateViewContext {
@@ -64,9 +64,11 @@ const FOOTERS = {
   outcomes: [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')],
 };
 
-// The guide below the table leads with the question, so the table asks it only where the words have room.
-const TITLE_COLUMNS = 41;
-const QUESTION_MIN_COLUMNS = 60;
+const LIVE_FACTS: readonly Fact[] = [
+  { label: 'Mode', text: 'Read-only, masked' },
+  { label: 'Confirm', text: 'Preview before read' },
+  { label: 'Scope', text: 'straddle setup' },
+];
 
 export function createInvestigateViewController(): InvestigateViewController {
   let sub: InvestigateSubTab = 'playbooks';
@@ -106,7 +108,7 @@ export function createInvestigateViewController(): InvestigateViewController {
         sub = 'playbooks';
       }
     },
-    focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks-table' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
+    focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
     footerEntries: () => sub !== 'live' ? FOOTERS[sub] : live.typing() ? FOOTERS.liveTyping
       : live.focusTarget() === 'lookup-result' ? FOOTERS.liveResult : FOOTERS.live,
     inspectorTitle: () => `Inspector · ${sub === 'playbooks' ? currentGuide().title : sub === 'live' ? 'Live Lookup' : 'Outcomes'}`,
@@ -129,23 +131,16 @@ export function createInvestigateViewController(): InvestigateViewController {
       if (sub === 'outcomes') { outcomes.render(frame, bodyRect, outcomesContext(ctx)); return; }
 
       const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
-      const tableRows = showInlineGuide ? Math.min(PLAYBOOKS.length + 1, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-      const wide = bodyRect.columns >= TITLE_COLUMNS + QUESTION_MIN_COLUMNS;
-      const columns: TableColumn[] = wide ? [{ label: 'Playbook', width: TITLE_COLUMNS }, { label: 'Question answered' }] : [{ label: 'Playbook' }];
-      StraddleTable(frame, { ...bodyRect, rows: tableRows }, {
-        id: 'investigate-playbooks-table',
-        label: 'Offline payment playbooks',
-        columns,
-        rows: PLAYBOOKS.map(({ id, title, answers }) => ({ value: id, cells: wide ? [title, answers] : [title] })),
-        value: '',
-        highlighted: selectedPlaybookId,
-        autoFocus: true,
+      const listRows = showInlineGuide ? Math.min(PLAYBOOKS.length, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
+      StraddleListbox(frame, { ...bodyRect, rows: listRows }, {
+        id: 'investigate-playbooks', label: 'Playbooks', value: '', highlighted: selectedPlaybookId, autoFocus: true,
+        items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
         onHighlight: value => { selectedPlaybookId = value; },
         onValueChange: value => { selectedPlaybookId = value; },
       });
 
       if (showInlineGuide) {
-        const viewerY = bodyRect.y + tableRows + 1;
+        const viewerY = bodyRect.y + listRows + 1;
         StraddleMarkdown(frame, { ...bodyRect, y: viewerY, rows: Math.max(1, bodyRect.y + bodyRect.rows - viewerY) }, {
           id: 'investigate-playbook-viewer', label: currentGuide().title, source: playbookMarkdown(currentGuide()), mono: ctx.mono,
         });
@@ -155,15 +150,8 @@ export function createInvestigateViewController(): InvestigateViewController {
     renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
       if (sub === 'outcomes') { outcomes.renderInspector?.(frame, rect, outcomesContext(ctx)); return; }
-      const source = sub === 'playbooks' ? playbookMarkdown(currentGuide()) : [
-        '## One read, once',
-        'Nothing is read until you confirm the exact `straddle` command. Cancel is selected first.',
-        '', '## What you see',
-        'Statuses, amounts and dates. Paykeys stay masked. Nothing goes to an agent or a local sync.',
-        '', '## Scope',
-        'Comes from `straddle setup`. Platform reads name one embedded account.',
-      ].join('\n');
-      StraddleMarkdown(frame, rect, { id: `investigate-inspector-${sub}`, label: 'Inspector', source, surface: 'card', mono: ctx.mono });
+      if (sub === 'live') { drawInspectorFacts(frame, rect, 'live', LIVE_FACTS, ctx.mono); return; }
+      StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(currentGuide()), surface: 'card', mono: ctx.mono });
     },
 
     dialogOpen: () => (sub === 'live' && live.dialogOpen()) || (sub === 'outcomes' && outcomes.dialogOpen()),

@@ -1909,7 +1909,7 @@ if (!args.includes('-p')) console.log('AGENT RUNNING');
     assert.doesNotMatch(body, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
     assert.equal(/\x1b\[[0-9;]*38;5;/.test(body), !('NO_COLOR' in extraEnv));
     const text = stripAnsi(body);
-    assert.match(text, /Findings \(blocking Critical\/High\) +Straddle payment review[^]*Reviewed diff[^]*Result[^]*Findings +Critical 1[^]*CRITICAL +src\/app\.ts:1/);
+    assert.match(text, /Findings \(blocking Critical\/High\) +Straddle payment review[^]*Reviewed diff[^]*Result[^]*Findings\s+× CRITICAL +src\/app\.ts:1/);
     assert.doesNotMatch(text, /^ +Status +findings/m);
     assert.match(text, /Fix +Send a stable Idempotency-Key/);
     assert.match(text, /\[redacted\]/);

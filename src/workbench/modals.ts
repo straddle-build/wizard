@@ -3,11 +3,10 @@ import type { Frame, Rect } from 'tui';
 import type { AgentReadiness } from '../agent-choice.ts';
 import { CLIENT_LABEL, CLIENT_NAMES, MCP_CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
 import { wizardCommandPrefix } from '../command.ts';
-import { agentCapabilitiesHint, resolveDirectoryPath } from '../home.ts';
+import { resolveDirectoryPath } from '../home.ts';
 import { drawChoiceModal, drawModal, fieldDialog } from '../interactive-host.ts';
 import { letter, notesDialog, type Note } from '../journey-tui.ts';
-import { PRODUCTION_WARNING_COPY, REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
-import { REVIEW_REPORT } from '../review.ts';
+import type { WizardEnvironment } from '../programs.ts';
 import { privacyLines } from '../revision.ts';
 import { createStraddleStyles } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
@@ -19,7 +18,6 @@ import type { WorkbenchLaunchRequest, WorkbenchRepoSnapshot, WorkspaceSubTab } f
 export interface PickerItem {
   readonly id: string;
   readonly label: string;
-  readonly hint?: string;
 }
 
 export type ModalState =
@@ -67,22 +65,20 @@ export interface ModalRenderRuntime extends AskModalRuntime, SandboxKeyModalRunt
 }
 
 const KEY_HELP: readonly Note[] = [
-  { text: 'MOVE', tone: 'paper' },
-  { label: '[ or ]', text: 'Switch tabs' },
-  { label: 'S', text: 'Switch views inside Workspace or Investigate' },
-  { label: 'Tab, ↑↓', text: 'Move between controls, and through lists' },
-  { label: 'Esc', text: 'Close a dialog, revert Draft edits, or return Home' },
+  { label: '[ ]', text: 'Tab' },
+  { label: 'S', text: 'Sub-tab' },
+  { label: 'Tab ↑↓', text: 'Move' },
+  { label: 'Esc', text: 'Back' },
   { text: '' },
-  { text: 'ANYWHERE', tone: 'paper' },
-  { label: 'Ctrl+P', text: 'Command palette, also Ctrl+K' },
-  { label: 'F1 or ?', text: 'Keyboard shortcuts' },
-  { label: 'F2', text: 'Choose and inspect a project' },
-  { label: 'F4', text: 'Ask public docs' },
-  { label: 'F5', text: 'Change coding agent' },
+  { label: 'Ctrl+P', text: 'Commands' },
+  { label: 'F1 ?', text: 'Keys' },
+  { label: 'F2', text: 'Project' },
+  { label: 'F4', text: 'Ask' },
+  { label: 'F5', text: 'Agent' },
   { label: 'F7', text: 'Inspector' },
-  { label: 'F10', text: 'Switch between Sandbox and Production' },
-  { label: 'P', text: 'Privacy and data' },
-  { label: 'Ctrl+C', text: 'Exit Wizard' },
+  { label: 'F10', text: 'Environment' },
+  { label: 'P', text: 'Privacy' },
+  { label: 'Ctrl+C', text: 'Exit' },
 ];
 
 function drawNotesModal(frame: Frame, bounds: Rect, rt: ModalRenderRuntime, id: string, title: string, notes: readonly Note[], toggle: readonly string[] = []) {
@@ -104,7 +100,7 @@ const notDirectory = (path: string) => `Not an accessible directory: ${sanitizeO
 
 function renderDirectoryModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'>, rt: ModalRenderRuntime) {
   drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
-    id: 'modal-inspect', title: 'Choose project directory', lead: `Current: ${rt.cwd}`, problem: state.error, keys: 'Enter Continue   Esc Close',
+    id: 'modal-inspect', title: 'Project directory', problem: state.error, keys: 'Enter Continue   Esc Close',
     field: {
       label: 'Project directory', value: state.pathInput, placeholder: 'Path to a project directory',
       onValueChange: value => { state.pathInput = value; state.error = undefined; },
@@ -131,18 +127,14 @@ function renderInspectModal(frame: Frame, bounds: Rect, state: ModalOf<'inspect'
   };
   const change = () => Object.assign(state, { editingPath: true, pathInput: state.path, error: undefined });
   const options = [
-    { label: 'Inspect this directory', run: inspect },
-    { label: 'Choose another directory…', run: change },
-    ...(rt.snapshot ? [{ label: 'Clear selected project', run: rt.onClearProject }] : []),
+    { label: 'Read local manifests and source', run: inspect },
+    { label: 'Choose directory…', run: change },
+    ...(rt.snapshot ? [{ label: 'Clear project', run: rt.onClearProject }] : []),
     { label: 'Cancel', run: rt.onClose },
   ];
   drawChoiceModal(frame, bounds, rt, state, {
-    id: 'modal-inspect', title: 'Inspect this project?', options, pick: index => options[index]!.run(),
-    body: [
-      { text: state.path, tone: 'paper' },
-      state.error ? { text: `× ${state.error}`, tone: 'danger' }
-        : { text: 'Reads manifests and non-sensitive source files locally. No edits.', tone: 'muted' },
-    ],
+    id: 'modal-inspect', title: 'Inspect project (read-only)', options, pick: index => options[index]!.run(),
+    body: [state.error ? { text: `× ${state.error}`, tone: 'danger' } : { text: state.path, tone: 'paper' }],
   });
 }
 
@@ -162,14 +154,8 @@ function renderAgentModal(frame: Frame, bounds: Rect, state: ModalOf<'agent'>, r
     rt.onClose();
   };
   drawChoiceModal(frame, bounds, { mono: rt.mono, onClose }, state, {
-    id: 'modal-agent', title: 'Choose your coding agent', body: [{ text: 'Wizard remembers your choice.', tone: 'muted' }],
-    options: names.map(name => {
-      const entry = byName.get(name);
-      return {
-        label: `${CLIENT_LABEL[name].padEnd(AGENT_COLUMNS)}${agentStatus(name, entry, rt)}`,
-        hint: agentCapabilitiesHint(name, Boolean(entry?.ready), entry?.reason),
-      };
-    }),
+    id: 'modal-agent', title: 'Coding agent', body: [],
+    options: names.map(name => ({ label: `${CLIENT_LABEL[name].padEnd(AGENT_COLUMNS)}${agentStatus(name, byName.get(name), rt)}` })),
     pick: index => rt.onSelectAgent(names[index]!),
   });
 }
@@ -182,31 +168,29 @@ function renderLaunchModal(frame: Frame, bounds: Rect, state: ModalOf<'launch'>,
       { label: 'COMMAND', text: `${wizardCommandPrefix({ env: rt.opts.env })} ${request.args.join(' ')}`, tone: 'paper' },
       ...(request.dir ? [{ label: 'PROJECT', text: request.dir }] : []),
       ...(request.skillName ? [{ label: 'SKILL', text: request.skillName }] : []),
-      { text: '' }, ...plainNotes(request.gateLines),
+      ...(request.report ? [{ label: 'REPORT', text: request.report }] : []),
+      ...(request.unprompted ? [{ text: request.unprompted, tone: 'warning' as const }] : []),
     ],
     options: [{ label: 'Cancel' }, { label: request.approveLabel ?? 'Launch' }],
     pick: index => index === 1 ? rt.onApproveLaunch(request) : rt.onClose(),
   });
 }
 
-const PRODUCTION_NOTE: readonly Note[] = [{ text: PRODUCTION_WARNING_COPY, tone: 'warning' }];
+// Fits one line at 80 columns.
+const PRODUCTION_NOTE: readonly Note[] = [{ text: 'Production is read-only. Your agent can still run the Straddle CLI.', tone: 'warning' }];
 
 function renderEnvironmentModal(frame: Frame, bounds: Rect, state: ModalOf<'env'>, rt: ModalRenderRuntime) {
-  const active = (environment: WizardEnvironment) => rt.environment === environment ? ' (active)' : '';
+  const production = rt.environment === 'production';
   drawChoiceModal(frame, bounds, rt, state, {
-    id: 'modal-env', title: 'Switch environment (this session only)', body: PRODUCTION_NOTE,
-    options: [
-      { label: `Sandbox${active('sandbox')}`, hint: 'Test data, full build and test flows' },
-      { label: `Production${active('production')}`, hint: 'Live account, read-only' },
-    ],
+    id: 'modal-env', title: 'Environment', body: PRODUCTION_NOTE,
+    options: [{ label: production ? 'Sandbox' : 'Sandbox (active)' }, { label: production ? 'Production (active, read-only)' : 'Production (read-only)' }],
     pick: index => rt.onSelectEnvironment(index === 1 ? 'production' : 'sandbox'),
   });
 }
 
 function renderReviewBaseModal(frame: Frame, bounds: Rect, state: ModalOf<'review-base'>, rt: ModalRenderRuntime) {
   drawModal(frame, bounds, fieldDialog(frame, createStraddleStyles(rt.mono), {
-    id: 'modal-review-base', title: 'Review payment changes (--base)', problem: state.error, keys: 'Enter Continue   Esc Close',
-    lead: `Runs ${REVIEW_SKILL} against HEAD and writes ${REVIEW_REPORT}.`,
+    id: 'modal-review-base', title: 'Review base ref', problem: state.error, keys: 'Enter Continue   Esc Close',
     field: {
       label: 'Git base ref', value: state.baseRef, placeholder: 'HEAD^',
       onValueChange: value => { state.baseRef = sanitizeOneLine(value); state.error = undefined; },
@@ -238,7 +222,7 @@ export function renderWorkbenchModal(frame: Frame, bounds: Rect, state: ModalSta
     case 'sandbox-switch':
       drawChoiceModal(frame, bounds, rt, state, {
         id: 'modal-sandbox-switch', title: `${state.taskLabel} requires Sandbox`, body: PRODUCTION_NOTE,
-        options: [{ label: 'Cancel (stay in Production)' }, { label: 'Switch to Sandbox and continue' }],
+        options: [{ label: 'Cancel' }, { label: 'Switch to Sandbox' }],
         pick: index => index === 1 ? state.onConfirm() : rt.onClose(),
       });
       return;

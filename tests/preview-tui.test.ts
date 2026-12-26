@@ -401,6 +401,20 @@ test('renderDraftInspector shows FOLLOW-UP even when changed is empty, distingui
   shortHarness.assertContains('CHANGED');
   shortHarness.assertContains('FOLLOW-UP');
   shortHarness.assertContains('EVENTS');
+  shortHarness.resize(32, 5);
+  shortHarness.assertContains(`CHANGED +${heavyChangeImpact.changed.length - 1} more`);
+  shortHarness.assertContains('Language: Python → TypeScript');
+
+  const both = computeRevisionImpact({
+    initial: snapshot,
+    current: { ...snapshot, answers: { ...snapshot.answers, products: 'charges and payouts', mode: 'manual' } },
+    context: { language: { value: 'TypeScript', source: 'detected' }, straddleSdk: null },
+  });
+  const narrow = await createFrameHarness({
+    columns: 32, rows: 4,
+    view: frame => renderDraftInspector(frame, frame.rect, { ...viewA, products: 'charges and payouts', impact: both, dirty: true }),
+  });
+  assert.match(narrow.text(), /EVENTS charge\.created\.v1.*…/);
 
   const tall = await createTerminalRig(t, {
     kind: 'review', title: 'Review your integration', editable: true,

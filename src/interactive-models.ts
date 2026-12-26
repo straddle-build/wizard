@@ -6,14 +6,14 @@ import {
   type DestinationChoice, type QuickstartBrief, type StartingPoint,
 } from './quickstart.ts';
 import {
-  EXPERIMENTS_FILE, requiredChecks,
+  requiredChecks,
   type ApprovedPlanFile, type ApprovedPlans, type ApprovedPlanScope, type OutcomeCatalog, type OutcomeEntry, type RequiredCheck, type TestChoice,
 } from './test-scenarios.ts';
 
 // Models and checks for the Quickstart, Live Lookup, Outcomes and Playbooks views. Nothing here imports 'tui', so the
 // inline prompts on Node 22 share the same rules.
 
-export const MAX_ONE_LINE = 280;
+const MAX_ONE_LINE = 280;
 
 type OneLineCheck = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string };
 
@@ -80,14 +80,6 @@ export function checkQuickstartFolder(
   if (!typed) return { ok: false, reason: 'Type the path of a new or empty folder outside your project.' };
   const check = checkNewFolder(typed, start, start.dir, home);
   return check.ok ? { ok: true, destination: { mode: 'new-folder', path: check.path } } : { ok: false, reason: PATH_PROBLEM[check.problem] };
-}
-
-export interface QuickstartDiscardModel {
-  readonly workspacePath: string;
-  readonly reportStatus?: string;
-  readonly reportApp?: string;
-  readonly lines: readonly string[];
-  readonly sandboxStays: string;
 }
 
 // ---------- Live Lookup ----------
@@ -199,36 +191,12 @@ export function buildOutcomesModel(input: {
   };
 }
 
-export function outcomeMarkdown(choice: TestChoice): string {
-  const [needs, changes, expect] = choice.kind === 'catalog'
-    ? [choice.entry.needs, choice.entry.changes, choice.entry.expect]
-    : [
-      'Your approved checkout flow and whatever Sandbox setup your agent names before it asks to write.',
-      'Only what your agent previews and you approve.',
-      "Your agent checks which Sandbox controls can produce this outcome. If none can, it says so and stops. It doesn't try a different case instead.",
-    ];
-  return [
-    ...(choice.kind === 'catalog' ? [`**${choice.entry.inYourWords}**, create with ${choice.entry.createWith}`] : []),
-    `**NEEDS** ${needs}`, `**WHAT CHANGES** ${changes}`, `**EXPECT** ${expect}`,
-    `**RESULTS** go to \`${EXPERIMENTS_FILE}\`. An experiment never replaces \`straddle-test-evidence.md\` or your required checks.`,
-  ].join('\n\n');
-}
-
-export function requiredChecksMarkdown(planFile: string, checks: readonly RequiredCheck[]): string {
-  return [
-    ...(checks.length
-      ? checks.map(({ scenario, createWith, mustObserve, proves }) => `- **${scenario}**: create with ${createWith}. Must observe ${mustObserve}. Proves ${proves}.`)
-      : [`\`${planFile}\` has no Verification table to list here. Test still runs every check its Verification section describes.`]),
-    '', 'Test passes only when these pass through your running app.',
-  ].join('\n');
-}
-
 // ---------- Playbooks ----------
 
 export function playbookMarkdown(guide: PlaybookGuide): string {
   const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
   return [
-    `**${guide.answers}**`, guide.executionNote, `**TIME BASIS** ${guide.timeBasis}`,
+    `**${guide.answers}**`, `**TIME BASIS** ${guide.timeBasis}`,
     `**EVIDENCE**\n${list(guide.evidence)}`, `**CAVEATS**\n${list(guide.caveats)}`,
     `**COMMAND** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
   ].join('\n\n');

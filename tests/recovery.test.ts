@@ -1447,9 +1447,8 @@ test('buildStopRecoveryView counts steps as plain output does and cleans untrust
   const items = integrationSteps(2, { 'straddle-go-live': { finished: true, skipped: true } });
   const view = buildStopRecoveryView(stopped(), { items, changedFiles: ['src/\x1b[31mpay.ts', 'SRC/pay.ts', ' \x07 ', 'a\nb.ts'] });
   assert.deepEqual([view.completedSteps, view.totalSteps], [3, 5]);
-  assert.equal(view.stepSummary, 'Setup ✓ · Plan ✓ · Integrate ▶ 0/5 · Test · Go Live skipped');
   assert.deepEqual(view.changedFiles, ['src/pay.ts', 'SRC/pay.ts', 'a b.ts']);
   const bare = buildStopRecoveryView(stopped());
-  assert.deepEqual([bare.completedSteps, bare.totalSteps, bare.stepSummary, bare.changedFiles], [0, 0, undefined, []]);
+  assert.deepEqual([bare.completedSteps, bare.totalSteps, bare.changedFiles], [0, 0, []]);
   assert.equal('signInTarget' in bare, false);
 });

@@ -1,16 +1,18 @@
-import { text, truncate, widthOf, wrap, type Frame, type Rect } from 'tui';
+import { text, truncate, wrap, type Frame, type Rect } from 'tui';
 import {
-  closeOnEscape, createApproval, createViewScreen, dialogWidth, drawButtons, drawFields, drawWrapped, lengthOfMax, productionField,
-  type ApprovalPrompt, type Field, type InteractiveView, type TuiStreamOptions,
+  closeOnEscape, createApproval, createViewScreen, drawButtons, drawFields, drawInspectorFacts, drawWrapped, fieldDialog,
+  type ApprovalPrompt, type Fact, type Field, type InteractiveView, type TuiStreamOptions,
 } from './interactive-host.ts';
 import {
-  buildOutcomesModel, outcomeMarkdown, planScopes, requiredChecksMarkdown, validateOwnWordsOutcome,
+  buildOutcomesModel, planScopes, validateOwnWordsOutcome,
   type OutcomesViewModel, type OutcomeSubmitPayload,
 } from './interactive-models.ts';
-import { present, type DialogSpec } from './journey-tui.ts';
+import { drawNotes, layoutNotes, present, type DialogSpec, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
-import type { ApprovedPlanFile, ApprovedPlans, OutcomeCatalog, OutcomeEntry, TestChoice } from './test-scenarios.ts';
-import { StraddleInput, StraddleMarkdown, StraddleTable } from './tui-shell.ts';
+import {
+  EXPERIMENTS_FILE, type ApprovedPlanFile, type ApprovedPlans, type OutcomeCatalog, type OutcomeEntry, type RequiredCheck,
+} from './test-scenarios.ts';
+import { StraddleListbox } from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
 
@@ -29,10 +31,8 @@ export interface OutcomesViewContext {
   readonly onSubmit: (payload?: OutcomeSubmitPayload) => void;
 }
 
-const OUTCOMES = 'outcomes-table';
-const OWN_WORDS = 'outcomes-own-words';
+const OUTCOMES = 'outcomes-list';
 const PLAN = 'outcomes-plan';
-const WORDS_MIN_COLUMNS = 30;
 
 interface OutcomesState {
   planFile?: ApprovedPlanFile;
@@ -52,7 +52,7 @@ function modelOf(state: OutcomesState, { environment, plans, catalog, initialPla
   if (built && built.plans === plans && built.catalog === catalog && built.file === file && built.model.environment === environment) return built.model;
   const model = buildOutcomesModel({
     environment, planFile: file, plans: plans ?? { kind: 'none' },
-    catalog: catalog ?? { kind: 'unavailable', reason: 'The outcome recipes come with the Straddle skills. Launching downloads them.' },
+    catalog: catalog ?? { kind: 'unavailable', reason: 'Skills required' },
   });
   state.built = { plans, catalog, file, model };
   return model;
@@ -61,10 +61,16 @@ function modelOf(state: OutcomesState, { environment, plans, catalog, initialPla
 const entryOf = ({ highlighted }: OutcomesState, { entries }: OutcomesViewModel) => entries.find(({ id }) => id === highlighted) ?? entries[0];
 const missingCatalog = ({ catalog }: OutcomesViewModel) => catalog.kind === 'unavailable' ? catalog.reason : '';
 
-function missingPlan(plans: ApprovedPlans | undefined): string | undefined {
-  if (!plans) return 'Inspect a project to find its approved plan.';
-  return plans.kind === 'none' ? 'No approved plan yet. Approve an integration or migration plan to try these.' : undefined;
-}
+// ---------- What an outcome and a plan say about themselves ----------
+
+const plainText = (value: string) => value.replaceAll('`', '');
+
+const outcomeFacts = ({ createWith, needs, changes, expect }: OutcomeEntry): Fact[] => [
+  { label: 'RECIPE', text: plainText(createWith) }, { label: 'NEEDS', text: plainText(needs) }, { label: 'CHANGES', text: plainText(changes) },
+  { label: 'EXPECT', text: plainText(expect) }, { label: 'WRITES', text: EXPERIMENTS_FILE },
+];
+
+const countChecks = ({ length }: readonly RequiredCheck[]) => length ? `${length} ${length === 1 ? 'check' : 'checks'}` : 'no Verification table';
 
 // ---------- What the developer can start ----------
 
@@ -88,21 +94,26 @@ function submit(state: OutcomesState, ctx: OutcomesViewContext, payload: Outcome
 function tryOutcome(state: OutcomesState, ctx: OutcomesViewContext) {
   const entry = entryOf(state, modelOf(state, ctx));
   if (!entry) return;
-  const choice: TestChoice = { kind: 'catalog', entry };
   withPlan(state, ctx, planFile => state.approval.ask({
-    id: 'outcomes-approval', title: 'Try this outcome?', body: outcomeMarkdown(choice),
+    id: 'outcomes-approval', title: 'Try this outcome?', body: [{ text: plainText(entry.inYourWords), tone: 'paper' }, ...outcomeFacts(entry)],
     options: ['Cancel', 'Start experiment'],
-    onPick: index => index === 1 ? submit(state, ctx, { kind: 'experiment', planFile, choice }) : state.approval.close(),
+    onPick: index => index === 1 ? submit(state, ctx, { kind: 'experiment', planFile, choice: { kind: 'catalog', entry } }) : state.approval.close(),
   }));
 }
 
 function runRequired(state: OutcomesState, ctx: OutcomesViewContext) {
-  withPlan(state, ctx, planFile => state.approval.ask({
-    id: 'outcomes-approval', title: 'Run the required checks?',
-    body: `From \`${planFile}\`\n\n${requiredChecksMarkdown(planFile, modelOf(state, ctx).requiredChecks)}`,
-    options: ['Cancel', 'Run required checks'],
-    onPick: index => index === 1 ? submit(state, ctx, { kind: 'required', planFile }) : state.approval.close(),
-  }));
+  withPlan(state, ctx, (planFile) => {
+    const checks = modelOf(state, ctx).requiredChecks;
+    state.approval.ask({
+      id: 'outcomes-approval', title: 'Run the required checks?',
+      body: [
+        { text: `${planFile} · ${countChecks(checks)}`, tone: 'paper' },
+        ...checks.map(({ scenario, createWith, mustObserve }): Note => ({ bullet: true, text: plainText(`${scenario}: ${createWith} → ${mustObserve}`) })),
+      ],
+      options: ['Cancel', 'Run required checks'],
+      onPick: index => index === 1 ? submit(state, ctx, { kind: 'required', planFile }) : state.approval.close(),
+    });
+  });
 }
 
 function writeOwnWords(state: OutcomesState, ctx: OutcomesViewContext) {
@@ -131,122 +142,71 @@ const launchTest = (ctx: OutcomesViewContext, { selectedPlanFile }: OutcomesView
 
 function wordsProblem({ words, tried }: OutcomesState): string | undefined {
   const check = validateOwnWordsOutcome(words);
-  return !check.ok && (words.trim() || tried) ? `× ${check.reason}` : undefined;
+  return !check.ok && (words.trim() || tried) ? check.reason : undefined;
 }
 
 function ownWordsDialog(frame: Frame, state: OutcomesState, ctx: OutcomesViewContext): DialogSpec {
-  const { mono } = ctx;
-  const styles = createStraddleStyles(mono);
-  const width = dialogWidth(frame);
   const problem = wordsProblem(state);
-  const status = problem ? wrap(problem, width - 4) : [lengthOfMax(state.words)];
-  const statusStyle = problem ? styles.badge('danger', PALETTE.card) : styles.panelMuted;
-  const source = outcomeMarkdown({ kind: 'own-words', text: state.words });
-  const body = (area: Rect) => StraddleMarkdown(frame, area, { id: `${OWN_WORDS}-body`, label: 'What to expect', source, surface: 'card', mono });
-  const needed = body({ x: 0, y: 0, columns: width - 4, rows: 0 });
   return {
-    id: `${OWN_WORDS}-dialog`, title: 'Describe another outcome', width, height: needed + status.length + 6,
-    keys: closeOnEscape(() => { state.writing = false; }),
-    render(inner) {
-      StraddleInput(frame, { ...inner, rows: 1 }, {
-        id: OWN_WORDS, label: 'Outcome', value: state.words, mono, autoFocus: true, error: problem, placeholder: 'the payment fails after I ship',
+    ...fieldDialog(frame, createStraddleStyles(ctx.mono), {
+      id: 'outcomes-own-words', title: 'Describe another outcome', problem,
+      lead: 'Sandbox check: no match → stop · Preview + approval per write',
+      note: `Writes ${EXPERIMENTS_FILE}`, keys: 'Enter Start experiment   Esc Close',
+      field: {
+        label: 'Outcome', value: state.words, error: problem, placeholder: 'the payment fails after I ship',
         onValueChange: value => { state.words = sanitizeOneLine(value); },
         onSubmit: () => tryOwnWords(state, ctx),
-      });
-      status.forEach((line, i) => text(frame, inner.x, inner.y + 1 + i, truncate(line, inner.columns), statusStyle, inner));
-      const top = 2 + status.length;
-      const rows = inner.rows - top - 2;
-      if (rows > 0) body({ ...inner, y: inner.y + top, rows });
-      text(frame, inner.x, inner.y + inner.rows - 1, truncate('Enter Start experiment   Esc Close', inner.columns), styles.panelMuted, inner);
-    },
+      },
+    }),
+    keys: closeOnEscape(() => { state.writing = false; }),
   };
 }
 
 // ---------- The plan, the outcomes, and what the selected one does ----------
 
-const countChecks = (count: number) => `${count} required ${count === 1 ? 'check' : 'checks'}`;
-
-function planField(frame: Frame, columns: number, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel): Field {
-  const missing = missingPlan(ctx.plans);
-  if (missing) {
-    return {
-      rows: wrap(missing, columns).length, min: 1, yields: 2, gapAfter: true,
-      draw: area => drawWrapped(frame, area, missing, styles.badge('warning', PALETTE.canvas)),
-    };
-  }
-  const file = model.selectedPlanFile!;
-  const files = planScopes(model.plans).map(scope => scope.file);
-  const several = files.length > 1;
-  const checks = model.requiredChecks.length ? countChecks(model.requiredChecks.length) : 'no Verification table';
-  const summary = several ? `${files.indexOf(file) + 1} of ${files.length} · ${checks}` : checks;
+function planField(frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel): Field {
+  const file = model.selectedPlanFile;
+  const checks = countChecks(model.requiredChecks);
   return {
-    label: 'Plan', rows: 1, min: 0, yields: 3, gapAfter: true,
+    label: 'Plan', rows: 1, min: file ? 0 : 1, yields: 3, gapAfter: true,
     draw(area) {
-      const x = several
-        ? drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${file}`, onPress: () => nextPlan(state, ctx) }]) + 1
-        : text(frame, area.x, area.y, file, styles.base, area) + 2;
-      const room = area.x + area.columns - x;
-      if (room > 8) text(frame, x, area.y, truncate(summary, room), styles.label, area);
+      if (!file) {
+        text(frame, area.x, area.y, ctx.plans ? 'No approved plan' : 'No project', styles.badge('warning', PALETTE.canvas), area);
+      } else if (model.plans.kind === 'both') {
+        const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${file}`, onPress: () => nextPlan(state, ctx) }]);
+        text(frame, x + 1, area.y, checks, styles.label, area);
+      } else text(frame, area.x, area.y, truncate(`${file} · ${checks}`, area.columns), styles.base, area);
     },
   };
 }
 
-const plainCell = (value: string) => value.replaceAll('`', '');
-
-// The table's columns. Both only while the developer's words stay readable. The details always name the recipe.
-function outcomeColumns(entries: readonly OutcomeEntry[], columns: number) {
-  const createWith = entries.reduce((most, item) => Math.max(most, widthOf(plainCell(item.createWith))), 0);
-  const words = columns - createWith - 3;
-  if (words < WORDS_MIN_COLUMNS) return { columns: [{ label: 'In your words' }], cells: (item: OutcomeEntry) => [plainCell(item.inYourWords)] };
-  return {
-    columns: [{ label: 'In your words', width: words }, { label: 'Create with' }],
-    cells: (item: OutcomeEntry) => [plainCell(item.inYourWords), plainCell(item.createWith)],
-  };
-}
-
-function tableField(
-  frame: Frame, width: number, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, entries: readonly OutcomeEntry[], shown: OutcomeEntry,
-): Field {
-  const { columns, cells } = outcomeColumns(entries, width);
-  return {
-    rows: entries.length + 1, min: 3, yields: 4,
-    draw: area => StraddleTable(frame, area, {
-      id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: shown.id, autoFocus: true, wheelAsArrows: true, style: styles.base,
-      columns, rows: entries.map(item => ({ value: item.id, cells: cells(item) })),
-      onHighlight: value => { state.highlighted = value; },
-      onValueChange: value => {
-        state.highlighted = value;
-        tryOutcome(state, ctx);
-      },
-    }),
-  };
-}
-
-const actionsField = (frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, checks: number): Field => ({
-  rows: 1, min: 0, yields: 1,
-  draw(area) {
-    drawButtons(frame, area, styles.mono, [
-      { id: 'outcomes-try', label: 'L Try this outcome', primary: true, onPress: () => tryOutcome(state, ctx) },
-      { id: 'outcomes-required', label: `R Run ${checks ? countChecks(checks) : 'required checks'}`, onPress: () => runRequired(state, ctx) },
-      { id: 'outcomes-write', label: 'W Own words', onPress: () => writeOwnWords(state, ctx) },
-    ]);
-  },
+const listField = (
+  frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, entries: readonly OutcomeEntry[], shown: OutcomeEntry,
+): Field => ({
+  rows: entries.length, min: 3, yields: 4,
+  draw: area => StraddleListbox(frame, area, {
+    id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: shown.id, autoFocus: true, wheelAsArrows: true, style: styles.base,
+    items: entries.map(({ id, inYourWords }) => ({ value: id, label: plainText(inYourWords) })),
+    onHighlight: value => { state.highlighted = value; },
+    onValueChange: value => {
+      state.highlighted = value;
+      tryOutcome(state, ctx);
+    },
+  }),
 });
 
 function outcomesBodyFields(
-  frame: Frame, rect: Rect, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel, shown: OutcomeEntry,
+  frame: Frame, columns: number, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel, shown: OutcomeEntry,
 ): Field[] {
-  const detail = { id: 'outcomes-detail', label: 'Outcome', source: outcomeMarkdown({ kind: 'catalog', entry: shown }), mono: ctx.mono };
-  const detailRows = ctx.inspectorOpen ? 0 : StraddleMarkdown(frame, { ...rect, rows: 0 }, detail);
+  const lines = ctx.inspectorOpen ? [] : layoutNotes(outcomeFacts(shown), columns);
   return [
-    planField(frame, rect.columns, styles, state, ctx, model),
-    { ...tableField(frame, rect.columns, styles, state, ctx, model.entries, shown), gapAfter: !detailRows },
+    planField(frame, styles, state, ctx, model),
+    listField(frame, styles, state, ctx, model.entries, shown),
     {
-      // A blank row sets it apart from the table. Two rows of text would say nothing, so then it stays in the Inspector.
-      rows: detailRows && detailRows + 1, min: 0, yields: 0, gapAfter: true,
-      draw: area => { if (area.rows >= 4) StraddleMarkdown(frame, { ...area, y: area.y + 1, rows: area.rows - 1 }, detail); },
+      // A blank row sets it apart from the list. Two rows of text would say nothing, so then it stays in the Inspector.
+      rows: lines.length && lines.length + 1, min: 0, yields: 0,
+      draw: area => { if (area.rows >= 4) drawNotes(frame, { ...area, y: area.y + 1, rows: area.rows - 1 }, { id: 'outcomes-detail', lines, styles, bg: PALETTE.canvas }); },
     },
-    actionsField(frame, styles, state, ctx, model.requiredChecks.length),
   ];
 }
 
@@ -254,9 +214,7 @@ function outcomesBodyFields(
 function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx: OutcomesViewContext, model: OutcomesViewModel): Field[] {
   const reason = missingCatalog(model);
   return [
-    { rows: 1, draw: area => { text(frame, area.x, area.y, truncate('Sandbox verification and payment outcomes', area.columns), styles.heading, area); } },
-    { rows: wrap(sanitizeOneLine(reason), columns).length, min: 1, gapAfter: true, draw: area => drawWrapped(frame, area, reason, styles.muted) },
-    ...productionField(frame, ctx.environment, styles),
+    { rows: wrap(sanitizeOneLine(reason), columns).length, min: 1, gapAfter: true, draw: area => drawWrapped(frame, area, reason, styles.badge('warning', PALETTE.canvas)) },
     {
       rows: 1,
       draw(area) {
@@ -266,11 +224,10 @@ function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx
   ];
 }
 
+// Until the outcome recipes are here, the body already says what is missing.
 function drawOutcomesInspector(frame: Frame, rect: Rect, state: OutcomesState, ctx: OutcomesViewContext) {
-  const model = modelOf(state, ctx);
-  const entry = entryOf(state, model);
-  const source = entry ? outcomeMarkdown({ kind: 'catalog', entry }) : missingCatalog(model);
-  StraddleMarkdown(frame, rect, { id: 'outcomes-inspector', label: 'Outcome', source, surface: 'card', mono: ctx.mono });
+  const entry = entryOf(state, modelOf(state, ctx));
+  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry) : [], ctx.mono);
 }
 
 export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
@@ -295,7 +252,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       const model = modelOf(state, ctx);
       const entry = entryOf(state, model);
       drawFields(frame, rect, entry
-        ? [...productionField(frame, ctx.environment, styles), ...outcomesBodyFields(frame, rect, styles, state, ctx, model, entry)]
+        ? outcomesBodyFields(frame, rect.columns, styles, state, ctx, model, entry)
         : launchFields(frame, rect.columns, styles, ctx, model), styles);
     },
     renderInspector: (frame, rect, ctx) => drawOutcomesInspector(frame, rect, state, ctx),
