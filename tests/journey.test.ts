@@ -2671,6 +2671,31 @@ else { require('node:fs').writeFileSync('straddle-setup.md', ${JSON.stringify(SE
     for (const out of [styled, plain, piped]) assert.doesNotMatch(out, /pwned|\x1b\]/);
   });
 
+  test('direct plan prints a styled report and asks about the session log in scrollback', { skip: !canRunTuiTests() }, async t => {
+    const claude = fakeClaude();
+    claude.sessions({
+      'straddle-plan': {
+        writes: [{ path: 'straddle-integration-plan.md', content: APPROVED_PLAN }],
+        text: handoff('straddle-plan', 'unknown\\u001b]0;unsafe\\u0007'),
+      },
+    });
+    const { code, stdout, stderr } = await runNamedCli(t, nextRepo(), ['plan', '--client', 'claude', '--mode', 'auto'], {
+      FAKE_CLAUDE_STATE: claude.state,
+      PATH: [claude.bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    }, [
+      [/Review your project/, '\r'],
+      [/What do you want to build\?/, '\r'],
+      [/How does your business use Straddle\?/, '\r'],
+      [/Start Claude Code here\?/, '\r'],
+      [/Open the session log\?/, 'n'],
+    ]);
+    assert.equal(code, 0, stderr + stripAnsi(stdout));
+    const report = stdout.slice(stdout.lastIndexOf('\x1b[?1049l'));
+    assert.match(report, /\x1b\[[\d;]+mStraddle Wizard report: plan program, completed/);
+    assert.match(stripAnsi(report), /Step +│ File +│ Handoff +│ Progress[^]*your agent reported unknown;[^]*Open the session log\? *\(Y\/n\)/);
+    assert.doesNotMatch(report, /unsafe|\x1b\]/);
+  });
+
   test('direct audit prints severity and the full report in scrollback after the manual handoff', { skip: !canRunTuiTests() }, async t => {
     const repo = nextRepo();
     const fake = fakeClients('✓ Logged in as dev@example.com');

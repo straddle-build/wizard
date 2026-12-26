@@ -3703,7 +3703,7 @@ async function printSessionReport(io: Prompter, receipt: Receipt, steps: Steps, 
       const recovered = await offerInteractiveStopRecovery(io, receipt, opts, { now: latest, bundle: ready.bundle });
       if (recovered !== null) return recovered;
     }
-    const reportIo = steps.some(step => step.skill === 'straddle-audit') ? commandReport(opts).io : io;
+    const reportIo = commandReport(opts).io;
     const code = await printReport(reportIo, receipt, latest, ready.bundle, opts.env, {
       leadRecovery: !opts.workspace && !io.isInteractive,
       environment: journeyEnvironment(opts),
@@ -4506,8 +4506,8 @@ function printReportRecovery(io: Prompter, receipt: Receipt, now: Progress, reco
 function printRunChanges(io: Prompter, receipt: Receipt) {
   const changed = [...new Set(receipt.sessions.flatMap((s) => s.changedFiles))].sort();
   io.say(io.bold('Changed files (I compared them before and after each session)'));
-  for (const file of changed.length ? changed : ['none']) io.say(`  ${file}`);
-  for (const limit of new Set(receipt.sessions.flatMap((s) => s.evidenceLimits))) io.say(`  Not a complete list: ${limit}`);
+  for (const file of changed.length ? changed : ['none']) io.say(`  ${sanitizeOneLine(file)}`);
+  for (const limit of new Set(receipt.sessions.flatMap((s) => s.evidenceLimits))) io.say(`  Not a complete list: ${sanitizeOneLine(limit)}`);
   io.say();
   io.say(io.bold('Server-side resources'));
   const { ids, leftOut, synthetic } = recordedSandboxIds(receipt);
@@ -4608,7 +4608,8 @@ function printCompletedNext(io: Prompter, receipt: Receipt, now: Progress, prefi
   const contradicted = now.items.filter((p) => p.finished && !p.done && !p.skipped && p.reported);
   for (const p of contradicted) {
     const file = skillRecordFor(p.skill, receipt.program)!.file;
-    io.say(`${file} says done, but your agent reported ${p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status'}; check that ${file} was rewritten.`);
+    const status = p.reported!.kind === 'abort' ? 'STRADDLE_ABORT' : p.reported!.status ?? 'no status';
+    io.say(`${file} says done, but your agent reported ${sanitizeOneLine(status)}; check that ${file} was rewritten.`);
   }
   if (contradicted.length) return;
   if (receipt.program !== 'integration') io.say('Next: review the changed files and the checklist before you merge.');
