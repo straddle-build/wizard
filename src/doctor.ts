@@ -19,6 +19,9 @@ import { straddleConfiguration } from './configuration.ts';
 import { runProbe, safeSubprocessEnv } from './exec-path.ts';
 import { field, parseJson, text } from './json.ts';
 import { bundledCli, type StraddleCli } from './straddle-cli.ts';
+import type { DisplayStreamOutput } from './tui-app.ts';
+import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
+import type { BadgeTone } from './tui-theme.ts';
 import { WIZARD_VERSION } from './version.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { dashboardApiKeysGuidance } from './dashboard.ts';
@@ -95,7 +98,8 @@ export interface DoctorOptions {
 
 export interface RunDoctorCommandOptions extends DoctorOptions {
   json?: boolean;
-  stdout?: Pick<NodeJS.WritableStream, 'write'>;
+  plain?: boolean;
+  stdout?: Pick<NodeJS.WritableStream, 'write'> & DisplayStreamOutput;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -486,39 +490,49 @@ const AUTH_LABEL: Record<DoctorCliAuthState, string> = {
   error: 'verification error',
 };
 
+const nodeText = ({ version, required }: DoctorReport['node']) => `${version} (required ${required})`;
+
+function cliText(cli: DoctorReport['cli']): string {
+  const version = cli.bundled ? `straddle ${cli.version ?? 'unknown'}` : 'not installed';
+  return `${version}; auth: ${AUTH_LABEL[cli.auth]}${cli.environmentConflict ? ', environment conflict' : ''}`;
+}
+
+const capabilitiesText = ({ charges, payouts, embed, accountId }: DoctorCapabilities) =>
+  `charges=${charges ?? 'unknown'} payouts=${payouts ?? 'unknown'} embed=${embed ?? 'unknown'}${accountId ? ` account=${accountId}` : ''}`;
+
+const clientsText = ({ installed, mcpRegistered }: DoctorReport['clients']) =>
+  `installed: ${installed.join(', ') || 'none'}; MCP registered: ${mcpRegistered.join(', ') || 'none'}`;
+
+function installText(client: DoctorClient): string {
+  if (client.installed) return `installed (${client.version ?? 'unknown'})`;
+  return client.timedOut ? 'version check timed out' : 'not installed';
+}
+
+function signInText({ installed, loggedIn }: DoctorClient): string {
+  if (!installed || loggedIn === undefined || loggedIn === null) return '';
+  return loggedIn ? 'signed in' : 'not signed in';
+}
+
 export function formatDoctorReport(report: DoctorReport): string {
-  const cliVersion = report.cli.bundled ? `straddle ${report.cli.version ?? 'unknown'}` : 'not installed';
-  const conflictNote = report.cli.environmentConflict ? ', environment conflict' : '';
   const lines: string[] = [
     `Straddle Wizard Doctor (${report.wizard})`,
     `Overall: ${report.status.toUpperCase()}`,
     '',
-    `  [${badge(report.node.status)}] Node.js       ${report.node.version} (required ${report.node.required})`,
-    `  [${badge(report.cli.status)}] Straddle CLI  ${cliVersion}; auth: ${AUTH_LABEL[report.cli.auth]}${conflictNote}`,
+    `  [${badge(report.node.status)}] Node.js       ${nodeText(report.node)}`,
+    `  [${badge(report.cli.status)}] Straddle CLI  ${cliText(report.cli)}`,
   ];
 
-  if (report.cli.capabilities) {
-    const caps = report.cli.capabilities;
-    const embed = caps.embed === null ? 'unknown' : String(caps.embed);
-    lines.push(
-      `         Capabilities  charges=${caps.charges ?? 'unknown'} payouts=${caps.payouts ?? 'unknown'} embed=${embed}${caps.accountId ? ` account=${caps.accountId}` : ''}`,
-    );
-  }
+  if (report.cli.capabilities) lines.push(`         Capabilities  ${capabilitiesText(report.cli.capabilities)}`);
 
-  const installedLabel = report.clients.installed.length ? report.clients.installed.join(', ') : 'none';
-  const mcpLabel = report.clients.mcpRegistered.length ? report.clients.mcpRegistered.join(', ') : 'none';
   lines.push(
-    `  [${badge(report.clients.status)}] Clients       installed: ${installedLabel}; MCP registered: ${mcpLabel}`,
+    `  [${badge(report.clients.status)}] Clients       ${clientsText(report.clients)}`,
     '',
     'Clients & MCP:',
   );
 
   for (const item of report.clients.items) {
-    const installPart = item.installed ? `installed (${item.version ?? 'unknown'})` : item.timedOut ? 'version check timed out' : 'not installed';
-    const loginPart = item.installed && item.loggedIn !== undefined && item.loggedIn !== null
-      ? `, ${item.loggedIn ? 'signed in' : 'not signed in'}`
-      : '';
-    lines.push(`  ${item.label.padEnd(20)} ${installPart}${loginPart}; MCP ${item.mcp}`);
+    const state = [installText(item), signInText(item)].filter(Boolean).join(', ');
+    lines.push(`  ${item.label.padEnd(20)} ${state}; MCP ${item.mcp}`);
   }
 
   if (report.hints.length > 0) {
@@ -531,9 +545,39 @@ export function formatDoctorReport(report: DoctorReport): string {
   return `${lines.join('\n')}\n`;
 }
 
+const STATUS_TONE: Record<DoctorStatus, BadgeTone> = { ok: 'success', warn: 'warning', fail: 'danger' };
+
+export function doctorScrollbackDocument(report: DoctorReport): ScrollbackDocument {
+  const { node, cli, clients } = report;
+  return {
+    title: 'Straddle Wizard Doctor',
+    subtitle: report.wizard,
+    status: { tone: STATUS_TONE[report.status], label: report.status.toUpperCase() },
+    sections: [
+      {
+        kind: 'key-values',
+        rows: [
+          ['Node.js', nodeText(node), STATUS_TONE[node.status]],
+          ['Straddle CLI', cliText(cli), STATUS_TONE[cli.status]],
+          ...(cli.capabilities ? [['Capabilities', capabilitiesText(cli.capabilities)] as const] : []),
+          ['Clients', clientsText(clients), STATUS_TONE[clients.status]],
+        ],
+      },
+      {
+        kind: 'table',
+        heading: 'Clients & MCP',
+        headers: ['Client', 'Status', 'Sign-in', 'MCP'],
+        rows: clients.items.map(item => [item.label, installText(item), signInText(item) || '-', item.mcp]),
+      },
+      { kind: 'bullets', heading: 'Remediation', items: report.hints, tone: STATUS_TONE[report.status] },
+    ],
+  };
+}
+
 export async function runDoctorCommand(options: RunDoctorCommandOptions = {}): Promise<number> {
   const report = await runDoctor(options);
-  const out = options.stdout ?? process.stdout;
-  out.write(options.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctorReport(report));
+  const output = options.stdout ?? process.stdout;
+  output.write(options.json ? `${JSON.stringify(report, null, 2)}\n`
+    : await renderScrollbackReport(doctorScrollbackDocument(report), { output, env: options.env, plain: options.plain }) ?? formatDoctorReport(report));
   return report.status === 'fail' ? 1 : 0;
 }

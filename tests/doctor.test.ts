@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import {
   formatDoctorReport,
   runDoctor,
@@ -13,6 +14,7 @@ import {
 } from '../src/doctor.ts';
 import { bundledCli } from '../src/straddle-cli.ts';
 import { fakeClaude, nextRepo, runWizard, tempDir, writeFiles } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 type MockApiMode = 'embed' | 'direct' | 'unauth' | 'reachable';
 
@@ -569,4 +571,43 @@ test('CLI: unfiltered status --json and doctor --json bound hanging client probe
   assert.equal(opencode?.version, null);
   assert.ok(doctorJson.hints.some(hint => /invalid MCP configuration in OpenCode/.test(hint)));
   assert.equal(doctorJson.clients.status, 'fail');
+});
+
+test('doctor prints a styled report in a capable terminal, and the same plain or JSON output as before anywhere else', tuiTestOptions(10_000), async () => {
+  const cli = writeStubCliJson({
+    version: '1.4.0', config: 'ok', base_url: 'https://sandbox.straddle.com', auth: 'configured', api: 'reachable',
+    auth_verification: { status: 'valid', origin: 'https://sandbox.straddle.com', detail: 'ok' },
+    capabilities: { charges: 'active', payouts: 'pending', embed: true, account_id: 'acct_rich_1' },
+  });
+  const terminal = isolatedEnv({ STRADDLE_API_KEY: 'sk_test_rich_112233', NO_COLOR: undefined, TERM: 'xterm-256color' });
+  const run = async (options: { env?: NodeJS.ProcessEnv; plain?: boolean; json?: boolean; isTTY?: boolean } = {}) => {
+    const out = captureStream();
+    const { isTTY = true, env = terminal, ...rest } = options;
+    const code = await runDoctorCommand({ nodeVersion: '24.1.0', cli, env, ...rest, stdout: { ...out.stream, isTTY, columns: 100 } });
+    assert.equal(code, 0);
+    return out.text();
+  };
+  const report = await runDoctor({ nodeVersion: '24.1.0', cli, env: terminal });
+  assert.equal(report.status, 'warn');
+
+  const styled = await run();
+  assert.match(styled, /\x1b\[[0-9;]*38;5;/);
+  assert.doesNotMatch(styled, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+  const text = stripAnsi(styled);
+  assert.match(text, /WARN +Straddle Wizard Doctor/);
+  assert.match(text, /✓ Straddle CLI +straddle 1\.4\.0; auth: verified/);
+  assert.match(text, /charges=active payouts=pending embed=true account=acct_rich_1/);
+  assert.match(text, /Codex +│ not installed +│ - +│ missing/);
+  for (const hint of report.hints) assert.ok(text.replace(/\s+/g, ' ').includes(hint.replaceAll('`', '')), hint);
+
+  const mono = await run({ env: { ...terminal, NO_COLOR: '1' } });
+  assert.doesNotMatch(mono, /\x1b\[[0-9;]*(?:3|4|9)[0-9]/);
+  assert.equal(stripAnsi(mono), text);
+
+  const plain = formatDoctorReport(report);
+  assert.doesNotMatch(plain, /\x1b/);
+  for (const options of [{ plain: true }, { isTTY: false }, { env: { ...terminal, CI: '1' } }, { env: { ...terminal, TERM: 'dumb' } }]) {
+    assert.equal(await run(options), plain, JSON.stringify(Object.keys(options)));
+  }
+  assert.equal(await run({ json: true }), `${JSON.stringify(report, null, 2)}\n`);
 });

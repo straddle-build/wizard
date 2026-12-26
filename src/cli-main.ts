@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { formatAddCapabilityError, resolveAddCapability } from './add.ts';
 import {
   detectAgentReadiness, launchingAgent, loadAgentPreference, resolveAgent, saveAgentPreference, supportsTask,
-  type Blocked,
+  type AgentReadiness, type Blocked,
 } from './agent-choice.ts';
 import { formatAuditError, resolveAuditTarget } from './audit.ts';
 import { PLUGIN_RELEASES, bundleLabel, type Bundle } from './bundle.ts';
@@ -32,16 +32,23 @@ import { handleQuickstartInterrupt, runQuickstart } from './quickstart.ts';
 import { sandboxEnv } from './sandbox.ts';
 import { openFile, redact, writeLog } from './log.ts';
 import { runMcpTutorial } from './mcp-tutorial.ts';
-import { PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, resolvePlaybook } from './playbooks.ts';
+import {
+  PLAYBOOK_SLUGS, formatDiscoveryError, formatPlaybook, formatPlaybookList, playbookListScrollbackDocument, playbookScrollbackDocument, resolvePlaybook,
+} from './playbooks.ts';
 import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
 import { ReceiptConflict } from './receipt-store.ts';
 import { StateFileError } from './state-files.ts';
-import { formatReviewSummary, hasReview, reviewErrorResult, runStandaloneReview, validateBaseRef, type ReviewClientName, type StandaloneReviewResult } from './review.ts';
+import {
+  formatReviewSummary, hasReview, readReviewedUnifiedDiff, reviewErrorResult, reviewScrollbackDocument, runStandaloneReview, validateBaseRef,
+  type ReviewClientName, type ReviewPreparation, type StandaloneReviewResult,
+} from './review.ts';
 import { bundleSkillCatalog, formatSkillError, formatSkillList, resolveBundleSkill } from './skills.ts';
 import { generatePrSummary } from './summary.ts';
 import { discardPending, numberedLine, spawnInteractive } from './terminal.ts';
 import { sanitize } from './tui.ts';
-import { createInlinePrompter, shouldUseInlineTuiPrompt } from './tui-prompt.ts';
+import { isCIEnv } from './tui-app.ts';
+import { createInlinePrompter, shouldUseInlineTuiPrompt, type InlineSpinnerHandle } from './tui-prompt.ts';
+import { renderScrollbackReport, shouldUseTuiScrollback } from './tui-scrollback.ts';
 import { Prompter } from './ui.ts';
 import { bundledCli, cliSummary } from './straddle-cli.ts';
 import { runUpgradeAudit } from './upgrade.ts';
@@ -290,15 +297,12 @@ if (positionals[0] === 'playbook') {
   if (name === undefined || positionals.length > 2) {
     failDiscovery(json, 'invalid_arguments', `Use \`${prefix} playbook list\` or \`${prefix} playbook <name>\`.`, PLAYBOOK_SLUGS);
   }
-  let output: string;
-  if (name === 'list') {
-    output = formatPlaybookList(json);
-  } else {
-    const guide = resolvePlaybook(name);
-    if (!guide) failDiscovery(json, 'unknown_playbook', `Unknown playbook. Run \`${prefix} playbook list\` to see the guides.`, PLAYBOOK_SLUGS);
-    output = formatPlaybook(guide, json);
-  }
-  await new Promise<void>((done) => process.stdout.write(`${output}\n`, () => done()));
+  const guide = resolvePlaybook(name);
+  if (name !== 'list' && !guide) failDiscovery(json, 'unknown_playbook', `Unknown playbook. Run \`${prefix} playbook list\` to see the guides.`, PLAYBOOK_SLUGS);
+  const report = json ? null
+    : await renderScrollbackReport(guide ? playbookScrollbackDocument(guide) : playbookListScrollbackDocument(), { env, plain: values.plain });
+  const output = report ?? `${guide ? formatPlaybook(guide, json) : formatPlaybookList(json)}\n`;
+  await new Promise<void>((done) => process.stdout.write(output, () => done()));
   process.exit(0);
 }
 
@@ -853,39 +857,152 @@ function summary(): number {
   process.stdout.write(result.summary.markdown);
   return 0;
 }
+const NO_REVIEW_AGENT = 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
+const REVIEW_CANCELLED = { ok: false as const, reason: 'Payment review cancelled.', exitCode: 130 };
+type ReviewChoice = { ok: true; client: ReviewClientName } | Extract<ReviewPreparation, { ok: false }>;
+
+function reviewClientProblem(client: string): string {
+  if (isClientName(client)) {
+    return `Payment review is not supported in ${CLIENT_LABEL[client]}. Only Claude Code and Codex can enforce an isolated read-only review. Use --client claude or --client codex.`;
+  }
+  if (isMcpOnlyClientName(client)) {
+    return `Client "${client}" (${MCP_CLIENT_LABEL[client]}) is only supported with \`${prefix} mcp add\`, \`${prefix} mcp remove\`, and \`${prefix} status\`. Use --client claude or --client codex for ${prefix} review.`;
+  }
+  return `Unknown client. Use claude or codex for ${prefix} review.`;
+}
+
+function reviewOptionProblem(base: string | undefined): string | null {
+  if (base === undefined) return `\`${prefix} review\` requires \`--base <ref>\`.`;
+  if (values.mode === 'manual') return 'Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.';
+  if (values.mode !== undefined && values.mode !== 'auto') return 'Unknown mode. Use auto for payment review.';
+  const client = values.client;
+  return validateBaseRef(base) ?? (client === undefined || isReviewClientName(client) ? null : reviewClientProblem(client));
+}
+
+// The status line and the agent question. Only one thing can own the terminal, so the status line ends before a
+// question, any other output and the agent itself.
+function reviewTerminal() {
+  const display = { plain: values.plain, env };
+  const live = !values.json && !noInput && shouldUseTuiScrollback(display) && shouldUseInlineTuiPrompt(display);
+  const prompts = live ? createInlinePrompter({ env }) : undefined;
+  let status: InlineSpinnerHandle | undefined;
+  const clear = () => {
+    status?.stop();
+    status = undefined;
+  };
+  return {
+    working() { status ??= prompts?.spinner({ message: 'Running read-only payment review…' }); },
+    clear,
+    say(line?: string) {
+      clear();
+      lines.say(line);
+    },
+    bold: (value: string) => lines.bold(value),
+    async choose(names: readonly ReviewClientName[]): Promise<ReviewClientName | null> {
+      clear();
+      const message = 'Which agent should run the read-only payment review?';
+      const agents = names.map(name => ({ label: CLIENT_LABEL[name], value: name }));
+      if (!prompts) return lines.choose<ReviewClientName | null>(message, [...agents, { label: 'Cancel', value: null }], 0);
+      const picked = await prompts.select({ message, items: [...agents, { label: 'Cancel', value: 'cancel' }] });
+      return names.find(name => name === picked) ?? null;
+    },
+  };
+}
+type ReviewTerminal = ReturnType<typeof reviewTerminal>;
+
+function blockedReviewReason({ name, reason }: Blocked): string {
+  const label = CLIENT_LABEL[name];
+  return reason.startsWith(label) ? reason : `${label} isn't ready: ${reason}`;
+}
+
+function noReviewAgentReason(readiness: readonly AgentReadiness[]): string {
+  const reviewers = readiness.filter(entry => isReviewClientName(entry.name));
+  const anyInstalled = reviewers.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
+  return anyInstalled
+    ? `Neither Claude Code nor Codex is ready for payment review. ${reviewers.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
+    : NO_REVIEW_AGENT;
+}
+
+async function chooseReviewClient(ui: ReviewTerminal, options: readonly ClientName[], blocked: Blocked | null, saved: ClientName | null): Promise<ReviewChoice> {
+  const names = options.filter(isReviewClientName);
+  if (!lines.isInteractive || values.ci || values.json || values.yes || isCIEnv(env)) {
+    if (blocked) return { ok: false, reason: blockedReviewReason(blocked), exitCode: 1 };
+    if (values.ci) return { ok: true, client: names[0]! };
+    return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
+  }
+  if (blocked) ui.say(sanitize(blockedReviewReason(blocked)));
+  const client = await ui.choose(names);
+  if (!client) return REVIEW_CANCELLED;
+  if (!saved || supportsTask(saved, 'review')) {
+    try { saveAgentPreference(env, client); } catch (error) {
+      ui.say(sanitize(error instanceof Error ? error.message : String(error)));
+    }
+  }
+  return { ok: true, client };
+}
+
+async function pickReviewClient(ui: ReviewTerminal, signal?: AbortSignal): Promise<ReviewChoice> {
+  const flag = isReviewClientName(values.client) ? values.client : undefined;
+  const saved = loadAgentPreference(env);
+  const request = { task: 'review' as const, flag, launcher: launchingAgent(env), saved };
+  let readiness: AgentReadiness[] | null = null;
+  let resolved = resolveAgent({ ...request, readiness });
+  if (resolved.kind === 'pending') {
+    readiness = await detectAgentReadiness(env, signal);
+    if (signal?.aborted) return REVIEW_CANCELLED;
+    resolved = resolveAgent({ ...request, readiness });
+  }
+  if (resolved.kind === 'active' && isReviewClientName(resolved.name)) return { ok: true, client: resolved.name };
+  if (resolved.kind === 'choose') return chooseReviewClient(ui, resolved.options, resolved.blocked, saved);
+  const blocked = resolved.kind === 'none' ? resolved.blocked : null;
+  return { ok: false, reason: blocked ? blockedReviewReason(blocked) : noReviewAgentReason(readiness ?? []), exitCode: 1 };
+}
+
+async function prepareReview(ui: ReviewTerminal, selected: Bundle | undefined, signal?: AbortSignal): Promise<ReviewPreparation> {
+  const choice = await pickReviewClient(ui, signal);
+  if (!choice.ok) return choice;
+  const { client } = choice;
+  ui.working();
+  const state = await inspectClient(client, env, selected, process.platform, { signal });
+  if (signal?.aborted) return REVIEW_CANCELLED;
+  if (state.version === null) return { ok: false, reason: `${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`, exitCode: 1 };
+  if (state.loggedIn === false) return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[client]}`, exitCode: 1 };
+  if (selected) {
+    return client === 'codex' && !state.plugin.verified
+      ? { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 }
+      : { ok: true, client, bundle: selected };
+  }
+  const check = await prepareBundle(ui, { override: bundlePath, env, signal });
+  if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
+  if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
+  if (!hasReview(check.bundle)) return { ok: false, reason: `the selected Straddle skills bundle does not include ${REVIEW_SKILL}`, exitCode: 1 };
+  return { ok: true, client, bundle: check.bundle };
+}
+
+async function reviewReport(result: StandaloneReviewResult): Promise<string> {
+  if (values.json) return `${JSON.stringify(result, null, 2)}\n`;
+  const scrollback = { output: process.stdout, env, plain: Boolean(values.plain || values.ci) };
+  const report = shouldUseTuiScrollback(scrollback)
+    ? await renderScrollbackReport(reviewScrollbackDocument(result, readReviewedUnifiedDiff(result, env)), scrollback)
+    : null;
+  return report ?? `${formatReviewSummary(result)}\n`;
+}
+
 async function review(base = values.base, resolvedBundle?: Bundle): Promise<number> {
+  // The questions and the report stay in the scrollback, so close the full-screen workspace a caller may have open.
+  workspace?.release();
+  workspace = undefined;
   const ci = Boolean(values.ci);
   const json = Boolean(values.json);
   const baseRef = base ?? '';
-  const emit = (result: StandaloneReviewResult): number => {
-    say(json ? JSON.stringify(result, null, 2) : formatReviewSummary(result));
-    return result.exitCode;
-  };
-  const usageError = (reason: string): number => {
-    if (json) return emit(reviewErrorResult({ repo, baseRef, ci, exitCode: 2 }, reason));
-    fail(reason, 2);
-  };
-
-  if (base === undefined) return usageError(`\`${prefix} review\` requires \`--base <ref>\`.`);
-  if (values.mode === 'manual') return usageError('Payment review requires a read-only session. Manual mode cannot enforce it. Use --client claude or --client codex in Auto mode.');
-  if (values.mode !== undefined && values.mode !== 'auto') return usageError('Unknown mode. Use auto for payment review.');
-  const baseErr = validateBaseRef(base);
-  if (baseErr) return usageError(baseErr);
-
-  let explicitClient: ReviewClientName | undefined;
-  if (values.client !== undefined) {
-    if (isClientName(values.client) && !isReviewClientName(values.client)) {
-      return usageError(`Payment review is not supported in ${CLIENT_LABEL[values.client]}. Only Claude Code and Codex can enforce an isolated read-only review. Use --client claude or --client codex.`);
-    }
-    if (isMcpOnlyClientName(values.client)) {
-      return usageError(`Client "${values.client}" (${MCP_CLIENT_LABEL[values.client]}) is only supported with \`${prefix} mcp add\`, \`${prefix} mcp remove\`, and \`${prefix} status\`. Use --client claude or --client codex for ${prefix} review.`);
-    }
-    if (!isReviewClientName(values.client)) {
-      return usageError(`Unknown client. Use claude or codex for ${prefix} review.`);
-    }
-    explicitClient = values.client;
+  const problem = reviewOptionProblem(base);
+  if (problem) {
+    if (!json) fail(problem, 2);
+    process.stdout.write(await reviewReport(reviewErrorResult({ repo, baseRef, ci, exitCode: 2 }, problem)));
+    return 2;
   }
-
+  const ui = reviewTerminal();
+  ui.working();
   const result = await runStandaloneReview({
     repo,
     baseRef,
@@ -893,97 +1010,14 @@ async function review(base = values.base, resolvedBundle?: Bundle): Promise<numb
     env,
     ci,
     json,
-    client: explicitClient,
-    prepare: async (signal) => {
-      const formatBlocked = (blocked: Blocked) => {
-        const label = CLIENT_LABEL[blocked.name];
-        return blocked.reason.startsWith(label) ? blocked.reason : `${label} isn't ready: ${blocked.reason}`;
-      };
-      const inCiEnv = !['', 'false', '0'].includes(env.CI ?? '');
-      const interactiveReview = Boolean(workspace || lines.isInteractive) && !ci && !json && !values.yes && !inCiEnv;
-      const launcher = launchingAgent(env);
-      const savedPref = loadAgentPreference(env);
-      let readiness = null;
-      let resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness: null });
-      if (resolved.kind === 'pending') {
-        readiness = await detectAgentReadiness(env, signal);
-        if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
-        resolved = resolveAgent({ task: 'review', flag: explicitClient, launcher, saved: savedPref, readiness });
-      }
-
-      let client: ReviewClientName;
-      if (resolved.kind === 'active' && isReviewClientName(resolved.name)) {
-        client = resolved.name;
-      } else if (resolved.kind === 'none') {
-        if (resolved.blocked) return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
-        const reviewReadiness = (readiness ?? []).filter(entry => isReviewClientName(entry.name));
-        const anyInstalled = reviewReadiness.some(entry => entry.reason !== null && !entry.reason.includes("isn't installed"));
-        const reason = anyInstalled
-          ? `Neither Claude Code nor Codex is ready for payment review. ${reviewReadiness.map(entry => `${entry.label}: ${entry.reason}`).join(' ')}`
-          : 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.';
-        return { ok: false, reason, exitCode: 1 };
-      } else if (resolved.kind === 'choose') {
-        const options = resolved.options.filter(isReviewClientName);
-        if (resolved.blocked && !interactiveReview) {
-          return { ok: false, reason: formatBlocked(resolved.blocked), exitCode: 1 };
-        }
-        if (!resolved.blocked && ci) {
-          client = options[0]!;
-        } else if (!resolved.blocked && !interactiveReview) {
-          return { ok: false, reason: 'Both Claude Code and Codex are installed. Pass --client claude or --client codex.', exitCode: 2 };
-        } else {
-          const io = workspace ?? lines;
-          if (resolved.blocked) io.say(sanitize(formatBlocked(resolved.blocked)));
-          const picked = await io.choose('Which agent should run the read-only payment review?', [
-            ...options.map(name => ({ label: CLIENT_LABEL[name], value: name as ReviewClientName | null })),
-            { label: 'Cancel', value: null },
-          ], 0);
-          if (!picked) {
-            workspace?.release();
-            return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
-          }
-          client = picked;
-          if (!savedPref || supportsTask(savedPref, 'review')) {
-            try { saveAgentPreference(env, picked); } catch (error) {
-              io.say(sanitize(error instanceof Error ? error.message : String(error)));
-            }
-          }
-        }
-      } else {
-        return { ok: false, reason: 'Neither Claude Code nor Codex is installed or on your PATH. Install claude or codex to run payment review.', exitCode: 1 };
-      }
-
-      const state = await inspectClient(client, env, resolvedBundle, process.platform, { signal });
-      if (signal?.aborted) return { ok: false, reason: 'Payment review cancelled.', exitCode: 130 };
-      if (state.version === null) {
-        return { ok: false, reason: `${CLIENT_LABEL[client]} isn't installed or isn't on your PATH.`, exitCode: 1 };
-      }
-      if (state.loggedIn === false) {
-        return { ok: false, reason: `${state.label} isn't ready: Sign in with ${LOGIN_COMMAND[client]}`, exitCode: 1 };
-      }
-      if (resolvedBundle) {
-        if (client === 'codex' && !state.plugin.verified) {
-          return { ok: false, reason: `Codex must load the selected Straddle bundle. Run \`${prefix} install --client codex\` with the same bundle, then retry.`, exitCode: 1 };
-        }
-        return { ok: true, client, bundle: resolvedBundle };
-      }
-      const check = await prepareBundle(workspace ?? lines, { override: bundlePath, env, signal });
-      workspace?.release();
-      if (check === null) return { ok: false, reason: "Cancelled. I didn't download anything.", exitCode: 130 };
-      if (!check.ok) return { ok: false, reason: check.reason, exitCode: 1 };
-      if (!hasReview(check.bundle)) {
-        return { ok: false, reason: `the selected Straddle skills bundle does not include ${REVIEW_SKILL}`, exitCode: 1 };
-      }
-      return { ok: true, client, bundle: check.bundle };
-    },
-  });
-  workspace?.release();
-  if (result.status === 'cancelled') {
-    const line = json ? JSON.stringify(result, null, 2) : formatReviewSummary(result);
-    process.stdout.write(`${line}\n`, () => process.exit(result.exitCode));
-    return result.exitCode;
-  }
-  return emit(result);
+    client: isReviewClientName(values.client) ? values.client : undefined,
+    prepare: signal => prepareReview(ui, resolvedBundle, signal),
+    beforeLaunch: ui.clear,
+  }).finally(ui.clear);
+  const report = await reviewReport(result);
+  if (result.status === 'cancelled') process.stdout.write(report, () => process.exit(result.exitCode));
+  else process.stdout.write(report);
+  return result.exitCode;
 }
 
 function quickstart(environment: WizardEnvironment): Promise<number> {
@@ -1079,11 +1113,11 @@ async function main(): Promise<number> {
     const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
     if (!envChoice.ok) fail(envChoice.message, 2);
     const explicitEnvironment = values.env !== undefined ? envChoice.environment : undefined;
-    return runDoctorCommand({ env, json: Boolean(values.json), ...(explicitEnvironment ? { environment: explicitEnvironment } : {}) });
+    return runDoctorCommand({ env, json: Boolean(values.json), plain: Boolean(values.plain), ...(explicitEnvironment ? { environment: explicitEnvironment } : {}) });
   }
   if (isMcpTutorial) {
     rejectUnsupportedOptions(`${prefix} mcp tutorial`, ['json', 'plain']);
-    return runMcpTutorial({ env, json: Boolean(values.json) });
+    return runMcpTutorial({ env, json: Boolean(values.json), plain: Boolean(values.plain) });
   }
   if (isStatus) rejectUnsupportedOptions(`${prefix} status`, ['dir', 'exclude', 'bundle', 'json', 'plain', 'env', 'no-input']);
   if (isSummary) rejectUnsupportedOptions(`${prefix} summary`, ['dir', 'exclude', 'json', 'plain', 'env', 'no-input']);
@@ -1098,7 +1132,7 @@ async function main(): Promise<number> {
   const envChoice = resolveEnvironment(values.env, env.STRADDLE_ENVIRONMENT);
   if (!envChoice.ok) return failOrReviewJson(envChoice.message, 2);
   const environment = envChoice.environment;
-  if (!values.json && !noInput && !values.yes && !values['dry-run'] && !['status', 'log', 'summary'].includes(command ?? '')) {
+  if (!values.json && !noInput && !values.yes && !values['dry-run'] && !['status', 'log', 'summary', 'review'].includes(command ?? '')) {
     const display = lines.display;
     if (openHome || display === 'tui' || (values.preview && (!command || command === 'integration') && display === 'numbered')) {
       if (openHome) {

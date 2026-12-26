@@ -2,6 +2,11 @@ import { API_MCP_URL, CONNECT_MCP_GUIDE } from './clients.ts';
 import { dashboardApiKeysGuidance } from './dashboard.ts';
 import { wizardCommandPrefix } from './command.ts';
 import { parseJson, text } from './json.ts';
+import type { Output } from './terminal.ts';
+import type { DisplayStreamOutput } from './tui-app.ts';
+import { createInlinePrompter, shouldUseInlineTuiPrompt } from './tui-prompt.ts';
+import { renderScrollbackReport, shouldUseTuiScrollback, type ScrollbackDocument } from './tui-scrollback.ts';
+import type { BadgeTone } from './tui-theme.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 export const MCP_TUTORIAL_TOOL = 'straddle_get_account_context' as const;
@@ -44,7 +49,8 @@ export type McpTutorialResult = McpTutorialSuccess | McpTutorialFailure;
 export interface McpTutorialOptions {
   env?: NodeJS.ProcessEnv;
   json?: boolean;
-  stdout?: Pick<NodeJS.WritableStream, 'write'>;
+  plain?: boolean;
+  stdout?: Pick<NodeJS.WritableStream, 'write'> & DisplayStreamOutput;
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
 }
@@ -634,12 +640,13 @@ async function executeMcpTutorial(options: McpTutorialOptions): Promise<McpTutor
   return verifySandboxResult(callResult, ctx);
 }
 
+const AUTH_LABEL: Record<McpAuthMode, string> = { bearer: 'direct bearer (STRADDLE_API_KEY)', oauth: 'keyless OAuth' };
+
 function formatHuman(result: McpTutorialResult): string {
-  const authLabel = result.authMode === 'bearer' ? 'direct bearer (STRADDLE_API_KEY)' : 'keyless OAuth';
   const lines = [
     'Straddle MCP tutorial (read-only Sandbox check)',
     `  Endpoint       ${result.endpoint}`,
-    `  Auth mode      ${authLabel}`,
+    `  Auth mode      ${AUTH_LABEL[result.authMode]}`,
   ];
 
   if (result.ok) {
@@ -658,9 +665,60 @@ function formatHuman(result: McpTutorialResult): string {
   return `${lines.join('\n')}\n`;
 }
 
+const FAILURE_STATUS: Record<McpTutorialFailureCode, { readonly tone: BadgeTone; readonly label: string }> = {
+  auth_required: { tone: 'warning', label: 'Sign-in required' },
+  auth_failed: { tone: 'danger', label: 'Key rejected' },
+  production_refused: { tone: 'danger', label: 'Production refused' },
+  offline: { tone: 'danger', label: 'Offline' },
+  unverified: { tone: 'danger', label: 'Not verified' },
+};
+
+export function mcpTutorialScrollbackDocument(result: McpTutorialResult): ScrollbackDocument {
+  const connection = [['Endpoint', result.endpoint], ['Auth mode', AUTH_LABEL[result.authMode]]] as const;
+  const heading = { title: 'Straddle MCP tutorial', subtitle: 'Read-only Sandbox check' };
+  if (!result.ok) {
+    const status = FAILURE_STATUS[result.code];
+    return {
+      ...heading,
+      status,
+      sections: [
+        { kind: 'key-values', rows: [...connection, ['Result', result.summary, status.tone]] },
+        { kind: 'bullets', heading: 'Next steps', items: result.remediation, tone: status.tone },
+      ],
+    };
+  }
+  return {
+    ...heading,
+    status: { tone: 'success', label: 'Verified' },
+    sections: [{
+      kind: 'key-values',
+      rows: [
+        ...connection,
+        ['Tool', `${result.tool} (read-only)`],
+        ['Environment', 'sandbox (verified)', 'success'],
+        ['Changes', 'No repository files or client settings were modified.'],
+      ],
+    }],
+  };
+}
+
+// The status line ends without a message: the report that follows it says how the check went.
+async function executeWithStatus(options: McpTutorialOptions, output: NonNullable<McpTutorialOptions['stdout']>): Promise<McpTutorialResult> {
+  const display = { output, env: options.env, plain: options.plain };
+  const status = !options.json && shouldUseTuiScrollback(display) && shouldUseInlineTuiPrompt(display)
+    ? createInlinePrompter({ output: output as Output, env: options.env }).spinner({ message: 'Verifying read-only Sandbox MCP…' })
+    : undefined;
+  try {
+    return await executeMcpTutorial(options);
+  } finally {
+    status?.stop();
+  }
+}
+
 export async function runMcpTutorial(options: McpTutorialOptions = {}): Promise<number> {
-  const stdout = options.stdout ?? process.stdout;
-  const result = await executeMcpTutorial(options);
-  stdout.write(options.json ? `${JSON.stringify(result, null, 2)}\n` : formatHuman(result));
+  const output = options.stdout ?? process.stdout;
+  const result = await executeWithStatus(options, output);
+  output.write(options.json ? `${JSON.stringify(result, null, 2)}\n`
+    : await renderScrollbackReport(mcpTutorialScrollbackDocument(result), { output, env: options.env, plain: options.plain }) ?? formatHuman(result));
   return result.ok ? 0 : 1;
 }

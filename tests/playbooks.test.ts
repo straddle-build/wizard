@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import stripAnsi from 'strip-ansi';
 import { PLAYBOOKS, resolvePlaybook } from '../src/playbooks.ts';
 import { ROOT, fakeClients, releaseServer, runWizard, tempDir, type RunResult } from './helpers.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 const guides = [
   ['reconcile-payments', 'reconcile', /funding event/i],
@@ -177,4 +179,32 @@ test('playbook discovery never fetches a release, launches a browser or client, 
   assert.deepEqual(clients.calls(), []);
   assert.deepEqual(readdirSync(cwd), []);
   assert.deepEqual(readdirSync(env.HOME), []);
+});
+
+test('a capable terminal gets styled guides; --plain, --json, CI and pipes print exactly what they did', tuiTestOptions(20_000), async () => {
+  const { cwd, env } = offline();
+  const color = { ...env, NO_COLOR: '', TERM: 'xterm-256color' };
+  for (const [name, expected] of [
+    ['list', [...slugs, ...PLAYBOOKS.map(guide => guide.answers), 'straddle-wizard playbook <name>', 'https://docs.straddle.com/playbooks/overview']],
+    ['returns', (({ title, answers, evidence, timeBasis, caveats, executionNote, sourceUrl }) =>
+      [title, answers, ...evidence, timeBasis, ...caveats, executionNote, sourceUrl])(resolvePlaybook('returns')!)],
+  ] as const) {
+    const styled = await runWizard(['playbook', name], { cwd, env: color, tty: true });
+    assert.equal(styled.code, 0, styled.stderr);
+    assert.match(styled.stdout, /\x1b\[0;1m/);
+    assert.doesNotMatch(styled.stdout, /\x1b\[(?![0-9;]*m)/, 'only text styling, never a screen or cursor command');
+    // A table cell wraps inside its column, so compare the words each cell keeps.
+    const words = stripAnsi(styled.stdout).split(/[\s│]+/);
+    for (const item of expected) for (const word of item.split(' ')) assert.ok(words.includes(word), `${name}: ${word}`);
+
+    const piped = await runWizard(['playbook', name], { cwd, env: color });
+    assert.doesNotMatch(piped.stdout, /\x1b/);
+    for (const run of [
+      runWizard(['playbook', name, '--plain'], { cwd, env: color, tty: true }),
+      runWizard(['playbook', name], { cwd, env: { ...color, CI: '1' }, tty: true }),
+    ]) assert.equal((await run).stdout, piped.stdout);
+    const json = await runWizard(['playbook', name, '--json'], { cwd, env: color });
+    assert.equal((await runWizard(['playbook', name, '--json'], { cwd, env: color, tty: true })).stdout, json.stdout);
+    readJson(json, 0);
+  }
 });
