@@ -3,7 +3,7 @@ import { displayCommand } from './clients.ts';
 import { safeSubprocessEnv } from './exec-path.ts';
 import {
   InvalidInput, account, argument, checkAuth, childEnvironment, chooseScope, cliHome, completeScope, detail, environmentFor, environments,
-  inlineShow, integrationFor, integrations, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryCommand, retryNotice, runCli,
+  inlineShow, integrationFor, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryCommand, retryNotice, runCli,
   scopeFor, scopePreview, type CliRun, type IntegrationType, type PlatformScope, type RecoveryTarget, type Show,
 } from './investigate.ts';
 import { field, parseJson, text } from './json.ts';

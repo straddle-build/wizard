@@ -52,7 +52,7 @@ export type ReconcileIssue =
 export type ReconcileStatus = 'complete' | 'partial' | 'never-synced';
 
 // What was approved, and how to run it again.
-export interface ReportSource {
+interface ReportSource {
   readonly environment: WizardEnvironment;
   readonly scope: PlatformScope;
   readonly mode: ReconcileMode;
