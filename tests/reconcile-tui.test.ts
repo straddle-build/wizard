@@ -7,7 +7,7 @@ import { readPlatformScope } from '../src/investigate.ts';
 import type { ReconcileViewContext } from '../src/reconcile-tui.ts';
 import { previewReconcileForWorkbench, previewReconcileSyncForWorkbench } from '../src/reconcile.ts';
 import type { WorkbenchHostOptions } from '../src/workbench/types.ts';
-import { bucket, CHARGE, fixture, full, provenance, synced, SYNC_OK, unsynced, type Reply } from './reconcile-cli.ts';
+import { bucket, charge, CHARGE, deposit, fixture, full, payout, PAYOUT, provenance, synced, SYNC_OK, unsynced, type Reply } from './reconcile-cli.ts';
 import { createFrameHarness, tuiTestOptions, VIEWPORTS, type FrameHarness, type ViewportSize } from './tui-frame.ts';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -186,11 +186,11 @@ test('a missing ID, a broken setup and a refused preview are named in the form, 
   }
 });
 
-test('only a definitive result reads as complete', rich, async t => {
+test('only a definitive result reads as complete, and every other amount is marked in the table', rich, async t => {
   const complete = await reconciled(t);
   complete.h.assertContains('✓ Complete');
-  complete.h.assertContains(CHARGE);
-  for (const doubt of ['nverified', '!']) complete.h.assertAbsent(doubt);
+  assert.match(complete.h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +\$5\.00 +— *\n/);
+  for (const doubt of ['nverified', '!', '$10.00?']) complete.h.assertAbsent(doubt);
 
   const stale = full({ provenance: provenance({ resources: [synced('payments'), { ...synced('funding_events'), last_synced_at: '2026-01-01T00:00:00Z' }] }) });
   for (const [store, problem] of [
@@ -200,14 +200,17 @@ test('only a definitive result reads as complete', rich, async t => {
     [full({ provenance: provenance({ hidden_legacy_records: 4 }) }), '4 older records'],
   ] as const) {
     const { h } = await reconciled(t, { stores: [store] });
-    for (const part of ['! Partial', 'nverified', problem, CHARGE]) h.assertContains(part);
-    assert.equal(h.focused(), 'reconcile-action-y/content', 'the refresh comes first');
+    for (const part of ['! Partial', 'nverified', problem]) h.assertContains(part);
+    assert.match(h.text(), /fe_a +deposit +paid +1 +\$10\.00\? +\$10\.00\? *\n +Outstanding +— +— +1 +\$5\.00\? +— *\n/);
     h.assertAbsent('✓');
+    press(h, 'enter');
+    assert.match(h.text(), new RegExp(`${CHARGE} +charge +paid +\\$10\\.00\\? *\\n`));
+    h.assertContains('! Partial');
   }
 
   const never = await reconciled(t, { stores: [NEVER] });
   never.h.assertContains('! Nothing synced yet');
-  never.h.assertAbsent('$0');
+  never.h.assertAbsent('$');
 
   const mismatch = await reconciled(t, { stores: [full({ provenance: provenance({}, { environment: 'https://production.straddle.com' }) })] });
   const changed = await reconciled(t, { stores: [{ totals: 1000 }] });
@@ -215,9 +218,88 @@ test('only a definitive result reads as complete', rich, async t => {
   for (const [{ h }, reason] of [[mismatch, 'different environment or account'], [changed, 'no valid `provenance`'], [thrown, 'spawn failed']] as const) {
     h.assertContains('× Reconcile did not finish');
     h.assertContains(reason);
-    h.assertAbsent(CHARGE);
+    h.assertAbsent('$');
   }
   for (const { h } of [never, mismatch, changed, thrown]) h.assertAbsent('✓');
+});
+
+// ---------- The records ----------
+
+const uuid = (n: number) => `0195f2a8-7c31-7d42-9b1e-${String(n).padStart(12, '0')}`;
+const payments = (from: number, count: number) => Array.from({ length: count }, (_, i) => ({ ...charge, id: uuid(from + i), status: i % 2 ? 'watchtower_review' : 'paid', amount: 1_234_500 + i }));
+
+test('a partial store shows every funding event and amount at 80x24, and an event without a record is unknown, not zero', rich, async t => {
+  const missing = { funding_event_id: uuid(3), funding_amount: 0, ...bucket(...payments(30, 1)) };
+  const events = [deposit(uuid(1), ...payments(10, 2)), deposit(uuid(2), ...payments(20, 1)), missing];
+  const { h } = await reconciled(t, { stores: [full({ funding_events: events, provenance: unsynced('capped', 'max_pages_cap_hit') })] }, VIEWPORTS.standard);
+  assert.deepEqual([uuid(1), uuid(2), uuid(3), 'Outstanding'].map(id => h.screen().find(line => line.includes(id))?.trim().split(/ {2,}/).slice(-3)), [
+    ['2', '$24,690.01?', '$10.00?'], ['1', '$12,345.00?', '$10.00?'], ['1', '$12,345.00?', 'Unknown'], ['1', '$5.00?', '—'],
+  ]);
+  h.assertAbsent('$0.00');
+});
+
+test('Enter opens the payments of a funding event, O opens the payment, and Esc goes back to the same row', rich, async t => {
+  const plain = { ...charge, id: 'ch_plain', status: 'on_hold' };
+  const store = full({ funding_events: [deposit('fe_a', charge), deposit('fe_b', charge, plain)] });
+  const { h, opened } = await reconciled(t, { stores: [store] });
+  h.assertContains('1 payment');
+  press(h, 'down');
+  h.assertContains('▎fe_b');
+  press(h, 'enter');
+  h.assertContains('Esc Funding events');
+  assert.match(h.text(), / fe_b +deposit +paid +2 +\$20\.00 +\$10\.00/, 'both totals stay above the payments');
+  h.assertAbsent('fe_a');
+  assert.match(h.text(), new RegExp(`▎${CHARGE} +charge +paid +Yes +\\$10\\.00`), 'a payment two events count is flagged');
+  assert.match(h.text(), /ch_plain +charge +on_hold +No +\$10\.00/);
+  press(h, 'o', 'down', 'o');
+  assert.deepEqual(opened, [`https://dashboard.straddle.com/charges/${CHARGE}`, PAYMENTS_PAGE], 'a payment without a page of its own opens the list');
+  press(h, 'escape');
+  h.assertContains('▎fe_b');
+  h.assertContains('fe_a');
+  h.assertContains('Esc Playbooks');
+  press(h, 'down', 'enter');
+  assert.match(h.text(), new RegExp(`Outstanding[\\s\\S]*${PAYOUT} +payout +pending +\\$5\\.00`));
+  press(h, 'escape', 'escape');
+  h.assertContains('Check payment progress');
+});
+
+test('a 50-event store and a 200-payment event scroll to their last record', rich, async t => {
+  const events = Array.from({ length: 50 }, (_, i) => deposit(uuid(i), ...payments(1000 + i, 1)));
+  for (const size of SIZES) {
+    const { h } = await reconciled(t, { stores: [full({ funding_events: events })] }, size);
+    h.assertContains('1 of 51');
+    press(h, 'end');
+    h.assertContains('▎Outstanding');
+    h.assertContains('51 of 51');
+    press(h, 'up');
+    h.assertContains(uuid(49).slice(-8));
+    h.assertContains('$12,345.00');
+
+    const one = await mount(t, { stores: [{ ...deposit(uuid(7), ...payments(0, 200)), provenance: provenance() }] }, size);
+    press(one.h, ...OPEN, 'down', 'down', 'enter');
+    one.h.type(uuid(7));
+    press(one.h, 'enter', 'down', 'enter');
+    await one.arrive();
+    one.h.assertContains('1 of 200');
+    one.h.assertContains('Esc Playbooks');
+    press(one.h, 'end');
+    one.h.assertContains(uuid(199).slice(-8));
+    one.h.assertContains('$12,346.99');
+    press(one.h, 'escape');
+    one.h.assertContains('Check payment progress');
+  }
+});
+
+test('outstanding payments open as payments, and a result with no records says so', rich, async t => {
+  const { h, arrive } = await mount(t, { stores: [{ ...bucket(charge, payout), provenance: provenance() }] });
+  press(h, ...OPEN, 'down', ...APPROVE);
+  await arrive();
+  assert.match(h.text(), new RegExp(`Outstanding[^\\n]*2 +\\$15\\.00[\\s\\S]*${CHARGE}[\\s\\S]*${PAYOUT}`));
+
+  const empty = await reconciled(t, { stores: [full({ funding_events: [], outstanding: bucket() })] });
+  empty.h.assertContains('✓ Complete');
+  empty.h.assertContains('No payments or funding events');
+  empty.h.assertAbsent('$');
 });
 
 test('one problem the CLI reports three times is one sentence on the screen', rich, async t => {
@@ -268,8 +350,20 @@ test('the Inspector names the scope, the sync times, the store, the command and 
   for (const fact of [
     'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'https://sandbox.straddle.com', 'Direct', 'work', join('~', '.local', 'share', 'straddle', 'data.db'),
     "can hold another Direct account's records", 'Matched by funding event ID at sync time', 'not a live balance', 'straddle reconcile --json --no-input',
-    'funding_events sync: capped (max_pages_cap_hit).',
+    'funding_events sync: capped (max_pages_cap_hit).', PAYMENTS_PAGE,
   ]) assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
+});
+
+test('the Inspector gives the whole ID and the columns a narrow table leaves out', rich, async t => {
+  const { h } = await inspected(t, [full({ funding_events: [deposit(uuid(1), ...payments(10, 1))] })], { columns: 48, rows: 24 });
+  h.assertAbsent(uuid(1));
+  press(h, 'f7');
+  const seen = flat(h);
+  for (const fact of [uuid(1), 'deposit', 'paid']) assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
+  press(h, 'f7', 'enter');
+  h.assertAbsent(uuid(10));
+  press(h, 'f7');
+  h.assertContains(uuid(10));
 });
 
 test('refreshing needs its own approval, then reconciles the same target again', rich, async t => {
@@ -386,7 +480,8 @@ test('every Reconcile state fits from 40x12 to 120x34, in color and without it',
   const states: readonly { readonly keys: readonly string[]; readonly mount?: Mount; readonly shows: readonly string[] }[] = [
     { keys: [...OPEN, 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platform: '' }, shows: ['Funding event ID', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
     { keys: [...OPEN, 'l'], shows: ['Reads', 'data.db', 'Cancel', 'Reconcile'] },
-    { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
+    { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'fe_a', '$10.00?', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
+    { keys: [...OPEN, ...APPROVE, 'enter'], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'Matched', 'Payment', CHARGE.slice(-12), '$10.00?', 'Y Refresh', 'Esc Funding events'] },
     { keys: [...OPEN, ...APPROVE, 'y'], mount: { stores: [CAPPED] }, shows: ['Downloads', 'Saves to', 'data.db', 'Cancel', 'Refresh'] },
     { keys: [...OPEN, ...APPROVE, 'y', 'down', 'enter'], mount: { stores: [CAPPED], syncs: [{ stdout: DENIED_SYNC }] }, shows: ['! Refresh is partial', 'Straddle denied access', 'R Reconcile', 'Y Refresh'] },
   ];

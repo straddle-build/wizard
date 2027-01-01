@@ -595,7 +595,9 @@ test('the real host reconciles the local store after a preview, and names why a 
   assert.deepEqual(host!.platformScope!(), { integrationType: 'saas', currentAccount: 'tenantB' });
   const target = { environment: 'sandbox', mode: 'all', integrationType: 'saas', accountId: 'tenantA' } as const;
   for (const preview of [host!.previewReconcile(target), host!.previewReconcileSync(target)]) {
-    assert.match(preview.ok ? preview.lines.join('\n') : preview.message, /account tenantA[\s\S]*--account tenantA/);
+    assert.ok(preview.ok);
+    assert.equal(preview.scope.accountId, 'tenantA');
+    assert.match(preview.command, /--account tenantA/);
   }
   const unsynced = await host!.executeReconcile(target, t.signal);
   assert.equal(unsynced.code, 0, unsynced.lines.join('\n'));

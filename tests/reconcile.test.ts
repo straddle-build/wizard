@@ -12,10 +12,13 @@ import {
   executeReconcileForWorkbench, executeReconcileSyncForWorkbench, previewReconcileForWorkbench, previewReconcileSyncForWorkbench,
   reconcileResultLines, runReconcile, runReconcileCommand, type ReconcileSubmitPayload, type ReconcileValues,
 } from '../src/reconcile.ts';
+import { reportDocument, type ReconcileReport } from '../src/reconcile-report.ts';
 import type { Input, Output } from '../src/terminal.ts';
+import { renderScrollbackReport } from '../src/tui-scrollback.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
 import { CLI, tempDir } from './helpers.ts';
 import { bucket, charge, CHARGE, deposit, fixture, full, payout, PAYOUT, provenance, SANDBOX, synced, SYNCED_AT, unsynced } from './reconcile-cli.ts';
+import { tuiTestOptions } from './tui-frame.ts';
 
 test('a complete sync for the approved scope is definitive, with its scope, date basis, freshness and Dashboard links', async t => {
   const f = fixture(t);
@@ -49,7 +52,7 @@ test('a complete checkpoint is current through 24 hours, but not beyond it', asy
   assert.equal(result.definitive, false);
   assert.deepEqual(result.summary!.issues, [{ kind: 'stale', resources: ['payments'] }]);
   assert.match(result.summary!.warnings.join('\n'), /payments: last synced more than 24 hours ago/);
-  assert.match(result.lines.join('\n'), /Matched \(partial, unverified\)[\s\S]*Refresh command/);
+  assert.match(reconcileResultLines(result).join('\n'), /Matched \(partial, unverified\)[\s\S]*Refresh command/);
 });
 
 test('every unfinished or warned sync keeps totals partial, says why, and gives a refresh command for the same scope', async t => {
@@ -119,13 +122,16 @@ test('one funding event and outstanding payments are read with their own flag an
   const f = fixture(t);
   f.respond({ reconcile: [{ stdout: { ...deposit('fe_a', charge), provenance: provenance() } }] });
   const event = await f.read({ mode: 'funding-event', fundingEventId: 'fe_a' });
-  assert.match(event.lines.join('\n'), /Funding event fe_a[\s\S]*Matched: 1 payment, total 1000/);
-  assert.doesNotMatch(event.lines.join('\n'), /Outstanding/);
+  const paid = { id: CHARGE, type: 'charge', status: 'paid', amount: 1000, dashboardUrl: `https://dashboard.straddle.com/charges/${CHARGE}` };
+  assert.deepEqual(event.groups, [
+    { kind: 'funding-event', id: 'fe_a', direction: 'deposit', status: 'paid', amount: 1000, paymentCount: 1, paymentTotal: 1000, payments: [paid] },
+  ]);
+  assert.doesNotMatch(reconcileResultLines(event).join('\n'), /Outstanding/);
   assert.equal(event.dashboardUrl, `https://dashboard.straddle.com/charges/${CHARGE}`);
   f.respond({ reconcile: [{ stdout: { ...bucket(charge, payout), provenance: provenance() } }] });
   const outstanding = await f.read({ mode: 'outstanding' });
-  assert.match(outstanding.lines.join('\n'), /Outstanding[^\n]*: 2 payments, total 1500/);
-  assert.doesNotMatch(outstanding.lines.join('\n'), /funding events in this result/i);
+  assert.deepEqual(outstanding.groups?.map(({ kind, paymentCount, paymentTotal }) => [kind, paymentCount, paymentTotal]), [['outstanding', 2, 1500]]);
+  assert.doesNotMatch(reconcileResultLines(outstanding).join('\n'), /funding events in this result/i);
   assert.equal(outstanding.dashboardUrl, 'https://dashboard.straddle.com/payments');
   assert.deepEqual(f.calls().map(call => call.args.slice(3)), [['--funding-event', 'fe_a'], ['--outstanding']]);
 });
@@ -137,7 +143,8 @@ test('a payment in two funding events and an event with no record are called out
   const result = await f.read();
   const output = reconcileResultLines(result).join('\n');
   assert.equal(result.definitive, false);
-  assert.deepEqual(result.summary?.issues, [{ kind: 'missing-events', count: 1 }, { kind: 'shared-payments', count: 1 }]);
+  assert.deepEqual(result.summary?.issues, [{ kind: 'missing-events', count: 1 }, { kind: 'shared-payments', ids: [CHARGE] }]);
+  assert.deepEqual(result.groups?.map(({ amount, payments }) => [amount, payments[0]!.shared]), [[1000, true], [1000, true], [undefined, undefined], [undefined, undefined]]);
   assert.match(output, new RegExp(`1 payment in more than one funding event[^\\n]*don't add[^\\n]*\\n  ${CHARGE}`));
   assert.match(output, /Funding event fe_missing[^\n]*\nFunding amount: unknown/);
   assert.match(output, /fe_missing has no record in the local store, so its amount is unknown, not zero/);
@@ -156,12 +163,31 @@ test('a missing event is not a verified zero, but a recorded zero with a status 
   assert.deepEqual([zero.status, zero.definitive, zero.result.funding_amount], ['Complete', true, 0]);
 });
 
-test('a long result names how much it left out', async t => {
+test('a report holds every record, and plain text names how many it left out', async t => {
   const f = fixture(t);
-  f.respond({ reconcile: [{ stdout: { ...bucket(...Array.from({ length: 23 }, (_, i) => ({ ...charge, id: `chg_${i}` }))), provenance: provenance() } }] });
-  const { lines } = await f.read({ mode: 'outstanding' });
-  assert.equal(lines.filter(line => line.startsWith('  charge')).length, 20);
-  assert.ok(lines.some(line => line.startsWith('3 more payments not shown')), lines.join('\n'));
+  const payments = Array.from({ length: 23 }, (_, i) => ({ ...charge, id: `chg_${i}` }));
+  const events = Array.from({ length: 52 }, (_, i) => deposit(`fe_${i}`, ...(i ? [] : payments)));
+  f.respond({ reconcile: [{ stdout: full({ funding_events: events }) }] });
+  const result = await f.read();
+  assert.equal(result.groups?.length, 53);
+  assert.equal(result.groups[0]!.payments.length, 23);
+  const lines = reconcileResultLines(result);
+  assert.equal(lines.filter(line => line.startsWith('  charge chg_')).length, 20);
+  assert.equal(lines.filter(line => line.startsWith('Funding event')).length, 50);
+  assert.deepEqual(lines.filter(line => line.includes('not shown')), [
+    '3 more payments not shown. Run with --json for the full list.', '2 more funding events not shown. Run with --json for the full list.',
+  ]);
+});
+
+test('text from the store is cleaned before any screen can show it', async t => {
+  const f = fixture(t);
+  const hostile = { ...charge, id: 'pay_\u001b[31mred\u202e', status: 'paid\nTotal: $0', type: 'sk_live_synthetic' };
+  const event = { ...deposit('fe_\u0007a', hostile), status: 'pa\u200bid', direction: '\u001b]0;x\u0007deposit' };
+  f.respond({ reconcile: [{ stdout: full({ funding_events: [event], provenance: provenance({ warnings: ['\u001b[2Jcleared'] }) }) }] });
+  const { groups, summary } = await f.read();
+  const shown = JSON.stringify([groups, summary]);
+  assert.doesNotMatch(shown, /\\u00|\\n|[\p{Cc}\p{Cf}]|sk_live/u);
+  assert.equal(groups![0]!.payments[0]!.status, 'paid Total: $0');
 });
 
 test('the account scope is explicit: platforms name an account, Direct forbids one, and a refresh keeps the same scope and store', async t => {
@@ -401,6 +427,59 @@ test('--json keeps questions off stdout, prints one document, and never offers a
   assert.equal(f.calls().length, 1);
 });
 
+// Scripts read this text and this JSON, so they stay the same to the byte whatever the screens do.
+test('plain and --json results keep their exact text', async t => {
+  const f = fixture(t);
+  const synced = '2026-12-31T18:04:11Z';
+  const resources = [
+    { resource: 'payments', last_synced_at: synced, status: 'incomplete', complete: false, reason: 'interrupted' },
+    { resource: 'funding_events', last_synced_at: null, status: 'denied', complete: false, reason: 'forbidden', detail: 'HTTP 403' },
+  ];
+  const reasons = { complete: false, incomplete_reasons: ['payments: interrupted', 'funding_events: forbidden'], warnings: ['payments sync: incomplete (interrupted).'] };
+  const store = full({
+    funding_events: [deposit('fe_a', charge), { funding_event_id: 'fe_b', funding_amount: 0, ...bucket(charge) }],
+    provenance: provenance({ ...reasons, resources }),
+  });
+  f.respond({ reconcile: [{ stdout: store }] });
+  const dashboard = 'https://dashboard.straddle.com/payments';
+  const scope = 'Sandbox (https://sandbox.straddle.com) · Direct · Acting account: none · Profile: none · Use a separate --db for each Direct merchant. The CLI separates environments only.';
+  const basis = 'Matched by funding event ID at sync time, not payment creation date. Local snapshot, not a live balance.';
+  const warnings = [
+    'Incomplete: payments: interrupted', 'Incomplete: funding_events: forbidden', 'funding_events: denied (forbidden): HTTP 403',
+    'payments sync: incomplete (interrupted).', 'Funding event fe_b has no record in the local store, so its amount is unknown, not zero.',
+  ];
+  assert.deepEqual(reconcileResultLines(await f.read()), [
+    'Status: Partial / Unverified', `Scope: ${scope}`, `Date basis: ${basis}`, `payments: incomplete · last synced ${synced}`, 'funding_events: denied · last synced never',
+    '', 'Warnings:', ...warnings.map(warning => `  ${warning}`), '',
+    'Funding event fe_a · Status: paid · Direction: deposit', 'Funding amount (unverified): 1000 (minor units)', 'Matched (partial, unverified): 1 payment, total 1000 (minor units)',
+    `  charge ${CHARGE} · paid · 1000 · https://dashboard.straddle.com/charges/${CHARGE}`, '',
+    'Funding event fe_b · Status: not reported · Direction: not reported', 'Funding amount: unknown', 'Matched (partial, unverified): 1 payment, total 1000 (minor units)',
+    `  charge ${CHARGE} · paid · 1000 · https://dashboard.straddle.com/charges/${CHARGE}`, '',
+    'Outstanding, not tied to a funding event (partial, unverified): 1 payment, total 500 (minor units)',
+    `  payout ${PAYOUT} · pending · 500 · https://dashboard.straddle.com/payouts/${PAYOUT}`, '',
+    "1 payment in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.", `  ${CHARGE}`,
+    `Dashboard: ${dashboard} · Select Sandbox and the matching account in the Dashboard. Filter or open the payment from the Payments list.`,
+    `Refresh command: STRADDLE_BASE_URL=${SANDBOX} STRADDLE_ENVIRONMENT=sandbox straddle sync --resources payments,funding-events --full --max-pages 0 --json --no-input`,
+  ]);
+  const { out } = await command(f, { env: 'sandbox', outstanding: false }, ['1', 'y'], true);
+  assert.equal(out, `${JSON.stringify({
+    schema_version: 1, ok: true, dry_run: false, definitive: false, status: 'Partial / Unverified', scope, date_basis: basis, warnings, dashboard_url: dashboard, result: store,
+  }, null, 2)}\n`);
+});
+
+test('the styled report puts the same records in tables, in dollars', tuiTestOptions(10_000), async t => {
+  const f = fixture(t);
+  const missing = { funding_event_id: 'fe_missing', funding_amount: 0, ...bucket(payout) };
+  f.respond({ reconcile: [{ stdout: full({ funding_events: [deposit('fe_a', charge), missing] }) }] });
+  const styled = await renderScrollbackReport(reportDocument(await f.read() as ReconcileReport), { output: { isTTY: true, columns: 120 }, env: { NO_COLOR: '1' } });
+  const rows = stripAnsi(styled!).split('\n').map(line => line.trim().split(/[\s│]{2,}/));
+  for (const row of [
+    ['Funding event', 'Direction', 'Status', 'Payments', 'Matched', 'Deposit'],
+    ['fe_a', 'deposit', 'paid', '1', '$10.00?', '$10.00?'], ['fe_missing', '—', '—', '1', '$5.00?', 'Unknown'], ['Outstanding', '—', '—', '1', '$5.00?', '—'],
+    [CHARGE, 'charge', 'paid', '$10.00?'],
+  ]) assert.ok(rows.some(cells => cells.join('|') === row.join('|')), `${row.join(' | ')}\n${stripAnsi(styled!)}`);
+});
+
 // The bundled CLI itself, run as a user runs it, with no terminal.
 function wizard(t: TestContext, args: string[], extra: NodeJS.ProcessEnv = {}) {
   const home = tempDir('reconcile-cli');
@@ -485,7 +564,8 @@ test('the bundled CLI reports an empty store as never synced, a dry run changes 
   const empty = await executeReconcileForWorkbench(payload, env);
   assert.equal(empty.code, 0, empty.lines.join('\n'));
   assert.deepEqual([empty.definitive, empty.summary?.status], [false, 'never-synced']);
-  assert.doesNotMatch(empty.lines.join('\n'), /total 0/);
+  assert.deepEqual(empty.groups, []);
+  assert.doesNotMatch(reconcileResultLines(empty).join('\n'), /total 0/);
 
   const dry = await executeReconcileSyncForWorkbench({ ...payload, dryRun: true }, env);
   assert.equal(dry.code, 0);
@@ -500,11 +580,11 @@ test('the bundled CLI reports an empty store as never synced, a dry run changes 
   assert.deepEqual(requests.sort(), ['GET /v1/funding_events acct_a', 'GET /v1/payments acct_a']);
   const complete = await executeReconcileForWorkbench(payload, env);
   assert.equal(complete.definitive, true, reconcileResultLines(complete).join('\n'));
-  assert.match(complete.lines.join('\n'), /Funding event fe_a[\s\S]*Matched: 1 payment, total 1000[\s\S]*Outstanding[^\n]*: 1 payment, total 500/);
+  assert.match(reconcileResultLines(complete).join('\n'), /Funding event fe_a[\s\S]*Matched: 1 payment, total 1000[\s\S]*Outstanding[^\n]*: 1 payment, total 500/);
 
   const missing = await executeReconcileForWorkbench({ ...payload, mode: 'funding-event', fundingEventId: 'fe_missing' }, env);
   assert.deepEqual([missing.summary?.status, missing.definitive], ['partial', false]);
-  assert.match(missing.lines.join('\n'), /Funding amount: unknown[\s\S]*Matched \(partial, unverified\): 0 payments/);
+  assert.match(reconcileResultLines(missing).join('\n'), /Funding amount: unknown[\s\S]*Matched \(partial, unverified\): 0 payments/);
 
   const other = await executeReconcileForWorkbench({ ...payload, accountId: 'acct_b' }, env);
   assert.equal(other.summary?.status, 'never-synced', 'another account never sees these records');
@@ -518,5 +598,6 @@ test('the bundled CLI keeps totals partial when Straddle denies funding events',
   const result = await executeReconcileForWorkbench(payload, env);
   assert.equal(result.definitive, false);
   assert.ok(result.summary?.resources.some(({ resource, status }) => resource === 'funding_events' && status === 'denied'));
-  assert.match(result.lines.join('\n'), /Funding amount: unknown[\s\S]*Refresh command: /);
+  assert.match(reconcileResultLines(result).join('\n'), /Funding amount: unknown[\s\S]*Refresh command: /);
+  assert.ok(result.groups!.some(({ amount }) => amount === undefined), 'an event without a record has no amount, not zero');
 });

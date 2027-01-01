@@ -620,8 +620,14 @@ const sanitizeItems = (items?: readonly ListboxItem[]): readonly ListboxItem[] |
   items?.map(item => ({ value: item.value, label: sanitizeOneLine(item.label) }));
 const sanitizeTreeItems = (items?: readonly TreeItem[]): readonly TreeItem[] | undefined =>
   items?.map(item => ({ ...item, label: sanitizeOneLine(item.label), children: item.children ? sanitizeTreeItems(item.children) : undefined }));
-const sanitizeTableRows = (rows?: readonly TableRow[]): readonly TableRow[] | undefined =>
-  rows?.map(row => ({ value: row.value, cells: row.cells.map(cell => sanitizeOneLine(cell)) }));
+// A long table passes the same rows every frame, so they are cleaned once.
+const cleanRows = new WeakMap<readonly TableRow[], readonly TableRow[]>();
+function sanitizeTableRows(rows?: readonly TableRow[]): readonly TableRow[] | undefined {
+  if (!rows) return undefined;
+  let clean = cleanRows.get(rows);
+  if (!clean) cleanRows.set(rows, clean = rows.map(row => ({ value: row.value, cells: row.cells.map(cell => sanitizeOneLine(cell)) })));
+  return clean;
+}
 const sanitizeFormFields = (fields?: readonly FormField[]): readonly FormField[] | undefined =>
   fields?.map(f => ({ ...f, label: f.label !== undefined ? sanitizeOneLine(f.label) : undefined, placeholder: f.placeholder !== undefined ? sanitizeOneLine(f.placeholder) : undefined, description: f.description !== undefined ? sanitizeOneLine(f.description) : undefined }));
 
@@ -697,7 +703,7 @@ export function StraddleTable(
       });
     }
     Table.Content(root, rect, body);
-    if (!body) drawRowBar(frame, { ...rect, y: rect.y + 1, rows: rect.rows - 1 }, rect.x - 1, rect.y + 1 + Math.max(0, root.api.index()) - root.state.offset, root.core.id);
+    if (!body && props.focusable !== false) drawRowBar(frame, { ...rect, y: rect.y + 1, rows: rect.rows - 1 }, rect.x - 1, rect.y + 1 + Math.max(0, root.api.index()) - root.state.offset, root.core.id);
   });
 }
 
