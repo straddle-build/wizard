@@ -187,7 +187,7 @@ test('plain and small terminals accept questions and open offline playbooks by n
     const output = await interactive(cwd, args, [
       [/0 Exit:/, '1'], [/1/, '\r'], [/Ask about public docs[\s\S]*> /, '\x03'],
       [/0 Exit:/, '4'], [/4/, '\r'], [/Choose \[1\]/, '\r'],
-      [/Enter to return:/, '\r'], [/Choose \[1\]/, '\x1b'],
+      [/2\) Reconcile[\s\S]*Choose \[1\]/, '\r'], [/Investigate payments[\s\S]*Choose \[1\]/, '\x1b'],
       [/0 Exit:/, 'How do holds work?'], [/holds work\?/, '\r'],
       [/No agent ready for Ask[\s\S]*docs\.straddle\.com\/guides\/payments\/statuses[\s\S]*Choose \[1\]/, '\r'],
       [/0 Exit:[\s\S]*holds work\?/, '\x1b'], [/0 Exit:/, '\x1b'],
@@ -470,11 +470,31 @@ test('seven offline guides show evidence and source links without selecting a pr
 
 test('all seven numbered payment guides stay offline with account and process access blocked', async t => {
   const steps: [RegExp, string][] = [[/0 Exit:/, '4'], [/4/, '\r']];
-  for (let i = 1; i <= 7; i++) steps.push([/Choose \[1\]/, String(i)], [new RegExp(String(i)), '\r'], [/Enter to return:/, '\r']);
+  for (let i = 1; i <= 7; i++) {
+    steps.push([/Investigate payments[\s\S]*Choose \[1\]/, String(i)], [new RegExp(String(i)), '\r'],
+      [i === 1 ? /2\) Reconcile[\s\S]*Choose \[1\]/ : /Enter to return:/, '\r']);
+  }
   steps.push([/Choose \[1\]/, '\x1b'], [/0 Exit:/, '\x1b']);
   const output = await interactive(directory(t), ['--plain'], steps, { isolated: true });
   assert.equal(output.match(/Evidence for the investigation:/g)?.length, 7);
   assert.doesNotMatch(output, /Which environment|Preview \w+ payment read/);
+});
+
+test('the reconcile guide and Find both open a local read that starts on Cancel in the current environment', async t => {
+  const cwd = directory(t);
+  const declineRead = (view: Parameters<Extract<Step, Function>>[0]) => {
+    assert.match(view.lines!.join('\n'), /Environment: PRODUCTION[\s\S]*Local store: [\s\S]*straddle reconcile --json --no-input --outstanding/);
+    assert.equal(view.items?.[view.index!]?.label, 'Cancel');
+    return 'Cancel';
+  };
+  const { commands, projects } = await visit(cwd, [
+    'Switch environment', 'Production', 'Investigate', 'Which payments made up a deposit', view => {
+      assert.equal(view.items?.[view.index!]?.label, 'Back');
+      return 'Reconcile';
+    }, 'Outstanding', 'Direct', declineRead, 'Back',
+    'Ctrl+K', { type: 'reconcile a deposit' }, 'Reconcile a deposit', 'Outstanding', 'Direct', declineRead, 'Exit',
+  ], 0, { HOME: cwd, USERPROFILE: cwd });
+  assert.deepEqual({ commands, projects }, { commands: [], projects: [] });
 });
 
 test('Find opens the Production preview without sharing a payment ID with Ask or inspecting a project', async t => {
@@ -830,14 +850,14 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
     [/Checking agents…[\s\S]*1\s*Build/, 'i'],
-    [/Playbooks \(7\)/, async () => {
+    [/R\s*Reconcile/, async () => {
       while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
       return '\x1b';
     }],
     [/2\s*Quickstart/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
-  assert.match(output, /Playbooks \(7\)/);
+  assert.match(output, /R\s*Reconcile/);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });

@@ -35,7 +35,7 @@ Press Down or Enter with an empty question to browse tasks:
 
 - **Build an integration** starts with **Try a Quickstart example**, then a new integration, migration, or adoption. `straddle-wizard quickstart` builds a separate example app from your idea. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
 - **Manage an integration** resumes saved work, adds a capability, or starts an audit, upgrade, or payment review.
-- **Investigate payments** opens seven offline guides and one live read. Each guide describes the evidence you need and runs no account requests. **Check a payment (live read)** reads your account once after you approve a preview. See [Check a payment with a live read](#check-a-payment-with-a-live-read).
+- **Investigate payments** opens seven offline guides. For a [live payment read](#check-a-payment-with-a-live-read), choose **Check payment status** in the full-screen command palette or **Check a payment (live read)** in numbered Home. Wizard reads your account once after you approve the preview.
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
 
 For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
@@ -205,7 +205,7 @@ In interactive Home, choose **Switch environment** beside **Change agent** or op
 
 Production mode is read-only and fail-closed:
 
-- Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
+- Allowed in Production: `go-live`, read-only `audit`, the `upgrade` report, `review`, `investigate`, `reconcile`, `ask`, `doctor`, `status`, `summary`, `log`, `skill list`, offline playbooks, and `resume` for finished or read-only work.
 - Blocked in Production: `quickstart`, `integration`, `setup`, `plan`, `integrate`, `test`, `migrate`, `adopt`, `get-started`, `add`, Audit fixes, guided SDK changes, `install`, `update`, `remove`, `mcp add`, and `mcp remove`. For guided SDK changes, run `straddle-wizard upgrade --env sandbox`. Other blocked tasks offer **Switch to Sandbox and continue** or **Cancel** in interactive sessions.
 
 Production targets your live account in read-only mode, but your coding agent can still run the Straddle CLI directly. Wizard does not sandbox the agent from the CLI.
@@ -449,7 +449,7 @@ straddle-wizard investigate payments --payment-status failed --limit 5
 
 Choose the environment with `--env sandbox` or `--env production`. With no arguments, Wizard asks for the environment and selects Sandbox first. A command that names a target without `--env` follows `STRADDLE_ENVIRONMENT` and defaults to Sandbox. Wizard pins the CLI to that environment's host and rejects a key issued for the other environment (`sk_live_` in Sandbox, `sk_test_` in Production) before it shows the preview.
 
-In a full-screen terminal, a form asks for whatever the command leaves out. Home opens the same form under **Investigate** > **Live Lookup** and shows the result there. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
+In a full-screen terminal, a form asks for whatever the command leaves out. To start it from Home, search for **Check payment status** in the command palette. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
 
 The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the account scope and the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
 
@@ -462,6 +462,45 @@ Each live read runs the Straddle CLI command first and prints a Dashboard link a
 If authentication fails, Wizard suggests `straddle doctor --verify-auth` or piping a key to `straddle auth set-token --stdin` and links to [Dashboard API keys](https://dashboard.straddle.com/api-keys). For a `404`, it suggests `straddle payments --data-source live` with the selected environment and acting account, or the [Payments list](https://dashboard.straddle.com/payments).
 
 In Home, choose **Open in Dashboard** to open a browser. The default is **Back**. After you open the link, Wizard returns to the payment results.
+
+## Reconcile a deposit
+
+`straddle-wizard reconcile` shows which charges and payouts belong to each funding event, and which payments aren't tied to one yet. It runs the bundled Straddle CLI against the records you already synced to this computer. Run one of these commands:
+
+```sh
+straddle-wizard reconcile
+straddle-wizard reconcile --funding-event <id> --env production
+straddle-wizard reconcile --outstanding
+```
+
+In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press `R`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
+
+Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
+
+For Direct accounts, the CLI separates records by environment, not by merchant or API key. If you work with multiple Direct merchants, use a separate `--db` file for each. Wizard can't verify which merchant owns a shared file.
+
+Wizard previews the environment, account, local store, and command, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
+
+### Check whether the totals are complete
+
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Wizard marks totals as partial or unverified if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
+
+Every result also shows when each resource was last synced. Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
+
+- A payment in more than one funding event counts in full under each. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
+- A funding event with no local record has an unknown amount, not a zero amount.
+
+### Refresh local records
+
+When totals are partial, Wizard offers a refresh as a second, separate approval. It downloads every page of payments and funding events for that environment and account, and writes them to the SQLite file named in the preview. It doesn't create or change payments. Wizard never starts a refresh on its own, and **Cancel** is the default.
+
+After a successful refresh, Wizard repeats the read you approved. If Straddle denies a resource or a page limit cuts the sync short, Wizard names the resource and keeps the totals marked as partial. You can also run the refresh command that Wizard prints.
+
+### Use reconcile in scripts
+
+Reading records needs an interactive terminal. With `--json`, Wizard asks its questions on stderr and prints one JSON document on stdout, without offering a refresh. Check that `definitive` is `true` before you use an amount from `result`.
+
+`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It defaults to Direct when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
 
 ### Verified Dashboard links and browser handoffs
 
@@ -566,7 +605,7 @@ With an approved plan and a skills release that includes payment outcomes, `stra
 - **Try a payment outcome (optional experiment)** lets you pick an outcome, such as **The bank returns a payment after I ship**, or describe one in your own words.
 - **Cancel** changes nothing.
 
-Home shows the same choices, with every outcome in your skills release, under **Investigate** > **Outcomes**. What you start there runs without asking again.
+Home shows the same choices, with every outcome in your skills release, under **Workspace** > **Outcomes**. What you start there runs without asking again.
 
 Before an experiment starts, Wizard shows what to expect, what the outcome needs, and what will change. Your agent previews each Sandbox write and asks before it sends it. When you describe your own outcome, your agent checks whether Sandbox can produce it. If it can't, your agent says so and stops instead of trying a different case. Signed sample webhook deliveries aren't live Sandbox transactions.
 

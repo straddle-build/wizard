@@ -84,8 +84,10 @@ async function mountWorkbench(
     run: opts.run ?? (async () => { }),
     platformScope: opts.platformScope,
     loadOutcomeCatalog: opts.loadOutcomeCatalog,
-    previewLiveLookup: opts.previewLiveLookup,
-    executeLiveLookup: opts.executeLiveLookup,
+    previewReconcile: opts.previewReconcile ?? (() => ({ ok: true, lines: [] })),
+    executeReconcile: opts.executeReconcile ?? (async () => ({ code: 0, lines: [] })),
+    previewReconcileSync: opts.previewReconcileSync ?? (() => ({ ok: true, lines: [] })),
+    executeReconcileSync: opts.executeReconcileSync ?? (async () => ({ code: 0, lines: [] })),
     bootstrapSkills: opts.bootstrapSkills,
     openUrl: opts.openUrl,
     inspectRepo: opts.inspectRepo,
@@ -368,7 +370,7 @@ test('a Draft inside a coding agent prepares a handoff until the developer switc
   ]);
 });
 
-test('Files chooses a capability before approval, and Sub-tab moves on to Quickstart', rich, async t => {
+test('Files chooses a capability before approval, and Sub-tab moves on to Quickstart and Outcomes', rich, async t => {
   const cwd = makeTempDir(t);
   const { harness, ctrl, runs } = await mountWorkbench({ cwd, detectAgents: async () => [] });
   t.after(() => ctrl.dispose());
@@ -385,6 +387,10 @@ test('Files chooses a capability before approval, and Sub-tab moves on to Quicks
   assert.deepEqual(runs, []);
   harness.press('s');
   harness.assertContains('L Start');
+  harness.press('s');
+  harness.assertContains('L Launch Sandbox Test');
+  harness.press('s');
+  harness.assertContains('1 Products');
 });
 
 type Harness = Awaited<ReturnType<typeof mountWorkbench>>['harness'];
@@ -457,47 +463,21 @@ test('starting Quickstart from Production switches to Sandbox only after consent
   assert.equal(tasks[0]!.client, 'claude');
 });
 
-test('Live Lookup inherits the saved scope, sends nothing until Read is chosen, and shows the masked result in the tab', rich, async t => {
-  const lookups: { payload: unknown; signal: AbortSignal }[] = [];
-  const opened: string[] = [];
-  let scopeReads = 0;
-  const read = Promise.withResolvers<{ code: number; lines: string[]; dashboardUrl: string }>();
-  const { harness, ctrl, runs, tasks } = await mountWorkbench({
-    cwd: makeTempDir(t), detectAgents: async () => [],
-    platformScope: () => { scopeReads += 1; return { integrationType: 'direct' }; },
-    previewLiveLookup: payload => ({ ok: true, lines: [`Environment: ${payload.environment}`, 'Command: straddle payments --data-source live'] }),
-    executeLiveLookup: (payload, signal) => { lookups.push({ payload, signal }); return read.promise; },
-    openUrl: url => { opened.push(url); return true; },
-  });
-  assert.equal(scopeReads, 0, 'Home reads no account scope');
+test('a live payment read leaves the Workbench for the investigate command, and only after approval', rich, async t => {
+  const { harness, ctrl, runs } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [] });
+  t.after(() => ctrl.dispose());
   harness.press('ctrl+p');
   harness.type('investigate live');
   harness.press('enter');
-  assert.equal(ctrl.getActiveTab(), 'Investigate');
-  assert.ok(scopeReads > 0);
-  harness.assertAbsent('Platform (SaaS)');
-  harness.press('l');
-  harness.assertContains('Command: straddle payments --data-source live');
-  harness.press(']');
-  assert.equal(ctrl.getActiveTab(), 'Investigate', 'the preview keeps every key');
+  harness.assertContains('straddle-wizard investigate');
   harness.press('enter');
-  harness.assertAbsent('Command: straddle payments');
-  assert.equal(lookups.length, 0);
-  harness.press('l');
+  assert.deepEqual(runs, []);
+  harness.press('ctrl+p');
+  harness.type('investigate live');
+  harness.press('enter');
   harness.press('down');
   harness.press('enter');
-  assert.deepEqual(lookups.map(({ payload }) => payload), [{ environment: 'sandbox', target: { kind: 'payments', limit: 10 }, integrationType: 'direct' }]);
-  harness.assertContains('Reading once in Sandbox');
-  read.resolve({ code: 0, lines: ['Paykey: ****863'], dashboardUrl: 'https://dashboard.straddle.com/payments' });
-  await new Promise(resolve => setImmediate(resolve));
-  harness.redraw();
-  harness.assertContains('Paykey: ****863');
-  harness.press('o');
-  assert.deepEqual(opened, ['https://dashboard.straddle.com/payments']);
-  assert.deepEqual(runs, []);
-  assert.deepEqual(tasks, []);
-  ctrl.dispose();
-  assert.equal(lookups[0]!.signal.aborted, true, 'closing Wizard stops a running read');
+  assert.deepEqual(runs, [{ args: ['investigate'], project: undefined }]);
 });
 
 test('Outcomes lists the whole catalog once the skills arrive and starts one typed task after Cancel is passed over', rich, async t => {
@@ -505,18 +485,30 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN });
   const fetched = Promise.withResolvers<void>();
   let ready = false;
+  let catalogReads = 0;
   const { harness, ctrl, runs, tasks } = await mountWorkbench({
     cwd, detectAgents: async () => [],
     bootstrapSkills: () => fetched.promise,
-    loadOutcomeCatalog: () => ready
-      ? loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() })
-      : { kind: 'unavailable', reason: 'No verified plugin yet.' },
+    loadOutcomeCatalog: () => {
+      catalogReads += 1;
+      return ready
+        ? loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() })
+        : { kind: 'unavailable', reason: 'No verified plugin yet.' };
+    },
   });
   t.after(() => ctrl.dispose());
   harness.press('f2');
   harness.press('enter');
   harness.press('escape');
+  assert.equal(catalogReads, 0, 'Home reads no outcome catalog');
+  harness.press('d');
+  harness.press('s');
+  harness.press('s');
+  harness.assertContains('L Start');
+  assert.equal(catalogReads, 0, 'Draft, Files and Quickstart do not need the outcome catalog');
+  harness.press('escape');
   harness.press('o');
+  assert.equal(ctrl.getActiveTab(), 'Workspace');
   harness.assertContains('No verified plugin yet.');
   ready = true;
   fetched.resolve();
@@ -529,6 +521,8 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   harness.assertAbsent('more');
   harness.press('enter');
   harness.assertContains('Try this outcome?');
+  harness.press(']');
+  assert.equal(ctrl.getActiveTab(), 'Workspace', 'the approval keeps every key');
   harness.press('enter');
   assert.equal(tasks.length, 0);
   harness.press('down');
@@ -560,7 +554,32 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   assert.deepEqual(runs, []);
 });
 
-test('the real host previews a lookup without a request, and names why a lookup or the catalog is unavailable', async t => {
+test('a corrupt cache lock leaves Workspace usable and reports catalog failure in Outcomes', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { '.cache/straddle-wizard/release.json.sqlite': 'corrupt', [INTEGRATION_PLAN]: APPROVED_PLAN });
+  const { Workspace } = await import('../src/preview.ts');
+  const workspace = new Workspace({
+    show() { assert.fail('Expected the Workbench host'); }, release() { },
+    async runWorkbench(opts) {
+      const { harness, ctrl } = await mountWorkbench({ ...opts, detectAgents: async () => [] });
+      t.after(() => ctrl.dispose());
+      harness.press('f2');
+      harness.press('enter');
+      harness.press('d');
+      harness.assertContains('1 Products');
+      harness.press('s');
+      harness.press('s');
+      harness.assertContains('L Start');
+      harness.press('escape');
+      harness.press('o');
+      harness.assertContains('Cannot read the outcome catalog');
+      return 0;
+    },
+  });
+  await workspace.home({ repo: cwd, env: { HOME: cwd, STRADDLE_WIZARD_OFFLINE: '1' } }, async () => { });
+});
+
+test('the real host reconciles the local store after a preview, and names why a target or the catalog is unavailable', async t => {
   const cwd = makeTempDir(t);
   writeFiles(cwd, { '.config/straddle/platform.toml': "integration_type = 'saas'\ncurrent_account = 'tenantB'\n" });
   const env = { HOME: cwd, USERPROFILE: cwd, STRADDLE_API_KEY: 'sk_test_synthetic', STRADDLE_WIZARD_OFFLINE: '1' };
@@ -574,18 +593,25 @@ test('the real host previews a lookup without a request, and names why a lookup 
     else assert.equal(catalog.kind, 'unavailable');
   }
   assert.deepEqual(host!.platformScope!(), { integrationType: 'saas', currentAccount: 'tenantB' });
-  const target = { kind: 'payments', limit: 10 } as const;
-  const preview = host!.previewLiveLookup!({ environment: 'sandbox', target, integrationType: 'saas', accountId: 'tenantA' });
-  assert.match(preview.ok ? preview.lines.join('\n') : preview.message, /account tenantA[\s\S]*--account tenantA/);
+  const target = { environment: 'sandbox', mode: 'all', integrationType: 'saas', accountId: 'tenantA' } as const;
+  for (const preview of [host!.previewReconcile(target), host!.previewReconcileSync(target)]) {
+    assert.match(preview.ok ? preview.lines.join('\n') : preview.message, /account tenantA[\s\S]*--account tenantA/);
+  }
+  const unsynced = await host!.executeReconcile(target, t.signal);
+  assert.equal(unsynced.code, 0, unsynced.lines.join('\n'));
+  assert.equal(unsynced.definitive, false);
+  assert.deepEqual(unsynced.summary?.resources.map(({ status }) => status), ['never_synced', 'never_synced']);
   for (const [payload, expected] of [
-    [{ environment: 'sandbox', target, integrationType: 'saas' }, /explicit --account/],
-    [{ environment: 'sandbox', target, integrationType: 'direct' }, /conflicts with platform\.toml/],
-    [{ environment: 'production', target, integrationType: 'saas', accountId: 'tenantA' }, /Production key/],
+    [{ ...target, accountId: undefined }, /--account/],
+    [{ ...target, integrationType: 'direct', accountId: undefined }, /conflicts with platform\.toml/],
+    [{ ...target, environment: 'production' }, /Production key/],
   ] as const) {
-    const refused = host!.previewLiveLookup!(payload);
-    assert.ok(!refused.ok);
-    assert.match(refused.message, expected);
-    assert.equal((await host!.executeLiveLookup!(payload, t.signal)).code, 2);
+    for (const refused of [host!.previewReconcile(payload), host!.previewReconcileSync(payload)]) {
+      assert.ok(!refused.ok);
+      assert.match(refused.message, expected);
+    }
+    assert.equal((await host!.executeReconcile(payload, t.signal)).code, 2);
+    assert.equal((await host!.executeReconcileSync(payload, t.signal)).code, 2);
   }
 });
 
@@ -1162,20 +1188,20 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.press('enter');
   assert.deepEqual(runs.at(-1), { args: ['mcp', 'add', '--client', 'codex'], project: undefined });
 
-  // Palette playbook routes straight to Investigate -> Playbooks without launching
+  // Palette playbook routes straight to Investigate without launching
   const runsBefore = runs.length;
   harness.press('ctrl+p');
   harness.type('Reconcile payments');
   harness.press('enter');
   assert.equal(ctrl.getActiveTab(), 'Investigate');
-  harness.assertContains('Playbooks (7)');
   harness.assertContains('Reconcile payments');
+  harness.assertContains('R Reconcile');
   assert.equal(runs.length, runsBefore);
 });
 
 // ---------- 8. 80x24 Inspector modal vs >=96 inline, Production Switch-to-Sandbox Cancel default, Draft, Investigate, Agent save warning ----------
 
-test('Inspector adapts across 80x24 modal and >=96 inline, Production gates default to Cancel, Draft preserves dirty edits across refresh, and Live Lookup avoids double approval or fake data', rich, async t => {
+test('Inspector adapts across 80x24 modal and >=96 inline, Production gates default to Cancel, and Draft preserves dirty edits across refresh', rich, async t => {
   const cwd = makeTempDir(t);
   const readOnlyConfig = join(cwd, 'not-a-dir');
   writeFileSync(readOnlyConfig, 'block mkdir');
@@ -1258,14 +1284,6 @@ test('Inspector adapts across 80x24 modal and >=96 inline, Production gates defa
   assert.match(harness.text(), unedited('1 Products +Charges'));
   harness.assertAbsent('Products: Charges → Payouts only');
   harness.press('f7'); // Close inspector
-
-  // Investigate -> Live Lookup: zero fake ****4821/Direct account data and zero double approval
-  harness.press(']'); // Investigate
-  assert.equal(ctrl.getActiveTab(), 'Investigate');
-  harness.press('s'); // Live Lookup
-  harness.assertContains('L Preview');
-  harness.assertAbsent('****4821');
-  assert.equal(runs.length, 0);
 
   // Agent Picker save failure preserves warning toast (not overwritten by success toast)
   harness.press('f5');

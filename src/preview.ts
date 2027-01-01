@@ -15,7 +15,7 @@ import { wizardCommandPrefix } from './command.ts';
 import { deliveryLines, persistDelivery, repoDelivery, resolveDelivery, savedDelivery, type Delivery, type SavedDelivery } from './delivery.ts';
 import type { RepoFacts } from './discovery.ts';
 import { SDK_FOR_LANGUAGE, agentPicker, detectSdkForContext, fields, initialDraftAnswers, IntegrationDraft, labels, setupCatalog, type Answers } from './integration-draft.ts';
-import { executeInvestigation, prepareInvestigation, readPlatformScope } from './investigate.ts';
+import { readPlatformScope } from './investigate.ts';
 import {
   diagnoseSavedStop, isGuidedUpgrade, observedRun, pendingSkillsFor, prepareBundle, resume, retryStep, savedProgressItems, savedStatus, setupReadinessView, start,
   type JourneyOptions,
@@ -26,6 +26,9 @@ import { INTEGRATION_PLAN, MIGRATION_PLAN, programSkills, type ProgramName, type
 import { formatProgramRunStatus, formatRunStatus, planApprovalStatus, progress, stepRecord } from './progress.ts';
 import { isAdoptedReceipt, loadReceipt, type Choices, type Receipt } from './receipt.ts';
 import { readinessSource, reconcileReadiness, upfrontSetupPlan, type ReadinessSnapshot, type UpfrontSetupAction, type UpfrontSetupPlan } from './readiness.ts';
+import {
+  executeReconcileForWorkbench, executeReconcileSyncForWorkbench, previewReconcileForWorkbench, previewReconcileSyncForWorkbench,
+} from './reconcile.ts';
 import { buildStopRecoveryView, formatStopRecoveryLines, type StopRecoveryActionId } from './recovery.ts';
 import { computeRevisionImpact, formatRevisionLines, onboardingOverview, privacyLines, sdkRecommendation, type DraftSnapshot } from './revision.ts';
 import { cliStore, modelMatches, sandboxEnv, verifySandbox, type SandboxSession } from './sandbox.ts';
@@ -333,17 +336,18 @@ export class Workspace extends Prompter {
         bootstrapSkills,
         platformScope: () => readPlatformScope(opts.env),
         loadOutcomeCatalog: () => {
-          const check = opts.bundlePath ? loadLocalBundle(opts.bundlePath) : loadCachedRelease(opts.env);
-          return check.ok ? loadOutcomeCatalog(check.bundle) : { kind: 'unavailable', reason: clean(check.reason) };
+          try {
+            const check = opts.bundlePath ? loadLocalBundle(opts.bundlePath) : loadCachedRelease(opts.env);
+            return check.ok ? loadOutcomeCatalog(check.bundle) : { kind: 'unavailable', reason: clean(check.reason) };
+          } catch (error) {
+            if (!(error instanceof Error && ('errno' in error || 'errcode' in error))) throw error;
+            return { kind: 'unavailable', reason: `Cannot read the outcome catalog: ${clean(error.message)}` };
+          }
         },
-        previewLiveLookup: payload => {
-          const prepared = prepareInvestigation(payload, opts.env);
-          return prepared.ok ? { ok: true, lines: prepared.previewLines } : prepared;
-        },
-        executeLiveLookup: async (payload, signal) => {
-          const prepared = prepareInvestigation(payload, opts.env);
-          return prepared.ok ? executeInvestigation(prepared.plan, opts.env, undefined, signal) : { code: 2, lines: [prepared.message] };
-        },
+        previewReconcile: payload => previewReconcileForWorkbench(payload, opts.env),
+        executeReconcile: (payload, signal) => executeReconcileForWorkbench(payload, opts.env, signal),
+        previewReconcileSync: payload => previewReconcileSyncForWorkbench(payload, opts.env),
+        executeReconcileSync: (payload, signal) => executeReconcileSyncForWorkbench(payload, opts.env, signal),
         ask: (question, client, signal, onUpdate, confirmDownload) => inlineAnswer(
           question, { env: opts.env, bundlePath: opts.bundlePath, client }, signal, confirmDownload, onUpdate,
         ),

@@ -105,12 +105,6 @@ export type LiveLookupPreview =
   | { readonly ok: true; readonly lines: readonly string[] }
   | { readonly ok: false; readonly message: string };
 
-export interface LiveLookupResult {
-  readonly code: number;
-  readonly lines: readonly string[];
-  readonly dashboardUrl?: string;
-}
-
 export const RECENT_PAYMENTS = 10;
 
 export const LOOKUP_TARGETS: readonly { readonly value: LiveLookupSubmitPayload['target']['kind']; readonly label: string }[] = [

@@ -37,7 +37,6 @@ test('the versioned catalog covers the public programs, direct tools and command
     }
     if (action.interactive_only) {
       assert.ok(action.handoff, action.id);
-      assert.equal(action.json_supported, false, action.id);
       assert.ok(!action.flags.includes('--ci'), action.id);
     }
   }
@@ -125,7 +124,7 @@ test('JSON support does not imply read-only, noninteractive approval or a headle
   const jsonActions = catalog.actions.filter(action => action.json_supported).map(action => action.id);
   assert.deepEqual(new Set(jsonActions), new Set([
     'status', 'doctor', 'mcp.tutorial', 'skill.list', 'review', 'summary', 'upgrade.json', 'agent-context', 'which',
-    'playbook.list', ...PLAYBOOKS.map(guide => guide.id),
+    'playbook.list', ...PLAYBOOKS.map(guide => guide.id), 'reconcile',
   ]));
   const review = byId.get('review')!;
   assert.deepEqual(review.argv, ['straddle-wizard', 'review', '--base', '<ref>']);
@@ -447,6 +446,20 @@ test('the live payment read advertises its environments, target and filters sepa
   assert.match(action.approval, /preview.*Sandbox or Production.*account.*Cancel.*default.*--yes is not accepted/i);
   assert.match(action.handoff!, /terminal/i);
   assert.ok(!byId.get('playbook.list')!.next.includes(action.id));
+});
+
+test('reconcile advertises its local reads and the refresh that writes them, apart from the guide of the same name', () => {
+  const action = byId.get('reconcile')!;
+  assert.deepEqual(action.argv, ['straddle-wizard', 'reconcile']);
+  for (const flag of ['--funding-event', '--outstanding', '--db', '--dry-run', '--env', '--account', '--integration-type', '--json']) {
+    assert.ok(action.flags.includes(flag), flag);
+  }
+  assert.deepEqual(action.effects, ['cli_check', 'local_store_read', 'optional_account_read', 'optional_local_store_write']);
+  assert.equal(action.interactive_only, true);
+  assert.equal(action.json_supported, true);
+  assert.match(action.handoff!, /reconcile in a terminal.*--dry-run/);
+  assert.match(action.approval, /writes the local store and needs its own preview and approval.*Cancel.*default.*--yes is not accepted/);
+  assert.equal(byId.get('playbook.reconcile-payments')!.availability, 'guide_only');
 });
 
 test('the plain summary explains scope and the JSON catalog covers every public route', () => {

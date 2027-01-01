@@ -8,9 +8,7 @@ import { buildAgentContext } from '../agent-context.ts';
 import { CLIENT_LABEL, MCP_CLIENT_LABEL, type ClientName, type McpClientName } from '../clients.ts';
 import { wizardCommandTokens } from '../command.ts';
 import { savedWorkSummary, skillsBootstrap, type SavedWorkSummary } from '../home.ts';
-import type {
-  LiveLookupScopeInfo, LiveLookupSubmitPayload, OutcomeSubmitPayload, QuickstartSubmitPayload,
-} from '../interactive-models.ts';
+import type { LiveLookupScopeInfo, OutcomeSubmitPayload, QuickstartSubmitPayload } from '../interactive-models.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { Input, Output } from '../terminal.ts';
 import { inspectApprovedPlans, type ApprovedPlans, type OutcomeCatalog } from '../test-scenarios.ts';
@@ -23,7 +21,7 @@ import { clean } from '../workspace-screen.ts';
 import { agentBadgeFor, createActionRouter, HOME_KEYS } from './actions.ts';
 import { createFilesViewController, inspectWorkbenchRepo } from './files-view.ts';
 import { createHomeViewController } from './home-view.ts';
-import { createInvestigateViewController } from './investigate-view.ts';
+import { createInvestigateViewController, type InvestigateViewContext } from './investigate-view.ts';
 import { buildPaletteEntries } from './modal-palette.ts';
 import { renderWorkbenchModal, type ModalState } from './modals.ts';
 import { createSetupViewController, type SandboxKeyStatus, type SetupClientAction } from './setup-view.ts';
@@ -86,10 +84,12 @@ export function createWorkbenchController(
 
   const skills = skillsBootstrap(opts.bootstrapSkills, () => {
     outcomeCatalog = undefined;
-    refreshInvestigate();
+    refreshTab();
     redraw?.();
   });
-  const lookupAbort = new AbortController();
+  // Exiting Wizard stops a running reconcile or refresh.
+  const exitAbort = new AbortController();
+  const untilExit = (signal: AbortSignal) => AbortSignal.any([exitAbort.signal, signal]);
   let detectAbort = new AbortController();
   let detection: Promise<readonly AgentReadiness[]> = Promise.resolve([]);
   let askAbort: AbortController | null = null;
@@ -113,14 +113,14 @@ export function createWorkbenchController(
       : activeTab === 'Workspace' ? workspaceView.focusTarget()
         : activeTab === 'Investigate' ? investigateView.focusTarget() : setupView.focusTarget();
   const closeModal = () => { modal = { kind: 'none' }; focus.restore(currentFocusTarget()); redraw?.(); };
-  const dialogOpen = () => modal.kind !== 'none' || (activeTab === 'Investigate' && investigateView.dialogOpen());
+  const tabDialogOpen = () =>
+    (activeTab === 'Investigate' && investigateView.dialogOpen()) || (activeTab === 'Workspace' && workspaceView.dialogOpen());
+  const dialogOpen = () => modal.kind !== 'none' || tabDialogOpen();
 
-  // Investigate reads the CLI's account scope, the outcome catalog and the approved plans only while it is open, so
-  // Home starts without touching any of them.
-  const refreshInvestigate = () => {
-    if (activeTab !== 'Investigate') return;
-    platformScope = opts.platformScope?.();
-    outcomeCatalog ??= opts.loadOutcomeCatalog?.();
+  // Home starts without reading account scope or approved plans.
+  const refreshTab = () => {
+    if (activeTab === 'Investigate') platformScope = opts.platformScope?.();
+    if (activeTab !== 'Workspace') return;
     approvedPlans = snapshot ? inspectApprovedPlans(snapshot.root, snapshot.receipt?.exclude ?? []) : undefined;
   };
 
@@ -172,15 +172,15 @@ export function createWorkbenchController(
     snapshot = next;
     savedWork = next ? savedWorkSummary(next.root, opts.env, next.planLog) : { kind: 'none' };
     workspaceView.setSnapshot(next, currentActiveAgent());
-    refreshInvestigate();
+    refreshTab();
     redraw?.();
   };
 
   const performInspect = (dir: string, pendingTab?: WorkspaceSubTab, pendingLaunch?: WorkbenchLaunchRequest) => {
     try {
       const next = inspectRepo(dir);
-      applySnapshot(next);
       if (pendingTab) { activeTab = 'Workspace'; workspaceView.setSubTab(pendingTab); }
+      applySnapshot(next);
       if (pendingLaunch) openModal({ kind: 'launch', request: { ...pendingLaunch, dir: next.root }, selectedIndex: 0 });
       else { closeModal(); showToast(`Inspected ${clean(basename(next.root))}`, 'success'); }
     } catch (err) {
@@ -189,14 +189,18 @@ export function createWorkbenchController(
     }
   };
 
+  const showTab = () => {
+    refreshTab();
+    focus.request(currentFocusTarget());
+    redraw?.();
+  };
+
   const setActiveTab = (next: ShellTab) => {
     if (dialogOpen()) return;
     interacted = true;
     activeTab = next;
     if (next === 'Setup') ensureSandboxKeyStatus();
-    refreshInvestigate();
-    focus.request(currentFocusTarget());
-    redraw?.();
+    showTab();
   };
 
   const requireSandbox = (taskLabel: string, proceed: () => void) => {
@@ -256,28 +260,25 @@ export function createWorkbenchController(
       openModal({ kind: 'launch', request: { ...req, dir: req.projectScoped ? (req.dir ?? snapshot?.root) : undefined }, selectedIndex: 0 });
     },
     dispatchCommand: requestRun,
+    openWorkspaceSubTab(sub) {
+      activeTab = 'Workspace';
+      workspaceView.setSubTab(sub);
+      showTab();
+    },
     openPlaybook(id) {
       activeTab = 'Investigate';
-      refreshInvestigate();
       investigateView.selectPlaybook(id);
-      focus.request(investigateView.focusTarget());
+      showTab();
     },
-    openQuickstart() {
-      activeTab = 'Workspace';
-      workspaceView.setSubTab('quickstart');
-      focus.request(workspaceView.focusTarget());
-      redraw?.();
-    },
-    openDraft() {
-      activeTab = 'Workspace';
-      workspaceView.setSubTab('draft');
-      focus.request(workspaceView.focusTarget());
-    },
-    openInvestigateTab(sub) {
+    openReconcile() {
       activeTab = 'Investigate';
-      refreshInvestigate();
-      investigateView.setSubTab(sub);
-      focus.request(investigateView.focusTarget());
+      investigateView.openReconcile();
+      showTab();
+    },
+    openInvestigateTab() {
+      activeTab = 'Investigate';
+      investigateView.selectPlaybook();
+      showTab();
     },
     openSetupTab: () => setActiveTab('Setup'),
   });
@@ -288,27 +289,29 @@ export function createWorkbenchController(
       badge,
       homeCtx: { snapshot, savedWork, environment, agentSummary: badge, mono, onAction: (action: Parameters<typeof handleHomeAction>[0]) => { interacted = true; handleHomeAction(action); } },
       wsCtx: {
-        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, focus,
+        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, inspectorOpen, focus, approvedPlans,
+        get outcomeCatalog() { return outcomeCatalog ??= opts.loadOutcomeCatalog?.(); },
         onRequestInspect: (targetTab?: WorkspaceSubTab) => openModal({
           kind: 'inspect', path: snapshot?.root ?? opts.cwd, editingPath: false, pathInput: snapshot?.root ?? opts.cwd, selectedIndex: 0, pendingTab: targetTab,
         }),
         onLaunchIntegration: (payload: DraftLaunchPayload) => requestAction('integration', payload),
         onLaunchQuickstart: launchQuickstart,
+        onLaunchOutcomes: launchOutcomes,
+        onRequireSandbox: requireSandbox,
         onOpenPrivacy: () => openModal({ kind: 'privacy' }),
         onRequestAddCapability: () => handleHomeAction('add'),
         onDiffModeChange: (active: boolean) => { if (active) inspectorOpen = false; frame.redraw(); },
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       invCtx: {
-        env: opts.env, snapshot, environment, mono, inspectorOpen, platformScope, outcomeCatalog, approvedPlans,
-        previewLiveLookup: opts.previewLiveLookup,
-        executeLiveLookup: opts.executeLiveLookup && ((payload: LiveLookupSubmitPayload) => opts.executeLiveLookup!(payload, lookupAbort.signal)),
+        env: opts.env, environment, mono, inspectorOpen, platformScope,
+        previewReconcile: opts.previewReconcile,
+        executeReconcile: (payload, signal) => opts.executeReconcile(payload, untilExit(signal)),
+        previewReconcileSync: opts.previewReconcileSync,
+        executeReconcileSync: (payload, signal) => opts.executeReconcileSync(payload, untilExit(signal)),
         openUrl: opts.openUrl,
-        onLaunchLiveLookup: () => requestAction('investigate.live'),
-        onLaunchOutcomes: launchOutcomes,
-        onRequireSandbox: requireSandbox,
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
-      },
+      } satisfies InvestigateViewContext,
       setupCtx: {
         snapshot, readiness, activeAgent: currentActiveAgent(), sandboxKeyStatus, mono,
         onClientAction: (action: SetupClientAction, client: McpClientName) => requestAction(action, { clientOverride: client }),
@@ -322,7 +325,9 @@ export function createWorkbenchController(
     switch (activeTab) {
       case 'Home': return { footerEntries: HOME_KEYS, inspectorTitle: 'Inspector', rightHint: 'Esc Exit' };
       case 'Setup': return { footerEntries: setupView.footerEntries(), inspectorTitle: `Inspector · ${MCP_CLIENT_LABEL[setupView.selectedClient()]}`, rightHint: 'Esc Home' };
-      case 'Investigate': return { footerEntries: investigateView.footerEntries(), inspectorTitle: investigateView.inspectorTitle(), rightHint: 'Esc Home' };
+      case 'Investigate': return {
+        footerEntries: investigateView.footerEntries(), inspectorTitle: investigateView.inspectorTitle(), rightHint: `Esc ${investigateView.escapeLabel() ?? 'Home'}`,
+      };
       case 'Workspace': return { inspectorTitle: workspaceView.inspectorTitle(snapshot) };
     }
   };
@@ -347,7 +352,7 @@ export function createWorkbenchController(
     refreshAfterRun() {
       if (!sessionOnly) savedAgent = loadAgentPreference(opts.env);
       outcomeCatalog = undefined;
-      refreshInvestigate();
+      refreshTab();
       if (snapshot) {
         try { applySnapshot(inspectRepo(snapshot.root)); } catch { /* Keep previous snapshot if dir disappeared. */ }
       }
@@ -360,7 +365,7 @@ export function createWorkbenchController(
     dispose() {
       detectAbort.abort();
       skills.stop();
-      lookupAbort.abort();
+      exitAbort.abort();
       askAbort?.abort();
       askAbort = null;
     },
@@ -409,6 +414,7 @@ export function createWorkbenchController(
         },
         renderDialog: screenRect => {
           if (modal.kind === 'none' && activeTab === 'Investigate') investigateView.renderDialog(frame, screenRect, invCtx);
+          if (modal.kind === 'none' && activeTab === 'Workspace') workspaceView.renderDialog(frame, screenRect, wsCtx);
           renderWorkbenchModal(frame, screenRect, modal, {
             opts, entries: paletteEntries, mono, launcher, savedAgent, readiness,
             waitForReadiness: () => detection,

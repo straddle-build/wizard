@@ -37,6 +37,7 @@ import {
 } from './playbooks.ts';
 import { WIZARD_DIR, loadReceipt, receiptExcludes, type Mode } from './receipt.ts';
 import { ReceiptConflict } from './receipt-store.ts';
+import { reconcileOptions, runReconcileCommand } from './reconcile.ts';
 import { StateFileError } from './state-files.ts';
 import {
   formatReviewSummary, hasReview, readReviewedUnifiedDiff, reviewErrorResult, reviewScrollbackDocument, runStandaloneReview, validateBaseRef,
@@ -86,6 +87,10 @@ ${' '.repeat(prefix.length + 29)}Run isolated read-only payment review on git di
       Scope: --integration-type direct|saas|marketplace. Platforms need --account <id>.
       Payments: --external-id <id>, --customer-id <id>, --payment-status <status>, --payment-type charge|payout, --limit 1..25 (default 10, newest first).
       Interactive approval is required. Piped input and --yes exit with code 2 without reading payments.
+  ${prefix} reconcile [--json]        Match synced payments to funding events from the Straddle CLI's local records, after you approve the preview
+      One view: --funding-event <id> or --outstanding. Without either, Wizard asks.
+      Scope: --env sandbox|production, --integration-type direct|saas|marketplace, --account <id> for platforms, --db <path> for another local store.
+      Refreshing local records is a separate approval. --dry-run prints the command without reading records or asking.
   ${prefix} ask <question>            Ask a Straddle question using your local coding agent (Claude Code or Codex) and public Docs MCP
       Codex runs in a read-only sandbox. ${CODEX_ASK_PERMISSIONS}
   ${prefix} skill list [--json]       List all skills in the resolved Straddle plugin bundle
@@ -114,8 +119,8 @@ Options
   --bundle <path>     Use this local Straddle skills directory instead of a plugin release, for testing (or STRADDLE_WIZARD_BUNDLE)
   --exclude <glob>    Extra sensitive path I never open (repeatable, or STRADDLE_WIZARD_EXCLUDE=a,b)
   --yes               Approve setup checks, the ask skills download, and install/update/remove/mcp commands
-  --dry-run           Print the ${prefix} mcp add/remove plan without modifying anything
-  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, review, summary, upgrade, agent-context, and which`;
+  --dry-run           Print the ${prefix} mcp add/remove plan or the ${prefix} reconcile command without modifying anything
+  --json              Machine-readable output for status, doctor, mcp tutorial, skill list, playbook, reconcile, review, summary, upgrade, agent-context, and which`;
 }
 
 function fail(message: string, code = 2): never {
@@ -132,12 +137,65 @@ function failDiscovery(json: boolean, code: Parameters<typeof formatDiscoveryErr
   process.stdout.write(`${formatDiscoveryError(code, message, choices)}\n`);
   process.exit(exitCode);
 }
+const COMMAND_OPTIONS = { investigate: investigationOnlyOptions, reconcile: reconcileOptions };
+const reconcileUsage = () => `Use ${prefix} reconcile [--funding-event <id> | --outstanding] [--env sandbox|production] [--integration-type direct|saas|marketplace] [--account <id>] [--db <path>] [--dry-run] [--json] [--plain].`;
+
+function rejectMisplacedOption(command: string | undefined, options: readonly string[]) {
+  for (const option of options) {
+    const owners = Object.entries(COMMAND_OPTIONS).filter(([, supported]) => Object.hasOwn(supported, option)).map(([name]) => name);
+    if (owners.length && !owners.some(name => name === command)) {
+      throw new Error(`--${option} is only supported with ${owners.map(name => `${prefix} ${name}`).join(' and ')}.`);
+    }
+  }
+}
+
+function firstPositional(rawArgs: readonly string[]): string | undefined {
+  const valueFlags = new Set(['--env', '--dir', '--client', '--mode', '--base', '--bundle', '--exclude']);
+  for (const [option, { type }] of Object.entries({ ...investigationOnlyOptions, ...reconcileOptions })) {
+    if (type === 'string') valueFlags.add(`--${option}`);
+  }
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (valueFlags.has(arg)) i++;
+    else if (!arg.startsWith('-')) return arg;
+  }
+}
+
+// The one-line usage for commands that answer a bad option themselves, as JSON when asked.
+function optionUsage(command: string | undefined): string | undefined {
+  switch (command) {
+    case 'reconcile': return `Invalid reconcile arguments. ${reconcileUsage()}`;
+    case 'agent-context': return `Use ${prefix} agent-context [--json] [--plain] [--bundle <path>].`;
+    case 'which': return `Use ${prefix} which <query> [--json] [--plain] [--bundle <path>].`;
+    case 'playbook': return `Invalid option. \`${prefix} playbook\` accepts only \`--json\` and \`--plain\`.`;
+    default: return undefined;
+  }
+}
+
+function failArgs(rawArgs: readonly string[], message: string): never {
+  const command = firstPositional(rawArgs);
+  const json = rawArgs.includes('--json');
+  const shortUsage = optionUsage(command);
+  if (shortUsage) failDiscovery(json, 'unsupported_option', shortUsage);
+  if (command === 'investigate') {
+    fail(`Invalid investigate arguments. Use ${prefix} investigate [charge <id> | payout <id> | payments] [--env sandbox|production] [--account <id>] [--plain]. See --help for filters.`);
+  }
+  if (command === 'ask' || (command === 'skill' && rawArgs.includes(ASK_SKILL))) {
+    fail(`Use ${prefix} ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].`);
+  }
+  if (command === 'review' && json) {
+    emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
+  }
+  return fail(`${message}\n\n${usage(env)}`);
+}
+
 function readArgs() {
   try {
     const parsed = parseArgs({
       allowPositionals: true,
       options: {
         ...investigationOnlyOptions,
+        ...reconcileOptions,
         env: { type: 'string' },
         preview: { type: 'boolean' },
         plain: { type: 'boolean' },
@@ -157,41 +215,10 @@ function readArgs() {
         version: { type: 'boolean', short: 'v' },
       },
     });
-    if (parsed.positionals[0] !== 'investigate') {
-      const unsupported = Object.keys(parsed.values).find(key => Object.hasOwn(investigationOnlyOptions, key));
-      if (unsupported) throw new Error(`--${unsupported} is only supported with ${prefix} investigate.`);
-    }
+    rejectMisplacedOption(parsed.positionals[0], Object.keys(parsed.values));
     return parsed;
   } catch (error) {
-    const rawArgs = process.argv.slice(2);
-    const valueFlags: Record<string, true> = { '--env': true, '--dir': true, '--client': true, '--mode': true, '--base': true, '--bundle': true, '--exclude': true };
-    for (const option of Object.keys(investigationOnlyOptions)) valueFlags[`--${option}`] = true;
-    let firstCommand: string | undefined;
-    for (let i = 0; i < rawArgs.length; i++) {
-      const arg = rawArgs[i]!;
-      if (Object.hasOwn(valueFlags, arg)) { i++; continue; }
-      if (!arg.startsWith('-')) { firstCommand = arg; break; }
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    if (firstCommand === 'investigate') {
-      fail(`Invalid investigate arguments. Use ${prefix} investigate [charge <id> | payout <id> | payments] [--env sandbox|production] [--account <id>] [--plain]. See --help for filters.`);
-    }
-    if (firstCommand === 'agent-context') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} agent-context [--json] [--plain] [--bundle <path>].`);
-    }
-    if (firstCommand === 'which') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Use ${prefix} which <query> [--json] [--plain] [--bundle <path>].`);
-    }
-    if (firstCommand === 'playbook') {
-      failDiscovery(rawArgs.includes('--json'), 'unsupported_option', `Invalid option. \`${prefix} playbook\` accepts only \`--json\` and \`--plain\`.`);
-    }
-    if (firstCommand === 'ask' || (firstCommand === 'skill' && rawArgs.includes(ASK_SKILL))) {
-      fail(`Use ${prefix} ask <question> [--client claude|codex] [--bundle <path>] [--plain] [--yes].`);
-    }
-    if (firstCommand === 'review' && rawArgs.includes('--json')) {
-      emitReviewJson(reviewErrorResult({ repo: process.cwd(), baseRef: '', ci: rawArgs.includes('--ci'), exitCode: 2 }, message));
-    }
-    return fail(`${message}\n\n${usage(env)}`);
+    return failArgs(process.argv.slice(2), error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -314,6 +341,16 @@ if (positionals[0] === 'investigate') {
   if (result.lines.length) say(result.lines.join('\n'));
   await new Promise<void>(done => process.stdout.write('', () => done()));
   process.exit(0);
+}
+
+if (positionals[0] === 'reconcile') {
+  const json = Boolean(values.json);
+  const unsupported = Object.keys(values).find(key => !['plain', 'env', 'json', 'dry-run'].includes(key) && !Object.hasOwn(reconcileOptions, key));
+  if (unsupported) failDiscovery(json, 'unsupported_option', `\`--${unsupported}\` is not supported with \`${prefix} reconcile\`. ${reconcileUsage()}`);
+  if (positionals.length > 1) failDiscovery(json, 'invalid_arguments', `Pass a funding event as --funding-event <id>. ${reconcileUsage()}`);
+  const code = await runReconcileCommand({ env, values, json, plain: values.plain });
+  await new Promise<void>(done => process.stdout.write('', () => done()));
+  process.exit(code);
 }
 
 const skillIndex = positionals[1] === 'run' ? 2 : 1;
@@ -1106,10 +1143,10 @@ async function main(): Promise<number> {
   const isJourney = !command || Object.hasOwn(PROGRAMS, command) || command === 'resume' || (command === 'skill' && !isSkillList && !isReviewSkill);
   if (values.ci && !isReview && !isJourney) fail('`--ci` is only supported with review and integration journeys.');
   if (values.fix && command !== 'audit') failOrReviewJson(`\`--fix\` is only supported with \`${prefix} audit\`.`);
-  if (values['dry-run'] && !isMcp) failOrReviewJson(`\`--dry-run\` is only supported with \`${prefix} mcp add\` and \`${prefix} mcp remove\`.`);
+  if (values['dry-run'] && !isMcp) failOrReviewJson(`\`--dry-run\` is only supported with \`${prefix} mcp add\`, \`${prefix} mcp remove\`, and \`${prefix} reconcile\`.`);
   const supportsJson = isStatus || isDoctor || isMcpTutorial || isSkillList || isSummary || isReview || isUpgrade;
   if (values.json && !supportsJson) {
-    const commands = ['status', 'doctor', 'mcp tutorial', 'skill list', 'playbook', 'review', 'summary', 'upgrade', 'agent-context', 'which'];
+    const commands = ['status', 'doctor', 'mcp tutorial', 'skill list', 'playbook', 'reconcile', 'review', 'summary', 'upgrade', 'agent-context', 'which'];
     fail(`\`--json\` is only supported with ${commands.map(name => `\`${prefix} ${name}\``).join(', ')}.`);
   }
   if (isDoctor) {

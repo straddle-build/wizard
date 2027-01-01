@@ -1,47 +1,32 @@
 import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
-import { drawInspectorFacts, drawViewDialog, pressViewKey, type Fact } from '../interactive-host.ts';
-import {
-  playbookMarkdown,
-  type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload, type OutcomeSubmitPayload,
-} from '../interactive-models.ts';
-import { createLiveLookupView, type LiveLookupViewContext } from '../investigate-tui.ts';
-import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts';
+import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
+import { playbookMarkdown, type LiveLookupScopeInfo } from '../interactive-models.ts';
 import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
-import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
-import { hint, StraddleListbox, StraddleMarkdown, StraddleTabs, type ShellToast } from '../tui-shell.ts';
-import type { InvestigateSubTab, WorkbenchRepoSnapshot } from './types.ts';
+import { createReconcileView, type ReconcileViewContext } from '../reconcile-tui.ts';
+import { hint, StraddleListbox, StraddleMarkdown, type ShellToast } from '../tui-shell.ts';
+import type { ReconcileHost } from './types.ts';
 
-export interface InvestigateViewContext {
-  readonly snapshot?: WorkbenchRepoSnapshot | null;
-  readonly env?: NodeJS.ProcessEnv;
+export interface InvestigateViewContext extends ReconcileHost {
+  readonly env: NodeJS.ProcessEnv;
   readonly environment: WizardEnvironment;
   readonly mono: boolean;
   // The inline Inspector is showing, so the body leaves the details to it.
   readonly inspectorOpen?: boolean;
   readonly platformScope?: LiveLookupScopeInfo;
-  readonly outcomeCatalog?: OutcomeCatalog;
-  readonly approvedPlans?: ApprovedPlans;
-  readonly previewLiveLookup?: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
-  readonly executeLiveLookup?: (payload: LiveLookupSubmitPayload) => Promise<LiveLookupResult>;
   readonly openUrl?: (url: string) => boolean | void;
-  // An approved read, when `executeLiveLookup` is not there to show it in place.
-  readonly onLaunchLiveLookup: (payload?: LiveLookupSubmitPayload) => void;
-  // Already approved in the view. Without a payload, the guided Test asks for everything.
-  readonly onLaunchOutcomes: (payload?: OutcomeSubmitPayload) => void;
-  readonly onRequireSandbox?: (taskLabel: string, proceed: () => void) => void;
-  readonly onToast?: (toast: ShellToast) => void;
+  readonly onToast: (toast: ShellToast) => void;
 }
 
 export interface InvestigateViewController {
-  subTab(): InvestigateSubTab;
-  setSubTab(next: InvestigateSubTab): void;
-  selectPlaybook(id: string): void;
+  selectPlaybook(id?: string): void;
+  openReconcile(): void;
   focusTarget(): string;
-  // The keys of the open sub-tab, for the footer.
   footerEntries(): readonly KeyHelpEntry[];
   inspectorTitle(): string;
+  // Where Esc goes inside the tab, when it does not leave it.
+  escapeLabel(): string | undefined;
   render(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: InvestigateViewContext): void;
   dialogOpen(): boolean;
@@ -50,121 +35,100 @@ export interface InvestigateViewController {
   handleKey(key: Key, ctx: InvestigateViewContext): boolean;
 }
 
-const SUB_TABS: readonly { readonly value: InvestigateSubTab; readonly label: string }[] = [
-  { value: 'playbooks', label: `Playbooks (${PLAYBOOKS.length})` },
-  { value: 'live', label: 'Live Lookup' },
-  { value: 'outcomes', label: 'Outcomes' },
-];
+const LIST = 'investigate-playbooks';
+const RECONCILE: PlaybookGuide['id'] = 'playbook.reconcile-payments';
+const PLAYBOOK_KEYS = [hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')];
+const RECONCILE_KEYS = [hint('R', 'Reconcile'), ...PLAYBOOK_KEYS];
 
-const FOOTERS = {
-  playbooks: [hint('S', 'Sub-tab'), hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')],
-  live: [hint('enter', 'Next'), hint('L', 'Preview'), hint('S', 'Sub-tab'), hint('F10', 'Environment'), hint('?', 'Keys')],
-  liveTyping: [hint('enter', 'Preview'), hint('Tab', 'Next field'), hint('F10', 'Environment'), hint('F1', 'Keys')],
-  liveResult: [hint('N', 'New lookup'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')],
-  outcomes: [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')],
-};
-
-const LIVE_FACTS: readonly Fact[] = [
-  { label: 'Mode', text: 'Read-only, masked' },
-  { label: 'Confirm', text: 'Preview before read' },
-  { label: 'Scope', text: 'straddle setup' },
-];
+function reconcileContext({ env, environment, mono, platformScope, openUrl, onToast, ...host }: InvestigateViewContext): ReconcileViewContext {
+  return {
+    mono, environment, scope: platformScope,
+    preview: host.previewReconcile, execute: host.executeReconcile, previewSync: host.previewReconcileSync, executeSync: host.executeReconcileSync,
+    openDashboard(url) {
+      const opened = launchDashboardUrl({ env, openUrl }, url);
+      onToast(opened ? { text: 'Opened in Dashboard', tone: 'success' } : { text: 'Open the Dashboard link above in your browser', tone: 'warning' });
+    },
+  };
+}
 
 export function createInvestigateViewController(): InvestigateViewController {
-  let sub: InvestigateSubTab = 'playbooks';
-  let selectedPlaybookId: string = PLAYBOOKS[0]!.id;
-  const live = createLiveLookupView();
-  const outcomes = createOutcomesView();
+  let selectedId: string = PLAYBOOKS[0]!.id;
+  // Reconcile is open in place of the playbooks.
+  let reconciling = false;
+  const reconcile = createReconcileView();
 
-  const liveContext = (ctx: InvestigateViewContext): LiveLookupViewContext => ({
-    mono: ctx.mono, environment: ctx.environment, scope: ctx.platformScope, preview: ctx.previewLiveLookup, execute: ctx.executeLiveLookup,
-    onSubmit: ctx.onLaunchLiveLookup,
-    openDashboard(url) {
-      const opened = launchDashboardUrl({ env: ctx.env ?? process.env, openUrl: ctx.openUrl }, url);
-      ctx.onToast?.(opened ? { text: 'Opened in Dashboard', tone: 'success' } : { text: 'Open the Dashboard link above in your browser', tone: 'warning' });
-    },
-  });
-  const outcomesContext = (ctx: InvestigateViewContext): OutcomesViewContext => ({
-    mono: ctx.mono, environment: ctx.environment, plans: ctx.approvedPlans, catalog: ctx.outcomeCatalog, inspectorOpen: ctx.inspectorOpen,
-    onSubmit: ctx.onLaunchOutcomes,
-    onBlocked: reason => ctx.onToast?.({ text: reason, tone: 'warning' }),
-    ...(ctx.onRequireSandbox ? { requireSandbox: proceed => ctx.onRequireSandbox!('Test outcomes', proceed) } : {}),
-  });
+  const currentGuide = (): PlaybookGuide => PLAYBOOKS.find(guide => guide.id === selectedId) ?? PLAYBOOKS[0]!;
+  const openReconcile = () => {
+    selectedId = RECONCILE;
+    reconciling = true;
+  };
 
-  const currentGuide = (): PlaybookGuide =>
-    PLAYBOOKS.find(guide => guide.id === selectedPlaybookId) ?? PLAYBOOKS[0]!;
+  const drawPlaybooks = (frame: Frame, rect: Rect, { mono, inspectorOpen }: InvestigateViewContext) => {
+    const showInlineGuide = rect.rows >= 12 && !inspectorOpen;
+    const listRows = showInlineGuide ? Math.min(PLAYBOOKS.length, Math.floor(rect.rows * 0.48)) : rect.rows;
+    StraddleListbox(frame, { ...rect, rows: listRows }, {
+      id: LIST, label: 'Playbooks', value: '', highlighted: selectedId, autoFocus: true,
+      items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
+      onHighlight: value => { selectedId = value; },
+      // A click only selects, so the guide can be read first.
+      onValueChange: (value, { key }) => {
+        selectedId = value;
+        if (key && value === RECONCILE) openReconcile();
+      },
+    });
+    if (!showInlineGuide) return;
+    const guide = currentGuide();
+    const y = rect.y + listRows + 1;
+    StraddleMarkdown(frame, { ...rect, y, rows: Math.max(1, rect.y + rect.rows - y) }, {
+      id: 'investigate-playbook-viewer', label: guide.title, source: playbookMarkdown(guide), mono,
+    });
+  };
 
-  const cycleSubTab = () => {
-    const idx = SUB_TABS.findIndex(item => item.value === sub);
-    sub = SUB_TABS[(idx + 1) % SUB_TABS.length]!.value;
+  const handleReconcileKey = (key: Key, ctx: InvestigateViewContext): boolean => {
+    if (key.name !== 'escape') return pressViewKey(reconcile, key, reconcileContext(ctx));
+    reconciling = reconcile.leave('escape');
+    return true;
   };
 
   return {
-    subTab: () => sub,
-    setSubTab(next) { sub = next; },
-    selectPlaybook(id) {
-      if (PLAYBOOKS.some(guide => guide.id === id)) {
-        selectedPlaybookId = id;
-        sub = 'playbooks';
-      }
+    selectPlaybook(id = selectedId) {
+      if (!PLAYBOOKS.some(guide => guide.id === id)) return;
+      if (reconciling && reconcile.leave('navigate')) return;
+      selectedId = id;
+      reconciling = false;
     },
-    focusTarget: () => sub === 'playbooks' ? 'investigate-playbooks' : sub === 'live' ? live.focusTarget() : outcomes.focusTarget(),
-    footerEntries: () => sub !== 'live' ? FOOTERS[sub] : live.typing() ? FOOTERS.liveTyping
-      : live.focusTarget() === 'lookup-result' ? FOOTERS.liveResult : FOOTERS.live,
-    inspectorTitle: () => `Inspector · ${sub === 'playbooks' ? currentGuide().title : sub === 'live' ? 'Live Lookup' : 'Outcomes'}`,
+    openReconcile,
+    focusTarget: () => reconciling ? reconcile.focusTarget() : LIST,
+    footerEntries() {
+      if (reconciling) return reconcile.footerEntries();
+      return selectedId === RECONCILE ? RECONCILE_KEYS : PLAYBOOK_KEYS;
+    },
+    inspectorTitle: () => `Inspector · ${currentGuide().title}`,
+    escapeLabel: () => reconciling ? reconcile.escapeLabel() : undefined,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
-      const inner = inset(rect, [0, rect.columns >= 60 ? 2 : 1]);
-      let y = inner.y;
-
-      StraddleTabs(frame, { x: inner.x, y, columns: inner.columns, rows: 1 }, {
-        id: 'investigate-sub-tabs',
-        items: SUB_TABS,
-        value: sub,
-        onValueChange: value => { sub = value as InvestigateSubTab; },
-      });
-      y += inner.rows >= 10 ? 2 : 1;
-
-      const bodyRect: Rect = { x: inner.x, y, columns: inner.columns, rows: Math.max(1, inner.y + inner.rows - y) };
-      if (sub === 'live') { live.render(frame, bodyRect, liveContext(ctx)); return; }
-      if (sub === 'outcomes') { outcomes.render(frame, bodyRect, outcomesContext(ctx)); return; }
-
-      const showInlineGuide = bodyRect.rows >= 12 && !ctx.inspectorOpen;
-      const listRows = showInlineGuide ? Math.min(PLAYBOOKS.length, Math.floor(bodyRect.rows * 0.48)) : bodyRect.rows;
-      StraddleListbox(frame, { ...bodyRect, rows: listRows }, {
-        id: 'investigate-playbooks', label: 'Playbooks', value: '', highlighted: selectedPlaybookId, autoFocus: true,
-        items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
-        onHighlight: value => { selectedPlaybookId = value; },
-        onValueChange: value => { selectedPlaybookId = value; },
-      });
-
-      if (showInlineGuide) {
-        const viewerY = bodyRect.y + listRows + 1;
-        StraddleMarkdown(frame, { ...bodyRect, y: viewerY, rows: Math.max(1, bodyRect.y + bodyRect.rows - viewerY) }, {
-          id: 'investigate-playbook-viewer', label: currentGuide().title, source: playbookMarkdown(currentGuide()), mono: ctx.mono,
-        });
-      }
+      const pad = rect.rows >= 14 ? 1 : 0;
+      const inner = inset({ ...rect, y: rect.y + pad, rows: rect.rows - pad }, [0, rect.columns >= 60 ? 2 : 1]);
+      if (reconciling) reconcile.render(frame, inner, reconcileContext(ctx));
+      else drawPlaybooks(frame, inner, ctx);
     },
 
-    renderInspector(frame, rect, ctx) {
+    renderInspector(frame, rect, { mono }) {
       if (rect.columns < 8 || rect.rows < 1) return;
-      if (sub === 'outcomes') { outcomes.renderInspector?.(frame, rect, outcomesContext(ctx)); return; }
-      if (sub === 'live') { drawInspectorFacts(frame, rect, 'live', LIVE_FACTS, ctx.mono); return; }
-      StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(currentGuide()), surface: 'card', mono: ctx.mono });
+      StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(currentGuide()), surface: 'card', mono });
     },
 
-    dialogOpen: () => (sub === 'live' && live.dialogOpen()) || (sub === 'outcomes' && outcomes.dialogOpen()),
+    dialogOpen: () => reconciling && reconcile.dialogOpen(),
     renderDialog(frame, bounds, ctx) {
-      if (sub === 'live') drawViewDialog(frame, bounds, live, liveContext(ctx), ctx.mono);
-      if (sub === 'outcomes') drawViewDialog(frame, bounds, outcomes, outcomesContext(ctx), ctx.mono);
+      if (reconciling) drawViewDialog(frame, bounds, reconcile, reconcileContext(ctx), ctx.mono);
     },
 
     handleKey(key, ctx) {
-      if (sub === 'live' && pressViewKey(live, key, liveContext(ctx))) return true;
-      if (sub === 'outcomes' && pressViewKey(outcomes, key, outcomesContext(ctx))) return true;
-      if (key.event !== 'press' || key.ctrl || key.alt || key.name !== 'char' || key.text.toLowerCase() !== 's') return false;
-      cycleSubTab();
+      if (key.event !== 'press') return false;
+      if (reconciling) return handleReconcileKey(key, ctx);
+      if (selectedId !== RECONCILE || key.ctrl || key.alt || key.name !== 'char' || key.text.toLowerCase() !== 'r') return false;
+      openReconcile();
       return true;
     },
   };

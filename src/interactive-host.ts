@@ -5,7 +5,7 @@ import type { Input, Output } from './terminal.ts';
 import { isEnter } from './tui-app.ts';
 import {
   dialogColumns, fitParts, INSPECTOR_INLINE_MIN_COLUMNS, splitInspector, StraddleButton, StraddleDialog, StraddleInput, StraddleListbox, StraddleMarkdown,
-  type StraddleInputOptions,
+  StraddleRadioGroup, type StraddleInputOptions,
 } from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
@@ -143,6 +143,58 @@ export function problemField(frame: Frame, columns: number, problem: string | un
     draw: area => drawWrapped(frame, area, line, styles.badge('danger', PALETTE.canvas)),
   }];
 }
+
+// What a form says is wrong, until the next edit.
+interface FormProblem { problem?: string }
+
+interface ChoiceField<T extends string> {
+  readonly id: string;
+  readonly label: string;
+  readonly value: T;
+  readonly items: readonly { readonly value: T; readonly label: string }[];
+  readonly yields: number;
+  readonly autoFocus?: boolean;
+  readonly gapAfter?: boolean;
+  readonly choose: (value: T) => void;
+  // Where Enter goes.
+  readonly next: () => void;
+}
+
+export const choiceField = <T extends string>(
+  frame: Frame, form: FormProblem, { id, label, value, items, yields, autoFocus, gapAfter = true, choose, next }: ChoiceField<T>,
+): Field => ({
+  label, rows: items.length, min: 1, yields, gapAfter,
+  draw: area => StraddleRadioGroup(frame, area, {
+    id, label, value, highlighted: value, items, autoFocus,
+    onValueChange: (chosen, { key }) => {
+      choose(chosen as T);
+      form.problem = undefined;
+      if (isEnter(key)) next();
+    },
+  }),
+});
+
+interface IdField {
+  readonly id: string;
+  readonly label: string;
+  // What a screen reader calls it.
+  readonly name: string;
+  readonly value: string;
+  readonly type: (value: string) => void;
+  readonly submit: () => void;
+}
+
+export const idField = (frame: Frame, form: FormProblem, mono: boolean, { id, label, name, value, type, submit }: IdField): Field => ({
+  label, rows: 1, gapAfter: true,
+  draw: area => StraddleInput(frame, area, {
+    id, label: name, value, placeholder: 'Paste ID', mono,
+    onValueChange: typed => {
+      type(sanitizeOneLine(typed));
+      form.problem = undefined;
+    },
+    onSubmit: submit,
+  }),
+});
 
 // The buttons that fit, in order. Every one of them also has a key.
 export function drawButtons(

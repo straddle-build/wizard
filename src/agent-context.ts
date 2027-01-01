@@ -8,6 +8,7 @@ import { wizardCommandTokens } from './command.ts';
 import { investigationChoices, investigationOptions } from './investigate.ts';
 import { PLAYBOOKS } from './playbooks.ts';
 import { ADD_PLAN, ASK_SKILL, INTEGRATION_PLAN, MIGRATION_PLAN, PROGRAMS, QUICKSTART_SKILL, REVIEW_SKILL, isKnownSkill, isSkillId } from './programs.ts';
+import { reconcileOptions } from './reconcile.ts';
 import { WIZARD_VERSION } from './version.ts';
 
 type Argv = readonly string[];
@@ -220,6 +221,24 @@ function toolActions(prefix: Argv, ask: ReturnType<typeof buildAction>) {
       approval: 'Preview the environment (Sandbox or Production), integration type, account scope, CLI command, and filters, then approve interactively. Cancel is selected by default; --yes is not accepted.',
       handoff: `Run ${prefix.join(' ')} investigate in a terminal. Review the environment, target and scope before choosing Read once in Sandbox or Read once in Production.`,
       prerequisites: ['Interactive terminal', 'Bundled Straddle CLI with credentials for the chosen environment'], next: ['playbook.list', 'doctor'],
+    }),
+    action({
+      id: 'reconcile', title: 'Reconcile a deposit',
+      summary: 'Match synced charges and payouts to their funding events from the Straddle CLI\'s local records, and list payments not yet tied to one.',
+      argv: ['reconcile'], output: 'report', effects: ['cli_check', 'local_store_read', 'optional_account_read', 'optional_local_store_write'],
+      flags: ['--env', ...Object.keys(reconcileOptions).map(option => `--${option}`), '--dry-run', ...jsonFlags],
+      inputs: [
+        { name: '--funding-event', required: false, value: 'funding event ID' },
+        { name: '--outstanding', required: false },
+        { name: '--env', required: false, choices: investigationChoices.env },
+        { name: '--account', required: false, value: 'embedded account ID, required for SaaS and Marketplace' },
+        { name: '--integration-type', required: false, choices: investigationChoices['integration-type'] },
+        { name: '--db', required: false, value: 'local store path (default: ~/.local/share/straddle/data.db)' },
+      ],
+      approval: 'Approve the local read interactively, even with --json. The CLI can create the store, upgrade its schema and restrict file permissions to the owner. Refreshing records writes the local store and needs its own preview and approval; --json never offers it. Cancel is selected by default both times; --yes is not accepted. Use only Complete snapshots (definitive: true with --json). They are not live balances.',
+      handoff: `Run ${prefix.join(' ')} reconcile in a terminal. Review the environment, account scope, store and command. Only --dry-run works without approval and reads no records.`,
+      prerequisites: ['Interactive terminal, except with --dry-run', 'Bundled Straddle CLI 1.4.0 or later', 'Credentials for the chosen environment to refresh local records'],
+      next: ['playbook.reconcile-payments', 'investigate.live'],
     }),
     ask,
     action({
