@@ -11,6 +11,7 @@ import { PLAYBOOKS } from '../src/playbooks.ts';
 import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
+import { previewReconcileForWorkbench } from '../src/reconcile.ts';
 import { REVIEW_REPORT } from '../src/review.ts';
 import { loadOutcomeCatalog, type OutcomeCatalog } from '../src/test-scenarios.ts';
 import { isMonoColor } from '../src/tui-theme.ts';
@@ -1357,6 +1358,21 @@ test('a click only selects a playbook, and Enter on Reconcile payments opens Rec
   harness.press('escape');
   harness.assertContains('▎Reconcile payments');
   harness.assertContains('Esc Home');
+});
+
+test('when no browser opens, Reconcile names the Dashboard address to open', rich, async t => {
+  const dashboardUrl = 'https://dashboard.straddle.com/payments';
+  const cwd = makeTempDir(t);
+  const { harness, ctrl } = await mountWorkbench({
+    cwd, previewReconcile: payload => previewReconcileForWorkbench(payload, { HOME: cwd }), detectAgents: async () => [], platformScope: () => ({ integrationType: 'direct' }),
+    executeReconcile: async () => ({ code: 0, lines: [], dashboardUrl }), openUrl: () => false,
+  }, VIEWPORTS.standard);
+  t.after(() => ctrl.dispose());
+  for (const key of ['i', 'enter', 'l', 'down', 'enter']) harness.press(key);
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.press('o');
+  harness.assertContains(`Open ${dashboardUrl} in your browser`);
 });
 
 // ---------- 8. 80x24 Inspector modal vs >=96 inline, Production Switch-to-Sandbox Cancel default, Draft, Investigate, Agent save warning ----------
