@@ -215,6 +215,10 @@ test('only a definitive result reads as complete, and any other table heads its 
   const never = await reconciled(t, { stores: [NEVER] });
   never.h.assertContains('! Nothing synced yet');
   never.h.assertAbsent('$');
+  never.h.assertAbsent('never synced');
+  const hidden = await reconciled(t, { stores: [{ ...NEVER, provenance: { ...NEVER.provenance, hidden_legacy_records: 4 } }] });
+  hidden.h.assertContains('! Nothing synced yet');
+  hidden.h.assertContains('4 older records are hidden and not counted');
 
   const mismatch = await reconciled(t, { stores: [full({ provenance: provenance({}, { environment: 'https://production.straddle.com' }) })] });
   const changed = await reconciled(t, { stores: [{ totals: 1000 }] });
@@ -246,9 +250,11 @@ test('Enter opens the payments of a funding event, O opens the payment, and Esc 
   const plain = { ...charge, id: 'ch_plain', status: 'on_hold' };
   const store = full({ funding_events: [deposit('fe_a', charge), deposit('fe_b', charge, plain)] });
   const { h, opened } = await reconciled(t, { stores: [store] });
-  h.assertContains("1 payment is in several events, so don't add up matched totals");
-  press(h, 'down');
+  h.assertContains("1 payment is in several events, so don't add up totals");
+  const second = h.find('fe_b')!;
+  h.click(second.x, second.y);
   h.assertContains('▎fe_b');
+  h.assertContains('fe_a');
   press(h, 'enter');
   h.assertContains('Esc Funding events');
   assert.match(h.text(), / fe_b +deposit +paid +2 +\$20\.00 +\$10\.00/, 'both totals stay above the payments');

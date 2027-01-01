@@ -210,6 +210,8 @@ export function buildReport(source: ReportSource, reconciliation: Reconciliation
 
 export interface RecordColumn<T> {
   readonly label: string;
+  // For a column too narrow for its label.
+  readonly short?: string;
   readonly cell: (record: T) => string;
   readonly align?: 'right';
   // Columns with a number leave a narrow screen, lowest first. The others always stay.
@@ -229,7 +231,7 @@ function eventAmount({ kind, amount }: ReconcileGroup): string {
 
 // Until a full, recent sync confirms the totals, the header says so. It stays in sight while the rows scroll.
 export const groupColumns = (definitive: boolean): readonly RecordColumn<ReconcileGroup>[] => [
-  { label: 'Funding event', cell: ({ id }) => id ?? 'Outstanding' },
+  { label: 'Funding event', short: 'Event', cell: ({ id }) => id ?? 'Outstanding' },
   { label: 'Direction', cell: ({ direction }) => direction ?? NOT_APPLICABLE, leaves: 1 },
   { label: 'Status', cell: ({ status }) => status ?? NOT_APPLICABLE, leaves: 2 },
   { label: 'Payments', cell: ({ paymentCount }) => String(paymentCount), align: 'right', leaves: 3 },

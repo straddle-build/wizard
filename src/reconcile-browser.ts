@@ -44,10 +44,10 @@ function recordTable<T>(records: readonly T[], columns: readonly RecordColumn<T>
     const id = Math.max(1, kept[0]!.width + Math.min(0, spare()));
     return {
       room,
-      columns: kept.map(({ label, align, width }, i) => {
+      columns: kept.map(({ label, short = label, align, width }, i) => {
         // tui leaves one cell between columns. The second one goes on the side where the text ends.
         const gap = align === 'right' || (kept[i + 1] && kept[i + 1]!.align !== 'right') ? GAP - 1 : 0;
-        return { label, align, width: (i ? width : id) + gap };
+        return { label: i || id >= widthOf(label) ? label : short, align, width: (i ? width : id) + gap };
       }),
       cut: measured.filter((column, at) => at ? !kept.includes(column) : id < column.width).map(({ at }) => at),
       rows: cells.map((row, value) => ({ value: String(value), cells: kept.map(({ at }, i) => i ? row[at]! : keepEnd(row[at]!, id)) })),
@@ -139,8 +139,10 @@ export function createRecordBrowser(groups: readonly ReconcileGroup[], definitiv
       }
       list.draw(frame, rect, {
         id: GROUPS, label: 'Funding events', highlighted: String(index), onHighlight: value => { index = Number(value); },
-        onValueChange(value) {
+        // A click only selects, as it does on the playbooks.
+        onValueChange(value, { key }) {
           index = Number(value);
+          if (!key || key.mouse) return;
           open = openGroup(groups[index]!);
           onMove();
         },

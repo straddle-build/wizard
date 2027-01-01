@@ -264,11 +264,12 @@ function resultReport(state: ReconcileState, ctx: ReconcileViewContext, phase: R
   }
   const url = dashboardUrl(phase);
   const open: ReportAction[] = url ? [{ key: 'o', label: 'O Dashboard', short: 'O Open', run: () => ctx.openDashboard(url) }] : [];
+  const neverSynced = summary.status === 'never-synced';
   // The status already says that nothing is synced, and the funding events have named the problems before one of them opens.
-  const noted = summary.status !== 'never-synced' && !records?.canClose();
+  const issues = records?.canClose() ? [] : summary.issues.filter(issue => !(neverSynced && issue.kind === 'sync' && issue.status === 'never_synced'));
   return {
     environment, title: STATUS_TITLES[summary.status], tone: definitive ? 'success' : 'warning', records,
-    notes: noted ? [...issueNotes(summary.issues), ...(records ? [] : [{ text: NOTHING[request.mode] }])] : [],
+    notes: [...issueNotes(issues), ...(records || neverSynced ? [] : [{ text: NOTHING[request.mode] }])],
     actions: definitive ? [...open, again, resync] : [resync, ...open, again],
   };
 }

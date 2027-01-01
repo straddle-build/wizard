@@ -35,7 +35,7 @@ function issueText(issue: ReconcileIssue): string {
     case 'missing-events':
       return counted(issue.count, 'funding event has no local record, so its amount is unknown', 'funding events have no local record, so their amounts are unknown');
     case 'shared-payments':
-      return `${counted(issue.ids.length, 'payment is', 'payments are')} in several events, so don't add up matched totals`;
+      return `${counted(issue.ids.length, 'payment is', 'payments are')} in several events, so don't add up totals`;
     case 'partial-refresh': return 'The refresh did not finish, so some records may be old';
     case 'incomplete': return 'The CLI reports these records as incomplete';
     case 'cli': return issue.message;
@@ -90,10 +90,12 @@ function drawActions(frame: Frame, rect: Rect, actions: readonly ReportAction[],
 // Every problem stays in sight, so the table gives up its rows first. Returns what takes the keys.
 export function drawReport(frame: Frame, rect: Rect, report: Report, mono: boolean): string {
   const { notes, records, actions } = report;
-  const gap = rect.rows >= 12 ? 1 : 0;
   const lines = layoutNotes(notes, rect.columns);
   const { least, all } = records?.rows() ?? { least: 0, all: 0 };
-  const room = rect.rows - 2 - gap * (records ? 2 : 1);
+  const gaps = records ? 2 : 1;
+  // A short screen keeps the blank rows only when everything fits beside them.
+  const gap = rect.rows >= 12 || rect.rows - 2 - gaps >= lines.length + all ? 1 : 0;
+  const room = rect.rows - 2 - gap * gaps;
   const noteRows = Math.min(lines.length, Math.max(0, room - least));
   const recordRows = Math.min(all, room - noteRows);
   drawStatus(frame, rect, report, recordRows < all, mono);
