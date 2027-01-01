@@ -1,4 +1,4 @@
-import { text, wrap, type Frame, type Rect, type TableColumn } from 'tui';
+import { text, widthOf, wrap, type Frame, type Rect, type TableColumn } from 'tui';
 import {
   closeOnEscape, createApproval, createViewScreen, drawButtons, drawFields, drawInspectorFacts, drawWrapped, fieldDialog,
   type ApprovalPrompt, type Fact, type Field, type InteractiveView, type TuiStreamOptions,
@@ -188,27 +188,24 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
   }];
 }
 
-interface OutcomeColumn {
-  readonly column: TableColumn;
-  readonly minColumns: number;
-  readonly cell: (entry: OutcomeEntry) => string;
-}
+const widest = (rows: readonly (readonly string[])[], column: number) => Math.max(...rows.map(cells => widthOf(cells[column]!)));
 
-// What to expect is prose, so it takes the room that is left, and the Inspector has all of it.
-const OUTCOME_COLUMNS: readonly OutcomeColumn[] = [
-  { column: { label: 'Outcome', width: 51 }, minColumns: 0, cell: ({ inYourWords }) => plainText(inYourWords) },
-  { column: { label: 'Expect' }, minColumns: 92, cell: ({ expect }) => plainText(expect) },
-];
+// The recipes show whole or not at all. The Inspector always has them.
+function outcomeColumns(rows: readonly (readonly string[])[], room: number): TableColumn[] {
+  const outcome = widest(rows, 0) + 1;
+  const fits = outcome + 1 + widest(rows, 1) <= room;
+  return [{ label: 'Outcome', width: Math.min(outcome, room) }, ...(fits ? [{ label: 'Recipe' }] : [])];
+}
 
 function tableField(frame: Frame, state: OutcomesState, ctx: OutcomesViewContext, entries: readonly OutcomeEntry[], shown: OutcomeEntry): Field {
   return {
     rows: entries.length + 1, min: 3, yields: 4,
     draw(area) {
-      const columns = OUTCOME_COLUMNS.filter(({ minColumns }) => area.columns >= minColumns);
+      const cells = entries.map(({ inYourWords, createWith }) => [plainText(inYourWords), plainText(createWith)]);
       StraddleTable(frame, area, {
         id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: shown.id, autoFocus: true, wheelAsArrows: true,
-        columns: columns.map(({ column }) => column.width ? { ...column, width: Math.min(column.width, area.columns) } : column),
-        rows: entries.map(entry => ({ value: entry.id, cells: columns.map(({ cell }) => cell(entry)) })),
+        columns: outcomeColumns(cells, area.columns),
+        rows: entries.map(({ id }, i) => ({ value: id, cells: cells[i]! })),
         onHighlight: value => { state.highlighted = value; },
         onValueChange: value => {
           state.highlighted = value;

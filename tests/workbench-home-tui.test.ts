@@ -599,12 +599,12 @@ const OUTCOMES_STATES = [
   },
   {
     state: 'no approved plan', inspect: true, files: {}, recipes: true,
-    shows: ['No approved plan', 'Outcome', 'Expect', 'My customer pays successfully', 'paid arrives through the notification path'], hides: ['L Launch'],
+    shows: ['No approved plan', 'Outcome', 'Recipe', 'My customer pays successfully', 'charge paid'], hides: ['L Launch'],
     footer: { 'S Sub-tab': SUB_TAB, 'F7 Inspector': INSPECTOR, '? Keys': KEYS },
   },
   {
     state: 'an approved plan', inspect: true, files: { [INTEGRATION_PLAN]: APPROVED_PLAN }, recipes: true,
-    shows: ['Outcome', 'Expect', 'A bank connection is held for review', 'paykey review, then moves'], hides: ['No approved plan', 'RECIPE', 'L Launch'],
+    shows: ['Outcome', 'Recipe', 'A bank connection is held for review', 'charge reversed_insufficient_funds'], hides: ['No approved plan', 'NEEDS', 'L Launch'],
     footer: {
       'Enter Try': { keys: ['enter'], shows: 'Try this outcome?' }, 'R Required': { keys: ['r'], shows: 'Run the required checks?' },
       'W Own words': { keys: ['w'], shows: 'Describe another outcome' }, 'S Sub-tab': SUB_TAB, 'F7 Inspector': INSPECTOR,
