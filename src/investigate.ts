@@ -23,7 +23,7 @@ export const investigationOptions = {
   env: { type: 'string' }, ...investigationOnlyOptions,
 } as const;
 // A key issued for the other environment never reaches the child process.
-const environments = {
+export const environments = {
   sandbox: {
     label: 'Sandbox', origin: 'https://sandbox.straddle.com', otherKey: /^sk_live_/i,
     preview: 'Environment: Sandbox (STRADDLE_ENVIRONMENT=sandbox)',
@@ -33,7 +33,7 @@ const environments = {
     preview: 'Environment: PRODUCTION (STRADDLE_ENVIRONMENT=production — live account, read-only)',
   },
 } as const;
-const integrations = { direct: 'Direct', saas: 'SaaS', marketplace: 'Marketplace' };
+export const integrations = { direct: 'Direct', saas: 'SaaS', marketplace: 'Marketplace' };
 const filters = ['external-id', 'customer-id', 'payment-status', 'payment-type'] as const;
 const statuses = ['created', 'scheduled', 'failed', 'cancelled', 'on_hold', 'pending', 'paid', 'reversed', 'validating'];
 const paymentTypes = ['charge', 'payout'];
@@ -43,17 +43,17 @@ export const investigationChoices = {
 const liveArgs = ['--data-source', 'live', '--json', '--no-cache', '--no-input'];
 const newestFirst = ['--sort-by', 'created_at', '--sort-order', 'desc'];
 const credential = /\b(?:sk|pk|rk|whsec|paykey)_/i;
-const missingCli = 'Reinstall @straddlecom/wizard with `--include=optional` (without `--omit=optional`) to restore the bundled Straddle CLI.';
+export const missingCli = 'Reinstall @straddlecom/wizard with `--include=optional` (without `--omit=optional`) to restore the bundled Straddle CLI.';
 
 type Values = Partial<Record<keyof typeof investigationOptions, string>>;
-type Show = (view: View) => Promise<Action>;
+export type Show = (view: View) => Promise<Action>;
 type EnvironmentName = keyof typeof environments;
-type IntegrationType = keyof typeof integrations;
+export type IntegrationType = keyof typeof integrations;
 type Target = { kind: 'charge' | 'payout'; id: string } | { kind: 'payments'; limit: number; filters: string[] };
-type Scope = { integrationType: 'direct'; accountId?: never } | { integrationType: 'saas' | 'marketplace'; accountId: string };
+export type PlatformScope = { integrationType: 'direct'; accountId?: never } | { integrationType: 'saas' | 'marketplace'; accountId: string };
 interface PlatformContext { readonly type?: IntegrationType; readonly current?: string }
 
-export type InvestigationPlan = Readonly<Scope & {
+export type InvestigationPlan = Readonly<PlatformScope & {
   environment: EnvironmentName; loopback: boolean; target: Target; cliArgs: readonly string[]; previewLines: readonly string[];
 }>;
 
@@ -79,10 +79,10 @@ export type PreparedInvestigation =
   | { readonly ok: true; readonly plan: InvestigationPlan; readonly previewLines: readonly string[] }
   | { readonly ok: false; readonly message: string };
 
-class InvalidInput extends Error { }
+export class InvalidInput extends Error { }
 
 // Merchants choose external IDs, and redact() reads a plain order number of 8 to 17 digits as an account number.
-function argument(value: string, name: string, merchantDefined = false) {
+export function argument(value: string, name: string, merchantDefined = false) {
   if (!value.trim() || value.trimStart().startsWith('-') || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
     throw new InvalidInput(`${name} requires a non-empty value without control characters or a leading dash.`);
   }
@@ -92,7 +92,7 @@ function argument(value: string, name: string, merchantDefined = false) {
   return value;
 }
 
-function account(value: string) {
+export function account(value: string) {
   if (/\s/.test(value)) throw new InvalidInput('--account requires one embedded account ID without spaces.');
   return argument(value, '--account');
 }
@@ -124,7 +124,7 @@ function targetFor(positionals: string[], values: Values): Target | undefined {
 }
 
 // Without --env, a target given on the command line follows the shell and defaults to Sandbox. The picker asks instead.
-function environmentFor(values: Values, env: NodeJS.ProcessEnv, prefilled: boolean): EnvironmentName | undefined {
+export function environmentFor(values: Values, env: NodeJS.ProcessEnv, prefilled: boolean): EnvironmentName | undefined {
   const name = values.env ?? (prefilled ? env.STRADDLE_ENVIRONMENT ?? 'sandbox' : undefined);
   if (name === undefined) return;
   if (name === 'sandbox' || name === 'production') return name;
@@ -133,12 +133,12 @@ function environmentFor(values: Values, env: NodeJS.ProcessEnv, prefilled: boole
     : 'Use --env sandbox or --env production.');
 }
 
-function integrationFor(value: string | undefined): IntegrationType | undefined {
+export function integrationFor(value: string | undefined): IntegrationType | undefined {
   if (value === undefined || value === 'direct' || value === 'saas' || value === 'marketplace') return value;
   throw new InvalidInput('Use --integration-type direct, saas or marketplace.');
 }
 
-async function pickEnvironment(show: Show): Promise<EnvironmentName | undefined> {
+export async function pickEnvironment(show: Show): Promise<EnvironmentName | undefined> {
   const pick = await show({
     kind: 'menu', title: 'Which environment do you want to read?', index: 0,
     items: [{ label: 'Sandbox', hint: 'Test data' }, { label: 'Production', hint: 'Live account, read-only' }],
@@ -159,7 +159,7 @@ async function pickTarget(show: Show, label: string) {
   if (input.kind === 'input') return targetFor([kind, input.value], {});
 }
 
-function childEnvironment(name: EnvironmentName, env: NodeJS.ProcessEnv) {
+export function childEnvironment(name: EnvironmentName, env: NodeJS.ProcessEnv) {
   const { label, origin, otherKey } = environments[name];
   const key = env.STRADDLE_API_KEY;
   if (key && (key.length > 4096 || !/^[\x21-\x7e]+$/.test(key) || otherKey.test(key))) {
@@ -179,10 +179,14 @@ function childEnvironment(name: EnvironmentName, env: NodeJS.ProcessEnv) {
   return child;
 }
 
-function platformContext(env: NodeJS.ProcessEnv): PlatformContext {
-  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
+// The home directory the Straddle CLI resolves its own files against.
+export function cliHome(env: NodeJS.ProcessEnv) {
+  return (process.platform === 'win32' ? env.USERPROFILE : env.HOME) ?? homedir();
+}
+
+export function platformContext(env: NodeJS.ProcessEnv): PlatformContext {
   const file = env.STRADDLE_PLATFORM_CONFIG || (env.STRADDLE_CONFIG ? join(dirname(env.STRADDLE_CONFIG), 'platform.toml')
-    : join(home, '.config', 'straddle', 'platform.toml'));
+    : join(cliHome(env), '.config', 'straddle', 'platform.toml'));
   let contents: string;
   try {
     contents = readFileSync(file, 'utf8');
@@ -214,9 +218,9 @@ export function readPlatformScope(env: NodeJS.ProcessEnv): PlatformScopeSnapshot
 }
 
 // The account scope, or the answer a read still needs before it can name one.
-function scopeFor(
+export function scopeFor(
   { type, current }: PlatformContext, requested: IntegrationType | undefined, accountId: string | undefined,
-): Scope | { missing: 'integration-type' } | { missing: 'account'; integrationType: 'saas' | 'marketplace' } {
+): PlatformScope | { missing: 'integration-type' } | { missing: 'account'; integrationType: 'saas' | 'marketplace' } {
   if (requested && type && type !== requested) throw new InvalidInput('The integration type conflicts with platform.toml. Check `straddle setup`.');
   const integrationType = requested ?? type;
   if (!integrationType) return { missing: 'integration-type' };
@@ -228,9 +232,17 @@ function scopeFor(
   return accountId === undefined ? { missing: 'account', integrationType } : { integrationType, accountId: account(accountId) };
 }
 
-async function chooseScope(
+export function completeScope(context: PlatformContext, requested: IntegrationType | undefined, accountId: string | undefined): PlatformScope {
+  const scope = scopeFor(context, requested, accountId);
+  if (!('missing' in scope)) return scope;
+  throw new InvalidInput(scope.missing === 'account'
+    ? `Enter the ${integrations[scope.integrationType]} embedded account ID. This read requires an explicit --account.`
+    : 'Choose a Direct account, or a SaaS or Marketplace platform.');
+}
+
+export async function chooseScope(
   show: Show, context: PlatformContext, scope: ReturnType<typeof scopeFor>, accountId: string | undefined, label: string,
-): Promise<Scope | undefined> {
+): Promise<PlatformScope | undefined> {
   while ('missing' in scope) {
     if (scope.missing === 'integration-type') {
       const choices = accountId === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
@@ -250,30 +262,41 @@ async function chooseScope(
   return scope;
 }
 
-function scopeLabel(scope: Scope) {
+function scopeLabel(scope: PlatformScope) {
   return scope.integrationType === 'direct' ? 'Direct account (no Straddle-Account-Id header)'
     : `Platform (${integrations[scope.integrationType]}) · account ${scope.accountId}`;
 }
 
-function planFor(environment: EnvironmentName, scope: Scope, target: Target, env: NodeJS.ProcessEnv): InvestigationPlan {
+export function loopbackUrl(env: NodeJS.ProcessEnv) {
+  return env.STRADDLE_BASE_URL?.startsWith('http:') ? env.STRADDLE_BASE_URL : undefined;
+}
+
+// Where a command runs: the pinned environment, any loopback host, and the account.
+export function scopePreview(environment: EnvironmentName, scope: PlatformScope, env: NodeJS.ProcessEnv): string[] {
+  const loopback = loopbackUrl(env);
+  return [
+    environments[environment].preview,
+    ...(loopback ? [`Loopback target: ${redact(sanitize(loopback))}`] : []),
+    `Scope: ${scopeLabel(scope)}`,
+  ];
+}
+
+function planFor(environment: EnvironmentName, scope: PlatformScope, target: Target, env: NodeJS.ProcessEnv): InvestigationPlan {
   const cliArgs = target.kind === 'payments'
     ? ['payments', ...liveArgs, '--page-size', String(target.limit), ...newestFirst, ...target.filters]
     : [`${target.kind}s`, 'get', target.id, ...liveArgs];
   if (scope.accountId) cliArgs.push('--account', scope.accountId);
-  const loopback = env.STRADDLE_BASE_URL?.startsWith('http:') ? env.STRADDLE_BASE_URL : undefined;
   const previewLines = [
-    environments[environment].preview,
-    ...(loopback ? [`Loopback target: ${redact(sanitize(loopback))}`] : []),
-    `Scope: ${scopeLabel(scope)}`,
+    ...scopePreview(environment, scope, env),
     `Command: ${displayCommand({ bin: 'straddle', args: cliArgs })}`,
     'Terminal only (masked live read · no LLM context · no local sync)',
     'Retries: the bundled CLI may repeat this read up to 3 times after HTTP 429 or 5xx.',
     'Fields: id, type, status, amount, payment_date, created_at, external_id, masked paykey, status_details (code/reason/source/message/changed_at), request ID and timestamp.',
   ];
-  return { ...scope, environment, loopback: Boolean(loopback), target, cliArgs, previewLines };
+  return { ...scope, environment, loopback: Boolean(loopbackUrl(env)), target, cliArgs, previewLines };
 }
 
-function detail(value: unknown) {
+export function detail(value: unknown) {
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   return redact(sanitize(text(value) ?? '').replace(/[\n\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')).trim() || 'not reported';
 }
@@ -300,13 +323,15 @@ function count(meta: unknown, key: string) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function recoveryEnvironment({ environment, loopback }: InvestigationPlan) {
+export interface RecoveryTarget { readonly environment: EnvironmentName; readonly loopback: boolean; readonly accountId?: string }
+
+export function recoveryEnvironment({ environment, loopback }: RecoveryTarget) {
   // A saved CLI base URL overrides STRADDLE_ENVIRONMENT. Keep a loopback override in the shell, never in the command.
   const host = loopback ? '' : `STRADDLE_BASE_URL=${environments[environment].origin} `;
   return `${host}STRADDLE_ENVIRONMENT=${environment}`;
 }
 
-function checkAuth(plan: InvestigationPlan) {
+export function checkAuth(plan: RecoveryTarget) {
   return `Run \`${recoveryEnvironment(plan)} straddle doctor --verify-auth\` to check ${environments[plan.environment].label} access, or check keys in Dashboard: ${dashboardApiKeysGuidance(plan.environment, plan.accountId)}`;
 }
 
@@ -378,7 +403,7 @@ function failure(plan: InvestigationPlan, status: number | null, diagnostic: str
   return `The bundled Straddle CLI could not read the payment. ${checkAuth(plan)}`;
 }
 
-function retryNotice(stderr: string) {
+export function retryNotice(stderr: string) {
   const retries = stderr.match(/^(?:rate limited, waiting|server error \d+, retrying)/gm)?.length;
   return retries ? [`The Straddle CLI retried this read ${retries} ${retries === 1 ? 'time' : 'times'} after HTTP 429 or 5xx.`] : [];
 }
@@ -393,12 +418,7 @@ export function prepareInvestigation(input: LiveLookupInput, env: NodeJS.Process
         'payment-status': target.paymentStatus, 'payment-type': target.paymentType,
       })
       : targetFor([target.kind, target.id], {});
-    const scope = scopeFor(platformContext(child), input.integrationType, input.accountId);
-    if ('missing' in scope) {
-      throw new InvalidInput(scope.missing === 'account'
-        ? `Enter the ${integrations[scope.integrationType]} embedded account ID. This read requires an explicit --account.`
-        : 'Choose a Direct account, or a SaaS or Marketplace platform.');
-    }
+    const scope = completeScope(platformContext(child), input.integrationType, input.accountId);
     const plan = planFor(environment, scope, request!, child);
     return { ok: true, plan, previewLines: plan.previewLines };
   } catch (error) {
@@ -407,11 +427,13 @@ export function prepareInvestigation(input: LiveLookupInput, env: NodeJS.Process
   }
 }
 
-interface CliRun { readonly status: number | null; readonly problem: string; readonly stdout: string; readonly stderr: string }
+export interface CliRun { readonly status: number | null; readonly problem: string; readonly stdout: string; readonly stderr: string }
 
-function runCli(path: string, args: readonly string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<CliRun> {
+export function runCli(
+  path: string, args: readonly string[], env: NodeJS.ProcessEnv, signal?: AbortSignal, limits = { timeout: 20_000, maxBuffer: 1_048_576 },
+): Promise<CliRun> {
   return new Promise(resolve => {
-    const child = execFile(path, [...args], { env, encoding: 'utf8', timeout: 20_000, maxBuffer: 1_048_576, windowsHide: true, signal }, (error, stdout, stderr) => {
+    const child = execFile(path, [...args], { env, encoding: 'utf8', ...limits, windowsHide: true, signal }, (error, stdout, stderr) => {
       process.off('exit', stop);
       const code = error?.code;
       resolve({
@@ -498,7 +520,7 @@ export async function runInvestigation({ env, show, cli, positionals = [], value
 }
 
 // Asks the same questions one line at a time. The preview is a yes or no question that Enter answers with No.
-function inlineShow(prompts: InlinePrompter, say: (line: string) => void): Show {
+export function inlineShow(prompts: InlinePrompter, say: (line: string) => void): Show {
   return async view => {
     if (view.kind === 'review') {
       say(view.title);
