@@ -40,8 +40,8 @@ const PREVIEW = 'reconcile-preview';
 
 const MODES: readonly { readonly value: ReconcileMode; readonly label: string }[] = [
   { value: 'all', label: 'All funding events' },
-  { value: 'outstanding', label: 'Outstanding only' },
-  { value: 'funding-event', label: 'Funding event ID' },
+  { value: 'outstanding', label: 'Outstanding payments' },
+  { value: 'funding-event', label: 'One funding event' },
 ];
 
 // ---------- What the view is doing ----------
@@ -105,7 +105,7 @@ const syncPayload = ({ environment, integrationType, accountId }: ReconcileSubmi
 
 // A refresh that left something out is shown before anything is reconciled against it.
 async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload) {
-  const signal = startBusy(state, `Refreshing ${environmentLabel(request.environment)} local sync…`);
+  const signal = startBusy(state, `Refreshing ${environmentLabel(request.environment)} records…`);
   const sync: ReconcileSyncResult = await ctx.executeSync(syncPayload(request), signal).catch(failed);
   if (sync.code !== 0 || sync.partialFailure) showReport(state, { kind: 'sync', request, sync });
   else await reconcile(state, ctx, request, sync);
@@ -116,7 +116,7 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
 type Target = Extract<ReconcilePreview, { ok: true }>;
 
 // The CLI separates a store by environment only, so nothing stops two Direct accounts from sharing one.
-const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["Can hold another Direct account's records"] : [];
+const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["It can hold another Direct account's records"] : [];
 
 // The account and the host show only when they are not the usual ones.
 const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
@@ -212,7 +212,7 @@ function formFields(frame: Frame, styles: StraddleStyles, state: ReconcileState,
   const next = (from: string) => () => advance(state, ctx, from);
   const drawn: Readonly<Record<string, () => Field>> = {
     [MODE]: () => choiceField(frame, state, {
-      id: MODE, label: 'Mode', value: state.mode, items: MODES, yields: 2, autoFocus: true, gapAfter: state.mode !== 'funding-event',
+      id: MODE, label: 'Show', value: state.mode, items: MODES, yields: 2, autoFocus: true, gapAfter: state.mode !== 'funding-event',
       choose: value => { state.mode = value; }, next: next(MODE),
     }),
     [EVENT]: () => idField(frame, state, styles.mono, {
@@ -276,8 +276,11 @@ function resultReport(state: ReconcileState, ctx: ReconcileViewContext, phase: R
 function syncReport(state: ReconcileState, ctx: ReconcileViewContext, { request, sync }: SyncPhase): Report {
   return {
     environment: request.environment,
-    ...(sync.code === 0 ? { title: 'Refresh is partial', tone: 'warning' } : { title: 'Refresh did not finish', tone: 'danger' }),
-    notes: [...issueNotes(sync.issues), ...[...sync.lines, ...(sync.advice ?? [])].map((line): Note => ({ text: line }))],
+    ...(sync.code === 0 ? { title: 'Partial refresh', tone: 'warning' } : { title: 'Refresh did not finish', tone: 'danger' }),
+    notes: [
+      ...issueNotes(sync.issues), ...[...sync.lines, ...(sync.messages ?? [])].map((line): Note => ({ text: line })),
+      ...(sync.accessCheck ? [{ label: 'Check access', text: sync.accessCheck.command }] : []),
+    ],
     actions: [{ key: 'r', label: 'R Reconcile', run: () => { void reconcile(state, ctx, request, sync); } }, refreshAction(state, ctx, request)],
   };
 }

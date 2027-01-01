@@ -473,28 +473,38 @@ straddle-wizard reconcile --funding-event <id> --env production
 straddle-wizard reconcile --outstanding
 ```
 
-In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press Enter. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
+In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press Enter. Choose all funding events, outstanding payments, or one funding event, then press `L`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
 
 Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
 
 For Direct accounts, the CLI separates records by environment, not by merchant or API key. If you work with multiple Direct merchants, use a separate `--db` file for each. Wizard can't verify which merchant owns a shared file.
 
-Wizard previews the environment, account, local store, and command, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
+Wizard names the environment, the local store, and the command, plus the account for a platform, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
+
+### Read the result
+
+The result is a table with one row for each funding event and one row for outstanding payments. **Matched** adds up the payments that belong to the event, and **Deposit** is the amount of the event itself, so you can compare the two. Both are in US dollars. A narrow terminal shows fewer columns.
+
+- Press Enter on a row to list its payments, and Esc to go back. A single funding event or the outstanding payments open on that list.
+- Press `O` to open the highlighted payment in the Dashboard, or the payments list when the payment has no page of its own.
+- Press `F7` for the sync time of payments and funding events, the account, the store file, the command, and the CLI's own warnings.
+
+`straddle-wizard reconcile` prints the same tables in a terminal. With `--plain`, it prints text with amounts in cents.
 
 ### Check whether the totals are complete
 
-**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Wizard marks totals as partial or unverified if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Otherwise the result says **Partial**, names each problem, and puts a question mark after every amount in the table. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
 
-Every result also shows when each resource was last synced. Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
+Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
 
-- A payment in more than one funding event counts in full under each. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
-- A funding event with no local record has an unknown amount, not a zero amount.
+- A payment in more than one funding event counts in full under each, and the list of payments marks it in the **Shared** column. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
+- A funding event with no local record shows **Unknown** as its deposit, not zero.
 
 ### Refresh local records
 
-When totals are partial, Wizard offers a refresh as a second, separate approval. It downloads every page of payments and funding events for that environment and account, and writes them to the SQLite file named in the preview. It doesn't create or change payments. Wizard never starts a refresh on its own, and **Cancel** is the default.
+When totals are partial, Wizard offers a refresh as a second, separate approval. It downloads every page of payments and funding events for that environment and account, and writes them to the SQLite file named in the approval. It doesn't create or change payments. Wizard never starts a refresh on its own, and **Cancel** is the default.
 
-After a successful refresh, Wizard repeats the read you approved. If Straddle denies a resource or a page limit cuts the sync short, Wizard names the resource and keeps the totals marked as partial. You can also run the refresh command that Wizard prints.
+After a successful refresh, Wizard repeats the read you approved. If Straddle denies a resource or a page limit cuts the sync short, Wizard names the resource and keeps the totals marked as partial. You can also run the refresh command that `straddle-wizard reconcile` prints.
 
 ### Use reconcile in scripts
 

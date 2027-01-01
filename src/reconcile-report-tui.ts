@@ -4,7 +4,7 @@ import { drawNotes, layoutNotes, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import type { RecordBrowser } from './reconcile-browser.ts';
 import type { ResourceSync } from './reconcile-records.ts';
-import { DATE_BASIS, type ReconcileIssue, type ReconcileStatus, type ReconcileSummary } from './reconcile-report.ts';
+import type { ReconcileIssue, ReconcileStatus, ReconcileSummary } from './reconcile-report.ts';
 import type { ReconcileSyncResult } from './reconcile.ts';
 import { createStraddleStyles, PALETTE, TONE_MARKS, type BadgeTone } from './tui-theme.ts';
 
@@ -12,16 +12,17 @@ export const environmentLabel = (environment: WizardEnvironment) => environment 
 
 // ---------- One sentence for each problem ----------
 
-const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+const counted = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 const sentenceCase = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
 const words = (value: string) => value.replaceAll(/[_-]/g, ' ');
 const listed = (resources: readonly string[]) => resources.map(words).join(' and ');
 
+// Every resource name is plural: payments, funding events.
 const SYNC_PROBLEMS: Readonly<Record<string, (resources: string) => string>> = {
   denied: resources => `Straddle denied access to ${resources}`,
   error: resources => `${sentenceCase(resources)} failed to sync`,
-  never_synced: resources => `${sentenceCase(resources)} never synced`,
-  unreported: resources => `The CLI reported no sync status for ${resources}`,
+  never_synced: resources => `${sentenceCase(resources)} have never synced`,
+  unreported: resources => `${sentenceCase(resources)} have no sync status`,
 };
 const unfinishedSync = (resources: string) => `${sentenceCase(resources)} did not finish syncing`;
 
@@ -30,10 +31,12 @@ function issueText(issue: ReconcileIssue): string {
     case 'sync': return (SYNC_PROBLEMS[issue.status] ?? unfinishedSync)(listed(issue.resources));
     case 'sync-time': return `${sentenceCase(listed(issue.resources))} have no valid sync time`;
     case 'stale': return `${sentenceCase(listed(issue.resources))} last synced more than 24 hours ago`;
-    case 'hidden-records': return `${plural(issue.count, 'older record')} hidden and not counted`;
-    case 'missing-events': return `${plural(issue.count, 'funding event')} with no local record, so the deposit is unknown`;
-    case 'shared-payments': return `${plural(issue.ids.length, 'payment')} in more than one funding event, so don't add the matched totals`;
-    case 'partial-refresh': return 'The refresh did not finish, so some records may be older';
+    case 'hidden-records': return counted(issue.count, 'older record is hidden and not counted', 'older records are hidden and not counted');
+    case 'missing-events':
+      return counted(issue.count, 'funding event has no local record, so its deposit is unknown', 'funding events have no local record, so their deposits are unknown');
+    case 'shared-payments':
+      return `${counted(issue.ids.length, 'payment is', 'payments are')} in several funding events, so don't add up Matched`;
+    case 'partial-refresh': return 'The refresh did not finish, so some records may be old';
     case 'incomplete': return 'The CLI reports these records as incomplete';
     case 'cli': return issue.message;
   }
@@ -68,7 +71,7 @@ const actionId = ({ key }: ReportAction) => `reconcile-action-${key}`;
 
 function drawStatus(frame: Frame, rect: Rect, { environment, title, tone, records }: Report, scrolls: boolean, mono: boolean) {
   const styles = createStraddleStyles(mono);
-  const after = text(frame, rect.x, rect.y, environmentLabel(environment), styles.heading, rect) + 3;
+  const after = text(frame, rect.x, rect.y, environmentLabel(environment), styles.heading, rect) + 2;
   const end = text(frame, after, rect.y, truncate(`${TONE_MARKS[tone]} ${title}`, rect.x + rect.columns - after), styles.badge(tone, PALETTE.canvas), rect);
   if (!records || !scrolls) return;
   const { index, count } = records.position();
@@ -114,21 +117,24 @@ function localTime(stamp: string): string {
 function resourceFact({ resource, status, lastSyncedAt, reason, detail }: ResourceSync): Fact {
   const cause = [reason, detail].filter(Boolean).join(', ');
   return {
-    label: sentenceCase(words(resource)), tone: status === 'complete' ? 'body' : 'warning',
-    text: `${sentenceCase(words(status))}${cause ? ` (${cause})` : ''}${lastSyncedAt ? `, synced ${localTime(lastSyncedAt)}` : ''}`,
+    label: `${sentenceCase(words(resource))} sync`, tone: status === 'complete' ? 'body' : 'warning',
+    text: `${sentenceCase(words(status))}${cause ? ` (${cause})` : ''}${lastSyncedAt ? `, ${localTime(lastSyncedAt)}` : ''}`,
   };
 }
 
 const BLANK: Fact = { label: '', text: '' };
-const BASIS: Fact = { label: 'Basis', text: DATE_BASIS };
+const BASIS: readonly Fact[] = [
+  { label: 'Matched by', text: 'Funding event ID at sync time, not payment creation date' },
+  { label: 'Amounts', text: 'From the last sync, not a live balance. A question mark means unverified.' },
+];
 
 const sourceFacts = ({ environment, host, scope, profile, resources, store, command }: ReconcileSummary): Fact[] => [
   ...resources.map(resourceFact),
   { label: 'Environment', text: `${environmentLabel(environment)} (${host})` },
-  { label: 'Account', text: scope.accountId ?? "Direct. This store can hold another Direct account's records, so use a separate --db for each." },
+  { label: 'Account', text: scope.accountId ?? "Direct. The store can hold another Direct account's records, so give each account its own --db file." },
   { label: 'Profile', text: profile ?? 'None' },
   { label: 'Store', text: store },
-  BASIS,
+  ...BASIS,
   { label: 'Ran', text: command },
 ];
 
@@ -145,8 +151,8 @@ interface Inspected {
 }
 
 export function drawReconcileInspector(frame: Frame, rect: Rect, { summary, url = '', record = [], sync }: Inspected, mono: boolean) {
-  const facts = summary ? [...record, ...(record.length ? [BLANK] : []), ...sourceFacts(summary), { label: 'Dashboard', text: url }] : [BASIS];
+  const facts = summary ? [...record, ...(record.length ? [BLANK] : []), ...sourceFacts(summary), { label: 'Dashboard', text: url }] : BASIS;
   drawInspectorFacts(frame, rect, 'reconcile', facts, mono, [
-    ...messageNotes('CLI warnings', summary?.warnings), ...messageNotes('Refresh', [...(sync?.warnings ?? []), ...(sync?.progress ?? [])]),
+    ...messageNotes('CLI warnings', summary?.warnings), ...messageNotes('Last refresh', [...(sync?.warnings ?? []), ...(sync?.progress ?? [])]),
   ]);
 }

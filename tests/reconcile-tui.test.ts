@@ -242,7 +242,7 @@ test('Enter opens the payments of a funding event, O opens the payment, and Esc 
   const plain = { ...charge, id: 'ch_plain', status: 'on_hold' };
   const store = full({ funding_events: [deposit('fe_a', charge), deposit('fe_b', charge, plain)] });
   const { h, opened } = await reconciled(t, { stores: [store] });
-  h.assertContains('1 payment');
+  h.assertContains("1 payment is in several funding events, so don't add up Matched");
   press(h, 'down');
   h.assertContains('▎fe_b');
   press(h, 'enter');
@@ -349,7 +349,7 @@ test('the Inspector names the scope, the sync times, the store, the command and 
   const seen = h.screen().map(line => line.split('│')[1] ?? '').join(' ').replace(/\s+/g, ' ');
   for (const fact of [
     'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'https://sandbox.straddle.com', 'Direct', 'work', join('~', '.local', 'share', 'straddle', 'data.db'),
-    "can hold another Direct account's records", 'Matched by funding event ID at sync time', 'not a live balance', 'straddle reconcile --json --no-input',
+    "can hold another Direct account's records", 'Funding event ID at sync time', 'not a live balance', 'straddle reconcile --json --no-input',
     'funding_events sync: capped (max_pages_cap_hit).', PAYMENTS_PAGE,
   ]) assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
 });
@@ -404,7 +404,7 @@ test('a platform refresh keeps the approved embedded account, not the saved one'
 
 test('a refresh that fails or leaves something out is shown before anything is reconciled again', rich, async t => {
   for (const [sync, title, problem] of [
-    [{ stdout: DENIED_SYNC }, '! Refresh is partial', 'Straddle denied access to funding events'],
+    [{ stdout: DENIED_SYNC }, '! Partial refresh', 'Straddle denied access to funding events'],
     [{ stderr: 'Error: disk is full', code: 1 }, '× Refresh did not finish', 'disk is full'],
   ] as const) {
     const { h, arrive, ran } = await reconciled(t, { stores: [CAPPED, full()], syncs: [sync] });
@@ -478,12 +478,12 @@ test('the report opens its Dashboard link and starts over with the same form', r
 
 test('every Reconcile state fits from 40x12 to 120x34, in color and without it', rich, async t => {
   const states: readonly { readonly keys: readonly string[]; readonly mount?: Mount; readonly shows: readonly string[] }[] = [
-    { keys: [...OPEN, 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platform: '' }, shows: ['Funding event ID', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
+    { keys: [...OPEN, 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platform: '' }, shows: ['One funding event', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
     { keys: [...OPEN, 'l'], shows: ['Reads', 'data.db', 'Cancel', 'Reconcile'] },
     { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'fe_a', '$10.00?', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
     { keys: [...OPEN, ...APPROVE, 'enter'], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'Matched', 'Payment', CHARGE.slice(-12), '$10.00?', 'Y Refresh', 'Esc Funding events'] },
     { keys: [...OPEN, ...APPROVE, 'y'], mount: { stores: [CAPPED] }, shows: ['Downloads', 'Saves to', 'data.db', 'Cancel', 'Refresh'] },
-    { keys: [...OPEN, ...APPROVE, 'y', 'down', 'enter'], mount: { stores: [CAPPED], syncs: [{ stdout: DENIED_SYNC }] }, shows: ['! Refresh is partial', 'Straddle denied access', 'R Reconcile', 'Y Refresh'] },
+    { keys: [...OPEN, ...APPROVE, 'y', 'down', 'enter'], mount: { stores: [CAPPED], syncs: [{ stdout: DENIED_SYNC }] }, shows: ['! Partial refresh', 'Straddle denied access', 'R Reconcile', 'Y Refresh'] },
   ];
   for (const mono of [false, true]) {
     for (const { keys, mount: opts, shows } of states) {

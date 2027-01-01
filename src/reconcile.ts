@@ -66,9 +66,11 @@ export interface ReconcileSyncResult {
   // Why it stopped.
   readonly lines: readonly string[];
   readonly issues?: readonly ReconcileIssue[];
-  readonly advice?: readonly string[];
-  // What the CLI reported along the way.
+  // What the CLI synced, and what else it printed when it failed.
   readonly progress?: readonly string[];
+  readonly messages?: readonly string[];
+  // How to check a key that Straddle refused: the command alone, and in the words plain text uses.
+  readonly accessCheck?: { readonly command: string; readonly text: string };
   readonly warnings?: readonly string[];
   readonly partialFailure?: boolean;
 }
@@ -258,9 +260,9 @@ function syncStop({ status, problem }: CliRun, summarized: boolean, signal?: Abo
 
 const isSyncProblem = (event: unknown) => SYNC_PROBLEMS.has(String(field(event, 'event')));
 
-function authAdvice(target: StoreTarget, { events, notes }: SyncLog): string[] {
-  const denied = events.some(event => [400, 401, 403].includes(Number(field(event, 'status'))) && isSyncProblem(event));
-  return denied || notes.some(note => /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(note)) ? [checkAuth(target)] : [];
+function wasRefused({ events, notes }: SyncLog): boolean {
+  return events.some(event => [400, 401, 403].includes(Number(field(event, 'status'))) && isSyncProblem(event))
+    || notes.some(note => /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(note));
 }
 
 // The status the store records for the same problem, so a refresh and a reconcile name it the same way.
@@ -291,10 +293,8 @@ function formatSync(target: StoreTarget, run: CliRun, dryRun: boolean, signal?: 
     lines: stop?.lines ?? [],
     issues: refreshIssues(problems),
     progress: log.events.flatMap(syncProgress),
-    advice: [
-      ...(dryRun || stop?.code === 1 ? limited(log.notes, MAX_MESSAGES, 'messages', note => [note]) : []),
-      ...authAdvice(target, log),
-    ],
+    messages: dryRun || stop?.code === 1 ? limited(log.notes, MAX_MESSAGES, 'messages', note => [note]) : [],
+    ...(wasRefused(log) ? { accessCheck: { command: recoveryCommand(target, ['doctor', '--verify-auth']), text: checkAuth(target) } } : {}),
     ...(incomplete ? { partialFailure: true } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
@@ -454,8 +454,8 @@ export async function runReconcile(flow: ReconcileFlow): Promise<number> {
   }
 }
 
-const syncLines = ({ code, lines, progress = [], advice = [], warnings = [] }: ReconcileSyncResult) =>
-  [...(code === 1 && !lines.length ? ['The sync failed.'] : lines), ...progress, ...advice, ...warnings];
+const syncLines = ({ code, lines, progress = [], messages = [], accessCheck, warnings = [] }: ReconcileSyncResult) =>
+  [...(code === 1 && !lines.length ? ['The sync failed.'] : lines), ...progress, ...messages, ...(accessCheck ? [accessCheck.text] : []), ...warnings];
 
 const isReport = (result: ReconcileRunResult | ReconcileSyncResult): result is ReconcileRunResult & ReconcileReport => 'summary' in result;
 
