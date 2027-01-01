@@ -1,4 +1,4 @@
-import { text, truncate, wrap, type Frame, type Rect } from 'tui';
+import { text, wrap, type Frame, type Rect } from 'tui';
 import {
   closeOnEscape, createApproval, createViewScreen, drawButtons, drawFields, drawInspectorFacts, drawWrapped, fieldDialog,
   type ApprovalPrompt, type Fact, type Field, type InteractiveView, type TuiStreamOptions,
@@ -7,7 +7,7 @@ import {
   buildOutcomesModel, planScopes, validateOwnWordsOutcome,
   type OutcomesViewModel, type OutcomeSubmitPayload,
 } from './interactive-models.ts';
-import { drawNotes, layoutNotes, present, type DialogSpec, type Note } from './journey-tui.ts';
+import { present, type DialogSpec, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import {
   EXPERIMENTS_FILE, type ApprovedPlanFile, type ApprovedPlans, type OutcomeCatalog, type OutcomeEntry, type RequiredCheck,
@@ -19,11 +19,10 @@ import { sanitizeOneLine } from './tui.ts';
 export interface OutcomesViewContext {
   readonly mono: boolean;
   readonly environment: WizardEnvironment;
-  // Left out until a project is inspected.
   readonly plans?: ApprovedPlans;
+  // Left out until the skills arrive.
   readonly catalog?: OutcomeCatalog;
   readonly initialPlanFile?: ApprovedPlanFile;
-  readonly inspectorOpen?: boolean;
   // Sandbox-only work asks to leave Production first.
   readonly requireSandbox?: (proceed: () => void) => void;
   readonly onBlocked?: (reason: string) => void;
@@ -65,9 +64,9 @@ const missingCatalog = ({ catalog }: OutcomesViewModel) => catalog.kind === 'una
 
 const plainText = (value: string) => value.replaceAll('`', '');
 
-const outcomeFacts = ({ createWith, needs, changes, expect }: OutcomeEntry): Fact[] => [
+const outcomeFacts = ({ createWith, needs, changes, expect }: OutcomeEntry, planFile?: ApprovedPlanFile): Fact[] => [
   { label: 'RECIPE', text: plainText(createWith) }, { label: 'NEEDS', text: plainText(needs) }, { label: 'CHANGES', text: plainText(changes) },
-  { label: 'EXPECT', text: plainText(expect) }, { label: 'WRITES', text: EXPERIMENTS_FILE },
+  { label: 'EXPECT', text: plainText(expect) }, ...(planFile ? [{ label: 'PLAN', text: planFile }] : []), { label: 'WRITES', text: EXPERIMENTS_FILE },
 ];
 
 const countChecks = ({ length }: readonly RequiredCheck[]) => length ? `${length} ${length === 1 ? 'check' : 'checks'}` : 'no Verification table';
@@ -78,7 +77,7 @@ const countChecks = ({ length }: readonly RequiredCheck[]) => length ? `${length
 function withPlan(state: OutcomesState, ctx: OutcomesViewContext, next: (file: ApprovedPlanFile) => void) {
   const file = modelOf(state, ctx).selectedPlanFile;
   if (!file) {
-    ctx.onBlocked?.(ctx.plans ? 'Approve an integration or migration plan first' : 'Inspect a project first (F2)');
+    ctx.onBlocked?.('Approve an integration or migration plan first');
     return;
   }
   if (ctx.requireSandbox) ctx.requireSandbox(() => next(file));
@@ -95,7 +94,7 @@ function tryOutcome(state: OutcomesState, ctx: OutcomesViewContext) {
   const entry = entryOf(state, modelOf(state, ctx));
   if (!entry) return;
   withPlan(state, ctx, planFile => state.approval.ask({
-    id: 'outcomes-approval', title: 'Try this outcome?', body: [{ text: plainText(entry.inYourWords), tone: 'paper' }, ...outcomeFacts(entry)],
+    id: 'outcomes-approval', title: 'Try this outcome?', body: [{ text: plainText(entry.inYourWords), tone: 'paper' }, ...outcomeFacts(entry, planFile)],
     options: ['Cancel', 'Start experiment'],
     onPick: index => index === 1 ? submit(state, ctx, { kind: 'experiment', planFile, choice: { kind: 'catalog', entry } }) : state.approval.close(),
   }));
@@ -162,22 +161,22 @@ function ownWordsDialog(frame: Frame, state: OutcomesState, ctx: OutcomesViewCon
   };
 }
 
-// ---------- The plan, the outcomes, and what the selected one does ----------
+// ---------- The plan when there is a choice or none, and the outcomes ----------
 
-function planField(frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel): Field {
-  const file = model.selectedPlanFile;
-  const checks = countChecks(model.requiredChecks);
-  return {
-    label: 'Plan', rows: 1, min: file ? 0 : 1, yields: 3, gapAfter: true,
+function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel): Field[] {
+  const { plans, selectedPlanFile, requiredChecks } = model;
+  if (plans.kind === 'one') return [];
+  return [{
+    rows: 1, min: selectedPlanFile ? 0 : 1, yields: 3, gapAfter: true,
     draw(area) {
-      if (!file) {
-        text(frame, area.x, area.y, ctx.plans ? 'No approved plan' : 'No project', styles.badge('warning', PALETTE.canvas), area);
-      } else if (model.plans.kind === 'both') {
-        const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${file}`, onPress: () => nextPlan(state, ctx) }]);
-        text(frame, x + 1, area.y, checks, styles.label, area);
-      } else text(frame, area.x, area.y, truncate(`${file} · ${checks}`, area.columns), styles.base, area);
+      if (!selectedPlanFile) {
+        text(frame, area.x, area.y, 'No approved plan', styles.badge('warning', PALETTE.canvas), area);
+        return;
+      }
+      const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${selectedPlanFile}`, onPress: () => nextPlan(state, ctx) }]);
+      text(frame, x + 1, area.y, countChecks(requiredChecks), styles.label, area);
     },
-  };
+  }];
 }
 
 const listField = (
@@ -195,21 +194,6 @@ const listField = (
   }),
 });
 
-function outcomesBodyFields(
-  frame: Frame, columns: number, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, model: OutcomesViewModel, shown: OutcomeEntry,
-): Field[] {
-  const lines = ctx.inspectorOpen ? [] : layoutNotes(outcomeFacts(shown), columns);
-  return [
-    planField(frame, styles, state, ctx, model),
-    listField(frame, styles, state, ctx, model.entries, shown),
-    {
-      // A blank row sets it apart from the list. Two rows of text would say nothing, so then it stays in the Inspector.
-      rows: lines.length && lines.length + 1, min: 0, yields: 0,
-      draw: area => { if (area.rows >= 4) drawNotes(frame, { ...area, y: area.y + 1, rows: area.rows - 1 }, { id: 'outcomes-detail', lines, styles, bg: PALETTE.canvas }); },
-    },
-  ];
-}
-
 // Until the outcome recipes are here, only the guided Test can start.
 function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx: OutcomesViewContext, model: OutcomesViewModel): Field[] {
   const reason = missingCatalog(model);
@@ -226,8 +210,9 @@ function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx
 
 // Until the outcome recipes are here, the body already says what is missing.
 function drawOutcomesInspector(frame: Frame, rect: Rect, state: OutcomesState, ctx: OutcomesViewContext) {
-  const entry = entryOf(state, modelOf(state, ctx));
-  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry) : [], ctx.mono);
+  const model = modelOf(state, ctx);
+  const entry = entryOf(state, model);
+  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry, model.selectedPlanFile) : [], ctx.mono);
 }
 
 export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
@@ -252,7 +237,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       const model = modelOf(state, ctx);
       const entry = entryOf(state, model);
       drawFields(frame, rect, entry
-        ? outcomesBodyFields(frame, rect.columns, styles, state, ctx, model, entry)
+        ? [...planFields(frame, styles, state, ctx, model), listField(frame, styles, state, ctx, model.entries, entry)]
         : launchFields(frame, rect.columns, styles, ctx, model), styles);
     },
     renderInspector: (frame, rect, ctx) => drawOutcomesInspector(frame, rect, state, ctx),
@@ -273,8 +258,8 @@ export function createOutcomesScreen(
     view: createOutcomesView(), title: 'Sandbox outcomes', environment, mono, enter: 'Try',
     keys: { r: 'Required checks', w: 'Own words', t: 'Plan' },
     cancel: () => answer(null),
-    context: (finish, inspectorOpen) => ({
-      mono, environment, plans, catalog, initialPlanFile, inspectorOpen,
+    context: finish => ({
+      mono, environment, plans, catalog, initialPlanFile,
       onSubmit: payload => finish(() => answer(payload ?? { kind: 'required' })),
     }),
   });

@@ -1,5 +1,5 @@
 import { looksPrivate } from './log.ts';
-import type { PlaybookGuide } from './playbooks.ts';
+import { ownEvidence, type PlaybookGuide } from './playbooks.ts';
 import type { WizardEnvironment } from './programs.ts';
 import {
   checkNewFolder, destinationOptions, PATH_PROBLEM, slugFor,
@@ -191,7 +191,6 @@ export function playbookMarkdown(guide: PlaybookGuide): string {
   const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
   return [
     `**${guide.answers}**`, `**TIME BASIS** ${guide.timeBasis}`,
-    `**EVIDENCE**\n${list(guide.evidence)}`, `**CAVEATS**\n${list(guide.caveats)}`,
-    `**COMMAND** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
+    `**EVIDENCE**\n${list(ownEvidence(guide))}`, `**CAVEATS**\n${list(guide.caveats)}`, guide.sourceUrl,
   ].join('\n\n');
 }

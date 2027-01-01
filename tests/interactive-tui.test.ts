@@ -5,17 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import {
-  playbookMarkdown, validateOwnWordsOutcome, validateQuickstartIdea,
+  validateOwnWordsOutcome, validateQuickstartIdea,
   type LiveLookupPreview, type LiveLookupSubmitPayload, type OutcomeSubmitPayload, type QuickstartSubmitPayload,
 } from '../src/interactive-models.ts';
-import { PLAYBOOKS } from '../src/playbooks.ts';
 import { INTEGRATION_PLAN, MIGRATION_PLAN } from '../src/programs.ts';
 import type { QuickstartViewContext } from '../src/quickstart-tui.ts';
 import { inspectStart, type DiscardCheck } from '../src/quickstart.ts';
 import { loadOutcomeCatalog, type ApprovedPlans, type OutcomeCatalog } from '../src/test-scenarios.ts';
 import { isEnter } from '../src/tui-app.ts';
-import type { InvestigateViewContext } from '../src/workbench/investigate-view.ts';
-import type { WorkspaceViewContext } from '../src/workbench/workspace-view.ts';
 import { createFrameHarness, fullTerminal, tuiTestOptions, VIEWPORTS, type FrameHarness, type FrameHarnessOptions, type ViewportSize } from './tui-frame.ts';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -396,10 +393,10 @@ test('Outcomes lists all six catalog rows at every size and explains the one sel
 
 test('Outcomes starts a row or the required checks only after the second answer', rich, async () => {
   const { h, answers, entries } = await outcomes();
-  h.assertContains(`${INTEGRATION_PLAN} · 1 check`);
   h.press('down');
   h.press('enter');
   h.assertContains('Start experiment');
+  assert.match(h.text(), new RegExp(`PLAN +${INTEGRATION_PLAN}`));
   h.press('enter');
   h.assertAbsent('Start experiment');
   assert.deepEqual(answers, []);
@@ -446,97 +443,6 @@ test('without an approved plan, Outcomes says so and starts nothing', rich, asyn
   for (const key of ['enter', 'r', 'w']) h.press(key);
   for (const started of ['Start experiment', 'Run the required checks?', 'Describe another outcome']) h.assertAbsent(started);
   assert.deepEqual(answers, []);
-});
-
-// ---------- In the Workspace and Investigate tabs ----------
-
-async function outcomesTab(overrides: Partial<WorkspaceViewContext> = {}) {
-  const { createShellFocus, createShellOptions, renderShellLayout } = await import('../src/tui-shell.ts');
-  const { createFilesViewController } = await import('../src/workbench/files-view.ts');
-  const { createWorkspaceViewController } = await import('../src/workbench/workspace-view.ts');
-  const view = createWorkspaceViewController(createFilesViewController(), null);
-  view.setSubTab('outcomes');
-  const launched: unknown[] = [];
-  const toasts: string[] = [];
-  const focus = createShellFocus(view.focusTarget());
-  const ignore = () => { };
-  const ctx: WorkspaceViewContext = {
-    snapshot: null, environment: 'sandbox', activeAgent: null, mono: false, focus,
-    onLaunchOutcomes: payload => launched.push(payload), onRequireSandbox: (_, proceed) => proceed(), onToast: ({ text }) => toasts.push(text),
-    onRequestInspect: ignore, onLaunchIntegration: ignore, onLaunchQuickstart: ignore, onOpenPrivacy: ignore, onRequestAddCapability: ignore, onDiffModeChange: ignore,
-    ...overrides,
-  };
-  const h = await createFrameHarness({
-    ...createShellOptions({
-      mono: false,
-      keys: (key, frame) => view.handleKey(key, frame, ctx),
-      view: frame => renderShellLayout(frame, {
-        activeTab: 'Workspace', focus, dialogOpen: view.dialogOpen(), footerEntries: view.footerEntries(),
-        renderBody: rect => view.render(frame, rect, ctx),
-        renderDialog: bounds => view.renderDialog(frame, bounds, ctx),
-      }),
-    }),
-    ...VIEWPORTS.medium,
-  });
-  return { h, launched, toasts };
-}
-
-test('Outcomes in the tab leaves Production first, and offers the guided Test before the skills arrive', rich, async () => {
-  const asked: string[] = [];
-  const production = await outcomesTab({
-    environment: 'production', approvedPlans: ONE, outcomeCatalog: catalog(), onRequireSandbox: label => { asked.push(label); },
-  });
-  production.h.press('enter');
-  production.h.assertAbsent('Start experiment');
-  assert.equal(asked.length, 1);
-
-  const early = await outcomesTab({ approvedPlans: ONE });
-  early.h.assertContains('Skills required');
-  early.h.press('l');
-  assert.deepEqual(early.launched, [{ kind: 'required', planFile: INTEGRATION_PLAN }]);
-
-  const uninspected = await outcomesTab({ outcomeCatalog: catalog() });
-  uninspected.h.press('enter');
-  uninspected.h.assertContains('No project');
-  assert.deepEqual(uninspected.toasts, ['Inspect a project first (F2)']);
-});
-
-async function investigateTab(size: ViewportSize, inspectorOpen: boolean) {
-  const { createShellFocus, createShellOptions, renderShellLayout } = await import('../src/tui-shell.ts');
-  const { createInvestigateViewController } = await import('../src/workbench/investigate-view.ts');
-  const view = createInvestigateViewController();
-  const focus = createShellFocus(view.focusTarget());
-  const ctx: InvestigateViewContext = {
-    env: {}, environment: 'sandbox', mono: false, inspectorOpen, onToast() { },
-    previewReconcile: () => ({ ok: true, lines: [] }), executeReconcile: async () => ({ code: 0, lines: [] }),
-    previewReconcileSync: () => ({ ok: true, lines: [] }), executeReconcileSync: async () => ({ code: 0, lines: [] }),
-  };
-  return createFrameHarness({
-    ...createShellOptions({
-      mono: false,
-      keys: key => view.handleKey(key, ctx),
-      view: frame => renderShellLayout(frame, {
-        activeTab: 'Investigate', focus, footerEntries: view.footerEntries(),
-        inspector: { open: inspectorOpen, onClose() { }, render: rect => view.renderInspector(frame, rect, ctx) },
-        renderBody: rect => view.render(frame, rect, ctx),
-      }),
-    }),
-    ...size,
-  });
-}
-
-test('Playbooks lists all seven guides and reads the selected one, in the viewer and the Inspector', rich, async () => {
-  const guide = PLAYBOOKS[1]!;
-  for (const inspectorOpen of [false, true]) {
-    const h = await investigateTab({ columns: 140, rows: 46 }, inspectorOpen);
-    for (const { title } of PLAYBOOKS) h.assertContains(title);
-    h.press('down');
-    const shown = (inspectorOpen ? h.screen().map(line => line.split('│')[1] ?? '').join(' ') : prose(h)).replace(/\s+/g, ' ');
-    for (const part of [guide.answers, 'TIME BASIS', 'EVIDENCE', 'CAVEATS', guide.argv.join(' ')]) assert.ok(shown.includes(part), `${part}\n${h.text()}`);
-    h.assertAbsent('**');
-    assertPainted(h);
-  }
-  for (const item of PLAYBOOKS) assert.ok(playbookMarkdown(item).includes(item.caveats[0]!));
 });
 
 // ---------- Ghostty, NO_COLOR and small terminals ----------

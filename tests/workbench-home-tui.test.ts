@@ -7,11 +7,12 @@ import { buildAgentContext } from '../src/agent-context.ts';
 import { loadAgentPreference, saveAgentPreference, type AgentReadiness } from '../src/agent-choice.ts';
 import { wizardCommandTokens } from '../src/command.ts';
 import { buildHomeCommandArgs, mcpMethodForClient, resolveDirectoryPath } from '../src/home.ts';
+import { PLAYBOOKS } from '../src/playbooks.ts';
 import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { REVIEW_REPORT } from '../src/review.ts';
-import { loadOutcomeCatalog } from '../src/test-scenarios.ts';
+import { loadOutcomeCatalog, type OutcomeCatalog } from '../src/test-scenarios.ts';
 import { isMonoColor } from '../src/tui-theme.ts';
 import type { WorkbenchHostOptions, WorkbenchRepoSnapshot, WorkbenchTask } from '../src/workbench/types.ts';
 import { SKILLS_SOURCE, writeFiles } from './helpers.ts';
@@ -63,6 +64,9 @@ const READY_AGENTS: readonly AgentReadiness[] = [
   { name: 'omp', label: 'OMP', ready: false, reason: 'Not installed' },
   { name: 'antigravity', label: 'Google Antigravity CLI', ready: false, reason: 'Not installed' },
 ];
+
+// Text that wraps in a column reads the same without its spaces.
+const unwrapped = (value: string) => value.replace(/[┃\s]/g, '');
 
 // A Draft answer nobody changed ends its row, or runs up to the Inspector beside it.
 const unedited = (answer: string) => new RegExp(`${answer} *(?:│|$)`, 'm');
@@ -403,6 +407,9 @@ function startQuickstart(harness: Harness, idea = 'a bakery') {
   harness.press('enter');
 }
 
+const recipes = (): OutcomeCatalog =>
+  loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() });
+
 const APPROVED_PLAN = (() => {
   const body = [
     '# Plan', '', '## Verification', '| Scenario | Create with | Must observe | Proves |', '| --- | --- | --- | --- |',
@@ -492,7 +499,7 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
     loadOutcomeCatalog: () => {
       catalogReads += 1;
       return ready
-        ? loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() })
+        ? recipes()
         : { kind: 'unavailable', reason: 'No verified plugin yet.' };
     },
   });
@@ -552,6 +559,43 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   assert.equal(ctrl.getEnvironment(), 'production');
   assert.equal(tasks.length, 1);
   assert.deepEqual(runs, []);
+});
+
+test('Outcomes asks for a project before it reads plans or recipes, and comes back once one is inspected', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN });
+  let catalogReads = 0;
+  const { harness, ctrl } = await mountWorkbench({
+    cwd, detectAgents: async () => [], loadOutcomeCatalog: () => { catalogReads += 1; return recipes(); },
+  });
+  t.after(() => ctrl.dispose());
+  harness.press('o');
+  harness.assertContains('F2 Inspect project');
+  harness.assertAbsent('My customer pays');
+  for (const key of ['l', 'r', 'w']) harness.press(key);
+  harness.assertContains('F2 Inspect project');
+  assert.equal(catalogReads, 0);
+  assert.equal(ctrl.getSnapshot(), null);
+  harness.press('enter');
+  harness.assertContains('Inspect project (read-only)');
+  harness.press('enter');
+  harness.assertContains('My customer pays successfully');
+});
+
+test('until the recipes arrive, Outcomes offers the guided Test, with the approved plan when there is one', rich, async t => {
+  for (const [files, payload] of [[{}, undefined], [{ [INTEGRATION_PLAN]: APPROVED_PLAN }, { kind: 'required', planFile: INTEGRATION_PLAN }]] as const) {
+    const cwd = makeTempDir(t);
+    writeFiles(cwd, { 'package.json': '{}', ...files });
+    const { harness, ctrl, tasks } = await mountWorkbench({
+      cwd, detectAgents: async () => [], loadOutcomeCatalog: () => ({ kind: 'unavailable', reason: 'No verified plugin yet.' }),
+    });
+    t.after(() => ctrl.dispose());
+    for (const key of ['f2', 'enter', 'o']) harness.press(key);
+    harness.assertContains('No verified plugin yet.');
+    harness.press('l');
+    if (payload) assert.deepEqual(tasks.map(task => task.payload), [payload]);
+    else harness.assertContains('straddle-wizard test');
+  }
 });
 
 test('a corrupt cache lock leaves Workspace usable and reports catalog failure in Outcomes', rich, async t => {
@@ -1197,6 +1241,20 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.assertContains('Reconcile payments');
   harness.assertContains('R Reconcile');
   assert.equal(runs.length, runsBefore);
+});
+
+test('Playbooks lists all seven guides, and the Inspector reads the one selected', rich, async t => {
+  const { harness, ctrl } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [] }, VIEWPORTS.wide);
+  t.after(() => ctrl.dispose());
+  harness.press('i');
+  for (const { title } of PLAYBOOKS) harness.assertContains(title);
+  harness.press('f7');
+  for (const { answers, caveats, sourceUrl } of PLAYBOOKS) {
+    const shown = unwrapped(harness.screen().map(line => line.split('│')[1] ?? '').join(''));
+    for (const part of [answers, ...caveats, sourceUrl]) assert.ok(shown.includes(unwrapped(part)), `${part}\n${harness.text()}`);
+    for (const noise of ['**', 'acting account', 'straddle-wizard playbook']) harness.assertAbsent(noise);
+    harness.press('down');
+  }
 });
 
 // ---------- 8. 80x24 Inspector modal vs >=96 inline, Production Switch-to-Sandbox Cancel default, Draft, Investigate, Agent save warning ----------

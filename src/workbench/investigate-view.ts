@@ -12,8 +12,6 @@ export interface InvestigateViewContext extends ReconcileHost {
   readonly env: NodeJS.ProcessEnv;
   readonly environment: WizardEnvironment;
   readonly mono: boolean;
-  // The inline Inspector is showing, so the body leaves the details to it.
-  readonly inspectorOpen?: boolean;
   readonly platformScope?: LiveLookupScopeInfo;
   readonly openUrl?: (url: string) => boolean | void;
   readonly onToast: (toast: ShellToast) => void;
@@ -63,26 +61,16 @@ export function createInvestigateViewController(): InvestigateViewController {
     reconciling = true;
   };
 
-  const drawPlaybooks = (frame: Frame, rect: Rect, { mono, inspectorOpen }: InvestigateViewContext) => {
-    const showInlineGuide = rect.rows >= 12 && !inspectorOpen;
-    const listRows = showInlineGuide ? Math.min(PLAYBOOKS.length, Math.floor(rect.rows * 0.48)) : rect.rows;
-    StraddleListbox(frame, { ...rect, rows: listRows }, {
-      id: LIST, label: 'Playbooks', value: '', highlighted: selectedId, autoFocus: true,
-      items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
-      onHighlight: value => { selectedId = value; },
-      // A click only selects, so the guide can be read first.
-      onValueChange: (value, { key }) => {
-        selectedId = value;
-        if (key && value === RECONCILE) openReconcile();
-      },
-    });
-    if (!showInlineGuide) return;
-    const guide = currentGuide();
-    const y = rect.y + listRows + 1;
-    StraddleMarkdown(frame, { ...rect, y, rows: Math.max(1, rect.y + rect.rows - y) }, {
-      id: 'investigate-playbook-viewer', label: guide.title, source: playbookMarkdown(guide), mono,
-    });
-  };
+  const drawPlaybooks = (frame: Frame, rect: Rect) => StraddleListbox(frame, rect, {
+    id: LIST, label: 'Playbooks', value: '', highlighted: selectedId, autoFocus: true,
+    items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
+    onHighlight: value => { selectedId = value; },
+    // A click only selects, so the guide can be read first.
+    onValueChange: (value, { key }) => {
+      selectedId = value;
+      if (key && value === RECONCILE) openReconcile();
+    },
+  });
 
   const handleReconcileKey = (key: Key, ctx: InvestigateViewContext): boolean => {
     if (key.name !== 'escape') return pressViewKey(reconcile, key, reconcileContext(ctx));
@@ -111,7 +99,7 @@ export function createInvestigateViewController(): InvestigateViewController {
       const pad = rect.rows >= 14 ? 1 : 0;
       const inner = inset({ ...rect, y: rect.y + pad, rows: rect.rows - pad }, [0, rect.columns >= 60 ? 2 : 1]);
       if (reconciling) reconcile.render(frame, inner, reconcileContext(ctx));
-      else drawPlaybooks(frame, inner, ctx);
+      else drawPlaybooks(frame, inner);
     },
 
     renderInspector(frame, rect, { mono }) {

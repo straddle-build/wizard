@@ -32,8 +32,6 @@ export interface WorkspaceViewContext {
   readonly environment: WizardEnvironment;
   readonly activeAgent: ClientName | null;
   readonly mono: boolean;
-  // The inline Inspector is showing, so the body leaves the details to it.
-  readonly inspectorOpen?: boolean;
   readonly focus: ShellFocusController;
   readonly outcomeCatalog?: OutcomeCatalog;
   readonly approvedPlans?: ApprovedPlans;
@@ -139,6 +137,8 @@ function draftLaunchLabel({ answers: { client, mode }, dirty }: IntegrationDraft
 
 interface HostedView {
   readonly title: string;
+  // Until a project is inspected, the tab shows the same prompt as Draft and Files.
+  readonly needsProject: boolean;
   readonly focusTarget: () => string;
   readonly footerEntries: () => readonly KeyHelpEntry[];
   readonly render: (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => void;
@@ -149,10 +149,11 @@ interface HostedView {
 }
 
 function hostView<C>(
-  title: string, view: InteractiveView<C>, context: (ctx: WorkspaceViewContext) => C, footerEntries: HostedView['footerEntries'],
+  { title, needsProject, footerEntries }: Pick<HostedView, 'title' | 'needsProject' | 'footerEntries'>,
+  view: InteractiveView<C>, context: (ctx: WorkspaceViewContext) => C,
 ): HostedView {
   return {
-    title, footerEntries, focusTarget: view.focusTarget, dialogOpen: view.dialogOpen,
+    title, needsProject, footerEntries, focusTarget: view.focusTarget, dialogOpen: view.dialogOpen,
     render: (frame, rect, ctx) => view.render(frame, rect, context(ctx)),
     renderInspector: (frame, rect, ctx) => view.renderInspector?.(frame, rect, context(ctx)),
     renderDialog: (frame, bounds, ctx) => drawViewDialog(frame, bounds, view, context(ctx), ctx.mono),
@@ -165,7 +166,7 @@ const quickstartContext = (
 ): QuickstartViewContext => ({ dir: snapshot?.root ?? cwd, env, environment, mono, onStart: onLaunchQuickstart });
 
 const outcomesContext = (ctx: WorkspaceViewContext): OutcomesViewContext => ({
-  mono: ctx.mono, environment: ctx.environment, plans: ctx.approvedPlans, catalog: ctx.outcomeCatalog, inspectorOpen: ctx.inspectorOpen,
+  mono: ctx.mono, environment: ctx.environment, plans: ctx.approvedPlans, catalog: ctx.outcomeCatalog,
   onSubmit: ctx.onLaunchOutcomes,
   onBlocked: reason => ctx.onToast({ text: reason, tone: 'warning' }),
   requireSandbox: proceed => ctx.onRequireSandbox('Test outcomes', proceed),
@@ -190,8 +191,14 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   let selectedNodeIndex = 0;
   const quickstart = createQuickstartView();
   const views: Partial<Record<WorkspaceSubTab, HostedView>> = {
-    quickstart: hostView('Quickstart', quickstart, quickstartContext, () => quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS),
-    outcomes: hostView('Outcomes', createOutcomesView(), outcomesContext, () => OUTCOMES_KEYS),
+    quickstart: hostView({
+      title: 'Quickstart', needsProject: false, footerEntries: () => quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS,
+    }, quickstart, quickstartContext),
+    outcomes: hostView({ title: 'Outcomes', needsProject: true, footerEntries: () => OUTCOMES_KEYS }, createOutcomesView(), outcomesContext),
+  };
+  const openView = (): HostedView | undefined => {
+    const view = views[sub];
+    return view?.needsProject && !draft ? undefined : view;
   };
 
   const buildDraftView = (snapshot: WorkbenchRepoSnapshot): { draftView: DraftViewState; nodes: ChainNode[]; selectedNode: ChainNode | undefined } | null => {
@@ -336,7 +343,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   };
 
   const drawBody = (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => {
-    const view = views[sub];
+    const view = openView();
     if (view) view.render(frame, rect, ctx);
     else if (!ctx.snapshot || !draft) drawInspectPrompt(frame, rect, ctx);
     else if (sub === 'files') filesView.render(frame, rect, filesContext(ctx));
@@ -371,7 +378,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   };
 
   const handleSubTabKey = (key: Key, frame: Frame, ctx: WorkspaceViewContext): boolean => {
-    const view = views[sub];
+    const view = openView();
     if (view) return view.press(key, ctx);
     return sub === 'files' ? filesView.handleKey(key, frame, filesContext(ctx)) : handleDraftKey(key, ctx);
   };
@@ -393,13 +400,13 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       return built ? draftInspectorTitle(built.draftView, built.selectedNode) : 'Inspector · Draft';
     },
     focusTarget() {
-      const view = views[sub];
+      const view = openView();
       if (view) return view.focusTarget();
       if (!draft) return INSPECT;
       return sub === 'draft' ? 'workspace-draft-answers' : 'workbench-files-tree';
     },
     footerEntries() {
-      const view = views[sub];
+      const view = openView();
       if (view) return view.footerEntries();
       if (!draft) return UNINSPECTED_KEYS;
       return sub === 'draft' ? DRAFT_KEYS : filesView.footerEntries();
@@ -422,7 +429,7 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     },
 
     renderInspector(frame, rect, ctx) {
-      const view = views[sub];
+      const view = openView();
       if (view) { view.renderInspector(frame, rect, ctx); return; }
       if (sub === 'files') { filesView.renderInspector(frame, rect, ctx.snapshot, ctx.mono); return; }
       const built = ctx.snapshot ? buildDraftView(ctx.snapshot) : null;
@@ -433,8 +440,8 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       renderDraftInspector(frame, rect, built.draftView, { mono: ctx.mono, selectedNode: built.selectedNode });
     },
 
-    dialogOpen: () => views[sub]?.dialogOpen() ?? false,
-    renderDialog: (frame, bounds, ctx) => views[sub]?.renderDialog(frame, bounds, ctx),
+    dialogOpen: () => openView()?.dialogOpen() ?? false,
+    renderDialog: (frame, bounds, ctx) => openView()?.renderDialog(frame, bounds, ctx),
 
     handleKey(key, frame, ctx) {
       if (key.event !== 'press') return false;

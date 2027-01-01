@@ -289,7 +289,7 @@ export function createWorkbenchController(
       badge,
       homeCtx: { snapshot, savedWork, environment, agentSummary: badge, mono, onAction: (action: Parameters<typeof handleHomeAction>[0]) => { interacted = true; handleHomeAction(action); } },
       wsCtx: {
-        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, inspectorOpen, focus, approvedPlans,
+        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, focus, approvedPlans,
         get outcomeCatalog() { return outcomeCatalog ??= opts.loadOutcomeCatalog?.(); },
         onRequestInspect: (targetTab?: WorkspaceSubTab) => openModal({
           kind: 'inspect', path: snapshot?.root ?? opts.cwd, editingPath: false, pathInput: snapshot?.root ?? opts.cwd, selectedIndex: 0, pendingTab: targetTab,
@@ -304,7 +304,7 @@ export function createWorkbenchController(
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       invCtx: {
-        env: opts.env, environment, mono, inspectorOpen, platformScope,
+        env: opts.env, environment, mono, platformScope,
         previewReconcile: opts.previewReconcile,
         executeReconcile: (payload, signal) => opts.executeReconcile(payload, untilExit(signal)),
         previewReconcileSync: opts.previewReconcileSync,

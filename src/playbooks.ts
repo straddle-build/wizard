@@ -107,6 +107,9 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
   },
 };
 
+// What one guide asks for beyond the scope every guide needs.
+export const ownEvidence = ({ evidence }: PlaybookGuide): readonly string[] => evidence.filter(item => item !== SCOPE);
+
 const command = wizardCommandTokens();
 export const PLAYBOOKS: readonly PlaybookGuide[] = PLAYBOOK_SLUGS.map((slug): PlaybookGuide => ({
   ...CONTENT[slug],
@@ -155,7 +158,7 @@ export function formatPlaybookList(json: boolean): string {
     GUIDE_ONLY,
     `Evidence for every guide: ${SCOPE}`,
     '',
-    ...PLAYBOOKS.map(({ argv, answers, evidence }) => `${argv.join(' ')}\n  ${answers}\n  Evidence: ${evidence.filter((item) => item !== SCOPE).join(' ')}`),
+    ...PLAYBOOKS.map(guide => `${guide.argv.join(' ')}\n  ${guide.answers}\n  Evidence: ${ownEvidence(guide).join(' ')}`),
     '',
     `Overview: ${PLAYBOOKS_OVERVIEW_URL}`,
   ].join('\n');
@@ -186,7 +189,7 @@ export function playbookListScrollbackDocument(): ScrollbackDocument {
       {
         kind: 'table',
         headers: ['Playbook', 'Answers', 'Evidence'],
-        rows: PLAYBOOKS.map(({ slug, answers, evidence }) => [slug, answers, evidence.filter(item => item !== SCOPE).join(' ')]),
+        rows: PLAYBOOKS.map(guide => [guide.slug, guide.answers, ownEvidence(guide).join(' ')]),
       },
       {
         kind: 'key-values',
