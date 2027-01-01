@@ -384,7 +384,7 @@ test('Outcomes lists all six catalog rows at every size and explains the one sel
     for (const { inYourWords } of entries) h.assertContains(inYourWords.slice(0, 30));
     h.press('down');
     if (size.columns < 96) h.press('f7');
-    for (const part of ['RECIPE', 'NEEDS', 'CHANGES', 'EXPECT', 'straddle-test-experiments.md']) {
+    for (const part of ['failed_insufficient_funds', 'Needs', 'Changes', 'Expect', 'straddle-test-experiments.md']) {
       for (let i = 0; i < 20 && !prose(h).includes(part); i++) h.press('down');
       assert.ok(prose(h).includes(part), `${part} at ${size.columns}x${size.rows}\n${h.text()}`);
     }
@@ -396,7 +396,7 @@ test('Outcomes starts a row or the required checks only after the second answer'
   h.press('down');
   h.press('enter');
   h.assertContains('Start experiment');
-  assert.match(h.text(), new RegExp(`PLAN +${INTEGRATION_PLAN}`));
+  assert.match(h.text(), new RegExp(`Plan +${INTEGRATION_PLAN}`));
   h.press('enter');
   h.assertAbsent('Start experiment');
   assert.deepEqual(answers, []);

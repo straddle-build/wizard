@@ -553,10 +553,13 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   harness.press('f10');
   harness.press('down');
   harness.press('enter');
-  harness.press('r');
-  harness.assertContains('requires Sandbox');
-  harness.press('enter');
-  assert.equal(ctrl.getEnvironment(), 'production');
+  for (const key of ['r', 'enter']) {
+    harness.press(key);
+    harness.assertContains('requires Sandbox');
+    harness.assertAbsent('Try this outcome?');
+    harness.press('enter');
+    assert.equal(ctrl.getEnvironment(), 'production');
+  }
   assert.equal(tasks.length, 1);
   assert.deepEqual(runs, []);
 });
@@ -604,7 +607,7 @@ const OUTCOMES_STATES = [
   },
   {
     state: 'an approved plan', inspect: true, files: { [INTEGRATION_PLAN]: APPROVED_PLAN }, recipes: true,
-    shows: ['Outcome', 'Recipe', 'A bank connection is held for review', 'charge reversed_insufficient_funds'], hides: ['No approved plan', 'NEEDS', 'L Launch'],
+    shows: ['Outcome', 'Recipe', 'A bank connection is held for review', 'charge reversed_insufficient_funds'], hides: ['No approved plan', 'Needs', 'L Launch'],
     footer: {
       'Enter Try': { keys: ['enter'], shows: 'Try this outcome?' }, 'R Required': { keys: ['r'], shows: 'Run the required checks?' },
       'W Own words': { keys: ['w'], shows: 'Describe another outcome' }, 'S Sub-tab': SUB_TAB, 'F7 Inspector': INSPECTOR,
@@ -1465,6 +1468,9 @@ test('every tab and dialog covers the terminal background, and the footer never 
   for (const tab of ['Home', 'Workspace', 'Investigate', 'Setup']) {
     check(tab);
     if (tab === 'Investigate') {
+      harness.press('f7');
+      check('a playbook in the Inspector');
+      harness.press('f7');
       for (const key of ['down', 'enter']) harness.press(key);
       check('a playbook guide');
     }

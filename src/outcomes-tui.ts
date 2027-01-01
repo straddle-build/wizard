@@ -74,8 +74,8 @@ const missingCatalog = ({ catalog }: OutcomesViewModel) => catalog.kind === 'una
 const plainText = (value: string) => value.replaceAll('`', '');
 
 const outcomeFacts = ({ createWith, needs, changes, expect }: OutcomeEntry, planFile?: ApprovedPlanFile): Fact[] => [
-  { label: 'RECIPE', text: plainText(createWith) }, { label: 'NEEDS', text: plainText(needs) }, { label: 'CHANGES', text: plainText(changes) },
-  { label: 'EXPECT', text: plainText(expect) }, ...(planFile ? [{ label: 'PLAN', text: planFile }] : []), { label: 'WRITES', text: EXPERIMENTS_FILE },
+  { label: 'Recipe', text: plainText(createWith) }, { label: 'Needs', text: plainText(needs) }, { label: 'Changes', text: plainText(changes) },
+  { label: 'Expect', text: plainText(expect) }, ...(planFile ? [{ label: 'Plan', text: planFile }] : []), { label: 'Writes', text: EXPERIMENTS_FILE },
 ];
 
 const countChecks = ({ length }: readonly RequiredCheck[]) => length ? `${length} ${length === 1 ? 'check' : 'checks'}` : 'no Verification table';
@@ -235,7 +235,7 @@ function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx
 function drawOutcomesInspector(frame: Frame, rect: Rect, state: OutcomesState, ctx: OutcomesViewContext) {
   const model = modelOf(state, ctx);
   const entry = entryOf(state, model);
-  const facts = entry ? outcomeFacts(entry, model.selectedPlanFile) : [{ label: 'PLAN', text: model.selectedPlanFile ?? 'None approved' }];
+  const facts = entry ? outcomeFacts(entry, model.selectedPlanFile) : [{ label: 'Plan', text: model.selectedPlanFile ?? 'None approved' }];
   drawInspectorFacts(frame, rect, 'outcomes', facts, ctx.mono);
 }
 
