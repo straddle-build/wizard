@@ -16,7 +16,8 @@ import { createInlinePrompter } from './tui-prompt.ts';
 import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
 import { sanitize } from './tui.ts';
 
-export const reconcileOnlyOptions = {
+export const reconcileOptions = {
+  account: { type: 'string' }, 'integration-type': { type: 'string' },
   'funding-event': { type: 'string' }, outstanding: { type: 'boolean' }, db: { type: 'string' },
 } as const;
 
@@ -379,10 +380,10 @@ function dashboard(plan: Plan, { events, outstanding }: Reconciliation) {
   return dashboardPaymentGuidance({ environment: plan.environment, accountId: plan.accountId, kind, id: only?.id });
 }
 
-function totals({ events, outstanding }: Reconciliation, definitive: boolean): string[] {
+function totals(mode: ReconcileMode, { events, outstanding }: Reconciliation, definitive: boolean): string[] {
   return [
     ...limited(events, MAX_GROUPS, 'funding events', event => eventLines(event, definitive)),
-    ...(outstanding && !events.length ? ['No funding events in this result.'] : []),
+    ...(mode === 'all' && !events.length ? ['No funding events in this result.'] : []),
     ...(outstanding ? [...bucketLines('Outstanding, not tied to a funding event', outstanding, definitive), ''] : []),
     ...caveats(events),
   ];
@@ -402,7 +403,7 @@ function formatReport(plan: Plan, output: unknown): Report {
   const neverSynced = summary.statusLabel === 'Never synced';
   const { url, line } = dashboard(plan, reconciliation);
   const lines = [
-    ...(neverSynced ? ['No payments or funding events are synced for this environment and account, so there are no totals to show.'] : totals(reconciliation, definitive)),
+    ...(neverSynced ? ['No payments or funding events are synced for this environment and account, so there are no totals to show.'] : totals(plan.mode, reconciliation, definitive)),
     `Dashboard: ${line}`,
     ...(definitive ? [] : [`Refresh command: ${plan.refresh}`]),
   ];
@@ -742,6 +743,7 @@ export async function runReconcileCommand({
       (result.code ? errorOutput : output).write(styled ?? `${reconcileResultLines(result).join('\n')}\n`);
     },
   });
-  if (json && !reported) output.write(`${JSON.stringify({ schema_version: 1, ok: false, cancelled: true }, null, 2)}\n`);
-  return code;
+  if (!json || reported) return code;
+  output.write(`${JSON.stringify({ schema_version: 1, ok: false, cancelled: true }, null, 2)}\n`);
+  return STOPPED;
 }
