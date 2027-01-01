@@ -435,6 +435,8 @@ Each guide lists the evidence you need, explains which dates matter, and links t
 
 `straddle-wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
 
+In the full-screen workspace, **Investigate** lists the same guides and the records each one covers. Press `Enter` to open a guide and `Esc` to return to the list, or press `F7` to read the selected guide beside it. **Reconcile payments** opens [Reconcile](#reconcile-a-deposit) instead.
+
 For scripts, use `straddle-wizard playbook list --json` or `straddle-wizard playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
 
 ## Check a payment with a live read
@@ -615,7 +617,7 @@ With an approved plan and a skills release that includes payment outcomes, `stra
 - **Try a payment outcome (optional experiment)** lets you pick an outcome, such as **The bank returns a payment after I ship**, or describe one in your own words.
 - **Cancel** changes nothing.
 
-Home shows the same choices, with every outcome in your skills release, under **Workspace** > **Outcomes**. What you start there runs without asking again.
+Home shows the same choices, with every outcome in your skills release, under **Workspace** > **Outcomes**. Inspect a project there first. Without an approved plan you can read the outcomes but not try one, and if the skills release has no outcomes you can only launch Test. Press `F7` to see what the selected outcome needs and changes. What you start there runs without asking again.
 
 Before an experiment starts, Wizard shows what to expect, what the outcome needs, and what will change. Your agent previews each Sandbox write and asks before it sends it. When you describe your own outcome, your agent checks whether Sandbox can produce it. If it can't, your agent says so and stops instead of trying a different case. Signed sample webhook deliveries aren't live Sandbox transactions.
 

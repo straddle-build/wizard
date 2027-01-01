@@ -1,5 +1,5 @@
 import { looksPrivate } from './log.ts';
-import type { PlaybookGuide } from './playbooks.ts';
+import { ownEvidence, type PlaybookGuide } from './playbooks.ts';
 import type { WizardEnvironment } from './programs.ts';
 import {
   checkNewFolder, destinationOptions, PATH_PROBLEM, slugFor,
@@ -187,11 +187,19 @@ export function buildOutcomesModel(input: {
 
 // ---------- Playbooks ----------
 
-export function playbookMarkdown(guide: PlaybookGuide): string {
-  const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
+// A link wider than its column breaks after a slash, never inside a word.
+function wrapLink(url: string, columns: number): string {
+  let used = 0;
+  return url.split(/(?<=\/)/).map(part => {
+    const fits = used === 0 || used + part.length <= columns;
+    used = (fits ? used : 0) + part.length;
+    return fits ? part : `<br>${part}`;
+  }).join('');
+}
+
+export function playbookMarkdown(guide: PlaybookGuide, columns: number): string {
+  const list = (heading: string, items: readonly string[]) => [`**${heading}**`, ...items.map(item => `- ${item}`)].join('\n');
   return [
-    `**${guide.answers}**`, `**TIME BASIS** ${guide.timeBasis}`,
-    `**EVIDENCE**\n${list(guide.evidence)}`, `**CAVEATS**\n${list(guide.caveats)}`,
-    `**COMMAND** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
+    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), wrapLink(guide.sourceUrl, columns),
   ].join('\n\n');
 }

@@ -1,6 +1,6 @@
 import { paint, text, truncate, type Frame, type Key, type Rect } from 'tui';
 import { dialogWidth } from '../interactive-host.ts';
-import { PLAYBOOKS } from '../playbooks.ts';
+import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
 import { drawStraddleMatches, findMatch, StraddleDialog, StraddleInput } from '../tui-shell.ts';
 import { createStraddleStyles, isMonoFrame, PALETTE } from '../tui-theme.ts';
 import { sanitizeOneLine } from '../tui.ts';
@@ -126,7 +126,7 @@ export function renderPaletteModal(frame: Frame, bounds: Rect, state: PaletteMod
   });
 }
 
-export function findPlaybookId(id: string): string | undefined {
+export function findPlaybookId(id: string): PlaybookGuide['id'] | undefined {
   const slug = id.startsWith('playbook.') ? id.slice('playbook.'.length) : id;
   return PLAYBOOKS.find(p => p.id === id || p.slug === slug)?.id;
 }

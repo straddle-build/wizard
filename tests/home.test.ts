@@ -850,14 +850,14 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
     [/Checking agents…[\s\S]*1\s*Build/, 'i'],
-    [/R\s*Reconcile/, async () => {
+    [/Check payment progress/, async () => {
       while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
       return '\x1b';
     }],
     [/2\s*Quickstart/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
-  assert.match(output, /R\s*Reconcile/);
+  assert.match(output, /Check payment progress/);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });

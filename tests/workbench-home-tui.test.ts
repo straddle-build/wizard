@@ -7,11 +7,13 @@ import { buildAgentContext } from '../src/agent-context.ts';
 import { loadAgentPreference, saveAgentPreference, type AgentReadiness } from '../src/agent-choice.ts';
 import { wizardCommandTokens } from '../src/command.ts';
 import { buildHomeCommandArgs, mcpMethodForClient, resolveDirectoryPath } from '../src/home.ts';
+import { PLAYBOOKS } from '../src/playbooks.ts';
 import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
+import { previewReconcileForWorkbench } from '../src/reconcile.ts';
 import { REVIEW_REPORT } from '../src/review.ts';
-import { loadOutcomeCatalog } from '../src/test-scenarios.ts';
+import { loadOutcomeCatalog, type OutcomeCatalog } from '../src/test-scenarios.ts';
 import { isMonoColor } from '../src/tui-theme.ts';
 import type { WorkbenchHostOptions, WorkbenchRepoSnapshot, WorkbenchTask } from '../src/workbench/types.ts';
 import { SKILLS_SOURCE, writeFiles } from './helpers.ts';
@@ -63,6 +65,9 @@ const READY_AGENTS: readonly AgentReadiness[] = [
   { name: 'omp', label: 'OMP', ready: false, reason: 'Not installed' },
   { name: 'antigravity', label: 'Google Antigravity CLI', ready: false, reason: 'Not installed' },
 ];
+
+// Text that wraps in a column reads the same without its spaces.
+const unwrapped = (value: string) => value.replace(/[┃\s]/g, '');
 
 // A Draft answer nobody changed ends its row, or runs up to the Inspector beside it.
 const unedited = (answer: string) => new RegExp(`${answer} *(?:│|$)`, 'm');
@@ -403,6 +408,9 @@ function startQuickstart(harness: Harness, idea = 'a bakery') {
   harness.press('enter');
 }
 
+const recipes = (): OutcomeCatalog =>
+  loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() });
+
 const APPROVED_PLAN = (() => {
   const body = [
     '# Plan', '', '## Verification', '| Scenario | Create with | Must observe | Proves |', '| --- | --- | --- | --- |',
@@ -492,7 +500,7 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
     loadOutcomeCatalog: () => {
       catalogReads += 1;
       return ready
-        ? loadOutcomeCatalog({ kind: 'local', path: SKILLS_SOURCE, pluginVersion: '0.1.8', contentSha256: '', skills: {}, auditAreas: new Map() })
+        ? recipes()
         : { kind: 'unavailable', reason: 'No verified plugin yet.' };
     },
   });
@@ -546,12 +554,102 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   harness.press('f10');
   harness.press('down');
   harness.press('enter');
-  harness.press('r');
-  harness.assertContains('requires Sandbox');
-  harness.press('enter');
-  assert.equal(ctrl.getEnvironment(), 'production');
+  for (const key of ['r', 'enter']) {
+    harness.press(key);
+    harness.assertContains('requires Sandbox');
+    harness.assertAbsent('Try this outcome?');
+    harness.press('enter');
+    assert.equal(ctrl.getEnvironment(), 'production');
+  }
   assert.equal(tasks.length, 1);
   assert.deepEqual(runs, []);
+});
+
+test('Outcomes asks for a project before it reads plans or recipes, and comes back once one is inspected', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN });
+  let catalogReads = 0;
+  const { harness, ctrl } = await mountWorkbench({
+    cwd, detectAgents: async () => [], loadOutcomeCatalog: () => { catalogReads += 1; return recipes(); },
+  });
+  t.after(() => ctrl.dispose());
+  harness.press('o');
+  harness.assertContains('F2 Inspect project');
+  harness.assertAbsent('My customer pays');
+  for (const key of ['l', 'r', 'w']) harness.press(key);
+  harness.assertContains('F2 Inspect project');
+  assert.equal(catalogReads, 0);
+  assert.equal(ctrl.getSnapshot(), null);
+  harness.press('enter');
+  harness.assertContains('Inspect project (read-only)');
+  harness.press('enter');
+  harness.assertContains('My customer pays successfully');
+});
+
+// Each key the footer offers, and what it brings up. Three more sub-tabs on from Outcomes is Quickstart.
+const SUB_TAB = { keys: ['s', 's', 's'], shows: 'L Start' } as const;
+const INSPECTOR = { keys: ['f7'], shows: 'Inspector · Outcomes' } as const;
+const KEYS = { keys: ['?'], shows: 'Keyboard Shortcuts' } as const;
+const OUTCOMES_STATES = [
+  {
+    state: 'no project', inspect: false, files: {}, recipes: true,
+    shows: ['F2 Inspect project'], hides: ['My customer pays successfully', 'No approved plan'],
+    footer: { 'S Sub-tab': SUB_TAB, '? Keys': KEYS },
+  },
+  {
+    state: 'recipes missing', inspect: true, files: {}, recipes: false,
+    shows: ['No verified plugin yet.', 'L Launch Sandbox Test'], hides: ['My customer pays successfully'],
+    footer: { 'L Launch': { keys: ['l'], shows: 'straddle-wizard test' }, 'S Sub-tab': SUB_TAB, '? Keys': KEYS },
+  },
+  {
+    state: 'no approved plan', inspect: true, files: {}, recipes: true,
+    shows: ['No approved plan', 'Outcome', 'Recipe', 'My customer pays successfully', 'charge paid'], hides: ['L Launch'],
+    footer: { 'S Sub-tab': SUB_TAB, 'F7 Inspector': INSPECTOR, '? Keys': KEYS },
+  },
+  {
+    state: 'an approved plan', inspect: true, files: { [INTEGRATION_PLAN]: APPROVED_PLAN }, recipes: true,
+    shows: ['Outcome', 'Recipe', 'A bank connection is held for review', 'charge reversed_insufficient_funds'], hides: ['No approved plan', 'Needs', 'L Launch'],
+    footer: {
+      'Enter Try': { keys: ['enter'], shows: 'Try this outcome?' }, 'R Required': { keys: ['r'], shows: 'Run the required checks?' },
+      'W Own words': { keys: ['w'], shows: 'Describe another outcome' }, 'S Sub-tab': SUB_TAB, 'F7 Inspector': INSPECTOR,
+    },
+  },
+] as const;
+
+for (const { state, inspect, files, recipes: arrived, shows, hides, footer } of OUTCOMES_STATES) {
+  test(`Outcomes with ${state} draws that state, and every key in its footer does something`, rich, async t => {
+    const cwd = makeTempDir(t);
+    writeFiles(cwd, { 'package.json': '{}', ...files });
+    const open = async () => {
+      const { harness, ctrl } = await mountWorkbench({
+        cwd, detectAgents: async () => [], loadOutcomeCatalog: () => arrived ? recipes() : { kind: 'unavailable', reason: 'No verified plugin yet.' },
+      });
+      t.after(() => ctrl.dispose());
+      for (const key of [...(inspect ? ['f2', 'enter'] : []), 'o']) harness.press(key);
+      return harness;
+    };
+    const harness = await open();
+    for (const part of shows) harness.assertContains(part);
+    for (const part of hides) harness.assertAbsent(part);
+    assert.deepEqual(harness.line(33).trim().split(/ {2,}/), [...Object.keys(footer), 'Esc Home']);
+    for (const [name, { keys, shows: reached }] of Object.entries(footer)) {
+      const pressed = await open();
+      pressed.assertAbsent(reached);
+      for (const key of keys) pressed.press(key);
+      assert.ok(pressed.contains(reached), `${name} did nothing\n${pressed.text()}`);
+    }
+  });
+}
+
+test('the guided Test that stands in for missing recipes keeps the approved plan', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN });
+  const { harness, ctrl, tasks } = await mountWorkbench({
+    cwd, detectAgents: async () => [], loadOutcomeCatalog: () => ({ kind: 'unavailable', reason: 'No verified plugin yet.' }),
+  });
+  t.after(() => ctrl.dispose());
+  for (const key of ['f2', 'enter', 'o', 'l']) harness.press(key);
+  assert.deepEqual(tasks.map(task => task.payload), [{ kind: 'required', planFile: INTEGRATION_PLAN }]);
 });
 
 test('a corrupt cache lock leaves Workspace usable and reports catalog failure in Outcomes', rich, async t => {
@@ -1196,9 +1294,87 @@ test('C -> Review validates --base and names REVIEW_SKILL + REVIEW_REPORT, and C
   harness.type('Reconcile payments');
   harness.press('enter');
   assert.equal(ctrl.getActiveTab(), 'Investigate');
-  harness.assertContains('Reconcile payments');
-  harness.assertContains('R Reconcile');
+  harness.assertContains('L Preview');
+  harness.press('ctrl+p');
+  harness.type('Review identity queue');
+  harness.press('enter');
+  harness.assertContains('Which customers and paykeys need identity review?');
   assert.equal(runs.length, runsBefore);
+});
+
+test('Playbooks lists all seven guides, and the Inspector reads the one selected', rich, async t => {
+  const { harness, ctrl } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [] }, VIEWPORTS.wide);
+  t.after(() => ctrl.dispose());
+  harness.press('i');
+  for (const { title } of PLAYBOOKS) harness.assertContains(title);
+  harness.press('f7');
+  for (const { answers, caveats, slug, sourceUrl } of PLAYBOOKS) {
+    const shown = unwrapped(harness.screen().map(line => line.split('│')[1] ?? '').join(''));
+    for (const part of [answers, ...caveats, sourceUrl]) assert.ok(shown.includes(unwrapped(part)), `${part}\n${harness.text()}`);
+    harness.assertContains(slug, 'a long link breaks at a slash');
+    for (const noise of ['**', 'acting account', 'straddle-wizard playbook']) harness.assertAbsent(noise);
+    harness.press('down');
+  }
+});
+
+test('Enter opens the guide in place of the table, and Esc returns to the same playbook', rich, async t => {
+  const { harness, ctrl } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [] });
+  t.after(() => ctrl.dispose());
+  harness.press('i');
+  for (const label of ['Playbook', 'Covers', 'Action', 'Payments, funding events']) harness.assertContains(label);
+  for (const [index, { title, answers }] of PLAYBOOKS.entries()) {
+    if (index === 0) continue;
+    harness.press('down');
+    harness.press('enter');
+    harness.assertContains(title);
+    harness.assertContains(answers);
+    harness.assertAbsent('Covers');
+    harness.assertContains('Esc Playbooks');
+    assert.doesNotMatch(harness.focused(), /tabs/, 'the keys stay on the guide');
+    harness.press('f7');
+    harness.assertAbsent('Inspector ·');
+    harness.press('escape');
+    harness.assertContains('Covers');
+    assert.ok(harness.contains(`▎${title}`), harness.text());
+  }
+  harness.press('escape');
+  assert.equal(ctrl.getActiveTab(), 'Home');
+});
+
+test('a click only selects a playbook, and Enter on Reconcile payments opens Reconcile instead of its guide', rich, async t => {
+  const { harness, ctrl } = await mountWorkbench({ cwd: makeTempDir(t), detectAgents: async () => [], platformScope: () => ({ integrationType: 'direct' }) });
+  t.after(() => ctrl.dispose());
+  harness.press('i');
+  for (const title of ['Check payment progress', 'Reconcile payments']) {
+    const at = harness.find(title)!;
+    harness.click(at.x, at.y);
+    assert.ok(harness.contains(`▎${title}`), harness.text());
+    harness.assertContains('Covers');
+  }
+  harness.press('enter');
+  harness.assertContains('L Preview');
+  harness.press('f7');
+  harness.assertContains('Inspector · Reconcile payments');
+  harness.assertAbsent(PLAYBOOKS[0]!.answers);
+  harness.press('f7');
+  harness.press('escape');
+  harness.assertContains('▎Reconcile payments');
+  harness.assertContains('Esc Home');
+});
+
+test('when no browser opens, Reconcile names the Dashboard address to open', rich, async t => {
+  const dashboardUrl = 'https://dashboard.straddle.com/payments';
+  const cwd = makeTempDir(t);
+  const { harness, ctrl } = await mountWorkbench({
+    cwd, previewReconcile: payload => previewReconcileForWorkbench(payload, { HOME: cwd }), detectAgents: async () => [], platformScope: () => ({ integrationType: 'direct' }),
+    executeReconcile: async () => ({ code: 0, lines: [], dashboardUrl }), openUrl: () => false,
+  }, VIEWPORTS.standard);
+  t.after(() => ctrl.dispose());
+  for (const key of ['i', 'enter', 'l', 'down', 'enter']) harness.press(key);
+  await new Promise(resolve => setImmediate(resolve));
+  harness.redraw();
+  harness.press('o');
+  harness.assertContains(`Open ${dashboardUrl} in your browser`);
 });
 
 // ---------- 8. 80x24 Inspector modal vs >=96 inline, Production Switch-to-Sandbox Cancel default, Draft, Investigate, Agent save warning ----------
@@ -1309,6 +1485,13 @@ test('every tab and dialog covers the terminal background, and the footer never 
   );
   for (const tab of ['Home', 'Workspace', 'Investigate', 'Setup']) {
     check(tab);
+    if (tab === 'Investigate') {
+      harness.press('f7');
+      check('a playbook in the Inspector');
+      harness.press('f7');
+      for (const key of ['down', 'enter']) harness.press(key);
+      check('a playbook guide');
+    }
     harness.press(']');
   }
   for (const key of ['ctrl+p', 'f1', 'f2', 'f4', 'f5', 'f10']) {
