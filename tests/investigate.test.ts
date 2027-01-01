@@ -5,7 +5,7 @@ import { cpSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } 
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import stripAnsi from 'strip-ansi';
-import { executeInvestigation, prepareInvestigation, readPlatformScope, runInvestigation, runInvestigationCommand } from '../src/investigate.ts';
+import { executeInvestigation, prepareInvestigation, readPlatformScope, recoveryCommand, runInvestigation, runInvestigationCommand } from '../src/investigate.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
 import { ROOT, tempDir, writeFiles } from './helpers.ts';
 import { fullTerminal, tuiTestOptions } from './tui-frame.ts';
@@ -254,6 +254,21 @@ test('empty or conflicting account scope never uses the sticky tenant or falls b
   }
 });
 
+test('login workspace metadata cannot replace the top-level integration or approved account', async t => {
+  const f = fixture(t, `integration_type = 'marketplace'
+current_account = 'tenantB'
+
+[workspace]
+business_name = "A merchant"
+workspace_type = 'marketplace'
+account_id = 'workspace_account'
+`);
+  assert.deepEqual(readPlatformScope(f.env), { integrationType: 'marketplace', currentAccount: 'tenantB' });
+  const result = await runInvestigation({ ...f.options, values: { account: 'tenantA' } });
+  assert.equal(result.code, 0, result.lines.join('\n'));
+  assert.deepEqual(f.calls()[0].args.slice(-2), ['--account', 'tenantA']);
+});
+
 test('platform overrides take precedence and a sticky account change cannot replace the approved account', async t => {
   for (const override of [false, true]) {
     const f = fixture(t);
@@ -451,6 +466,15 @@ test('404 recovery keeps the approved environment, host and acting account, not 
       assert.doesNotMatch(output, env === 'sandbox' ? /Production|acc_other/i : /Sandbox|acc_other/i);
     }
   }
+});
+
+test('Windows refresh commands pin and restore the PowerShell environment and quote store paths', () => {
+  const sync = recoveryCommand({ environment: 'sandbox', loopback: false }, ['sync', '--db', 'C:\\My $Store.db'], 'win32');
+  assert.ok(sync.includes(`$env:STRADDLE_BASE_URL='https://sandbox.straddle.com'; $env:STRADDLE_ENVIRONMENT='sandbox'; & "straddle" "sync" "--db" "C:\\My \`$Store.db"`), sync);
+  assert.match(sync, /finally \{ \$env:STRADDLE_BASE_URL=\$\w+; \$env:STRADDLE_ENVIRONMENT=\$\w+/);
+  const local = recoveryCommand({ environment: 'production', loopback: true }, ['sync'], 'win32');
+  assert.match(local, /\$env:STRADDLE_ENVIRONMENT='production'; & "straddle" "sync"/);
+  assert.doesNotMatch(local, /STRADDLE_BASE_URL|straddle\.com/);
 });
 
 test('404 recovery never copies shell syntax or sends a loopback retry to the public API', async t => {

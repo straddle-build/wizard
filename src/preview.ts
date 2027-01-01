@@ -336,8 +336,13 @@ export class Workspace extends Prompter {
         bootstrapSkills,
         platformScope: () => readPlatformScope(opts.env),
         loadOutcomeCatalog: () => {
-          const check = opts.bundlePath ? loadLocalBundle(opts.bundlePath) : loadCachedRelease(opts.env);
-          return check.ok ? loadOutcomeCatalog(check.bundle) : { kind: 'unavailable', reason: clean(check.reason) };
+          try {
+            const check = opts.bundlePath ? loadLocalBundle(opts.bundlePath) : loadCachedRelease(opts.env);
+            return check.ok ? loadOutcomeCatalog(check.bundle) : { kind: 'unavailable', reason: clean(check.reason) };
+          } catch (error) {
+            if (!(error instanceof Error && ('errno' in error || 'errcode' in error))) throw error;
+            return { kind: 'unavailable', reason: `Cannot read the outcome catalog: ${clean(error.message)}` };
+          }
         },
         previewReconcile: payload => previewReconcileForWorkbench(payload, opts.env),
         executeReconcile: (payload, signal) => executeReconcileForWorkbench(payload, opts.env, signal),

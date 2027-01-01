@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { ReconcileRunResult, ReconcileSubmitPayload, ReconcileSyncPayload, ReconcileSyncResult } from '../src/reconcile.ts';
+import {
+  previewReconcileForWorkbench, previewReconcileSyncForWorkbench,
+  type ReconcileRunResult, type ReconcileSubmitPayload, type ReconcileSyncPayload, type ReconcileSyncResult,
+} from '../src/reconcile.ts';
 import type { WorkbenchHostOptions } from '../src/workbench/types.ts';
 import { createFrameHarness, tuiTestOptions, VIEWPORTS, type FrameHarness, type ViewportSize } from './tui-frame.ts';
 
@@ -11,7 +14,7 @@ const rich = tuiTestOptions(20_000);
 const SIZES: readonly ViewportSize[] = [VIEWPORTS.tiny, VIEWPORTS.compact, VIEWPORTS.standard, VIEWPORTS.medium];
 const DASHBOARD = 'https://dashboard.straddle.com/payments';
 const SYNCED = '2026-12-31T18:04:11Z';
-const STORE = '/home/dev/.local/share/straddle/data.db';
+const PREVIEW_ENV = { HOME: '/home/dev', STRADDLE_PLATFORM_CONFIG: join(ROOT, 'no-such-home', 'platform.toml') };
 
 type Summary = NonNullable<ReconcileRunResult['summary']>;
 
@@ -51,20 +54,12 @@ async function mount({ results = [COMPLETE], synced = SYNC_OK, ...host }: Mount 
   const ctrl = createWorkbenchController({
     cwd: ROOT, env: { HOME: join(ROOT, 'no-such-home') }, ask: async () => null, run: async () => { }, detectAgents: async () => [],
     platformScope: () => ({ integrationType: 'direct' }),
-    previewReconcile: ({ environment }) => ({
-      ok: true, lines: [`Environment: ${environment}`, 'Scope: Direct account', `Local store: ${STORE} (local store, read-only)`, 'Command: straddle reconcile --json'],
-    }),
+    previewReconcile: request => previewReconcileForWorkbench(request, PREVIEW_ENV),
     async executeReconcile(payload, signal) {
       calls.runs.push({ payload, signal });
       return results[Math.min(calls.runs.length, results.length) - 1]!;
     },
-    previewReconcileSync: ({ environment }) => ({
-      ok: true,
-      lines: [
-        `Environment: ${environment}`, 'Scope: Direct account', 'Reads: every page of payments and funding events from Straddle',
-        `Writes: synced payments and funding-events to the local SQLite file ${STORE}`, 'Command: straddle sync --resources payments,funding-events --full --max-pages 0',
-      ],
-    }),
+    previewReconcileSync: request => previewReconcileSyncForWorkbench(request, PREVIEW_ENV),
     async executeReconcileSync(payload, signal) {
       calls.syncs.push({ payload, signal });
       return synced;
@@ -150,7 +145,7 @@ test('the reconcile preview starts on Cancel and runs exactly the approved targe
     const { h, calls } = await mount({ platformScope: () => scope });
     press(h, 'i', 'r');
     for (const step of form) step.startsWith('type ') ? h.type(step.slice(5)) : h.press(step);
-    for (const line of ['straddle reconcile --json', `${STORE} (local`, 'read-only)']) h.assertContains(line);
+    for (const line of ['straddle reconcile --json', '/home/dev/.local/share/straddle/data.db', '0600']) h.assertContains(line);
     press(h, 'enter');
     h.assertAbsent('Reconcile local store');
     assert.deepEqual(calls.runs, [], 'Cancel is preselected');
@@ -226,15 +221,29 @@ test('refreshing the local sync needs its own approval, then reconciles the same
   assert.equal(calls.syncs.length, 0, 'Cancel is preselected');
   h.assertContains('! Partial / Unverified');
 
-  press(h, 'f10', 'down', 'enter', 'y');
+  press(h, 'f10', 'down', 'enter');
+  h.assertContains('Sandbox · ! Partial / Unverified');
+  press(h, 'y');
   h.assertContains('Refresh Sandbox local sync');
   press(h, 'down', 'enter');
   await arrive(h);
   assert.deepEqual(calls.syncs.map(({ payload }) => payload), [{ environment: 'sandbox', integrationType: 'direct', accountId: undefined }]);
   assert.equal(calls.runs.length, 2);
   assert.deepEqual(calls.runs[1]!.payload, calls.runs[0]!.payload);
-  h.assertContains('✓ Complete');
+  h.assertContains('Sandbox · ✓ Complete');
   h.assertContains('· The CLI retried 2 times.');
+});
+
+test('a platform refresh keeps the approved embedded account, not the saved one', rich, async () => {
+  const { h, calls } = await mount({ platformScope: () => ({ integrationType: 'saas', currentAccount: 'acct_saved' }), results: [PARTIAL, COMPLETE] });
+  press(h, 'i', 'r', 'enter');
+  h.type('acct_a');
+  press(h, 'enter', 'down', 'enter');
+  await arrive(h);
+  press(h, 'y', 'down', 'enter');
+  await arrive(h);
+  assert.deepEqual(calls.syncs.map(({ payload }) => payload), [{ environment: 'sandbox', integrationType: 'saas', accountId: 'acct_a' }]);
+  assert.deepEqual(calls.runs.map(({ payload }) => payload.accountId), ['acct_a', 'acct_a']);
 });
 
 test('a sync that fails or leaves something out is shown before anything is reconciled again', rich, async () => {
@@ -245,11 +254,12 @@ test('a sync that fails or leaves something out is shown before anything is reco
     const { h, calls } = await reconciled({ results: [PARTIAL], synced });
     press(h, 'y', 'down', 'enter');
     await arrive(h);
-    for (const line of [title, ...synced.lines, ...synced.warnings]) h.assertContains(line);
+    for (const line of [`Sandbox · ${title}`, ...synced.lines, ...synced.warnings]) h.assertContains(line);
     assert.equal(calls.runs.length, 1);
     press(h, 'r');
     await arrive(h);
     assert.equal(calls.runs.length, 2);
+    assert.equal(calls.runs[1]!.payload.partialRefresh, true);
     h.assertContains('! Partial / Unverified');
     h.assertContains(synced.warnings[0]);
   }
@@ -279,10 +289,24 @@ test('Esc stops a running sync and says so, and leaving Wizard stops a running r
   let reading: AbortSignal | undefined;
   const leaving = await mount({ executeReconcile: (_, signal) => { reading = signal; return new Promise(() => { }); } });
   press(leaving.h, 'i', 'r', 'l', 'down', 'enter');
+  leaving.ctrl.setActiveTab('Home');
+  leaving.h.press('i');
   leaving.h.assertContains('Reconciling Sandbox payments…');
   assert.equal(reading?.aborted, false);
   leaving.ctrl.dispose();
   assert.equal(reading?.aborted, true);
+});
+
+test('Home I reopens the playbooks after a report and R starts a new reconcile', rich, async () => {
+  const { h, ctrl, calls } = await reconciled();
+  h.assertContains('✓ Complete');
+  ctrl.setActiveTab('Home');
+  press(h, 'i');
+  h.assertContains('Check payment progress');
+  h.assertContains('R Reconcile');
+  press(h, 'r');
+  h.assertContains('L Preview');
+  assert.equal(calls.runs.length, 1);
 });
 
 test('the report opens its Dashboard link and starts over with the same form', rich, async () => {
@@ -306,7 +330,7 @@ test('every Reconcile state fits from 40x12 to 120x34, in color and without it',
   const states: readonly { readonly keys: readonly string[]; readonly mount?: Mount; readonly shows: readonly string[] }[] = [
     { keys: ['i'], shows: ['Reconcile payments', 'R Reconcile'] },
     { keys: ['i', 'r', 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platformScope: () => ({}) }, shows: ['Funding event ID', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
-    { keys: ['i', 'r', 'l'], shows: ['Environment', 'Cancel', 'Reconcile local store'] },
+    { keys: ['i', 'r', 'l'], shows: ['Direct', 'Writes', '0600', 'Cancel', 'Reconcile local store'] },
     { keys: ['i', 'r', 'l', 'down', 'enter'], mount: { results: [PARTIAL] }, shows: ['! Partial / Unverified', '· Incomplete: funding_events: capped', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
     { keys: ['i', 'r', 'l', 'down', 'enter', 'y'], mount: { results: [PARTIAL] }, shows: ['Writes', 'SQLite', 'Cancel', 'Refresh local sync'] },
     {

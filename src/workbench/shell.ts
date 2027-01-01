@@ -117,12 +117,10 @@ export function createWorkbenchController(
     (activeTab === 'Investigate' && investigateView.dialogOpen()) || (activeTab === 'Workspace' && workspaceView.dialogOpen());
   const dialogOpen = () => modal.kind !== 'none' || tabDialogOpen();
 
-  // Investigate reads the CLI's account scope, and Workspace the outcome catalog and the approved plans, only while it
-  // is open. Home starts without touching any of them.
+  // Home starts without reading account scope or approved plans.
   const refreshTab = () => {
     if (activeTab === 'Investigate') platformScope = opts.platformScope?.();
     if (activeTab !== 'Workspace') return;
-    outcomeCatalog ??= opts.loadOutcomeCatalog?.();
     approvedPlans = snapshot ? inspectApprovedPlans(snapshot.root, snapshot.receipt?.exclude ?? []) : undefined;
   };
 
@@ -279,6 +277,7 @@ export function createWorkbenchController(
     },
     openInvestigateTab() {
       activeTab = 'Investigate';
+      investigateView.selectPlaybook();
       showTab();
     },
     openSetupTab: () => setActiveTab('Setup'),
@@ -290,7 +289,8 @@ export function createWorkbenchController(
       badge,
       homeCtx: { snapshot, savedWork, environment, agentSummary: badge, mono, onAction: (action: Parameters<typeof handleHomeAction>[0]) => { interacted = true; handleHomeAction(action); } },
       wsCtx: {
-        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, inspectorOpen, focus, outcomeCatalog, approvedPlans,
+        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, inspectorOpen, focus, approvedPlans,
+        get outcomeCatalog() { return outcomeCatalog ??= opts.loadOutcomeCatalog?.(); },
         onRequestInspect: (targetTab?: WorkspaceSubTab) => openModal({
           kind: 'inspect', path: snapshot?.root ?? opts.cwd, editingPath: false, pathInput: snapshot?.root ?? opts.cwd, selectedIndex: 0, pendingTab: targetTab,
         }),

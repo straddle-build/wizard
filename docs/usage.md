@@ -35,7 +35,7 @@ Press Down or Enter with an empty question to browse tasks:
 
 - **Build an integration** starts with **Try a Quickstart example**, then a new integration, migration, or adoption. `straddle-wizard quickstart` builds a separate example app from your idea. `straddle-wizard integration` goes straight to project review for the full journey. `straddle-wizard integrate` only implements an approved plan.
 - **Manage an integration** resumes saved work, adds a capability, or starts an audit, upgrade, or payment review.
-- **Investigate payments** opens seven offline guides and one live read. Each guide describes the evidence you need and runs no account requests. **Check a payment (live read)** reads your account once after you approve a preview. See [Check a payment with a live read](#check-a-payment-with-a-live-read).
+- **Investigate payments** opens seven offline guides. For a [live payment read](#check-a-payment-with-a-live-read), choose **Check payment status** in the full-screen command palette or **Check a payment (live read)** in numbered Home. Wizard reads your account once after you approve the preview.
 - **Developer tools** manages agents, skills, and MCP servers. Diagnostics checks installed agents and verifies configured credentials with Straddle.
 
 For a project task, confirm the directory at **Inspect this project?** or choose a different one. The task runs there as its direct command would, so at a monorepo root Wizard still asks which app to use. Wizard keeps that selection until you switch projects, clear it, or exit. If Home shows saved progress, choose the return row to check the current files and resume.
@@ -477,15 +477,17 @@ In the full-screen workspace, open **Investigate**, select the **Reconcile payme
 
 Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
 
-Wizard previews the environment, account, local store, and command, and reads only after you approve. **Cancel** is the default. If the local store doesn't exist yet, the CLI creates an empty one.
+For Direct accounts, the CLI separates records by environment, not by merchant or API key. If you work with multiple Direct merchants, use a separate `--db` file for each. Wizard can't verify which merchant owns a shared file.
+
+Wizard previews the environment, account, local store, and command, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
 
 ### Check whether the totals are complete
 
-Use the totals only when the status is **Complete**. That means the CLI reports a full sync of payments and funding events for the same environment and account, with no warnings. Any other status means the totals are partial, and Wizard lists the reasons, such as records never synced, a denied resource, or records hidden from an older store.
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Wizard marks totals as partial or unverified if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
 
 Every result also shows when each resource was last synced. Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
 
-- A payment in more than one funding event counts in full under each, so don't add those totals together.
+- A payment in more than one funding event counts in full under each. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
 - A funding event with no local record has an unknown amount, not a zero amount.
 
 ### Refresh local records
@@ -498,7 +500,7 @@ After a successful refresh, Wizard repeats the read you approved. If Straddle de
 
 Reading records needs an interactive terminal. With `--json`, Wizard asks its questions on stderr and prints one JSON document on stdout, without offering a refresh. Check that `definitive` is `true` before you use an amount from `result`.
 
-`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
+`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It defaults to Direct when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
 
 ### Verified Dashboard links and browser handoffs
 

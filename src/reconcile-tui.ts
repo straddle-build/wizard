@@ -26,8 +26,8 @@ export interface ReconcileViewContext {
 export interface ReconcileView extends InteractiveView<ReconcileViewContext> {
   readonly footerEntries: () => readonly KeyHelpEntry[];
   readonly escapeLabel: () => string;
-  // Stops what is running. Otherwise it resets the view and returns false, because Esc leaves it.
-  readonly escape: () => boolean;
+  // Keep a running operation visible. Only Esc asks it to stop.
+  readonly leave: (reason: 'escape' | 'navigate') => boolean;
 }
 
 const MODE = 'reconcile-mode';
@@ -79,10 +79,11 @@ function showReport(state: ReconcileState, phase: ReportPhase) {
   state.at?.redraw();
 }
 
-async function reconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload, syncWarnings: readonly string[] = []) {
+async function reconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload, sync?: ReconcileSyncResult) {
   const signal = startBusy(state, `Reconciling ${environmentLabel(request.environment)} payments…`);
-  const result = await ctx.execute(request, signal).catch(failed);
-  showReport(state, { kind: 'result', request, result, syncWarnings });
+  const read = sync?.code || sync?.partialFailure ? { ...request, partialRefresh: true } : request;
+  const result = await ctx.execute(read, signal).catch(failed);
+  showReport(state, { kind: 'result', request, result, syncWarnings: sync?.warnings ?? [] });
 }
 
 const syncPayload = ({ environment, integrationType, accountId }: ReconcileSubmitPayload): ReconcileSyncPayload => ({ environment, integrationType, accountId });
@@ -92,12 +93,12 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
   const signal = startBusy(state, `Refreshing ${environmentLabel(request.environment)} local sync…`);
   const sync: ReconcileSyncResult = await ctx.executeSync(syncPayload(request), signal).catch(failed);
   if (sync.code !== 0 || sync.partialFailure) showReport(state, { kind: 'sync', request, sync });
-  else await reconcile(state, ctx, request, sync.warnings);
+  else await reconcile(state, ctx, request, sync);
 }
 
 // ---------- Two approvals, and neither starts the other ----------
 
-const LEADS = /^(?:Writes|Loopback target): /;
+const LEADS = /^(?:Writes|Loopback target|Direct): /;
 
 // Every line is `Label: value`. What it writes, and an unusual target, come first so a small dialog never hides them.
 function previewNotes(lines: readonly string[]): Note[] {
@@ -299,7 +300,7 @@ function syncReport(state: ReconcileState, ctx: ReconcileViewContext, { request,
     ...(sync.code === 0 ? { title: 'Local sync is partial', tone: 'warning' } : { title: 'Local sync did not finish', tone: 'danger' }),
     notes: [...warningNotes(warnings), ...sync.lines.map((line): Note => ({ text: line }))],
     actions: [
-      { key: 'r', label: 'R Reconcile', short: 'R Reconcile', run: () => { void reconcile(state, ctx, request, warnings); } },
+      { key: 'r', label: 'R Reconcile', short: 'R Reconcile', run: () => { void reconcile(state, ctx, request, sync); } },
       refreshAction(state, ctx, request),
     ],
   };
@@ -310,8 +311,10 @@ const reportOf = (state: ReconcileState, ctx: ReconcileViewContext, phase: Repor
 
 const actionId = ({ key }: ReportAction) => `reconcile-action-${key}`;
 
-function drawReport(frame: Frame, rect: Rect, styles: StraddleStyles, state: ReconcileState, { title, tone, notes, actions }: Report) {
-  text(frame, rect.x, rect.y, truncate(`${TONE_MARKS[tone]} ${title}`, rect.columns), styles.badge(tone, PALETTE.canvas), rect);
+function drawReport(frame: Frame, rect: Rect, styles: StraddleStyles, state: ReconcileState, ctx: ReconcileViewContext, phase: ReportPhase) {
+  const { title, tone, notes, actions } = reportOf(state, ctx, phase);
+  const heading = `${environmentLabel(phase.request.environment)} · ${TONE_MARKS[tone]} ${title}`;
+  text(frame, rect.x, rect.y, truncate(heading, rect.columns), styles.badge(tone, PALETTE.canvas), rect);
   const gap = rect.rows >= 10 ? 1 : 0;
   const lines = layoutNotes(notes, rect.columns);
   const area = { ...rect, y: rect.y + 1 + gap, rows: Math.max(1, Math.min(lines.length, rect.rows - 2 - gap * 2)) };
@@ -340,9 +343,9 @@ export function createReconcileView(): ReconcileView {
     dialogOpen: state.approval.isOpen,
     dialog: (frame, ctx) => state.approval.dialog(frame, ctx.mono),
     escapeLabel: () => state.phase.kind === 'busy' ? 'Stop' : 'Playbooks',
-    escape() {
+    leave(reason) {
       if (state.phase.kind === 'busy') {
-        state.phase.stop();
+        if (reason === 'escape') state.phase.stop();
         return true;
       }
       state.phase = { kind: 'form' };
@@ -368,7 +371,7 @@ export function createReconcileView(): ReconcileView {
       const { phase } = state;
       if (phase.kind === 'form') drawForm(frame, area, styles, state, ctx);
       else if (phase.kind === 'busy') text(frame, area.x, area.y, truncate(phase.label, area.columns), styles.badge('wizard', PALETTE.canvas), area);
-      else drawReport(frame, area, styles, state, reportOf(state, ctx, phase));
+      else drawReport(frame, area, styles, state, ctx, phase);
     },
   };
 }

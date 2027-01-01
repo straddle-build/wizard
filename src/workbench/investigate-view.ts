@@ -20,7 +20,7 @@ export interface InvestigateViewContext extends ReconcileHost {
 }
 
 export interface InvestigateViewController {
-  selectPlaybook(id: string): void;
+  selectPlaybook(id?: string): void;
   openReconcile(): void;
   focusTarget(): string;
   footerEntries(): readonly KeyHelpEntry[];
@@ -86,13 +86,14 @@ export function createInvestigateViewController(): InvestigateViewController {
 
   const handleReconcileKey = (key: Key, ctx: InvestigateViewContext): boolean => {
     if (key.name !== 'escape') return pressViewKey(reconcile, key, reconcileContext(ctx));
-    reconciling = reconcile.escape();
+    reconciling = reconcile.leave('escape');
     return true;
   };
 
   return {
-    selectPlaybook(id) {
+    selectPlaybook(id = selectedId) {
       if (!PLAYBOOKS.some(guide => guide.id === id)) return;
+      if (reconciling && reconcile.leave('navigate')) return;
       selectedId = id;
       reconciling = false;
     },

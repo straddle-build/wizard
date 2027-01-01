@@ -501,6 +501,12 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   harness.press('enter');
   harness.press('escape');
   assert.equal(catalogReads, 0, 'Home reads no outcome catalog');
+  harness.press('d');
+  harness.press('s');
+  harness.press('s');
+  harness.assertContains('L Start');
+  assert.equal(catalogReads, 0, 'Draft, Files and Quickstart do not need the outcome catalog');
+  harness.press('escape');
   harness.press('o');
   assert.equal(ctrl.getActiveTab(), 'Workspace');
   harness.assertContains('No verified plugin yet.');
@@ -546,6 +552,31 @@ test('Outcomes lists the whole catalog once the skills arrive and starts one typ
   assert.equal(ctrl.getEnvironment(), 'production');
   assert.equal(tasks.length, 1);
   assert.deepEqual(runs, []);
+});
+
+test('a corrupt cache lock leaves Workspace usable and reports catalog failure in Outcomes', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { '.cache/straddle-wizard/release.json.sqlite': 'corrupt', [INTEGRATION_PLAN]: APPROVED_PLAN });
+  const { Workspace } = await import('../src/preview.ts');
+  const workspace = new Workspace({
+    show() { assert.fail('Expected the Workbench host'); }, release() { },
+    async runWorkbench(opts) {
+      const { harness, ctrl } = await mountWorkbench({ ...opts, detectAgents: async () => [] });
+      t.after(() => ctrl.dispose());
+      harness.press('f2');
+      harness.press('enter');
+      harness.press('d');
+      harness.assertContains('1 Products');
+      harness.press('s');
+      harness.press('s');
+      harness.assertContains('L Start');
+      harness.press('escape');
+      harness.press('o');
+      harness.assertContains('Cannot read the outcome catalog');
+      return 0;
+    },
+  });
+  await workspace.home({ repo: cwd, env: { HOME: cwd, STRADDLE_WIZARD_OFFLINE: '1' } }, async () => { });
 });
 
 test('the real host reconciles the local store after a preview, and names why a target or the catalog is unavailable', async t => {

@@ -1,11 +1,10 @@
-import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { displayCommand } from './clients.ts';
 import { dashboardPaymentDestination, dashboardPaymentGuidance, isAllowedDashboardUrl } from './dashboard.ts';
 import { safeSubprocessEnv } from './exec-path.ts';
 import {
   InvalidInput, account, argument, checkAuth, childEnvironment, chooseScope, cliHome, completeScope, detail, environmentFor, environments,
-  inlineShow, integrationFor, integrations, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryEnvironment, retryNotice, runCli,
+  inlineShow, integrationFor, integrations, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryCommand, retryNotice, runCli,
   scopeFor, scopePreview, type CliRun, type IntegrationType, type PlatformScope, type RecoveryTarget, type Show,
 } from './investigate.ts';
 import { field, parseJson, text } from './json.ts';
@@ -21,7 +20,9 @@ export const reconcileOptions = {
   'funding-event': { type: 'string' }, outstanding: { type: 'boolean' }, db: { type: 'string' },
 } as const;
 
-const DATE_BASIS = 'Matched by funding event ID at sync time, not payment creation date';
+const DATE_BASIS = 'Matched by funding event ID at sync time, not payment creation date. Local snapshot, not a live balance.';
+const MAX_SYNC_AGE = 24 * 60 * 60 * 1000;
+const DIRECT_SCOPE = 'Use a separate --db for each Direct merchant. The CLI separates environments only.';
 const REQUIRED_RESOURCES = ['payments', 'funding_events'];
 const SYNC_ARGS = ['sync', '--resources', 'payments,funding-events', '--full', '--max-pages', '0', '--json', '--no-input'];
 // The store can hold every payment the account ever made, and a full sync pages through all of them.
@@ -38,6 +39,7 @@ export interface ReconcileSubmitPayload {
   readonly environment: WizardEnvironment;
   readonly mode: ReconcileMode;
   readonly fundingEventId?: string;
+  readonly partialRefresh?: boolean;
   readonly integrationType?: IntegrationType;
   readonly accountId?: string;
   readonly dbPath?: string;
@@ -194,7 +196,6 @@ interface Plan extends StoreTarget {
   readonly mode: ReconcileMode;
   readonly fundingEventId?: string;
   readonly args: readonly string[];
-  readonly refresh: string;
 }
 
 const command = (args: readonly string[]) => displayCommand({ bin: 'straddle', args: [...args] });
@@ -206,7 +207,9 @@ function storePath(value: string, env: NodeJS.ProcessEnv): string {
 function storeTarget(payload: ReconcileSyncPayload, env: NodeJS.ProcessEnv): StoreTarget {
   const { environment } = payload;
   const child = childEnvironment(environment, env);
-  const scope = completeScope(platformContext(child), payload.integrationType, payload.accountId);
+  const context = platformContext(child);
+  const fallback = payload.dryRun && !context.type && payload.accountId === undefined ? 'direct' : undefined;
+  const scope = completeScope(context, payload.integrationType ?? fallback, payload.accountId);
   const custom = payload.dbPath === undefined ? undefined : storePath(payload.dbPath, env);
   return {
     environment, scope, child, accountId: scope.accountId, label: environments[environment].label, loopback: loopbackUrl(child) !== undefined,
@@ -229,7 +232,6 @@ function planFor(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv): Plan 
   const select = fundingEventId ? ['--funding-event', fundingEventId] : mode === 'outstanding' ? ['--outstanding'] : [];
   return {
     ...target, mode, fundingEventId, args: ['reconcile', '--json', '--no-input', ...select, ...target.storeArgs, ...dryRunArgs(payload)],
-    refresh: `${recoveryEnvironment(target)} ${command([...SYNC_ARGS, ...target.storeArgs])}`,
   };
 }
 
@@ -242,15 +244,21 @@ function preview(build: () => readonly string[]): ReconcilePreview {
   }
 }
 
+function storePreview({ environment, scope, child }: StoreTarget): string[] {
+  const lines = scopePreview(environment, scope, child);
+  if (scope.integrationType === 'direct') lines.push(`Direct: ${DIRECT_SCOPE}`);
+  return lines;
+}
+
 export function previewReconcileForWorkbench(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv): ReconcilePreview {
   return preview(() => {
     const plan = planFor(payload, env);
     return [
-      ...scopePreview(plan.environment, plan.scope, plan.child),
-      `Local store: ${plan.storePath} (local store, read-only)`,
+      ...storePreview(plan),
+      `Local store: ${plan.storePath}`,
+      payload.dryRun ? 'Dry run: the CLI does not open the local store'
+        : 'Writes: the CLI can create the local store, upgrade its schema and set owner-only permissions (0600).',
       `Command: ${command(plan.args)}`,
-      ...(payload.dryRun ? ['Dry run: no local records are read']
-        : existsSync(plan.storePath) ? [] : ['First use: the CLI creates an empty local store at this path']),
     ];
   });
 }
@@ -258,9 +266,9 @@ export function previewReconcileForWorkbench(payload: ReconcileSubmitPayload, en
 export function previewReconcileSyncForWorkbench(payload: ReconcileSyncPayload, env: NodeJS.ProcessEnv): ReconcilePreview {
   return preview(() => {
     const target = storeTarget(payload, env);
-    const scope = `${target.label} · ${target.accountId ? `account ${target.accountId}` : 'your Direct account'}`;
+    const scope = `${target.label} · ${target.accountId ? `account ${target.accountId}` : 'Direct (environment only)'}`;
     return [
-      ...scopePreview(target.environment, target.scope, target.child),
+      ...storePreview(target),
       'Reads: every page of payments and funding events from Straddle. No payment is created or changed',
       `Writes: synced payments and funding-events to the local SQLite file ${target.storePath}, scoped to ${scope}`,
       `Command: ${command([...SYNC_ARGS, ...target.storeArgs, ...dryRunArgs(payload)])}`,
@@ -269,18 +277,22 @@ export function previewReconcileSyncForWorkbench(payload: ReconcileSyncPayload, 
   });
 }
 
-function isDefinitive({ complete, hiddenLegacyRecords, dependentErrors, warnings, incompleteReasons, resources }: Provenance): boolean {
-  return complete && hiddenLegacyRecords === 0 && !dependentErrors.length && !warnings.length && !incompleteReasons.length
-    && REQUIRED_RESOURCES.every(name => resourceStatus(resources, name) === 'complete');
-}
-
-function resourceStatus(resources: readonly ResourceSync[], name: string): string | undefined {
-  return resources.find(({ resource }) => resource === name)?.status;
-}
-
-function statusLabel(provenance: Provenance): string {
-  if (isDefinitive(provenance)) return 'Complete';
-  return REQUIRED_RESOURCES.every(name => resourceStatus(provenance.resources, name) === 'never_synced') ? 'Never synced' : 'Partial / Unverified';
+function freshnessWarnings(resources: readonly ResourceSync[]): string[] {
+  const now = Date.now();
+  const warnings: string[] = [];
+  for (const name of REQUIRED_RESOURCES) {
+    const sync = resources.find(({ resource }) => resource === name);
+    if (!sync) {
+      warnings.push(`${name}: the CLI did not report a sync status.`);
+      continue;
+    }
+    if (sync.status !== 'complete') continue;
+    const stamp = sync.lastSyncedAt ?? '';
+    const age = now - Date.parse(stamp);
+    if (!Number.isFinite(age) || age < 0 || !stamp.endsWith('Z')) warnings.push(`${name}: missing or invalid last sync time.`);
+    else if (age > MAX_SYNC_AGE) warnings.push(`${name}: last synced more than 24 hours ago.`);
+  }
+  return warnings;
 }
 
 function resourceNote({ resource, status, reason, detail: cause }: ResourceSync): string {
@@ -300,16 +312,26 @@ function provenanceWarnings({ incompleteReasons, resources, dependentErrors, hid
   ];
 }
 
-function summarize(plan: Plan, { events, outstanding, provenance }: Reconciliation): Summary {
-  const { scope } = provenance;
+function summarize(plan: Plan, { events, outstanding, provenance }: Reconciliation, partialRefresh: boolean): Summary {
+  const { scope, resources } = provenance;
+  const warnings = [
+    ...provenanceWarnings(provenance),
+    ...freshnessWarnings(resources),
+    ...(partialRefresh ? ['The refresh did not complete. These records may be from an earlier sync.'] : []),
+    ...limited(events.filter(isMissingEvent), MAX_NOTES, 'missing funding events', ({ id }) =>
+      [`Funding event ${detail(id)} has no record in the local store, so its amount is unknown, not zero.`]),
+  ];
+  const allHaveStatus = (status: string) => REQUIRED_RESOURCES.every(name => resources.some(sync => sync.resource === name && sync.status === status));
+  const complete = provenance.complete && !warnings.length && allHaveStatus('complete');
   return {
     scopeLabel: [
       `${plan.label} (${detail(scope.environment)})`, integrations[plan.scope.integrationType],
       `Acting account: ${scope.account ? detail(scope.account) : 'none'}`, `Profile: ${scope.profile ? detail(scope.profile) : 'none'}`,
+      ...(plan.scope.integrationType === 'direct' ? [DIRECT_SCOPE] : []),
     ].join(' · '),
     dateBasis: DATE_BASIS,
-    statusLabel: statusLabel(provenance),
-    warnings: provenanceWarnings(provenance),
+    statusLabel: complete ? 'Complete' : allHaveStatus('never_synced') ? 'Never synced' : 'Partial / Unverified',
+    warnings,
     resources: provenance.resources.map(({ resource, status, lastSyncedAt }) => ({
       resource: detail(resource), status: detail(status), lastSyncedAt: lastSyncedAt && detail(lastSyncedAt),
     })),
@@ -363,13 +385,10 @@ function sharedPayments(events: readonly FundingEvent[]): string[] {
 
 function caveats(events: readonly FundingEvent[]): string[] {
   const shared = sharedPayments(events);
+  if (!shared.length) return [];
   return [
-    ...limited(events.filter(isMissingEvent), MAX_NOTES, 'missing funding events', ({ id }) =>
-      [`Funding event ${detail(id)} has no record in the local store, so its amount is unknown, not zero.`]),
-    ...(shared.length ? [
-      `${plural(shared.length, 'payment')} in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.`,
-      ...limited(shared, MAX_NOTES, 'shared payments', id => [`  ${detail(id)}`]),
-    ] : []),
+    `${plural(shared.length, 'payment')} in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.`,
+    ...limited(shared, MAX_NOTES, 'shared payments', id => [`  ${detail(id)}`]),
   ];
 }
 
@@ -391,21 +410,21 @@ function totals(mode: ReconcileMode, { events, outstanding }: Reconciliation, de
 
 interface Report { readonly result: ReconcileRunResult; readonly reconciliation?: Reconciliation; readonly output?: unknown }
 
-function formatReport(plan: Plan, output: unknown): Report {
+function formatReport(plan: Plan, output: unknown, partialRefresh: boolean): Report {
   const reconciliation = parseReconciliation(output, plan);
   const { provenance } = reconciliation;
   const origin = new URL(plan.child.STRADDLE_BASE_URL!).origin;
   if (provenance.scope.environment !== origin || provenance.scope.account !== (plan.accountId ?? null)) {
     return { result: { code: 1, lines: ['The Straddle CLI read a different environment or account than the one you approved, so no totals are shown. Check `straddle setup`.'] } };
   }
-  const summary = summarize(plan, reconciliation);
-  const definitive = isDefinitive(provenance);
+  const summary = summarize(plan, reconciliation, partialRefresh);
+  const definitive = summary.statusLabel === 'Complete';
   const neverSynced = summary.statusLabel === 'Never synced';
   const { url, line } = dashboard(plan, reconciliation);
   const lines = [
     ...(neverSynced ? ['No payments or funding events are synced for this environment and account, so there are no totals to show.'] : totals(plan.mode, reconciliation, definitive)),
     `Dashboard: ${line}`,
-    ...(definitive ? [] : [`Refresh command: ${plan.refresh}`]),
+    ...(definitive ? [] : [`Refresh command: ${recoveryCommand(plan, [...SYNC_ARGS, ...plan.storeArgs])}`]),
   ];
   return {
     output, reconciliation,
@@ -440,7 +459,7 @@ async function readStore(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv
     if (problem) return { result: problem };
     // The CLI prints nothing for a dry run.
     if (payload.dryRun) return { result: { code: 0, lines: ['Dry run: no local records were read, so there are no totals.', `Command: ${command(plan.args)}`] } };
-    return formatReport(plan, parseJson(run.stdout));
+    return formatReport(plan, parseJson(run.stdout), Boolean(payload.partialRefresh));
   } catch (error) {
     if (error instanceof InvalidInput) return { result: { code: 2, lines: [error.message] } };
     if (!(error instanceof ContractError)) throw error;
@@ -636,7 +655,7 @@ async function refreshAndRead(flow: ReconcileFlow, show: Show, payload: Reconcil
   const result = await whileWorking(flow, 'Refreshing local records…', () => executeReconcileSyncForWorkbench(sync, env, undefined, cli));
   await flow.say(result.code ? 'Local refresh failed' : 'Local refresh', result);
   if (result.code) return result.code;
-  const { code } = await readAndReport(flow, payload);
+  const { code } = await readAndReport(flow, result.partialFailure ? { ...payload, partialRefresh: true } : payload);
   return code || (result.partialFailure ? 1 : 0);
 }
 

@@ -194,9 +194,15 @@ export function platformContext(env: NodeJS.ProcessEnv): PlatformContext {
     if (field(error, 'code') === 'ENOENT') return {};
     throw new InvalidInput('Cannot read platform.toml. Check Straddle CLI configuration and file permissions.');
   }
+  return parsePlatformContext(contents);
+}
+
+function parsePlatformContext(contents: string): PlatformContext {
   const context = new Map<string, string>();
   for (const line of contents.split(/\r?\n/)) {
     if (/^\s*(?:#|$)/.test(line)) continue;
+    // CLI login appends workspace metadata after the top-level scope.
+    if (/^\s*\[\s*workspace\s*\]\s*(?:#.*)?$/.test(line)) break;
     const match = /^\s*(integration_type|current_account)\s*=\s*(['"])([^'"\\]*)\2\s*(?:#.*)?$/.exec(line);
     if (!match || context.has(match[1]!)) throw new InvalidInput('Cannot determine account scope from platform.toml. Check `straddle setup`.');
     context.set(match[1]!, match[3]!);
@@ -325,14 +331,19 @@ function count(meta: unknown, key: string) {
 
 export interface RecoveryTarget { readonly environment: EnvironmentName; readonly loopback: boolean; readonly accountId?: string }
 
-export function recoveryEnvironment({ environment, loopback }: RecoveryTarget) {
+export function recoveryCommand({ environment, loopback }: RecoveryTarget, args: string[], platform = process.platform) {
+  const command = displayCommand({ bin: 'straddle', args }, platform);
   // A saved CLI base URL overrides STRADDLE_ENVIRONMENT. Keep a loopback override in the shell, never in the command.
-  const host = loopback ? '' : `STRADDLE_BASE_URL=${environments[environment].origin} `;
-  return `${host}STRADDLE_ENVIRONMENT=${environment}`;
+  const origin = environments[environment].origin;
+  if (platform !== 'win32') return `${loopback ? '' : `STRADDLE_BASE_URL=${origin} `}STRADDLE_ENVIRONMENT=${environment} ${command}`;
+  // PowerShell environment assignments outlive a script block. Restore them even if the command fails.
+  const pin = loopback ? '' : `$oldUrl=$env:STRADDLE_BASE_URL; $env:STRADDLE_BASE_URL='${origin}'; `;
+  const restore = loopback ? '' : '$env:STRADDLE_BASE_URL=$oldUrl; ';
+  return `& { $oldEnv=$env:STRADDLE_ENVIRONMENT; try { ${pin}$env:STRADDLE_ENVIRONMENT='${environment}'; ${command} } finally { ${restore}$env:STRADDLE_ENVIRONMENT=$oldEnv } }`;
 }
 
 export function checkAuth(plan: RecoveryTarget) {
-  return `Run \`${recoveryEnvironment(plan)} straddle doctor --verify-auth\` to check ${environments[plan.environment].label} access, or check keys in Dashboard: ${dashboardApiKeysGuidance(plan.environment, plan.accountId)}`;
+  return `Run \`${recoveryCommand(plan, ['doctor', '--verify-auth'])}\` to check ${environments[plan.environment].label} access, or check keys in Dashboard: ${dashboardApiKeysGuidance(plan.environment, plan.accountId)}`;
 }
 
 export interface InvestigationResult {
@@ -390,7 +401,7 @@ function failure(plan: InvestigationPlan, status: number | null, diagnostic: str
     const account = safeDashboardResourceId(accountId);
     const recovery = accountId && !account
       ? 'Retry with a valid embedded account ID for `--account`'
-      : `List recent payments with \`${recoveryEnvironment(plan)} straddle payments --data-source live${account ? ` --account ${account}` : ''}\``;
+      : `List recent payments with \`${recoveryCommand(plan, ['payments', '--data-source', 'live', ...(account ? ['--account', account] : [])])}\``;
     return `${label} returned 404. Check the payment ID, acting account, and environment. ${recovery}, or view in Dashboard: ${payments.line}`;
   }
   if (http === '429' || http?.startsWith('5')) return `${label} returned ${http}. Wait before trying again.`;

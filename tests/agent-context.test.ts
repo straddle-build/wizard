@@ -37,7 +37,6 @@ test('the versioned catalog covers the public programs, direct tools and command
     }
     if (action.interactive_only) {
       assert.ok(action.handoff, action.id);
-      assert.equal(action.json_supported, false, action.id);
       assert.ok(!action.flags.includes('--ci'), action.id);
     }
   }
@@ -456,6 +455,9 @@ test('reconcile advertises its local reads and the refresh that writes them, apa
     assert.ok(action.flags.includes(flag), flag);
   }
   assert.deepEqual(action.effects, ['cli_check', 'local_store_read', 'optional_account_read', 'optional_local_store_write']);
+  assert.equal(action.interactive_only, true);
+  assert.equal(action.json_supported, true);
+  assert.match(action.handoff!, /reconcile in a terminal.*--dry-run/);
   assert.match(action.approval, /writes the local store and needs its own preview and approval.*Cancel.*default.*--yes is not accepted/);
   assert.equal(byId.get('playbook.reconcile-payments')!.availability, 'guide_only');
 });
