@@ -7,7 +7,7 @@ import {
 } from '../integration-draft.ts';
 import { drawButtons, drawInspectorFacts, drawViewDialog, pressViewKey, type InteractiveView } from '../interactive-host.ts';
 import type { OutcomeSubmitPayload, QuickstartSubmitPayload } from '../interactive-models.ts';
-import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts';
+import { createOutcomesView, type OutcomesStage, type OutcomesViewContext } from '../outcomes-tui.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { createQuickstartView, type QuickstartViewContext } from '../quickstart-tui.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
@@ -56,8 +56,8 @@ export interface WorkspaceViewController {
   isDiffMode(): boolean;
   inspectorTitle(snapshot: WorkbenchRepoSnapshot | null): string;
   focusTarget(): string;
-  // The keys of the open sub-tab, for the footer.
-  footerEntries(): readonly KeyHelpEntry[];
+  // The keys of the open sub-tab that do something now, for the footer.
+  footerEntries(ctx: WorkspaceViewContext): readonly KeyHelpEntry[];
   // Where Esc goes inside the tab, when it does not leave it.
   escapeLabel(): string | undefined;
   render(frame: Frame, rect: Rect, ctx: WorkspaceViewContext): void;
@@ -79,11 +79,18 @@ const AGENT_OPTIONS: readonly AgentChoice[] = [...CLIENT_NAMES, 'existing'];
 const DELIVERY_OPTIONS = CHOICE_VALUES.notificationPath.filter(v => v !== 'not decided');
 const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
 
-const QUICKSTART_KEYS = [hint('enter', 'Next'), hint('L', 'Start'), hint('W', 'Recipient'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')];
-const QUICKSTART_TYPING_KEYS = [hint('enter', 'Next'), hint('Tab', 'Next field'), hint('F7', 'Inspector'), hint('F1', 'Keys')];
-const OUTCOMES_KEYS = [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')];
-const DRAFT_KEYS = [hint('enter', 'Change'), hint('←→', 'Node'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')];
-const UNINSPECTED_KEYS = [hint('S', 'Sub-tab'), hint('?', 'Keys')];
+const SUB_TAB = hint('S', 'Sub-tab');
+const INSPECTOR = hint('F7', 'Inspector');
+const KEYS = hint('?', 'Keys');
+const QUICKSTART_KEYS = [hint('enter', 'Next'), hint('L', 'Start'), hint('W', 'Recipient'), SUB_TAB, INSPECTOR];
+const QUICKSTART_TYPING_KEYS = [hint('enter', 'Next'), hint('Tab', 'Next field'), INSPECTOR, hint('F1', 'Keys')];
+const OUTCOMES_KEYS: Readonly<Record<OutcomesStage, readonly KeyHelpEntry[]>> = {
+  launch: [hint('L', 'Launch'), SUB_TAB, KEYS],
+  browse: [SUB_TAB, INSPECTOR, KEYS],
+  ready: [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), SUB_TAB, INSPECTOR],
+};
+const DRAFT_KEYS = [hint('enter', 'Change'), hint('←→', 'Node'), SUB_TAB, INSPECTOR, KEYS];
+const UNINSPECTED_KEYS = [SUB_TAB, KEYS];
 
 const INSPECT = 'workspace-inspect-btn';
 const INSPECT_LABEL = 'F2 Inspect project';
@@ -140,7 +147,7 @@ interface HostedView {
   // Until a project is inspected, the tab shows the same prompt as Draft and Files.
   readonly needsProject: boolean;
   readonly focusTarget: () => string;
-  readonly footerEntries: () => readonly KeyHelpEntry[];
+  readonly footerEntries: (ctx: WorkspaceViewContext) => readonly KeyHelpEntry[];
   readonly render: (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => void;
   readonly renderInspector: (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => void;
   readonly dialogOpen: () => boolean;
@@ -190,11 +197,14 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   let highlightedField: Field = 'products';
   let selectedNodeIndex = 0;
   const quickstart = createQuickstartView();
+  const outcomes = createOutcomesView();
   const views: Partial<Record<WorkspaceSubTab, HostedView>> = {
     quickstart: hostView({
       title: 'Quickstart', needsProject: false, footerEntries: () => quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS,
     }, quickstart, quickstartContext),
-    outcomes: hostView({ title: 'Outcomes', needsProject: true, footerEntries: () => OUTCOMES_KEYS }, createOutcomesView(), outcomesContext),
+    outcomes: hostView({
+      title: 'Outcomes', needsProject: true, footerEntries: ctx => OUTCOMES_KEYS[outcomes.stage(outcomesContext(ctx))],
+    }, outcomes, outcomesContext),
   };
   const openView = (): HostedView | undefined => {
     const view = views[sub];
@@ -405,9 +415,9 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       if (!draft) return INSPECT;
       return sub === 'draft' ? 'workspace-draft-answers' : 'workbench-files-tree';
     },
-    footerEntries() {
+    footerEntries(ctx) {
       const view = openView();
-      if (view) return view.footerEntries();
+      if (view) return view.footerEntries(ctx);
       if (!draft) return UNINSPECTED_KEYS;
       return sub === 'draft' ? DRAFT_KEYS : filesView.footerEntries();
     },

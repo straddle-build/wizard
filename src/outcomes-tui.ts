@@ -1,4 +1,4 @@
-import { text, wrap, type Frame, type Rect } from 'tui';
+import { text, wrap, type Frame, type Rect, type TableColumn } from 'tui';
 import {
   closeOnEscape, createApproval, createViewScreen, drawButtons, drawFields, drawInspectorFacts, drawWrapped, fieldDialog,
   type ApprovalPrompt, type Fact, type Field, type InteractiveView, type TuiStreamOptions,
@@ -12,7 +12,7 @@ import type { WizardEnvironment } from './programs.ts';
 import {
   EXPERIMENTS_FILE, type ApprovedPlanFile, type ApprovedPlans, type OutcomeCatalog, type OutcomeEntry, type RequiredCheck,
 } from './test-scenarios.ts';
-import { StraddleListbox } from './tui-shell.ts';
+import { StraddleTable } from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
 
@@ -28,6 +28,14 @@ export interface OutcomesViewContext {
   readonly onBlocked?: (reason: string) => void;
   // Without a payload, the host runs its own guided Test.
   readonly onSubmit: (payload?: OutcomeSubmitPayload) => void;
+}
+
+// What the developer can do here: start the guided Test until the recipes arrive, then read the outcomes, and try them
+// once a plan is approved. The keys, the footer and the body all follow it.
+export type OutcomesStage = 'launch' | 'browse' | 'ready';
+
+export interface OutcomesView extends InteractiveView<OutcomesViewContext> {
+  readonly stage: (ctx: OutcomesViewContext) => OutcomesStage;
 }
 
 const OUTCOMES = 'outcomes-list';
@@ -58,6 +66,7 @@ function modelOf(state: OutcomesState, { environment, plans, catalog, initialPla
 }
 
 const entryOf = ({ highlighted }: OutcomesState, { entries }: OutcomesViewModel) => entries.find(({ id }) => id === highlighted) ?? entries[0];
+const stageOf = ({ entries, selectedPlanFile }: OutcomesViewModel): OutcomesStage => !entries.length ? 'launch' : selectedPlanFile ? 'ready' : 'browse';
 const missingCatalog = ({ catalog }: OutcomesViewModel) => catalog.kind === 'unavailable' ? catalog.reason : '';
 
 // ---------- What an outcome and a plan say about themselves ----------
@@ -107,7 +116,7 @@ function runRequired(state: OutcomesState, ctx: OutcomesViewContext) {
       id: 'outcomes-approval', title: 'Run the required checks?',
       body: [
         { text: `${planFile} · ${countChecks(checks)}`, tone: 'paper' },
-        ...checks.map(({ scenario, createWith, mustObserve }): Note => ({ bullet: true, text: plainText(`${scenario}: ${createWith} → ${mustObserve}`) })),
+        ...checks.map(({ scenario, createWith, mustObserve }): Note => ({ label: plainText(scenario), text: plainText(`${createWith} → ${mustObserve}`) })),
       ],
       options: ['Cancel', 'Run required checks'],
       onPick: index => index === 1 ? submit(state, ctx, { kind: 'required', planFile }) : state.approval.close(),
@@ -179,20 +188,36 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
   }];
 }
 
-const listField = (
-  frame: Frame, styles: StraddleStyles, state: OutcomesState, ctx: OutcomesViewContext, entries: readonly OutcomeEntry[], shown: OutcomeEntry,
-): Field => ({
-  rows: entries.length, min: 3, yields: 4,
-  draw: area => StraddleListbox(frame, area, {
-    id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: shown.id, autoFocus: true, wheelAsArrows: true, style: styles.base,
-    items: entries.map(({ id, inYourWords }) => ({ value: id, label: plainText(inYourWords) })),
-    onHighlight: value => { state.highlighted = value; },
-    onValueChange: value => {
-      state.highlighted = value;
-      tryOutcome(state, ctx);
+interface OutcomeColumn {
+  readonly column: TableColumn;
+  readonly minColumns: number;
+  readonly cell: (entry: OutcomeEntry) => string;
+}
+
+// What to expect is prose, so it takes the room that is left, and the Inspector has all of it.
+const OUTCOME_COLUMNS: readonly OutcomeColumn[] = [
+  { column: { label: 'Outcome', width: 51 }, minColumns: 0, cell: ({ inYourWords }) => plainText(inYourWords) },
+  { column: { label: 'Expect' }, minColumns: 92, cell: ({ expect }) => plainText(expect) },
+];
+
+function tableField(frame: Frame, state: OutcomesState, ctx: OutcomesViewContext, entries: readonly OutcomeEntry[], shown: OutcomeEntry): Field {
+  return {
+    rows: entries.length + 1, min: 3, yields: 4,
+    draw(area) {
+      const columns = OUTCOME_COLUMNS.filter(({ minColumns }) => area.columns >= minColumns);
+      StraddleTable(frame, area, {
+        id: OUTCOMES, label: 'Payment outcomes', value: '', highlighted: shown.id, autoFocus: true, wheelAsArrows: true,
+        columns: columns.map(({ column }) => column.width ? { ...column, width: Math.min(column.width, area.columns) } : column),
+        rows: entries.map(entry => ({ value: entry.id, cells: columns.map(({ cell }) => cell(entry)) })),
+        onHighlight: value => { state.highlighted = value; },
+        onValueChange: value => {
+          state.highlighted = value;
+          tryOutcome(state, ctx);
+        },
+      });
     },
-  }),
-});
+  };
+}
 
 // Until the outcome recipes are here, only the guided Test can start.
 function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx: OutcomesViewContext, model: OutcomesViewModel): Field[] {
@@ -208,16 +233,17 @@ function launchFields(frame: Frame, columns: number, styles: StraddleStyles, ctx
   ];
 }
 
-// Until the outcome recipes are here, the body already says what is missing.
 function drawOutcomesInspector(frame: Frame, rect: Rect, state: OutcomesState, ctx: OutcomesViewContext) {
   const model = modelOf(state, ctx);
   const entry = entryOf(state, model);
-  drawInspectorFacts(frame, rect, 'outcomes', entry ? outcomeFacts(entry, model.selectedPlanFile) : [], ctx.mono);
+  const facts = entry ? outcomeFacts(entry, model.selectedPlanFile) : [{ label: 'PLAN', text: model.selectedPlanFile ?? 'None approved' }];
+  drawInspectorFacts(frame, rect, 'outcomes', facts, ctx.mono);
 }
 
-export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
+export function createOutcomesView(): OutcomesView {
   const state: OutcomesState = { words: '', writing: false, tried: false, approval: createApproval() };
   return {
+    stage: ctx => stageOf(modelOf(state, ctx)),
     focusTarget: () => OUTCOMES,
     // Your own words are typed in a dialog, which keeps every key.
     typing: () => false,
@@ -225,7 +251,9 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
     dialog: (frame, ctx) => state.writing ? ownWordsDialog(frame, state, ctx) : state.approval.dialog(frame, ctx.mono),
     actions(ctx) {
       const model = modelOf(state, ctx);
-      if (!model.entries.length) return [{ key: 'l', run: () => launchTest(ctx, model) }];
+      const stage = stageOf(model);
+      if (stage === 'launch') return [{ key: 'l', run: () => launchTest(ctx, model) }];
+      if (stage === 'browse') return [];
       return [
         { key: 'l', run: () => tryOutcome(state, ctx) }, { key: 'r', run: () => runRequired(state, ctx) }, { key: 'w', run: () => writeOwnWords(state, ctx) },
         ...(model.plans.kind === 'both' ? [{ key: 't', run: () => nextPlan(state, ctx) }] : []),
@@ -237,7 +265,7 @@ export function createOutcomesView(): InteractiveView<OutcomesViewContext> {
       const model = modelOf(state, ctx);
       const entry = entryOf(state, model);
       drawFields(frame, rect, entry
-        ? [...planFields(frame, styles, state, ctx, model), listField(frame, styles, state, ctx, model.entries, entry)]
+        ? [...planFields(frame, styles, state, ctx, model), tableField(frame, state, ctx, model.entries, entry)]
         : launchFields(frame, rect.columns, styles, ctx, model), styles);
     },
     renderInspector: (frame, rect, ctx) => drawOutcomesInspector(frame, rect, state, ctx),

@@ -407,7 +407,7 @@ test('Outcomes starts a row or the required checks only after the second answer'
 
   const required = await outcomes();
   required.h.press('r');
-  required.h.assertContains('Paid charge: charge paid → paid');
+  assert.match(required.h.text(), /Paid charge +charge paid → paid/);
   required.h.press('down');
   required.h.press('enter');
   assert.deepEqual(required.answers, [{ kind: 'required', planFile: INTEGRATION_PLAN }]);

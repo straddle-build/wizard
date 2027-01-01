@@ -23,6 +23,8 @@ export interface PlaybookGuide {
   readonly title: string;
   readonly summary: string;
   readonly answers: string;
+  // The records it looks at. Only the Workbench table shows this.
+  readonly covers: string;
   readonly evidence: readonly string[];
   readonly timeBasis: string;
   readonly caveats: readonly string[];
@@ -36,13 +38,14 @@ export interface PlaybookGuide {
 const SCOPE = 'Environment, acting account, and time of the last complete sync.';
 const GUIDE_ONLY = 'Guide only. Even after an upgrade, this command never runs an investigation or reads live or local account data.';
 
-type GuideContent = Pick<PlaybookGuide, 'title' | 'summary' | 'answers' | 'evidence' | 'timeBasis' | 'caveats' | 'aliases'>;
+type GuideContent = Pick<PlaybookGuide, 'title' | 'summary' | 'answers' | 'covers' | 'evidence' | 'timeBasis' | 'caveats' | 'aliases'>;
 
 const CONTENT: Record<PlaybookSlug, GuideContent> = {
   'reconcile-payments': {
     title: 'Reconcile payments',
     summary: 'Match charges and payouts to funding events and investigate missing links.',
     answers: 'Which payments made up a deposit or other funding event?',
+    covers: 'Payments, funding events',
     evidence: [SCOPE, 'Payment IDs, statuses, amounts, and funding references.', 'Funding event ID, amount, direction, status, and corresponding bank activity.'],
     timeBasis: 'Match records by funding event ID at sync time, not by payment creation date.',
     caveats: [
@@ -55,6 +58,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Check payment progress',
     summary: 'Group payments by status and identify candidates for cancellation review.',
     answers: 'What is the status of each payment, and which might still be cancelable?',
+    covers: 'Payments',
     evidence: [SCOPE, 'Charge and payout IDs, amounts, statuses, and current hold details.'],
     timeBasis: 'Cancellation candidates reflect the stored status at the last sync.',
     caveats: ['Check current status, hold details, and permissions before relying on a candidate list.'],
@@ -64,6 +68,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Investigate failed and returned payments',
     summary: 'Inspect failure reasons and find repeated failures by paykey or customer.',
     answers: 'Which payments failed or reversed, and why?',
+    covers: 'Payments',
     evidence: [SCOPE, 'Payment IDs, creation dates, failed or reversed statuses, and current status_details codes and reasons.', 'Paykeys or customer IDs to group repeated failures.'],
     timeBasis: 'In the Straddle CLI, --days filters by payment creation time (created_at), not when the payment failed or was returned.',
     caveats: ['A payment created before the window can be missing even if it failed today. Records with missing or invalid creation dates remain in the report.'],
@@ -73,6 +78,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Review identity queue items',
     summary: 'Find customers and paykeys in review and collect evidence for a decision.',
     answers: 'Which customers and paykeys need identity review?',
+    covers: 'Customers, paykeys',
     evidence: [SCOPE, 'Customer and paykey IDs, stored review statuses, creation dates, and current review details.'],
     timeBasis: 'age_days counts whole days since resource creation, not time in review.',
     caveats: ['Review duration requires the time the item entered review. Marketplace customers and paykeys belong to the platform.'],
@@ -82,6 +88,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Find paykeys that need attention',
     summary: 'Identify expired or expiring paykeys and recoverable blocks.',
     answers: 'Which paykeys expire soon, and which blocked paykeys qualify for unblocking?',
+    covers: 'Paykeys',
     evidence: [SCOPE, 'Paykey and customer IDs, expires_at, current status, and unblock_eligible.'],
     timeBasis: 'The expiration window uses whole days remaining until expires_at, rounded down.',
     caveats: ['Expiration takes priority over a block. Without a valid expires_at, zero days remaining does not prove expiration.'],
@@ -91,6 +98,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Compare charge and payout volume',
     summary: 'Compare payment creation volume by day or seven-day period.',
     answers: 'How many charges and payouts did you create, and what were the totals?',
+    covers: 'Charges, payouts',
     evidence: [SCOPE, 'Payment types, statuses, amounts, creation dates, reporting window, and local time zone.'],
     timeBasis: 'Group payments by created_at in the local time zone. Seven-day periods start on the first day of the window.',
     caveats: ['Counts and totals exclude failed, reversed, and cancelled payments but include payments that have not settled. They measure payment creation volume, not bank transfers.'],
@@ -100,6 +108,7 @@ const CONTENT: Record<PlaybookSlug, GuideContent> = {
     title: 'Investigate payment data',
     summary: 'Search local records or use read-only SQL to compare counts and amounts.',
     answers: 'Which payments match a search or query, and what do they total?',
+    covers: 'Payments',
     evidence: [SCOPE, 'Search terms or SQL, matching payment IDs, and sync coverage for each resource in the query.'],
     timeBasis: 'Results reflect the last sync. Without a date filter, the status summary covers all stored dates.',
     caveats: ['Search limits can hide matches. Use SQL for complete counts and separate charges from payouts when direction matters.'],
@@ -121,6 +130,9 @@ export const PLAYBOOKS: readonly PlaybookGuide[] = PLAYBOOK_SLUGS.map((slug): Pl
   executionNote: GUIDE_ONLY,
   argv: [...command, 'playbook', slug],
 }));
+
+// The one playbook Wizard can also carry out.
+export const RECONCILE_PLAYBOOK: PlaybookGuide['id'] = 'playbook.reconcile-payments';
 
 export function resolvePlaybook(raw: string): PlaybookGuide | undefined {
   if (raw.length > 64 || /[^a-zA-Z -]/.test(raw)) return undefined;

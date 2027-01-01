@@ -1007,7 +1007,7 @@ export interface StraddleMarkdownOptions extends Omit<ScrollAreaProps, 'lines' |
   readonly mono?: boolean;
 }
 
-// A markdown reading pane that scrolls, and takes focus only when there is more to scroll to. Returns the rows it needs.
+// A markdown reading pane that scrolls. It takes focus when there is more to scroll to, or when the caller asks. Returns the rows it needs.
 export function StraddleMarkdown(frame: Frame, rect: Rect, options: StraddleMarkdownOptions): number {
   const { source, surface = 'canvas', mono: monoOpt, ...scrollProps } = options;
   const styles = createStraddleStyles(monoOpt ?? isMonoFrame(frame));
@@ -1020,7 +1020,7 @@ export function StraddleMarkdown(frame: Frame, rect: Rect, options: StraddleMark
   const lines = layout(source, Math.max(1, Math.min(rect.columns - 1, MARKDOWN_COLUMNS)));
   if (rect.rows < 1) return lines.length;
   StraddleScrollArea(frame, rect, {
-    style: panel, ...scrollProps, total: lines.length, focusable: lines.length > rect.rows,
+    style: panel, ...scrollProps, total: lines.length, focusable: scrollProps.autoFocus || lines.length > rect.rows,
     renderViewport: (view, offset) => drawStraddleMarkdown(frame, view, lines, offset),
   });
   return lines.length;

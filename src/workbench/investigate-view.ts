@@ -1,11 +1,12 @@
-import { inset, type Frame, type Key, type KeyHelpEntry, type Rect } from 'tui';
+import { inset, text, truncate, type Frame, type Key, type KeyHelpEntry, type Rect, type TableColumn } from 'tui';
 import { launchDashboardUrl } from '../home.ts';
 import { drawViewDialog, pressViewKey } from '../interactive-host.ts';
 import { playbookMarkdown, type LiveLookupScopeInfo } from '../interactive-models.ts';
-import { PLAYBOOKS, type PlaybookGuide } from '../playbooks.ts';
+import { PLAYBOOKS, RECONCILE_PLAYBOOK, type PlaybookGuide } from '../playbooks.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { createReconcileView, type ReconcileViewContext } from '../reconcile-tui.ts';
-import { hint, StraddleListbox, StraddleMarkdown, type ShellToast } from '../tui-shell.ts';
+import { hint, StraddleMarkdown, StraddleTable, type ShellToast } from '../tui-shell.ts';
+import { createStraddleStyles } from '../tui-theme.ts';
 import type { ReconcileHost } from './types.ts';
 
 export interface InvestigateViewContext extends ReconcileHost {
@@ -18,8 +19,11 @@ export interface InvestigateViewContext extends ReconcileHost {
 }
 
 export interface InvestigateViewController {
-  selectPlaybook(id?: string): void;
-  openReconcile(): void;
+  // Does what Enter does on the playbook's row.
+  openPlaybook(id: PlaybookGuide['id']): void;
+  showPlaybooks(): void;
+  // The guide fills the tab, so the Inspector would only repeat it.
+  guideOpen(): boolean;
   focusTarget(): string;
   footerEntries(): readonly KeyHelpEntry[];
   inspectorTitle(): string;
@@ -33,10 +37,22 @@ export interface InvestigateViewController {
   handleKey(key: Key, ctx: InvestigateViewContext): boolean;
 }
 
-const LIST = 'investigate-playbooks';
-const RECONCILE: PlaybookGuide['id'] = 'playbook.reconcile-payments';
-const PLAYBOOK_KEYS = [hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')];
-const RECONCILE_KEYS = [hint('R', 'Reconcile'), ...PLAYBOOK_KEYS];
+const TABLE = 'investigate-playbooks';
+const GUIDE = 'investigate-guide';
+const TABLE_KEYS = [hint('enter', 'Open'), hint('F4', 'Ask'), hint('F7', 'Inspector'), hint('?', 'Keys')];
+const GUIDE_KEYS = [hint('F4', 'Ask'), hint('?', 'Keys')];
+
+interface PlaybookColumn {
+  readonly column: TableColumn & { readonly width: number };
+  readonly minColumns: number;
+  readonly cell: (guide: PlaybookGuide) => string;
+}
+
+const PLAYBOOK_COLUMNS: readonly PlaybookColumn[] = [
+  { column: { label: 'Playbook', width: 41 }, minColumns: 0, cell: ({ title }) => title },
+  { column: { label: 'Covers', width: 25 }, minColumns: 74, cell: ({ covers }) => covers },
+  { column: { label: 'Action', width: 6 }, minColumns: 48, cell: ({ id }) => id === RECONCILE_PLAYBOOK ? 'Run' : 'Guide' },
+];
 
 function reconcileContext({ env, environment, mono, platformScope, openUrl, onToast, ...host }: InvestigateViewContext): ReconcileViewContext {
   return {
@@ -49,74 +65,81 @@ function reconcileContext({ env, environment, mono, platformScope, openUrl, onTo
   };
 }
 
+function drawGuide(frame: Frame, rect: Rect, guide: PlaybookGuide, mono: boolean) {
+  const top = rect.rows >= 12 ? 2 : 0;
+  if (top) text(frame, rect.x, rect.y, truncate(guide.title, rect.columns), createStraddleStyles(mono).heading, rect);
+  StraddleMarkdown(frame, { ...rect, y: rect.y + top, rows: rect.rows - top }, {
+    id: GUIDE, label: guide.title, source: playbookMarkdown(guide), autoFocus: true, mono,
+  });
+}
+
 export function createInvestigateViewController(): InvestigateViewController {
-  let selectedId: string = PLAYBOOKS[0]!.id;
-  // Reconcile is open in place of the playbooks.
-  let reconciling = false;
+  let selected = PLAYBOOKS[0]!;
+  let screen: 'playbooks' | 'guide' | 'reconcile' = 'playbooks';
   const reconcile = createReconcileView();
 
-  const currentGuide = (): PlaybookGuide => PLAYBOOKS.find(guide => guide.id === selectedId) ?? PLAYBOOKS[0]!;
-  const openReconcile = () => {
-    selectedId = RECONCILE;
-    reconciling = true;
+  const select = (id: string) => { selected = PLAYBOOKS.find(guide => guide.id === id) ?? selected; };
+  // A reconcile that is still running stays in view until Esc stops it.
+  const stays = (next: typeof screen) => screen === 'reconcile' && next !== screen && reconcile.leave('navigate');
+  const openPlaybook = (id: string) => {
+    const next = id === RECONCILE_PLAYBOOK ? 'reconcile' : 'guide';
+    if (stays(next)) return;
+    select(id);
+    screen = next;
   };
 
-  const drawPlaybooks = (frame: Frame, rect: Rect) => StraddleListbox(frame, rect, {
-    id: LIST, label: 'Playbooks', value: '', highlighted: selectedId, autoFocus: true,
-    items: PLAYBOOKS.map(({ id, title }) => ({ value: id, label: title })),
-    onHighlight: value => { selectedId = value; },
-    // A click only selects, so the guide can be read first.
-    onValueChange: (value, { key }) => {
-      selectedId = value;
-      if (key && value === RECONCILE) openReconcile();
-    },
-  });
+  const drawPlaybooks = (frame: Frame, rect: Rect) => {
+    const columns = PLAYBOOK_COLUMNS.filter(({ minColumns }) => rect.columns >= minColumns);
+    StraddleTable(frame, { ...rect, rows: Math.min(rect.rows, PLAYBOOKS.length + 1) }, {
+      id: TABLE, label: 'Playbooks', value: '', highlighted: selected.id, autoFocus: true,
+      columns: columns.map(({ column }) => ({ ...column, width: Math.min(column.width, rect.columns) })),
+      rows: PLAYBOOKS.map(guide => ({ value: guide.id, cells: columns.map(({ cell }) => cell(guide)) })),
+      onHighlight: select,
+      // A click only selects, so the guide can be read in the Inspector first.
+      onValueChange: (id, { key }) => key && !key.mouse ? openPlaybook(id) : select(id),
+    });
+  };
 
   const handleReconcileKey = (key: Key, ctx: InvestigateViewContext): boolean => {
     if (key.name !== 'escape') return pressViewKey(reconcile, key, reconcileContext(ctx));
-    reconciling = reconcile.leave('escape');
+    if (!reconcile.leave('escape')) screen = 'playbooks';
     return true;
   };
 
   return {
-    selectPlaybook(id = selectedId) {
-      if (!PLAYBOOKS.some(guide => guide.id === id)) return;
-      if (reconciling && reconcile.leave('navigate')) return;
-      selectedId = id;
-      reconciling = false;
-    },
-    openReconcile,
-    focusTarget: () => reconciling ? reconcile.focusTarget() : LIST,
-    footerEntries() {
-      if (reconciling) return reconcile.footerEntries();
-      return selectedId === RECONCILE ? RECONCILE_KEYS : PLAYBOOK_KEYS;
-    },
-    inspectorTitle: () => `Inspector · ${currentGuide().title}`,
-    escapeLabel: () => reconciling ? reconcile.escapeLabel() : undefined,
+    openPlaybook,
+    showPlaybooks() { if (!stays('playbooks')) screen = 'playbooks'; },
+    guideOpen: () => screen === 'guide',
+    focusTarget: () => screen === 'reconcile' ? reconcile.focusTarget() : screen === 'guide' ? GUIDE : TABLE,
+    footerEntries: () => screen === 'reconcile' ? reconcile.footerEntries() : screen === 'guide' ? GUIDE_KEYS : TABLE_KEYS,
+    inspectorTitle: () => `Inspector · ${selected.title}`,
+    escapeLabel: () => screen === 'reconcile' ? reconcile.escapeLabel() : screen === 'guide' ? 'Playbooks' : undefined,
 
     render(frame, rect, ctx) {
       if (rect.columns < 16 || rect.rows < 4) return;
       const pad = rect.rows >= 14 ? 1 : 0;
       const inner = inset({ ...rect, y: rect.y + pad, rows: rect.rows - pad }, [0, rect.columns >= 60 ? 2 : 1]);
-      if (reconciling) reconcile.render(frame, inner, reconcileContext(ctx));
+      if (screen === 'reconcile') reconcile.render(frame, inner, reconcileContext(ctx));
+      else if (screen === 'guide') drawGuide(frame, inner, selected, ctx.mono);
       else drawPlaybooks(frame, inner);
     },
 
-    renderInspector(frame, rect, { mono }) {
+    renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
-      StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(currentGuide()), surface: 'card', mono });
+      if (screen === 'reconcile') reconcile.renderInspector?.(frame, rect, reconcileContext(ctx));
+      else StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(selected), surface: 'card', mono: ctx.mono });
     },
 
-    dialogOpen: () => reconciling && reconcile.dialogOpen(),
+    dialogOpen: () => screen === 'reconcile' && reconcile.dialogOpen(),
     renderDialog(frame, bounds, ctx) {
-      if (reconciling) drawViewDialog(frame, bounds, reconcile, reconcileContext(ctx), ctx.mono);
+      if (screen === 'reconcile') drawViewDialog(frame, bounds, reconcile, reconcileContext(ctx), ctx.mono);
     },
 
     handleKey(key, ctx) {
       if (key.event !== 'press') return false;
-      if (reconciling) return handleReconcileKey(key, ctx);
-      if (selectedId !== RECONCILE || key.ctrl || key.alt || key.name !== 'char' || key.text.toLowerCase() !== 'r') return false;
-      openReconcile();
+      if (screen === 'reconcile') return handleReconcileKey(key, ctx);
+      if (screen !== 'guide' || key.name !== 'escape') return false;
+      screen = 'playbooks';
       return true;
     },
   };
