@@ -1,17 +1,15 @@
 import { text, truncate, type Frame, type Rect } from 'tui';
 import {
-  createApproval, createViewScreen, drawButtons, drawFields, focusIn, problemField,
-  type ApprovalPrompt, type Field, type InteractiveView, type TuiStreamOptions, type ViewAction,
+  choiceField, createApproval, createViewScreen, drawButtons, drawFields, focusIn, idField, problemField,
+  type ApprovalPrompt, type Field, type InteractiveView, type TuiStreamOptions,
 } from './interactive-host.ts';
 import {
   liveLookupPayload, LOOKUP_SCOPES, LOOKUP_TARGETS, RECENT_PAYMENTS,
-  type LiveLookupIntegration, type LiveLookupPreview, type LiveLookupResult, type LiveLookupScopeInfo, type LiveLookupSubmitPayload,
+  type LiveLookupIntegration, type LiveLookupPreview, type LiveLookupScopeInfo, type LiveLookupSubmitPayload,
 } from './interactive-models.ts';
-import { drawNotes, layoutNotes, present, type Note } from './journey-tui.ts';
+import { present, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
-import { isEnter } from './tui-app.ts';
-import { StraddleInput, StraddleRadioGroup } from './tui-shell.ts';
-import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
+import { createStraddleStyles, type StraddleStyles } from './tui-theme.ts';
 import { sanitizeOneLine } from './tui.ts';
 
 export interface LiveLookupViewContext {
@@ -21,10 +19,8 @@ export interface LiveLookupViewContext {
   readonly scope?: LiveLookupScopeInfo;
   readonly target?: LookupTarget;
   readonly accountId?: string;
-  readonly preview?: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
-  // Reads in place and shows the result. Without it, `onSubmit` gets the approved read.
-  readonly execute?: (payload: LiveLookupSubmitPayload) => Promise<LiveLookupResult>;
-  readonly openDashboard?: (url: string) => void;
+  readonly preview: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
+  // Gets the approved read.
   readonly onSubmit: (payload: LiveLookupSubmitPayload) => void;
   readonly onCancel?: () => void;
 }
@@ -35,7 +31,6 @@ const LOOKUP_ID = 'lookup-id';
 const LOOKUP_SCOPE = 'lookup-scope';
 const LOOKUP_ACCOUNT = 'lookup-account';
 const LOOKUP_PREVIEW = 'lookup-preview';
-const LOOKUP_RESULT = 'lookup-result';
 
 // The title names the environment and the command names the account, so only what they leave out is repeated.
 const DECIDES_READ = /^(?:Command|Loopback target):/;
@@ -53,9 +48,6 @@ interface LookupForm {
   problem?: string;
   // The preview that opens by itself has opened.
   opened: boolean;
-  phase: { readonly kind: 'form' } | { readonly kind: 'reading' } | { readonly kind: 'result'; readonly result: LiveLookupResult };
-  // The result has not been drawn yet.
-  arrived: boolean;
   at?: Frame;
   readonly approval: ApprovalPrompt;
 }
@@ -80,21 +72,6 @@ const isSettled = (form: LookupForm, ctx: LiveLookupViewContext) =>
 
 // ---------- Preview, then one read ----------
 
-function readOnce(form: LookupForm, ctx: LiveLookupViewContext, payload: LiveLookupSubmitPayload) {
-  form.approval.close();
-  if (!ctx.execute) {
-    ctx.onSubmit(payload);
-    return;
-  }
-  const show = (result: LiveLookupResult) => {
-    form.phase = { kind: 'result', result };
-    form.arrived = true;
-    form.at?.redraw();
-  };
-  form.phase = { kind: 'reading' };
-  ctx.execute(payload).then(show, error => show({ code: 1, lines: [error instanceof Error ? error.message : String(error)] }));
-}
-
 // The read the form describes. Without one, the field that needs an answer has the focus.
 function draftRead(form: LookupForm, ctx: LiveLookupViewContext): LiveLookupSubmitPayload | undefined {
   const draft = liveLookupPayload({
@@ -111,10 +88,6 @@ function previewRead(form: LookupForm, ctx: LiveLookupViewContext) {
   if (form.problem) return;
   const payload = draftRead(form, ctx);
   if (!payload) return;
-  if (!ctx.preview) {
-    ctx.onSubmit(payload);
-    return;
-  }
   const checked = ctx.preview(payload);
   if (!checked.ok) {
     form.problem = checked.message;
@@ -129,101 +102,14 @@ function previewRead(form: LookupForm, ctx: LiveLookupViewContext) {
     ],
     options: ['Cancel', `Read once in ${where}`],
     onPick(index) {
-      if (index === 1) {
-        readOnce(form, ctx, payload);
-        return;
-      }
       form.approval.close();
-      ctx.onCancel?.();
+      if (index === 1) ctx.onSubmit(payload);
+      else ctx.onCancel?.();
     },
   });
 }
 
-// ---------- The result ----------
-
-interface ResultAction extends ViewAction {
-  readonly id: string;
-  readonly label: string;
-  readonly primary?: boolean;
-}
-
-// The first one gets the focus.
-function resultActions(form: LookupForm, { openDashboard }: LiveLookupViewContext, { dashboardUrl }: LiveLookupResult): readonly [ResultAction, ...ResultAction[]] {
-  const again: ResultAction = {
-    id: 'lookup-again', key: 'n', label: 'N New lookup',
-    run() {
-      form.phase = { kind: 'form' };
-      form.problem = undefined;
-    },
-  };
-  if (!dashboardUrl || !openDashboard) return [again];
-  return [{ id: 'lookup-open', key: 'o', label: 'O Open in Dashboard', primary: true, run: () => openDashboard(dashboardUrl) }, again];
-}
-
-function drawLookupResult(frame: Frame, rect: Rect, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext, result: LiveLookupResult) {
-  const [title, tone] = result.code === 0 ? ['✓ Masked result', 'success'] as const : ['× The read did not finish', 'danger'] as const;
-  text(frame, rect.x, rect.y, truncate(title, rect.columns), styles.badge(tone, PALETTE.canvas), rect);
-  const gap = rect.rows >= 10 ? 1 : 0;
-  const area = { ...rect, y: rect.y + 1 + gap, rows: Math.max(1, rect.rows - 2 - gap * 2) };
-  const lines = layoutNotes(result.lines.map(line => ({ text: line })), area.columns);
-  drawNotes(frame, area, { id: LOOKUP_RESULT, lines, styles, bg: PALETTE.canvas });
-  const actions = resultActions(form, ctx, result);
-  drawButtons(frame, { ...rect, y: rect.y + rect.rows - 1, rows: 1 }, ctx.mono, actions.map(({ id, label, primary, run }) => ({ id, label, primary, onPress: run })));
-  // The form that had the focus is gone.
-  if (form.arrived) frame.focus(lines.length > area.rows ? LOOKUP_RESULT : actions[0].id);
-  form.arrived = false;
-}
-
 // ---------- The form ----------
-
-interface ChoiceField<T extends string> {
-  readonly id: string;
-  readonly label: string;
-  readonly value: T;
-  readonly items: readonly { readonly value: T; readonly label: string }[];
-  readonly yields: number;
-  readonly gapAfter?: boolean;
-  readonly choose: (value: T) => void;
-  // Where Enter goes.
-  readonly next: () => void;
-}
-
-const choiceField = <T extends string>(
-  frame: Frame, form: LookupForm, { id, label, value, items, yields, gapAfter = true, choose, next }: ChoiceField<T>,
-): Field => ({
-  label, rows: items.length, min: 1, yields, gapAfter,
-  draw: area => StraddleRadioGroup(frame, area, {
-    id, label, value, highlighted: value, items, autoFocus: id === LOOKUP_TARGET,
-    onValueChange: (chosen, { key }) => {
-      choose(chosen as T);
-      form.problem = undefined;
-      if (isEnter(key)) next();
-    },
-  }),
-});
-
-interface TypedField {
-  readonly id: string;
-  readonly label: string;
-  // What a screen reader calls it.
-  readonly name: string;
-  readonly value: string;
-  readonly type: (value: string) => void;
-}
-
-const typedField = (
-  frame: Frame, styles: StraddleStyles, form: LookupForm, ctx: LiveLookupViewContext, { id, label, name, value, type }: TypedField,
-): Field => ({
-  label, rows: 1, gapAfter: true,
-  draw: area => StraddleInput(frame, area, {
-    id, label: name, value, placeholder: 'Paste ID', mono: styles.mono,
-    onValueChange: typed => {
-      type(sanitizeOneLine(typed));
-      form.problem = undefined;
-    },
-    onSubmit: () => previewRead(form, ctx),
-  }),
-});
 
 function environmentFields(frame: Frame, form: LookupForm, ctx: LiveLookupViewContext): Field[] {
   if (ctx.environment) return [];
@@ -251,15 +137,16 @@ function lookupTargetFields(frame: Frame, styles: StraddleStyles, form: LookupFo
   }
   const { kind } = form;
   const choice = (next: () => void) => choiceField(frame, form, {
-    id: LOOKUP_TARGET, label: 'Read', value: kind, items: LOOKUP_TARGETS, yields: 4, gapAfter: kind === 'payments',
+    id: LOOKUP_TARGET, label: 'Read', value: kind, items: LOOKUP_TARGETS, yields: 4, autoFocus: true, gapAfter: kind === 'payments',
     choose: value => { form.kind = value; }, next,
   });
   if (kind === 'payments') return [choice(() => scope?.integrationType || scope?.error ? afterScope(frame, form, ctx) : frame.focus(LOOKUP_SCOPE))];
   return [
     choice(() => frame.focus(LOOKUP_ID)),
-    typedField(frame, styles, form, ctx, {
+    idField(frame, form, styles.mono, {
       id: LOOKUP_ID, label: kind === 'charge' ? 'Charge ID' : 'Payout ID', name: `${kind} ID`, value: form.id,
       type: value => { form.id = value; },
+      submit: () => previewRead(form, ctx),
     }),
   ];
 }
@@ -275,9 +162,10 @@ function lookupScopeFields(frame: Frame, styles: StraddleStyles, form: LookupFor
     }));
   }
   if (!error && asksAccount(form, ctx)) {
-    fields.push(typedField(frame, styles, form, ctx, {
+    fields.push(idField(frame, form, styles.mono, {
       id: LOOKUP_ACCOUNT, label: 'Account ID', name: 'Embedded account ID', value: form.account,
       type: value => { form.account = value; },
+      submit: () => previewRead(form, ctx),
     }));
   }
   return fields;
@@ -304,29 +192,18 @@ function drawLookupForm(frame: Frame, rect: Rect, styles: StraddleStyles, form: 
 
 export function createLiveLookupView(): InteractiveView<LiveLookupViewContext> {
   const form: LookupForm = {
-    environment: 'sandbox', kind: 'payments', id: '', account: '', opened: false, phase: { kind: 'form' }, arrived: false, approval: createApproval(),
+    environment: 'sandbox', kind: 'payments', id: '', account: '', opened: false, approval: createApproval(),
   };
   return {
-    focusTarget: () => form.phase.kind === 'form' ? LOOKUP_TARGET : LOOKUP_RESULT,
+    focusTarget: () => LOOKUP_TARGET,
     typing: () => focusIn(form.at, [LOOKUP_ID, LOOKUP_ACCOUNT]),
     dialogOpen: form.approval.isOpen,
     dialog: (frame, ctx) => form.approval.dialog(frame, ctx.mono),
-    actions(ctx) {
-      const { phase } = form;
-      if (phase.kind === 'form') return [{ key: 'l', run: () => previewRead(form, ctx) }];
-      return phase.kind === 'result' ? resultActions(form, ctx, phase.result) : [];
-    },
+    actions: ctx => [{ key: 'l', run: () => previewRead(form, ctx) }],
 
     render(frame, rect, ctx) {
       form.at = frame;
-      const { phase } = form;
-      const styles = createStraddleStyles(ctx.mono);
-      if (phase.kind === 'form') drawLookupForm(frame, rect, styles, form, ctx);
-      else if (phase.kind === 'result') drawLookupResult(frame, rect, styles, form, ctx, phase.result);
-      else {
-        const reading = `Reading once in ${environmentLabel(environmentOf(form, ctx))}…`;
-        text(frame, rect.x, rect.y, truncate(reading, rect.columns), styles.badge('wizard', PALETTE.canvas), rect);
-      }
+      drawLookupForm(frame, rect, createStraddleStyles(ctx.mono), form, ctx);
     },
   };
 }

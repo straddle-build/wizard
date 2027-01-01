@@ -14,7 +14,7 @@ import { hint, type ShellToast } from '../tui-shell.ts';
 import type { HomeActionId } from './home-view.ts';
 import { actionTitle, findPlaybookId } from './modal-palette.ts';
 import type { ModalState } from './modals.ts';
-import type { InvestigateSubTab, WorkbenchLaunchRequest, WorkbenchRepoSnapshot } from './types.ts';
+import type { WorkbenchLaunchRequest, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
 
 export interface ActionRouterDeps {
   readonly catalog: ReturnType<typeof buildAgentContext>;
@@ -38,10 +38,10 @@ export interface ActionRouterDeps {
   readonly dispatchCommand: (args: string[], project?: string) => void;
   readonly openSandboxKeyModal: () => void;
   readonly openAskModal: () => void;
+  readonly openWorkspaceSubTab: (sub: WorkspaceSubTab) => void;
   readonly openPlaybook: (id: string) => void;
-  readonly openDraft: () => void;
-  readonly openQuickstart: () => void;
-  readonly openInvestigateTab: (sub: InvestigateSubTab) => void;
+  readonly openReconcile: () => void;
+  readonly openInvestigateTab: () => void;
   readonly openSetupTab: () => void;
 }
 
@@ -101,7 +101,7 @@ export function createActionRouter(deps: ActionRouterDeps) {
       deps.showToast(snapshot ? 'No saved work in the inspected project.' : 'Inspect a project first (F2).');
       return;
     }
-    if (savedWork.kind === 'open-plan') { deps.closeModal(); deps.openDraft(); return; }
+    if (savedWork.kind === 'open-plan') { deps.closeModal(); deps.openWorkspaceSubTab('draft'); return; }
     if (savedWork.kind === 'invalid') {
       deps.openModal({ kind: 'notice', title: 'Saved receipt is unreadable', lines: ['.straddle-wizard/receipt.json', 'Wizard left the file unchanged.'] });
       return;
@@ -110,7 +110,6 @@ export function createActionRouter(deps: ActionRouterDeps) {
     else deps.requireSandbox('Resume saved work', () => launchResume(snapshot.root));
   };
 
-  const openLive = () => { deps.closeModal(); deps.openInvestigateTab('live'); };
   const direct: Readonly<Record<string, () => void>> = {
     'workbench.environment': () => deps.openModal({ kind: 'env', selectedIndex: deps.getEnvironment() === 'production' ? 1 : 0 }),
     'workbench.agent': () => deps.openModal({ kind: 'agent', autoPrompt: false, selectedIndex: 0 }),
@@ -123,9 +122,9 @@ export function createActionRouter(deps: ActionRouterDeps) {
     'workbench.keys': () => deps.openModal({ kind: 'keys' }),
     'dashboard.webhooks': openWebhooks,
     ask: deps.openAskModal,
-    investigate: openLive,
-    'investigate.live': openLive,
-    quickstart() { deps.closeModal(); deps.requireSandbox('Quickstart', deps.openQuickstart); },
+    investigate() { deps.closeModal(); deps.openInvestigateTab(); },
+    reconcile() { deps.closeModal(); deps.openReconcile(); },
+    quickstart() { deps.closeModal(); deps.requireSandbox('Quickstart', () => deps.openWorkspaceSubTab('quickstart')); },
     resume,
   };
 
@@ -196,10 +195,10 @@ export function createActionRouter(deps: ActionRouterDeps) {
           selectedIndex: 0, onPick: id => requestAction(id),
         });
         return;
-      case 'investigate': deps.openInvestigateTab('playbooks'); return;
-      case 'outcomes': deps.openInvestigateTab('outcomes'); return;
+      case 'investigate': deps.openInvestigateTab(); return;
+      case 'outcomes': deps.openWorkspaceSubTab('outcomes'); return;
       case 'setup': deps.openSetupTab(); return;
-      case 'draft': deps.openDraft(); return;
+      case 'draft': deps.openWorkspaceSubTab('draft'); return;
       case 'sandbox-key': deps.openSandboxKeyModal();
     }
   };

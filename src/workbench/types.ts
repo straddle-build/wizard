@@ -5,18 +5,18 @@ import type { AskClientName, ClientName } from '../clients.ts';
 import type { inlineAnswer } from '../choice-ask.ts';
 import type { DeliveryDecision } from '../delivery.ts';
 import type { RepoFacts, StraddleUsage } from '../discovery.ts';
-import type {
-  LiveLookupPreview, LiveLookupResult, LiveLookupScopeInfo, LiveLookupSubmitPayload, OutcomeSubmitPayload, QuickstartSubmitPayload,
-} from '../interactive-models.ts';
+import type { LiveLookupScopeInfo, OutcomeSubmitPayload, QuickstartSubmitPayload } from '../interactive-models.ts';
 import type { PlanDecisionLog } from '../plan-decisions.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import type { Receipt } from '../receipt.ts';
+import type {
+  ReconcilePreview, ReconcileRunResult, ReconcileSubmitPayload, ReconcileSyncPayload, ReconcileSyncResult,
+} from '../reconcile.ts';
 import type { OutcomeCatalog } from '../test-scenarios.ts';
 import type { ShellFocusController, ShellToast } from '../tui-shell.ts';
 
 export type AddCapabilitySlug = AddCapability;
-export type WorkspaceSubTab = 'draft' | 'files' | 'quickstart';
-export type InvestigateSubTab = 'playbooks' | 'live' | 'outcomes';
+export type WorkspaceSubTab = 'draft' | 'files' | 'quickstart' | 'outcomes';
 export type ClientMcpMethod = 'CLI' | 'JSON' | 'session' | 'manual' | 'none';
 
 export interface WorkbenchLaunchRequest {
@@ -54,7 +54,14 @@ export type WorkbenchTask = { readonly repo: string; readonly client?: ClientNam
   | { readonly kind: 'test'; readonly payload: OutcomeSubmitPayload }
 );
 
-export interface WorkbenchHostOptions {
+export interface ReconcileHost {
+  readonly previewReconcile: (payload: ReconcileSubmitPayload) => ReconcilePreview;
+  readonly executeReconcile: (payload: ReconcileSubmitPayload, signal: AbortSignal) => Promise<ReconcileRunResult>;
+  readonly previewReconcileSync: (payload: ReconcileSyncPayload) => ReconcilePreview;
+  readonly executeReconcileSync: (payload: ReconcileSyncPayload, signal: AbortSignal) => Promise<ReconcileSyncResult>;
+}
+
+export interface WorkbenchHostOptions extends ReconcileHost {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly environment?: WizardEnvironment;
@@ -69,8 +76,6 @@ export interface WorkbenchHostOptions {
   readonly runTask?: (task: WorkbenchTask) => Promise<void>;
   readonly platformScope?: () => LiveLookupScopeInfo;
   readonly loadOutcomeCatalog?: () => OutcomeCatalog;
-  readonly previewLiveLookup?: (payload: LiveLookupSubmitPayload) => LiveLookupPreview;
-  readonly executeLiveLookup?: (payload: LiveLookupSubmitPayload, signal: AbortSignal) => Promise<LiveLookupResult>;
   readonly bootstrapSkills?: (signal: AbortSignal) => Promise<void>;
   readonly openUrl?: (url: string) => boolean | void;
   readonly inspectRepo?: (repo: string) => WorkbenchRepoSnapshot;

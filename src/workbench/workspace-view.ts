@@ -5,17 +5,19 @@ import {
   fields, initialDraftAnswers, IntegrationDraft, labels, names,
   type AgentChoice, type Answers, type Field,
 } from '../integration-draft.ts';
-import { drawButtons, drawInspectorFacts, pressViewKey } from '../interactive-host.ts';
-import type { QuickstartSubmitPayload } from '../interactive-models.ts';
+import { drawButtons, drawInspectorFacts, drawViewDialog, pressViewKey, type InteractiveView } from '../interactive-host.ts';
+import type { OutcomeSubmitPayload, QuickstartSubmitPayload } from '../interactive-models.ts';
+import { createOutcomesView, type OutcomesViewContext } from '../outcomes-tui.ts';
 import type { WizardEnvironment } from '../programs.ts';
 import { createQuickstartView, type QuickstartViewContext } from '../quickstart-tui.ts';
 import { CHOICE_VALUES, type Mode, type Receipt } from '../receipt.ts';
 import { computeRevisionImpact } from '../revision.ts';
+import type { ApprovedPlans, OutcomeCatalog } from '../test-scenarios.ts';
 import { buildChain, drawObjectChain, type ChainNode } from '../tui-renderers.ts';
 import { hint, StraddleButton, StraddleListbox, StraddleTabs, type ShellFocusController, type ShellToast } from '../tui-shell.ts';
 import { createStraddleStyles, PALETTE } from '../tui-theme.ts';
 import type { DraftViewState } from '../workspace-screen.ts';
-import type { FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
+import type { FilesViewContext, FilesViewController, WorkbenchRepoSnapshot, WorkspaceSubTab } from './types.ts';
 
 export interface DraftLaunchPayload {
   readonly clientOverride?: ClientName | null;
@@ -30,10 +32,17 @@ export interface WorkspaceViewContext {
   readonly environment: WizardEnvironment;
   readonly activeAgent: ClientName | null;
   readonly mono: boolean;
+  // The inline Inspector is showing, so the body leaves the details to it.
+  readonly inspectorOpen?: boolean;
   readonly focus: ShellFocusController;
+  readonly outcomeCatalog?: OutcomeCatalog;
+  readonly approvedPlans?: ApprovedPlans;
   readonly onRequestInspect: (targetTab?: WorkspaceSubTab) => void;
   readonly onLaunchIntegration: (payload: DraftLaunchPayload) => void;
   readonly onLaunchQuickstart: (payload?: QuickstartSubmitPayload) => void;
+  // Already approved in the view. Without a payload, the guided Test asks for everything.
+  readonly onLaunchOutcomes: (payload?: OutcomeSubmitPayload) => void;
+  readonly onRequireSandbox: (taskLabel: string, proceed: () => void) => void;
   readonly onOpenPrivacy: () => void;
   readonly onRequestAddCapability: () => void;
   readonly onDiffModeChange: (active: boolean) => void;
@@ -55,6 +64,9 @@ export interface WorkspaceViewController {
   escapeLabel(): string | undefined;
   render(frame: Frame, rect: Rect, ctx: WorkspaceViewContext): void;
   renderInspector(frame: Frame, rect: Rect, ctx: WorkspaceViewContext): void;
+  dialogOpen(): boolean;
+  // Drawn by the shell after its own layers, so the dialog keeps every key.
+  renderDialog(frame: Frame, bounds: Rect, ctx: WorkspaceViewContext): void;
   handleKey(key: Key, frame: Frame, ctx: WorkspaceViewContext): boolean;
 }
 
@@ -62,13 +74,16 @@ const SUB_TABS: readonly { readonly value: WorkspaceSubTab; readonly label: stri
   { value: 'draft', label: 'Draft' },
   { value: 'files', label: 'Files' },
   { value: 'quickstart', label: 'Quickstart' },
+  { value: 'outcomes', label: 'Outcomes' },
 ];
+const SUB_TAB_COLUMNS = SUB_TABS.reduce((sum, { label }) => sum + widthOf(label) + 2, 0);
 const AGENT_OPTIONS: readonly AgentChoice[] = [...CLIENT_NAMES, 'existing'];
 const DELIVERY_OPTIONS = CHOICE_VALUES.notificationPath.filter(v => v !== 'not decided');
 const MODE_OPTIONS: readonly Mode[] = ['manual', 'auto'];
 
 const QUICKSTART_KEYS = [hint('enter', 'Next'), hint('L', 'Start'), hint('W', 'Recipient'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')];
 const QUICKSTART_TYPING_KEYS = [hint('enter', 'Next'), hint('Tab', 'Next field'), hint('F7', 'Inspector'), hint('F1', 'Keys')];
+const OUTCOMES_KEYS = [hint('enter', 'Try'), hint('R', 'Required'), hint('W', 'Own words'), hint('S', 'Sub-tab'), hint('F7', 'Inspector')];
 const DRAFT_KEYS = [hint('enter', 'Change'), hint('←→', 'Node'), hint('S', 'Sub-tab'), hint('F7', 'Inspector'), hint('?', 'Keys')];
 const UNINSPECTED_KEYS = [hint('S', 'Sub-tab'), hint('?', 'Keys')];
 
@@ -120,6 +135,52 @@ function draftLaunchLabel({ answers: { client, mode }, dirty }: IntegrationDraft
   return widthOf(launch + scope) + 4 <= columns ? launch + scope : `L Launch${scope}`;
 }
 
+// ---------- Sub-tabs that are views of their own ----------
+
+interface HostedView {
+  readonly title: string;
+  readonly focusTarget: () => string;
+  readonly footerEntries: () => readonly KeyHelpEntry[];
+  readonly render: (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => void;
+  readonly renderInspector: (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => void;
+  readonly dialogOpen: () => boolean;
+  readonly renderDialog: (frame: Frame, bounds: Rect, ctx: WorkspaceViewContext) => void;
+  readonly press: (key: Key, ctx: WorkspaceViewContext) => boolean;
+}
+
+function hostView<C>(
+  title: string, view: InteractiveView<C>, context: (ctx: WorkspaceViewContext) => C, footerEntries: HostedView['footerEntries'],
+): HostedView {
+  return {
+    title, footerEntries, focusTarget: view.focusTarget, dialogOpen: view.dialogOpen,
+    render: (frame, rect, ctx) => view.render(frame, rect, context(ctx)),
+    renderInspector: (frame, rect, ctx) => view.renderInspector?.(frame, rect, context(ctx)),
+    renderDialog: (frame, bounds, ctx) => drawViewDialog(frame, bounds, view, context(ctx), ctx.mono),
+    press: (key, ctx) => pressViewKey(view, key, context(ctx)),
+  };
+}
+
+const quickstartContext = (
+  { snapshot, cwd = process.cwd(), env = process.env, environment, mono, onLaunchQuickstart }: WorkspaceViewContext,
+): QuickstartViewContext => ({ dir: snapshot?.root ?? cwd, env, environment, mono, onStart: onLaunchQuickstart });
+
+const outcomesContext = (ctx: WorkspaceViewContext): OutcomesViewContext => ({
+  mono: ctx.mono, environment: ctx.environment, plans: ctx.approvedPlans, catalog: ctx.outcomeCatalog, inspectorOpen: ctx.inspectorOpen,
+  onSubmit: ctx.onLaunchOutcomes,
+  onBlocked: reason => ctx.onToast({ text: reason, tone: 'warning' }),
+  requireSandbox: proceed => ctx.onRequireSandbox('Test outcomes', proceed),
+});
+
+const filesContext = (ctx: WorkspaceViewContext): FilesViewContext => ({
+  snapshot: ctx.snapshot, mono: ctx.mono, focus: ctx.focus,
+  onRequestInspect: () => ctx.onRequestInspect('files'),
+  onRequestAddCapability: ctx.onRequestAddCapability,
+  onDiffModeChange: ctx.onDiffModeChange, onToast: ctx.onToast,
+});
+
+// The letter a key types on its own, in lower case.
+const letterOf = (key: Key) => key.ctrl || key.alt || key.name !== 'char' ? '' : key.text.toLowerCase();
+
 export function createWorkspaceViewController(filesView: FilesViewController, launcher: ClientName | null): WorkspaceViewController {
   let sub: WorkspaceSubTab = 'draft';
   let snapshotRoot: string | null = null;
@@ -128,10 +189,10 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
   let highlightedField: Field = 'products';
   let selectedNodeIndex = 0;
   const quickstart = createQuickstartView();
-
-  const quickstartContext = ({ snapshot, cwd = process.cwd(), env = process.env, environment, mono, onLaunchQuickstart }: WorkspaceViewContext): QuickstartViewContext => ({
-    dir: snapshot?.root ?? cwd, env, environment, mono, onStart: onLaunchQuickstart,
-  });
+  const views: Partial<Record<WorkspaceSubTab, HostedView>> = {
+    quickstart: hostView('Quickstart', quickstart, quickstartContext, () => quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS),
+    outcomes: hostView('Outcomes', createOutcomesView(), outcomesContext, () => OUTCOMES_KEYS),
+  };
 
   const buildDraftView = (snapshot: WorkbenchRepoSnapshot): { draftView: DraftViewState; nodes: ChainNode[]; selectedNode: ChainNode | undefined } | null => {
     if (!draft) return null;
@@ -274,6 +335,47 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     }]);
   };
 
+  const drawBody = (frame: Frame, rect: Rect, ctx: WorkspaceViewContext) => {
+    const view = views[sub];
+    if (view) view.render(frame, rect, ctx);
+    else if (!ctx.snapshot || !draft) drawInspectPrompt(frame, rect, ctx);
+    else if (sub === 'files') filesView.render(frame, rect, filesContext(ctx));
+    else drawDraft(frame, rect, ctx, ctx.snapshot, draft);
+  };
+
+  const stepNode = (snapshot: WorkbenchRepoSnapshot, step: 1 | -1): boolean => {
+    const count = buildDraftView(snapshot)?.nodes.length ?? 0;
+    if (count) selectedNodeIndex = (selectedNodeIndex + step + count) % count;
+    return count > 0;
+  };
+
+  const pressDraftLetter = (letter: string, ctx: WorkspaceViewContext): boolean => {
+    if (/^[1-6]$/.test(letter)) {
+      highlightedField = fields[Number(letter) - 1]!;
+      cycleField(highlightedField, ctx.activeAgent);
+    } else if (letter === 'l') launchIntegration(ctx);
+    else if (letter === 'p') ctx.onOpenPrivacy();
+    else return false;
+    return true;
+  };
+
+  const handleDraftKey = (key: Key, ctx: WorkspaceViewContext): boolean => {
+    if (!ctx.snapshot || !draft) return false;
+    if (key.name === 'left') return stepNode(ctx.snapshot, -1);
+    if (key.name === 'right') return stepNode(ctx.snapshot, 1);
+    if (key.name !== 'escape') return pressDraftLetter(letterOf(key), ctx);
+    if (!draft.dirty) return false;
+    draft.revert(receiptContextFor(ctx.snapshot), undefined);
+    ctx.onToast({ text: 'Reverted draft edits to baseline', tone: 'warning' });
+    return true;
+  };
+
+  const handleSubTabKey = (key: Key, frame: Frame, ctx: WorkspaceViewContext): boolean => {
+    const view = views[sub];
+    if (view) return view.press(key, ctx);
+    return sub === 'files' ? filesView.handleKey(key, frame, filesContext(ctx)) : handleDraftKey(key, ctx);
+  };
+
   return {
     subTab: () => sub,
     setSubTab(next) { sub = next; },
@@ -284,18 +386,21 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
     isDirtyDraft: () => Boolean(sub === 'draft' && draft?.dirty),
     isDiffMode: () => sub === 'files' && filesView.isDiffMode(),
     inspectorTitle(snapshot) {
+      const view = views[sub];
+      if (view) return `Inspector · ${view.title}`;
       if (sub === 'files') return filesView.inspectorTitle(snapshot);
-      if (sub === 'quickstart') return 'Inspector · Quickstart';
       const built = snapshot ? buildDraftView(snapshot) : null;
       return built ? draftInspectorTitle(built.draftView, built.selectedNode) : 'Inspector · Draft';
     },
     focusTarget() {
-      if (sub === 'quickstart') return quickstart.focusTarget();
+      const view = views[sub];
+      if (view) return view.focusTarget();
       if (!draft) return INSPECT;
       return sub === 'draft' ? 'workspace-draft-answers' : 'workbench-files-tree';
     },
     footerEntries() {
-      if (sub === 'quickstart') return quickstart.typing() ? QUICKSTART_TYPING_KEYS : QUICKSTART_KEYS;
+      const view = views[sub];
+      if (view) return view.footerEntries();
       if (!draft) return UNINSPECTED_KEYS;
       return sub === 'draft' ? DRAFT_KEYS : filesView.footerEntries();
     },
@@ -309,27 +414,17 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       StraddleTabs(frame, { x: inner.x, y, columns: inner.columns, rows: 1 }, {
         id: 'workspace-sub-tabs', items: SUB_TABS, value: sub, onValueChange: value => { sub = value as WorkspaceSubTab; },
       });
-      if (sub === 'draft' && draft?.dirty) {
+      if (sub === 'draft' && draft?.dirty && inner.columns > SUB_TAB_COLUMNS + EDITED.length) {
         text(frame, inner.x + inner.columns - EDITED.length, y, EDITED, createStraddleStyles(ctx.mono).badge('warning', PALETTE.canvas), inner);
       }
       y += inner.rows >= 10 ? 2 : 1;
-      const bodyRect: Rect = { x: inner.x, y, columns: inner.columns, rows: Math.max(1, inner.y + inner.rows - y) };
-
-      if (sub === 'quickstart') quickstart.render(frame, bodyRect, quickstartContext(ctx));
-      else if (!ctx.snapshot || !draft) drawInspectPrompt(frame, bodyRect, ctx);
-      else if (sub === 'files') {
-        filesView.render(frame, bodyRect, {
-          snapshot: ctx.snapshot, mono: ctx.mono, focus: ctx.focus,
-          onRequestInspect: () => ctx.onRequestInspect('files'),
-          onRequestAddCapability: ctx.onRequestAddCapability,
-          onDiffModeChange: ctx.onDiffModeChange, onToast: ctx.onToast,
-        });
-      } else drawDraft(frame, bodyRect, ctx, ctx.snapshot, draft);
+      drawBody(frame, { x: inner.x, y, columns: inner.columns, rows: Math.max(1, inner.y + inner.rows - y) }, ctx);
     },
 
     renderInspector(frame, rect, ctx) {
+      const view = views[sub];
+      if (view) { view.renderInspector(frame, rect, ctx); return; }
       if (sub === 'files') { filesView.renderInspector(frame, rect, ctx.snapshot, ctx.mono); return; }
-      if (sub === 'quickstart') { quickstart.renderInspector?.(frame, rect, quickstartContext(ctx)); return; }
       const built = ctx.snapshot ? buildDraftView(ctx.snapshot) : null;
       if (!built) {
         drawInspectorFacts(frame, rect, 'draft', [{ label: 'Project', text: 'None' }], ctx.mono);
@@ -338,42 +433,15 @@ export function createWorkspaceViewController(filesView: FilesViewController, la
       renderDraftInspector(frame, rect, built.draftView, { mono: ctx.mono, selectedNode: built.selectedNode });
     },
 
+    dialogOpen: () => views[sub]?.dialogOpen() ?? false,
+    renderDialog: (frame, bounds, ctx) => views[sub]?.renderDialog(frame, bounds, ctx),
+
     handleKey(key, frame, ctx) {
       if (key.event !== 'press') return false;
-      if (sub === 'files') {
-        const handled = filesView.handleKey(key, frame, {
-          snapshot: ctx.snapshot, mono: ctx.mono, focus: ctx.focus,
-          onRequestInspect: () => ctx.onRequestInspect('files'),
-          onRequestAddCapability: ctx.onRequestAddCapability,
-          onDiffModeChange: ctx.onDiffModeChange, onToast: ctx.onToast,
-        });
-        if (handled) return true;
-        if (!key.ctrl && !key.alt && key.name === 'char' && key.text.toLowerCase() === 's' && !filesView.isDiffMode()) { cycleSubTab(); return true; }
-        return false;
-      }
-      if (sub === 'draft' && ctx.snapshot && draft) {
-        if (key.name === 'left' || key.name === 'right') {
-          const built = buildDraftView(ctx.snapshot);
-          if (built && built.nodes.length > 0) {
-            selectedNodeIndex = (selectedNodeIndex + (key.name === 'right' ? 1 : built.nodes.length - 1)) % built.nodes.length;
-            return true;
-          }
-        }
-        if (key.name === 'escape' && draft.dirty) {
-          draft.revert(receiptContextFor(ctx.snapshot), undefined);
-          ctx.onToast({ text: 'Reverted draft edits to baseline', tone: 'warning' });
-          return true;
-        }
-        if (!key.ctrl && !key.alt && key.name === 'char') {
-          if (/^[1-6]$/.test(key.text)) { highlightedField = fields[Number(key.text) - 1]!; cycleField(highlightedField, ctx.activeAgent); return true; }
-          const ch = key.text.toLowerCase();
-          if (ch === 'l') { launchIntegration(ctx); return true; }
-          if (ch === 'p') { ctx.onOpenPrivacy(); return true; }
-        }
-      }
-      if (sub === 'quickstart' && pressViewKey(quickstart, key, quickstartContext(ctx))) return true;
-      if (!key.ctrl && !key.alt && key.name === 'char' && key.text.toLowerCase() === 's') { cycleSubTab(); return true; }
-      return false;
+      if (handleSubTabKey(key, frame, ctx)) return true;
+      if (letterOf(key) !== 's' || (sub === 'files' && filesView.isDiffMode())) return false;
+      cycleSubTab();
+      return true;
     },
   };
 }
