@@ -125,6 +125,19 @@ test('only the Reconcile playbook opens Reconcile, and Esc returns to the seven 
   assert.deepEqual(calls.runs, []);
 });
 
+test('the palette opens Reconcile over its playbook, in Production too', rich, async () => {
+  const { h, ctrl, calls } = await mount();
+  press(h, 'f10', 'down', 'enter', 'ctrl+p');
+  h.type('reconcile');
+  h.assertContains('▎Reconcile a deposit');
+  press(h, 'enter', 'l');
+  h.assertContains('Reconcile Production payments');
+  press(h, 'escape', 'escape');
+  assert.equal(ctrl.getActiveTab(), 'Investigate');
+  h.assertContains('R Reconcile');
+  assert.deepEqual(calls.runs, []);
+});
+
 test('the reconcile preview starts on Cancel and runs exactly the approved target', rich, async () => {
   const direct = { environment: 'sandbox', integrationType: 'direct', fundingEventId: undefined, accountId: undefined } as const;
   for (const [form, scope, expected] of [
