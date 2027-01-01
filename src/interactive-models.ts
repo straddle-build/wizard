@@ -190,6 +190,6 @@ export function buildOutcomesModel(input: {
 export function playbookMarkdown(guide: PlaybookGuide): string {
   const list = (heading: string, items: readonly string[]) => [`**${heading}**`, ...items.map(item => `- ${item}`)].join('\n');
   return [
-    `**${guide.answers}**`, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), guide.sourceUrl,
+    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), guide.sourceUrl,
   ].join('\n\n');
 }

@@ -180,7 +180,7 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
     rows: 1, min: selectedPlanFile ? 0 : 1, yields: 3, gapAfter: true,
     draw(area) {
       if (!selectedPlanFile) {
-        text(frame, area.x, area.y, 'No approved plan. Start one in Draft.', styles.badge('warning', PALETTE.canvas), area);
+        text(frame, area.x, area.y, 'No approved plan. Start one in Draft.', styles.base, area);
         return;
       }
       const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${selectedPlanFile}`, onPress: () => nextPlan(state, ctx) }]);
