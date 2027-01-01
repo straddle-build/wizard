@@ -59,7 +59,7 @@ function modelOf(state: OutcomesState, { environment, plans, catalog, initialPla
   if (built && built.plans === plans && built.catalog === catalog && built.file === file && built.model.environment === environment) return built.model;
   const model = buildOutcomesModel({
     environment, planFile: file, plans: plans ?? { kind: 'none' },
-    catalog: catalog ?? { kind: 'unavailable', reason: 'Skills required' },
+    catalog: catalog ?? { kind: 'unavailable', reason: 'The Straddle skills are not downloaded yet.' },
   });
   state.built = { plans, catalog, file, model };
   return model;
@@ -115,7 +115,8 @@ function runRequired(state: OutcomesState, ctx: OutcomesViewContext) {
     state.approval.ask({
       id: 'outcomes-approval', title: 'Run the required checks?',
       body: [
-        { text: `${planFile} · ${countChecks(checks)}`, tone: 'paper' },
+        { text: planFile, tone: 'paper' },
+        ...(checks.length ? [] : [{ text: 'This plan has no Verification table.', tone: 'warning' as const }]),
         ...checks.map(({ scenario, createWith, mustObserve }): Note => ({ label: plainText(scenario), text: plainText(`${createWith} → ${mustObserve}`) })),
       ],
       options: ['Cancel', 'Run required checks'],
@@ -158,7 +159,7 @@ function ownWordsDialog(frame: Frame, state: OutcomesState, ctx: OutcomesViewCon
   return {
     ...fieldDialog(frame, createStraddleStyles(ctx.mono), {
       id: 'outcomes-own-words', title: 'Describe another outcome', problem,
-      lead: 'Sandbox check: no match → stop · Preview + approval per write',
+      lead: 'Your agent stops if Sandbox can\'t produce it, and asks before each write.',
       note: `Writes ${EXPERIMENTS_FILE}`, keys: 'Enter Start experiment   Esc Close',
       field: {
         label: 'Outcome', value: state.words, error: problem, placeholder: 'the payment fails after I ship',
@@ -179,7 +180,7 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
     rows: 1, min: selectedPlanFile ? 0 : 1, yields: 3, gapAfter: true,
     draw(area) {
       if (!selectedPlanFile) {
-        text(frame, area.x, area.y, 'No approved plan', styles.badge('warning', PALETTE.canvas), area);
+        text(frame, area.x, area.y, 'No approved plan. Start one in Draft.', styles.badge('warning', PALETTE.canvas), area);
         return;
       }
       const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${selectedPlanFile}`, onPress: () => nextPlan(state, ctx) }]);
