@@ -327,6 +327,9 @@ test('one problem the CLI reports three times is one sentence on the screen', ri
   other.h.assertContains('Store schema is newer than this CLI.');
 });
 
+// The Inspector beside the report, as one line of text.
+const beside = (h: FrameHarness) => h.screen().map(line => line.split('│')[1] ?? '').join(' ').replace(/[┃\s]+/g, ' ');
+
 // The view in a full-screen host, which draws its Inspector beside it.
 async function inspected(t: TestContext, stores: readonly unknown[], size: ViewportSize = { columns: 140, rows: 46 }) {
   const { createViewScreen } = await import('../src/interactive-host.ts');
@@ -356,7 +359,7 @@ test('the Inspector names the scope, the sync times, the store, the command and 
   const resources = [{ ...synced('payments'), last_synced_at: '2026-12-31T18:04:11Z' }, { ...synced('funding_events'), status: 'capped', reason: 'max_pages_cap_hit' }];
   const store = full({ provenance: provenance({ complete: false, resources, warnings: ['funding_events sync: capped (max_pages_cap_hit).'] }, { profile: 'work' }) });
   const { h } = await inspected(t, [store]);
-  const seen = h.screen().map(line => line.split('│')[1] ?? '').join(' ').replace(/\s+/g, ' ');
+  const seen = beside(h);
   for (const fact of [
     'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'https://sandbox.straddle.com', 'Direct', 'work', join('~', '.local', 'share', 'straddle', 'data.db'),
     "can hold another Direct account's records", 'Funding event ID at sync time', 'not a live balance', 'straddle reconcile --json --no-input',
@@ -374,6 +377,29 @@ test('the Inspector gives the whole ID and the columns a narrow table leaves out
   h.assertAbsent(uuid(10));
   press(h, 'f7');
   h.assertContains(uuid(10));
+});
+
+test('F7 during Reconcile shows its Inspector in the Workbench, and the keys go back to the table after', rich, async t => {
+  const store = { ...CAPPED, provenance: provenance({ complete: false, resources: [synced('payments'), { ...synced('funding_events'), status: 'capped', reason: 'max_pages_cap_hit' }] }) };
+  for (const size of [VIEWPORTS.standard, VIEWPORTS.medium]) {
+    const { h } = await reconciled(t, { stores: [store] }, size);
+    press(h, 'f7');
+    // It is beside the table at 120 columns, and over it at 80.
+    const seen = size === VIEWPORTS.medium ? beside(h) : flat(h);
+    for (const fact of [
+      /Inspector · Reconcile payments/, /Payments sync:? Complete, \w+ \d+, \d{4}, \d\d:\d\d/, /Funding events sync:? Capped \(max_pages_cap_hit\), \w+ \d+, \d{4}, \d\d:\d\d/,
+      /Store:? ~\S+data\.db/, /Ran:? straddle reconcile --json --no-input/,
+    ]) assert.match(seen, fact);
+    press(h, 'f7', 'down', 'enter');
+    h.assertContains('Esc Funding events');
+    h.assertContains('Outstanding');
+  }
+});
+
+test('when no browser opens, the toast names the address', rich, async t => {
+  const { h } = await reconciled(t, { openUrl: () => false }, VIEWPORTS.standard);
+  press(h, 'o');
+  h.assertContains(`Open ${PAYMENTS_PAGE} in your browser`);
 });
 
 test('refreshing needs its own approval, then reconciles the same target again', rich, async t => {
