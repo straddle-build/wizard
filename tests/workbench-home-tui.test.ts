@@ -1302,9 +1302,10 @@ test('Playbooks lists all seven guides, and the Inspector reads the one selected
   harness.press('i');
   for (const { title } of PLAYBOOKS) harness.assertContains(title);
   harness.press('f7');
-  for (const { answers, caveats, sourceUrl } of PLAYBOOKS) {
+  for (const { answers, caveats, slug, sourceUrl } of PLAYBOOKS) {
     const shown = unwrapped(harness.screen().map(line => line.split('│')[1] ?? '').join(''));
     for (const part of [answers, ...caveats, sourceUrl]) assert.ok(shown.includes(unwrapped(part)), `${part}\n${harness.text()}`);
+    harness.assertContains(slug, 'a long link breaks at a slash');
     for (const noise of ['**', 'acting account', 'straddle-wizard playbook']) harness.assertAbsent(noise);
     harness.press('down');
   }
@@ -1463,6 +1464,10 @@ test('every tab and dialog covers the terminal background, and the footer never 
   );
   for (const tab of ['Home', 'Workspace', 'Investigate', 'Setup']) {
     check(tab);
+    if (tab === 'Investigate') {
+      for (const key of ['down', 'enter']) harness.press(key);
+      check('a playbook guide');
+    }
     harness.press(']');
   }
   for (const key of ['ctrl+p', 'f1', 'f2', 'f4', 'f5', 'f10']) {

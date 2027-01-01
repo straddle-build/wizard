@@ -184,7 +184,8 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
         return;
       }
       const x = drawButtons(frame, area, styles.mono, [{ id: PLAN, label: `T ${selectedPlanFile}`, onPress: () => nextPlan(state, ctx) }]);
-      text(frame, x + 1, area.y, countChecks(requiredChecks), styles.label, area);
+      const checks = countChecks(requiredChecks);
+      if (x + 1 + widthOf(checks) <= area.x + area.columns) text(frame, x + 1, area.y, checks, styles.label, area);
     },
   }];
 }

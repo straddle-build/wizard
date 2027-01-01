@@ -187,9 +187,19 @@ export function buildOutcomesModel(input: {
 
 // ---------- Playbooks ----------
 
-export function playbookMarkdown(guide: PlaybookGuide): string {
+// A link wider than its column breaks after a slash, never inside a word.
+function wrapLink(url: string, columns: number): string {
+  let used = 0;
+  return url.split(/(?<=\/)/).map(part => {
+    const fits = used === 0 || used + part.length <= columns;
+    used = (fits ? used : 0) + part.length;
+    return fits ? part : `<br>${part}`;
+  }).join('');
+}
+
+export function playbookMarkdown(guide: PlaybookGuide, columns: number): string {
   const list = (heading: string, items: readonly string[]) => [`**${heading}**`, ...items.map(item => `- ${item}`)].join('\n');
   return [
-    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), guide.sourceUrl,
+    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), wrapLink(guide.sourceUrl, columns),
   ].join('\n\n');
 }

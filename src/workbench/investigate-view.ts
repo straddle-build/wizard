@@ -65,11 +65,14 @@ function reconcileContext({ env, environment, mono, platformScope, openUrl, onTo
   };
 }
 
+// The last column belongs to the scrollbar.
+const guideSource = (guide: PlaybookGuide, { columns }: Rect) => playbookMarkdown(guide, columns - 1);
+
 function drawGuide(frame: Frame, rect: Rect, guide: PlaybookGuide, mono: boolean) {
   const top = rect.rows >= 12 ? 2 : 0;
   if (top) text(frame, rect.x, rect.y, truncate(guide.title, rect.columns), createStraddleStyles(mono).heading, rect);
   StraddleMarkdown(frame, { ...rect, y: rect.y + top, rows: rect.rows - top }, {
-    id: GUIDE, label: guide.title, source: playbookMarkdown(guide), autoFocus: true, mono,
+    id: GUIDE, label: guide.title, source: guideSource(guide, rect), autoFocus: true, mono,
   });
 }
 
@@ -112,7 +115,7 @@ export function createInvestigateViewController(): InvestigateViewController {
     guideOpen: () => screen === 'guide',
     focusTarget: () => screen === 'reconcile' ? reconcile.focusTarget() : screen === 'guide' ? GUIDE : TABLE,
     footerEntries: () => screen === 'reconcile' ? reconcile.footerEntries() : screen === 'guide' ? GUIDE_KEYS : TABLE_KEYS,
-    inspectorTitle: () => `Inspector · ${selected.title}`,
+    inspectorTitle: () => `Inspector · ${screen === 'reconcile' ? selected.title : 'Guide'}`,
     escapeLabel: () => screen === 'reconcile' ? reconcile.escapeLabel() : screen === 'guide' ? 'Playbooks' : undefined,
 
     render(frame, rect, ctx) {
@@ -127,7 +130,7 @@ export function createInvestigateViewController(): InvestigateViewController {
     renderInspector(frame, rect, ctx) {
       if (rect.columns < 8 || rect.rows < 1) return;
       if (screen === 'reconcile') reconcile.renderInspector?.(frame, rect, reconcileContext(ctx));
-      else StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: playbookMarkdown(selected), surface: 'card', mono: ctx.mono });
+      else StraddleMarkdown(frame, rect, { id: 'investigate-inspector', label: 'Inspector', source: guideSource(selected, rect), surface: 'card', mono: ctx.mono });
     },
 
     dialogOpen: () => screen === 'reconcile' && reconcile.dialogOpen(),
