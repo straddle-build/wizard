@@ -19,6 +19,7 @@ import {
 } from './dashboard.ts';
 import { readObservedEvents } from './events.ts';
 import { runInvestigation } from './investigate.ts';
+import { reconcileResultLines, runReconcile } from './reconcile.ts';
 import { savedStatus } from './journey.ts';
 import { looksPrivate } from './log.ts';
 import { readPlanDecisionLog, type PlanDecisionLog } from './plan-decisions.ts';
@@ -73,7 +74,7 @@ export function skillsBootstrap(bootstrap: HomeOptions['bootstrapSkills'], onSet
 }
 
 export const PRODUCTION_HOME_IDS: ReadonlySet<string> = new Set([
-  'investigate', 'investigate.live', 'dashboard.webhooks', 'go-live', 'audit', 'audit.area', 'upgrade', 'upgrade.json',
+  'investigate', 'investigate.live', 'reconcile', 'dashboard.webhooks', 'go-live', 'audit', 'audit.area', 'upgrade', 'upgrade.json',
   'review', 'doctor', 'status', 'ask', 'reference', 'log', 'summary', 'skill.list', 'environment', 'agent', 'project',
   'exit', 'find', 'agent-context', 'which', 'help', 'version',
 ]);
@@ -496,30 +497,59 @@ async function showDashboardLinkMenu(
   }
 }
 
-async function investigate(opts: HomeOptions, environment: WizardEnvironment, id?: string) {
+async function reconcile(opts: HomeOptions, environment: WizardEnvironment) {
   const { show, env, cli } = opts;
+  await runReconcile({
+    env, cli, show, values: { env: environment },
+    async say(title, result) {
+      const lines = reconcileResultLines(result);
+      const url = 'dashboardUrl' in result ? result.dashboardUrl : undefined;
+      if (url && isAllowedDashboardUrl(url)) await showDashboardLinkMenu(opts, title, lines, url, 'Open in Dashboard');
+      else await show({ kind: 'info', title, lines, detour: true });
+    },
+  });
+}
+
+async function showPlaybook(opts: HomeOptions, environment: WizardEnvironment, guide: (typeof PLAYBOOKS)[number]) {
+  const page = { title: guide.title, lines: formatPlaybook(guide, false).split('\n') };
+  if (guide.id !== 'playbook.reconcile-payments') {
+    await opts.show({ kind: 'info', ...page });
+    return;
+  }
+  const pick = await opts.show({
+    kind: 'menu', ...page, index: 0,
+    items: [{ label: 'Back' }, { label: 'Reconcile', hint: 'Preview a read of your synced local records' }],
+  });
+  if (pick.kind === 'choose' && pick.index === 1) await reconcile(opts, environment);
+}
+
+async function checkPayment(opts: HomeOptions, environment: WizardEnvironment) {
+  const { show, env, cli } = opts;
+  const result = await runInvestigation({ show, env, cli, values: { env: environment } });
+  if (!result.lines.length) return;
+  if (!result.code && result.dashboardUrl && isAllowedDashboardUrl(result.dashboardUrl)) {
+    await showDashboardLinkMenu(opts, 'Payment results', result.lines, result.dashboardUrl, 'Open in Dashboard');
+  } else {
+    await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
+  }
+}
+
+async function investigate(opts: HomeOptions, environment: WizardEnvironment, id?: string) {
+  const { show } = opts;
   const items = [
     ...PLAYBOOKS.map(guide => ({ value: guide.id, label: guide.answers, hint: guide.title })),
     { value: 'investigate.live', label: 'Check a payment (live read)', hint: 'Preview environment (Sandbox or Production), scope, and target before one masked CLI read' },
   ];
   for (; ;) {
-    const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Only the live read asks to read your account.']);
+    const selected = id ?? await choose(show, 'Investigate payments', items, ['The seven guides are offline. Reading your account or local records always asks first.']);
     if (selected === 'investigate.live') {
-      const result = await runInvestigation({ show, env, cli, values: { env: environment } });
-      if (result.lines.length) {
-        const dashboardUrl = !result.code && result.dashboardUrl && isAllowedDashboardUrl(result.dashboardUrl)
-          ? result.dashboardUrl
-          : undefined;
-        if (dashboardUrl) {
-          await showDashboardLinkMenu(opts, 'Payment results', result.lines, dashboardUrl, 'Open in Dashboard');
-        } else {
-          await show({ kind: 'info', title: result.code ? 'Check the payment lookup' : 'Payment results', lines: result.lines, detour: true });
-        }
-      }
+      await checkPayment(opts, environment);
+    } else if (selected === 'reconcile') {
+      await reconcile(opts, environment);
     } else {
       const guide = PLAYBOOKS.find(g => g.id === selected);
       if (!guide) return;
-      await show({ kind: 'info', title: guide.title, lines: formatPlaybook(guide, false).split('\n') });
+      await showPlaybook(opts, environment, guide);
     }
     if (id) return;
   }
@@ -822,7 +852,7 @@ async function homeLoop(opts: HomeOptions, abort: { current: AbortController }, 
       await show({ kind: 'info', title: 'Saved receipt is unreadable', lines: ['Back up the project and .straddle-wizard together. Check receipt.json with the Wizard version that saved it.'] });
       continue;
     }
-    if (id === 'investigate' || id === 'investigate.live' || id.startsWith('playbook.')) {
+    if (id === 'investigate' || id === 'investigate.live' || id === 'reconcile' || id.startsWith('playbook.')) {
       await investigate(opts, environment, id === 'investigate' || id === 'playbook.list' ? undefined : id);
       continue;
     }
