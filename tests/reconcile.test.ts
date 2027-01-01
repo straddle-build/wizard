@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -14,81 +14,8 @@ import {
 } from '../src/reconcile.ts';
 import type { Input, Output } from '../src/terminal.ts';
 import type { Action, View } from '../src/workspace-screen.ts';
-import { CLI, tempDir, writeFiles } from './helpers.ts';
-
-const SANDBOX = 'https://sandbox.straddle.com';
-const CHARGE = '11111111-1111-4111-8111-111111111111';
-const PAYOUT = '22222222-2222-4222-8222-222222222222';
-const charge = { id: CHARGE, type: 'charge', status: 'paid', amount: 1000 };
-const payout = { id: PAYOUT, type: 'payout', status: 'pending', amount: 500 };
-
-const bucket = (...payments: (typeof charge)[]) => ({
-  payment_count: payments.length, payment_total: payments.reduce((sum, { amount }) => sum + amount, 0), payments,
-});
-const deposit = (id: string, ...payments: (typeof charge)[]) => ({
-  funding_event_id: id, status: 'paid', direction: 'deposit', funding_amount: 1000, ...bucket(...payments),
-});
-const SYNCED_AT = new Date().toISOString();
-const synced = (resource: string) => ({ resource, last_synced_at: SYNCED_AT, status: 'complete', complete: true, total_count: 1 });
-
-function provenance(changes: Record<string, unknown> = {}, scope: Record<string, unknown> = {}) {
-  return {
-    source: 'local', scope: { profile: null, environment: SANDBOX, integration_type: null, acting_account: null, ...scope },
-    complete: true, resources: [synced('payments'), synced('funding_events')], ...changes,
-  };
-}
-const full = (changes: Record<string, unknown> = {}) => ({
-  funding_events: [deposit('fe_a', charge)], outstanding: bucket(payout), provenance: provenance(), ...changes,
-});
-const unsynced = (status: string, reason: string, detail?: string) => provenance({
-  complete: false, incomplete_reasons: [`funding_events: ${reason}`], warnings: [`funding_events sync: ${status} (${reason}).`],
-  resources: [synced('payments'), { resource: 'funding_events', last_synced_at: null, status, complete: false, total_count: 0, reason, detail }],
-});
-
-const SYNC_OK = [
-  { event: 'sync_start', resource: 'payments' }, { event: 'sync_complete', resource: 'payments', total: 3 },
-  { event: 'sync_complete', resource: 'funding-events', total: 2 },
-  { event: 'sync_summary', total_records: 5, resources: 2, success: 2, warned: 0, errored: 0 },
-].map(event => JSON.stringify(event)).join('\n');
-
-interface Reply { stdout?: unknown; stderr?: string; code?: number }
-
-// A stand-in CLI: it logs each call and plays the next reply queued for that subcommand, repeating the last one.
-function fixture(t: TestContext, platform = "integration_type = 'account'\n") {
-  const home = tempDir('reconcile');
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const log = join(home, 'calls.jsonl');
-  const path = join(home, 'straddle.cjs');
-  if (platform) writeFiles(home, { '.config/straddle/platform.toml': platform });
-  const replies: Record<string, Reply[]> = { reconcile: [{ stdout: full() }], sync: [{ stdout: SYNC_OK }] };
-  const save = () => {
-    const printed = Object.fromEntries(Object.entries(replies).map(([name, list]) =>
-      [name, list.map(({ stdout = '', ...rest }) => ({ ...rest, stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout) }))]));
-    writeFileSync(path, `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const log = ${JSON.stringify(log)};
-const before = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').map(line => JSON.parse(line)) : [];
-fs.appendFileSync(log, JSON.stringify({ args, environment: process.env.STRADDLE_ENVIRONMENT, base: process.env.STRADDLE_BASE_URL }) + '\\n');
-const queue = ${JSON.stringify(printed)}[args[0]];
-const reply = queue[Math.min(before.filter(call => call.args[0] === args[0]).length, queue.length - 1)];
-process.stdout.write(reply.stdout);
-process.stderr.write(reply.stderr ?? '');
-process.exitCode = reply.code ?? 0;
-`, { mode: 0o755 });
-  };
-  save();
-  const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, PATH: '', STRADDLE_API_KEY: 'sk_test_synthetic' };
-  const cli = { kind: 'bundled' as const, path };
-  return {
-    home, env, cli, log,
-    respond(next: { reconcile?: Reply[]; sync?: Reply[] }) { Object.assign(replies, next); save(); },
-    calls: () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { args: string[]; environment: string; base: string }) : [],
-    read: (payload: Partial<ReconcileSubmitPayload> = {}) =>
-      executeReconcileForWorkbench({ environment: 'sandbox', mode: 'all', ...payload }, env, undefined, cli),
-    sync: () => executeReconcileSyncForWorkbench({ environment: 'sandbox' }, env, undefined, cli),
-  };
-}
+import { CLI, tempDir } from './helpers.ts';
+import { bucket, charge, CHARGE, deposit, fixture, full, payout, PAYOUT, provenance, SANDBOX, synced, SYNCED_AT, unsynced } from './reconcile-cli.ts';
 
 test('a complete sync for the approved scope is definitive, with its scope, date basis, freshness and Dashboard links', async t => {
   const f = fixture(t);
@@ -96,12 +23,8 @@ test('a complete sync for the approved scope is definitive, with its scope, date
   const output = reconcileResultLines(result).join('\n');
   assert.equal(result.code, 0, output);
   assert.equal(result.definitive, true);
-  assert.equal(result.partial, false);
-  assert.equal(result.needsSync, false);
-  assert.equal(result.summary?.statusLabel, 'Complete');
-  assert.equal(result.summary?.fundingEventCount, 1);
-  assert.equal(result.summary?.outstandingCount, 1);
-  assert.deepEqual(result.summary?.warnings, []);
+  assert.equal(result.summary?.status, 'complete');
+  assert.deepEqual([result.summary?.warnings, result.summary?.issues], [[], []]);
   assert.match(output, /Scope: Sandbox \(https:\/\/sandbox\.straddle\.com\) · Direct · Acting account: none · Profile: none/);
   assert.match(output, /Matched by funding event ID at sync time, not payment creation date/);
   assert.ok(output.includes(`payments: complete · last synced ${SYNCED_AT}`));
@@ -123,7 +46,8 @@ test('a complete checkpoint is current through 24 hours, but not beyond it', asy
   const resources = [synced('payments'), { ...synced('funding_events'), last_synced_at: new Date().toISOString() }];
   f.respond({ reconcile: [{ stdout: full({ provenance: provenance({ resources }) }) }] });
   const result = await f.read();
-  assert.deepEqual([result.definitive, result.needsSync], [false, true]);
+  assert.equal(result.definitive, false);
+  assert.deepEqual(result.summary!.issues, [{ kind: 'stale', resources: ['payments'] }]);
   assert.match(result.summary!.warnings.join('\n'), /payments: last synced more than 24 hours ago/);
   assert.match(result.lines.join('\n'), /Matched \(partial, unverified\)[\s\S]*Refresh command/);
 });
@@ -154,8 +78,9 @@ test('every unfinished or warned sync keeps totals partial, says why, and gives 
     const result = await f.read();
     const output = reconcileResultLines(result).join('\n');
     assert.equal(result.code, 0, name);
-    assert.deepEqual([result.definitive, result.partial, result.needsSync], [false, true, true], name);
-    assert.equal(result.summary?.statusLabel, 'Partial / Unverified', name);
+    assert.equal(result.definitive, false, name);
+    assert.equal(result.summary?.status, 'partial', name);
+    assert.equal(result.summary?.issues.length, 1, `${name} names its one problem once`);
     assert.match(output, reason, name);
     assert.match(output, /Funding amount \(unverified\): 1000[^\n]*\nMatched \(partial, unverified\): 1 payment, total 1000/, name);
     assert.match(output, /Outstanding[^\n]* \(partial, unverified\): 1 payment, total 500/, name);
@@ -211,7 +136,8 @@ test('a payment in two funding events and an event with no record are called out
   f.respond({ reconcile: [{ stdout: full({ funding_events: [deposit('fe_a', charge), deposit('fe_b', charge), missing] }) }] });
   const result = await f.read();
   const output = reconcileResultLines(result).join('\n');
-  assert.deepEqual([result.definitive, result.needsSync], [false, true]);
+  assert.equal(result.definitive, false);
+  assert.deepEqual(result.summary?.issues, [{ kind: 'missing-events', count: 1 }, { kind: 'shared-payments', count: 1 }]);
   assert.match(output, new RegExp(`1 payment in more than one funding event[^\\n]*don't add[^\\n]*\\n  ${CHARGE}`));
   assert.match(output, /Funding event fe_missing[^\n]*\nFunding amount: unknown/);
   assert.match(output, /fe_missing has no record in the local store, so its amount is unknown, not zero/);
@@ -280,27 +206,21 @@ test('a key or host for the other environment, and unsafe values, stop before th
   assert.deepEqual(f.calls(), []);
 });
 
-test('opening an existing store discloses local writes and both approvals distinguish Direct merchants', t => {
-  const f = fixture(t);
-  const dbPath = join(f.home, 'store.db');
-  writeFileSync(dbPath, '');
-  const target = { environment: 'sandbox', mode: 'all', dbPath } as const;
-  const read = previewReconcileForWorkbench(target, f.env);
-  const refresh = previewReconcileSyncForWorkbench(target, f.env);
-  assert.ok(read.ok && refresh.ok);
-  assert.match(read.lines.join('\n'), /create the local store.*upgrade its schema.*0600/);
-  assert.doesNotMatch(read.lines.join('\n'), /read-only/);
-  for (const preview of [read, refresh]) assert.match(preview.lines.join('\n'), /separate --db for each Direct merchant/);
-});
-
-test('the refresh preview discloses what it writes, where and for whom', t => {
+test('each approval names the store, the account and the exact command, and a loopback host when there is one', t => {
   const f = fixture(t, "integration_type = 'saas'\n");
-  const preview = previewReconcileSyncForWorkbench({ environment: 'sandbox', accountId: 'acct_a' }, f.env);
-  assert.ok(preview.ok);
-  const text = preview.lines.join('\n');
-  assert.ok(text.includes(join(f.home, '.local', 'share', 'straddle', 'data.db')), text);
-  assert.match(text, /Writes: synced payments and funding-events to the local SQLite file .* scoped to Sandbox · account acct_a/);
-  assert.match(text, /Command: straddle sync --resources payments,funding-events --full --max-pages 0 --json --no-input --account acct_a/);
+  const payload = { environment: 'sandbox', mode: 'all', accountId: 'acct_a' } as const;
+  const scope = { integrationType: 'saas', accountId: 'acct_a' };
+  const store = join('~', '.local', 'share', 'straddle', 'data.db');
+  assert.deepEqual(previewReconcileForWorkbench(payload, f.env), {
+    ok: true, scope, store, command: 'straddle reconcile --json --no-input --account acct_a',
+  });
+  const loopback = previewReconcileSyncForWorkbench(payload, { ...f.env, STRADDLE_BASE_URL: 'http://localhost:8080' });
+  assert.deepEqual(loopback, {
+    ok: true, scope, store, loopback: 'http://localhost:8080',
+    command: 'straddle sync --resources payments,funding-events --full --max-pages 0 --json --no-input --account acct_a',
+  });
+  const custom = previewReconcileForWorkbench({ ...payload, dbPath: join(f.home, '..', 'other.db') }, f.env);
+  assert.equal(custom.ok && custom.store, join(f.home, '..', 'other.db'));
 });
 
 test('a refresh reports denied, capped and failed resources even when the CLI exits 0', async t => {
@@ -324,7 +244,7 @@ test('a refresh reports denied, capped and failed resources even when the CLI ex
     assert.equal(result.code, code, name);
     assert.equal(result.partialFailure, true, name);
     assert.match(result.warnings!.join('\n'), warning, name);
-    for (const line of result.warnings!) assert.ok(!result.lines.includes(line), name);
+    assert.equal(result.issues!.length, 1, name);
   }
   f.respond({ sync: [{ stdout: '{"event":"sync_start","resource":"payments"}' }] });
   const silent = await f.sync();
@@ -384,7 +304,8 @@ test('the read and the refresh are approved separately, both start on Cancel, an
 
   const readOnly = await flow([pick(0), pick(1), pick(0)]);
   assert.equal(shown(readOnly.seen[2]!), 'Cancel');
-  assert.match(readOnly.seen[2]!.lines!.join('\n'), /Writes: .*local SQLite file/);
+  assert.match(readOnly.seen[1]!.lines!.join('\n'), /separate --db for each Direct merchant[\s\S]*create the local store.*upgrade its schema.*0600/);
+  assert.match(readOnly.seen[2]!.lines!.join('\n'), /separate --db for each Direct merchant[\s\S]*Writes: .*local SQLite file .*data\.db, scoped to Sandbox/);
   assert.deepEqual(f.calls().map(call => call.args[0]), ['reconcile']);
   rmSync(f.log);
 
@@ -563,14 +484,15 @@ test('the bundled CLI reports an empty store as never synced, a dry run changes 
     ? [{ id: 'fe_a', status: 'paid', direction: 'deposit', amount: 1000, created_at: '2026-12-01T00:00:00Z' }] : livePayments));
   const empty = await executeReconcileForWorkbench(payload, env);
   assert.equal(empty.code, 0, empty.lines.join('\n'));
-  assert.deepEqual([empty.definitive, empty.summary?.statusLabel], [false, 'Never synced']);
+  assert.deepEqual([empty.definitive, empty.summary?.status], [false, 'never-synced']);
   assert.doesNotMatch(empty.lines.join('\n'), /total 0/);
 
   const dry = await executeReconcileSyncForWorkbench({ ...payload, dryRun: true }, env);
   assert.equal(dry.code, 0);
   assert.equal(dry.partialFailure, undefined);
-  assert.match(dry.lines.join('\n'), /payments: dry run[\s\S]*GET http:\/\/127\.0\.0\.1/);
-  assert.doesNotMatch(dry.lines.join('\n'), /sk_test|st_synthetic/);
+  const dryRun = reconcileResultLines(dry).join('\n');
+  assert.match(dryRun, /payments: dry run[\s\S]*GET http:\/\/127\.0\.0\.1/);
+  assert.doesNotMatch(dryRun, /sk_test|st_synthetic/);
   assert.deepEqual(requests, []);
 
   const sync = await executeReconcileSyncForWorkbench(payload, env);
@@ -581,11 +503,11 @@ test('the bundled CLI reports an empty store as never synced, a dry run changes 
   assert.match(complete.lines.join('\n'), /Funding event fe_a[\s\S]*Matched: 1 payment, total 1000[\s\S]*Outstanding[^\n]*: 1 payment, total 500/);
 
   const missing = await executeReconcileForWorkbench({ ...payload, mode: 'funding-event', fundingEventId: 'fe_missing' }, env);
-  assert.deepEqual([missing.summary?.statusLabel, missing.definitive, missing.needsSync], ['Partial / Unverified', false, true]);
+  assert.deepEqual([missing.summary?.status, missing.definitive], ['partial', false]);
   assert.match(missing.lines.join('\n'), /Funding amount: unknown[\s\S]*Matched \(partial, unverified\): 0 payments/);
 
   const other = await executeReconcileForWorkbench({ ...payload, accountId: 'acct_b' }, env);
-  assert.equal(other.summary?.statusLabel, 'Never synced', 'another account never sees these records');
+  assert.equal(other.summary?.status, 'never-synced', 'another account never sees these records');
 });
 
 test('the bundled CLI keeps totals partial when Straddle denies funding events', async t => {

@@ -1,13 +1,15 @@
 import { text, truncate, widthOf, type Frame, type KeyHelpEntry, type Rect } from 'tui';
 import {
-  choiceField, createApproval, drawButtons, drawFields, focusIn, idField, problemField,
-  type ApprovalPrompt, type Field, type InteractiveView, type ViewAction,
+  choiceField, createApproval, drawButtons, drawFields, drawInspectorFacts, focusIn, idField, problemField,
+  type ApprovalPrompt, type Fact, type Field, type InteractiveView, type ViewAction,
 } from './interactive-host.ts';
 import { LOOKUP_SCOPES, type LiveLookupIntegration, type LiveLookupScopeInfo } from './interactive-models.ts';
 import { drawNotes, layoutNotes, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
-import type {
-  ReconcileMode, ReconcilePreview, ReconcileRunResult, ReconcileSubmitPayload, ReconcileSyncPayload, ReconcileSyncResult,
+import {
+  DATE_BASIS,
+  type ReconcileIssue, type ReconcileMode, type ReconcilePreview, type ReconcileRunResult, type ReconcileStatus, type ReconcileSubmitPayload,
+  type ReconcileSummary, type ReconcileSyncPayload, type ReconcileSyncResult, type ResourceSync,
 } from './reconcile.ts';
 import { hint } from './tui-shell.ts';
 import { createStraddleStyles, PALETTE, TONE_MARKS, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
@@ -98,16 +100,23 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
 
 // ---------- Two approvals, and neither starts the other ----------
 
-const LEADS = /^(?:Writes|Loopback target|Direct): /;
+type Target = Extract<ReconcilePreview, { ok: true }>;
 
-// Every line is `Label: value`. What it writes, and an unusual target, come first so a small dialog never hides them.
-function previewNotes(lines: readonly string[]): Note[] {
-  const notes = (wanted: readonly string[], tone: Note['tone']) => wanted.map((line): Note => {
-    const [label = '', ...value] = line.split(': ');
-    return { label, text: value.join(': '), tone };
-  });
-  return [...notes(lines.filter(line => LEADS.test(line)), 'warning'), ...notes(lines.filter(line => !LEADS.test(line)), 'paper')];
-}
+// The CLI separates a store by environment only, so nothing stops two Direct accounts from sharing one.
+const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["Can hold another Direct account's records"] : [];
+
+// The account and the host show only when they are not the usual ones.
+const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
+  ...(scope.accountId ? [{ label: 'Account', text: scope.accountId }] : []),
+  ...(loopback ? [{ label: 'Host', text: loopback, tone: 'warning' } as const] : []),
+  { label: 'Runs', text: command },
+];
+
+const readNotes = (target: Target): Note[] =>
+  [{ label: 'Reads', text: [target.store, 'May create or upgrade this file', ...sharedStore(target)] }, ...targetNotes(target)];
+
+const refreshNotes = (target: Target): Note[] =>
+  [{ label: 'Downloads', text: 'Every payment and funding event' }, { label: 'Saves to', text: [target.store, ...sharedStore(target)] }, ...targetNotes(target)];
 
 function askToReconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload) {
   const checked = ctx.preview(request);
@@ -116,8 +125,8 @@ function askToReconcile(state: ReconcileState, ctx: ReconcileViewContext, reques
     return;
   }
   state.approval.ask({
-    id: 'reconcile-approval', title: `Reconcile ${environmentLabel(request.environment)} payments`, body: previewNotes(checked.lines),
-    options: ['Cancel', 'Reconcile local store'],
+    id: 'reconcile-approval', title: `Reconcile ${environmentLabel(request.environment)} payments`, body: readNotes(checked),
+    options: ['Cancel', 'Reconcile'],
     onPick(index) {
       state.approval.close();
       if (index === 1) void reconcile(state, ctx, request);
@@ -132,8 +141,8 @@ function askToRefresh(state: ReconcileState, ctx: ReconcileViewContext, request:
     return;
   }
   state.approval.ask({
-    id: 'reconcile-sync-approval', title: `Refresh ${environmentLabel(request.environment)} local sync`, body: previewNotes(checked.lines),
-    options: ['Cancel', 'Refresh local sync'],
+    id: 'reconcile-sync-approval', title: `Refresh ${environmentLabel(request.environment)} records`, body: refreshNotes(checked),
+    options: ['Cancel', 'Refresh'],
     onPick(index) {
       state.approval.close();
       if (index === 1) void refresh(state, ctx, request);
@@ -234,71 +243,66 @@ interface Report {
   readonly actions: readonly ReportAction[];
 }
 
-function warningNotes(warnings: readonly string[]): Note[] {
-  const notes = [...new Set(warnings)].map((warning): Note => ({ text: warning, bullet: true, tone: 'warning' }));
-  return notes.length ? [...notes, { text: '' }] : notes;
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+const sentenceCase = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+const words = (value: string) => value.replaceAll(/[_-]/g, ' ');
+const listed = (resources: readonly string[]) => resources.map(words).join(' and ');
+
+const SYNC_PROBLEMS: Readonly<Record<string, (resources: string) => string>> = {
+  denied: resources => `Straddle denied access to ${resources}`,
+  error: resources => `${sentenceCase(resources)} failed to sync`,
+  never_synced: resources => `${sentenceCase(resources)} never synced`,
+  unreported: resources => `The CLI reported no sync status for ${resources}`,
+};
+const unfinishedSync = (resources: string) => `${sentenceCase(resources)} did not finish syncing`;
+
+function issueText(issue: ReconcileIssue): string {
+  switch (issue.kind) {
+    case 'sync': return (SYNC_PROBLEMS[issue.status] ?? unfinishedSync)(listed(issue.resources));
+    case 'sync-time': return `${sentenceCase(listed(issue.resources))} have no valid sync time`;
+    case 'stale': return `${sentenceCase(listed(issue.resources))} last synced more than 24 hours ago`;
+    case 'hidden-records': return `${plural(issue.count, 'older record')} hidden and not counted`;
+    case 'missing-events': return `${plural(issue.count, 'funding event')} with no local record, so the deposit is unknown`;
+    case 'shared-payments': return `${plural(issue.count, 'payment')} in more than one funding event, so don't add the matched totals`;
+    case 'partial-refresh': return 'The refresh did not finish, so some records may be older';
+    case 'incomplete': return 'The CLI reports these records as incomplete';
+    case 'cli': return issue.message;
+  }
 }
+
+const issueNotes = (issues: readonly ReconcileIssue[] = []): Note[] => issues.map(issue => ({ text: issueText(issue), tone: 'warning' }));
 
 // The line after a blank one names a funding event or a list, and an indented line is one of its payments.
 const lineNotes = (lines: readonly string[]) => lines.map((line, i): Note =>
   line.startsWith('  ') ? { text: line.trim(), bullet: true } : { text: line, tone: lines[i - 1] ? 'body' : 'paper' });
 
-const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
-
-type Summary = NonNullable<ReconcileRunResult['summary']>;
-
-function resourceNote({ resource, status, lastSyncedAt }: Summary['resources'][number]): Note {
-  const name = resource.replaceAll(/[_-]/g, ' ');
-  return {
-    label: name.charAt(0).toUpperCase() + name.slice(1),
-    text: [status.replaceAll('_', ' '), ...(lastSyncedAt ? [`synced ${lastSyncedAt}`] : [])].join(' · '),
-    tone: status === 'complete' ? 'body' : 'warning',
-  };
-}
-
-// Only the full report needs counts up front. Those from a partial store are never left to read as final.
-function foundNotes({ fundingEventCount, outstandingCount }: Summary, mode: ReconcileMode, definitive: boolean): Note[] {
-  if (mode !== 'all' || fundingEventCount + outstandingCount === 0) return [];
-  const counts = `${plural(fundingEventCount, 'funding event')} · ${plural(outstandingCount, 'payment')} outstanding`;
-  return [definitive ? { label: 'Found', text: counts } : { label: 'Found', text: `${counts} (unverified)`, tone: 'warning' }];
-}
-
-const summaryNotes = (summary: Summary, mode: ReconcileMode, definitive: boolean): Note[] => [
-  { label: 'Scope', text: summary.scopeLabel },
-  { label: 'Basis', text: summary.dateBasis },
-  ...summary.resources.map(resourceNote),
-  ...foundNotes(summary, mode, definitive),
-  { text: '' },
-];
+const STATUS_TITLES: Readonly<Record<ReconcileStatus, string>> = {
+  complete: 'Complete', partial: 'Partial, unverified', 'never-synced': 'Nothing synced yet',
+};
 
 const refreshAction = (state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload): ReportAction => ({
-  key: 'y', label: 'Y Refresh local sync', short: 'Y Refresh', run: () => askToRefresh(state, ctx, request),
+  key: 'y', label: 'Y Refresh', short: 'Y Refresh', run: () => askToRefresh(state, ctx, request),
 });
 
-function resultReport(state: ReconcileState, ctx: ReconcileViewContext, { request, result, syncWarnings }: Extract<ReportPhase, { kind: 'result' }>): Report {
+function resultReport(state: ReconcileState, ctx: ReconcileViewContext, { request, result }: Extract<ReportPhase, { kind: 'result' }>): Report {
   const { summary, dashboardUrl, lines } = result;
   const finished = result.code === 0;
   const definitive = finished && result.definitive === true;
-  const again: ReportAction = { key: 'n', label: 'N New reconcile', short: 'N New', run: () => { state.phase = { kind: 'form' }; } };
+  const again: ReportAction = { key: 'n', label: 'N New', short: 'N New', run: () => { state.phase = { kind: 'form' }; } };
   const open: ReportAction[] = dashboardUrl ? [{ key: 'o', label: 'O Dashboard', short: 'O Open', run: () => ctx.openDashboard(dashboardUrl) }] : [];
   const resync = refreshAction(state, ctx, request);
   return {
-    title: finished ? summary?.statusLabel ?? 'Unverified' : 'Reconcile did not finish',
+    title: finished ? STATUS_TITLES[summary?.status ?? 'partial'] : 'Reconcile did not finish',
     tone: definitive ? 'success' : finished ? 'warning' : 'danger',
-    notes: [
-      ...warningNotes([...syncWarnings, ...(summary?.warnings ?? [])]),
-      ...(summary ? summaryNotes(summary, request.mode, definitive) : []),
-      ...lineNotes(lines),
-    ],
-    actions: result.needsSync || (finished && !definitive) ? [resync, ...open, again] : [...open, again, resync],
+    notes: [...issueNotes(summary?.status === 'never-synced' ? [] : summary?.issues), ...lineNotes(lines)],
+    actions: finished && !definitive ? [resync, ...open, again] : [...open, again, resync],
   };
 }
 
 function syncReport(state: ReconcileState, ctx: ReconcileViewContext, { request, sync }: Extract<ReportPhase, { kind: 'sync' }>): Report {
-  const warnings = sync.warnings ?? [];
   return {
-    ...(sync.code === 0 ? { title: 'Local sync is partial', tone: 'warning' } : { title: 'Local sync did not finish', tone: 'danger' }),
-    notes: [...warningNotes(warnings), ...sync.lines.map((line): Note => ({ text: line }))],
+    ...(sync.code === 0 ? { title: 'Refresh is partial', tone: 'warning' } : { title: 'Refresh did not finish', tone: 'danger' }),
+    notes: [...issueNotes(sync.issues), ...[...sync.lines, ...(sync.advice ?? [])].map((line): Note => ({ text: line }))],
     actions: [
       { key: 'r', label: 'R Reconcile', short: 'R Reconcile', run: () => { void reconcile(state, ctx, request, sync); } },
       refreshAction(state, ctx, request),
@@ -326,6 +330,45 @@ function drawReport(frame: Frame, rect: Rect, styles: StraddleStyles, state: Rec
   // What had the focus is gone.
   if (state.arrived) frame.focus(lines.length > area.rows ? REPORT : actionId(actions[0]!));
   state.arrived = false;
+}
+
+// ---------- Inspector: where the records came from ----------
+
+const LOCAL_TIME = { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' } as const;
+
+function localTime(stamp: string): string {
+  const date = new Date(stamp);
+  return Number.isNaN(date.valueOf()) ? stamp : date.toLocaleString('en-US', LOCAL_TIME);
+}
+
+function resourceFact({ resource, status, lastSyncedAt, reason, detail }: ResourceSync): Fact {
+  const cause = [reason, detail].filter(Boolean).join(', ');
+  return {
+    label: sentenceCase(words(resource)), tone: status === 'complete' ? 'body' : 'warning',
+    text: `${sentenceCase(words(status))}${cause ? ` (${cause})` : ''}${lastSyncedAt ? `, synced ${localTime(lastSyncedAt)}` : ''}`,
+  };
+}
+
+const BASIS: Fact = { label: 'Basis', text: DATE_BASIS };
+
+const sourceFacts = ({ environment, host, scope, profile, resources, store, command }: ReconcileSummary): Fact[] => [
+  ...resources.map(resourceFact),
+  { label: 'Environment', text: `${environmentLabel(environment)} (${host})` },
+  { label: 'Account', text: scope.accountId ?? "Direct. This store can hold another Direct account's records, so use a separate --db for each." },
+  { label: 'Profile', text: profile ?? 'None' },
+  { label: 'Store', text: store },
+  BASIS,
+  { label: 'Ran', text: command },
+];
+
+const messageNotes = (title: string, messages: readonly string[] = []): Note[] =>
+  messages.length ? [{ text: '' }, { text: title, tone: 'paper' }, ...messages.map((message): Note => ({ text: message, bullet: true }))] : [];
+
+function inspectorOf(phase: Phase): { readonly facts: readonly Fact[]; readonly notes: readonly Note[] } {
+  if (phase.kind === 'sync') return { facts: [BASIS], notes: [...messageNotes('CLI warnings', phase.sync.warnings), ...messageNotes('CLI output', phase.sync.progress)] };
+  if (phase.kind !== 'result' || !phase.result.summary) return { facts: [BASIS], notes: [] };
+  const { summary } = phase.result;
+  return { facts: sourceFacts(summary), notes: [...messageNotes('CLI warnings', summary.warnings), ...messageNotes('Refresh', phase.syncWarnings)] };
 }
 
 // ---------- The view ----------
@@ -360,6 +403,11 @@ export function createReconcileView(): ReconcileView {
       const { phase } = state;
       if (phase.kind === 'form') return [{ key: 'l', run: () => previewForm(state, ctx) }];
       return phase.kind === 'busy' ? [] : reportOf(state, ctx, phase).actions;
+    },
+
+    renderInspector(frame, rect, { mono }) {
+      const { facts, notes } = inspectorOf(state.phase);
+      drawInspectorFacts(frame, rect, 'reconcile', facts, mono, notes);
     },
 
     render(frame, rect, ctx) {

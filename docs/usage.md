@@ -473,7 +473,7 @@ straddle-wizard reconcile --funding-event <id> --env production
 straddle-wizard reconcile --outstanding
 ```
 
-In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press `R`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
+In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press Enter. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
 
 Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
 
