@@ -100,7 +100,7 @@ export interface RecordBrowser {
 // One group asked for by itself opens on its payments. `onMove` runs when another table takes the place of the one that had the focus.
 export function createRecordBrowser(groups: readonly ReconcileGroup[], definitive: boolean, single: boolean, onMove: () => void): RecordBrowser {
   const list = recordTable(groups, groupColumns(definitive));
-  const openGroup = ({ payments }: ReconcileGroup): OpenGroup => ({ payments: recordTable(payments, paymentColumns(payments, definitive)), index: 0 });
+  const openGroup = ({ payments }: ReconcileGroup): OpenGroup => ({ payments: recordTable(payments, paymentColumns(payments)), index: 0 });
   let index = 0;
   let open = single ? openGroup(groups[0]!) : undefined;
 

@@ -186,11 +186,12 @@ test('a missing ID, a broken setup and a refused preview are named in the form, 
   }
 });
 
-test('only a definitive result reads as complete, and every other amount is marked in the table', rich, async t => {
+test('only a definitive result reads as complete, and any other table heads its totals as matched so far', rich, async t => {
   const complete = await reconciled(t);
   complete.h.assertContains('✓ Complete');
   assert.match(complete.h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +\$5\.00 +— *\n/);
-  for (const doubt of ['nverified', '!', '$10.00?']) complete.h.assertAbsent(doubt);
+  assert.match(complete.h.text(), / Matched +Amount/);
+  for (const doubt of ['nverified', '!', 'so far']) complete.h.assertAbsent(doubt);
 
   const stale = full({ provenance: provenance({ resources: [synced('payments'), { ...synced('funding_events'), last_synced_at: '2026-01-01T00:00:00Z' }] }) });
   for (const [store, problem] of [
@@ -201,11 +202,14 @@ test('only a definitive result reads as complete, and every other amount is mark
   ] as const) {
     const { h } = await reconciled(t, { stores: [store] });
     for (const part of ['! Partial', 'nverified', problem]) h.assertContains(part);
-    assert.match(h.text(), /fe_a +deposit +paid +1 +\$10\.00\? +\$10\.00\? *\n +Outstanding +— +— +1 +\$5\.00\? +— *\n/);
+    assert.match(h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +\$5\.00 +— *\n/);
     h.assertAbsent('✓');
-    press(h, 'enter');
-    assert.match(h.text(), new RegExp(`${CHARGE} +charge +paid +\\$10\\.00\\? *\\n`));
-    h.assertContains('! Partial');
+    for (const key of ['end', 'enter']) {
+      press(h, key);
+      h.assertContains('! Partial, unverified');
+      assert.match(h.text(), / Matched so far +Amount/);
+      assert.doesNotMatch(h.text(), /Matched(?! so far)/, 'the plain header is for a definitive result');
+    }
   }
 
   const never = await reconciled(t, { stores: [NEVER] });
@@ -233,7 +237,7 @@ test('a partial store shows every funding event and amount at 80x24, and an even
   const events = [deposit(uuid(1), ...payments(10, 2)), deposit(uuid(2), ...payments(20, 1)), missing];
   const { h } = await reconciled(t, { stores: [full({ funding_events: events, provenance: unsynced('capped', 'max_pages_cap_hit') })] }, VIEWPORTS.standard);
   assert.deepEqual([uuid(1), uuid(2), uuid(3), 'Outstanding'].map(id => h.screen().find(line => line.includes(id))?.trim().split(/ {2,}/).slice(-3)), [
-    ['2', '$24,690.01?', '$10.00?'], ['1', '$12,345.00?', '$10.00?'], ['1', '$12,345.00?', 'Unknown'], ['1', '$5.00?', '—'],
+    ['2', '$24,690.01', '$10.00'], ['1', '$12,345.00', '$10.00'], ['1', '$12,345.00', 'Unknown'], ['1', '$5.00', '—'],
   ]);
   h.assertAbsent('$0.00');
 });
@@ -242,7 +246,7 @@ test('Enter opens the payments of a funding event, O opens the payment, and Esc 
   const plain = { ...charge, id: 'ch_plain', status: 'on_hold' };
   const store = full({ funding_events: [deposit('fe_a', charge), deposit('fe_b', charge, plain)] });
   const { h, opened } = await reconciled(t, { stores: [store] });
-  h.assertContains("1 payment is in several funding events, so don't add up Matched");
+  h.assertContains("1 payment is in several events, so don't add up matched totals");
   press(h, 'down');
   h.assertContains('▎fe_b');
   press(h, 'enter');
@@ -250,7 +254,7 @@ test('Enter opens the payments of a funding event, O opens the payment, and Esc 
   assert.match(h.text(), / fe_b +deposit +paid +2 +\$20\.00 +\$10\.00/, 'both totals stay above the payments');
   h.assertAbsent('fe_a');
   assert.match(h.text(), new RegExp(`▎${CHARGE} +charge +paid +Yes +\\$10\\.00`), 'a payment two events count is flagged');
-  assert.match(h.text(), /ch_plain +charge +on_hold +No +\$10\.00/);
+  assert.match(h.text(), /ch_plain +charge +on_hold +\$10\.00/);
   press(h, 'o', 'down', 'o');
   assert.deepEqual(opened, [`https://dashboard.straddle.com/charges/${CHARGE}`, PAYMENTS_PAGE], 'a payment without a page of its own opens the list');
   press(h, 'escape');
@@ -480,8 +484,8 @@ test('every Reconcile state fits from 40x12 to 120x34, in color and without it',
   const states: readonly { readonly keys: readonly string[]; readonly mount?: Mount; readonly shows: readonly string[] }[] = [
     { keys: [...OPEN, 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platform: '' }, shows: ['One funding event', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
     { keys: [...OPEN, 'l'], shows: ['Reads', 'data.db', 'Cancel', 'Reconcile'] },
-    { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'fe_a', '$10.00?', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
-    { keys: [...OPEN, ...APPROVE, 'enter'], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'Matched', 'Payment', CHARGE.slice(-12), '$10.00?', 'Y Refresh', 'Esc Funding events'] },
+    { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'fe_a', 'Matched so far', '$10.00', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
+    { keys: [...OPEN, ...APPROVE, 'enter'], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'Matched so far', 'Payment', CHARGE.slice(-12), '$10.00', 'Y Refresh', 'Esc Funding events'] },
     { keys: [...OPEN, ...APPROVE, 'y'], mount: { stores: [CAPPED] }, shows: ['Downloads', 'Saves to', 'data.db', 'Cancel', 'Refresh'] },
     { keys: [...OPEN, ...APPROVE, 'y', 'down', 'enter'], mount: { stores: [CAPPED], syncs: [{ stdout: DENIED_SYNC }] }, shows: ['! Partial refresh', 'Straddle denied access', 'R Reconcile', 'Y Refresh'] },
   ];

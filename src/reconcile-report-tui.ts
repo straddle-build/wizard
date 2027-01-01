@@ -33,16 +33,16 @@ function issueText(issue: ReconcileIssue): string {
     case 'stale': return `${sentenceCase(listed(issue.resources))} last synced more than 24 hours ago`;
     case 'hidden-records': return counted(issue.count, 'older record is hidden and not counted', 'older records are hidden and not counted');
     case 'missing-events':
-      return counted(issue.count, 'funding event has no local record, so its deposit is unknown', 'funding events have no local record, so their deposits are unknown');
+      return counted(issue.count, 'funding event has no local record, so its amount is unknown', 'funding events have no local record, so their amounts are unknown');
     case 'shared-payments':
-      return `${counted(issue.ids.length, 'payment is', 'payments are')} in several funding events, so don't add up Matched`;
+      return `${counted(issue.ids.length, 'payment is', 'payments are')} in several events, so don't add up matched totals`;
     case 'partial-refresh': return 'The refresh did not finish, so some records may be old';
     case 'incomplete': return 'The CLI reports these records as incomplete';
     case 'cli': return issue.message;
   }
 }
 
-export const issueNotes = (issues: readonly ReconcileIssue[] = []): Note[] => issues.map(issue => ({ text: issueText(issue), tone: 'warning' }));
+export const issueNotes = (issues: readonly ReconcileIssue[] = []): Note[] => issues.map(issue => ({ text: issueText(issue) }));
 
 export const STATUS_TITLES: Readonly<Record<ReconcileStatus, string>> = {
   complete: 'Complete', partial: 'Partial, unverified', 'never-synced': 'Nothing synced yet',
@@ -125,7 +125,7 @@ function resourceFact({ resource, status, lastSyncedAt, reason, detail }: Resour
 const BLANK: Fact = { label: '', text: '' };
 const BASIS: readonly Fact[] = [
   { label: 'Matched by', text: 'Funding event ID at sync time, not payment creation date' },
-  { label: 'Amounts', text: 'From the last sync, not a live balance. A question mark means unverified.' },
+  { label: 'Amounts', text: 'From the last sync, not a live balance' },
 ];
 
 const sourceFacts = ({ environment, host, scope, profile, resources, store, command }: ReconcileSummary): Fact[] => [

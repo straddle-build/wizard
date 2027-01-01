@@ -483,7 +483,7 @@ Wizard names the environment, the local store, and the command, plus the account
 
 ### Read the result
 
-The result is a table with one row for each funding event and one row for outstanding payments. **Matched** adds up the payments that belong to the event, and **Deposit** is the amount of the event itself, so you can compare the two. Both are in US dollars. A narrow terminal shows fewer columns.
+The result is a table with one row for each funding event and one row for outstanding payments. **Matched** adds up the payments that belong to the event, and **Amount** is the amount of the event itself, so you can compare the two. Both are in US dollars. A narrow terminal shows fewer columns.
 
 - Press Enter on a row to list its payments, and Esc to go back. A single funding event or the outstanding payments open on that list.
 - Press `O` to open the highlighted payment in the Dashboard, or the payments list when the payment has no page of its own.
@@ -493,12 +493,12 @@ The result is a table with one row for each funding event and one row for outsta
 
 ### Check whether the totals are complete
 
-**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Otherwise the result says **Partial**, names each problem, and puts a question mark after every amount in the table. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Otherwise the result says **Partial**, names each problem, and heads the matched totals **Matched so far**. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
 
 Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
 
 - A payment in more than one funding event counts in full under each, and the list of payments marks it in the **Shared** column. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
-- A funding event with no local record shows **Unknown** as its deposit, not zero.
+- A funding event with no local record shows **Unknown** as its amount, not zero.
 
 ### Refresh local records
 

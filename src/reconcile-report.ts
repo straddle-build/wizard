@@ -219,30 +219,31 @@ export interface RecordColumn<T> {
 const NOT_APPLICABLE = '—';
 const USD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 
-// Straddle amounts are USD cents. Until a full, recent sync confirms an amount, a question mark follows it.
-const amountText = (cents: number, definitive: boolean) => `${USD.format(cents / 100)}${definitive ? '' : '?'}`;
+// Straddle amounts are USD cents.
+const amountText = (cents: number) => USD.format(cents / 100);
 
-function depositText({ kind, amount }: ReconcileGroup, definitive: boolean): string {
+function eventAmount({ kind, amount }: ReconcileGroup): string {
   if (kind === 'outstanding') return NOT_APPLICABLE;
-  return amount === undefined ? 'Unknown' : amountText(amount, definitive);
+  return amount === undefined ? 'Unknown' : amountText(amount);
 }
 
+// Until a full, recent sync confirms the totals, the header says so. It stays in sight while the rows scroll.
 export const groupColumns = (definitive: boolean): readonly RecordColumn<ReconcileGroup>[] => [
   { label: 'Funding event', cell: ({ id }) => id ?? 'Outstanding' },
   { label: 'Direction', cell: ({ direction }) => direction ?? NOT_APPLICABLE, leaves: 1 },
   { label: 'Status', cell: ({ status }) => status ?? NOT_APPLICABLE, leaves: 2 },
   { label: 'Payments', cell: ({ paymentCount }) => String(paymentCount), align: 'right', leaves: 3 },
-  { label: 'Matched', cell: ({ paymentTotal }) => amountText(paymentTotal, definitive), align: 'right' },
-  { label: 'Deposit', cell: group => depositText(group, definitive), align: 'right' },
+  { label: definitive ? 'Matched' : 'Matched so far', cell: ({ paymentTotal }) => amountText(paymentTotal), align: 'right' },
+  { label: 'Amount', cell: eventAmount, align: 'right' },
 ];
 
 // A payment that other funding events count too says so only where there is one.
-export const paymentColumns = (payments: readonly ReconcilePayment[], definitive: boolean): readonly RecordColumn<ReconcilePayment>[] => [
+export const paymentColumns = (payments: readonly ReconcilePayment[]): readonly RecordColumn<ReconcilePayment>[] => [
   { label: 'Payment', cell: ({ id }) => id },
   { label: 'Type', cell: ({ type }) => type, leaves: 1 },
   { label: 'Status', cell: ({ status }) => status, leaves: 2 },
-  ...(payments.some(({ shared }) => shared) ? [{ label: 'Shared', cell: ({ shared }: ReconcilePayment) => shared ? 'Yes' : 'No' }] : []),
-  { label: 'Amount', cell: ({ amount }) => amountText(amount, definitive), align: 'right' },
+  ...(payments.some(({ shared }) => shared) ? [{ label: 'Shared', cell: ({ shared }: ReconcilePayment) => shared ? 'Yes' : '' }] : []),
+  { label: 'Amount', cell: ({ amount }) => amountText(amount), align: 'right' },
 ];
 
 // ---------- Plain text, which scripts read: a change here breaks them ----------
@@ -351,10 +352,10 @@ export function reportLines(report: ReconcileReport): string[] {
 const recordTable = <T>(heading: string, columns: readonly RecordColumn<T>[], records: readonly T[]): ScrollbackSection =>
   ({ kind: 'table', heading, headers: columns.map(({ label }) => label), rows: records.map(record => columns.map(({ cell }) => cell(record))) });
 
-function paymentSections({ id, payments }: ReconcileGroup, definitive: boolean): ScrollbackSection[] {
+function paymentSections({ id, payments }: ReconcileGroup): ScrollbackSection[] {
   const shown = payments.slice(0, MAX_PAYMENTS);
   return [
-    recordTable(id ? `Payments in ${id}` : 'Outstanding payments', paymentColumns(shown, definitive), shown),
+    recordTable(id ? `Payments in ${id}` : 'Outstanding payments', paymentColumns(shown), shown),
     { kind: 'bullets', items: moreText(payments.length, MAX_PAYMENTS, 'payments') },
   ];
 }
@@ -374,7 +375,7 @@ export function reportDocument(report: ReconcileReport): ScrollbackDocument {
       { kind: 'bullets', heading: 'Warnings', items: summary.warnings, tone: 'warning' },
       recordTable(definitive ? 'Results' : 'Results (partial, unverified)', groupColumns(definitive), shown),
       { kind: 'bullets', items: [...moreText(groups.length, shown.length, 'funding events'), ...(summary.status === 'never-synced' ? [NEVER_SYNCED] : []), ...sharedLines(summary.issues).map(line => line.trim())] },
-      ...shown.flatMap(group => paymentSections(group, definitive)),
+      ...shown.flatMap(paymentSections),
       { kind: 'bullets', items: nextLines(report) },
     ],
   };

@@ -474,9 +474,9 @@ test('the styled report puts the same records in tables, in dollars', tuiTestOpt
   const styled = await renderScrollbackReport(reportDocument(await f.read() as ReconcileReport), { output: { isTTY: true, columns: 120 }, env: { NO_COLOR: '1' } });
   const rows = stripAnsi(styled!).split('\n').map(line => line.trim().split(/[\s│]{2,}/));
   for (const row of [
-    ['Funding event', 'Direction', 'Status', 'Payments', 'Matched', 'Deposit'],
-    ['fe_a', 'deposit', 'paid', '1', '$10.00?', '$10.00?'], ['fe_missing', '—', '—', '1', '$5.00?', 'Unknown'], ['Outstanding', '—', '—', '1', '$5.00?', '—'],
-    [CHARGE, 'charge', 'paid', '$10.00?'],
+    ['Funding event', 'Direction', 'Status', 'Payments', 'Matched so far', 'Amount'],
+    ['fe_a', 'deposit', 'paid', '1', '$10.00', '$10.00'], ['fe_missing', '—', '—', '1', '$5.00', 'Unknown'], ['Outstanding', '—', '—', '1', '$5.00', '—'],
+    [CHARGE, 'charge', 'paid', '$10.00'],
   ]) assert.ok(rows.some(cells => cells.join('|') === row.join('|')), `${row.join(' | ')}\n${stripAnsi(styled!)}`);
 });
 
