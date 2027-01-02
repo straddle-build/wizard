@@ -58,9 +58,11 @@ function reconcileContext({ env, environment, mono, platformScope, openUrl, onTo
   return {
     mono, environment, scope: platformScope,
     preview: host.previewReconcile, execute: host.executeReconcile, previewSync: host.previewReconcileSync, executeSync: host.executeReconcileSync,
-    openDashboard(url) {
+    openDashboard(url, selection) {
       const opened = launchDashboardUrl({ env, openUrl }, url);
-      onToast(opened ? { text: 'Opened in Dashboard', tone: 'success' } : { text: `Open ${url} in your browser`, tone: 'warning' });
+      onToast(opened
+        ? { text: selection, short: 'Opened. F7 account', tone: 'success' }
+        : { text: 'No browser opened. F7 shows the link.', short: 'No browser. F7 URL', tone: 'warning' });
     },
   };
 }

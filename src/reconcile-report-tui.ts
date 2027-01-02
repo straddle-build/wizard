@@ -1,4 +1,5 @@
 import { text, truncate, widthOf, type Frame, type Rect } from 'tui';
+import { dashboardSelectionNote } from './dashboard.ts';
 import { drawButtons, drawInspectorFacts, type Fact, type ViewAction } from './interactive-host.ts';
 import { linkLines } from './interactive-models.ts';
 import { environments } from './investigate.ts';
@@ -154,14 +155,17 @@ interface Inspected {
   readonly summary?: ReconcileSummary;
   // What O opens. A toast is too short for it when no browser opens.
   readonly url?: string;
-  // What a narrow table leaves out of the highlighted record.
+  // What the tables leave out of the selected event and payment.
   readonly record?: readonly Fact[];
   readonly sync?: Pick<ReconcileSyncResult, 'warnings' | 'progress'>;
 }
 
 export function drawReconcileInspector(frame: Frame, rect: Rect, { environment, summary, url, record = [], sync }: Inspected, mono: boolean) {
   // The last column belongs to the scrollbar.
-  const link = url ? linkLines(url, rect.columns - 1).map(line => ({ label: '', text: line })) : [];
+  const link = summary && url ? [
+    { label: '', text: dashboardSelectionNote(summary.environment, summary.scope.accountId) },
+    ...linkLines(url, rect.columns - 1).map(line => ({ label: '', text: line })),
+  ] : [];
   const facts = summary ? grouped([[...record, ...link], [...summary.resources.map(resourceFact), BASIS], sourceFacts(summary, environment)]) : [BASIS];
   drawInspectorFacts(frame, rect, 'reconcile', facts, mono, [
     ...messageNotes('CLI warnings', summary?.warnings), ...messageNotes('Last refresh', [...(sync?.warnings ?? []), ...(sync?.progress ?? [])]),

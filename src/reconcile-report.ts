@@ -83,13 +83,14 @@ export interface ReconcileReport {
 const isMissingEvent = ({ status, amount }: FundingEvent) => amount === 0 && !status;
 const paymentKind = (type: string) => type === 'charge' || type === 'payout' ? type : undefined;
 
-// The IDs of payments that more than one funding event counts.
+// The printed list follows the first appearance of each payment, not the order in which IDs repeat.
 function sharedPayments(events: readonly FundingEvent[]): ReadonlySet<string> {
-  const seen = new Set<string>();
-  const shared = new Set<string>();
+  const counts = new Map<string, number>();
   for (const event of events) {
-    for (const id of new Set(event.payments.map(payment => payment.id))) (seen.has(id) ? shared : seen).add(id);
+    for (const id of new Set(event.payments.map(payment => payment.id))) counts.set(id, (counts.get(id) ?? 0) + 1);
   }
+  const shared = new Set<string>();
+  for (const [id, count] of counts) if (count > 1) shared.add(id);
   return shared;
 }
 
@@ -143,7 +144,7 @@ export function syncIssues(syncs: readonly { readonly resource: string; readonly
 
 // The CLI words an unfinished resource again as a reason and as a warning.
 const repeats = (message: string, { resource, status, reason }: ResourceSync) =>
-  message === `${resource}: ${reason}` || message === `No sync recorded for ${resource}.` || message.startsWith(`${resource} sync: ${status}`);
+  message === `${resource}: ${reason ?? status}` || message === `No sync recorded for ${resource}.` || message.startsWith(`${resource} sync: ${status}`);
 
 interface Findings {
   readonly reconciliation: Reconciliation;
@@ -212,6 +213,8 @@ export interface RecordColumn<T> {
   readonly label: string;
   // For a column too narrow for its label.
   readonly short?: string;
+  // The Inspector can show an event and a payment together.
+  readonly factLabel?: string;
   readonly cell: (record: T) => string;
   readonly align?: 'right';
   // Columns with a number leave a narrow screen, lowest first. The others always stay.
@@ -224,8 +227,8 @@ const USD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' 
 // Straddle amounts are USD cents.
 const amountText = (cents: number) => USD.format(cents / 100);
 
-function eventAmount({ kind, amount }: ReconcileGroup): string {
-  if (kind === 'outstanding') return NOT_APPLICABLE;
+function groupAmount({ kind, amount, paymentTotal }: ReconcileGroup): string {
+  if (kind === 'outstanding') return amountText(paymentTotal);
   return amount === undefined ? 'Unknown' : amountText(amount);
 }
 
@@ -233,17 +236,17 @@ function eventAmount({ kind, amount }: ReconcileGroup): string {
 export const groupColumns = (definitive: boolean): readonly RecordColumn<ReconcileGroup>[] => [
   { label: 'Funding event', short: 'Event', cell: ({ id }) => id ?? 'Outstanding' },
   { label: 'Direction', cell: ({ direction }) => direction ?? NOT_APPLICABLE, leaves: 1 },
-  { label: 'Status', cell: ({ status }) => status ?? NOT_APPLICABLE, leaves: 2 },
+  { label: 'Status', factLabel: 'Event status', cell: ({ status }) => status ?? NOT_APPLICABLE, leaves: 2 },
   { label: 'Payments', cell: ({ paymentCount }) => String(paymentCount), align: 'right', leaves: 3 },
-  { label: definitive ? 'Matched' : 'Matched so far', cell: ({ paymentTotal }) => amountText(paymentTotal), align: 'right' },
-  { label: 'Amount', cell: eventAmount, align: 'right' },
+  { label: definitive ? 'Matched' : 'Matched so far', cell: ({ kind, paymentTotal }) => kind === 'outstanding' ? NOT_APPLICABLE : amountText(paymentTotal), align: 'right' },
+  { label: 'Amount', cell: groupAmount, align: 'right' },
 ];
 
 // A payment that other funding events count too says so only where there is one.
 export const paymentColumns = (payments: readonly ReconcilePayment[]): readonly RecordColumn<ReconcilePayment>[] => [
   { label: 'Payment', cell: ({ id }) => id },
   { label: 'Type', cell: ({ type }) => type, leaves: 1 },
-  { label: 'Status', cell: ({ status }) => status, leaves: 2 },
+  { label: 'Status', factLabel: 'Payment status', cell: ({ status }) => status, leaves: 2 },
   ...(payments.some(({ shared }) => shared) ? [{ label: 'Shared', cell: ({ shared }: ReconcilePayment) => shared ? 'Yes' : '' }] : []),
   { label: 'Amount', cell: ({ amount }) => amountText(amount), align: 'right' },
 ];

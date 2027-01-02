@@ -140,10 +140,10 @@ test('the reconcile approval names what it reads and may write, starts on Cancel
     const { h, arrive, ran } = await mount(t, { platform: platform && `integration_type = '${platform}'\n` });
     press(h, ...OPEN);
     for (const step of form) step.startsWith('type ') ? h.type(step.slice(5)) : h.press(step);
-    for (const fact of [join('~', '.local', 'share', 'straddle', 'data.db'), 'May create or upgrade this file', `straddle reconcile --json --no-input${args}`]) h.assertContains(fact);
+    for (const fact of [join('~', '.local', 'share', 'straddle', 'data.db'), 'May create, upgrade', 'owner-only (0600)', `straddle reconcile --json --no-input${args}`]) h.assertContains(fact);
     assert.equal(h.contains("another Direct account's records"), platform === 'account');
     press(h, 'enter');
-    h.assertAbsent('May create or upgrade');
+    h.assertAbsent('owner-only (0600)');
     assert.deepEqual(ran(), [], 'Cancel is preselected');
     if (h.focused().endsWith('/field')) press(h, 'enter');
     else press(h, 'l');
@@ -186,7 +186,7 @@ test('a missing ID, a broken setup and a refused preview are named in the form, 
   refused.h.assertContains('× STRADDLE_API_KEY must be a Sandbox key');
 
   for (const { h, ran } of [platform, broken, refused]) {
-    h.assertAbsent('May create or upgrade');
+    h.assertAbsent('owner-only (0600)');
     assert.deepEqual(ran(), []);
   }
 });
@@ -194,7 +194,7 @@ test('a missing ID, a broken setup and a refused preview are named in the form, 
 test('only a definitive result reads as complete, and any other table heads its totals as matched so far', rich, async t => {
   const complete = await reconciled(t);
   complete.h.assertContains('✓ Complete');
-  assert.match(complete.h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +\$5\.00 +— *\n/);
+  assert.match(complete.h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +— +\$5\.00 *\n/);
   assert.match(complete.h.text(), / Matched +Amount/);
   for (const doubt of ['nverified', '!', 'so far']) complete.h.assertAbsent(doubt);
 
@@ -207,7 +207,7 @@ test('only a definitive result reads as complete, and any other table heads its 
   ] as const) {
     const { h } = await reconciled(t, { stores: [store] });
     for (const part of ['! Partial', 'nverified', problem]) h.assertContains(part);
-    assert.match(h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +\$5\.00 +— *\n/);
+    assert.match(h.text(), /fe_a +deposit +paid +1 +\$10\.00 +\$10\.00 *\n +Outstanding +— +— +1 +— +\$5\.00 *\n/);
     h.assertAbsent('✓');
     for (const key of ['end', 'enter']) {
       press(h, key);
@@ -246,7 +246,7 @@ test('a partial store shows every funding event and amount at 80x24, and an even
   const events = [deposit(uuid(1), ...payments(10, 2)), deposit(uuid(2), ...payments(20, 1)), missing];
   const { h } = await reconciled(t, { stores: [full({ funding_events: events, provenance: unsynced('capped', 'max_pages_cap_hit') })] }, VIEWPORTS.standard);
   assert.deepEqual([uuid(1), uuid(2), uuid(3), 'Outstanding'].map(id => h.screen().find(line => line.includes(id))?.trim().split(/ {2,}/).slice(-3)), [
-    ['2', '$24,690.01', '$10.00'], ['1', '$12,345.00', '$10.00'], ['1', '$12,345.00', 'Unknown'], ['1', '$5.00', '—'],
+    ['2', '$24,690.01', '$10.00'], ['1', '$12,345.00', '$10.00'], ['1', '$12,345.00', 'Unknown'], ['1', '—', '$5.00'],
   ]);
   h.assertAbsent('$0.00');
 });
@@ -309,7 +309,7 @@ test('outstanding payments open as payments, and a result with no records says s
   const { h, arrive } = await mount(t, { stores: [{ ...bucket(charge, payout), provenance: provenance() }] });
   press(h, ...OPEN, 'down', ...APPROVE);
   await arrive();
-  assert.match(h.text(), new RegExp(`Outstanding[^\\n]*2 +\\$15\\.00[\\s\\S]*${CHARGE}[\\s\\S]*${PAYOUT}`));
+  assert.match(h.text(), new RegExp(`Outstanding[^\\n]*2 +— +\\$15\\.00[\\s\\S]*${CHARGE}[\\s\\S]*${PAYOUT}`));
 
   const empty = await reconciled(t, { stores: [full({ funding_events: [], outstanding: bucket() })] });
   empty.h.assertContains('✓ Complete');
@@ -330,6 +330,14 @@ test('one problem the CLI reports three times is one sentence on the screen', ri
 
   const other = await reconciled(t, { stores: [full({ provenance: { ...capped, warnings: [...capped.warnings as string[], 'Store schema is newer than this CLI.'] } })] });
   other.h.assertContains('Store schema is newer than this CLI.');
+
+  const noReason = provenance({
+    complete: false, incomplete_reasons: ['payments: error'], warnings: ['payments sync: error (error).'],
+    resources: [{ resource: 'payments', status: 'error' }, synced('funding_events')],
+  });
+  const failed = await reconciled(t, { stores: [full({ provenance: noReason })] });
+  failed.h.assertContains('Payments failed to sync');
+  failed.h.assertAbsent('payments: error');
 });
 
 // The Inspector beside the report, as one line of text.
@@ -400,6 +408,20 @@ test('the Inspector gives the whole ID and the columns a narrow table leaves out
   h.assertContains(uuid(10));
 });
 
+test('the Inspector keeps both records when a single funding event opens directly on its payments', rich, async t => {
+  const event = { ...deposit(uuid(1), ...payments(10, 2)), status: 'pending', provenance: provenance() };
+  const { h, arrive } = await mount(t, { stores: [event] }, { columns: 48, rows: 24 });
+  press(h, ...OPEN, 'down', 'down', 'enter');
+  h.type(uuid(1));
+  press(h, 'enter', 'down', 'enter');
+  await arrive();
+  press(h, 'down', 'f7');
+  const seen = flat(h);
+  for (const fact of [uuid(1), 'Direction: deposit', 'Event status: pending', 'Payments: 2', uuid(11), 'Type: charge', 'Payment status: watchtower_review']) {
+    assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
+  }
+});
+
 test('F7 during Reconcile shows its Inspector in the Workbench, and the keys go back to the table after', rich, async t => {
   const store = { ...CAPPED, provenance: provenance({ complete: false, resources: [synced('payments'), { ...synced('funding_events'), status: 'capped', reason: 'max_pages_cap_hit' }] }) };
   for (const size of [VIEWPORTS.standard, VIEWPORTS.medium]) {
@@ -417,10 +439,24 @@ test('F7 during Reconcile shows its Inspector in the Workbench, and the keys go 
   }
 });
 
-test('when no browser opens, the toast names the address', rich, async t => {
+test('when no browser opens, the footer points to the whole payment link in F7', rich, async t => {
   const { h } = await reconciled(t, { openUrl: () => false }, VIEWPORTS.standard);
-  press(h, 'o');
-  h.assertContains(`Open ${PAYMENTS_PAGE} in your browser`);
+  press(h, 'enter', 'o');
+  h.assertContains('No browser opened. F7 shows the link.');
+  press(h, 'f7');
+  assert.ok(flat(h).includes(`https://dashboard.straddle.com/charges/ ${CHARGE}`));
+  press(h, 'f7');
+  h.resizeSweep([VIEWPORTS.tiny], () => {
+    press(h, 'o');
+    h.assertContains('No browser. F7 URL');
+  });
+});
+
+test('a single charge is not the Dashboard target for an empty outstanding group', rich, async t => {
+  const { h, opened } = await reconciled(t, { stores: [full({ outstanding: bucket() })] });
+  press(h, 'o', 'enter', 'o', 'escape', 'down', 'enter', 'o', 'f7');
+  assert.deepEqual(opened, [PAYMENTS_PAGE, `https://dashboard.straddle.com/charges/${CHARGE}`, PAYMENTS_PAGE]);
+  assert.ok(beside(h).replaceAll(' ', '').includes(PAYMENTS_PAGE));
 });
 
 test('refreshing needs its own approval, then reconciles the same target again', rich, async t => {
@@ -443,20 +479,25 @@ test('refreshing needs its own approval, then reconciles the same target again',
 });
 
 test('a platform refresh keeps the approved embedded account, not the saved one', rich, async t => {
-  const store = (complete: boolean) => full({ provenance: provenance({ complete }, { acting_account: 'acct_a' }) });
-  const { h, arrive, ran } = await mount(t, { platform: "integration_type = 'saas'\ncurrent_account = 'acct_saved'\n", stores: [store(false), store(true)] });
+  const account = uuid(7);
+  const store = (complete: boolean) => full({ provenance: provenance({ complete }, { acting_account: account }) });
+  const { h, arrive, ran } = await mount(t, { platform: "integration_type = 'saas'\ncurrent_account = 'acct_saved'\n", stores: [store(false), store(true)] }, VIEWPORTS.standard);
   press(h, ...OPEN, 'enter');
-  h.type('acct_a');
+  h.type(account);
   press(h, 'enter');
-  assert.match(flat(h), /Account acct_a/);
+  assert.ok(flat(h).includes(`Account ${account}`), h.text());
   press(h, 'down', 'enter');
   await arrive();
   press(h, 'y');
-  assert.match(flat(h), /Account acct_a/);
+  assert.ok(flat(h).includes(`Account ${account}`), h.text());
   press(h, 'down', 'enter');
   await arrive();
-  assert.deepEqual(ran(), ['reconcile --account acct_a', 'sync --resources payments,funding-events --full --max-pages 0 --account acct_a', 'reconcile --account acct_a']);
+  assert.deepEqual(ran(), [`reconcile --account ${account}`, `sync --resources payments,funding-events --full --max-pages 0 --account ${account}`, `reconcile --account ${account}`]);
   h.assertContains('✓ Complete');
+  press(h, 'f10', 'down', 'enter', 'enter', 'o');
+  h.assertContains(`Select Sandbox · ${account}`);
+  press(h, 'f7');
+  assert.ok(flat(h).includes(`Select Sandbox and account ${account} in the Dashboard.`), h.text());
 });
 
 test('a refresh that fails or leaves something out is shown before anything is reconciled again', rich, async t => {
@@ -521,7 +562,7 @@ test('the report opens its Dashboard link and starts over with the same form', r
   const { h, opened, ran } = await reconciled(t);
   press(h, 'o');
   assert.deepEqual(opened, [PAYMENTS_PAGE]);
-  h.assertContains('Opened in Dashboard');
+  h.assertContains('Select Sandbox · matching account');
   press(h, 'n');
   h.assertContains('L Preview');
   assert.equal(h.focused(), 'reconcile-mode/content');
@@ -536,7 +577,7 @@ test('the report opens its Dashboard link and starts over with the same form', r
 test('every Reconcile state fits from 40x12 to 120x34, in color and without it', rich, async t => {
   const states: readonly { readonly keys: readonly string[]; readonly mount?: Mount; readonly shows: readonly string[] }[] = [
     { keys: [...OPEN, 'down', 'down', 'tab', 'tab', 'down', 'l'], mount: { platform: '' }, shows: ['One funding event', 'Event ID', 'Platform (SaaS)', 'Account ID', '× Enter the funding', 'L Preview'] },
-    { keys: [...OPEN, 'l'], shows: ['Reads', 'data.db', 'Cancel', 'Reconcile'] },
+    { keys: [...OPEN, 'l'], shows: ['Reads', 'data.db', 'owner-only (0600)', 'Cancel', 'Reconcile'] },
     { keys: [...OPEN, ...APPROVE], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'did not finish', 'fe_a', 'Matched so far', '$10.00', 'Y Refresh', 'O ', 'N New', 'Esc Playbooks'] },
     { keys: [...OPEN, ...APPROVE, 'enter'], mount: { stores: [CAPPED] }, shows: ['Sandbox', '! Partial', 'Matched so far', 'Payment', CHARGE.slice(-12), '$10.00', 'Y Refresh', 'Esc Funding events'] },
     { keys: [...OPEN, ...APPROVE, 'y'], mount: { stores: [CAPPED] }, shows: ['Downloads', 'Saves to', 'data.db', 'Cancel', 'Refresh'] },

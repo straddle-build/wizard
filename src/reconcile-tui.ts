@@ -1,4 +1,5 @@
 import { text, truncate, type Frame, type KeyHelpEntry, type Rect } from 'tui';
+import { DASHBOARD_PAYMENTS_URL, safeDashboardResourceId } from './dashboard.ts';
 import {
   choiceField, createApproval, drawButtons, drawFields, focusIn, idField, problemField, type ApprovalPrompt, type Field, type InteractiveView,
 } from './interactive-host.ts';
@@ -22,7 +23,7 @@ export interface ReconcileViewContext {
   readonly execute: (payload: ReconcileSubmitPayload, signal: AbortSignal) => Promise<ReconcileRunResult>;
   readonly previewSync: (payload: ReconcileSyncPayload) => ReconcilePreview;
   readonly executeSync: (payload: ReconcileSyncPayload, signal: AbortSignal) => Promise<ReconcileSyncResult>;
-  readonly openDashboard: (url: string) => void;
+  readonly openDashboard: (url: string, selection: string) => void;
 }
 
 export interface ReconcileView extends InteractiveView<ReconcileViewContext> {
@@ -116,7 +117,7 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
 type Target = Extract<ReconcilePreview, { ok: true }>;
 
 // The CLI separates a store by environment only, so nothing stops two Direct accounts from sharing one.
-const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["It can hold another Direct account's records"] : [];
+const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["May hold another Direct account's records"] : [];
 
 // The account and the host show only when they are not the usual ones.
 const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
@@ -126,7 +127,7 @@ const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
 ];
 
 const readNotes = (target: Target): Note[] =>
-  [{ label: 'Reads', text: [target.store, 'May create or upgrade this file', ...sharedStore(target)] }, ...targetNotes(target)];
+  [{ label: 'Reads', text: [target.store, 'May create, upgrade or make this file owner-only (0600)', ...sharedStore(target)] }, ...targetNotes(target)];
 
 const refreshNotes = (target: Target): Note[] =>
   [{ label: 'Downloads', text: 'Every payment and funding event' }, { label: 'Saves to', text: [target.store, ...sharedStore(target)] }, ...targetNotes(target)];
@@ -251,7 +252,7 @@ const NOTHING: Readonly<Record<ReconcileMode, string>> = {
 };
 
 // The highlighted payment's own page, or the payments list.
-const dashboardUrl = ({ result, records }: ResultPhase) => records?.payment()?.dashboardUrl ?? result.dashboardUrl;
+const dashboardUrl = ({ records }: ResultPhase) => records?.payment()?.dashboardUrl ?? DASHBOARD_PAYMENTS_URL;
 
 function resultReport(state: ReconcileState, ctx: ReconcileViewContext, phase: ResultPhase): Report {
   const { request, result, records } = phase;
@@ -262,15 +263,20 @@ function resultReport(state: ReconcileState, ctx: ReconcileViewContext, phase: R
   if (!summary) {
     return { environment, title: 'Reconcile did not finish', tone: 'danger', notes: lines.map(line => ({ text: line })), actions: [again, resync] };
   }
-  const url = dashboardUrl(phase);
-  const open: ReportAction[] = url ? [{ key: 'o', label: 'O Dashboard', short: 'O Open', run: () => ctx.openDashboard(url) }] : [];
+  const open: ReportAction = {
+    key: 'o', label: 'O Dashboard', short: 'O Open',
+    run: () => {
+      const account = safeDashboardResourceId(summary.scope.accountId) ?? 'matching account';
+      ctx.openDashboard(dashboardUrl(phase), `Select ${environmentLabel(environment)} · ${account}`);
+    },
+  };
   const neverSynced = summary.status === 'never-synced';
   // The status already says that nothing is synced, and the funding events have named the problems before one of them opens.
   const issues = records?.canClose() ? [] : summary.issues.filter(issue => !(neverSynced && issue.kind === 'sync' && issue.status === 'never_synced'));
   return {
     environment, title: STATUS_TITLES[summary.status], tone: definitive ? 'success' : 'warning', records,
     notes: [...issueNotes(issues), ...(records || neverSynced ? [] : [{ text: NOTHING[request.mode] }])],
-    actions: definitive ? [...open, again, resync] : [resync, ...open, again],
+    actions: definitive ? [open, again, resync] : [resync, open, again],
   };
 }
 

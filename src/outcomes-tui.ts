@@ -117,7 +117,9 @@ function runRequired(state: OutcomesState, ctx: OutcomesViewContext) {
       body: [
         { text: planFile, tone: 'paper' },
         ...(checks.length ? [] : [{ text: 'This plan has no Verification table.', tone: 'warning' as const }]),
-        ...checks.map(({ scenario, createWith, mustObserve }): Note => ({ label: plainText(scenario), text: plainText(`${createWith} → ${mustObserve}`) })),
+        ...checks.map(({ scenario, createWith, mustObserve }): Note => ({
+          bullet: checks.length > 1, text: plainText(`${scenario}: ${createWith} → ${mustObserve}`),
+        })),
       ],
       options: ['Cancel', 'Run required checks'],
       onPick: index => index === 1 ? submit(state, ctx, { kind: 'required', planFile }) : state.approval.close(),
@@ -177,7 +179,7 @@ function planFields(frame: Frame, styles: StraddleStyles, state: OutcomesState, 
   const { plans, selectedPlanFile, requiredChecks } = model;
   if (plans.kind === 'one') return [];
   return [{
-    rows: 1, min: selectedPlanFile ? 0 : 1, yields: 3, gapAfter: true,
+    rows: 1, gapAfter: true,
     draw(area) {
       if (!selectedPlanFile) {
         text(frame, area.x, area.y, 'No approved plan. Start one in Draft.', styles.base, area);

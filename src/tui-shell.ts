@@ -148,6 +148,7 @@ export function createShellFocus(initialTarget?: string): ShellFocusController {
 
 export interface ShellToast {
   readonly text: string;
+  readonly short?: string;
   readonly tone?: BadgeTone;
 }
 
@@ -390,8 +391,10 @@ export function drawShellFooter(
 
   const leftBudget = Math.max(0, inner.columns - widthOf(right) - 2);
   if (options.toast) {
-    const tone = options.toast.tone ?? 'paper';
-    text(frame, inner.x, inner.y, truncate(sanitizeOneLine(options.toast.text), leftBudget), styles.badge(tone, PALETTE.well), inner);
+    const { text: message, short, tone = 'paper' } = options.toast;
+    const full = sanitizeOneLine(message);
+    const shown = short && widthOf(full) > leftBudget ? sanitizeOneLine(short) : full;
+    text(frame, inner.x, inner.y, truncate(shown, leftBudget), styles.badge(tone, PALETTE.well), inner);
     return;
   }
 

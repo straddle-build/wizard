@@ -485,17 +485,19 @@ Wizard names the environment, the local store, and the command, plus the account
 
 ### Read the result
 
-The result is a table with one row for each funding event and one row for outstanding payments. **Matched** adds up the payments that belong to the event, and **Amount** is the amount of the event itself, so you can compare the two. Both are in US dollars. A narrow terminal shows fewer columns.
+When you choose all funding events, the table shows one row per event and a row for outstanding payments. Compare **Matched**, the sum of the payments tied to an event, with **Amount**, the event's own amount. The **Outstanding** row shows its total under **Amount** because those payments have no matching event. Both columns show US dollars. A narrow terminal shows fewer columns.
 
 - Press Enter on a row to list its payments, and Esc to go back. A single funding event or the outstanding payments open on that list.
 - Press `O` to open the highlighted payment in the Dashboard, or the payments list when the payment has no page of its own.
 - Press `F7` for the sync time of payments and funding events, the account, the store file, the command, and the CLI's own warnings.
 
-`straddle-wizard reconcile` prints the same tables in a terminal. With `--plain`, it prints text with amounts in cents.
+`straddle-wizard reconcile` prints up to 50 funding events, 20 payments per event, and 20 outstanding payments. Use `--json` for the full list. With `--plain`, it prints text with amounts in cents.
 
 ### Check whether the totals are complete
 
-**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Otherwise the result says **Partial**, names each problem, and heads the matched totals **Matched so far**. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. If neither has ever synced, the workspace says **Nothing synced yet** and shows no totals.
+
+For other incomplete results, the workspace says **Partial**, names each problem, and heads the matched totals **Matched so far**. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
 
 Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
 

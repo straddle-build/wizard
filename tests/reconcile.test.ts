@@ -436,8 +436,10 @@ test('plain and --json results keep their exact text', async t => {
     { resource: 'funding_events', last_synced_at: null, status: 'denied', complete: false, reason: 'forbidden', detail: 'HTTP 403' },
   ];
   const reasons = { complete: false, incomplete_reasons: ['payments: interrupted', 'funding_events: forbidden'], warnings: ['payments sync: incomplete (interrupted).'] };
+  // The second shared charge repeats first. The printed warning still lists the first charge first.
+  const second = { ...charge, id: 'ch_other' };
   const store = full({
-    funding_events: [deposit('fe_a', charge), { funding_event_id: 'fe_b', funding_amount: 0, ...bucket(charge) }],
+    funding_events: [deposit('fe_a', charge, second), { funding_event_id: 'fe_b', funding_amount: 0, ...bucket(second) }, deposit('fe_c', charge)],
     provenance: provenance({ ...reasons, resources }),
   });
   f.respond({ reconcile: [{ stdout: store }] });
@@ -451,13 +453,15 @@ test('plain and --json results keep their exact text', async t => {
   assert.deepEqual(reconcileResultLines(await f.read()), [
     'Status: Partial / Unverified', `Scope: ${scope}`, `Date basis: ${basis}`, `payments: incomplete · last synced ${synced}`, 'funding_events: denied · last synced never',
     '', 'Warnings:', ...warnings.map(warning => `  ${warning}`), '',
-    'Funding event fe_a · Status: paid · Direction: deposit', 'Funding amount (unverified): 1000 (minor units)', 'Matched (partial, unverified): 1 payment, total 1000 (minor units)',
-    `  charge ${CHARGE} · paid · 1000 · https://dashboard.straddle.com/charges/${CHARGE}`, '',
+    'Funding event fe_a · Status: paid · Direction: deposit', 'Funding amount (unverified): 1000 (minor units)', 'Matched (partial, unverified): 2 payments, total 2000 (minor units)',
+    `  charge ${CHARGE} · paid · 1000 · https://dashboard.straddle.com/charges/${CHARGE}`, '  charge ch_other · paid · 1000', '',
     'Funding event fe_b · Status: not reported · Direction: not reported', 'Funding amount: unknown', 'Matched (partial, unverified): 1 payment, total 1000 (minor units)',
+    '  charge ch_other · paid · 1000', '',
+    'Funding event fe_c · Status: paid · Direction: deposit', 'Funding amount (unverified): 1000 (minor units)', 'Matched (partial, unverified): 1 payment, total 1000 (minor units)',
     `  charge ${CHARGE} · paid · 1000 · https://dashboard.straddle.com/charges/${CHARGE}`, '',
     'Outstanding, not tied to a funding event (partial, unverified): 1 payment, total 500 (minor units)',
     `  payout ${PAYOUT} · pending · 500 · https://dashboard.straddle.com/payouts/${PAYOUT}`, '',
-    "1 payment in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.", `  ${CHARGE}`,
+    "2 payments in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.", `  ${CHARGE}`, '  ch_other',
     `Dashboard: ${dashboard} · Select Sandbox and the matching account in the Dashboard. Filter or open the payment from the Payments list.`,
     `Refresh command: STRADDLE_BASE_URL=${SANDBOX} STRADDLE_ENVIRONMENT=sandbox straddle sync --resources payments,funding-events --full --max-pages 0 --json --no-input`,
   ]);
@@ -475,7 +479,7 @@ test('the styled report puts the same records in tables, in dollars', tuiTestOpt
   const rows = stripAnsi(styled!).split('\n').map(line => line.trim().split(/[\s│]{2,}/));
   for (const row of [
     ['Funding event', 'Direction', 'Status', 'Payments', 'Matched so far', 'Amount'],
-    ['fe_a', 'deposit', 'paid', '1', '$10.00', '$10.00'], ['fe_missing', '—', '—', '1', '$5.00', 'Unknown'], ['Outstanding', '—', '—', '1', '$5.00', '—'],
+    ['fe_a', 'deposit', 'paid', '1', '$10.00', '$10.00'], ['fe_missing', '—', '—', '1', '$5.00', 'Unknown'], ['Outstanding', '—', '—', '1', '—', '$5.00'],
     [CHARGE, 'charge', 'paid', '$10.00'],
   ]) assert.ok(rows.some(cells => cells.join('|') === row.join('|')), `${row.join(' | ')}\n${stripAnsi(styled!)}`);
 });

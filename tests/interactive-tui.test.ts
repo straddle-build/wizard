@@ -407,10 +407,21 @@ test('Outcomes starts a row or the required checks only after the second answer'
 
   const required = await outcomes();
   required.h.press('r');
-  assert.match(required.h.text(), /Paid charge +charge paid → paid/);
+  assert.match(required.h.text(), /Paid charge: charge paid → paid/);
   required.h.press('down');
   required.h.press('enter');
   assert.deepEqual(required.answers, [{ kind: 'required', planFile: INTEGRATION_PLAN }]);
+});
+
+test('the required-checks approval shows the whole scenario before Cancel', rich, async () => {
+  const name = 'A bank return after settlement reverses the original charge';
+  const scope = { ...INTEGRATION, text: INTEGRATION.text.replace('Paid charge', name) };
+  const { h, answers } = await outcomes({ kind: 'one', scope });
+  h.press('r');
+  assert.ok(prose(h).includes(`${name}: charge paid → paid`), h.text());
+  h.press('enter');
+  h.assertAbsent('Run the required checks?');
+  assert.deepEqual(answers, []);
 });
 
 test('an outcome in your own words is checked before it starts, against the plan you chose', rich, async () => {

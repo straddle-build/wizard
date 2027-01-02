@@ -8,7 +8,7 @@ import { loadAgentPreference, saveAgentPreference, type AgentReadiness } from '.
 import { wizardCommandTokens } from '../src/command.ts';
 import { buildHomeCommandArgs, mcpMethodForClient, resolveDirectoryPath } from '../src/home.ts';
 import { PLAYBOOKS } from '../src/playbooks.ts';
-import { INTEGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
+import { INTEGRATION_PLAN, MIGRATION_PLAN, REVIEW_SKILL } from '../src/programs.ts';
 import { approvalHash } from '../src/progress.ts';
 import { newReceipt, receiptPath, saveReceipt } from '../src/receipt.ts';
 import { REVIEW_REPORT } from '../src/review.ts';
@@ -639,6 +639,22 @@ for (const { state, inspect, files, recipes: arrived, shows, hides, footer } of 
     }
   });
 }
+
+test('at 40x12 two approved plans keep the switch above the scrolling Outcomes table', rich, async t => {
+  const cwd = makeTempDir(t);
+  writeFiles(cwd, { [INTEGRATION_PLAN]: APPROVED_PLAN, [MIGRATION_PLAN]: APPROVED_PLAN });
+  const { harness, ctrl } = await mountWorkbench({ cwd, detectAgents: async () => [], loadOutcomeCatalog: recipes }, VIEWPORTS.tiny);
+  t.after(() => ctrl.dispose());
+  for (const key of ['f2', 'enter', 'o']) harness.press(key);
+  harness.assertContains(`T ${INTEGRATION_PLAN}`);
+  harness.press('t');
+  harness.assertContains(`T ${MIGRATION_PLAN}`);
+  harness.press('end');
+  harness.assertContains('A bank connection is held for review');
+  harness.press('r');
+  harness.assertContains(MIGRATION_PLAN);
+  harness.assertAbsent(INTEGRATION_PLAN);
+});
 
 test('the guided Test that stands in for missing recipes keeps the approved plan', rich, async t => {
   const cwd = makeTempDir(t);

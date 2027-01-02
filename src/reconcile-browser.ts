@@ -61,7 +61,7 @@ function recordTable<T>(records: readonly T[], columns: readonly RecordColumn<T>
 
   return {
     records, rows: records.length + 1,
-    cutFacts: index => (fitted?.cut ?? []).map(at => ({ label: columns[at]!.label, text: cells[index]![at]! })),
+    cutFacts: index => (fitted?.cut ?? []).map(at => ({ label: columns[at]!.factLabel ?? columns[at]!.label, text: cells[index]![at]! })),
     draw(frame, rect, props) {
       const { columns: shown, rows } = fittedTo(rect.columns);
       StraddleTable(frame, rect, { value: '', ...props, columns: shown, rows });
@@ -131,7 +131,10 @@ export function createRecordBrowser(groups: readonly ReconcileGroup[], definitiv
       onMove();
     },
     payment: () => open?.payments.records[open.index],
-    cutFacts: () => open?.payments.records.length ? open.payments.cutFacts(open.index) : list.cutFacts(index),
+    cutFacts() {
+      const group = list.cutFacts(index);
+      return open?.payments.records.length ? [...group, ...open.payments.cutFacts(open.index)] : group;
+    },
     draw(frame, rect) {
       if (open) {
         drawOpen(frame, rect, open);
