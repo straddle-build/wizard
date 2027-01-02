@@ -28,10 +28,9 @@ test('a complete sync for the approved scope is definitive, with its scope, date
   assert.equal(result.definitive, true);
   assert.equal(result.summary?.status, 'complete');
   assert.deepEqual([result.summary?.warnings, result.summary?.issues], [[], []]);
-  assert.match(output, /Scope: Sandbox \(https:\/\/sandbox\.straddle\.com\) · Direct · Acting account: none · Profile: none/);
+  assert.match(output, /^Scope: Sandbox \(https:\/\/sandbox\.straddle\.com\)$/m);
   assert.match(output, /Matched by funding event ID at sync time, not payment creation date/);
   assert.ok(output.includes(`payments: complete · last synced ${SYNCED_AT}`));
-  assert.match(output, /separate --db for each Direct merchant/);
   assert.match(output, /not a live balance/);
   assert.match(output, /Funding event fe_a · Status: paid · Direction: deposit\nFunding amount: 1000 \(minor units\)\nMatched: 1 payment, total 1000/);
   assert.match(output, /Outstanding[^\n]*: 1 payment, total 500/);
@@ -190,25 +189,25 @@ test('text from the store is cleaned before any screen can show it', async t => 
   assert.equal(groups![0]!.payments[0]!.status, 'paid Total: $0');
 });
 
-test('the account scope is explicit: platforms name an account, Direct forbids one, and a refresh keeps the same scope and store', async t => {
+test('the account scope is explicit: platforms name an account, a single account forbids one, and a refresh keeps the same scope and store', async t => {
   for (const type of ['saas', 'marketplace'] as const) {
     const f = fixture(t, `integration_type = '${type}'\ncurrent_account = 'acct_sticky'\n`);
     f.respond({ reconcile: [{ stdout: full({ provenance: provenance({ complete: false }, { integration_type: type, acting_account: 'acct_a' }) }) }] });
     const dbPath = join(f.home, 'other.db');
     const result = await f.read({ accountId: 'acct_a', dbPath });
     const output = reconcileResultLines(result).join('\n');
-    assert.match(output, /Acting account: acct_a/);
+    assert.match(output, type === 'saas' ? /· SaaS · Acting account: acct_a$/m : /· Marketplace · Acting account: acct_a$/m);
     assert.match(output, /Refresh command: .*--account acct_a --db .*other\.db/);
     assert.doesNotMatch(output, /acct_sticky/);
     assert.deepEqual(f.calls().map(call => call.args.slice(3)), [['--account', 'acct_a', '--db', dbPath]]);
     const missing = previewReconcileForWorkbench({ environment: 'sandbox', mode: 'all' }, f.env);
     assert.ok(!missing.ok && /embedded account ID/.test(missing.message));
   }
-  const direct = fixture(t);
-  const refused = await direct.read({ accountId: 'acct_a' });
+  const single = fixture(t);
+  const refused = await single.read({ accountId: 'acct_a' });
   assert.equal(refused.code, 2);
-  assert.match(refused.lines.join('\n'), /Direct accounts cannot use --account/);
-  assert.deepEqual(direct.calls(), []);
+  assert.match(refused.lines.join('\n'), /Only a SaaS or Marketplace platform uses --account/);
+  assert.deepEqual(single.calls(), []);
 });
 
 test('a key or host for the other environment, and unsafe values, stop before the preview and the CLI', async t => {
@@ -330,8 +329,10 @@ test('the read and the refresh are approved separately, both start on Cancel, an
 
   const readOnly = await flow([pick(0), pick(1), pick(0)]);
   assert.equal(shown(readOnly.seen[2]!), 'Cancel');
-  assert.match(readOnly.seen[1]!.lines!.join('\n'), /separate --db for each Direct merchant[\s\S]*create the local store.*upgrade its schema.*0600/);
-  assert.match(readOnly.seen[2]!.lines!.join('\n'), /separate --db for each Direct merchant[\s\S]*Writes: .*local SQLite file .*data\.db, scoped to Sandbox/);
+  const [read, refresh] = readOnly.seen.slice(1).map(view => view.lines!.join('\n'));
+  assert.match(read!, /create the local store.*upgrade its schema.*0600/);
+  assert.match(refresh!, /^Writes: .*local SQLite file .*data\.db, scoped to Sandbox$/m);
+  assert.doesNotMatch(`${read}\n${refresh}`, /Direct|Scope:|--db|merchant/);
   assert.deepEqual(f.calls().map(call => call.args[0]), ['reconcile']);
   rmSync(f.log);
 
@@ -444,7 +445,7 @@ test('plain and --json results keep their exact text', async t => {
   });
   f.respond({ reconcile: [{ stdout: store }] });
   const dashboard = 'https://dashboard.straddle.com/payments';
-  const scope = 'Sandbox (https://sandbox.straddle.com) · Direct · Acting account: none · Profile: none · Use a separate --db for each Direct merchant. The CLI separates environments only.';
+  const scope = 'Sandbox (https://sandbox.straddle.com)';
   const basis = 'Matched by funding event ID at sync time, not payment creation date. Local snapshot, not a live balance.';
   const warnings = [
     'Incomplete: payments: interrupted', 'Incomplete: funding_events: forbidden', 'funding_events: denied (forbidden): HTTP 403',
@@ -467,7 +468,7 @@ test('plain and --json results keep their exact text', async t => {
   ]);
   const { out } = await command(f, { env: 'sandbox', outstanding: false }, ['1', 'y'], true);
   assert.equal(out, `${JSON.stringify({
-    schema_version: 1, ok: true, dry_run: false, definitive: false, status: 'Partial / Unverified', scope, date_basis: basis, warnings, dashboard_url: dashboard, result: store,
+    schema_version: 1, ok: true, dry_run: false, definitive: false, status: 'Partial / Unverified', scope: `${scope} · Direct · Acting account: none · Profile: none`, date_basis: basis, warnings, dashboard_url: dashboard, result: store,
   }, null, 2)}\n`);
 });
 

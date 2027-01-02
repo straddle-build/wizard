@@ -56,13 +56,12 @@ process.exitCode = ${code};
   return { home, log, env, respond, calls, screens, options };
 }
 
-test('a direct charge preview runs only the displayed masked command and prints the evidence in the terminal', async t => {
+test('a charge preview for a single account runs only the displayed masked command and prints the evidence in the terminal', async t => {
   const f = fixture(t);
   const result = await runInvestigation(f.options);
   const preview = f.screens[0]!.lines!.join('\n');
   assert.equal(f.screens[0]!.lines![0], 'Environment: Sandbox (STRADDLE_ENVIRONMENT=sandbox)');
   assert.match(preview, /may repeat this read up to 3 times after HTTP 429 or 5xx/);
-  assert.match(preview, /Direct account \(no Straddle-Account-Id header\)/);
   assert.match(preview, /straddle charges get chg_abc --data-source live --json --no-cache --no-input/);
   assert.match(preview, /Terminal only.*no LLM context.*no local sync/);
   assert.match(preview, /masked paykey.*status_details/);
@@ -72,12 +71,12 @@ test('a direct charge preview runs only the displayed masked command and prints 
   }]);
   const output = result.lines.join('\n');
   assert.equal(result.code, 0, output);
-  for (const fact of ['Sandbox', 'Direct', 'live', 'masked read', 'no local sync', 'chg_abc', 'failed', '1234', 'USD',
+  for (const fact of ['Sandbox', 'live', 'masked read', 'no local sync', 'chg_abc', 'failed', '1234', 'USD',
     '2026-09-01', '2026-08-31T12:30:00Z', 'order-7', 'R01', 'insufficient_funds', 'bank', 'Not enough funds',
     '2026-09-02T10:00:00Z', 'req_sandbox', '2026-09-02T12:30:00Z']) assert.ok(output.includes(fact), output);
   assert.equal(result.dashboardUrl, 'https://dashboard.straddle.com/payments');
   assert.ok(output.includes('Dashboard: https://dashboard.straddle.com/payments · Select Sandbox and the matching account in the Dashboard. Filter or open the payment from the Payments list.'), output);
-  assert.doesNotMatch(preview + output, /sk_test_|secret|Do not display|123456789|--account|retried|Production/i);
+  assert.doesNotMatch(preview + output, /sk_test_|secret|Do not display|123456789|--account|retried|Production|\bDirect\b|Scope:/i);
 });
 
 test('SaaS and marketplace payouts use the explicit tenant, never the other sticky account', async t => {
@@ -215,7 +214,7 @@ test('the picker asks for the environment first, then the integration and an exp
     assert.deepEqual(f.screens[0]!.items?.map(item => item.label), ['Sandbox', 'Production']);
     assert.equal(f.screens[0]!.index, 0);
     assert.deepEqual(f.screens[1]!.items?.map(item => item.label), ['Charge by ID', 'Payout by ID', 'Search recent payments']);
-    assert.match(f.screens[2]!.items!.map(item => item.label).join(' '), /Direct.*SaaS.*Marketplace/);
+    assert.match(f.screens[2]!.items!.map(item => item.label).join(' '), /Your account.*SaaS.*Marketplace/);
     assert.match(f.screens[3]!.title, /account/i);
     assert.match(f.screens[4]!.lines!.join('\n'), /SaaS.*tenantA/);
     assert.equal(f.calls()[0].environment, environment);
@@ -348,12 +347,12 @@ test('--env chooses the environment before the shell does, and each preview name
     assert.deepEqual(f.calls(), [{
       args: ['charges', 'get', 'chg_abc', '--data-source', 'live', '--json', '--no-cache', '--no-input'], environment, base: origin,
     }]);
-    assert.match(result.lines[0]!, new RegExp(`^${label} · Direct account`));
+    assert.match(result.lines[0]!, new RegExp(`^${label}$`));
     assert.doesNotMatch(review!.lines!.join('\n') + result.lines.join('\n'), environment === 'production' ? /Sandbox|sk_live_/ : /Production|sk_test_/i);
   }
 });
 
-test('Production keeps the account scoping: platforms read only the explicit --account and Direct forbids it', async t => {
+test('Production keeps the account scoping: platforms read only the explicit --account and a single account forbids it', async t => {
   const sticky = "integration_type = 'marketplace'\ncurrent_account = 'tenantB'";
   const platform = fixture(t, sticky);
   platform.env.STRADDLE_API_KEY = 'sk_live_synthetic';
@@ -534,7 +533,7 @@ test('incomplete live data names missing evidence and strips control sequences a
   assert.doesNotMatch(output, /private-value|\x1b|undefined|null/);
 });
 
-test('the saved platform scope reads as Direct or platform with its acting account, and an unreadable scope names the fix', t => {
+test('the saved platform scope reads as a single account or a platform with its acting account, and an unreadable scope names the fix', t => {
   assert.deepEqual(readPlatformScope(fixture(t).env), { integrationType: 'direct' });
   assert.deepEqual(readPlatformScope(fixture(t, '').env), {});
   assert.deepEqual(readPlatformScope(fixture(t, "integration_type = 'saas'\ncurrent_account = 'tenantB'").env), { integrationType: 'saas', currentAccount: 'tenantB' });
@@ -545,11 +544,11 @@ test('the saved platform scope reads as Direct or platform with its acting accou
   }
 });
 
-test('a prepared lookup previews the exact command it then runs, inheriting a saved Direct scope', async t => {
+test('a prepared lookup previews the exact command it then runs, inheriting a saved single-account scope', async t => {
   const f = fixture(t);
   const prepared = prepareInvestigation({ environment: 'sandbox', target: { kind: 'charge', id: 'chg_abc' } }, f.env);
   assert.ok(prepared.ok);
-  assert.match(prepared.previewLines.join('\n'), /Scope: Direct account[\s\S]*straddle charges get chg_abc --data-source live --json --no-cache --no-input/);
+  assert.match(prepared.previewLines.join('\n'), /straddle charges get chg_abc --data-source live --json --no-cache --no-input/);
   assert.equal(existsSync(f.log), false, 'preparing sends nothing');
   const result = await executeInvestigation(prepared.plan, f.env, f.options.cli);
   assert.equal(result.code, 0, result.lines.join('\n'));
@@ -584,9 +583,9 @@ test('a lookup with an unsafe target, scope, key or host is never prepared, and 
     ["integration_type = 'saas'", { target: payment }, {}, /SaaS embedded account ID.*explicit --account/],
     ["integration_type = 'saas'", { target: payment, accountId: '' }, {}, /--account requires/],
     ["integration_type = 'saas'", { target: payment, integrationType: 'direct' }, {}, /conflicts with platform\.toml/],
-    ["integration_type = 'account'", { target: payment, accountId: 'tenantA' }, {}, /Direct accounts cannot use --account/],
+    ["integration_type = 'account'", { target: payment, accountId: 'tenantA' }, {}, /Only a SaaS or Marketplace platform uses --account/],
     ["current_account = 'tenantB'", { target: payment, integrationType: 'direct' }, {}, /saved acting account/],
-    ['', { target: payment }, {}, /Choose a Direct account, or a SaaS or Marketplace platform/],
+    ['', { target: payment }, {}, /Choose your account, or a SaaS or Marketplace platform/],
     [undefined, { target: { kind: 'charge', id: '--evil' } }, {}, /Use investigate charge <id>|leading dash/],
     [undefined, { target: { kind: 'charge', id: 'sk_test_abc' } }, {}, /Remove credentials/],
     [undefined, { target: { kind: 'payments', limit: 26 } }, {}, /1 to 25/],
@@ -745,7 +744,7 @@ test('plain investigate asks for the environment, payment and scope, reads after
     [/Which environment[\s\S]*1\) Sandbox[\s\S]*2\) Production[\s\S]*> /, '\n'],
     [/Charge by ID[\s\S]*Payout by ID[\s\S]*Search recent payments[\s\S]*> /, '1\n'],
     [/Enter the Sandbox charge ID[\s\S]*> /, 'chg_abc\n'],
-    [/Direct account[\s\S]*Platform \(SaaS\)[\s\S]*> /, '2\n'],
+    [/Your account[\s\S]*Platform \(SaaS\)[\s\S]*> /, '2\n'],
     [/requires an explicit --account[\s\S]*embedded account ID[\s\S]*> /, 'tenantA\n'],
     [/account tenantA[\s\S]*Read once in Sandbox\? \(y\/N\)[\s\S]*> /, 'y\n'],
   ]);

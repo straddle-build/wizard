@@ -114,7 +114,7 @@ export const LOOKUP_TARGETS: readonly { readonly value: LiveLookupSubmitPayload[
 ];
 
 export const LOOKUP_SCOPES: readonly { readonly value: LiveLookupIntegration; readonly label: string }[] = [
-  { value: 'direct', label: 'Direct account' },
+  { value: 'direct', label: 'Your account' },
   { value: 'saas', label: 'Platform (SaaS)' },
   { value: 'marketplace', label: 'Platform (Marketplace)' },
 ];

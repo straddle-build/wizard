@@ -33,7 +33,7 @@ export const environments = {
     preview: 'Environment: PRODUCTION (STRADDLE_ENVIRONMENT=production — live account, read-only)',
   },
 } as const;
-export const integrations = { direct: 'Direct', saas: 'SaaS', marketplace: 'Marketplace' };
+export const integrations = { direct: 'Your account', saas: 'SaaS', marketplace: 'Marketplace' };
 const filters = ['external-id', 'customer-id', 'payment-status', 'payment-type'] as const;
 const statuses = ['created', 'scheduled', 'failed', 'cancelled', 'on_hold', 'pending', 'paid', 'reversed', 'validating'];
 const paymentTypes = ['charge', 'payout'];
@@ -231,8 +231,8 @@ export function scopeFor(
   const integrationType = requested ?? type;
   if (!integrationType) return { missing: 'integration-type' };
   if (integrationType === 'direct') {
-    if (accountId !== undefined) throw new InvalidInput('Direct accounts cannot use --account. Remove it to continue.');
-    if (!type && current) throw new InvalidInput('The CLI has a saved acting account. Check `straddle setup` before a Direct read.');
+    if (accountId !== undefined) throw new InvalidInput('Only a SaaS or Marketplace platform uses --account. Remove it to continue.');
+    if (!type && current) throw new InvalidInput('The CLI has a saved acting account. Check `straddle setup` before you read your own account.');
     return { integrationType };
   }
   return accountId === undefined ? { missing: 'account', integrationType } : { integrationType, accountId: account(accountId) };
@@ -243,7 +243,7 @@ export function completeScope(context: PlatformContext, requested: IntegrationTy
   if (!('missing' in scope)) return scope;
   throw new InvalidInput(scope.missing === 'account'
     ? `Enter the ${integrations[scope.integrationType]} embedded account ID. This read requires an explicit --account.`
-    : 'Choose a Direct account, or a SaaS or Marketplace platform.');
+    : 'Choose your account, or a SaaS or Marketplace platform.');
 }
 
 export async function chooseScope(
@@ -254,7 +254,7 @@ export async function chooseScope(
       const choices = accountId === undefined ? ['direct', 'saas', 'marketplace'] as const : ['saas', 'marketplace'] as const;
       const pick = await show({
         kind: 'menu', title: `Which ${label} integration do you use?`, items: choices.map(key => ({
-          label: key === 'direct' ? 'Direct account' : `Platform (${integrations[key]})`,
+          label: key === 'direct' ? integrations[key] : `Platform (${integrations[key]})`,
         }))
       });
       if (pick.kind !== 'choose') return;
@@ -268,22 +268,22 @@ export async function chooseScope(
   return scope;
 }
 
-function scopeLabel(scope: PlatformScope) {
-  return scope.integrationType === 'direct' ? 'Direct account (no Straddle-Account-Id header)'
-    : `Platform (${integrations[scope.integrationType]}) · account ${scope.accountId}`;
+// A business with its own account has no scope to name.
+function platformLabel({ integrationType, accountId }: PlatformScope): string[] {
+  return accountId === undefined ? [] : [`Platform (${integrations[integrationType]}) · account ${accountId}`];
 }
 
 export function loopbackUrl(env: NodeJS.ProcessEnv) {
   return env.STRADDLE_BASE_URL?.startsWith('http:') ? env.STRADDLE_BASE_URL : undefined;
 }
 
-// Where a command runs: the pinned environment, any loopback host, and the account.
+// Where a command runs: the pinned environment, any loopback host, and a platform's account.
 export function scopePreview(environment: EnvironmentName, scope: PlatformScope, env: NodeJS.ProcessEnv): string[] {
   const loopback = loopbackUrl(env);
   return [
     environments[environment].preview,
     ...(loopback ? [`Loopback target: ${redact(sanitize(loopback))}`] : []),
-    `Scope: ${scopeLabel(scope)}`,
+    ...platformLabel(scope).map(label => `Scope: ${label}`),
   ];
 }
 
@@ -361,7 +361,7 @@ function formatResult(plan: InvestigationPlan, stdout: string, stderr: string): 
   const unexpected = { code: 1, lines: [`Unexpected response. The CLI did not return the requested live payment data. ${checkAuth(plan)}`] };
   if (field(field(envelope, 'meta'), 'source') !== 'live') return unexpected;
   const lines = [
-    `${environments[plan.environment].label} · ${scopeLabel(plan)}`, 'Source: live · straddle CLI · masked read · no local sync',
+    [environments[plan.environment].label, ...platformLabel(plan)].join(' · '), 'Source: live · straddle CLI · masked read · no local sync',
     `Request ID: ${detail(field(meta, 'api_request_id'))} · Timestamp: ${detail(field(meta, 'api_request_timestamp'))}`,
   ];
   const isPayment = (item: unknown) => Boolean(item) && typeof item === 'object' && !Array.isArray(item);

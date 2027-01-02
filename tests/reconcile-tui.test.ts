@@ -137,11 +137,18 @@ test('the reconcile approval names what it reads and may write, starts on Cancel
     [['enter', 'type acct_9', 'enter'], 'saas', ' --account acct_9'],
     [['enter', 'down', 'down', 'enter', 'type acct_7', 'enter'], '', ' --account acct_7'],
   ] as const) {
-    const { h, arrive, ran } = await mount(t, { platform: platform && `integration_type = '${platform}'\n` });
+    const account = args.split('--account ')[1];
+    const { h, arrive, ran } = await mount(t, {
+      platform: platform && `integration_type = '${platform}'\n`, stores: [full({ provenance: provenance({}, { acting_account: account ?? null }) })],
+    });
+    const namesAccount = () => {
+      if (account) assert.match(flat(h), new RegExp(`Account:? ${account}`));
+      else assert.doesNotMatch(flat(h), /\bDirect\b|another|Account:? /);
+    };
     press(h, ...OPEN);
     for (const step of form) step.startsWith('type ') ? h.type(step.slice(5)) : h.press(step);
     for (const fact of [join('~', '.local', 'share', 'straddle', 'data.db'), 'May create, upgrade', 'owner-only (0600)', `straddle reconcile --json --no-input${args}`]) h.assertContains(fact);
-    assert.equal(h.contains("another Direct account's records"), platform === 'account');
+    namesAccount();
     press(h, 'enter');
     h.assertAbsent('owner-only (0600)');
     assert.deepEqual(ran(), [], 'Cancel is preselected');
@@ -150,6 +157,9 @@ test('the reconcile approval names what it reads and may write, starts on Cancel
     press(h, 'down', 'enter');
     await arrive();
     assert.deepEqual(ran(), [`reconcile${args}`]);
+    h.press('f7');
+    h.assertContains('Inspector');
+    namesAccount();
   }
 });
 
@@ -374,8 +384,8 @@ test('the Inspector names the scope, the sync times, the store, the command and 
   const { h } = await inspected(t, [store]);
   const seen = beside(h);
   for (const fact of [
-    'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'Direct', 'Profile: work', join('~', '.local', 'share', 'straddle', 'data.db'),
-    "can hold another Direct account's records", 'Event ID at the last sync, not live', 'straddle reconcile --json --no-input',
+    'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'Profile: work', join('~', '.local', 'share', 'straddle', 'data.db'),
+    'Event ID at the last sync, not live', 'straddle reconcile --json --no-input',
     'funding_events sync: capped (max_pages_cap_hit).', PAYMENTS_PAGE,
   ]) assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
 });
@@ -388,9 +398,9 @@ test('the Inspector groups its facts, leaves out what goes without saying, and b
   const [record, sync, source, warnings] = rows().join('\n').trim().split(/\n{2,}/).map(group => group.split('\n'));
   assert.deepEqual(record!.slice(-3), ['https://dashboard.straddle.com/', 'charges/', uuid(10)]);
   assert.match(sync!.join(' '), /^Payments sync: .*Funding events sync: Capped.*Matched by: /);
-  assert.match(source!.join(' '), /^Account: Direct\. The store can hold another Direct account's records.*Store: .*Ran: straddle reconcile/);
+  assert.match(source!.join(' '), /^Store: .*Ran: straddle reconcile/);
   assert.equal(warnings![0], 'CLI warnings');
-  for (const silent of ['None', 'Environment', 'Host']) h.assertAbsent(silent);
+  for (const silent of ['None', 'Environment', 'Host', 'Account:']) h.assertAbsent(silent);
 
   press(h, 'f10', 'down', 'enter');
   assert.match(rows().join(' '), /Environment: Sandbox/, 'a shell set to Production does not rename the approved environment');
@@ -463,7 +473,7 @@ test('refreshing needs its own approval, then reconciles the same target again',
   const { h, arrive, ran } = await reconciled(t, { stores: [CAPPED, full()] });
   assert.deepEqual(ran(), ['reconcile'], 'approving the read never starts a sync');
   press(h, 'y');
-  assert.match(flat(h), /Every payment and funding event.*~\S+data\.db.*another Direct account's records.*straddle sync --resources payments,funding-events --full --max-pages 0/);
+  assert.match(flat(h), /Every payment and funding event.*~\S+data\.db Runs:? straddle sync --resources payments,funding-events --full --max-pages 0/);
   press(h, 'enter');
   assert.deepEqual(ran(), ['reconcile'], 'Cancel is preselected');
   h.assertContains('! Partial');

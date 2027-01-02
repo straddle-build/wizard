@@ -10,7 +10,7 @@ import { field, parseJson, text } from './json.ts';
 import type { WizardEnvironment } from './programs.ts';
 import { ContractError, optionalText, parseReconciliation, type ReconcileMode } from './reconcile-records.ts';
 import {
-  buildReport, DATE_BASIS, DIRECT_SCOPE, limited, reportDocument, reportLines, scopeLabel, STATUS_LABELS, syncIssues,
+  buildReport, DATE_BASIS, jsonScope, limited, reportDocument, reportLines, STATUS_LABELS, syncIssues,
   type ReconcileIssue, type ReconcileReport,
 } from './reconcile-report.ts';
 import { bundledCliBinary } from './straddle-cli.ts';
@@ -364,22 +364,17 @@ async function askPayload(values: ReconcileValues, env: NodeJS.ProcessEnv, show:
   return scope && { environment, ...selection, ...scope, dbPath: values.db };
 }
 
-function scopeLines({ environment, scope, child }: StoreTarget): string[] {
-  const lines = scopePreview(environment, scope, child);
-  return scope.integrationType === 'direct' ? [...lines, `Direct: ${DIRECT_SCOPE}`] : lines;
-}
-
 const readLines = (plan: Plan) => [
-  ...scopeLines(plan),
+  ...scopePreview(plan.environment, plan.scope, plan.child),
   `Local store: ${plan.storePath}`,
   'Writes: the CLI can create the local store, upgrade its schema and set owner-only permissions (0600).',
   `Command: ${command(plan.args)}`,
 ];
 
 const refreshLines = (target: StoreTarget, args: readonly string[]) => [
-  ...scopeLines(target),
+  ...scopePreview(target.environment, target.scope, target.child),
   'Reads: every page of payments and funding events from Straddle. No payment is created or changed',
-  `Writes: synced payments and funding-events to the local SQLite file ${target.storePath}, scoped to ${target.label} · ${target.accountId ? `account ${target.accountId}` : 'Direct (environment only)'}`,
+  `Writes: synced payments and funding-events to the local SQLite file ${target.storePath}, scoped to ${target.label}${target.accountId ? ` · account ${target.accountId}` : ''}`,
   `Command: ${command(args)}`,
   'Then: repeats the reconcile read you approved',
 ];
@@ -481,7 +476,7 @@ function reconcileJson({ result, output }: ReadResult, dryRun: boolean) {
   if (code) return { ...base, error: { message: lines.join('\n') } };
   if (!summary) return { ...base, definitive, message: lines.join('\n') };
   return {
-    ...base, definitive, status: STATUS_LABELS[summary.status], scope: scopeLabel(summary), date_basis: DATE_BASIS, warnings: summary.warnings,
+    ...base, definitive, status: STATUS_LABELS[summary.status], scope: jsonScope(summary), date_basis: DATE_BASIS, warnings: summary.warnings,
     dashboard_url: dashboardUrl ?? null, result: output,
   };
 }

@@ -5,7 +5,6 @@ import type { Bucket, FundingEvent, Payment, Provenance, Reconciliation, Reconci
 import type { ScrollbackDocument, ScrollbackSection } from './tui-scrollback.ts';
 
 export const DATE_BASIS = 'Matched by funding event ID at sync time, not payment creation date. Local snapshot, not a live balance.';
-export const DIRECT_SCOPE = 'Use a separate --db for each Direct merchant. The CLI separates environments only.';
 const MAX_SYNC_AGE = 24 * 60 * 60 * 1000;
 const REQUIRED_RESOURCES = ['payments', 'funding_events'];
 const MAX_GROUPS = 50;
@@ -293,10 +292,16 @@ const warningsOf = ({ reconciliation: { events, provenance }, stale, partialRefr
     [`Funding event ${detail(id)} has no record in the local store, so its amount is unknown, not zero.`]),
 ];
 
-export const scopeLabel = ({ environment, host, scope, profile }: ReconcileSummary) => [
-  `${environments[environment].label} (${host})`, integrations[scope.integrationType],
+const scopeLabel = ({ environment, host, scope, profile }: ReconcileSummary) => [
+  `${environments[environment].label} (${host})`,
+  ...(scope.accountId ? [integrations[scope.integrationType], `Acting account: ${detail(scope.accountId)}`] : []),
+  ...(profile ? [`Profile: ${profile}`] : []),
+].join(' · ');
+
+// The `scope` value of --json, which scripts read: it names every part, even one that is not set.
+export const jsonScope = ({ environment, host, scope, profile }: ReconcileSummary) => [
+  `${environments[environment].label} (${host})`, scope.accountId ? integrations[scope.integrationType] : 'Direct',
   `Acting account: ${scope.accountId ? detail(scope.accountId) : 'none'}`, `Profile: ${profile ?? 'none'}`,
-  ...(scope.integrationType === 'direct' ? [DIRECT_SCOPE] : []),
 ].join(' · ');
 
 const paymentLine = ({ type, id, status, amount, dashboardUrl }: ReconcilePayment) =>

@@ -135,7 +135,7 @@ function sourceFacts({ environment, host, scope, profile, store, command }: Reco
     // The status line names it too, but not under a dialog, where the shell names another.
     ...(environment === shell ? [] : [{ label: 'Environment', text: environmentLabel(environment) }]),
     ...(host === environments[environment].origin ? [] : [{ label: 'Host', text: host, tone: 'warning' } as const]),
-    { label: 'Account', text: scope.accountId ?? "Direct. The store can hold another Direct account's records, so give each account its own --db file." },
+    ...(scope.accountId ? [{ label: 'Account', text: scope.accountId }] : []),
     ...(profile ? [{ label: 'Profile', text: profile }] : []),
     { label: 'Store', text: store },
     { label: 'Ran', text: command },

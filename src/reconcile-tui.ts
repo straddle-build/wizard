@@ -116,9 +116,6 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
 
 type Target = Extract<ReconcilePreview, { ok: true }>;
 
-// The CLI separates a store by environment only, so nothing stops two Direct accounts from sharing one.
-const sharedStore = ({ scope }: Target) => scope.integrationType === 'direct' ? ["May hold another Direct account's records"] : [];
-
 // The account and the host show only when they are not the usual ones.
 const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
   ...(scope.accountId ? [{ label: 'Account', text: scope.accountId }] : []),
@@ -127,10 +124,10 @@ const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
 ];
 
 const readNotes = (target: Target): Note[] =>
-  [{ label: 'Reads', text: [target.store, 'May create, upgrade or make this file owner-only (0600)', ...sharedStore(target)] }, ...targetNotes(target)];
+  [{ label: 'Reads', text: [target.store, 'May create, upgrade or make this file owner-only (0600)'] }, ...targetNotes(target)];
 
 const refreshNotes = (target: Target): Note[] =>
-  [{ label: 'Downloads', text: 'Every payment and funding event' }, { label: 'Saves to', text: [target.store, ...sharedStore(target)] }, ...targetNotes(target)];
+  [{ label: 'Downloads', text: 'Every payment and funding event' }, { label: 'Saves to', text: target.store }, ...targetNotes(target)];
 
 function askToReconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload) {
   const checked = ctx.preview(request);

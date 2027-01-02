@@ -453,7 +453,7 @@ Choose the environment with `--env sandbox` or `--env production`. With no argum
 
 In a full-screen terminal, a form asks for whatever the command leaves out. To start it from Home, search for **Check payment status** in the command palette. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
 
-The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the account scope and the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
+The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. Only SaaS and Marketplace platforms use `--account`. They must pass `--account <id>` or enter the embedded account in the picker.
 
 `investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
 
@@ -477,9 +477,7 @@ straddle-wizard reconcile --outstanding
 
 In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press Enter. Choose all funding events, outstanding payments, or one funding event, then press `L`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
 
-Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
-
-For Direct accounts, the CLI separates records by environment, not by merchant or API key. If you work with multiple Direct merchants, use a separate `--db` file for each. Wizard can't verify which merchant owns a shared file.
+Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`. Leave it out for your own account. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
 
 Wizard names the environment, the local store, and the command, plus the account for a platform, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
 
@@ -489,7 +487,7 @@ When you choose all funding events, the table shows one row per event and a row 
 
 - Press Enter on a row to list its payments, and Esc to go back. A single funding event or the outstanding payments open on that list.
 - Press `O` to open the highlighted payment in the Dashboard, or the payments list when the payment has no page of its own.
-- Press `F7` for the sync time of payments and funding events, the account, the store file, the command, and the CLI's own warnings.
+- Press `F7` for the sync time of payments and funding events, a platform's embedded account, the store file, the command, and the CLI's own warnings.
 
 `straddle-wizard reconcile` prints up to 50 funding events, 20 payments per event, and 20 outstanding payments. Use `--json` for the full list. With `--plain`, it prints text with amounts in cents.
 
@@ -514,7 +512,7 @@ After a successful refresh, Wizard repeats the read you approved. If Straddle de
 
 Reading records needs an interactive terminal. With `--json`, Wizard asks its questions on stderr and prints one JSON document on stdout, without offering a refresh. Check that `definitive` is `true` before you use an amount from `result`.
 
-`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It defaults to Direct when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
+`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It uses your own account when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
 
 ### Verified Dashboard links and browser handoffs
 

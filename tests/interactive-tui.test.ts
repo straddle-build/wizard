@@ -291,7 +291,7 @@ async function lookup(
 
 test('Live Lookup asks only what setup has not settled, and reads nothing until Cancel is left behind', rich, async () => {
   const { h, answers } = await lookup();
-  for (const settled of ['Environment', 'Direct account', 'Platform (SaaS)', 'Account ID']) h.assertAbsent(settled);
+  for (const settled of ['Environment', 'Your account', 'Platform (SaaS)', 'Account ID']) h.assertAbsent(settled);
   h.press('l');
   h.assertContains(COMMAND);
   h.press('enter');
@@ -323,7 +323,7 @@ test('Live Lookup needs an ID for one payment and an account for a platform', ri
 
 test('Live Lookup asks for the environment and scope when nothing sets them, and starts at the preview when everything does', rich, async () => {
   const asked = await lookup({ environment: undefined, scopeInfo: {} }, VIEWPORTS.tiny);
-  for (const field of ['Environment', 'Production (read-only)', 'Recent 10 payments', 'Direct account']) asked.h.assertContains(field);
+  for (const field of ['Environment', 'Production (read-only)', 'Recent 10 payments', 'Your account']) asked.h.assertContains(field);
   asked.h.press('shift+tab');
   asked.h.press('down');
   asked.h.press('l');
