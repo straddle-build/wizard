@@ -468,7 +468,7 @@ test('plain and --json results keep their exact text', async t => {
   ]);
   const { out } = await command(f, { env: 'sandbox', outstanding: false }, ['1', 'y'], true);
   assert.equal(out, `${JSON.stringify({
-    schema_version: 1, ok: true, dry_run: false, definitive: false, status: 'Partial / Unverified', scope: `${scope} · Direct · Acting account: none · Profile: none`, date_basis: basis, warnings, dashboard_url: dashboard, result: store,
+    schema_version: 1, ok: true, dry_run: false, definitive: false, status: 'Partial / Unverified', scope, date_basis: basis, warnings, dashboard_url: dashboard, result: store,
   }, null, 2)}\n`);
 });
 

@@ -10,7 +10,7 @@ import { field, parseJson, text } from './json.ts';
 import type { WizardEnvironment } from './programs.ts';
 import { ContractError, optionalText, parseReconciliation, type ReconcileMode } from './reconcile-records.ts';
 import {
-  buildReport, DATE_BASIS, jsonScope, limited, reportDocument, reportLines, STATUS_LABELS, syncIssues,
+  buildReport, DATE_BASIS, limited, reportDocument, reportLines, scopeLabel, STATUS_LABELS, syncIssues,
   type ReconcileIssue, type ReconcileReport,
 } from './reconcile-report.ts';
 import { bundledCliBinary } from './straddle-cli.ts';
@@ -476,7 +476,7 @@ function reconcileJson({ result, output }: ReadResult, dryRun: boolean) {
   if (code) return { ...base, error: { message: lines.join('\n') } };
   if (!summary) return { ...base, definitive, message: lines.join('\n') };
   return {
-    ...base, definitive, status: STATUS_LABELS[summary.status], scope: jsonScope(summary), date_basis: DATE_BASIS, warnings: summary.warnings,
+    ...base, definitive, status: STATUS_LABELS[summary.status], scope: scopeLabel(summary), date_basis: DATE_BASIS, warnings: summary.warnings,
     dashboard_url: dashboardUrl ?? null, result: output,
   };
 }

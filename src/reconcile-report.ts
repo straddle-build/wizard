@@ -292,16 +292,10 @@ const warningsOf = ({ reconciliation: { events, provenance }, stale, partialRefr
     [`Funding event ${detail(id)} has no record in the local store, so its amount is unknown, not zero.`]),
 ];
 
-const scopeLabel = ({ environment, host, scope, profile }: ReconcileSummary) => [
+export const scopeLabel = ({ environment, host, scope, profile }: ReconcileSummary) => [
   `${environments[environment].label} (${host})`,
   ...(scope.accountId ? [integrations[scope.integrationType], `Acting account: ${detail(scope.accountId)}`] : []),
   ...(profile ? [`Profile: ${profile}`] : []),
-].join(' · ');
-
-// The `scope` value of --json, which scripts read: it names every part, even one that is not set.
-export const jsonScope = ({ environment, host, scope, profile }: ReconcileSummary) => [
-  `${environments[environment].label} (${host})`, scope.accountId ? integrations[scope.integrationType] : 'Direct',
-  `Acting account: ${scope.accountId ? detail(scope.accountId) : 'none'}`, `Profile: ${profile ?? 'none'}`,
 ].join(' · ');
 
 const paymentLine = ({ type, id, status, amount, dashboardUrl }: ReconcilePayment) =>
