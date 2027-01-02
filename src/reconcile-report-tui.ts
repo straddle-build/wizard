@@ -1,5 +1,7 @@
 import { text, truncate, widthOf, type Frame, type Rect } from 'tui';
 import { drawButtons, drawInspectorFacts, type Fact, type ViewAction } from './interactive-host.ts';
+import { linkLines } from './interactive-models.ts';
+import { environments } from './investigate.ts';
 import { drawNotes, layoutNotes, type Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
 import type { RecordBrowser } from './reconcile-browser.ts';
@@ -124,26 +126,31 @@ function resourceFact({ resource, status, lastSyncedAt, reason, detail }: Resour
   };
 }
 
-const BLANK: Fact = { label: '', text: '' };
-const BASIS: readonly Fact[] = [
-  { label: 'Matched by', text: 'Funding event ID at sync time, not payment creation date' },
-  { label: 'Amounts', text: 'From the last sync, not a live balance' },
-];
+const BASIS: Fact = { label: 'Matched by', text: 'Event ID at the last sync, not live' };
 
-const sourceFacts = ({ environment, host, scope, profile, resources, store, command }: ReconcileSummary): Fact[] => [
-  ...resources.map(resourceFact),
-  { label: 'Environment', text: `${environmentLabel(environment)} (${host})` },
-  { label: 'Account', text: scope.accountId ?? "Direct. The store can hold another Direct account's records, so give each account its own --db file." },
-  { label: 'Profile', text: profile ?? 'None' },
-  { label: 'Store', text: store },
-  ...BASIS,
-  { label: 'Ran', text: command },
-];
+// The host shows only when it is not the environment's own, such as a loopback server.
+function sourceFacts({ environment, host, scope, profile, store, command }: ReconcileSummary, shell: WizardEnvironment): Fact[] {
+  return [
+    // The status line names it too, but not under a dialog, where the shell names another.
+    ...(environment === shell ? [] : [{ label: 'Environment', text: environmentLabel(environment) }]),
+    ...(host === environments[environment].origin ? [] : [{ label: 'Host', text: host, tone: 'warning' } as const]),
+    { label: 'Account', text: scope.accountId ?? "Direct. The store can hold another Direct account's records, so give each account its own --db file." },
+    ...(profile ? [{ label: 'Profile', text: profile }] : []),
+    { label: 'Store', text: store },
+    { label: 'Ran', text: command },
+  ];
+}
+
+// A blank row sets each group apart.
+const grouped = (groups: readonly (readonly Fact[])[]): Fact[] =>
+  groups.filter(group => group.length).flatMap((group, i) => i ? [{ label: '', text: '' }, ...group] : group);
 
 const messageNotes = (title: string, messages: readonly string[] = []): Note[] =>
   messages.length ? [{ text: '' }, { text: title, tone: 'paper' }, ...messages.map((message): Note => ({ text: message, bullet: true }))] : [];
 
 interface Inspected {
+  // What the shell is set to now.
+  readonly environment: WizardEnvironment;
   readonly summary?: ReconcileSummary;
   // What O opens. A toast is too short for it when no browser opens.
   readonly url?: string;
@@ -152,8 +159,10 @@ interface Inspected {
   readonly sync?: Pick<ReconcileSyncResult, 'warnings' | 'progress'>;
 }
 
-export function drawReconcileInspector(frame: Frame, rect: Rect, { summary, url = '', record = [], sync }: Inspected, mono: boolean) {
-  const facts = summary ? [...record, ...(record.length ? [BLANK] : []), ...sourceFacts(summary), { label: 'Dashboard', text: url }] : BASIS;
+export function drawReconcileInspector(frame: Frame, rect: Rect, { environment, summary, url, record = [], sync }: Inspected, mono: boolean) {
+  // The last column belongs to the scrollbar.
+  const link = url ? linkLines(url, rect.columns - 1).map(line => ({ label: '', text: line })) : [];
+  const facts = summary ? grouped([[...record, ...link], [...summary.resources.map(resourceFact), BASIS], sourceFacts(summary, environment)]) : [BASIS];
   drawInspectorFacts(frame, rect, 'reconcile', facts, mono, [
     ...messageNotes('CLI warnings', summary?.warnings), ...messageNotes('Last refresh', [...(sync?.warnings ?? []), ...(sync?.progress ?? [])]),
   ]);

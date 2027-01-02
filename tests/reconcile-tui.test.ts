@@ -153,11 +153,16 @@ test('the reconcile approval names what it reads and may write, starts on Cancel
   }
 });
 
-test('an approval against a loopback host names it', rich, async t => {
-  const { h, f } = await mount(t);
-  f.env.STRADDLE_BASE_URL = 'http://127.0.0.1:8080';
+test('an approval against a loopback host names it, and so does the Inspector of its result', rich, async t => {
+  const host = 'http://127.0.0.1:8080';
+  const { h, f, arrive } = await mount(t, { stores: [full({ provenance: provenance({}, { environment: host }) })] });
+  f.env.STRADDLE_BASE_URL = host;
   press(h, ...OPEN, 'l');
-  h.assertContains('http://127.0.0.1:8080');
+  h.assertContains(host);
+  press(h, 'down', 'enter');
+  await arrive();
+  press(h, 'f7');
+  h.assertContains(`Host: ${host}`);
 });
 
 test('a missing ID, a broken setup and a refused preview are named in the form, and nothing runs', rich, async t => {
@@ -361,10 +366,26 @@ test('the Inspector names the scope, the sync times, the store, the command and 
   const { h } = await inspected(t, [store]);
   const seen = beside(h);
   for (const fact of [
-    'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'https://sandbox.straddle.com', 'Direct', 'work', join('~', '.local', 'share', 'straddle', 'data.db'),
-    "can hold another Direct account's records", 'Funding event ID at sync time', 'not a live balance', 'straddle reconcile --json --no-input',
+    'Dec 31, 2026, 13:04', 'max_pages_cap_hit', 'Direct', 'Profile: work', join('~', '.local', 'share', 'straddle', 'data.db'),
+    "can hold another Direct account's records", 'Event ID at the last sync, not live', 'straddle reconcile --json --no-input',
     'funding_events sync: capped (max_pages_cap_hit).', PAYMENTS_PAGE,
   ]) assert.ok(seen.includes(fact), `${fact}\n${h.text()}`);
+});
+
+test('the Inspector groups its facts, leaves out what goes without saying, and breaks a link only after a slash', rich, async t => {
+  const store = full({ funding_events: [deposit(uuid(1), ...payments(10, 1))], provenance: unsynced('capped', 'max_pages_cap_hit') });
+  const { h } = await reconciled(t, { stores: [store] });
+  press(h, 'f7', 'enter');
+  const rows = () => h.screen().slice(5, -1).map(line => line.split('│')[1]!.replace('┃', '').trim());
+  const [record, sync, source, warnings] = rows().join('\n').trim().split(/\n{2,}/).map(group => group.split('\n'));
+  assert.deepEqual(record!.slice(-3), ['https://dashboard.straddle.com/', 'charges/', uuid(10)]);
+  assert.match(sync!.join(' '), /^Payments sync: .*Funding events sync: Capped.*Matched by: /);
+  assert.match(source!.join(' '), /^Account: Direct\. The store can hold another Direct account's records.*Store: .*Ran: straddle reconcile/);
+  assert.equal(warnings![0], 'CLI warnings');
+  for (const silent of ['None', 'Environment', 'Host']) h.assertAbsent(silent);
+
+  press(h, 'f10', 'down', 'enter');
+  assert.match(rows().join(' '), /Environment: Sandbox/, 'a shell set to Production does not rename the approved environment');
 });
 
 test('the Inspector gives the whole ID and the columns a narrow table leaves out', rich, async t => {

@@ -187,19 +187,20 @@ export function buildOutcomesModel(input: {
 
 // ---------- Playbooks ----------
 
-// A link wider than its column breaks after a slash, never inside a word.
-function wrapLink(url: string, columns: number): string {
-  let used = 0;
-  return url.split(/(?<=\/)/).map(part => {
-    const fits = used === 0 || used + part.length <= columns;
-    used = (fits ? used : 0) + part.length;
-    return fits ? part : `<br>${part}`;
-  }).join('');
+// The lines of a link. One wider than its column breaks after a slash, never inside a word.
+export function linkLines(url: string, columns: number): string[] {
+  const lines = [''];
+  for (const part of url.split(/(?<=\/)/)) {
+    const line = lines.at(-1)!;
+    if (line && line.length + part.length > columns) lines.push(part);
+    else lines[lines.length - 1] = line + part;
+  }
+  return lines;
 }
 
 export function playbookMarkdown(guide: PlaybookGuide, columns: number): string {
   const list = (heading: string, items: readonly string[]) => [`**${heading}**`, ...items.map(item => `- ${item}`)].join('\n');
   return [
-    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), wrapLink(guide.sourceUrl, columns),
+    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), linkLines(guide.sourceUrl, columns).join('<br>'),
   ].join('\n\n');
 }

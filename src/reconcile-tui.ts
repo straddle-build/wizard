@@ -333,9 +333,10 @@ export function createReconcileView(): ReconcileView {
       return phase.kind === 'busy' ? [] : reportOf(state, ctx, phase).actions;
     },
 
-    renderInspector(frame, rect, { mono }) {
+    renderInspector(frame, rect, { environment, mono }) {
       const { phase } = state;
       drawReconcileInspector(frame, rect, {
+        environment,
         ...(phase.kind === 'result' ? { summary: phase.result.summary, url: dashboardUrl(phase), record: phase.records?.cutFacts(), sync: phase.sync } : {}),
         ...(phase.kind === 'sync' ? { sync: phase.sync } : {}),
       }, mono);
