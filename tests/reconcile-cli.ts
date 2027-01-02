@@ -1,12 +1,13 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import {
   executeReconcileForWorkbench, executeReconcileSyncForWorkbench, type ReconcileSubmitPayload, type ReconcileSyncPayload,
 } from '../src/reconcile.ts';
-import { tempDir, writeFiles } from './helpers.ts';
 
-// The Straddle CLI's own JSON for a local store, and a stand-in CLI that prints it.
+// The Straddle CLI's own JSON for a local store, and a stand-in CLI that prints it. The Node 22.18 CI job has no skills
+// checkout, which helpers.ts needs, so nothing here imports it.
 
 export const SANDBOX = 'https://sandbox.straddle.com';
 export const CHARGE = '11111111-1111-4111-8111-111111111111';
@@ -47,11 +48,15 @@ export interface Reply { stdout?: unknown; stderr?: string; code?: number }
 
 // A stand-in CLI: it logs each call and plays the next reply queued for that subcommand, repeating the last one.
 export function fixture(t: TestContext, platform = "integration_type = 'account'\n") {
-  const home = tempDir('reconcile');
+  const home = mkdtempSync(join(tmpdir(), 'wizard-reconcile-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const log = join(home, 'calls.jsonl');
   const path = join(home, 'straddle.cjs');
-  if (platform) writeFiles(home, { '.config/straddle/platform.toml': platform });
+  if (platform) {
+    const config = join(home, '.config', 'straddle');
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, 'platform.toml'), platform);
+  }
   const replies: Record<string, Reply[]> = { reconcile: [{ stdout: full() }], sync: [{ stdout: SYNC_OK }] };
   const save = () => {
     const printed = Object.fromEntries(Object.entries(replies).map(([name, list]) =>
