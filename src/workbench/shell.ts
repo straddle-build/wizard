@@ -116,6 +116,8 @@ export function createWorkbenchController(
   const tabDialogOpen = () =>
     (activeTab === 'Investigate' && investigateView.dialogOpen()) || (activeTab === 'Workspace' && workspaceView.dialogOpen());
   const dialogOpen = () => modal.kind !== 'none' || tabDialogOpen();
+  // A diff or a guide takes the whole tab.
+  const inspectorFits = () => !(activeTab === 'Workspace' && workspaceView.isDiffMode()) && !(activeTab === 'Investigate' && investigateView.guideOpen());
 
   // Home starts without reading account scope or approved plans.
   const refreshTab = () => {
@@ -267,17 +269,12 @@ export function createWorkbenchController(
     },
     openPlaybook(id) {
       activeTab = 'Investigate';
-      investigateView.selectPlaybook(id);
-      showTab();
-    },
-    openReconcile() {
-      activeTab = 'Investigate';
-      investigateView.openReconcile();
+      investigateView.openPlaybook(id);
       showTab();
     },
     openInvestigateTab() {
       activeTab = 'Investigate';
-      investigateView.selectPlaybook();
+      investigateView.showPlaybooks();
       showTab();
     },
     openSetupTab: () => setActiveTab('Setup'),
@@ -289,7 +286,7 @@ export function createWorkbenchController(
       badge,
       homeCtx: { snapshot, savedWork, environment, agentSummary: badge, mono, onAction: (action: Parameters<typeof handleHomeAction>[0]) => { interacted = true; handleHomeAction(action); } },
       wsCtx: {
-        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, inspectorOpen, focus, approvedPlans,
+        cwd: opts.cwd, env: opts.env, snapshot, environment, activeAgent: currentActiveAgent(), mono, focus, approvedPlans,
         get outcomeCatalog() { return outcomeCatalog ??= opts.loadOutcomeCatalog?.(); },
         onRequestInspect: (targetTab?: WorkspaceSubTab) => openModal({
           kind: 'inspect', path: snapshot?.root ?? opts.cwd, editingPath: false, pathInput: snapshot?.root ?? opts.cwd, selectedIndex: 0, pendingTab: targetTab,
@@ -304,7 +301,7 @@ export function createWorkbenchController(
         onToast: (next: ShellToast) => { toast = next; frame.redraw(); },
       },
       invCtx: {
-        env: opts.env, environment, mono, inspectorOpen, platformScope,
+        env: opts.env, environment, mono, platformScope,
         previewReconcile: opts.previewReconcile,
         executeReconcile: (payload, signal) => opts.executeReconcile(payload, untilExit(signal)),
         previewReconcileSync: opts.previewReconcileSync,
@@ -343,7 +340,7 @@ export function createWorkbenchController(
     getSandboxKeyStatus: () => sandboxKeyStatus,
 
     toggleInspector(frame) {
-      if (dialogOpen() || (activeTab === 'Workspace' && workspaceView.isDiffMode())) return;
+      if (dialogOpen() || !inspectorFits()) return;
       if (inspectorOpen) { inspectorOpen = false; focus.restore(currentFocusTarget()); }
       else { focus.captureBeforeDialog(frame.focused); inspectorOpen = true; }
       frame.redraw();
@@ -376,14 +373,13 @@ export function createWorkbenchController(
       const contextLeft = snapshot
         ? `${clean(basename(snapshot.root))} · ${snapshot.facts.language.value} · ${snapshot.facts.framework.value}`
         : undefined;
-      const diffActive = activeTab === 'Workspace' && workspaceView.isDiffMode();
       const dirtyDraft = activeTab === 'Workspace' && workspaceView.isDirtyDraft();
       const chrome = tabChrome();
 
       renderShellLayout(frame, {
         activeTab, onTabChange: setActiveTab, contextLeft, contextHint: snapshot ? undefined : 'F2 Project', contextRight: badge, environment, mono,
         // Files knows which pane fits only after the shell has laid out the body.
-        get footerEntries() { return chrome.footerEntries ?? workspaceView.footerEntries(); },
+        get footerEntries() { return chrome.footerEntries ?? workspaceView.footerEntries(wsCtx); },
         get rightHint() { return chrome.rightHint ?? `Esc ${dirtyDraft ? 'Revert' : workspaceView.escapeLabel() ?? 'Home'}`; },
         rightHintTone: dirtyDraft ? 'warning' : undefined, toast, dialogOpen: dialogOpen(), focus,
         globalKeysFirst: key => {
@@ -396,7 +392,7 @@ export function createWorkbenchController(
           }
           return false;
         },
-        inspector: diffActive ? undefined : {
+        inspector: !inspectorFits() ? undefined : {
           open: inspectorOpen, title: chrome.inspectorTitle,
           onClose: () => { inspectorOpen = false; focus.restore(currentFocusTarget()); frame.redraw(); },
           render: rect => {

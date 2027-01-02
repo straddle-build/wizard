@@ -1,16 +1,19 @@
-import { text, truncate, widthOf, type Frame, type KeyHelpEntry, type Rect } from 'tui';
+import { text, truncate, type Frame, type KeyHelpEntry, type Rect } from 'tui';
+import { DASHBOARD_PAYMENTS_URL, safeDashboardResourceId } from './dashboard.ts';
 import {
-  choiceField, createApproval, drawButtons, drawFields, focusIn, idField, problemField,
-  type ApprovalPrompt, type Field, type InteractiveView, type ViewAction,
+  choiceField, createApproval, drawButtons, drawFields, focusIn, idField, problemField, type ApprovalPrompt, type Field, type InteractiveView,
 } from './interactive-host.ts';
 import { LOOKUP_SCOPES, type LiveLookupIntegration, type LiveLookupScopeInfo } from './interactive-models.ts';
-import { drawNotes, layoutNotes, type Note } from './journey-tui.ts';
+import type { Note } from './journey-tui.ts';
 import type { WizardEnvironment } from './programs.ts';
+import { createRecordBrowser, type RecordBrowser } from './reconcile-browser.ts';
+import type { ReconcileMode } from './reconcile-records.ts';
+import { drawReconcileInspector, drawReport, environmentLabel, issueNotes, STATUS_TITLES, type Report, type ReportAction } from './reconcile-report-tui.ts';
 import type {
-  ReconcileMode, ReconcilePreview, ReconcileRunResult, ReconcileSubmitPayload, ReconcileSyncPayload, ReconcileSyncResult,
+  ReconcilePreview, ReconcileRunResult, ReconcileSubmitPayload, ReconcileSyncPayload, ReconcileSyncResult,
 } from './reconcile.ts';
 import { hint } from './tui-shell.ts';
-import { createStraddleStyles, PALETTE, TONE_MARKS, type BadgeTone, type StraddleStyles } from './tui-theme.ts';
+import { createStraddleStyles, PALETTE, type StraddleStyles } from './tui-theme.ts';
 
 export interface ReconcileViewContext {
   readonly mono: boolean;
@@ -20,7 +23,7 @@ export interface ReconcileViewContext {
   readonly execute: (payload: ReconcileSubmitPayload, signal: AbortSignal) => Promise<ReconcileRunResult>;
   readonly previewSync: (payload: ReconcileSyncPayload) => ReconcilePreview;
   readonly executeSync: (payload: ReconcileSyncPayload, signal: AbortSignal) => Promise<ReconcileSyncResult>;
-  readonly openDashboard: (url: string) => void;
+  readonly openDashboard: (url: string, selection: string) => void;
 }
 
 export interface ReconcileView extends InteractiveView<ReconcileViewContext> {
@@ -35,20 +38,27 @@ const EVENT = 'reconcile-event';
 const SCOPE = 'reconcile-scope';
 const ACCOUNT = 'reconcile-account';
 const PREVIEW = 'reconcile-preview';
-const REPORT = 'reconcile-report';
 
 const MODES: readonly { readonly value: ReconcileMode; readonly label: string }[] = [
   { value: 'all', label: 'All funding events' },
-  { value: 'outstanding', label: 'Outstanding only' },
-  { value: 'funding-event', label: 'Funding event ID' },
+  { value: 'outstanding', label: 'Outstanding payments' },
+  { value: 'funding-event', label: 'One funding event' },
 ];
 
 // ---------- What the view is doing ----------
 
 // The request stays with its report, so a refresh and the run after it keep the approved target.
-type ReportPhase =
-  | { readonly kind: 'result'; readonly request: ReconcileSubmitPayload; readonly result: ReconcileRunResult; readonly syncWarnings: readonly string[] }
-  | { readonly kind: 'sync'; readonly request: ReconcileSubmitPayload; readonly sync: ReconcileSyncResult };
+interface ResultPhase {
+  readonly kind: 'result';
+  readonly request: ReconcileSubmitPayload;
+  readonly result: ReconcileRunResult;
+  // There is none when the result has nothing to show.
+  readonly records?: RecordBrowser;
+  // The refresh that came before this read.
+  readonly sync?: ReconcileSyncResult;
+}
+interface SyncPhase { readonly kind: 'sync'; readonly request: ReconcileSubmitPayload; readonly sync: ReconcileSyncResult }
+type ReportPhase = ResultPhase | SyncPhase;
 type Phase = { readonly kind: 'form' } | { readonly kind: 'busy'; readonly label: string; readonly stop: () => void } | ReportPhase;
 
 interface ReconcileState {
@@ -58,13 +68,13 @@ interface ReconcileState {
   account: string;
   problem?: string;
   phase: Phase;
-  // The report has not been drawn yet.
-  arrived: boolean;
+  // What the keys act on, and whether it still has to take the focus from what was there before.
+  target: string;
+  moved: boolean;
   at?: Frame;
   readonly approval: ApprovalPrompt;
 }
 
-const environmentLabel = (environment: WizardEnvironment) => environment === 'production' ? 'Production' : 'Sandbox';
 const failed = (error: unknown) => ({ code: 1, lines: [error instanceof Error ? error.message : String(error)] });
 
 function startBusy(state: ReconcileState, label: string): AbortSignal {
@@ -75,22 +85,28 @@ function startBusy(state: ReconcileState, label: string): AbortSignal {
 
 function showReport(state: ReconcileState, phase: ReportPhase) {
   state.phase = phase;
-  state.arrived = true;
+  state.moved = true;
   state.at?.redraw();
+}
+
+function browse(state: ReconcileState, { mode }: ReconcileSubmitPayload, { groups = [], definitive = false }: ReconcileRunResult): RecordBrowser | undefined {
+  // A lone empty list of outstanding payments is nothing to browse.
+  if (!groups.some(({ kind, paymentCount }) => kind === 'funding-event' || paymentCount > 0)) return undefined;
+  return createRecordBrowser(groups, definitive, mode !== 'all', () => { state.moved = true; });
 }
 
 async function reconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload, sync?: ReconcileSyncResult) {
   const signal = startBusy(state, `Reconciling ${environmentLabel(request.environment)} payments…`);
   const read = sync?.code || sync?.partialFailure ? { ...request, partialRefresh: true } : request;
   const result = await ctx.execute(read, signal).catch(failed);
-  showReport(state, { kind: 'result', request, result, syncWarnings: sync?.warnings ?? [] });
+  showReport(state, { kind: 'result', request, result, records: browse(state, request, result), sync });
 }
 
 const syncPayload = ({ environment, integrationType, accountId }: ReconcileSubmitPayload): ReconcileSyncPayload => ({ environment, integrationType, accountId });
 
 // A refresh that left something out is shown before anything is reconciled against it.
 async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload) {
-  const signal = startBusy(state, `Refreshing ${environmentLabel(request.environment)} local sync…`);
+  const signal = startBusy(state, `Refreshing ${environmentLabel(request.environment)} records…`);
   const sync: ReconcileSyncResult = await ctx.executeSync(syncPayload(request), signal).catch(failed);
   if (sync.code !== 0 || sync.partialFailure) showReport(state, { kind: 'sync', request, sync });
   else await reconcile(state, ctx, request, sync);
@@ -98,16 +114,20 @@ async function refresh(state: ReconcileState, ctx: ReconcileViewContext, request
 
 // ---------- Two approvals, and neither starts the other ----------
 
-const LEADS = /^(?:Writes|Loopback target|Direct): /;
+type Target = Extract<ReconcilePreview, { ok: true }>;
 
-// Every line is `Label: value`. What it writes, and an unusual target, come first so a small dialog never hides them.
-function previewNotes(lines: readonly string[]): Note[] {
-  const notes = (wanted: readonly string[], tone: Note['tone']) => wanted.map((line): Note => {
-    const [label = '', ...value] = line.split(': ');
-    return { label, text: value.join(': '), tone };
-  });
-  return [...notes(lines.filter(line => LEADS.test(line)), 'warning'), ...notes(lines.filter(line => !LEADS.test(line)), 'paper')];
-}
+// The account and the host show only when they are not the usual ones.
+const targetNotes = ({ scope, loopback, command }: Target): Note[] => [
+  ...(scope.accountId ? [{ label: 'Account', text: scope.accountId }] : []),
+  ...(loopback ? [{ label: 'Host', text: loopback, tone: 'warning' } as const] : []),
+  { label: 'Runs', text: command },
+];
+
+const readNotes = (target: Target): Note[] =>
+  [{ label: 'Reads', text: [target.store, 'May create, upgrade or make this file owner-only (0600)'] }, ...targetNotes(target)];
+
+const refreshNotes = (target: Target): Note[] =>
+  [{ label: 'Downloads', text: 'Every payment and funding event' }, { label: 'Saves to', text: target.store }, ...targetNotes(target)];
 
 function askToReconcile(state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload) {
   const checked = ctx.preview(request);
@@ -116,8 +136,8 @@ function askToReconcile(state: ReconcileState, ctx: ReconcileViewContext, reques
     return;
   }
   state.approval.ask({
-    id: 'reconcile-approval', title: `Reconcile ${environmentLabel(request.environment)} payments`, body: previewNotes(checked.lines),
-    options: ['Cancel', 'Reconcile local store'],
+    id: 'reconcile-approval', title: `Reconcile ${environmentLabel(request.environment)} payments`, body: readNotes(checked),
+    options: ['Cancel', 'Reconcile'],
     onPick(index) {
       state.approval.close();
       if (index === 1) void reconcile(state, ctx, request);
@@ -132,8 +152,8 @@ function askToRefresh(state: ReconcileState, ctx: ReconcileViewContext, request:
     return;
   }
   state.approval.ask({
-    id: 'reconcile-sync-approval', title: `Refresh ${environmentLabel(request.environment)} local sync`, body: previewNotes(checked.lines),
-    options: ['Cancel', 'Refresh local sync'],
+    id: 'reconcile-sync-approval', title: `Refresh ${environmentLabel(request.environment)} records`, body: refreshNotes(checked),
+    options: ['Cancel', 'Refresh'],
     onPick(index) {
       state.approval.close();
       if (index === 1) void refresh(state, ctx, request);
@@ -190,7 +210,7 @@ function formFields(frame: Frame, styles: StraddleStyles, state: ReconcileState,
   const next = (from: string) => () => advance(state, ctx, from);
   const drawn: Readonly<Record<string, () => Field>> = {
     [MODE]: () => choiceField(frame, state, {
-      id: MODE, label: 'Mode', value: state.mode, items: MODES, yields: 2, autoFocus: true, gapAfter: state.mode !== 'funding-event',
+      id: MODE, label: 'Show', value: state.mode, items: MODES, yields: 2, autoFocus: true, gapAfter: state.mode !== 'funding-event',
       choose: value => { state.mode = value; }, next: next(MODE),
     }),
     [EVENT]: () => idField(frame, state, styles.mono, {
@@ -218,134 +238,88 @@ function drawForm(frame: Frame, rect: Rect, styles: StraddleStyles, state: Recon
   ], styles);
 }
 
-// ---------- A report: how it ended, what limits it, and what to do next ----------
-
-interface ReportAction extends ViewAction {
-  readonly label: string;
-  // Used when the full labels do not fit side by side.
-  readonly short: string;
-}
-
-interface Report {
-  readonly title: string;
-  readonly tone: BadgeTone;
-  readonly notes: readonly Note[];
-  // The first one matters most, and takes the focus.
-  readonly actions: readonly ReportAction[];
-}
-
-function warningNotes(warnings: readonly string[]): Note[] {
-  const notes = [...new Set(warnings)].map((warning): Note => ({ text: warning, bullet: true, tone: 'warning' }));
-  return notes.length ? [...notes, { text: '' }] : notes;
-}
-
-// The line after a blank one names a funding event or a list, and an indented line is one of its payments.
-const lineNotes = (lines: readonly string[]) => lines.map((line, i): Note =>
-  line.startsWith('  ') ? { text: line.trim(), bullet: true } : { text: line, tone: lines[i - 1] ? 'body' : 'paper' });
-
-const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
-
-type Summary = NonNullable<ReconcileRunResult['summary']>;
-
-function resourceNote({ resource, status, lastSyncedAt }: Summary['resources'][number]): Note {
-  const name = resource.replaceAll(/[_-]/g, ' ');
-  return {
-    label: name.charAt(0).toUpperCase() + name.slice(1),
-    text: [status.replaceAll('_', ' '), ...(lastSyncedAt ? [`synced ${lastSyncedAt}`] : [])].join(' · '),
-    tone: status === 'complete' ? 'body' : 'warning',
-  };
-}
-
-// Only the full report needs counts up front. Those from a partial store are never left to read as final.
-function foundNotes({ fundingEventCount, outstandingCount }: Summary, mode: ReconcileMode, definitive: boolean): Note[] {
-  if (mode !== 'all' || fundingEventCount + outstandingCount === 0) return [];
-  const counts = `${plural(fundingEventCount, 'funding event')} · ${plural(outstandingCount, 'payment')} outstanding`;
-  return [definitive ? { label: 'Found', text: counts } : { label: 'Found', text: `${counts} (unverified)`, tone: 'warning' }];
-}
-
-const summaryNotes = (summary: Summary, mode: ReconcileMode, definitive: boolean): Note[] => [
-  { label: 'Scope', text: summary.scopeLabel },
-  { label: 'Basis', text: summary.dateBasis },
-  ...summary.resources.map(resourceNote),
-  ...foundNotes(summary, mode, definitive),
-  { text: '' },
-];
+// ---------- Reports ----------
 
 const refreshAction = (state: ReconcileState, ctx: ReconcileViewContext, request: ReconcileSubmitPayload): ReportAction => ({
-  key: 'y', label: 'Y Refresh local sync', short: 'Y Refresh', run: () => askToRefresh(state, ctx, request),
+  key: 'y', label: 'Y Refresh', run: () => askToRefresh(state, ctx, request),
 });
 
-function resultReport(state: ReconcileState, ctx: ReconcileViewContext, { request, result, syncWarnings }: Extract<ReportPhase, { kind: 'result' }>): Report {
-  const { summary, dashboardUrl, lines } = result;
-  const finished = result.code === 0;
-  const definitive = finished && result.definitive === true;
-  const again: ReportAction = { key: 'n', label: 'N New reconcile', short: 'N New', run: () => { state.phase = { kind: 'form' }; } };
-  const open: ReportAction[] = dashboardUrl ? [{ key: 'o', label: 'O Dashboard', short: 'O Open', run: () => ctx.openDashboard(dashboardUrl) }] : [];
+const NOTHING: Readonly<Record<ReconcileMode, string>> = {
+  all: 'No payments or funding events', outstanding: 'No outstanding payments', 'funding-event': 'No payments',
+};
+
+// The highlighted payment's own page, or the payments list.
+const dashboardUrl = ({ records }: ResultPhase) => records?.payment()?.dashboardUrl ?? DASHBOARD_PAYMENTS_URL;
+
+function resultReport(state: ReconcileState, ctx: ReconcileViewContext, phase: ResultPhase): Report {
+  const { request, result, records } = phase;
+  const { summary, lines, definitive } = result;
+  const { environment } = request;
   const resync = refreshAction(state, ctx, request);
+  const again: ReportAction = { key: 'n', label: 'N New', run: () => { state.phase = { kind: 'form' }; } };
+  if (!summary) {
+    return { environment, title: 'Reconcile did not finish', tone: 'danger', notes: lines.map(line => ({ text: line })), actions: [again, resync] };
+  }
+  const open: ReportAction = {
+    key: 'o', label: 'O Dashboard', short: 'O Open',
+    run: () => {
+      const account = safeDashboardResourceId(summary.scope.accountId) ?? 'matching account';
+      ctx.openDashboard(dashboardUrl(phase), `Select ${environmentLabel(environment)} · ${account}`);
+    },
+  };
+  const neverSynced = summary.status === 'never-synced';
+  // The status already says that nothing is synced, and the funding events have named the problems before one of them opens.
+  const issues = records?.canClose() ? [] : summary.issues.filter(issue => !(neverSynced && issue.kind === 'sync' && issue.status === 'never_synced'));
   return {
-    title: finished ? summary?.statusLabel ?? 'Unverified' : 'Reconcile did not finish',
-    tone: definitive ? 'success' : finished ? 'warning' : 'danger',
-    notes: [
-      ...warningNotes([...syncWarnings, ...(summary?.warnings ?? [])]),
-      ...(summary ? summaryNotes(summary, request.mode, definitive) : []),
-      ...lineNotes(lines),
-    ],
-    actions: result.needsSync || (finished && !definitive) ? [resync, ...open, again] : [...open, again, resync],
+    environment, title: STATUS_TITLES[summary.status], tone: definitive ? 'success' : 'warning', records,
+    notes: [...issueNotes(issues), ...(records || neverSynced ? [] : [{ text: NOTHING[request.mode] }])],
+    actions: definitive ? [open, again, resync] : [resync, open, again],
   };
 }
 
-function syncReport(state: ReconcileState, ctx: ReconcileViewContext, { request, sync }: Extract<ReportPhase, { kind: 'sync' }>): Report {
-  const warnings = sync.warnings ?? [];
+function syncReport(state: ReconcileState, ctx: ReconcileViewContext, { request, sync }: SyncPhase): Report {
   return {
-    ...(sync.code === 0 ? { title: 'Local sync is partial', tone: 'warning' } : { title: 'Local sync did not finish', tone: 'danger' }),
-    notes: [...warningNotes(warnings), ...sync.lines.map((line): Note => ({ text: line }))],
-    actions: [
-      { key: 'r', label: 'R Reconcile', short: 'R Reconcile', run: () => { void reconcile(state, ctx, request, sync); } },
-      refreshAction(state, ctx, request),
+    environment: request.environment,
+    ...(sync.code === 0 ? { title: 'Partial refresh', tone: 'warning' } : { title: 'Refresh did not finish', tone: 'danger' }),
+    notes: [
+      ...issueNotes(sync.issues), ...[...sync.lines, ...(sync.messages ?? [])].map((line): Note => ({ text: line })),
+      ...(sync.accessCheck ? [{ label: 'Check access', text: sync.accessCheck.command }] : []),
     ],
+    actions: [{ key: 'r', label: 'R Reconcile', run: () => { void reconcile(state, ctx, request, sync); } }, refreshAction(state, ctx, request)],
   };
 }
 
 const reportOf = (state: ReconcileState, ctx: ReconcileViewContext, phase: ReportPhase): Report =>
   phase.kind === 'result' ? resultReport(state, ctx, phase) : syncReport(state, ctx, phase);
 
-const actionId = ({ key }: ReportAction) => `reconcile-action-${key}`;
-
-function drawReport(frame: Frame, rect: Rect, styles: StraddleStyles, state: ReconcileState, ctx: ReconcileViewContext, phase: ReportPhase) {
-  const { title, tone, notes, actions } = reportOf(state, ctx, phase);
-  const heading = `${environmentLabel(phase.request.environment)} · ${TONE_MARKS[tone]} ${title}`;
-  text(frame, rect.x, rect.y, truncate(heading, rect.columns), styles.badge(tone, PALETTE.canvas), rect);
-  const gap = rect.rows >= 10 ? 1 : 0;
-  const lines = layoutNotes(notes, rect.columns);
-  const area = { ...rect, y: rect.y + 1 + gap, rows: Math.max(1, Math.min(lines.length, rect.rows - 2 - gap * 2)) };
-  drawNotes(frame, area, { id: REPORT, lines, styles, bg: PALETTE.canvas });
-  const fits = actions.reduce((sum, { label }) => sum + widthOf(label) + 5, -1) <= rect.columns;
-  drawButtons(frame, { ...rect, y: area.y + area.rows + gap, rows: 1 }, styles.mono, actions.map((action, i) => ({
-    id: actionId(action), label: fits ? action.label : action.short, primary: i === 0, onPress: action.run,
-  })));
-  // What had the focus is gone.
-  if (state.arrived) frame.focus(lines.length > area.rows ? REPORT : actionId(actions[0]!));
-  state.arrived = false;
-}
-
 // ---------- The view ----------
 
 const MORE_KEYS = [hint('F7', 'Inspector'), hint('?', 'Keys')];
+const GROUP_KEYS = [hint('enter', 'Payments'), ...MORE_KEYS];
 const FORM_KEYS = [hint('enter', 'Next'), hint('F10', 'Environment'), ...MORE_KEYS];
 const TYPING_KEYS = [hint('enter', 'Next'), hint('F10', 'Environment'), hint('F7', 'Inspector'), hint('F1', 'Keys')];
 
 export function createReconcileView(): ReconcileView {
-  const state: ReconcileState = { mode: 'all', eventId: '', account: '', phase: { kind: 'form' }, arrived: false, approval: createApproval() };
+  const state: ReconcileState = { mode: 'all', eventId: '', account: '', phase: { kind: 'form' }, target: MODE, moved: false, approval: createApproval() };
   const typing = () => focusIn(state.at, [EVENT, ACCOUNT]);
+  const records = () => state.phase.kind === 'result' ? state.phase.records : undefined;
   return {
-    focusTarget: () => state.phase.kind === 'form' ? MODE : REPORT,
+    focusTarget: () => state.phase.kind === 'form' ? MODE : state.target,
     typing,
     dialogOpen: state.approval.isOpen,
     dialog: (frame, ctx) => state.approval.dialog(frame, ctx.mono),
-    escapeLabel: () => state.phase.kind === 'busy' ? 'Stop' : 'Playbooks',
+    escapeLabel() {
+      if (state.phase.kind === 'busy') return 'Stop';
+      return records()?.canClose() ? 'Funding events' : 'Playbooks';
+    },
     leave(reason) {
       if (state.phase.kind === 'busy') {
         if (reason === 'escape') state.phase.stop();
+        return true;
+      }
+      const open = records();
+      if (reason === 'escape' && open?.canClose()) {
+        open.close();
         return true;
       }
       state.phase = { kind: 'form' };
@@ -353,7 +327,7 @@ export function createReconcileView(): ReconcileView {
       return false;
     },
     footerEntries() {
-      if (state.phase.kind !== 'form') return MORE_KEYS;
+      if (state.phase.kind !== 'form') return records()?.canOpen() ? GROUP_KEYS : MORE_KEYS;
       return typing() ? TYPING_KEYS : FORM_KEYS;
     },
     actions(ctx) {
@@ -362,16 +336,30 @@ export function createReconcileView(): ReconcileView {
       return phase.kind === 'busy' ? [] : reportOf(state, ctx, phase).actions;
     },
 
+    renderInspector(frame, rect, { environment, mono }) {
+      const { phase } = state;
+      drawReconcileInspector(frame, rect, {
+        environment,
+        ...(phase.kind === 'result' ? { summary: phase.result.summary, url: dashboardUrl(phase), record: phase.records?.cutFacts(), sync: phase.sync } : {}),
+        ...(phase.kind === 'sync' ? { sync: phase.sync } : {}),
+      }, mono);
+    },
+
     render(frame, rect, ctx) {
       state.at = frame;
       const styles = createStraddleStyles(ctx.mono);
+      const { phase } = state;
+      if (phase.kind === 'result' || phase.kind === 'sync') {
+        state.target = drawReport(frame, rect, reportOf(state, ctx, phase), ctx.mono);
+        if (state.moved) frame.focus(state.target);
+        state.moved = false;
+        return;
+      }
       const top = rect.rows >= 12 ? 2 : 0;
       if (top) text(frame, rect.x, rect.y, 'Reconcile payments', styles.heading, rect);
       const area = { ...rect, y: rect.y + top, rows: rect.rows - top };
-      const { phase } = state;
       if (phase.kind === 'form') drawForm(frame, area, styles, state, ctx);
-      else if (phase.kind === 'busy') text(frame, area.x, area.y, truncate(phase.label, area.columns), styles.badge('wizard', PALETTE.canvas), area);
-      else drawReport(frame, area, styles, state, ctx, phase);
+      else text(frame, area.x, area.y, truncate(phase.label, area.columns), styles.badge('wizard', PALETTE.canvas), area);
     },
   };
 }

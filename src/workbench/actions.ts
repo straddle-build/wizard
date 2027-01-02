@@ -8,6 +8,7 @@ import {
   AUDIT_FLOWS, buildHomeCommandArgs, clientsByAction, isProductionAllowedHomeId, launchDashboardUrl, MIGRATE_FLOWS,
   type SavedWorkSummary,
 } from '../home.ts';
+import { RECONCILE_PLAYBOOK, type PlaybookGuide } from '../playbooks.ts';
 import { REVIEW_SKILL, type WizardEnvironment } from '../programs.ts';
 import { REVIEW_REPORT } from '../review.ts';
 import { hint, type ShellToast } from '../tui-shell.ts';
@@ -39,8 +40,7 @@ export interface ActionRouterDeps {
   readonly openSandboxKeyModal: () => void;
   readonly openAskModal: () => void;
   readonly openWorkspaceSubTab: (sub: WorkspaceSubTab) => void;
-  readonly openPlaybook: (id: string) => void;
-  readonly openReconcile: () => void;
+  readonly openPlaybook: (id: PlaybookGuide['id']) => void;
   readonly openInvestigateTab: () => void;
   readonly openSetupTab: () => void;
 }
@@ -123,7 +123,7 @@ export function createActionRouter(deps: ActionRouterDeps) {
     'dashboard.webhooks': openWebhooks,
     ask: deps.openAskModal,
     investigate() { deps.closeModal(); deps.openInvestigateTab(); },
-    reconcile() { deps.closeModal(); deps.openReconcile(); },
+    reconcile() { deps.closeModal(); deps.openPlaybook(RECONCILE_PLAYBOOK); },
     quickstart() { deps.closeModal(); deps.requireSandbox('Quickstart', () => deps.openWorkspaceSubTab('quickstart')); },
     resume,
   };

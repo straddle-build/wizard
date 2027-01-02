@@ -491,8 +491,8 @@ test('the reconcile guide and Find both open a local read that starts on Cancel 
     'Switch environment', 'Production', 'Investigate', 'Which payments made up a deposit', view => {
       assert.equal(view.items?.[view.index!]?.label, 'Back');
       return 'Reconcile';
-    }, 'Outstanding', 'Direct', declineRead, 'Back',
-    'Ctrl+K', { type: 'reconcile a deposit' }, 'Reconcile a deposit', 'Outstanding', 'Direct', declineRead, 'Exit',
+    }, 'Outstanding', 'Your account', declineRead, 'Back',
+    'Ctrl+K', { type: 'reconcile a deposit' }, 'Reconcile a deposit', 'Outstanding', 'Your account', declineRead, 'Exit',
   ], 0, { HOME: cwd, USERPROFILE: cwd });
   assert.deepEqual({ commands, projects }, { commands: [], projects: [] });
 });
@@ -501,7 +501,7 @@ test('Find opens the Production preview without sharing a payment ID with Ask or
   const cwd = directory(t);
   const { questions, commands, projects } = await visit(cwd, [
     'Switch environment', 'Production', 'Ctrl+K', { type: 'check payment status' }, 'Check payment status', 'Payout by ID',
-    { type: 'pay_123' }, 'Direct', view => {
+    { type: 'pay_123' }, 'Your account', view => {
       assert.match(view.lines!.join('\n'), /Environment: PRODUCTION[\s\S]*straddle payouts get pay_123/);
       assert.equal(view.items?.[view.index!]?.label, 'Cancel');
       return 'Cancel';
@@ -850,14 +850,14 @@ test('a slow sign-in probe still lets the developer type and select tasks, and e
   const env = { PATH: bin, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config') };
   const output = await interactive(cwd, [], [
     [/Checking agents…[\s\S]*1\s*Build/, 'i'],
-    [/R\s*Reconcile/, async () => {
+    [/Check payment progress/, async () => {
       while (!existsSync(pidFile) && !t.signal.aborted) await new Promise(resolve => setTimeout(resolve, 10));
       return '\x1b';
     }],
     [/2\s*Quickstart/, '\x1b'],
   ], { homeDir, env });
   assert.match(output, /Checking agents…/);
-  assert.match(output, /R\s*Reconcile/);
+  assert.match(output, /Check payment progress/);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });

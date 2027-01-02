@@ -1,5 +1,5 @@
 import { looksPrivate } from './log.ts';
-import type { PlaybookGuide } from './playbooks.ts';
+import { ownEvidence, type PlaybookGuide } from './playbooks.ts';
 import type { WizardEnvironment } from './programs.ts';
 import {
   checkNewFolder, destinationOptions, PATH_PROBLEM, slugFor,
@@ -114,7 +114,7 @@ export const LOOKUP_TARGETS: readonly { readonly value: LiveLookupSubmitPayload[
 ];
 
 export const LOOKUP_SCOPES: readonly { readonly value: LiveLookupIntegration; readonly label: string }[] = [
-  { value: 'direct', label: 'Direct account' },
+  { value: 'direct', label: 'Your account' },
   { value: 'saas', label: 'Platform (SaaS)' },
   { value: 'marketplace', label: 'Platform (Marketplace)' },
 ];
@@ -187,11 +187,20 @@ export function buildOutcomesModel(input: {
 
 // ---------- Playbooks ----------
 
-export function playbookMarkdown(guide: PlaybookGuide): string {
-  const list = (items: readonly string[]) => items.map(item => `- ${item}`).join('\n');
+// The lines of a link. One wider than its column breaks after a slash, never inside a word.
+export function linkLines(url: string, columns: number): string[] {
+  const lines = [''];
+  for (const part of url.split(/(?<=\/)/)) {
+    const line = lines.at(-1)!;
+    if (line && line.length + part.length > columns) lines.push(part);
+    else lines[lines.length - 1] = line + part;
+  }
+  return lines;
+}
+
+export function playbookMarkdown(guide: PlaybookGuide, columns: number): string {
+  const list = (heading: string, items: readonly string[]) => [`**${heading}**`, ...items.map(item => `- ${item}`)].join('\n');
   return [
-    `**${guide.answers}**`, `**TIME BASIS** ${guide.timeBasis}`,
-    `**EVIDENCE**\n${list(guide.evidence)}`, `**CAVEATS**\n${list(guide.caveats)}`,
-    `**COMMAND** \`${guide.argv.join(' ')}\``, guide.sourceUrl,
+    guide.answers, list('What to check', ownEvidence(guide)), list('Watch for', [guide.timeBasis, ...guide.caveats]), linkLines(guide.sourceUrl, columns).join('<br>'),
   ].join('\n\n');
 }

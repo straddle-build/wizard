@@ -1,18 +1,22 @@
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { displayCommand } from './clients.ts';
-import { dashboardPaymentDestination, dashboardPaymentGuidance, isAllowedDashboardUrl } from './dashboard.ts';
 import { safeSubprocessEnv } from './exec-path.ts';
 import {
   InvalidInput, account, argument, checkAuth, childEnvironment, chooseScope, cliHome, completeScope, detail, environmentFor, environments,
-  inlineShow, integrationFor, integrations, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryCommand, retryNotice, runCli,
+  inlineShow, integrationFor, loopbackUrl, missingCli, pickEnvironment, platformContext, recoveryCommand, retryNotice, runCli,
   scopeFor, scopePreview, type CliRun, type IntegrationType, type PlatformScope, type RecoveryTarget, type Show,
 } from './investigate.ts';
 import { field, parseJson, text } from './json.ts';
 import type { WizardEnvironment } from './programs.ts';
+import { ContractError, optionalText, parseReconciliation, type ReconcileMode } from './reconcile-records.ts';
+import {
+  buildReport, DATE_BASIS, limited, reportDocument, reportLines, scopeLabel, STATUS_LABELS, syncIssues,
+  type ReconcileIssue, type ReconcileReport,
+} from './reconcile-report.ts';
 import { bundledCliBinary } from './straddle-cli.ts';
 import type { Input, Output } from './terminal.ts';
 import { createInlinePrompter } from './tui-prompt.ts';
-import { renderScrollbackReport, type ScrollbackDocument } from './tui-scrollback.ts';
+import { renderScrollbackReport } from './tui-scrollback.ts';
 import { sanitize } from './tui.ts';
 
 export const reconcileOptions = {
@@ -20,20 +24,12 @@ export const reconcileOptions = {
   'funding-event': { type: 'string' }, outstanding: { type: 'boolean' }, db: { type: 'string' },
 } as const;
 
-const DATE_BASIS = 'Matched by funding event ID at sync time, not payment creation date. Local snapshot, not a live balance.';
-const MAX_SYNC_AGE = 24 * 60 * 60 * 1000;
-const DIRECT_SCOPE = 'Use a separate --db for each Direct merchant. The CLI separates environments only.';
-const REQUIRED_RESOURCES = ['payments', 'funding_events'];
 const SYNC_ARGS = ['sync', '--resources', 'payments,funding-events', '--full', '--max-pages', '0', '--json', '--no-input'];
 // The store can hold every payment the account ever made, and a full sync pages through all of them.
 const READ_LIMITS = { timeout: 60_000, maxBuffer: 64 * 1_048_576 };
 const SYNC_LIMITS = { timeout: 30 * 60_000, maxBuffer: 16 * 1_048_576 };
-const MAX_GROUPS = 50;
-const MAX_PAYMENTS = 20;
-const MAX_NOTES = 20;
+const MAX_MESSAGES = 20;
 const STOPPED = 130;
-
-export type ReconcileMode = 'all' | 'outstanding' | 'funding-event';
 
 export interface ReconcileSubmitPayload {
   readonly environment: WizardEnvironment;
@@ -54,141 +50,40 @@ export interface ReconcileSyncPayload {
   readonly dryRun?: boolean;
 }
 
+// What an approval has to name. `store` is the local file, with the home directory shown as ~.
 export type ReconcilePreview =
-  | { readonly ok: true; readonly lines: readonly string[] }
+  | { readonly ok: true; readonly store: string; readonly command: string; readonly scope: PlatformScope; readonly loopback?: string }
   | { readonly ok: false; readonly message: string };
 
-// With a summary, `lines` holds only what the summary lacks. Without one, `lines` is the whole message.
-export interface ReconcileRunResult {
+// `lines` say what happened when there is no report: a failure, or a dry run.
+export interface ReconcileRunResult extends Partial<ReconcileReport> {
   readonly code: number;
   readonly lines: readonly string[];
-  readonly dashboardUrl?: string;
-  readonly needsSync?: boolean;
-  readonly definitive?: boolean;
-  readonly partial?: boolean;
-  readonly summary?: {
-    readonly scopeLabel: string;
-    readonly dateBasis: string;
-    readonly statusLabel: string;
-    readonly warnings: readonly string[];
-    readonly resources: readonly { readonly resource: string; readonly status: string; readonly lastSyncedAt: string | null }[];
-    readonly fundingEventCount: number;
-    readonly outstandingCount: number;
-  };
 }
 
-// `warnings` are never repeated in `lines`.
 export interface ReconcileSyncResult {
   readonly code: number;
+  // Why it stopped.
   readonly lines: readonly string[];
-  readonly partialFailure?: boolean;
+  readonly issues?: readonly ReconcileIssue[];
+  // What the CLI synced, and what else it printed when it failed.
+  readonly progress?: readonly string[];
+  readonly messages?: readonly string[];
+  // How to check a key that Straddle refused: the command alone, and in the words plain text uses.
+  readonly accessCheck?: { readonly command: string; readonly text: string };
   readonly warnings?: readonly string[];
+  readonly partialFailure?: boolean;
 }
 
 type Cli = ReturnType<typeof bundledCliBinary>;
-type Summary = NonNullable<ReconcileRunResult['summary']>;
-
-interface Payment { readonly id: string; readonly type: string; readonly status: string; readonly amount: number }
-interface Bucket { readonly count: number; readonly total: number; readonly payments: readonly Payment[] }
-interface FundingEvent extends Bucket { readonly id: string; readonly status?: string; readonly direction?: string; readonly amount: number }
-interface ResourceSync {
-  readonly resource: string; readonly status: string; readonly lastSyncedAt: string | null; readonly reason?: string; readonly detail?: string;
-}
-interface Provenance {
-  readonly scope: { readonly profile: string | null; readonly environment: string | null; readonly account: string | null };
-  readonly complete: boolean;
-  readonly incompleteReasons: readonly string[];
-  readonly resources: readonly ResourceSync[];
-  readonly dependentErrors: readonly ResourceSync[];
-  readonly hiddenLegacyRecords: number;
-  readonly warnings: readonly string[];
-}
-interface Reconciliation { readonly events: readonly FundingEvent[]; readonly outstanding?: Bucket; readonly provenance: Provenance }
-
-class ContractError extends Error { }
-
-// The CLI's JSON is checked in full before any total is shown, so a changed or older CLI never yields a made-up number.
-function contract<T>(value: T | undefined, name: string): T {
-  if (value === undefined) throw new ContractError(name);
-  return value;
-}
-const requiredText = (value: unknown, key: string) => contract(text(field(value, key)), key);
-const optionalText = (value: unknown, key: string) => text(field(value, key)) || undefined;
-
-function requiredNumber(value: unknown, key: string): number {
-  const number = field(value, key);
-  return contract(typeof number === 'number' && Number.isFinite(number) ? number : undefined, key);
-}
-
-function requiredList(value: unknown, key: string): readonly unknown[] {
-  const list = field(value, key);
-  return contract(Array.isArray(list) ? list as unknown[] : undefined, key);
-}
-
-function optionalList(value: unknown, key: string): readonly unknown[] {
-  return (field(value, key) ?? null) === null ? [] : requiredList(value, key);
-}
-
-function parseResource(value: unknown): ResourceSync {
-  return {
-    resource: requiredText(value, 'resource'), status: requiredText(value, 'status'), lastSyncedAt: optionalText(value, 'last_synced_at') ?? null,
-    reason: optionalText(value, 'reason'), detail: optionalText(value, 'detail'),
-  };
-}
-
-function parseProvenance(value: unknown): Provenance {
-  const provenance = contract(field(value, 'provenance'), 'provenance');
-  const scope = field(provenance, 'scope');
-  const complete = field(provenance, 'complete');
-  if (field(provenance, 'source') !== 'local') throw new ContractError('provenance.source');
-  if (!scope || typeof scope !== 'object') throw new ContractError('provenance.scope');
-  const messages = (key: string) => optionalList(provenance, key).map(message => contract(text(message), key));
-  return {
-    scope: {
-      profile: optionalText(scope, 'profile') ?? null, environment: optionalText(scope, 'environment') ?? null,
-      account: optionalText(scope, 'acting_account') ?? null,
-    },
-    complete: contract(typeof complete === 'boolean' ? complete : undefined, 'provenance.complete'),
-    incompleteReasons: messages('incomplete_reasons'),
-    resources: requiredList(provenance, 'resources').map(parseResource),
-    dependentErrors: optionalList(provenance, 'dependent_errors').map(parseResource),
-    hiddenLegacyRecords: (field(provenance, 'hidden_legacy_records') ?? null) === null ? 0 : requiredNumber(provenance, 'hidden_legacy_records'),
-    warnings: messages('warnings'),
-  };
-}
-
-function parseBucket(value: unknown): Bucket {
-  return {
-    count: requiredNumber(value, 'payment_count'), total: requiredNumber(value, 'payment_total'),
-    payments: requiredList(value, 'payments').map(payment => ({
-      id: requiredText(payment, 'id'), type: requiredText(payment, 'type'), status: requiredText(payment, 'status'), amount: requiredNumber(payment, 'amount'),
-    })),
-  };
-}
-
-function parseFundingEvent(value: unknown): FundingEvent {
-  return {
-    ...parseBucket(value), id: requiredText(value, 'funding_event_id'), amount: requiredNumber(value, 'funding_amount'),
-    status: optionalText(value, 'status'), direction: optionalText(value, 'direction'),
-  };
-}
-
-function parseReconciliation(output: unknown, { mode, fundingEventId }: Plan): Reconciliation {
-  const provenance = parseProvenance(output);
-  if (mode === 'outstanding') return { events: [], outstanding: parseBucket(output), provenance };
-  if (mode === 'all') {
-    return { events: requiredList(output, 'funding_events').map(parseFundingEvent), outstanding: parseBucket(field(output, 'outstanding')), provenance };
-  }
-  const event = parseFundingEvent(output);
-  if (event.id !== fundingEventId) throw new ContractError('funding_event_id');
-  return { events: [event], provenance };
-}
 
 interface StoreTarget extends RecoveryTarget {
   readonly label: string;
   readonly scope: PlatformScope;
   readonly child: NodeJS.ProcessEnv;
   readonly storePath: string;
+  // The same file, with the home directory shown as ~.
+  readonly store: string;
   // Shared by the read and its refresh, so both always act on the same account and file.
   readonly storeArgs: readonly string[];
 }
@@ -211,9 +106,10 @@ function storeTarget(payload: ReconcileSyncPayload, env: NodeJS.ProcessEnv): Sto
   const fallback = payload.dryRun && !context.type && payload.accountId === undefined ? 'direct' : undefined;
   const scope = completeScope(context, payload.integrationType ?? fallback, payload.accountId);
   const custom = payload.dbPath === undefined ? undefined : storePath(payload.dbPath, env);
+  const path = custom ?? join(cliHome(env), '.local', 'share', 'straddle', 'data.db');
   return {
     environment, scope, child, accountId: scope.accountId, label: environments[environment].label, loopback: loopbackUrl(child) !== undefined,
-    storePath: custom ?? join(cliHome(env), '.local', 'share', 'straddle', 'data.db'),
+    storePath: path, store: path.startsWith(`${cliHome(env)}${sep}`) ? `~${path.slice(cliHome(env).length)}` : path,
     storeArgs: [...(scope.accountId ? ['--account', scope.accountId] : []), ...(custom ? ['--db', custom] : [])],
   };
 }
@@ -235,201 +131,43 @@ function planFor(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv): Plan 
   };
 }
 
-function preview(build: () => readonly string[]): ReconcilePreview {
+const syncArgs = (payload: ReconcileSyncPayload, { storeArgs }: StoreTarget) => [...SYNC_ARGS, ...storeArgs, ...dryRunArgs(payload)];
+
+function preview(build: () => { readonly target: StoreTarget; readonly args: readonly string[] }): ReconcilePreview {
   try {
-    return { ok: true, lines: build() };
+    const { target: { store, scope, child }, args } = build();
+    const loopback = loopbackUrl(child);
+    return { ok: true, store, scope, command: command(args), ...(loopback ? { loopback: detail(loopback) } : {}) };
   } catch (error) {
     if (error instanceof InvalidInput) return { ok: false, message: error.message };
     throw error;
   }
 }
 
-function storePreview({ environment, scope, child }: StoreTarget): string[] {
-  const lines = scopePreview(environment, scope, child);
-  if (scope.integrationType === 'direct') lines.push(`Direct: ${DIRECT_SCOPE}`);
-  return lines;
-}
+export const previewReconcileForWorkbench = (payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv): ReconcilePreview => preview(() => {
+  const target = planFor(payload, env);
+  return { target, args: target.args };
+});
 
-export function previewReconcileForWorkbench(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv): ReconcilePreview {
-  return preview(() => {
-    const plan = planFor(payload, env);
-    return [
-      ...storePreview(plan),
-      `Local store: ${plan.storePath}`,
-      payload.dryRun ? 'Dry run: the CLI does not open the local store'
-        : 'Writes: the CLI can create the local store, upgrade its schema and set owner-only permissions (0600).',
-      `Command: ${command(plan.args)}`,
-    ];
-  });
-}
+export const previewReconcileSyncForWorkbench = (payload: ReconcileSyncPayload, env: NodeJS.ProcessEnv): ReconcilePreview => preview(() => {
+  const target = storeTarget(payload, env);
+  return { target, args: syncArgs(payload, target) };
+});
 
-export function previewReconcileSyncForWorkbench(payload: ReconcileSyncPayload, env: NodeJS.ProcessEnv): ReconcilePreview {
-  return preview(() => {
-    const target = storeTarget(payload, env);
-    const scope = `${target.label} · ${target.accountId ? `account ${target.accountId}` : 'Direct (environment only)'}`;
-    return [
-      ...storePreview(target),
-      'Reads: every page of payments and funding events from Straddle. No payment is created or changed',
-      `Writes: synced payments and funding-events to the local SQLite file ${target.storePath}, scoped to ${scope}`,
-      `Command: ${command([...SYNC_ARGS, ...target.storeArgs, ...dryRunArgs(payload)])}`,
-      ...(payload.dryRun ? ['Dry run: nothing is requested or written'] : []),
-    ];
-  });
-}
+// `output` is the CLI's own JSON, which --json passes on.
+interface ReadResult { readonly result: ReconcileRunResult; readonly output?: unknown }
 
-function freshnessWarnings(resources: readonly ResourceSync[]): string[] {
-  const now = Date.now();
-  const warnings: string[] = [];
-  for (const name of REQUIRED_RESOURCES) {
-    const sync = resources.find(({ resource }) => resource === name);
-    if (!sync) {
-      warnings.push(`${name}: the CLI did not report a sync status.`);
-      continue;
-    }
-    if (sync.status !== 'complete') continue;
-    const stamp = sync.lastSyncedAt ?? '';
-    const age = now - Date.parse(stamp);
-    if (!Number.isFinite(age) || age < 0 || !stamp.endsWith('Z')) warnings.push(`${name}: missing or invalid last sync time.`);
-    else if (age > MAX_SYNC_AGE) warnings.push(`${name}: last synced more than 24 hours ago.`);
-  }
-  return warnings;
-}
-
-function resourceNote({ resource, status, reason, detail: cause }: ResourceSync): string {
-  return `${detail(resource)}: ${detail(status)}${reason ? ` (${detail(reason)})` : ''}${cause ? `: ${detail(cause)}` : ''}`;
-}
-
-function provenanceWarnings({ incompleteReasons, resources, dependentErrors, hiddenLegacyRecords, warnings }: Provenance): string[] {
-  // The CLI lists a resource's reason as `<resource>: <reason>`, so the resource needs its own line only when it says more.
-  const unexplained = resources.filter(({ resource, status, reason, detail: cause }) =>
-    status !== 'complete' && (cause || !incompleteReasons.includes(`${resource}: ${reason}`)));
-  return [
-    ...incompleteReasons.map(reason => `Incomplete: ${detail(reason)}`),
-    ...unexplained.map(resourceNote),
-    ...(hiddenLegacyRecords ? [`Hidden legacy records: ${hiddenLegacyRecords}`] : []),
-    ...dependentErrors.map(error => `Dependent ${resourceNote(error)}`),
-    ...warnings.map(detail),
-  ];
-}
-
-function summarize(plan: Plan, { events, outstanding, provenance }: Reconciliation, partialRefresh: boolean): Summary {
-  const { scope, resources } = provenance;
-  const warnings = [
-    ...provenanceWarnings(provenance),
-    ...freshnessWarnings(resources),
-    ...(partialRefresh ? ['The refresh did not complete. These records may be from an earlier sync.'] : []),
-    ...limited(events.filter(isMissingEvent), MAX_NOTES, 'missing funding events', ({ id }) =>
-      [`Funding event ${detail(id)} has no record in the local store, so its amount is unknown, not zero.`]),
-  ];
-  const allHaveStatus = (status: string) => REQUIRED_RESOURCES.every(name => resources.some(sync => sync.resource === name && sync.status === status));
-  const complete = provenance.complete && !warnings.length && allHaveStatus('complete');
-  return {
-    scopeLabel: [
-      `${plan.label} (${detail(scope.environment)})`, integrations[plan.scope.integrationType],
-      `Acting account: ${scope.account ? detail(scope.account) : 'none'}`, `Profile: ${scope.profile ? detail(scope.profile) : 'none'}`,
-      ...(plan.scope.integrationType === 'direct' ? [DIRECT_SCOPE] : []),
-    ].join(' · '),
-    dateBasis: DATE_BASIS,
-    statusLabel: complete ? 'Complete' : allHaveStatus('never_synced') ? 'Never synced' : 'Partial / Unverified',
-    warnings,
-    resources: provenance.resources.map(({ resource, status, lastSyncedAt }) => ({
-      resource: detail(resource), status: detail(status), lastSyncedAt: lastSyncedAt && detail(lastSyncedAt),
-    })),
-    fundingEventCount: events.length,
-    outstandingCount: outstanding?.count ?? 0,
-  };
-}
-
-function limited<T>(items: readonly T[], max: number, kind: string, lines: (item: T) => readonly string[]): string[] {
-  const more = items.length - max;
-  return [...items.slice(0, max).flatMap(lines), ...(more > 0 ? [`${more} more ${kind} not shown. Run with --json for the full list.`] : [])];
-}
-
-const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
-const isMissingEvent = ({ status, amount }: FundingEvent) => amount === 0 && !status;
-
-function paymentLine({ id, type, status, amount }: Payment): string {
-  const kind = type === 'charge' || type === 'payout' ? type : undefined;
-  const { url, direct } = dashboardPaymentDestination(kind, id);
-  return `  ${detail(type)} ${detail(id)} · ${detail(status)} · ${amount}${direct ? ` · ${url}` : ''}`;
-}
-
-function bucketLines(title: string, bucket: Bucket, definitive: boolean): string[] {
-  return [
-    `${title}${definitive ? '' : ' (partial, unverified)'}: ${plural(bucket.count, 'payment')}, total ${bucket.total} (minor units)`,
-    ...limited(bucket.payments, MAX_PAYMENTS, 'payments', payment => [paymentLine(payment)]),
-  ];
-}
-
-function fundingAmount(event: FundingEvent, definitive: boolean): string {
-  if (isMissingEvent(event)) return 'Funding amount: unknown';
-  return `Funding amount${definitive ? '' : ' (unverified)'}: ${event.amount} (minor units)`;
-}
-
-function eventLines(event: FundingEvent, definitive: boolean): string[] {
-  return [
-    `Funding event ${detail(event.id)} · Status: ${detail(event.status)} · Direction: ${detail(event.direction)}`,
-    fundingAmount(event, definitive),
-    ...bucketLines('Matched', event, definitive),
-    '',
-  ];
-}
-
-function sharedPayments(events: readonly FundingEvent[]): string[] {
-  const eventsByPayment = new Map<string, number>();
-  for (const event of events) {
-    for (const id of new Set(event.payments.map(payment => payment.id))) eventsByPayment.set(id, (eventsByPayment.get(id) ?? 0) + 1);
-  }
-  return [...eventsByPayment].filter(([, count]) => count > 1).map(([id]) => id);
-}
-
-function caveats(events: readonly FundingEvent[]): string[] {
-  const shared = sharedPayments(events);
-  if (!shared.length) return [];
-  return [
-    `${plural(shared.length, 'payment')} in more than one funding event. Each event counts the full payment amount, so don't add the matched totals together.`,
-    ...limited(shared, MAX_NOTES, 'shared payments', id => [`  ${detail(id)}`]),
-  ];
-}
-
-function dashboard(plan: Plan, { events, outstanding }: Reconciliation) {
-  const payments = [...events, ...(outstanding ? [outstanding] : [])].flatMap(bucket => bucket.payments);
-  const only = payments.length === 1 ? payments[0] : undefined;
-  const kind = only?.type === 'charge' || only?.type === 'payout' ? only.type : undefined;
-  return dashboardPaymentGuidance({ environment: plan.environment, accountId: plan.accountId, kind, id: only?.id });
-}
-
-function totals(mode: ReconcileMode, { events, outstanding }: Reconciliation, definitive: boolean): string[] {
-  return [
-    ...limited(events, MAX_GROUPS, 'funding events', event => eventLines(event, definitive)),
-    ...(mode === 'all' && !events.length ? ['No funding events in this result.'] : []),
-    ...(outstanding ? [...bucketLines('Outstanding, not tied to a funding event', outstanding, definitive), ''] : []),
-    ...caveats(events),
-  ];
-}
-
-interface Report { readonly result: ReconcileRunResult; readonly reconciliation?: Reconciliation; readonly output?: unknown }
-
-function formatReport(plan: Plan, output: unknown, partialRefresh: boolean): Report {
+function checkReport(plan: Plan, output: unknown, partialRefresh: boolean): ReadResult {
   const reconciliation = parseReconciliation(output, plan);
-  const { provenance } = reconciliation;
-  const origin = new URL(plan.child.STRADDLE_BASE_URL!).origin;
-  if (provenance.scope.environment !== origin || provenance.scope.account !== (plan.accountId ?? null)) {
+  const { environment, account } = reconciliation.provenance.scope;
+  if (environment !== new URL(plan.child.STRADDLE_BASE_URL!).origin || account !== (plan.accountId ?? null)) {
     return { result: { code: 1, lines: ['The Straddle CLI read a different environment or account than the one you approved, so no totals are shown. Check `straddle setup`.'] } };
   }
-  const summary = summarize(plan, reconciliation, partialRefresh);
-  const definitive = summary.statusLabel === 'Complete';
-  const neverSynced = summary.statusLabel === 'Never synced';
-  const { url, line } = dashboard(plan, reconciliation);
-  const lines = [
-    ...(neverSynced ? ['No payments or funding events are synced for this environment and account, so there are no totals to show.'] : totals(plan.mode, reconciliation, definitive)),
-    `Dashboard: ${line}`,
-    ...(definitive ? [] : [`Refresh command: ${recoveryCommand(plan, [...SYNC_ARGS, ...plan.storeArgs])}`]),
-  ];
-  return {
-    output, reconciliation,
-    result: { code: 0, lines, summary, definitive, partial: !definitive, needsSync: !definitive, ...(isAllowedDashboardUrl(url) ? { dashboardUrl: url } : {}) },
+  const source = {
+    environment: plan.environment, scope: plan.scope, mode: plan.mode, store: plan.store, command: command(plan.args),
+    refreshCommand: recoveryCommand(plan, [...SYNC_ARGS, ...plan.storeArgs]),
   };
+  return { output, result: { code: 0, lines: [], ...buildReport(source, reconciliation, partialRefresh) } };
 }
 
 function readProblem({ status, problem, stderr }: CliRun, signal?: AbortSignal): ReconcileRunResult | undefined {
@@ -450,7 +188,7 @@ function runStore(path: string, args: readonly string[], target: StoreTarget, li
   return signal?.aborted ? Promise.resolve(stoppedRun) : runCli(path, args, safeSubprocessEnv(target.child), signal, limits);
 }
 
-async function readStore(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv, signal?: AbortSignal, cli: Cli = bundledCliBinary()): Promise<Report> {
+async function readStore(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv, signal?: AbortSignal, cli: Cli = bundledCliBinary()): Promise<ReadResult> {
   if (cli.kind === 'missing') return { result: noCli(cli) };
   try {
     const plan = planFor(payload, env);
@@ -459,7 +197,7 @@ async function readStore(payload: ReconcileSubmitPayload, env: NodeJS.ProcessEnv
     if (problem) return { result: problem };
     // The CLI prints nothing for a dry run.
     if (payload.dryRun) return { result: { code: 0, lines: ['Dry run: no local records were read, so there are no totals.', `Command: ${command(plan.args)}`] } };
-    return formatReport(plan, parseJson(run.stdout), Boolean(payload.partialRefresh));
+    return checkReport(plan, parseJson(run.stdout), Boolean(payload.partialRefresh));
   } catch (error) {
     if (error instanceof InvalidInput) return { result: { code: 2, lines: [error.message] } };
     if (!(error instanceof ContractError)) throw error;
@@ -510,36 +248,53 @@ function syncProgress(event: unknown): string[] {
   }
 }
 
+// Why the sync stopped. Without a cause of its own, a failure has only what the CLI printed.
 function syncStop({ status, problem }: CliRun, summarized: boolean, signal?: AbortSignal): { code: number; lines: string[] } | undefined {
   const kept = 'Records already written stay in the local store.';
   if (signal?.aborted) return { code: STOPPED, lines: [`Stopped before the sync finished. ${kept}`] };
   if (problem === 'ETIMEDOUT') return { code: 1, lines: [`The sync took more than 30 minutes, so Wizard stopped it. ${kept}`] };
   if (problem === 'ENOENT' || problem === 'EACCES') return { code: 1, lines: [missingCli] };
-  if (status !== 0) return { code: 1, lines: ['The sync failed.'] };
+  if (status !== 0) return { code: 1, lines: [] };
   return summarized ? undefined : { code: 1, lines: [`The Straddle CLI didn't report a sync summary, so the refresh can't be confirmed. ${kept}`] };
 }
 
-function authAdvice(target: StoreTarget, { events, notes }: SyncLog): string[] {
-  const denied = events.some(event => [400, 401, 403].includes(Number(field(event, 'status'))) && SYNC_PROBLEMS.has(String(field(event, 'event'))));
-  return denied || notes.some(note => /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(note)) ? [checkAuth(target)] : [];
+const isSyncProblem = (event: unknown) => SYNC_PROBLEMS.has(String(field(event, 'event')));
+
+function wasRefused({ events, notes }: SyncLog): boolean {
+  return events.some(event => [400, 401, 403].includes(Number(field(event, 'status'))) && isSyncProblem(event))
+    || notes.some(note => /unauthenticated|not authenticated|credentials|api[_ -]?key/i.test(note));
+}
+
+// The status the store records for the same problem, so a refresh and a reconcile name it the same way.
+function syncStatus(event: unknown): string | undefined {
+  if (field(event, 'event') === 'sync_error') return 'error';
+  if ([400, 403].includes(Number(field(event, 'status')))) return 'denied';
+  return field(event, 'reason') === 'max_pages_cap_hit' ? 'capped' : undefined;
+}
+
+function refreshIssues(problems: readonly unknown[]): ReconcileIssue[] {
+  const known = problems.flatMap(event => {
+    const status = syncStatus(event);
+    return status ? [{ resource: optionalText(event, 'resource') ?? 'sync', status }] : [];
+  });
+  return [...syncIssues(known), ...problems.filter(event => !syncStatus(event)).map((event): ReconcileIssue => ({ kind: 'cli', message: syncProblem(event) }))];
 }
 
 function formatSync(target: StoreTarget, run: CliRun, dryRun: boolean, signal?: AbortSignal): ReconcileSyncResult {
   const log = parseSyncLog(run);
   const summary = log.events.find(event => field(event, 'event') === 'sync_summary');
-  const warnings = [...log.events.filter(event => SYNC_PROBLEMS.has(String(field(event, 'event')))).map(syncProblem), ...retryNotice(run.stderr)];
-  const incomplete = log.events.some(event => SYNC_PROBLEMS.has(String(field(event, 'event'))))
-    || Number(field(summary, 'warned') ?? 0) > 0 || Number(field(summary, 'errored') ?? 0) > 0
+  const problems = log.events.filter(isSyncProblem);
+  const warnings = [...problems.map(syncProblem), ...retryNotice(run.stderr)];
+  const incomplete = problems.length > 0 || Number(field(summary, 'warned') ?? 0) > 0 || Number(field(summary, 'errored') ?? 0) > 0
     || field(summary, 'success') !== field(summary, 'resources');
   const stop = syncStop(run, summary !== undefined, signal);
   return {
     code: stop?.code ?? 0,
-    lines: [
-      ...(stop?.lines ?? []),
-      ...log.events.flatMap(syncProgress),
-      ...(dryRun || stop?.code === 1 ? limited(log.notes, MAX_NOTES, 'messages', note => [note]) : []),
-      ...authAdvice(target, log),
-    ],
+    lines: stop?.lines ?? [],
+    issues: refreshIssues(problems),
+    progress: log.events.flatMap(syncProgress),
+    messages: dryRun || stop?.code === 1 ? limited(log.notes, MAX_MESSAGES, 'messages', note => [note]) : [],
+    ...(wasRefused(log) ? { accessCheck: { command: recoveryCommand(target, ['doctor', '--verify-auth']), text: checkAuth(target) } } : {}),
     ...(incomplete ? { partialFailure: true } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
@@ -552,8 +307,7 @@ export async function executeReconcileSyncForWorkbench(
   if (cli.kind === 'missing') return noCli(cli);
   try {
     const target = storeTarget(payload, env);
-    const args = [...SYNC_ARGS, ...target.storeArgs, ...dryRunArgs(payload)];
-    return formatSync(target, await runStore(cli.path, args, target, SYNC_LIMITS, signal), Boolean(payload.dryRun), signal);
+    return formatSync(target, await runStore(cli.path, syncArgs(payload, target), target, SYNC_LIMITS, signal), Boolean(payload.dryRun), signal);
   } catch (error) {
     if (error instanceof InvalidInput) return { code: 2, lines: [error.message] };
     throw error;
@@ -610,9 +364,23 @@ async function askPayload(values: ReconcileValues, env: NodeJS.ProcessEnv, show:
   return scope && { environment, ...selection, ...scope, dbPath: values.db };
 }
 
-async function approve(show: Show, title: string, action: string, shown: ReconcilePreview): Promise<boolean> {
-  if (!shown.ok) throw new InvalidInput(shown.message);
-  const pick = await show({ kind: 'review', title, lines: [...shown.lines], index: 0, detour: true, items: [{ label: 'Cancel' }, { label: action }] });
+const readLines = (plan: Plan) => [
+  ...scopePreview(plan.environment, plan.scope, plan.child),
+  `Local store: ${plan.storePath}`,
+  'Writes: the CLI can create the local store, upgrade its schema and set owner-only permissions (0600).',
+  `Command: ${command(plan.args)}`,
+];
+
+const refreshLines = (target: StoreTarget, args: readonly string[]) => [
+  ...scopePreview(target.environment, target.scope, target.child),
+  'Reads: every page of payments and funding events from Straddle. No payment is created or changed',
+  `Writes: synced payments and funding-events to the local SQLite file ${target.storePath}, scoped to ${target.label}${target.accountId ? ` · account ${target.accountId}` : ''}`,
+  `Command: ${command(args)}`,
+  'Then: repeats the reconcile read you approved',
+];
+
+async function approve(show: Show, title: string, action: string, lines: string[]): Promise<boolean> {
+  const pick = await show({ kind: 'review', title, lines, index: 0, detour: true, items: [{ label: 'Cancel' }, { label: action }] });
   return pick.kind === 'choose' && pick.index === 1;
 }
 
@@ -622,7 +390,7 @@ export interface ReconcileFlow {
   // Without a screen to ask on, only a dry run is allowed.
   readonly show?: Show;
   readonly cli?: Cli;
-  readonly say: (title: string, result: ReconcileRunResult | ReconcileSyncResult, report?: Report) => Promise<void>;
+  readonly say: (title: string, result: ReconcileRunResult | ReconcileSyncResult, report?: ReadResult) => Promise<void>;
   readonly working?: (message: string) => () => void;
   // Off when the caller needs exactly one result, such as --json.
   readonly offerSync?: boolean;
@@ -647,11 +415,9 @@ async function refreshAndRead(flow: ReconcileFlow, show: Show, payload: Reconcil
   const { env, cli } = flow;
   const { environment, integrationType, accountId, dbPath } = payload;
   const sync = { environment, integrationType, accountId, dbPath };
-  const shown = previewReconcileSyncForWorkbench(sync, env);
-  const then = 'Then: repeats the reconcile read you approved';
-  const approved = await approve(show, `Preview local refresh from ${environments[environment].label}`, 'Refresh local records',
-    shown.ok ? { ok: true, lines: [...shown.lines, then] } : shown);
-  if (!approved) return;
+  const target = storeTarget(sync, env);
+  const title = `Preview local refresh from ${target.label}`;
+  if (!await approve(show, title, 'Refresh local records', refreshLines(target, syncArgs(sync, target)))) return;
   const result = await whileWorking(flow, 'Refreshing local records…', () => executeReconcileSyncForWorkbench(sync, env, undefined, cli));
   await flow.say(result.code ? 'Local refresh failed' : 'Local refresh', result);
   if (result.code) return result.code;
@@ -672,9 +438,9 @@ export async function runReconcile(flow: ReconcileFlow): Promise<number> {
     const payload = await askPayload(values, env, show);
     if (!payload) return 0;
     const title = `Preview local reconcile for ${environments[payload.environment].label}`;
-    if (!await approve(show, title, 'Read local records once', previewReconcileForWorkbench(payload, env))) return 0;
+    if (!await approve(show, title, 'Read local records once', readLines(planFor(payload, env)))) return 0;
     const result = await readAndReport(flow, payload);
-    if (!result.needsSync || flow.offerSync === false) return result.code;
+    if (result.code || result.definitive || flow.offerSync === false) return result.code;
     return await refreshAndRead(flow, show, payload) ?? result.code;
   } catch (error) {
     if (!(error instanceof InvalidInput)) throw error;
@@ -683,35 +449,14 @@ export async function runReconcile(flow: ReconcileFlow): Promise<number> {
   }
 }
 
-function summaryLines({ scopeLabel, statusLabel: status, dateBasis, resources, warnings }: Summary): string[] {
-  return [
-    `Status: ${status}`, `Scope: ${scopeLabel}`, `Date basis: ${dateBasis}`,
-    ...resources.map(({ resource, status: state, lastSyncedAt }) => `${resource}: ${state} · last synced ${lastSyncedAt ?? 'never'}`),
-    ...(warnings.length ? ['', 'Warnings:', ...warnings.map(warning => `  ${warning}`)] : []),
-    '',
-  ];
-}
+const syncLines = ({ code, lines, progress = [], messages = [], accessCheck, warnings = [] }: ReconcileSyncResult) =>
+  [...(code === 1 && !lines.length ? ['The sync failed.'] : lines), ...progress, ...messages, ...(accessCheck ? [accessCheck.text] : []), ...warnings];
 
-// Every line of a result, for a screen that has no separate place for the summary or warnings.
+const isReport = (result: ReconcileRunResult | ReconcileSyncResult): result is ReconcileRunResult & ReconcileReport => 'summary' in result;
+
+// Every line of a result, for a screen that prints text only.
 export function reconcileResultLines(result: ReconcileRunResult | ReconcileSyncResult): string[] {
-  if ('summary' in result && result.summary) return [...summaryLines(result.summary), ...result.lines];
-  return [...result.lines, ...('warnings' in result && result.warnings ? result.warnings : [])];
-}
-
-function reconcileScrollbackDocument(summary: Summary, lines: readonly string[], definitive: boolean): ScrollbackDocument {
-  return {
-    title: 'Straddle Reconcile',
-    status: { tone: definitive ? 'success' : 'warning', label: summary.statusLabel },
-    sections: [
-      { kind: 'key-values', rows: [['Scope', summary.scopeLabel], ['Date basis', summary.dateBasis]] },
-      {
-        kind: 'table', heading: 'Local records', headers: ['Resource', 'Status', 'Last synced'],
-        rows: summary.resources.map(({ resource, status, lastSyncedAt }) => [resource, status, lastSyncedAt ?? 'never']),
-      },
-      { kind: 'bullets', heading: 'Warnings', items: summary.warnings, tone: 'warning' },
-      { kind: 'bullets', heading: definitive ? 'Results' : 'Results (partial, unverified)', items: lines.filter(Boolean).map(line => line.trim()) },
-    ],
-  };
+  return isReport(result) ? reportLines(result) : syncLines(result);
 }
 
 export interface ReconcileCommand {
@@ -725,13 +470,13 @@ export interface ReconcileCommand {
   readonly errorOutput?: Output;
 }
 
-function reconcileJson({ result, output }: Report, dryRun: boolean) {
+function reconcileJson({ result, output }: ReadResult, dryRun: boolean) {
   const { code, lines, summary, definitive = false, dashboardUrl } = result;
   const base = { schema_version: 1, ok: code === 0, dry_run: dryRun };
   if (code) return { ...base, error: { message: lines.join('\n') } };
   if (!summary) return { ...base, definitive, message: lines.join('\n') };
   return {
-    ...base, definitive, status: summary.statusLabel, scope: summary.scopeLabel, date_basis: summary.dateBasis, warnings: summary.warnings,
+    ...base, definitive, status: STATUS_LABELS[summary.status], scope: scopeLabel(summary), date_basis: DATE_BASIS, warnings: summary.warnings,
     dashboard_url: dashboardUrl ?? null, result: output,
   };
 }
@@ -757,8 +502,7 @@ export async function runReconcileCommand({
         output.write(`${JSON.stringify(reconcileJson(report ?? { result }, Boolean(values['dry-run'])), null, 2)}\n`);
         return;
       }
-      const styled = 'summary' in result && result.summary
-        ? await renderScrollbackReport(reconcileScrollbackDocument(result.summary, result.lines, Boolean(result.definitive)), { output, env, plain }) : null;
+      const styled = isReport(result) ? await renderScrollbackReport(reportDocument(result), { output, env, plain }) : null;
       (result.code ? errorOutput : output).write(styled ?? `${reconcileResultLines(result).join('\n')}\n`);
     },
   });

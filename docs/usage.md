@@ -435,6 +435,8 @@ Each guide lists the evidence you need, explains which dates matter, and links t
 
 `straddle-wizard playbook` only displays guides, even after an upgrade. It never reads your project, connects to an account, queries local records, or starts an agent or browser.
 
+In the full-screen workspace, **Investigate** lists the same guides and the records each one covers. Press `Enter` to open a guide and `Esc` to return to the list, or press `F7` to read the selected guide beside it. **Reconcile payments** opens [Reconcile](#reconcile-a-deposit) instead.
+
 For scripts, use `straddle-wizard playbook list --json` or `straddle-wizard playbook <name> --json`. Each command prints one JSON document with `schema_version: 1`. The `playbooks` list and individual `playbook` entries report `availability: "guide_only"` and `can_run: false`. Success exits with `0`. Invalid input exits with `2` and includes `error.code` and `error.message`. A missing or unknown name also includes `error.valid_choices`.
 
 ## Check a payment with a live read
@@ -451,7 +453,7 @@ Choose the environment with `--env sandbox` or `--env production`. With no argum
 
 In a full-screen terminal, a form asks for whatever the command leaves out. To start it from Home, search for **Check payment status** in the command palette. If `straddle setup` saved your integration type, Wizard uses it and doesn't ask again.
 
-The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the account scope and the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. A direct account sends no `Straddle-Account-Id` header and can't use `--account`. SaaS and Marketplace platforms must pass `--account <id>` or enter the embedded account in the picker.
+The preview names the environment and shows the exact CLI command, including any `--account`. When Wizard asks one question at a time instead of showing the form, the preview also lists the fields it prints. Nothing is read until you approve it, and pressing Enter without choosing declines. Approve **Read once in Sandbox** or **Read once in Production** to run the command one time. Only SaaS and Marketplace platforms use `--account`. They must pass `--account <id>` or enter the embedded account in the picker.
 
 `investigate payments` lists up to 10 payments, newest first. Change the count with `--limit` (1 to 25) and filter with `--external-id`, `--customer-id`, `--payment-status`, and `--payment-type`. Wizard prints the paykey masked and tells you when the page doesn't include every match. The CLI can repeat a read up to 3 times after HTTP 429 or 5xx, and Wizard reports how many times it did.
 
@@ -473,34 +475,44 @@ straddle-wizard reconcile --funding-event <id> --env production
 straddle-wizard reconcile --outstanding
 ```
 
-In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press `R`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
+In the full-screen workspace, open **Investigate**, select the **Reconcile payments** playbook, and press Enter. Choose all funding events, outstanding payments, or one funding event, then press `L`. In numbered Home, open the same playbook and choose **Reconcile**. `straddle-wizard playbook reconcile-payments` still only displays the guide.
 
-Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`, and Direct accounts can't use it. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
+Environment, key, and account checks work as they do for [`investigate`](#check-a-payment-with-a-live-read): SaaS and Marketplace platforms must name an embedded account with `--account <id>`. Leave it out for your own account. Use `--db <path>` to read a local store other than `~/.local/share/straddle/data.db`.
 
-For Direct accounts, the CLI separates records by environment, not by merchant or API key. If you work with multiple Direct merchants, use a separate `--db` file for each. Wizard can't verify which merchant owns a shared file.
+Wizard names the environment, the local store, and the command, plus the account for a platform, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
 
-Wizard previews the environment, account, local store, and command, and reads only after you approve. **Cancel** is the default. Opening the store can create the file, upgrade its schema, and restrict permissions on the database and its related files to the owner (`0600`). This doesn't change payments.
+### Read the result
+
+When you choose all funding events, the table shows one row per event and a row for outstanding payments. Compare **Matched**, the sum of the payments tied to an event, with **Amount**, the event's own amount. The **Outstanding** row shows its total under **Amount** because those payments have no matching event. Both columns show US dollars. A narrow terminal shows fewer columns.
+
+- Press Enter on a row to list its payments, and Esc to go back. A single funding event or the outstanding payments open on that list.
+- Press `O` to open the highlighted payment in the Dashboard, or the payments list when the payment has no page of its own.
+- Press `F7` for the sync time of payments and funding events, a platform's embedded account, the store file, the command, and the CLI's own warnings.
+
+`straddle-wizard reconcile` prints up to 50 funding events, 20 payments per event, and 20 outstanding payments. Use `--json` for the full list. With `--plain`, it prints text with amounts in cents.
 
 ### Check whether the totals are complete
 
-**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. Wizard marks totals as partial or unverified if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
+**Complete** describes a local snapshot, not a live balance. Wizard requires a full sync of both payments and funding events for the selected scope, with no warnings or missing funding events. If neither has ever synced, the workspace says **Nothing synced yet** and shows no totals.
 
-Every result also shows when each resource was last synced. Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
+For other incomplete results, the workspace says **Partial**, names each problem, and heads the matched totals **Matched so far**. Wizard marks totals this way if either sync is more than 24 hours old or its timestamp is missing, invalid, or in the future. Other reasons include denied requests and records hidden from an older store.
 
-- A payment in more than one funding event counts in full under each. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
-- A funding event with no local record has an unknown amount, not a zero amount.
+Payments are matched by funding event ID at sync time, not by payment creation date. Wizard points out two cases that change how you read the amounts:
+
+- A payment in more than one funding event counts in full under each, and the list of payments marks it in the **Shared** column. Only the all-events view can flag shared payments. Run `straddle-wizard reconcile` and select all events before adding totals from separate `--funding-event` reports. Don't add totals that share a payment.
+- A funding event with no local record shows **Unknown** as its amount, not zero.
 
 ### Refresh local records
 
-When totals are partial, Wizard offers a refresh as a second, separate approval. It downloads every page of payments and funding events for that environment and account, and writes them to the SQLite file named in the preview. It doesn't create or change payments. Wizard never starts a refresh on its own, and **Cancel** is the default.
+When totals are partial, Wizard offers a refresh as a second, separate approval. It downloads every page of payments and funding events for that environment and account, and writes them to the SQLite file named in the approval. It doesn't create or change payments. Wizard never starts a refresh on its own, and **Cancel** is the default.
 
-After a successful refresh, Wizard repeats the read you approved. If Straddle denies a resource or a page limit cuts the sync short, Wizard names the resource and keeps the totals marked as partial. You can also run the refresh command that Wizard prints.
+After a successful refresh, Wizard repeats the read you approved. If Straddle denies a resource or a page limit cuts the sync short, Wizard names the resource and keeps the totals marked as partial. You can also run the refresh command that `straddle-wizard reconcile` prints.
 
 ### Use reconcile in scripts
 
 Reading records needs an interactive terminal. With `--json`, Wizard asks its questions on stderr and prints one JSON document on stdout, without offering a refresh. Check that `definitive` is `true` before you use an amount from `result`.
 
-`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It defaults to Direct when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
+`--dry-run` checks the command without asking, reading records, or printing totals, so it also works in scripts. It uses your own account when no integration type is saved or specified and you omit `--account`. Piped input without `--dry-run`, `--yes`, and other invalid input exit with `2`. A failed read or refresh exits with `1`.
 
 ### Verified Dashboard links and browser handoffs
 
@@ -605,7 +617,7 @@ With an approved plan and a skills release that includes payment outcomes, `stra
 - **Try a payment outcome (optional experiment)** lets you pick an outcome, such as **The bank returns a payment after I ship**, or describe one in your own words.
 - **Cancel** changes nothing.
 
-Home shows the same choices, with every outcome in your skills release, under **Workspace** > **Outcomes**. What you start there runs without asking again.
+Home shows the same choices, with every outcome in your skills release, under **Workspace** > **Outcomes**. Inspect a project there first. Without an approved plan you can read the outcomes but not try one, and if the skills release has no outcomes you can only launch Test. Press `F7` to see what the selected outcome needs and changes. What you start there runs without asking again.
 
 Before an experiment starts, Wizard shows what to expect, what the outcome needs, and what will change. Your agent previews each Sandbox write and asks before it sends it. When you describe your own outcome, your agent checks whether Sandbox can produce it. If it can't, your agent says so and stops instead of trying a different case. Signed sample webhook deliveries aren't live Sandbox transactions.
 
